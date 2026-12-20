@@ -245,6 +245,87 @@ fn matching_folders() -> io::Result<(String, String, PathBuf)> {
     Err(io::Error::other("Could not exercise APFS inode reuse"))
 }
 
+fn legacy_checkpoint(profile: &Path) -> io::Result<()> {
+    let path = profile.join("sync.db");
+    let text = fs::read_to_string(&path)?;
+    let (revision, json) = text.split_once("\n\0").unwrap();
+    let mut checkpoint: serde_json::Value = serde_json::from_str(json)?;
+    for (name, local) in [("films", FILMS), ("music", "Music")] {
+        let root = &mut checkpoint["bindings"]["7"][name]["root"];
+        let directory = env::current_dir()?.join(local);
+        let legacy = |path: &Path| -> io::Result<serde_json::Value> {
+            let meta = path.metadata()?;
+            Ok(serde_json::json!({"device": meta.dev(), "inode": meta.ino()}))
+        };
+        assert!(root["id"]["volume_uuid"].is_array());
+        root["id"] = legacy(&directory)?;
+        let mut parents = directory
+            .ancestors()
+            .skip(1)
+            .map(legacy)
+            .collect::<io::Result<Vec<_>>>()?;
+        parents.reverse();
+        root["parents"] = parents.into();
+    }
+    fs::write(path, format!("{revision}\n\0{checkpoint}"))
+}
+
+fn reverify_legacy_pairs(profile: &Path) -> io::Result<()> {
+    legacy_checkpoint(profile)?;
+    let before = manifest()?;
+    let _daemon = start(profile)?;
+    let state = call(profile, Command::Folders)?;
+    assert_eq!(state.revision, 11);
+    let pairs = state.folders.unwrap().pairs;
+    assert_eq!(pairs.len(), 2);
+    for pair in pairs {
+        assert!(pair.unavailable.unwrap().contains("No saved volume UUID"));
+    }
+    assert!(
+        call(profile, pause(11, false))
+            .unwrap_err()
+            .to_string()
+            .contains("No saved volume UUID")
+    );
+    assert!(
+        preview(profile, 11, 47)
+            .unwrap_err()
+            .to_string()
+            .contains("No saved volume UUID")
+    );
+    let removal = call(
+        profile,
+        Command::Preview {
+            account: 7,
+            revision: 11,
+            config: "download_limit_kib = 100\n".into(),
+        },
+    )?
+    .folders
+    .unwrap()
+    .preview
+    .unwrap();
+    assert_eq!(removal.removed, ["films", "music"]);
+    let result = call(
+        profile,
+        Command::Apply {
+            token: removal.token,
+        },
+    )?;
+    assert!(result.folders.unwrap().pairs.is_empty());
+    let addition = preview(profile, 12, 47)?;
+    call(
+        profile,
+        Command::Apply {
+            token: addition.token,
+        },
+    )?;
+    check(profile, 13, 47, false, None)?;
+    no_clobber(&before)?;
+    eprintln!("Legacy device-only bindings required confirmed removal and addition");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the disposable macOS APFS driver"]
 fn drive_replaced() -> io::Result<()> {
@@ -307,7 +388,9 @@ fn drive_replaced() -> io::Result<()> {
         panic!("overwrite escaped the oracle");
     }
 
-    assert_eq!(mount("original")?, original);
+    assert_eq!(mount("renumbered")?, original);
+    assert_ne!(fs::metadata(FILMS)?.dev(), identity.dev());
+    eprintln!("Original APFS UUID returned on a different device number");
     check(profile, 6, 45, true, None)?;
     call(profile, pause(6, false))?;
     check(profile, 7, 45, false, None)?;
@@ -364,15 +447,28 @@ fn drive_replaced() -> io::Result<()> {
         resume.is_err(),
         review.is_err()
     );
-    let rejected = unavailable && resume.is_err() && review.is_err();
-    if rejected {
-        check(profile, 10, 47, true, replaced)?;
-        no_clobber(&collision)?;
-    }
+    assert!(
+        unavailable && resume.is_err() && review.is_err(),
+        "unsafe Films root accepted"
+    );
+    check(profile, 10, 47, true, replaced)?;
     drop(daemon);
-    assert_eq!(fixture.finish()?.requests, [VALIDATE; 3]);
-    eprintln!("Fixture: only three loopback validations");
-    assert!(rejected, "unsafe Films root accepted");
+    let daemon = start(profile)?;
+    check(profile, 10, 47, true, replaced)?;
+    no_clobber(&collision)?;
+    drop(daemon);
+    assert_eq!(mount("renumbered")?, original);
+    assert_ne!(fs::metadata(FILMS)?.dev(), identity.dev());
+    let daemon = start(profile)?;
+    check(profile, 10, 47, true, None)?;
+    call(profile, pause(10, false))?;
+    check(profile, 11, 47, false, None)?;
+    assert_eq!(fs::read(MARKER)?, marker);
+    assert_eq!(fs::read(FILE)?, b"original");
+    drop(daemon);
+    reverify_legacy_pairs(profile)?;
+    assert_eq!(fixture.finish()?.requests, [VALIDATE; 6]);
+    eprintln!("Fixture: only six loopback validations");
     eprintln!("APFS recovery complete");
     Ok(())
 }

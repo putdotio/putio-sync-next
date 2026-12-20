@@ -47,6 +47,7 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-core --lib --test folders
           cargo test --frozen -p sync-daemon --features fixture --test apfs --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/apfs-build.jsonl"
       - name: Check replacement, recovery and the overwrite control
         run: python3 -I testing/environments/apfs.py

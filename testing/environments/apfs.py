@@ -29,28 +29,35 @@ def attached(root: Path) -> list[str]:
 def detach(root: Path) -> None:
     for device in attached(root):
         subprocess.run(["hdiutil", "detach", device], stdout=sys.stderr, check=True, timeout=30)
-    mount = root / "drive"
-    if attached(root) or mount.is_mount():
+    if attached(root):
         raise RuntimeError("APFS image still attached")
-    if mount.exists():
-        mount.rmdir()
+    for mount in (root / "drive", root / "parked"):
+        if mount.is_mount():
+            raise RuntimeError("APFS volume still mounted")
+        if mount.exists():
+            mount.rmdir()
+
+
+def attach(image: Path, mount: Path, readonly: bool = False) -> str:
+    mount.mkdir()
+    flags = ["-readonly"] if readonly else []
+    plist("hdiutil", "attach", "-plist", "-nobrowse", "-noautoopen", "-mountpoint", mount, *flags, image)
+    info = plist("diskutil", "info", "-plist", mount)
+    if not mount.is_mount() or info["MountPoint"] != str(mount) or info["FilesystemType"] != "apfs":
+        raise RuntimeError("Missing private APFS mount")
+    if bool(os.statvfs(mount).f_flag & os.ST_RDONLY) != readonly:
+        raise RuntimeError("Unexpected volume write access")
+    return info["VolumeUUID"]
 
 
 def switch(root: Path, action: str) -> None:
     detach(root)
     if action == "unplug":
         return
-    image = root / {"original": "original.dmg", "other": "other.dmg", "readonly": "original.dmg"}[action]
-    mount = root / "drive"
-    mount.mkdir()
-    flags = ["-readonly"] if action == "readonly" else []
-    plist("hdiutil", "attach", "-plist", "-nobrowse", "-noautoopen", "-mountpoint", mount, *flags, image)
-    info = plist("diskutil", "info", "-plist", mount)
-    if not mount.is_mount() or info["MountPoint"] != str(mount) or info["FilesystemType"] != "apfs":
-        raise RuntimeError("Missing private APFS mount")
-    if bool(os.statvfs(mount).f_flag & os.ST_RDONLY) != (action == "readonly"):
-        raise RuntimeError("Unexpected volume write access")
-    print(info["VolumeUUID"])
+    if action == "renumbered":
+        attach(root / "other.dmg", root / "parked", readonly=True)
+    image = "other.dmg" if action == "other" else "original.dmg"
+    print(attach(root / image, root / "drive", readonly=action == "readonly"))
 
 
 def exercise(test: Path, temp: Path, case: str) -> None:
