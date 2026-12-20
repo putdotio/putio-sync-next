@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 const TOKEN: &str = "synthetic-credential";
@@ -87,7 +87,7 @@ fn limited(route: &str, status: u16) -> Reply {
 struct Server {
     transport: Https,
     certificate: Vec<u8>,
-    script: Arc<Mutex<VecDeque<Reply>>>,
+    stalled: mpsc::Receiver<()>,
     worker: thread::JoinHandle<()>,
     addr: std::net::SocketAddr,
 }
@@ -112,8 +112,8 @@ impl Server {
                 )
                 .unwrap(),
         );
-        let script = Arc::new(Mutex::new(script.into_iter().collect::<VecDeque<_>>()));
-        let queue = script.clone();
+        let mut queue = script.into_iter().collect::<VecDeque<_>>();
+        let (notify, stalled) = mpsc::channel();
         let worker = thread::spawn(move || {
             for incoming in listener.incoming() {
                 let tcp = incoming.unwrap();
@@ -124,11 +124,7 @@ impl Server {
                 }
                 let tls = ServerConnection::new(config.clone()).unwrap();
                 let mut stream = BufReader::new(StreamOwned::new(tls, tcp));
-                let expected = queue
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("unexpected request");
+                let expected = queue.pop_front().expect("unexpected request");
                 let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
                 assert!(line == format!("{} HTTP/1.1\r\n", expected.route));
@@ -159,6 +155,7 @@ impl Server {
                     assert!(body == b"cursor=more");
                 }
                 if expected.raw.is_empty() {
+                    notify.send(()).unwrap();
                     stream
                         .get_ref()
                         .sock
@@ -169,11 +166,12 @@ impl Server {
                 }
                 let _ = stream.get_mut().write_all(expected.raw.as_bytes());
             }
+            assert!(queue.is_empty(), "missing requests");
         });
         Self {
             transport,
             certificate: cert.der().to_vec(),
-            script,
+            stalled,
             worker,
             addr,
         }
@@ -186,7 +184,6 @@ impl Server {
     fn done(self) {
         drop(TcpStream::connect(self.addr).unwrap());
         self.worker.join().unwrap();
-        assert!(self.script.lock().unwrap().is_empty(), "missing requests");
     }
 }
 

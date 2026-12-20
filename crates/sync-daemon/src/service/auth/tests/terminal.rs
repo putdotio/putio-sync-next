@@ -127,6 +127,7 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
         ok(VALIDATE, USER),
     ]);
     let daemon = start_headless(&path, &api)?;
+    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
     let pending = call(&path, Command::Snapshot)?;
     assert_eq!(
         pending.warning.as_deref(),
@@ -160,11 +161,8 @@ fn logout_cancels_in_flight_startup_without_followup_requests() -> io::Result<()
         },
     ]);
     let daemon = start_headless(&path, &api)?;
+    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !api.script.lock().unwrap().is_empty() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
     assert_eq!(call(&path, Command::Logout)?.account, None);
     let status = call(&path, Command::Snapshot)?;
     assert!(status.account.is_none() && status.folders.is_none() && status.warning.is_none());
