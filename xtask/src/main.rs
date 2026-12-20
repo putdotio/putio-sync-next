@@ -192,6 +192,23 @@ fn main() -> ExitCode {
             run(&["test", "--frozen", "--workspace"]),
             "Fix workspace test failures.",
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            passed &= check(
+                "first-launch",
+                run(&[
+                    "test",
+                    "--frozen",
+                    "-p",
+                    "sync-daemon",
+                    "--features",
+                    "fixture",
+                    "--test",
+                    "first_launch",
+                ]),
+                "Run cargo test --frozen -p sync-daemon --features fixture --test first_launch with a PTY and loopback.",
+            );
+        }
         passed &= check(
             "sdk-package",
             sdk_package::verify(),
