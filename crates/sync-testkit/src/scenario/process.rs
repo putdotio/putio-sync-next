@@ -1,5 +1,6 @@
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{Winsize, openpty};
+use nix::sys::termios::{Termios, tcgetattr};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -176,6 +177,7 @@ pub fn cli(root: &Path, args: &[&str]) -> io::Result<Process> {
 pub struct Terminal {
     pub child: Process,
     master: File,
+    original: Termios,
 }
 
 impl Terminal {
@@ -187,6 +189,7 @@ impl Terminal {
             ws_ypixel: 0,
         };
         let pty = openpty(Some(&size), None)?;
+        let original = tcgetattr(&pty.master)?;
         fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
@@ -199,7 +202,22 @@ impl Terminal {
         Ok(Self {
             child,
             master: File::from(pty.master),
+            original,
         })
+    }
+
+    pub fn resize(&self) -> io::Result<()> {
+        let status = Process::spawn(
+            Command::new("/bin/stty")
+                .args(["rows", "30", "cols", "100"])
+                .stdin(self.master.try_clone()?)
+                .env_clear(),
+        )?
+        .output()?;
+        if !status.status.success() {
+            return Err(io::Error::other("PTY resize failed."));
+        }
+        Ok(())
     }
 
     pub fn expect(&mut self, text: &str) -> io::Result<()> {
@@ -221,7 +239,7 @@ impl Terminal {
 
     pub fn quit(mut self) -> io::Result<()> {
         self.master.write_all(b"q\n")?;
-        if !self.child.output()?.status.success() {
+        if !self.child.output()?.status.success() || tcgetattr(&self.master)? != self.original {
             return Err(io::Error::other("TUI quit failed."));
         }
         Ok(())

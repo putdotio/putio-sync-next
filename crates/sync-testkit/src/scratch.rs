@@ -10,6 +10,26 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+pub const BUILD_SECONDS: u64 = 300;
+pub const DISK_MIB: u64 = 2048;
+pub const WORKERS: usize = 2;
+
+pub fn check_disk(root: &Path, limit_mib: u64) -> io::Result<()> {
+    let used = Command::new("du").args(["-sk"]).arg(root).output()?;
+    if !used.status.success()
+        || !String::from_utf8_lossy(&used.stdout)
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|kb| kb <= limit_mib * 1024)
+    {
+        return Err(io::Error::other(
+            "Scratch disk budget exceeded or unavailable.",
+        ));
+    }
+    Ok(())
+}
+
 pub struct Scratch {
     guardian: Child,
     replies: BufReader<ChildStdout>,
@@ -20,6 +40,7 @@ impl Scratch {
     pub fn open() -> io::Result<Self> {
         let mut guardian = Command::new(env::current_exe()?)
             .arg("__scratch")
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -108,11 +129,13 @@ fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) ->
     io::stdout().flush()?;
     while let Ok(action @ (b'B' | b'C')) = rx.recv_timeout(Duration::from_secs(600)) {
         let mut child = build(root, action == b'C')?
+            .env("CARGO_BUILD_JOBS", WORKERS.to_string())
             .stdin(Stdio::null())
             .stdout(io::stderr())
             .process_group(0)
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + Duration::from_secs(BUILD_SECONDS);
+        let mut next_check = Instant::now() + Duration::from_secs(1);
         loop {
             if let Some(status) = child.try_wait()? {
                 if !status.success() {
@@ -120,11 +143,18 @@ fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) ->
                         "Fixture build exited with {status}."
                     )));
                 }
+                check_disk(root, DISK_MIB)?;
                 writeln!(io::stdout(), "built")?;
                 io::stdout().flush()?;
                 break;
             }
-            if Instant::now() >= deadline
+            let mut budget = Ok(());
+            if Instant::now() >= next_check {
+                budget = check_disk(root, DISK_MIB);
+                next_check = Instant::now() + Duration::from_secs(1);
+            }
+            if budget.is_err()
+                || Instant::now() >= deadline
                 || !matches!(
                     rx.recv_timeout(Duration::from_millis(20)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -134,7 +164,7 @@ fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) ->
                 let group = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
                 killpg(group, Signal::SIGKILL)?;
                 child.wait()?;
-                return Ok(());
+                return budget;
             }
         }
     }

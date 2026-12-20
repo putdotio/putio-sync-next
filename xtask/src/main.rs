@@ -90,6 +90,21 @@ fn run(args: &[&str]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if args == ["ubuntu"] || args == ["__ubuntu"] {
+        let result = if args == ["ubuntu"] {
+            sync_testkit::ubuntu::run()
+        } else {
+            sync_testkit::ubuntu::supervise()
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if args == ["__scratch"] {
         return match sync_testkit::scratch::serve(scenario::build) {
@@ -111,9 +126,11 @@ fn main() -> ExitCode {
         }
     };
     let verify = match args.first().map(String::as_str) {
-        Some("scenario") => return scenario::run(&args[1..]),
+        Some("scenario" | "replay") => return scenario::run(&args),
         Some(command @ ("doctor" | "verify"))
-            if args.len() == 1 || (args.len() == 2 && args[1] == "--json") =>
+            if args[1..]
+                .iter()
+                .all(|arg| matches!(arg.as_str(), "--json" | "--offline")) =>
         {
             command == "verify"
         }
@@ -121,7 +138,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "failed",
-                "cargo xtask <doctor|verify|scenario NAME> [--json]",
+                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json]",
             );
             return ExitCode::from(2);
         }
@@ -163,6 +180,18 @@ fn main() -> ExitCode {
         run(&["fetch", "--frozen"]),
         "Run cargo fetch --locked with network access.",
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        passed &= sync_testkit::runner::doctor(json).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            report(
+                "runner",
+                "blocked",
+                "Check temporary storage and toolchain.",
+            );
+            false
+        });
+    }
     if verify && passed {
         passed &= check(
             "cli-dependencies",
