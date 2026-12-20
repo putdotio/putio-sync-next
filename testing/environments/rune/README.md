@@ -1,0 +1,72 @@
+# Disposable Rune probe
+
+Use this external consumer for [#11](https://github.com/putdotio/putio-sync-next/issues/11).
+Keep its build, lockfile and test fixtures separate from the Sync workspace.
+The status window shows fixed data. It never contacts the daemon or starts a transfer.
+
+## Prepare a disposable Ubuntu guest
+
+Use a fresh [Ubuntu 24.04 guest](../ubuntu.yaml) without shared folders, forwarded credentials
+or a desktop session. Copy the checkout into the guest. Run the following there as a regular
+user with sudo, starting in the repository root. Use the [pinned Rust toolchain](../../../rust-toolchain.toml).
+
+```bash
+sudo apt-get update
+sudo apt-get install --no-install-recommends build-essential git ca-certificates iproute2 \
+  file time pkg-config libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers
+rustup toolchain install --no-self-update
+cd testing/environments/rune
+cargo fetch --locked
+```
+
+For packaging, also fetch the CLI's locked dependencies and cross targets before disconnecting:
+
+```bash
+sudo apt-get install --no-install-recommends gcc-mingw-w64-x86-64-posix xvfb xauth xdotool \
+  libxkbcommon-x11-0 libxcb-xinput0 libxcb-xfixes0 libxcb-randr0 libxcb-shape0 libx11-xcb1
+rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+source_dir=$(git -C "$HOME"/.cargo/git/checkouts/rune-*/966489f rev-parse --show-toplevel)
+cargo fetch --locked --manifest-path "$source_dir/crates/rune-cli/Cargo.toml"
+```
+
+## Run offline
+
+```bash
+offline() {
+  sudo unshare --net bash -ec 'ip link set lo up; exec "$@"' bash \
+    setpriv --no-new-privs --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+    env -i HOME="$(mktemp -d)" CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" \
+    PATH="$(dirname "$(rustup which cargo)"):/usr/bin:/bin" bash "$@"
+}
+offline verify.sh
+offline bundle.sh "$source_dir"
+```
+
+[Verification](verify.sh) runs [Rune runtime tests](src/tests.rs) and renders two frames
+with Mesa software Vulkan. Inspect the PNGs and trees under `target/render.*`.
+The [script](activity.json) uses Tab and Enter to pick `src` and paste a magnet.
+Remove the last Enter in a scratch copy, keeping the JSON valid. Verification must reject
+`Folder selected` in place of `Magnet received`. Use a separate target directory for each copy.
+
+[Packaging](bundle.sh) checks the extracted Debian executable, the Windows GUI subsystem,
+the installer marker and the setup footer. It also type-checks the macOS target.
+The [X11 check](x11.sh) uses a virtual display without a tray or session bus. It times
+window detection and Ctrl+Q, focuses the window explicitly and samples RSS after two seconds.
+Install the X11 libraries in the guest first. Rune's Debian control file omits runtime dependencies.
+All artifacts are unsigned debug builds. Keep them in the guest and destroy it after inspection.
+
+## What still needs a desktop
+
+- Use disposable macOS and Windows profiles. Test tray launch, activation, focus, screen readers,
+  picker cancellation, close, reopen and both quit commands. Measure startup, idle memory and exit.
+  A headless `Shell::Quit` shows a request. The stop flag only records intent.
+- Try one local file on the tray on macOS. On both systems try the window for a file or text,
+  and Paste for HTTP(S) or a magnet with a 40-digit hexadecimal `btih`. Check invalid input.
+  A missing tray host should open Activity. Check that closing it leaves no unreachable process.
+- Check installed login items and a dummy credential round trip separately. The tests force
+  Rune's memory backends. Never run the setup executable or change a personal profile.
+- Check install, restart, uninstall and cleanup on each candidate OS floor.
+  Rune [defaults to macOS 13](https://github.com/anomalyco/rune/blob/966489f0d58087b2ae6b415f23ec2662a6bbf7c6/crates/rune-cli/src/bundle/cli.rs#L40)
+  and [requires 13 for login items](https://github.com/anomalyco/rune/blob/966489f0d58087b2ae6b415f23ec2662a6bbf7c6/crates/rune-shell/src/login_item/macos.rs).
+  Its [MSIX manifest](https://github.com/anomalyco/rune/blob/966489f0d58087b2ae6b415f23ec2662a6bbf7c6/crates/rune-cli/src/bundle/windows/msix.rs)
+  specifies Windows 10 build 19041. The self-extracting installer needs its own floor test.
