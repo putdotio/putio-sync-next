@@ -1,0 +1,22 @@
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the squash commit title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          format='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([[:alnum:]_.-]+\))?!?: [^[:space:]]'
+          if [[ ! "$TITLE" =~ $format || ${#TITLE} -gt 72 ]]; then
+            echo '::error::Use a Conventional Commit title of at most 72 characters, e.g. feat(core): preserve duplicate filenames'
+            exit 1
+          fi
