@@ -11,7 +11,7 @@ mod local {
         time::{Duration, Instant},
     };
     use sync_testkit::{
-        runner::{self, Job},
+        runner::{self, Destination, Job},
         scratch::Scratch,
     };
 
@@ -102,7 +102,7 @@ mod local {
         }
         .execute(&mut scratch, None)?;
         let bundle = scratch.path().join("failure.json");
-        runner::save(&bundle, &control)?;
+        Destination::prepare(&bundle)?.save(&control)?;
         let replay = Job::replay(&bundle)?;
         scratch.close()?;
         Ok(candidate["status"] == "passed"
@@ -111,47 +111,28 @@ mod local {
             && replay.seed == 42)
     }
 
-    pub(super) fn execute(args: &[String], json: bool) -> io::Result<bool> {
+    pub(super) fn execute(request: super::Request<'_>, json: bool) -> io::Result<bool> {
         sync_testkit::api::reject_ambient_auth()?;
-        let mut flags = args.iter().map(String::as_str);
-        let action = flags.next();
-        let name = flags.next().ok_or_else(usage)?;
-        let replay = action == Some("replay");
-        let legacy = !replay && name == "legacy";
-        let mut job = if replay {
-            Job::replay(Path::new(name))?
-        } else if legacy || name == "shared-state" {
-            Job {
-                seed: 42,
-                control: false,
-            }
-        } else {
-            return Err(usage());
-        };
-        let mut bundle = None;
-        let mut required = None;
-        while let Some(flag) = flags.next() {
-            match flag {
-                "--seed" if !replay => {
-                    job.seed = flags
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(usage)?
-                }
-                "--drop-persistence" if !replay && !legacy => job.control = true,
-                "--bundle" if !legacy => bundle = Some(Path::new(flags.next().ok_or_else(usage)?)),
-                "--require" if !legacy && required.is_none() => {
-                    required = Some(flags.next().ok_or_else(usage)?)
-                }
-                "--json" => (),
-                _ => return Err(usage()),
-            }
+        if !runner::checkout_root() {
+            return Err(io::Error::other(runner::ROOT_REMEDY));
         }
-        if replay || bundle.is_some() {
+        if request.replay.is_some() || request.bundle.is_some() {
             runner::require_clean_source()?;
         }
+        let job = match request.replay {
+            Some(path) => Job::replay(Path::new(path))?,
+            None => Job {
+                seed: request.seed.unwrap_or(42),
+                control: request.control,
+            },
+        };
+        let destination = request
+            .bundle
+            .map(|file| Destination::prepare(Path::new(file)))
+            .transpose()
+            .map_err(|error| io::Error::other(format!("Cannot prepare --bundle: {error} Use a new file in an existing, writable directory outside the checkout.")))?;
         let mut scratch = Scratch::open()?;
-        if legacy {
+        if request.legacy {
             scratch.build(false)?;
             let output = Command::new(scratch.path().join("debug/sync-testkit"))
                 .arg("legacy")
@@ -173,24 +154,62 @@ mod local {
             }
             return Ok(passed);
         }
-        let report = job.execute(&mut scratch, required)?;
-        scratch.close()?;
-        if let Some(path) = bundle {
-            runner::save(path, &report)?;
-        }
-        if json {
-            println!("{report}");
-        } else {
-            println!("{}: shared-state seed {}", report["status"], job.seed);
-        }
-        Ok(report["status"] == "passed")
-    }
-
-    fn usage() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Use cargo xtask scenario shared-state [--seed N] [--drop-persistence] or replay FILE [--bundle NEW_FILE] [--json]",
+        let report = job.execute(&mut scratch, request.required)?;
+        runner::finish(
+            &report,
+            destination,
+            scratch.close(),
+            json,
+            io::stdout().lock(),
         )
+    }
+}
+
+#[derive(Default)]
+struct Request<'a> {
+    replay: Option<&'a str>,
+    legacy: bool,
+    seed: Option<u64>,
+    control: bool,
+    bundle: Option<&'a str>,
+    required: Option<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    fn parse(args: &'a [String]) -> Option<Self> {
+        let mut flags = args.iter().map(String::as_str);
+        let value = |s: &&str| !s.is_empty() && !s.starts_with('-');
+        let action = flags.next()?;
+        let name = flags.next().filter(value)?;
+        let mut request = Self::default();
+        match (action, name) {
+            ("replay", path) => request.replay = Some(path),
+            ("scenario", "legacy") => request.legacy = true,
+            ("scenario", "shared-state") => (),
+            _ => return None,
+        }
+        let mut json = false;
+        while let Some(flag) = flags.next() {
+            match flag {
+                "--seed" if request.replay.is_none() && request.seed.is_none() => {
+                    request.seed = Some(flags.next()?.parse().ok()?)
+                }
+                "--drop-persistence"
+                    if request.replay.is_none() && !request.legacy && !request.control =>
+                {
+                    request.control = true
+                }
+                "--bundle" if !request.legacy && request.bundle.is_none() => {
+                    request.bundle = Some(flags.next().filter(value)?)
+                }
+                "--require" if !request.legacy && request.required.is_none() => {
+                    request.required = Some(flags.next().filter(value)?)
+                }
+                "--json" if !json => json = true,
+                _ => return None,
+            }
+        }
+        Some(request)
     }
 }
 
@@ -211,23 +230,31 @@ pub fn verify() -> bool {
 
 pub fn run(args: &[String]) -> ExitCode {
     let json = args.iter().any(|s| s == "--json");
+    let Some(request) = Request::parse(args) else {
+        eprintln!(
+            "Use cargo xtask scenario shared-state [--seed N] [--drop-persistence] or replay FILE [--bundle NEW_FILE] [--json]"
+        );
+        if json {
+            println!(r#"{{"version":2,"check":"usage","status":"usage"}}"#);
+        }
+        return ExitCode::from(2);
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let result = local::execute(args, json);
+    let result = local::execute(request, json);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result: io::Result<bool> = Err(io::Error::other("Local scenarios need Linux or macOS."));
+    let result: io::Result<bool> = {
+        let _ = request;
+        Err(io::Error::other("Local scenarios need Linux or macOS."))
+    };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error}");
             if json {
-                println!(r#"{{"version":1,"check":"runner","status":"blocked"}}"#);
+                println!(r#"{{"version":2,"check":"runner","status":"blocked"}}"#);
             }
-            if error.kind() == io::ErrorKind::InvalidInput {
-                ExitCode::from(2)
-            } else {
-                ExitCode::from(3)
-            }
+            ExitCode::from(3)
         }
     }
 }

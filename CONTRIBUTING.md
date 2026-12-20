@@ -23,7 +23,8 @@ Keep desktop and GPU libraries out of that tree.
 
 Append `--json` to either command for one JSON object per check on stdout.
 Diagnostics go to stderr. Exit codes: `0` passed, `1` failed, `2` invalid arguments.
-`scenario` and `replay` exit `3` when a prerequisite or bundle blocks execution.
+`scenario` and `replay` report `usage` and exit `2` for invalid arguments.
+They report `blocked` and exit `3` when a prerequisite or bundle blocks execution.
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
 The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and only loopback networking.
@@ -74,12 +75,19 @@ cargo xtask replay "$evidence/first.json" --json --bundle "$evidence/replay.json
 ```
 
 Both commands must exit `1` with `lost_both: true`. A different failure needs investigation.
-Use a new destination for every retry. The runner refuses to overwrite prior evidence.
+Use a new filename in an existing, writable directory for every retry.
+The runner checks the destination before building and refuses to overwrite prior evidence.
+If saving fails after execution, the command exits `1` and prints the sanitized JSON report even without `--json`.
+Save that output under a new name to retain the first failure.
 The [versioned contract](crates/sync-testkit/src/runner.rs) pins the scenario, fixture, fault schedule, expected result and budget.
+Version 2 requires Unix socket IPC. Replay version 1 bundles with the original checkout at `input.revision`.
 Replay rebuilds local executables. Compare each run's SHA-256 values separately because debug builds include checkout paths.
 Review the allowlisted observations before sharing. Keep raw diagnostics private.
 
-Use `cargo xtask doctor --json` to check the runner. A detected desktop session cannot establish isolated input coverage.
+Use `cargo xtask doctor --json` from the checkout root to check the runner.
+If `unix_socket` is false, set `TMPDIR` to a filesystem that permits Unix sockets.
+The probe binds and connects to `./owner.sock` inside a private directory.
+A detected desktop session cannot establish isolated input coverage.
 `cargo xtask scenario shared-state --require interactive_desktop --json` must report `blocked`.
 The same applies to `volume_mount` and `installed_client`.
 

@@ -6,11 +6,38 @@ use std::env::consts::{ARCH, OS};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
 const MAX_BUNDLE: u64 = 65536;
+pub const ROOT_REMEDY: &str =
+    "Run cargo xtask from the checkout root containing Cargo.toml and xtask/.";
+const IPC_REMEDY: &str = "Use a TMPDIR on a filesystem that supports Unix socket bind and connect.";
+
+pub fn checkout_root() -> bool {
+    Path::new("Cargo.toml").is_file()
+        && Path::new("xtask/Cargo.toml").is_file()
+        && (Path::new(".git").exists() || Path::new(".archive-revision").is_file())
+}
+
+pub fn probe_ipc() -> io::Result<()> {
+    let socket = Path::new("./owner.sock");
+    let listener = UnixListener::bind(socket)?;
+    let result = UnixStream::connect(socket).and_then(|_client| listener.accept());
+    fs::remove_file(socket)?;
+    result.map(|_| ())
+}
+
+fn supports_ipc(dir: &Path) -> io::Result<bool> {
+    Ok(Command::new(env::current_exe()?)
+        .env_clear()
+        .current_dir(dir)
+        .arg("__probe_ipc")
+        .status()?
+        .success())
+}
 
 fn output(command: &mut Command) -> io::Result<String> {
     let result = command.output()?;
@@ -95,6 +122,7 @@ fn probe() -> io::Result<Value> {
         "os":OS, "arch":ARCH, "filesystem":filesystem,
         "pty":nix::pty::openpty(None,None).is_ok(),
         "loopback":std::net::TcpListener::bind(("127.0.0.1",0)).is_ok(),
+        "unix_socket":supports_ipc(dir.path())?,
         "executable":Command::new(executable).status().is_ok_and(|s|s.success()),
         "disk":free >= DISK_MIB * 1024 * 1024,
         "private_profile":dir.path().metadata()?.mode() & 0o777 == 0o700,
@@ -113,20 +141,44 @@ fn probe() -> io::Result<Value> {
 pub fn doctor(json: bool) -> io::Result<bool> {
     let capabilities = probe()?;
     let ready = crate::api::reject_ambient_auth().is_ok()
-        && REQUIRED.iter().all(|key| capabilities[key] == true);
+        && require_capabilities(&capabilities, None).is_ok();
     let status = if ready { "passed" } else { "blocked" };
+    let message = if capabilities["unix_socket"] == true {
+        ""
+    } else {
+        IPC_REMEDY
+    };
     if json {
         println!(
             "{}",
-            json!({"check":"runner","version":1,"status":status,"capabilities":capabilities})
+            json!({"check":"runner","version":2,"status":status,"capabilities":capabilities,"message":message})
         );
     } else {
-        println!("{status}: runner {capabilities}");
+        println!("{status}: runner {capabilities} {message}");
     }
     Ok(ready)
 }
 
-const REQUIRED: [&str; 5] = ["pty", "loopback", "executable", "disk", "private_profile"];
+const REQUIRED: [&str; 6] = [
+    "pty",
+    "loopback",
+    "unix_socket",
+    "executable",
+    "disk",
+    "private_profile",
+];
+
+fn require_capabilities(platform: &Value, required: Option<&str>) -> io::Result<()> {
+    if platform["unix_socket"] != true {
+        return Err(io::Error::other(IPC_REMEDY));
+    }
+    if !REQUIRED.iter().all(|key| platform[key] == true)
+        || required.is_some_and(|key| !REQUIRED.contains(&key))
+    {
+        return Err(io::Error::other("Missing required runner capability."));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Job {
@@ -137,7 +189,7 @@ pub struct Job {
 impl Job {
     fn input(self, revision: &str, artifacts: &Value) -> Value {
         json!({
-            "version":1, "revision":revision, "client":"fixture-daemon+cli+tui",
+            "version":2, "revision":revision, "client":"fixture-daemon+cli+tui",
             "target":"native","required":REQUIRED,"sha256":artifacts,
             "scenario":"shared-state","fixture":1,"seed":self.seed,
             "drop_persistence":self.control,
@@ -162,12 +214,17 @@ impl Job {
     fn validate(evidence: &Value, revision: &str) -> io::Result<Self> {
         let invalid = || io::Error::other("Unsupported bundle, revision or runner contract.");
         let input = &evidence["input"];
+        if evidence["version"] == 1 {
+            return Err(io::Error::other(
+                "Version 1 bundles predate the Unix socket requirement. Replay with the original checkout at input.revision.",
+            ));
+        }
         let job = Self {
             seed: input["seed"].as_u64().ok_or_else(invalid)?,
             control: input["drop_persistence"].as_bool().ok_or_else(invalid)?,
         };
         let hashes = &input["sha256"];
-        if evidence["version"] != 1
+        if evidence["version"] != 2
             || hashes.as_object().is_none_or(|map| map.len() != 3)
             || !["sync-testkit", "sync-daemon", "putio-sync"]
                 .iter()
@@ -182,11 +239,7 @@ impl Job {
     pub fn execute(self, scratch: &mut Scratch, required: Option<&str>) -> io::Result<Value> {
         crate::api::reject_ambient_auth()?;
         let platform = probe()?;
-        if !REQUIRED.iter().all(|key| platform[key] == true)
-            || required.is_some_and(|key| !REQUIRED.contains(&key))
-        {
-            return Err(io::Error::other("Missing required runner capability."));
-        }
+        require_capabilities(&platform, required)?;
         let revision = revision()?;
         scratch.build(false)?;
         if self.control {
@@ -221,7 +274,7 @@ impl Job {
                 .all(|o| o["actual"] == "revision 2 restored");
         let outcome = if passed { "passed" } else { "failed" };
         Ok(json!({
-            "version":1,"check":"shared-state","seed":self.seed,"drop_persistence":self.control,
+            "version":2,"check":"shared-state","seed":self.seed,"drop_persistence":self.control,
             "input":input, "platform":platform,"status":outcome,"lost_both":lost,
             "observations":observations,
             "substitutions":["loopback API","synthetic OAuth","fixture build"],
@@ -231,21 +284,90 @@ impl Job {
     }
 }
 
-pub fn save(path: &Path, report: &Value) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if parent.canonicalize()?.starts_with(env::current_dir()?) {
-        return Err(io::Error::other("Save evidence outside the checkout."));
+pub struct Destination {
+    parent: PathBuf,
+    directory: File,
+    path: PathBuf,
+}
+
+impl Destination {
+    pub fn prepare(path: &Path) -> io::Result<Self> {
+        let name = path
+            .file_name()
+            .filter(|name| {
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(name.as_encoded_bytes())
+            })
+            .ok_or_else(|| io::Error::other("Supply a new bundle filename."))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if parent.starts_with(env::current_dir()?) {
+            return Err(io::Error::other("Save evidence outside the checkout."));
+        }
+        let path = parent.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "Bundle destination already exists. Choose a new file.",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let directory = File::open(&parent)?;
+        tempfile::tempfile_in(&parent)?;
+        Ok(Self {
+            parent,
+            directory,
+            path,
+        })
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    writeln!(file, "{report}")?;
-    file.sync_all()
+
+    pub fn save(self, report: &Value) -> io::Result<()> {
+        let original = self.directory.metadata()?;
+        let current = fs::symlink_metadata(&self.parent)?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || self.parent.canonicalize()?.starts_with(env::current_dir()?)
+        {
+            return Err(io::Error::other("Bundle directory changed during the run."));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&self.parent)?;
+        writeln!(file, "{report}")?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+pub fn finish(
+    report: &Value,
+    destination: Option<Destination>,
+    cleanup: io::Result<()>,
+    json: bool,
+    mut output: impl Write,
+) -> io::Result<bool> {
+    let saved = destination.map(|dest| dest.save(report)).transpose();
+    if let Err(error) = &saved {
+        eprintln!("Could not save bundle: {error}. Keep the JSON report on stdout.");
+    }
+    if let Err(error) = &cleanup {
+        eprintln!("Fixture cleanup failed: {error}");
+    }
+    let complete = saved.is_ok() && cleanup.is_ok();
+    if json || !complete {
+        writeln!(output, "{report}")?;
+    } else {
+        writeln!(
+            output,
+            "{}: shared-state seed {}",
+            report["status"], report["seed"]
+        )?;
+    }
+    Ok(complete && report["status"] == "passed")
 }
 
 #[cfg(test)]
@@ -261,10 +383,21 @@ mod tests {
         };
         let revision = "1".repeat(40);
         let hashes = json!({"sync-daemon":"a".repeat(64),"putio-sync":"b".repeat(64),"sync-testkit":"c".repeat(64)});
-        let original = json!({"version":1,"input":job.input(&revision,&hashes)});
+        let original = json!({"version":2,"input":job.input(&revision,&hashes)});
         assert_eq!(Job::validate(&original, &revision)?, job);
+        let mut older = original.clone();
+        older["version"] = json!(1);
+        older["input"]["version"] = json!(1);
+        older["input"]["required"] =
+            json!(["pty", "loopback", "executable", "disk", "private_profile"]);
+        assert!(
+            Job::validate(&older, &revision)
+                .unwrap_err()
+                .to_string()
+                .contains("input.revision")
+        );
         for (key, value) in [
-            ("version", json!(2)),
+            ("version", json!(1)),
             ("seed", json!(-1)),
             ("expected", json!(LOST)),
             ("target", json!("windows")),
@@ -288,8 +421,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("evidence.json");
         let first = json!({"status":"failed"});
-        save(&path, &first)?;
-        assert!(save(&path, &json!({"status":"passed"})).is_err());
+        Destination::prepare(&path)?.save(&first)?;
+        assert!(Destination::prepare(&path).is_err());
         assert_eq!(
             serde_json::from_reader::<_, Value>(File::open(path)?)?,
             first
@@ -297,5 +430,74 @@ mod tests {
         check_disk(root.path(), DISK_MIB)?;
         assert!(check_disk(root.path(), 0).is_err());
         root.close()
+    }
+
+    #[test]
+    fn reject_bad_destinations_before_building() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("absent"), &dangling)?;
+        for path in [
+            env::current_dir()?.join("report.json"),
+            root.path().to_owned(),
+            root.path().join("missing/report.json"),
+            dangling,
+            root.path().join("file/"),
+        ] {
+            assert!(Destination::prepare(&path).is_err());
+        }
+        root.close()
+    }
+
+    #[test]
+    fn late_collision_keeps_the_winner_and_prints_the_complete_report() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("control.json");
+        let first = Destination::prepare(&path)?;
+        let second = Destination::prepare(&path)?;
+        let winner = json!({"status":"failed","seed":7});
+        first.save(&winner)?;
+        let report = json!({"status":"failed","seed":42,"observations":[{"actual":LOST}]});
+        let mut stdout = Vec::new();
+        assert!(!finish(&report, Some(second), Ok(()), false, &mut stdout)?);
+        assert_eq!(serde_json::from_slice::<Value>(&stdout)?, report);
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(File::open(path)?)?,
+            winner
+        );
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        root.close()
+    }
+
+    #[test]
+    fn replaced_directory_cannot_redirect_a_bundle() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("out");
+        fs::create_dir(&dir)?;
+        let dest = Destination::prepare(&dir.join("result.json"))?;
+        fs::rename(&dir, root.path().join("moved"))?;
+        fs::create_dir(&dir)?;
+        let mut stdout = Vec::new();
+        let report = json!({"status":"passed"});
+        assert!(!finish(&report, Some(dest), Ok(()), true, &mut stdout)?);
+        assert_eq!(serde_json::from_slice::<Value>(&stdout)?, report);
+        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        root.close()
+    }
+
+    #[test]
+    fn missing_socket_blocks_even_when_every_other_capability_is_available() {
+        let mut platform = json!({});
+        for key in REQUIRED {
+            platform[key] = json!(true);
+        }
+        assert!(require_capabilities(&platform, None).is_ok());
+        platform["unix_socket"] = json!(false);
+        assert_eq!(
+            require_capabilities(&platform, None)
+                .unwrap_err()
+                .to_string(),
+            IPC_REMEDY
+        );
     }
 }

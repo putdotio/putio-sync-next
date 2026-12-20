@@ -12,6 +12,9 @@ const TEMPLATE: &str = include_str!("../../../testing/environments/ubuntu.yaml")
 
 pub fn run() -> io::Result<()> {
     crate::api::reject_ambient_auth()?;
+    if !crate::runner::checkout_root() {
+        return Err(io::Error::other(crate::runner::ROOT_REMEDY));
+    }
     crate::runner::require_clean_source()?;
     let temp = env::temp_dir().canonicalize()?;
     let stat = nix::sys::statfs::statfs(&temp)?;
@@ -62,7 +65,7 @@ impl Lease<'_> {
 
     fn step(&self, command: &mut Command, seconds: u64, cleanup: bool) -> io::Result<()> {
         let end = Instant::now() + Duration::from_secs(seconds);
-        let mut child = command.spawn()?;
+        let mut child = command.process_group(0).spawn()?;
         loop {
             if let Some(status) = child.try_wait()? {
                 return if status.success() {
@@ -71,10 +74,19 @@ impl Lease<'_> {
                     Err(io::Error::other(format!("Ubuntu step exited {status}")))
                 };
             }
-            if Instant::now() >= end || (!cleanup && self.owner.try_recv().is_ok()) {
-                child.kill()?;
-                child.wait()?;
-                return Err(io::Error::other("Ubuntu deadline or owner disconnected."));
+            if Instant::now() >= end {
+                crate::scratch::stop_group(&mut child)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Ubuntu step deadline exceeded.",
+                ));
+            }
+            if !cleanup && !matches!(self.owner.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                crate::scratch::stop_group(&mut child)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Ubuntu owner disconnected.",
+                ));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -146,4 +158,55 @@ pub fn supervise() -> io::Result<()> {
     root.close()?;
     eprintln!("Ubuntu lease removed.");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn interruption_and_deadline_close_the_grandchild_pipe() -> io::Result<()> {
+        for reason in [io::ErrorKind::Interrupted, io::ErrorKind::TimedOut] {
+            let root = tempfile::tempdir()?;
+            let (tx, owner) = mpsc::channel();
+            let lease = Lease {
+                root: root.path(),
+                owner,
+            };
+            let (mut reader, writer) = UnixStream::pair()?;
+            reader.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "(printf R; exec /bin/sleep 10) & wait"])
+                .env_clear()
+                .stdout(Stdio::from(OwnedFd::from(writer)));
+            let mut unrelated = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+            thread::scope(|scope| -> io::Result<()> {
+                let task = scope.spawn(move || {
+                    let seconds = if reason == io::ErrorKind::Interrupted {
+                        5
+                    } else {
+                        1
+                    };
+                    lease.step(&mut command, seconds, false)
+                });
+                let mut ready = [0];
+                reader.read_exact(&mut ready)?;
+                assert_eq!(ready, [b'R']);
+                if reason == io::ErrorKind::Interrupted {
+                    tx.send(()).map_err(io::Error::other)?;
+                }
+                let result = task.join().expect("step thread");
+                assert_eq!(result.unwrap_err().kind(), reason);
+                assert_eq!(reader.read(&mut ready)?, 0);
+                Ok(())
+            })?;
+            assert!(unrelated.try_wait()?.is_none());
+            assert!(unrelated.wait()?.success());
+            root.close()?;
+        }
+        Ok(())
+    }
 }

@@ -90,6 +90,14 @@ fn run(args: &[&str]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if args == ["__probe_ipc"] {
+        return if sync_testkit::runner::probe_ipc().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if args == ["ubuntu"] || args == ["__ubuntu"] {
         let result = if args == ["ubuntu"] {
@@ -137,12 +145,17 @@ fn main() -> ExitCode {
         _ => {
             report(
                 "usage",
-                "failed",
+                "usage",
                 "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json]",
             );
             return ExitCode::from(2);
         }
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !sync_testkit::runner::checkout_root() {
+        report("runner", "blocked", sync_testkit::runner::ROOT_REMEDY);
+        return ExitCode::from(3);
+    }
     let check = |name, ok, remedy| {
         if ok {
             report(name, "passed", "");

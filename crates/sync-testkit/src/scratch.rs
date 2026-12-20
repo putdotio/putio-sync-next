@@ -15,6 +15,17 @@ pub const RUN_SECONDS: u64 = 60;
 pub const DISK_MIB: u64 = 2048;
 pub const WORKERS: usize = 2;
 
+pub(crate) fn stop_group(child: &mut Child) -> io::Result<()> {
+    // SAFETY: the unreaped direct child reserves its PID and leads this private group.
+    let group = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
+    match killpg(group, Signal::SIGKILL) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => (),
+        Err(error) => return Err(error.into()),
+    }
+    child.wait()?;
+    Ok(())
+}
+
 pub fn check_disk(root: &Path, limit_mib: u64) -> io::Result<()> {
     let mut remaining = limit_mib.saturating_mul(2048);
     let mut pending = vec![root.to_owned()];
@@ -201,10 +212,7 @@ fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) ->
                     Err(mpsc::RecvTimeoutError::Timeout)
                 )
             {
-                // SAFETY: the unreaped direct child reserves its PID and leads this private group.
-                let group = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
-                killpg(group, Signal::SIGKILL)?;
-                child.wait()?;
+                stop_group(&mut child)?;
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("Fixture deadline exceeded."));
                 }
