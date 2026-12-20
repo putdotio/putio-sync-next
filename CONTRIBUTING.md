@@ -18,13 +18,31 @@ cargo xtask verify
 ```
 
 `doctor` checks prerequisites. `verify` repeats those checks and runs the [workspace gates](xtask/src/main.rs).
-The CLI currently has no dependencies. Review its full normal and build dependency tree before extending the allowlist.
+Review the CLI's full normal and build dependency tree before extending the allowlist.
 Keep desktop and GPU libraries out of that tree.
 
 Append `--json` to either command for one JSON object per check on stdout.
 Diagnostics go to stderr. Exit codes: `0` passed, `1` failed, `2` invalid arguments.
-An `unimplemented` entry identifies future coverage and does not count as a pass or failure.
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
-The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and no network access.
+The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and only loopback networking.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
+
+## Replay shared settings
+
+Use Linux or macOS with a pseudo-terminal, loopback and a temporary filesystem
+that supports atomic file exchange. Other platforms fail this part of `verify`.
+Remove `PUTIO_*`, `AUTHORIZATION`, `OAUTH_TOKEN` and `ACCESS_TOKEN` from the environment first.
+
+```sh
+cargo xtask scenario shared-state --seed 42 --json
+cargo xtask scenario shared-state --seed 42 --drop-persistence --json
+```
+
+The [scenario](crates/sync-testkit/src/scenario/mod.rs) starts two isolated profiles with the same seed.
+Each daemon validates a synthetic token against its own loopback fixture. A CLI edit must reach
+the TUI and survive a killed daemon. The second command should exit `1`: the disposable daemon
+acknowledges revision 2 but returns revision 1 after restart. `verify` requires both outcomes.
+
+The fixture probes range requests, TUS and transfers directly. The Sync clients only change settings.
+The optional [Go v2.1.4 replay](testing/legacy) needs a separate source archive and Go toolchain.

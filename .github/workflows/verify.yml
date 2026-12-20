@@ -20,9 +20,11 @@ jobs:
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
-          export CARGO_HOME="$(mktemp -d)"
+          CARGO_HOME="$(mktemp -d)"
+          export CARGO_HOME
           cargo fetch --locked
           tools="$(dirname "$(rustup which cargo)")"
-          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" \
+          sudo unshare --net bash -ec 'ip link set lo up; exec "$@"' bash \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
             env -i HOME="$(mktemp -d)" CARGO_HOME="$CARGO_HOME" PATH="$tools:/usr/bin:/bin" \
             bash -ec 'cargo xtask doctor && cargo xtask verify --json'

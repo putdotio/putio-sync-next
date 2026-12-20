@@ -1,6 +1,7 @@
 use std::env;
 use std::process::{Command, ExitCode, Stdio};
 
+mod scenario;
 mod sdk_package;
 
 fn cargo(args: &[&str]) -> Command {
@@ -51,8 +52,30 @@ fn cli_policy() -> bool {
 }
 
 fn cli_only(tree: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "sync-client",
+        "nix",
+        "autocfg",
+        "bitflags",
+        "cfg-if",
+        "cfg_aliases",
+        "libc",
+        "memoffset",
+        "serde",
+        "serde_core",
+        "serde_derive",
+        "serde_json",
+        "itoa",
+        "memchr",
+        "proc-macro2",
+        "quote",
+        "syn",
+        "unicode-ident",
+        "zmij",
+    ];
     let mut packages = tree.lines().map(|line| line.split_whitespace().next());
-    packages.next() == Some(Some("putio-sync")) && packages.next().is_none()
+    packages.next() == Some(Some("putio-sync"))
+        && packages.all(|name| name.is_some_and(|name| ALLOWED.contains(&name)))
 }
 
 fn run(args: &[&str]) -> bool {
@@ -78,13 +101,18 @@ fn main() -> ExitCode {
         }
     };
     let verify = match args.first().map(String::as_str) {
+        Some("scenario") => return scenario::run(&args[1..]),
         Some(command @ ("doctor" | "verify"))
             if args.len() == 1 || (args.len() == 2 && args[1] == "--json") =>
         {
             command == "verify"
         }
         _ => {
-            report("usage", "failed", "cargo xtask <doctor|verify> [--json]");
+            report(
+                "usage",
+                "failed",
+                "cargo xtask <doctor|verify|scenario NAME> [--json]",
+            );
             return ExitCode::from(2);
         }
     };
@@ -159,12 +187,18 @@ fn main() -> ExitCode {
             sdk_package::verify(),
             "Check the SDK archive, standalone dependencies and external public API test.",
         );
+        passed &= check(
+            "sync-scenario",
+            scenario::verify(),
+            "Run cargo xtask scenario shared-state --seed 42 on Linux or macOS with a PTY and loopback.",
+        );
+    } else if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        report(
+            "sync-scenario",
+            "unsupported",
+            "Local scenarios need Linux or macOS.",
+        );
     }
-    report(
-        "sync-scenario",
-        "unimplemented",
-        "Local API scenarios are tracked in #9.",
-    );
     if passed {
         ExitCode::SUCCESS
     } else {
@@ -213,6 +247,12 @@ mod tests {
     #[test]
     fn reject_unreviewed_cli_dependencies_and_empty_graphs() {
         assert!(cli_only("putio-sync v0.0.0 (/work/cli)\n"));
+        assert!(cli_only(
+            "putio-sync v0.0.0\nsync-client v0.0.0\nnix v0.31.4\n"
+        ));
+        assert!(!cli_only(
+            "putio-sync v0.0.0\nsync-client v0.0.0\nsync-desktop v0.0.0\n"
+        ));
         assert!(!cli_only("putio-sync v0.0.0\nwgpu v1.0.0\n"));
         assert!(!cli_only(""));
     }

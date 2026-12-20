@@ -2,3 +2,11 @@
 name = "sync-testkit"
 edition.workspace = true
 publish.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+crc32fast = "1"
+getrandom = "0.4"
+httparse = "1"
+nix = { version = "0.31", features = ["fs", "term", "process", "signal"] }
+serde_json = "1"
+tempfile = "3"
