@@ -30,6 +30,34 @@ If Cargo fails before xtask starts, check the linker and repeat locked setup.
 The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and only loopback networking.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
+## Verify sign-in offline
+
+Run `cargo test --frozen -p sync-daemon` on macOS or Linux. The
+[terminal test](crates/sync-daemon/src/service/auth/tests/terminal.rs) runs the CLI against a separate
+daemon test process. It uses a private socket, a temporary profile, loopback TLS and an in-memory vault.
+The [settings fixture](crates/sync-daemon/tests/first_launch.rs) keeps its fixed catalog and refuses sign-in.
+Neither test needs a login or an unlocked keychain.
+
+The normal daemon contacts the live API for sign-in and folder operations. Keep live checks separate.
+Use a dedicated test profile and one sign-in at a time. Never pipe real credentials into a fixture.
+
+- Start `sync-daemon PROFILE` with a private directory (mode `0700`).
+  Run `putio-sync --profile PROFILE login` in a terminal. Enter the code at [put.io](https://app.put.io/link).
+  After a restart, use `restore` to validate the saved credential from Keychain or Secret Service.
+  If a link expires or polling fails, start a fresh `login` after any rate limit.
+  A lost response can consume the code.
+- For headless use, pipe a single API token from a secret manager to `sync-daemon PROFILE --token-stdin`.
+  Close the input. Only that daemon process uses the token. Never pass it as an argument.
+  Malformed input stops startup before any request. Failed validation leaves the daemon signed out.
+  Check `status` before restarting with a credential. Respect any server wait.
+  After validation, `status` and `logout` work during the initial folder scan.
+  If the scan fails, folders stay paused. Run `folders` to retry after the server wait.
+- Use `folders` to list the root. `folders list ACCOUNT PARENT` opens a folder.
+  Follow `Next page` for more results. Preview and confirmation each verify the account, ancestry and selected trees.
+  Incomplete listings cannot authorize changes.
+- Use `logout` before switching accounts. It ends local access and clears the saved credential for this profile.
+  If removal fails, unlock the vault and repeat `logout`. Remote revocation is separate.
+
 ## Replay shared settings
 
 Use Linux or macOS with a pseudo-terminal, loopback and a temporary filesystem

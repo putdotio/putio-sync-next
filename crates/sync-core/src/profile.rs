@@ -1,4 +1,4 @@
-use crate::folders::{self, Accounts, Bindings, Catalog, Preview, Settings, Status};
+use crate::folders::{self, Accounts, Bindings, Catalog, FileId, Preview, Settings, Status};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -243,6 +243,41 @@ impl Profile {
         self.revision = revision;
         self.proposals.clear();
         Ok(())
+    }
+
+    pub fn discard_previews(&mut self) {
+        self.proposals.clear();
+    }
+
+    pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
+        let mut accounts = parse(config.unwrap_or(&self.active))?.2;
+        let settings = accounts.remove(&account).unwrap_or_default();
+        if config.is_some() {
+            let mut active = parse(&self.active)?.2;
+            let previous = active.remove(&account).unwrap_or_default();
+            if active != accounts {
+                return Err(io::Error::other(
+                    "Change folders only for the signed-in account.",
+                ));
+            }
+            return Ok(folders::ReviewPlan::remote_trees(&previous, &settings));
+        }
+        Ok(settings
+            .pairs
+            .values()
+            .map(|pair| FileId::new(pair.remote))
+            .collect())
+    }
+
+    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
+        let proposal = self
+            .proposals
+            .iter()
+            .find(|p| p.token == token)
+            .ok_or_else(|| {
+                io::Error::other("Preview expired. Review the current folders again.")
+            })?;
+        self.remote_roots(account, Some(&proposal.text))
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {

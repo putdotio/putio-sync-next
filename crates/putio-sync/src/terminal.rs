@@ -41,6 +41,12 @@ fn render(snapshot: Snapshot) -> String {
     if let Some(warning) = snapshot.warning {
         text.push_str(&format!("\n{warning}"));
     }
+    if let Some(account) = snapshot.account {
+        text.push_str(&format!("\nSigned in as account {account}."));
+        if snapshot.folders.is_none() {
+            text.push_str("\nFolders paused. Run folders to verify the remote paths.");
+        }
+    }
     if let Some(view) = snapshot.folders
         && (!view.pairs.is_empty() || !view.choices.is_empty() || view.preview.is_some())
     {
@@ -58,6 +64,16 @@ fn render(snapshot: Snapshot) -> String {
             text.push_str("\nRemote folders:");
             for (id, path) in view.choices {
                 text.push_str(&format!("\n  {id}  {path:?}"));
+            }
+            text.push_str(&format!(
+                "\nOpen a folder: folders list {} ID",
+                view.account
+            ));
+            if let Some((parent, after)) = view.next {
+                text.push_str(&format!(
+                    "\nNext page: folders list {} {parent} {after}",
+                    view.account
+                ));
             }
             text.push_str(&format!(
                 "\nEdit a copy of config.toml. Example:\n[folders.{}.pairs.films]\nlocal = '/absolute/folder'\nremote = 1\nmode = 'download'\nexclude = ['*.tmp', '**/cache/**']\nReview with: folders preview {} {} FILE",
@@ -109,16 +125,10 @@ fn watch(profile: &Path) -> io::Result<()> {
         }
     });
     let mut previous = String::new();
-    let mut choices = false;
     let mut message = String::new();
     let mut proposal: Option<(Snapshot, String)> = None;
     loop {
-        let query = if choices {
-            Command::Folders
-        } else {
-            Command::Snapshot
-        };
-        let current = match call(profile, query) {
+        let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
                 if let Some((baseline, preview)) = &proposal
                     && baseline == &snapshot
@@ -129,7 +139,6 @@ fn watch(profile: &Path) -> io::Result<()> {
                     format!("{}{message}", render(snapshot))
                 }
             }
-            Err(err) if choices => format!("{err}"),
             Err(_) => {
                 proposal = None;
                 "Disconnected. Reconnecting…".to_owned()
@@ -142,20 +151,17 @@ fn watch(profile: &Path) -> io::Result<()> {
         }
         match input.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
-                choices = line.trim() == "folders";
                 message.clear();
                 proposal = None;
-                if !choices && line.trim() != "status" {
+                if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
                         Ok(mut snapshot) => {
                             let text = render(snapshot.clone());
-                            if snapshot
-                                .folders
-                                .as_mut()
-                                .and_then(|f| f.preview.take())
-                                .is_some()
-                            {
+                            if let Some(folders) = snapshot.folders.as_mut() {
+                                folders.preview = None;
+                                folders.choices.clear();
+                                folders.next = None;
                                 proposal = Some((snapshot, text));
                             }
                         }
@@ -173,7 +179,7 @@ fn watch(profile: &Path) -> io::Result<()> {
 fn folder_command(args: &[String]) -> io::Result<Command> {
     let usage = || {
         io::Error::other(
-            "Use folders [preview ACCOUNT REVISION FILE | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
+            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
         )
     };
     let [cmd, rest @ ..] = args else {
@@ -185,6 +191,13 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
     let number = |arg: &str| arg.parse().map_err(|_| usage());
     match rest {
         [] => Ok(Command::Folders),
+        [op, account, parent, rest @ ..] if op == "list" && rest.len() <= 1 => {
+            Ok(Command::Browse {
+                account: number(account)?,
+                parent: number(parent)?,
+                after: rest.first().map(|value| number(value)).transpose()?,
+            })
+        }
         [op, account, revision, file] if op == "preview" => {
             let mut config = String::new();
             std::fs::File::open(file)?
@@ -211,9 +224,37 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
     }
 }
 
+fn login(profile: &Path) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        return Err(io::Error::other("Open a terminal to display a link code."));
+    }
+    let link = call(profile, Command::Login)?
+        .link
+        .ok_or_else(|| io::Error::other("Missing link code."))?;
+    println!("Enter {} at https://app.put.io/link", link.code);
+    io::stdout().flush()?;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_secs(2));
+        let result = call(
+            profile,
+            Command::Check {
+                ticket: link.ticket.clone(),
+            },
+        )?;
+        if result.account.is_some() {
+            println!("{}", render(result));
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("Link expired. Run login again."))
+}
+
 pub fn run() -> io::Result<()> {
-    let usage =
-        || io::Error::other("Use --profile DIR status | tui | folders | set-limit KIB REVISION");
+    let usage = || {
+        io::Error::other(
+            "Use --profile DIR login | restore | logout | status | tui | folders | set-limit KIB REVISION",
+        )
+    };
     let args: Vec<_> = env::args().skip(1).collect();
     let [flag, directory, rest @ ..] = args.as_slice() else {
         return Err(usage());
@@ -224,6 +265,13 @@ pub fn run() -> io::Result<()> {
     let profile = Path::new(directory);
     let command = match rest {
         [cmd] if cmd == "tui" => return watch(profile),
+        [cmd] if cmd == "login" => return login(profile),
+        [cmd] if cmd == "restore" => Command::Restore,
+        [cmd] if cmd == "logout" => {
+            call(profile, Command::Logout)?;
+            println!("Signed out. Folder pairs are paused.");
+            return Ok(());
+        }
         [cmd] if cmd == "status" => Command::Snapshot,
         [cmd, ..] if cmd == "folders" => folder_command(rest)?,
         [cmd, kib, revision] if cmd == "set-limit" => Command::SetLimit {

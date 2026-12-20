@@ -3,6 +3,7 @@
 Supply an async `Transport` that sends one HTTPS request at a time. Enforce deadlines
 and response size limits. Disable automatic retries, redirects, logging and ambient authentication.
 Use a single `Client` per account so operations share the server's retry deadline.
+Record `Response::rate_limit` when headers arrive. Honor that deadline even if the body read fails.
 
 ```rust
 use putio_sdk::{AccessToken, Client, File, FileId, Result, Transport};

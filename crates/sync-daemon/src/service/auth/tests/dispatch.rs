@@ -1,0 +1,369 @@
+use super::*;
+use crate::service::auth::Owner;
+use std::fs;
+use sync_client::{Command, Snapshot};
+use sync_core::profile::Profile;
+
+fn owner(api: &Server, vault: &Memory) -> Owner {
+    Owner::new(api.auth(vault))
+}
+
+fn preview(revision: u64, config: &str) -> Command {
+    Command::Preview {
+        account: 7,
+        revision,
+        config: config.into(),
+    }
+}
+
+fn confirmation(snapshot: Snapshot) -> Command {
+    Command::Apply {
+        token: snapshot.folders.unwrap().preview.unwrap().token,
+    }
+}
+
+pub(super) fn scan() -> [Reply; 6] {
+    [
+        ok(VALIDATE, USER),
+        films(0),
+        root(),
+        first_page(),
+        last_page(),
+        ok(VALIDATE, USER),
+    ]
+}
+
+#[test]
+fn switching_accounts_invalidates_previews_and_only_restores_matching_pairs() {
+    run(async {
+        let api = Server::new(
+            [ok(VALIDATE, USER)]
+                .into_iter()
+                .chain(scan())
+                .chain(scan())
+                .chain(scan())
+                .chain([
+                    ok(VALIDATE, OTHER),
+                    ok(VALIDATE, USER),
+                    ok(VALIDATE, USER),
+                    films(0),
+                    root(),
+                    ok(VALIDATE, USER),
+                    ok(VALIDATE, USER),
+                    reply(FILMS, 401, TOKEN),
+                ]),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let profile = base.join("profile");
+        let path = profile.as_path();
+        let local = base.join("Films");
+        fs::create_dir(path).unwrap();
+        fs::create_dir(&local).unwrap();
+        let initial = "download_limit_kib = 1\n";
+        let config = format!(
+            "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 1\nmode = 'download'\n"
+        );
+        let settings = path.join("config.toml");
+        fs::write(&settings, initial).unwrap();
+        let mut profile = Profile::open(path).unwrap();
+        let vault = Memory::default();
+        vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+        let mut user = owner(&api, &vault);
+        user.dispatch(&mut profile, path, Command::Restore)
+            .await
+            .unwrap();
+        let apply = confirmation(
+            user.dispatch(&mut profile, path, preview(1, &config))
+                .await
+                .unwrap(),
+        );
+        let saved = user.dispatch(&mut profile, path, apply).await.unwrap();
+        assert_eq!(saved.folders.unwrap().pairs.len(), 1);
+        let stale = confirmation(
+            user.dispatch(&mut profile, path, preview(2, &config))
+                .await
+                .unwrap(),
+        );
+        let logged_out = user
+            .dispatch(&mut profile, path, Command::Logout)
+            .await
+            .unwrap();
+        assert!(logged_out.folders.is_none());
+        assert!(
+            user.dispatch(&mut profile, path, Command::Folders)
+                .await
+                .is_err()
+        );
+        vault.saved.replace(Some(format!("8:52:{TOKEN}")));
+        let mut other = owner(&api, &vault);
+        let next = other
+            .dispatch(&mut profile, path, Command::Restore)
+            .await
+            .unwrap();
+        assert_eq!(next.account, Some(8));
+        assert!(next.folders.unwrap().pairs.is_empty());
+        assert!(
+            other
+                .dispatch(&mut profile, path, preview(2, &config))
+                .await
+                .is_err()
+        );
+        other
+            .dispatch(&mut profile, path, Command::Logout)
+            .await
+            .unwrap();
+        vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+        let mut again = owner(&api, &vault);
+        let restored = again
+            .dispatch(&mut profile, path, Command::Restore)
+            .await
+            .unwrap();
+        let pairs = restored.folders.unwrap().pairs;
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].local, local);
+        assert!(pairs[0].unavailable.is_none());
+        assert!(again.dispatch(&mut profile, path, stale).await.is_err());
+        assert!(
+            again
+                .dispatch(&mut profile, path, Command::Folders)
+                .await
+                .is_err()
+        );
+        let snapshot = again
+            .dispatch(&mut profile, path, Command::Snapshot)
+            .await
+            .unwrap();
+        assert!(snapshot.folders.is_none());
+        assert_eq!(snapshot.account, None);
+        assert_eq!(snapshot.revision, 2);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), config);
+        assert!(
+            !fs::read_to_string(path.join("sync.db"))
+                .unwrap()
+                .contains(TOKEN)
+        );
+        api.done();
+    });
+}
+
+#[test]
+fn incomplete_or_moved_ancestry_cannot_confirm_a_preview() {
+    run(async {
+        for last in [
+            vec![films(9), reply("GET /v2/files/9", 404, "")],
+            vec![films(0), root(), first_page(), reply(MORE, 503, "")],
+            vec![
+                films(0),
+                root(),
+                first_page(),
+                last_page(),
+                ok(VALIDATE, OTHER),
+            ],
+            vec![
+                films(0),
+                ok(
+                    ROOT,
+                    &json!({"status":"OK","parent":null,"cursor":null,
+                    "files":[file(1,0,"Moved",true)]})
+                    .to_string(),
+                ),
+            ],
+        ] {
+            let api = Server::new(
+                [ok(VALIDATE, USER)]
+                    .into_iter()
+                    .chain(scan())
+                    .chain([ok(VALIDATE, USER)])
+                    .chain(last),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let path = base.join("profile");
+            let local = base.join("Films");
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(&local).unwrap();
+            let initial = "download_limit_kib = 1\n";
+            let config = format!(
+                "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 1\nmode = 'download'\n"
+            );
+            let settings = path.join("config.toml");
+            fs::write(&settings, initial).unwrap();
+            let mut profile = Profile::open(&path).unwrap();
+            let mut user = Owner::new(headless(&api).await);
+            let apply = confirmation(
+                user.dispatch(&mut profile, &path, preview(1, &config))
+                    .await
+                    .unwrap(),
+            );
+            assert!(user.dispatch(&mut profile, &path, apply).await.is_err());
+            assert_eq!(profile.current().unwrap(), (1, 1));
+            assert_eq!(fs::read_to_string(&settings).unwrap(), initial);
+            assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
+            api.done();
+        }
+    });
+}
+
+#[test]
+fn throttled_scan_discards_stale_evidence_until_the_deadline() {
+    run(async {
+        for logout in [false, true] {
+            let tail = if logout {
+                vec![ok(VALIDATE, USER)]
+            } else {
+                vec![ok(VALIDATE, USER), root(), ok(VALIDATE, USER)]
+            };
+            let api = Server::new(
+                [ok(VALIDATE, USER)]
+                    .into_iter()
+                    .chain(scan())
+                    .chain([ok(VALIDATE, USER), limited(ROOT, 429)])
+                    .chain(tail),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let path = base.join("profile");
+            let local = base.join("Films");
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(&local).unwrap();
+            let initial = "download_limit_kib = 1\n";
+            fs::write(path.join("config.toml"), initial).unwrap();
+            let config = format!(
+                "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 1\nmode = 'download'\n"
+            );
+            let mut profile = Profile::open(&path).unwrap();
+            let vault = Memory::default();
+            let mut auth = api.auth(&vault);
+            auth.authenticate(read_token(TOKEN.as_bytes()).unwrap(), None)
+                .await
+                .unwrap();
+            let mut owner = Owner::new(auth);
+            let stale = confirmation(
+                owner
+                    .dispatch(&mut profile, &path, preview(1, &config))
+                    .await
+                    .unwrap(),
+            );
+            assert!(
+                owner
+                    .dispatch(&mut profile, &path, Command::Folders)
+                    .await
+                    .is_err()
+            );
+            let paused = owner
+                .dispatch(&mut profile, &path, Command::Snapshot)
+                .await
+                .unwrap();
+            assert_eq!(paused.account, Some(7));
+            assert!(paused.folders.is_none());
+            assert!(paused.warning.unwrap().contains("Rate limited"));
+            assert!(
+                owner
+                    .dispatch(&mut profile, &path, stale)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Preview expired")
+            );
+            api.transport.advance(Duration::from_secs(599));
+            for command in [
+                Command::Folders,
+                preview(1, &config),
+                Command::Browse {
+                    account: 7,
+                    parent: 1,
+                    after: None,
+                },
+            ] {
+                assert!(
+                    owner
+                        .dispatch(&mut profile, &path, command)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Rate limited")
+                );
+            }
+            let retry = if logout {
+                owner
+                    .dispatch(&mut profile, &path, Command::Logout)
+                    .await
+                    .unwrap();
+                vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+                for command in [Command::Login, Command::Restore] {
+                    assert!(
+                        owner
+                            .dispatch(&mut profile, &path, command)
+                            .await
+                            .unwrap_err()
+                            .to_string()
+                            .contains("Rate limited")
+                    );
+                }
+                Command::Restore
+            } else {
+                Command::Folders
+            };
+            api.transport.advance(Duration::from_secs(1));
+            let valid = owner.dispatch(&mut profile, &path, retry).await.unwrap();
+            assert_eq!(valid.account, Some(7));
+            assert!(valid.folders.is_some() && valid.warning.is_none());
+            assert_eq!(profile.current().unwrap(), (1, 1));
+            assert!(fs::read_dir(local).unwrap().next().is_none());
+            api.done();
+        }
+    });
+}
+
+#[test]
+fn a_large_directory_crosses_ipc_in_bounded_pages() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path.join("config.toml"), "download_limit_kib = 1\n").unwrap();
+    let mut profile = Profile::open(path).unwrap();
+    let items = (1..=600)
+        .map(|id| file(id, 0, &format!("{}-{id}", "a".repeat(3600)), true))
+        .collect::<Vec<_>>();
+    let body = json!({"status":"OK","cursor":null,"parent":null,"files":items}).to_string();
+    assert!(body.len() > 2 * 1024 * 1024);
+    let listings = (0..10).flat_map(|_| [ok(VALIDATE, USER), ok(ROOT, &body), ok(VALIDATE, USER)]);
+    let api = Server::new([ok(VALIDATE, USER)].into_iter().chain(listings));
+    let listener = UnixListener::bind(path.join(sync_client::SOCKET)).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut user = Owner::new(runtime.block_on(headless(&api)));
+    let mut ids = Vec::new();
+    let mut cmd = Command::Folders;
+    loop {
+        let page = thread::scope(|scope| {
+            let client = scope.spawn(|| sync_client::call(path, cmd));
+            let (stream, _) = listener.accept().unwrap();
+            sync_client::respond(stream, |command| {
+                runtime
+                    .block_on(user.dispatch(&mut profile, path, command))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            client.join().unwrap().unwrap().folders.unwrap()
+        });
+        assert!(page.choices.len() <= 64);
+        ids.extend(page.choices.into_iter().map(|(id, _)| id));
+        let Some((parent, after)) = page.next else {
+            break;
+        };
+        cmd = Command::Browse {
+            account: page.account,
+            parent,
+            after: Some(after),
+        };
+    }
+    assert_eq!(ids, (0..=600).collect::<Vec<_>>());
+    api.done();
+}

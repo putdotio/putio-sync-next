@@ -24,7 +24,7 @@ pub(super) struct Node {
 }
 
 impl Catalog {
-    /// Construct from one authenticated account's complete listing, parents first.
+    /// Construct from verified paths and complete listings for the requested roots, parents first.
     pub fn new(account: u64, entries: impl IntoIterator<Item = Entry>) -> io::Result<Self> {
         let invalid = || io::Error::other("Refresh the account and complete folder listing.");
         if account == 0 {
@@ -78,6 +78,26 @@ impl Catalog {
             .iter()
             .filter(|(_, n)| n.directory)
             .map(|(&id, n)| (id, n.path.as_path()))
+    }
+
+    pub fn choices(
+        &self,
+        parent: u64,
+        after: Option<u64>,
+    ) -> io::Result<impl Iterator<Item = (u64, &std::path::Path)>> {
+        self.directory(parent)?;
+        let visible = move |id, node: &Node| {
+            node.directory && (id == parent || node.ancestors.last() == Some(&parent))
+        };
+        if let Some(id) = after
+            && !visible(id, self.directory(id)?)
+        {
+            return Err(io::Error::other("Folder page changed. List folders again."));
+        }
+        Ok(self.entries.iter().filter_map(move |(&id, node)| {
+            (after.is_none_or(|last| id > last) && visible(id, node))
+                .then_some((id, node.path.as_path()))
+        }))
     }
 
     pub(super) fn overlaps(&self, a: u64, b: u64) -> bool {

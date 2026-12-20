@@ -9,17 +9,28 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SOCKET: &str = "owner.sock";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
+    Login,
+    Check {
+        ticket: String,
+    },
+    Restore,
+    Logout,
     SetLimit {
         revision: u64,
         kib: u32,
     },
     Folders,
+    Browse {
+        account: u64,
+        parent: u64,
+        after: Option<u64>,
+    },
     Preview {
         account: u64,
         revision: u64,
@@ -36,8 +47,22 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeviceLink {
+    pub ticket: String,
+    pub code: String,
+}
+
+impl std::fmt::Debug for DeviceLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceLink [redacted]")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Snapshot {
+    pub account: Option<u64>,
+    pub link: Option<DeviceLink>,
     pub revision: u64,
     pub download_limit_kib: u32,
     pub warning: Option<String>,
@@ -48,6 +73,7 @@ pub struct Snapshot {
 pub struct Folders {
     pub account: u64,
     pub choices: Vec<(u64, PathBuf)>,
+    pub next: Option<(u64, u64)>,
     pub exclude: Vec<String>,
     pub pairs: Vec<Pair>,
     pub preview: Option<Preview>,
@@ -141,6 +167,7 @@ pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
     let mut stream = UnixStream::connect(profile.join(SOCKET))?;
     check_peer(&stream)?;
     send(&mut stream, command)?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     receive::<Reply>(&stream)?.map_err(io::Error::other)
 }
 

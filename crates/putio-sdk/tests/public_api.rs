@@ -124,6 +124,22 @@ fn failures_keep_causes_without_echoing_private_data() {
 }
 
 #[test]
+fn retry_deadline_is_available_before_the_body_arrives() {
+    let now = UNIX_EPOCH + Duration::from_secs(100);
+    let mut response = Response {
+        status: 503,
+        headers: vec![("Retry-After".into(), "600".into())],
+        body: Vec::new(),
+    };
+    assert_eq!(
+        response.rate_limit(now).unwrap().retry_at,
+        now + Duration::from_secs(600)
+    );
+    response.headers.clear();
+    assert!(response.rate_limit(now).is_none());
+}
+
+#[test]
 fn retry_deadlines_block_requests_until_the_later_header() {
     for (retry, reset, deadline) in [
         ("3", "110", 110),
