@@ -1,0 +1,185 @@
+use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, openat, statat};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+
+pub(super) const MARKER: &str = ".putio-sync-root";
+const SAFE: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+fn identity(file: &File) -> io::Result<Identity> {
+    let meta = file.metadata()?;
+    Ok(Identity {
+        device: meta.dev(),
+        inode: meta.ino(),
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Root {
+    id: Identity,
+    parents: Vec<Identity>,
+    pub marker: Option<String>,
+}
+
+fn child(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    Ok(openat(
+        dir,
+        name,
+        SAFE | OFlags::DIRECTORY | OFlags::RDONLY,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
+    let mut dir = File::open("/")?;
+    let mut parents = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => {
+                parents.push(identity(&dir)?);
+                dir = child(&dir, name)?;
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "Choose an absolute folder without aliases.",
+                ));
+            }
+        }
+    }
+    Ok((dir, parents))
+}
+
+fn marker(dir: &File) -> io::Result<Option<String>> {
+    let fd = match openat(dir, MARKER, SAFE | OFlags::RDONLY, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        other => other?,
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    let mut text = String::new();
+    if meta.is_file() && meta.nlink() == 1 {
+        file.take(33).read_to_string(&mut text)?;
+    }
+    if text.len() != 32 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(io::Error::other("Check the folder marker."));
+    }
+    Ok(Some(text))
+}
+
+impl Root {
+    pub fn inspect(path: &Path, profile: &Path) -> io::Result<(Self, File)> {
+        let (dir, parents) = open(path).map_err(|e| {
+            io::Error::other(format!(
+                "Reconnect the original folder without symlinks ({e})."
+            ))
+        })?;
+        let id = identity(&dir)?;
+        let (owner, ancestors) = open(&profile.canonicalize()?)?;
+        let owner = identity(&owner)?;
+        if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
+            return Err(io::Error::other(
+                "Choose a folder separate from the Sync profile.",
+            ));
+        }
+        if dir.metadata()?.permissions().readonly()
+            || accessat(
+                &dir,
+                ".",
+                Access::WRITE_OK | Access::EXEC_OK,
+                AtFlags::empty(),
+            )
+            .is_err()
+        {
+            return Err(io::Error::other("Restore write access to the folder."));
+        }
+        Ok((
+            Self {
+                id,
+                parents,
+                marker: marker(&dir)?,
+            },
+            dir,
+        ))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.id == other.id
+            || self.parents.contains(&other.id)
+            || other.parents.contains(&self.id)
+            || (self.marker.is_some() && self.marker == other.marker)
+    }
+
+    pub fn check(&self, current: &Self) -> io::Result<()> {
+        if self.id != current.id || self.marker.is_none() || self.marker != current.marker {
+            return Err(io::Error::other(
+                "Restore the original drive, folder and marker.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn mark(&mut self, dir: File) -> io::Result<()> {
+        if self.marker.is_none() {
+            let value = super::nonce()?;
+            let mut file = File::from(openat(
+                &dir,
+                MARKER,
+                SAFE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            file.write_all(value.as_bytes())?;
+            file.sync_all()?;
+            dir.sync_all()?;
+            self.marker = Some(value);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn walk(
+    dir: &File,
+    prefix: &Path,
+    visit: &mut impl FnMut(&Path, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    if prefix.components().count() >= 64 {
+        return Err(io::Error::other("Folder preview exceeds 64 levels."));
+    }
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().map_err(io::Error::other)?;
+        if matches!(name, "." | "..") || (prefix.as_os_str().is_empty() && name == MARKER) {
+            continue;
+        }
+        let path = prefix.join(name);
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                visit(&path, true)?;
+                let sub = child(dir, name.as_ref())?;
+                if identity(&sub)?.device != identity(dir)?.device {
+                    return Err(io::Error::other("Select nested volumes separately."));
+                }
+                walk(&sub, &path, visit)?;
+            }
+            FileType::RegularFile => visit(&path, false)?,
+            _ => {
+                return Err(io::Error::other(
+                    "Preview cannot follow links or special files.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}

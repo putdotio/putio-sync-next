@@ -13,3 +13,6 @@ unexpected_cfgs = { level = "deny", check-cfg = ['cfg(drop_persistence)'] }
 sync-client = { path = "../sync-client" }
 sync-core = { path = "../sync-core" }
 sync-testkit = { path = "../sync-testkit", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+tempfile = "3"

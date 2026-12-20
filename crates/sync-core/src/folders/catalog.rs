@@ -1,0 +1,91 @@
+pub use putio_sdk::FileId;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+
+pub struct Entry {
+    pub id: FileId,
+    pub parent: FileId,
+    pub name: String,
+    pub directory: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Catalog {
+    pub(super) account: u64,
+    pub(super) entries: BTreeMap<u64, Node>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Node {
+    pub ancestors: Vec<u64>,
+    pub path: PathBuf,
+    pub directory: bool,
+}
+
+impl Catalog {
+    /// Construct from one authenticated account's complete listing, parents first.
+    pub fn new(account: u64, entries: impl IntoIterator<Item = Entry>) -> io::Result<Self> {
+        let invalid = || io::Error::other("Refresh the account and complete folder listing.");
+        if account == 0 {
+            return Err(invalid());
+        }
+        let mut catalog = Self {
+            account,
+            entries: BTreeMap::new(),
+        };
+        catalog.entries.insert(
+            FileId::ROOT.get(),
+            Node {
+                ancestors: vec![],
+                path: PathBuf::from("/"),
+                directory: true,
+            },
+        );
+        for entry in entries {
+            let id = entry.id.get();
+            let parent = entry.parent.get();
+            let node = catalog.directory(parent)?;
+            if matches!(entry.name.as_str(), "" | "." | "..")
+                || entry.name.contains('/')
+                || entry.name.chars().any(char::is_control)
+                || node.ancestors.len() >= 64
+                || catalog.entries.contains_key(&id)
+            {
+                return Err(invalid());
+            }
+            let mut ancestors = node.ancestors.clone();
+            ancestors.push(parent);
+            let path = node.path.join(entry.name);
+            catalog.entries.insert(
+                id,
+                Node {
+                    ancestors,
+                    path,
+                    directory: entry.directory,
+                },
+            );
+        }
+        Ok(catalog)
+    }
+
+    pub fn account(&self) -> u64 {
+        self.account
+    }
+
+    pub fn directories(&self) -> impl Iterator<Item = (u64, &std::path::Path)> {
+        self.entries
+            .iter()
+            .filter(|(_, n)| n.directory)
+            .map(|(&id, n)| (id, n.path.as_path()))
+    }
+
+    pub(super) fn directory(&self, id: u64) -> io::Result<&Node> {
+        self.entries
+            .get(&id)
+            .filter(|n| n.directory)
+            .ok_or_else(|| {
+                io::Error::other(format!("Select an available remote folder (ID {id})."))
+            })
+    }
+}

@@ -1,4 +1,6 @@
+use crate::folders::{self, Accounts, Bindings, Catalog, Preview, Settings, Status};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -12,6 +14,7 @@ const STALE: &str = "Config changed. Read status and retry.";
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
 const MAX_CONFIG: u64 = 64 * 1024;
+const MAX_DB: u64 = 4 * 1024 * 1024;
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
@@ -37,12 +40,15 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
     file.sync_all()
 }
 
-fn parse(text: &str) -> io::Result<(u32, Range<usize>)> {
+fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
+    if text.len() > MAX_CONFIG as usize {
+        return Err(io::Error::other("Reduce config.toml to 64 KiB."));
+    }
     let doc =
         Document::parse(text).map_err(|_| io::Error::other("Fix TOML syntax in config.toml."))?;
-    if doc.len() != 1 {
+    if doc.iter().any(|(key, _)| !matches!(key, LIMIT | "folders")) {
         return Err(io::Error::other(
-            "Keep only download_limit_kib in config.toml.",
+            "Keep only download_limit_kib and folders in config.toml.",
         ));
     }
     let invalid = || io::Error::other(INVALID);
@@ -54,6 +60,7 @@ fn parse(text: &str) -> io::Result<(u32, Range<usize>)> {
     Ok((
         u32::try_from(kib).map_err(|_| invalid())?,
         field.span().ok_or_else(invalid)?,
+        folders::accounts(doc.as_table())?,
     ))
 }
 
@@ -62,6 +69,23 @@ pub struct Profile {
     _lock: File,
     active: String,
     revision: u64,
+    bindings: Bindings,
+    proposals: std::collections::VecDeque<Proposal>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    active: String,
+    bindings: Bindings,
+    prepared: Option<(String, Bindings)>,
+}
+
+pub struct Proposal {
+    pub token: String,
+    pub preview: Preview,
+    revision: u64,
+    text: String,
+    observed: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,18 +110,30 @@ impl Profile {
             }
             std::fs::TryLockError::Error(error) => error,
         })?;
-        let (revision, active) = match read(&root.join("sync.db"), MAX_CONFIG + 32) {
+        let (revision, active, bindings, prepared) = match read(&root.join("sync.db"), MAX_DB) {
             Ok(record) => {
                 let (revision, active) = record
                     .split_once('\n')
                     .ok_or_else(|| io::Error::other("Invalid checkpoint."))?;
-                parse(active)?;
+                let checkpoint = match active.strip_prefix('\0') {
+                    Some(json) => serde_json::from_str::<Checkpoint>(json)?,
+                    None => Checkpoint {
+                        active: active.to_owned(),
+                        bindings: Bindings::default(),
+                        prepared: None,
+                    },
+                };
+                checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
                 (
                     revision.parse().map_err(io::Error::other)?,
-                    active.to_owned(),
+                    checkpoint.active,
+                    checkpoint.bindings,
+                    checkpoint.prepared,
                 )
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (0, String::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (0, String::new(), Bindings::default(), None)
+            }
             Err(error) => return Err(error),
         };
         let mut profile = Self {
@@ -105,6 +141,8 @@ impl Profile {
             _lock: lock,
             active,
             revision,
+            bindings,
+            proposals: Default::default(),
         };
         let pending = root.join("config.pending");
         if pending.try_exists()? {
@@ -113,6 +151,13 @@ impl Profile {
                 return Err(io::Error::other(CONFLICT));
             }
             fs::remove_file(pending)?;
+        }
+        if let Some((text, bindings)) = prepared {
+            if profile.config()? == text {
+                profile.commit(text, bindings)?;
+            } else {
+                profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
+            }
         }
         if profile.revision == 0 {
             profile.refresh()?;
@@ -136,28 +181,177 @@ impl Profile {
         if self.revision != 0 && text == self.active {
             return Ok(());
         }
-        parse(&text)?;
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("Revision exhausted."))?;
+        let accounts = parse(&text)?.2;
+        let previous = if self.revision == 0 {
+            Accounts::new()
+        } else {
+            parse(&self.active)?.2
+        };
+        if accounts != previous {
+            return Err(io::Error::other(
+                "Review folder changes with folders preview before applying.",
+            ));
+        }
+        self.commit(text, self.bindings.clone())
+    }
+
+    fn persist(
+        &self,
+        revision: u64,
+        text: &str,
+        bindings: &Bindings,
+        prepared: Option<(String, Bindings)>,
+    ) -> io::Result<()> {
+        let mut record = format!("{revision}\n");
+        if bindings == &Bindings::default() && prepared.is_none() {
+            record.push_str(text);
+        } else {
+            record.push('\0');
+            record.push_str(&serde_json::to_string(&Checkpoint {
+                active: text.to_owned(),
+                bindings: bindings.clone(),
+                prepared,
+            })?);
+        }
+        if record.len() > MAX_DB as usize {
+            return Err(io::Error::other(
+                "Reduce the number or depth of folder pairs.",
+            ));
+        }
         let temp = self.root.join("sync.db.new");
         if temp.try_exists()? {
             fs::remove_file(&temp)?;
         }
-        write_new(&temp, &format!("{revision}\n{text}"))?;
+        write_new(&temp, &record)?;
         fs::rename(&temp, self.root.join("sync.db"))?;
         File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Revision exhausted."))?;
+        bindings.check(&parse(&text)?.2)?;
+        self.persist(revision, &text, &bindings, None)?;
+        self.bindings = bindings;
         self.active = text;
         self.revision = revision;
+        self.proposals.clear();
         Ok(())
+    }
+
+    pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
+        let settings = parse(&self.active)?
+            .2
+            .remove(&catalog.account())
+            .unwrap_or_default();
+        let statuses = self.bindings.status(&self.root, catalog, &settings);
+        Ok((settings, statuses))
+    }
+
+    pub fn pause(
+        &mut self,
+        catalog: &Catalog,
+        revision: u64,
+        name: &str,
+        paused: bool,
+    ) -> io::Result<()> {
+        self.refresh()?;
+        if revision != self.revision {
+            return Err(io::Error::other(STALE));
+        }
+        let status = self
+            .folders(catalog)?
+            .1
+            .into_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
+        if !paused && let Some(reason) = status.unavailable {
+            return Err(io::Error::other(reason));
+        }
+        if paused == status.paused {
+            return Ok(());
+        }
+        let mut bindings = self.bindings.clone();
+        bindings.pause(catalog.account(), name, paused)?;
+        self.commit(self.active.clone(), bindings)
+    }
+
+    fn inspect(&self, catalog: &Catalog, text: &str) -> io::Result<Preview> {
+        let (limit, _, accounts) = parse(&self.active)?;
+        let (next, _, proposed) = parse(text)?;
+        if next != limit {
+            return Err(io::Error::other(
+                "Edit the global download limit separately.",
+            ));
+        }
+        Preview::inspect(&self.root, catalog, accounts, proposed, &self.bindings)
+    }
+
+    pub fn preview(
+        &mut self,
+        catalog: &Catalog,
+        revision: u64,
+        text: String,
+    ) -> io::Result<&Proposal> {
+        let observed = self.config()?;
+        if revision != self.revision || (observed != self.active && observed != text) {
+            return Err(io::Error::other(STALE));
+        }
+        let preview = self.inspect(catalog, &text)?;
+        if self.proposals.len() == 8 {
+            self.proposals.pop_front();
+        }
+        self.proposals.push_back(Proposal {
+            token: folders::nonce()?,
+            preview,
+            revision,
+            text,
+            observed,
+        });
+        self.proposals.back().ok_or_else(|| io::Error::other(STALE))
+    }
+
+    pub fn apply(
+        &mut self,
+        catalog: &Catalog,
+        token: &str,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let stale = || io::Error::other("Preview expired. Review the current folders again.");
+        let proposal = self
+            .proposals
+            .iter()
+            .position(|p| p.token == token)
+            .and_then(|index| self.proposals.remove(index))
+            .ok_or_else(stale)?;
+        if self.revision != proposal.revision
+            || self.config()? != proposal.observed
+            || self.root.join("config.pending").try_exists()?
+            || self.inspect(catalog, &proposal.text)? != proposal.preview
+        {
+            return Err(stale());
+        }
+        if proposal.text == self.active {
+            return Ok(());
+        }
+        let bindings = proposal.preview.bind(&self.root)?;
+        if proposal.observed == proposal.text {
+            if self.config()? != proposal.text {
+                return Err(stale());
+            }
+            return self.commit(proposal.text, bindings);
+        }
+        self.exchange(proposal.text, Some(bindings), observe)
     }
 
     pub fn set_limit(
         &mut self,
         revision: u64,
         kib: u32,
-        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         self.refresh()?;
         if revision != self.revision {
@@ -168,9 +362,23 @@ impl Profile {
         if next == self.active {
             return Ok(());
         }
+        self.exchange(next, None, observe)
+    }
+
+    fn exchange(
+        &mut self,
+        next: String,
+        bindings: Option<Bindings>,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
         parse(&next)?;
-        if next.len() > MAX_CONFIG as usize {
-            return Err(io::Error::other("Reduce config.toml to 64 KiB."));
+        if let Some(ids) = &bindings {
+            self.persist(
+                self.revision,
+                &self.active,
+                &self.bindings,
+                Some((next.clone(), ids.clone())),
+            )?;
         }
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");
@@ -188,11 +396,10 @@ impl Profile {
             return Err(io::Error::other(CONFLICT));
         }
         fs::remove_file(pending)?;
-        self.refresh()?;
-        if self.active != next {
+        if self.config()? != next {
             return Err(io::Error::other(STALE));
         }
-        Ok(())
+        self.commit(next, bindings.unwrap_or_else(|| self.bindings.clone()))
     }
 }
 

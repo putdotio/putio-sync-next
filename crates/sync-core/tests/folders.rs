@@ -1,0 +1,419 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use sync_core::folders::{Catalog, Entry, FileId, Mode};
+use sync_core::profile::{Profile, SavePhase};
+use tempfile::TempDir;
+
+const BASE: &str = "# Preserve this line\ndownload_limit_kib = 100\n";
+const MARKER: &str = ".putio-sync-root";
+
+fn entry(id: u64, parent: u64, name: &str, directory: bool) -> Entry {
+    Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory,
+    }
+}
+
+fn catalog(account: u64) -> io::Result<Catalog> {
+    Catalog::new(
+        account,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(3, 1, "Extras", true),
+            entry(4, 3, "cache", true),
+            entry(5, 4, "preview.jpg", false),
+            entry(6, 2, "Static Bloom.flac", false),
+            entry(7, 4, "preview.tmp", false),
+        ],
+    )
+}
+
+struct Disk {
+    _dir: TempDir,
+    root: PathBuf,
+    films: PathBuf,
+    music: PathBuf,
+}
+
+impl Disk {
+    fn new() -> io::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let root = base.join("profile");
+        let films = base.join("Films");
+        let music = base.join("Music");
+        fs::create_dir(&root)?;
+        fs::create_dir_all(films.join("Extras/cache"))?;
+        fs::create_dir(&music)?;
+        fs::write(films.join("Extras/cache/preview.jpg"), b"original")?;
+        fs::write(films.join("Extras/cache/preview.tmp"), b"partial")?;
+        fs::write(music.join(".DS_Store"), b"metadata")?;
+        fs::write(music.join("Static Bloom.flac"), b"music")?;
+        fs::write(root.join("config.toml"), BASE)?;
+        Ok(Self {
+            _dir: dir,
+            root,
+            films,
+            music,
+        })
+    }
+
+    fn config(&self) -> String {
+        format!(
+            "{BASE}[folders.7]\nexclude = ['*.tmp']\n\
+            [folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n\
+            exclude = ['**/cache/**']\n\
+            [folders.7.pairs.music]\nlocal = {:?}\nremote = 2\nmode = 'two-way'\n\
+            download_limit_kib = 42\n",
+            self.films, self.music
+        )
+    }
+
+    fn open(&self) -> io::Result<Profile> {
+        Profile::open(&self.root)
+    }
+
+    fn configured(&self, catalog: &Catalog) -> io::Result<Profile> {
+        let mut p = self.open()?;
+        let token = p.preview(catalog, 1, self.config())?.token.clone();
+        p.apply(catalog, &token, |_| Ok(()))?;
+        Ok(p)
+    }
+}
+
+#[test]
+fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.open()?;
+    let proposal = p.preview(&remote, 1, disk.config())?;
+    let selected = |preview: &sync_core::folders::Preview| {
+        preview
+            .observations
+            .iter()
+            .map(|o| (o.path.clone(), o.remote_id, o.excluded))
+            .collect::<Vec<_>>()
+    };
+    let before = selected(&proposal.preview);
+    for (path, id, excluded) in [
+        ("Extras/cache/preview.jpg", None, true),
+        ("Extras/cache/preview.jpg", Some(5), true),
+        ("Extras/cache/preview.tmp", Some(7), true),
+        ("Static Bloom.flac", None, false),
+        ("Static Bloom.flac", Some(6), false),
+        (".DS_Store", None, true),
+    ] {
+        assert!(
+            before.contains(&(path.into(), id, excluded)),
+            "{path} {id:?}"
+        );
+    }
+    assert!(!disk.films.join(MARKER).try_exists()?);
+    let token = proposal.token.clone();
+    p.apply(&remote, &token, |_| Ok(()))?;
+    assert!(p.apply(&remote, &token, |_| Ok(())).is_err());
+    p.pause(&remote, 2, "music", true)?;
+    drop(p);
+    let mut p = disk.open()?;
+    assert_eq!(p.current()?, (3, 100));
+    let (_, states) = p.folders(&remote)?;
+    assert_eq!(states[0].pair.mode, Mode::Download);
+    assert!(!states[0].paused);
+    assert!(states[1].paused);
+    assert_eq!(states[1].pair.mode, Mode::TwoWay);
+    assert_eq!(states[1].pair.download_limit_kib, Some(42));
+    assert_eq!(
+        selected(&p.preview(&remote, 3, disk.config())?.preview),
+        before
+    );
+    let next = disk.config().replace("'**/cache/**'", "");
+    let clean = p.preview(&remote, 3, next.clone())?;
+    let after = selected(&clean.preview);
+    assert_eq!(after.len(), before.len());
+    for id in [None, Some(5)] {
+        assert!(after.contains(&("Extras/cache/preview.jpg".into(), id, false)));
+    }
+    assert!(after.contains(&("Extras/cache/preview.tmp".into(), Some(7), true)));
+    let token = clean.token.clone();
+    p.apply(&remote, &token, |_| Ok(()))?;
+    assert_eq!(fs::read_to_string(disk.root.join("config.toml"))?, next);
+    assert_eq!(
+        fs::read(disk.films.join("Extras/cache/preview.jpg"))?,
+        b"original"
+    );
+    assert_eq!(
+        fs::read(disk.films.join("Extras/cache/preview.tmp"))?,
+        b"partial"
+    );
+    assert_eq!(fs::read(disk.music.join("Static Bloom.flac"))?, b"music");
+    assert_eq!(p.folders(&remote)?.1[1], states[1]);
+    Ok(())
+}
+
+#[test]
+fn reject_bad_settings_and_overlaps_before_marking_either_root() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut p = disk.open()?;
+    let remote = catalog(7)?;
+    let config = disk.config();
+    for invalid in [
+        config.replace("*.tmp", "["),
+        config.replace("**/cache/**", "../cache"),
+        config.replace("mode = 'download'", ""),
+        config.replace("two-way", "upload"),
+        config.replace("remote = 2", "remote = 5"),
+        config.replace("remote = 2", "remote = 99"),
+        config.replace("folders.7", "folders.8"),
+        config.replace("42", "0"),
+        config.replace("Music", "profile"),
+    ] {
+        assert!(p.preview(&remote, 1, invalid.clone()).is_err(), "{invalid}");
+    }
+    for conflict in [
+        config.replace("Music", "Films"),
+        config.replace("Music", "Films/Extras"),
+        config.replace("remote = 2", "remote = 1"),
+        config.replace("remote = 2", "remote = 3"),
+        config.replace("remote = 1", "remote = 0"),
+    ] {
+        let error = p
+            .preview(&remote, 1, conflict)
+            .err()
+            .expect("conflict")
+            .to_string();
+        assert!(
+            error.contains("films") && error.contains("music"),
+            "{error}"
+        );
+    }
+    assert!(!disk.films.join(MARKER).try_exists()?);
+    assert!(!disk.music.join(MARKER).try_exists()?);
+    assert_eq!(fs::read_to_string(disk.root.join("config.toml"))?, BASE);
+    assert!(Catalog::new(7, [entry(1, 0, "A", true), entry(1, 0, "B", true)]).is_err());
+    assert!(Catalog::new(7, [entry(1, 2, "orphan", true)]).is_err());
+    assert!(Catalog::new(7, [entry(1, 0, "../escape", true)]).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_verified_originals_resume_and_unrelated_pairs_stay_available() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.configured(&remote)?;
+    let original = disk.films.with_file_name("original");
+    let marker = disk.films.join(MARKER);
+    let held = disk.films.join("held");
+    let unavailable = |p: &mut Profile| -> io::Result<()> {
+        let (_, states) = p.folders(&remote)?;
+        assert!(states[0].unavailable.is_some());
+        assert!(states[1].unavailable.is_none() && !states[1].paused);
+        assert!(p.pause(&remote, 2, "films", false).is_err());
+        Ok(())
+    };
+    fs::rename(&disk.films, &original)?;
+    unavailable(&mut p)?;
+    assert!(!disk.films.try_exists()?);
+    fs::create_dir(&disk.films)?;
+    unavailable(&mut p)?;
+    assert!(!marker.try_exists()?);
+    fs::copy(original.join(MARKER), &marker)?;
+    drop(p);
+    let mut p = disk.open()?;
+    unavailable(&mut p)?;
+    assert!(p.preview(&remote, 2, disk.config()).is_err());
+    fs::remove_file(&marker)?;
+    fs::remove_dir(&disk.films)?;
+    symlink(&original, &disk.films)?;
+    unavailable(&mut p)?;
+    fs::remove_file(&disk.films)?;
+    fs::rename(&original, &disk.films)?;
+    fs::rename(&marker, &held)?;
+    unavailable(&mut p)?;
+    symlink(&held, &marker)?;
+    unavailable(&mut p)?;
+    fs::remove_file(&marker)?;
+    fs::rename(&held, &marker)?;
+    fs::set_permissions(&disk.films, fs::Permissions::from_mode(0o555))?;
+    unavailable(&mut p)?;
+    fs::set_permissions(&disk.films, fs::Permissions::from_mode(0o755))?;
+    assert!(
+        p.folders(&remote)?
+            .1
+            .iter()
+            .all(|s| s.unavailable.is_none())
+    );
+    let moved = Catalog::new(7, [entry(1, 0, "Films", true), entry(2, 1, "Music", true)])?;
+    assert!(p.folders(&moved)?.1.iter().all(|s| s.unavailable.is_some()));
+    Ok(())
+}
+
+#[test]
+fn account_change_and_stale_listing_invalidate_approval() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut p = disk.open()?;
+    let remote = catalog(7)?;
+    for changed in [
+        catalog(8)?,
+        Catalog::new(7, [entry(1, 0, "A", true), entry(2, 0, "B", true)])?,
+    ] {
+        let token = p.preview(&remote, 1, disk.config())?.token.clone();
+        assert!(p.apply(&changed, &token, |_| Ok(())).is_err());
+    }
+    let token = p.preview(&remote, 1, disk.config())?.token.clone();
+    fs::write(disk.films.join("new"), "changed")?;
+    assert!(p.apply(&remote, &token, |_| Ok(())).is_err());
+    drop(p);
+    let mut p = disk.configured(&remote)?;
+    let account = catalog(8)?;
+    assert!(p.folders(&account)?.1.is_empty());
+    assert!(p.pause(&account, 2, "music", true).is_err());
+    let mut both = disk.config();
+    let overlap = format!(
+        "{both}[folders.8.pairs.private]\nlocal = {:?}\nremote = 1\nmode = 'download'\n",
+        disk.music
+    );
+    assert!(p.preview(&account, 2, overlap).is_err());
+    let second = disk.music.with_file_name("Second");
+    fs::create_dir(&second)?;
+    both.push_str(&format!(
+        "[folders.8.pairs.music]\nlocal = {second:?}\nremote = 2\nmode = 'download'\n"
+    ));
+    let token = p.preview(&account, 2, both)?.token.clone();
+    p.apply(&account, &token, |_| Ok(()))?;
+    p.pause(&account, 3, "music", true)?;
+    drop(p);
+    let p = disk.open()?;
+    assert!(!p.folders(&remote)?.1[1].paused);
+    assert!(p.folders(&account)?.1[0].paused);
+    assert_eq!(p.folders(&account)?.1[0].pair.local, second);
+    Ok(())
+}
+
+#[test]
+fn competing_confirmations_and_root_replacement_in_every_order() -> io::Result<()> {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let disk = Disk::new()?;
+        let remote = catalog(7)?;
+        let mut p = disk.open()?;
+        let options = [
+            disk.config(),
+            disk.config().replace("pairs.films", "pairs.extras"),
+        ];
+        let tokens = [
+            p.preview(&remote, 1, options[0].clone())?.token.clone(),
+            p.preview(&remote, 1, options[1].clone())?.token.clone(),
+        ];
+        let mut accepted = Vec::new();
+        for event in order {
+            if event == 2 {
+                fs::rename(&disk.films, disk.films.with_file_name("original"))?;
+                fs::create_dir(&disk.films)?;
+            } else if p.apply(&remote, &tokens[event], |_| Ok(())).is_ok() {
+                accepted.push(event);
+            }
+        }
+        drop(p);
+        let p = disk.open()?;
+        let saved = fs::read_to_string(disk.root.join("config.toml"))?;
+        if order[0] == 2 {
+            assert!(accepted.is_empty(), "{order:?}");
+            assert_eq!(saved, BASE);
+        } else {
+            assert_eq!(accepted, [order[0]], "{order:?}");
+            assert_eq!(saved, options[order[0]]);
+            assert!(p.folders(&remote)?.1[0].unavailable.is_some());
+        }
+        assert_eq!(fs::read_dir(&disk.films)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_manual_rules_and_manual_relocations_wait_for_a_valid_preview() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.configured(&remote)?;
+    let config = disk.root.join("config.toml");
+    let invalid = disk.config().replace("*.tmp", "[");
+    fs::write(&config, &invalid)?;
+    assert!(p.refresh().is_err());
+    assert!(p.preview(&remote, 2, invalid).is_err());
+    assert_eq!(p.current()?, (2, 100));
+    assert_eq!(p.folders(&remote)?.0.exclude, ["*.tmp"]);
+    let next = disk.films.with_file_name("Other");
+    fs::create_dir(&next)?;
+    let proposed = disk.config().replace("Films", "Other");
+    fs::write(&config, &proposed)?;
+    assert!(p.refresh().is_err());
+    let approval = p.preview(&remote, 2, proposed)?;
+    assert_eq!(approval.preview.settings.pairs["films"].local, next);
+    let token = approval.token.clone();
+    assert_eq!(p.folders(&remote)?.1[0].pair.local, disk.films);
+    assert!(!next.join(MARKER).try_exists()?);
+    p.apply(&remote, &token, |_| Ok(()))?;
+    assert_eq!(p.folders(&remote)?.1[0].pair.local, next);
+    assert!(disk.films.join("Extras/cache/preview.jpg").is_file());
+    Ok(())
+}
+
+#[test]
+fn crash_and_root_swap_at_every_exchange_boundary_never_bind_the_replacement() -> io::Result<()> {
+    use SavePhase::{Checked, Exchanged, Staged};
+    for swap in [Some(Staged), Some(Checked), Some(Exchanged), None] {
+        for crash in [Some(Staged), Some(Checked), Some(Exchanged), None] {
+            let disk = Disk::new()?;
+            let mut p = disk.open()?;
+            let remote = catalog(7)?;
+            let token = p.preview(&remote, 1, disk.config())?.token.clone();
+            let mut swapped = false;
+            let mut exchanged = false;
+            let result = p.apply(&remote, &token, |phase| {
+                exchanged |= phase == Exchanged;
+                if swap == Some(phase) {
+                    fs::rename(&disk.films, disk.films.with_file_name("original"))?;
+                    fs::create_dir(&disk.films)?;
+                    swapped = true;
+                }
+                if crash == Some(phase) {
+                    return Err(io::Error::other("simulated process exit"));
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), crash.is_none());
+            drop(p);
+            let mut p = disk.open()?;
+            p.refresh()?;
+            let statuses = p.folders(&remote)?.1;
+            if exchanged {
+                assert_eq!(p.current()?, (2, 100));
+                assert_eq!(
+                    statuses[0].unavailable.is_some(),
+                    swapped,
+                    "{swap:?} {crash:?}"
+                );
+                assert!(statuses[1].unavailable.is_none());
+            } else {
+                assert_eq!(p.current()?, (1, 100));
+                assert!(statuses.is_empty());
+            }
+            if swapped {
+                assert_eq!(fs::read_dir(&disk.films)?.count(), 0);
+            }
+        }
+    }
+    Ok(())
+}

@@ -4,7 +4,12 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::{env, fs};
 use sync_client::{Command, SOCKET, Snapshot, check_profile, respond};
-use sync_core::profile::Profile;
+use sync_core::folders::Catalog;
+use sync_core::profile::{Profile, SavePhase};
+
+mod folders;
+#[cfg(test)]
+mod tests;
 
 pub fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -22,7 +27,12 @@ pub fn run() -> io::Result<()> {
     }
     let mut profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
-    sync_testkit::connect_fixture(root)?;
+    let catalog = {
+        sync_testkit::connect_fixture(root)?;
+        Some(folders::fixture()?)
+    };
+    #[cfg(not(feature = "fixture"))]
+    let catalog = None;
     let socket = root.join(SOCKET);
     match fs::symlink_metadata(&socket) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
@@ -42,13 +52,14 @@ pub fn run() -> io::Result<()> {
                         revision: revision + 1,
                         download_limit_kib: kib,
                         warning: None,
+                        folders: None,
                     });
                 }
                 if let Some(snapshot) = &volatile {
                     return Ok(snapshot.clone());
                 }
             }
-            handle(&mut profile, root, command).map_err(|error| error.to_string())
+            handle(&mut profile, root, catalog.as_ref(), command).map_err(|error| error.to_string())
         });
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
@@ -57,22 +68,65 @@ pub fn run() -> io::Result<()> {
     Ok(())
 }
 
-fn handle(profile: &mut Profile, _root: &Path, command: Command) -> io::Result<Snapshot> {
+fn handle(
+    profile: &mut Profile,
+    _root: &Path,
+    catalog: Option<&Catalog>,
+    command: Command,
+) -> io::Result<Snapshot> {
+    let save = |_phase: SavePhase| {
+        #[cfg(feature = "fixture")]
+        sync_testkit::save_barrier(
+            _root,
+            match _phase {
+                SavePhase::Staged => "staged",
+                SavePhase::Checked => "checked",
+                SavePhase::Exchanged => "exchanged",
+            },
+        )?;
+        Ok(())
+    };
+    let require = || {
+        catalog.ok_or_else(|| {
+            io::Error::other("Verify the signed-in account and folder listing first.")
+        })
+    };
+    let choices = matches!(command, Command::Folders);
+    let mut preview = None;
     let warning = match command {
         Command::Snapshot => profile.refresh().err().map(|err| err.to_string()),
+        Command::Folders => {
+            require()?;
+            profile.refresh().err().map(|err| err.to_string())
+        }
+        Command::Preview {
+            account,
+            revision,
+            config,
+        } => {
+            let catalog = require()?;
+            folders::check_account(catalog, account)?;
+            let proposal = profile.preview(catalog, revision, config)?;
+            preview = Some(folders::preview(catalog, proposal));
+            None
+        }
+        Command::Apply { token } => {
+            profile.apply(require()?, &token, save)?;
+            None
+        }
+        Command::Pause {
+            account,
+            revision,
+            name,
+            paused,
+        } => {
+            let catalog = require()?;
+            folders::check_account(catalog, account)?;
+            profile.pause(catalog, revision, &name, paused)?;
+            None
+        }
         Command::SetLimit { revision, kib } => {
-            profile.set_limit(revision, kib, |_phase| {
-                #[cfg(feature = "fixture")]
-                sync_testkit::save_barrier(
-                    _root,
-                    match _phase {
-                        sync_core::profile::SavePhase::Staged => "staged",
-                        sync_core::profile::SavePhase::Checked => "checked",
-                        sync_core::profile::SavePhase::Exchanged => "exchanged",
-                    },
-                )?;
-                Ok(())
-            })?;
+            profile.set_limit(revision, kib, save)?;
             None
         }
     };
@@ -81,5 +135,8 @@ fn handle(profile: &mut Profile, _root: &Path, command: Command) -> io::Result<S
         revision,
         download_limit_kib,
         warning,
+        folders: catalog
+            .map(|catalog| folders::view(profile, catalog, choices, preview))
+            .transpose()?,
     })
 }
