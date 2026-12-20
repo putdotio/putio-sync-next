@@ -1,0 +1,28 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Set up locked workspace and verify offline
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          export CARGO_HOME="$(mktemp -d)"
+          cargo fetch --locked
+          tools="$(dirname "$(rustup which cargo)")"
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" \
+            env -i HOME="$(mktemp -d)" CARGO_HOME="$CARGO_HOME" PATH="$tools:/usr/bin:/bin" \
+            bash -ec 'cargo xtask doctor && cargo xtask verify --json'

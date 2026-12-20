@@ -1,0 +1,4 @@
+[package]
+name = "putio-sync"
+edition.workspace = true
+publish.workspace = true
