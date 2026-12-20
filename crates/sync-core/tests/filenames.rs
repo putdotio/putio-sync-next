@@ -35,6 +35,20 @@ fn check_leaf(leaf: &str, limit: usize) {
 }
 
 #[test]
+fn root_marker_is_reserved_even_without_unowned_files() {
+    let input = [(7, ".putio-sync-root")];
+    let plan = empty().plan(input, [], 255);
+    assert!(plan.blocked.is_empty());
+    assert_eq!(plan.proposed.get(7).unwrap().local, ".putio-sync-root-7");
+    let map = reopen(&plan.proposed);
+    assert_eq!(
+        map.reverse(".putio-sync-root-7").unwrap().remote,
+        ".putio-sync-root"
+    );
+    assert_eq!(map.plan(input, [], 255), plan);
+}
+
+#[test]
 fn round_trip_real_siblings_and_resume_without_renumbering() {
     let scratch = tempdir().unwrap();
     let root = scratch.path().join("root");
