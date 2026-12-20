@@ -431,7 +431,11 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
         );
     }
     let upload = Upload::restore(LOCATION, 1).unwrap();
-    net.reply(204, &[tus, ("Upload-Offset", "0")], "");
+    net.reply(
+        204,
+        &[tus, ("Upload-Offset", "0"), ("Putio-File-Id", "2")],
+        "",
+    );
     assert_eq!(
         ready(client.append(&upload, 0, vec![0])).unwrap_err().kind,
         ErrorKind::Contract

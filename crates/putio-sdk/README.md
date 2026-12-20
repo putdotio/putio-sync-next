@@ -29,7 +29,7 @@ Keep upload locations, raw requests, responses and underlying error details priv
 Declare dependencies directly in this crate. Keep it independent of Sync and its workspace settings.
 Run `cargo test -p putio-sdk --locked` for the public API and documentation examples.
 
-From a clean checkout, `cargo package -p putio-sdk --locked` builds the local archive.
+After `cargo fetch --locked`, `cargo package -p putio-sdk --frozen` builds the local archive offline.
 `cargo xtask verify` uses `tar` to unpack a fresh archive and runs
 [`tests/public_api.rs`](tests/public_api.rs) in an external consumer.
 Extend that test with each public contract. It supplies scripted HTTP responses and a controlled clock.
