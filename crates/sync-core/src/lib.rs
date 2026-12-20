@@ -1,5 +1,7 @@
 //! Reconciliation and transfer logic for the Sync daemon.
 
+pub mod filenames;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod folders;
 
