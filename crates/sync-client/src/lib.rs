@@ -5,16 +5,35 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::{fs::MetadataExt, net::UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SOCKET: &str = "owner.sock";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
+const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
-    SetLimit { revision: u64, kib: u32 },
+    SetLimit {
+        revision: u64,
+        kib: u32,
+    },
+    Folders,
+    Preview {
+        account: u64,
+        revision: u64,
+        config: String,
+    },
+    Apply {
+        token: String,
+    },
+    Pause {
+        account: u64,
+        revision: u64,
+        name: String,
+        paused: bool,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -22,6 +41,53 @@ pub struct Snapshot {
     pub revision: u64,
     pub download_limit_kib: u32,
     pub warning: Option<String>,
+    pub folders: Option<Folders>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Folders {
+    pub account: u64,
+    pub choices: Vec<(u64, PathBuf)>,
+    pub exclude: Vec<String>,
+    pub pairs: Vec<Pair>,
+    pub preview: Option<Preview>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Mode {
+    Download,
+    TwoWay,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Pair {
+    pub name: String,
+    pub local: PathBuf,
+    pub remote: u64,
+    pub remote_path: Option<PathBuf>,
+    pub mode: Mode,
+    pub download_limit_kib: Option<u32>,
+    pub exclude: Vec<String>,
+    pub paused: bool,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Preview {
+    pub token: String,
+    pub exclude: Vec<String>,
+    pub pairs: Vec<Pair>,
+    pub removed: Vec<String>,
+    pub observations: Vec<Observation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Observation {
+    pub pair: String,
+    pub remote_id: Option<u64>,
+    pub path: PathBuf,
+    pub directory: bool,
+    pub excluded: bool,
 }
 
 pub type Reply = Result<Snapshot, String>;
@@ -51,12 +117,15 @@ fn check_peer(stream: &UnixStream) -> io::Result<()> {
 fn send(stream: &mut UnixStream, message: impl Serialize) -> io::Result<()> {
     let mut frame = serde_json::to_vec(&(VERSION, message))?;
     frame.push(b'\n');
+    if frame.len() as u64 > MAX_FRAME {
+        return Err(io::Error::other("Service message exceeds the size limit."));
+    }
     stream.write_all(&frame)
 }
 
 fn receive<T: DeserializeOwned>(stream: &UnixStream) -> io::Result<T> {
     let mut bytes = Vec::new();
-    BufReader::new(stream.take(4096)).read_until(b'\n', &mut bytes)?;
+    BufReader::new(stream.take(MAX_FRAME)).read_until(b'\n', &mut bytes)?;
     if bytes.last() != Some(&b'\n') {
         return Err(io::Error::other("Incomplete service message."));
     }
@@ -88,8 +157,36 @@ mod tests {
     #[test]
     fn refuse_version_mismatch_before_dispatch() -> io::Result<()> {
         let (mut caller, server) = UnixStream::pair()?;
-        caller.write_all(b"[2,\"Snapshot\"]\n")?;
+        caller.write_all(b"[1,\"Snapshot\"]\n")?;
         assert!(respond(server, |_| panic!("dispatched")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn folder_commands_cross_the_old_frame_boundary_but_stay_bounded() -> io::Result<()> {
+        let (mut caller, server) = UnixStream::pair()?;
+        check_peer(&caller)?;
+        check_peer(&server)?;
+        let text = "#".repeat(8192);
+        let reader = std::thread::spawn(move || receive::<Command>(&server));
+        send(
+            &mut caller,
+            Command::Preview {
+                account: 7,
+                revision: 1,
+                config: text.clone(),
+            },
+        )?;
+        let Command::Preview { config, .. } = reader.join().expect("reader")? else {
+            panic!("expected preview");
+        };
+        assert_eq!(text, config);
+        assert!(
+            send(&mut caller, "x".repeat(MAX_FRAME as usize))
+                .unwrap_err()
+                .to_string()
+                .contains("size limit")
+        );
         Ok(())
     }
 }

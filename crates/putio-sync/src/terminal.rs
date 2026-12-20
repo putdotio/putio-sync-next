@@ -1,9 +1,37 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
-use sync_client::{Command, Snapshot, call};
+use sync_client::{Command, Mode, Pair, Snapshot, call};
+
+fn render_pair(text: &mut String, pair: &Pair) {
+    let (mode, direction) = match pair.mode {
+        Mode::Download => ("download", "←"),
+        Mode::TwoWay => ("two-way", "↔"),
+    };
+    let remote = pair
+        .remote_path
+        .as_ref()
+        .map(|p| format!("{p:?}"))
+        .unwrap_or_else(|| "unavailable".into());
+    text.push_str(&format!(
+        "\n{} | {mode} | {:?} {direction} {remote} (ID {})",
+        pair.name, pair.local, pair.remote
+    ));
+    if let Some(kib) = pair.download_limit_kib {
+        text.push_str(&format!(" | {kib} KiB/s"));
+    }
+    if pair.paused {
+        text.push_str(" | Paused manually");
+    }
+    if let Some(reason) = &pair.unavailable {
+        text.push_str(&format!(" | Paused: {reason}"));
+    }
+    if !pair.exclude.is_empty() {
+        text.push_str(&format!("\n  Exclude: {:?}", pair.exclude));
+    }
+}
 
 fn render(snapshot: Snapshot) -> String {
     let mut text = format!(
@@ -13,6 +41,58 @@ fn render(snapshot: Snapshot) -> String {
     if let Some(warning) = snapshot.warning {
         text.push_str(&format!("\n{warning}"));
     }
+    if let Some(view) = snapshot.folders
+        && (!view.pairs.is_empty() || !view.choices.is_empty() || view.preview.is_some())
+    {
+        text.push_str(&format!(
+            "\nAccount {} | Exclude: {:?}",
+            view.account, view.exclude
+        ));
+        for pair in &view.pairs {
+            render_pair(&mut text, pair);
+        }
+        if !view.choices.is_empty() || view.preview.is_some() {
+            text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. Changes and deletions can reach both sides.");
+        }
+        if !view.choices.is_empty() {
+            text.push_str("\nRemote folders:");
+            for (id, path) in view.choices {
+                text.push_str(&format!("\n  {id}  {path:?}"));
+            }
+            text.push_str(&format!(
+                "\nEdit a copy of config.toml. Example:\n[folders.{}.pairs.films]\nlocal = '/absolute/folder'\nremote = 1\nmode = 'download'\nexclude = ['*.tmp', '**/cache/**']\nReview with: folders preview {} {} FILE",
+                view.account, view.account, snapshot.revision
+            ));
+        }
+        if let Some(preview) = view.preview {
+            text.push_str(&format!(
+                "\nProposed folders | Exclude: {:?}",
+                preview.exclude
+            ));
+            for name in preview.removed {
+                text.push_str(&format!("\nRemove pair {name} and keep both copies."));
+            }
+            for pair in &preview.pairs {
+                render_pair(&mut text, pair);
+            }
+            for item in preview.observations {
+                let source = item
+                    .remote_id
+                    .map_or_else(|| "local".into(), |id| format!("remote {id}"));
+                let action = if item.excluded {
+                    "excluded"
+                } else {
+                    "included"
+                };
+                let kind = if item.directory { "folder" } else { "file" };
+                text.push_str(&format!(
+                    "\n{} | {source} {kind} | {action} | {:?}",
+                    item.pair, item.path
+                ));
+            }
+            text.push_str(&format!("\nExcluded copies stay in place. Apply saves settings and folder markers only.\nConfirm with: folders apply {}", preview.token));
+        }
+    }
     text
 }
 
@@ -20,34 +100,120 @@ fn watch(profile: &Path) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Open the TUI in a terminal."));
     }
-    let (quit, input) = mpsc::channel();
+    let (send, input) = mpsc::channel();
     thread::spawn(move || {
-        for line in io::stdin().lines() {
-            if line.map_or(true, |s| s.trim() == "q") {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if line.trim() == "q" || send.send(line).is_err() {
                 break;
             }
         }
-        let _ = quit.send(());
     });
     let mut previous = String::new();
+    let mut choices = false;
+    let mut message = String::new();
+    let mut proposal: Option<(Snapshot, String)> = None;
     loop {
-        let current = match call(profile, Command::Snapshot) {
-            Ok(snapshot) => render(snapshot),
-            Err(_) => "Disconnected. Reconnecting…".to_owned(),
+        let query = if choices {
+            Command::Folders
+        } else {
+            Command::Snapshot
+        };
+        let current = match call(profile, query) {
+            Ok(snapshot) => {
+                if let Some((baseline, preview)) = &proposal
+                    && baseline == &snapshot
+                {
+                    preview.clone()
+                } else {
+                    proposal = None;
+                    format!("{}{message}", render(snapshot))
+                }
+            }
+            Err(err) if choices => format!("{err}"),
+            Err(_) => {
+                proposal = None;
+                "Disconnected. Reconnecting…".to_owned()
+            }
         };
         if previous != current {
-            print!("\x1b[2J\x1b[Hput.io Sync\n{current}\n\nq + Enter to quit\n");
+            print!("\x1b[2J\x1b[Hput.io Sync\n{current}\n\nfolders | status | q + Enter to quit\n");
             io::stdout().flush()?;
             previous = current;
         }
-        if input.recv_timeout(Duration::from_millis(50)).is_ok() {
-            return Ok(());
+        match input.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                choices = line.trim() == "folders";
+                message.clear();
+                proposal = None;
+                if !choices && line.trim() != "status" {
+                    let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
+                    match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
+                        Ok(mut snapshot) => {
+                            let text = render(snapshot.clone());
+                            if snapshot
+                                .folders
+                                .as_mut()
+                                .and_then(|f| f.preview.take())
+                                .is_some()
+                            {
+                                proposal = Some((snapshot, text));
+                            }
+                        }
+                        Err(err) => message = format!("\n{err}"),
+                    }
+                }
+                previous.clear();
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
     }
 }
 
+fn folder_command(args: &[String]) -> io::Result<Command> {
+    let usage = || {
+        io::Error::other(
+            "Use folders [preview ACCOUNT REVISION FILE | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
+        )
+    };
+    let [cmd, rest @ ..] = args else {
+        return Err(usage());
+    };
+    if cmd != "folders" {
+        return Err(usage());
+    }
+    let number = |arg: &str| arg.parse().map_err(|_| usage());
+    match rest {
+        [] => Ok(Command::Folders),
+        [op, account, revision, file] if op == "preview" => {
+            let mut config = String::new();
+            std::fs::File::open(file)?
+                .take(65537)
+                .read_to_string(&mut config)?;
+            Ok(Command::Preview {
+                account: number(account)?,
+                revision: number(revision)?,
+                config,
+            })
+        }
+        [op, token] if op == "apply" => Ok(Command::Apply {
+            token: token.clone(),
+        }),
+        [op, account, revision, name] if matches!(op.as_str(), "pause" | "resume") => {
+            Ok(Command::Pause {
+                account: number(account)?,
+                revision: number(revision)?,
+                name: name.clone(),
+                paused: op == "pause",
+            })
+        }
+        _ => Err(usage()),
+    }
+}
+
 pub fn run() -> io::Result<()> {
-    let usage = || io::Error::other("Use --profile DIR status | tui | set-limit KIB REVISION");
+    let usage =
+        || io::Error::other("Use --profile DIR status | tui | folders | set-limit KIB REVISION");
     let args: Vec<_> = env::args().skip(1).collect();
     let [flag, directory, rest @ ..] = args.as_slice() else {
         return Err(usage());
@@ -59,6 +225,7 @@ pub fn run() -> io::Result<()> {
     let command = match rest {
         [cmd] if cmd == "tui" => return watch(profile),
         [cmd] if cmd == "status" => Command::Snapshot,
+        [cmd, ..] if cmd == "folders" => folder_command(rest)?,
         [cmd, kib, revision] if cmd == "set-limit" => Command::SetLimit {
             kib: kib.parse().map_err(|_| usage())?,
             revision: revision.parse().map_err(|_| usage())?,

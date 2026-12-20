@@ -1,0 +1,118 @@
+use std::io;
+use std::path::PathBuf;
+use sync_client::{Folders, Mode, Observation, Pair, Preview};
+use sync_core::folders::{self, Catalog};
+use sync_core::profile::{Profile, Proposal};
+
+#[cfg(any(feature = "fixture", test))]
+pub(super) fn fixture() -> io::Result<Catalog> {
+    use folders::{Entry, FileId};
+    let entries = [
+        (1, 0, "Films", true),
+        (2, 1, "Northbound (2019).mkv", false),
+        (3, 0, "Music", true),
+        (4, 3, "Static Bloom – Main Theme.flac", false),
+        (5, 1, "Extras", true),
+        (6, 5, "cache", true),
+        (7, 6, "preview.tmp", false),
+        (8, 6, "preview.jpg", false),
+    ];
+    Catalog::new(
+        7,
+        entries
+            .into_iter()
+            .map(|(id, parent, name, directory)| Entry {
+                id: FileId::new(id),
+                parent: FileId::new(parent),
+                name: name.into(),
+                directory,
+            }),
+    )
+}
+
+pub(super) fn check_account(catalog: &Catalog, account: u64) -> io::Result<()> {
+    if account != catalog.account() {
+        return Err(io::Error::other("Account changed. List folders again."));
+    }
+    Ok(())
+}
+
+fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair {
+    Pair {
+        name: name.to_owned(),
+        local: spec.local.clone(),
+        remote: spec.remote,
+        remote_path,
+        mode: match spec.mode {
+            folders::Mode::Download => Mode::Download,
+            folders::Mode::TwoWay => Mode::TwoWay,
+        },
+        download_limit_kib: spec.download_limit_kib,
+        exclude: spec.exclude.clone(),
+        paused: false,
+        unavailable: None,
+    }
+}
+
+pub(super) fn preview(catalog: &Catalog, proposal: &Proposal) -> Preview {
+    let preview = &proposal.preview;
+    Preview {
+        token: proposal.token.clone(),
+        exclude: preview.settings.exclude.clone(),
+        pairs: preview
+            .settings
+            .pairs
+            .iter()
+            .filter(|(name, _)| preview.reviewed.contains(*name))
+            .map(|(name, spec)| {
+                let remote = catalog
+                    .directories()
+                    .find(|(id, _)| *id == spec.remote)
+                    .map(|(_, p)| p.to_owned());
+                Pair {
+                    paused: preview.paused(name),
+                    ..pair(name, spec, remote)
+                }
+            })
+            .collect(),
+        removed: preview.removed.clone(),
+        observations: preview
+            .observations
+            .iter()
+            .map(|item| Observation {
+                pair: item.pair.clone(),
+                remote_id: item.remote_id,
+                path: item.path.clone(),
+                directory: item.directory,
+                excluded: item.excluded,
+            })
+            .collect(),
+    }
+}
+
+pub(super) fn view(
+    profile: &Profile,
+    catalog: &Catalog,
+    choices: bool,
+    preview: Option<Preview>,
+) -> io::Result<Folders> {
+    let (settings, statuses) = profile.folders(catalog)?;
+    Ok(Folders {
+        account: catalog.account(),
+        choices: catalog
+            .directories()
+            .filter(|_| choices)
+            .map(|(id, path)| (id, path.to_owned()))
+            .collect(),
+        exclude: settings.exclude,
+        pairs: statuses
+            .into_iter()
+            .map(|s| Pair {
+                paused: s.paused,
+                unavailable: s.unavailable,
+                ..pair(&s.name, &s.pair, s.remote_path)
+            })
+            .collect(),
+        preview,
+    })
+}

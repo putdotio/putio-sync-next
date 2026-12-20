@@ -1,0 +1,354 @@
+mod catalog;
+mod config;
+mod local;
+
+pub use catalog::{Catalog, Entry, FileId};
+pub(crate) use config::{Accounts, accounts};
+pub use config::{Filters, Mode, Pair, Settings};
+use local::Root;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn nonce() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot generate a folder ID."))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Bindings(BTreeMap<u64, BTreeMap<String, Binding>>);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Binding {
+    root: Root,
+    paused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub name: String,
+    pub pair: Pair,
+    pub remote_path: Option<PathBuf>,
+    pub paused: bool,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Observation {
+    pub pair: String,
+    pub remote_id: Option<u64>,
+    pub path: PathBuf,
+    pub directory: bool,
+    pub excluded: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub settings: Settings,
+    pub reviewed: BTreeSet<String>,
+    pub removed: Vec<String>,
+    pub observations: Vec<Observation>,
+    bindings: Bindings,
+    catalog: Catalog,
+}
+
+struct ReviewPlan {
+    reviewed: BTreeSet<String>,
+    rebind: bool,
+}
+
+impl ReviewPlan {
+    fn between(previous: &Settings, next: &Settings) -> Self {
+        let full = next == previous || next.exclude != previous.exclude;
+        let mut reviewed = BTreeSet::new();
+        let mut rebind = false;
+        for (name, pair) in &next.pairs {
+            let before = previous.pairs.get(name);
+            if full || before != Some(pair) {
+                reviewed.insert(name.clone());
+            }
+            if before.is_none_or(|old| old.local != pair.local || old.remote != pair.remote) {
+                rebind = true;
+            }
+        }
+        Self { reviewed, rebind }
+    }
+}
+
+fn overlap(name: &str, other: &str, side: &str) -> io::Error {
+    io::Error::other(format!(
+        "{name} overlaps {other}. Choose separate {side} folders."
+    ))
+}
+
+impl Bindings {
+    pub(crate) fn check(&self, accounts: &Accounts) -> io::Result<()> {
+        for (account, settings) in accounts {
+            for name in settings.pairs.keys() {
+                if self
+                    .0
+                    .get(account)
+                    .and_then(|m| m.get(name))
+                    .is_none_or(|b| b.root.marker.is_none())
+                {
+                    return Err(io::Error::other("Missing verified folder identity."));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(
+        &self,
+        profile: &Path,
+        catalog: &Catalog,
+        settings: &Settings,
+    ) -> Vec<Status> {
+        let mut roots = BTreeMap::new();
+        let mut statuses = Vec::new();
+        for (name, pair) in &settings.pairs {
+            let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
+            let remote = catalog.directory(pair.remote);
+            let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
+            let valid = (|| -> io::Result<()> {
+                remote?;
+                let expected =
+                    binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
+                let (root, _) = Root::inspect(&pair.local, profile, Some(&expected.root))?;
+                roots.insert(name.clone(), root);
+                Ok(())
+            })();
+            statuses.push(Status {
+                name: name.clone(),
+                pair: pair.clone(),
+                remote_path,
+                paused: binding.is_some_and(|b| b.paused),
+                unavailable: valid.err().map(|e| e.to_string()),
+            });
+        }
+        for status in &mut statuses {
+            if let Err(error) = check_overlap(&status.name, settings, &roots, catalog) {
+                status.unavailable = Some(error.to_string());
+            }
+        }
+        statuses
+    }
+
+    pub(crate) fn pause(&mut self, account: u64, name: &str, paused: bool) -> io::Result<()> {
+        let binding = self
+            .0
+            .get_mut(&account)
+            .and_then(|m| m.get_mut(name))
+            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
+        binding.paused = paused;
+        Ok(())
+    }
+}
+
+fn check_overlap(
+    name: &str,
+    settings: &Settings,
+    roots: &BTreeMap<String, Root>,
+    catalog: &Catalog,
+) -> io::Result<()> {
+    let pair = &settings.pairs[name];
+    for (other, spec) in &settings.pairs {
+        if other == name {
+            continue;
+        }
+        if pair.local.starts_with(&spec.local)
+            || spec.local.starts_with(&pair.local)
+            || roots
+                .get(name)
+                .zip(roots.get(other))
+                .is_some_and(|(a, b)| a.overlaps(b))
+        {
+            return Err(overlap(name, other, "local"));
+        }
+        if catalog.overlaps(pair.remote, spec.remote) {
+            return Err(overlap(name, other, "remote"));
+        }
+    }
+    Ok(())
+}
+
+impl Preview {
+    pub fn paused(&self, name: &str) -> bool {
+        self.bindings
+            .0
+            .get(&self.catalog.account)
+            .and_then(|m| m.get(name))
+            .is_some_and(|b| b.paused)
+    }
+
+    pub(crate) fn inspect(
+        profile: &Path,
+        catalog: &Catalog,
+        mut current: Accounts,
+        mut next: Accounts,
+        bindings: &Bindings,
+    ) -> io::Result<Self> {
+        let account = catalog.account;
+        let previous = current.remove(&account).unwrap_or_default();
+        let settings = next.remove(&account).unwrap_or_default();
+        if current != next {
+            return Err(io::Error::other(
+                "Change folders only for the signed-in account.",
+            ));
+        }
+        let plan = ReviewPlan::between(&previous, &settings);
+        let mut roots = BTreeMap::new();
+        let mut handles = BTreeMap::new();
+        let mut proposed = bindings.clone();
+        let mut saved = BTreeMap::new();
+        let old = bindings.0.get(&account);
+        let saved_pair = |name: &str| {
+            old.and_then(|m| m.get(name))
+                .ok_or_else(|| io::Error::other("Missing original folder identity."))
+        };
+        if plan.rebind {
+            for (name, pair) in &previous.pairs {
+                catalog.directory(pair.remote)?;
+                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
+                    .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+                roots.insert(name.clone(), root);
+            }
+        }
+        for (name, pair) in &settings.pairs {
+            if !plan.reviewed.contains(name) {
+                let binding = saved_pair(name)?;
+                roots
+                    .entry(name.clone())
+                    .or_insert_with(|| binding.root.clone());
+                saved.insert(name.clone(), binding.clone());
+                continue;
+            }
+            catalog.directory(pair.remote)?;
+            let existing = previous
+                .pairs
+                .iter()
+                .find(|(_, spec)| spec.local == pair.local)
+                .map(|(key, _)| saved_pair(key))
+                .transpose()?;
+            let (root, dir) = Root::inspect(&pair.local, profile, existing.map(|b| &b.root))
+                .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+            for (other, settings) in &current {
+                for (key, spec) in &settings.pairs {
+                    let saved = bindings.0.get(other).and_then(|m| m.get(key));
+                    if spec.local.starts_with(&pair.local)
+                        || pair.local.starts_with(&spec.local)
+                        || saved.is_some_and(|b| b.root.overlaps(&root))
+                        || (existing.is_none() && root.overlaps_location(&spec.local))
+                    {
+                        return Err(io::Error::other(format!(
+                            "{name}: choose a folder separate from other accounts."
+                        )));
+                    }
+                }
+            }
+            if existing.is_none() {
+                for (key, spec) in &previous.pairs {
+                    if root.overlaps_location(&spec.local) {
+                        if let Some(retained) = settings.pairs.get(key)
+                            && retained.local == spec.local
+                        {
+                            return Err(overlap(name, key, "local"));
+                        }
+                        Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root))?;
+                    }
+                }
+            }
+            saved.insert(
+                name.clone(),
+                Binding {
+                    paused: old.and_then(|m| m.get(name)).is_some_and(|b| b.paused),
+                    root: root.clone(),
+                },
+            );
+            roots.insert(name.clone(), root);
+            handles.insert(name.clone(), dir);
+        }
+        for name in settings.pairs.keys() {
+            check_overlap(name, &settings, &roots, catalog)?;
+        }
+        let mut observations = Vec::new();
+        let mut budget = 128 * 1024_usize;
+        for (name, dir) in &handles {
+            let pair = &settings.pairs[name];
+            let filters = Filters::new(&settings.exclude, &pair.exclude)?;
+            let mut observe = |path: &Path, directory, remote_id| {
+                budget = budget
+                    .checked_sub(path.as_os_str().len() + name.len() + 64)
+                    .ok_or_else(|| io::Error::other("Select a smaller tree for preview."))?;
+                observations.push(Observation {
+                    pair: name.clone(),
+                    remote_id,
+                    path: path.to_owned(),
+                    directory,
+                    excluded: if directory {
+                        filters.excluded_directory(path)
+                    } else {
+                        filters.excluded(path)
+                    },
+                });
+                Ok::<_, io::Error>(())
+            };
+            local::walk(dir, Path::new(""), &filters, &mut |path, directory| {
+                observe(path, directory, None)
+            })
+            .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+            let base = &catalog.directory(pair.remote)?.path;
+            for (&id, entry) in &catalog.entries {
+                if entry.ancestors.contains(&pair.remote) {
+                    let path = entry.path.strip_prefix(base).map_err(io::Error::other)?;
+                    if !path
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .any(|parent| filters.excluded_directory(parent))
+                    {
+                        observe(path, entry.directory, Some(id))?;
+                    }
+                }
+            }
+        }
+        observations.sort();
+        if saved.is_empty() {
+            proposed.0.remove(&account);
+        } else {
+            proposed.0.insert(account, saved);
+        }
+        let removed = previous
+            .pairs
+            .into_keys()
+            .filter(|n| !settings.pairs.contains_key(n))
+            .collect();
+        Ok(Self {
+            settings,
+            reviewed: plan.reviewed,
+            removed,
+            observations,
+            bindings: proposed,
+            catalog: catalog.clone(),
+        })
+    }
+
+    pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {
+        if let Some(pairs) = self.bindings.0.get_mut(&self.catalog.account) {
+            for (name, binding) in pairs {
+                if !self.reviewed.contains(name) {
+                    continue;
+                }
+                let (current, dir) =
+                    Root::inspect(&self.settings.pairs[name].local, profile, None)?;
+                if current != binding.root {
+                    return Err(io::Error::other("Folder changed. Preview again."));
+                }
+                binding.root.mark(dir)?;
+            }
+        }
+        Ok(self.bindings)
+    }
+}
