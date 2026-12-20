@@ -150,7 +150,7 @@ impl Auth {
     }
 
     fn ready(&self) -> io::Result<()> {
-        if self.transport.limited() || self.client.rate_limit().is_some() {
+        if self.transport.limited()? || self.client.rate_limit().is_some() {
             return Err(io::Error::other("Rate limited. Wait before trying again."));
         }
         Ok(())

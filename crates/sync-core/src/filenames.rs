@@ -114,6 +114,11 @@ impl NameMap {
         self.entries.get(&id)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn entries(&self) -> &BTreeMap<u64, Mapping> {
+        &self.entries
+    }
+
     /// Exact spelling only. A folded match could belong to a different local file.
     pub fn reverse(&self, local: &str) -> Option<&Mapping> {
         self.by_local.get(local).and_then(|id| self.get(*id))
@@ -130,6 +135,13 @@ impl NameMap {
         self.forget(entry.id);
         self.by_local.insert(entry.local.clone(), entry.id);
         self.entries.insert(entry.id, entry);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn promote(&self, entry: Mapping) -> io::Result<Self> {
+        let mut next = self.clone();
+        next.insert(entry);
+        Self::reopen(self.directory.clone(), &next.checkpoint()?)
     }
 
     /// Plan siblings in ID order. Include every local leaf without verified

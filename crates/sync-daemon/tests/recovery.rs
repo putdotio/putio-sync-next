@@ -1,0 +1,1239 @@
+#![cfg(all(feature = "fixture", any(target_os = "macos", target_os = "linux")))]
+
+#[path = "recovery/trace.rs"]
+mod trace;
+
+use rusqlite::{Connection, OpenFlags};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_client::{Action, Command, Outcome, Snapshot, Step, call};
+use sync_core::filenames::{Directory, NameMap};
+use sync_testkit::api::Fixture;
+
+const FIRST: &str = "00000000000000000000000000000001";
+const SECOND: &str = "00000000000000000000000000000002";
+const THIRD: &str = "00000000000000000000000000000003";
+const FOURTH: &str = "00000000000000000000000000000004";
+const MOVIE: &str = "movie.mp4";
+const INITIAL: &str = "download_limit_kib = 100\n";
+
+fn prepare(request: &str, remote: u64) -> Command {
+    Command::PrepareLocal {
+        account: 7,
+        revision: 2,
+        name: "films".into(),
+        remote,
+        request: request.into(),
+    }
+}
+
+fn op(request: &str, step: Step) -> Command {
+    Command::Operation {
+        account: 7,
+        request: request.into(),
+        step,
+    }
+}
+
+fn commit(request: &str) -> Command {
+    op(request, Step::Commit)
+}
+
+fn isolated(program: &Path, root: &Path) -> Process {
+    let mut process = Process::new(program);
+    process
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .stdin(Stdio::null());
+    process
+}
+
+struct Owner(Child);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().expect("join owner");
+    }
+}
+
+struct Case {
+    root: PathBuf,
+    local: PathBuf,
+    _fixture: Fixture,
+    _scratch: tempfile::TempDir,
+}
+
+impl Case {
+    fn new() -> io::Result<Self> {
+        let scratch = tempfile::tempdir()?;
+        let base = scratch.path().canonicalize()?;
+        let root = base.join("p");
+        let local = base.join("films");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(&local)?;
+        fs::write(root.join("config.toml"), INITIAL)?;
+        let fixture = Fixture::start(42)?;
+        fs::write(root.join("endpoint"), &fixture.address)?;
+        fs::write(root.join("credential"), &fixture.token)?;
+        let case = Self {
+            root,
+            local,
+            _fixture: fixture,
+            _scratch: scratch,
+        };
+        case.files(&[(2, MOVIE, b"old")])?;
+        Ok(case)
+    }
+
+    fn files(&self, entries: &[(u64, &str, &[u8])]) -> io::Result<()> {
+        fs::write(self.root.join("replica.json"), serde_json::to_vec(entries)?)
+    }
+
+    fn spawn(&self) -> io::Result<Owner> {
+        isolated(Path::new(env!("CARGO_BIN_EXE_sync-daemon")), &self.root)
+            .env("FIXTURE_SUPERVISED", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .arg(".")
+            .spawn()
+            .map(Owner)
+    }
+
+    fn start(&self) -> io::Result<Owner> {
+        let mut owner = self.spawn()?;
+        wait(|| {
+            if owner.0.try_wait()?.is_some() {
+                let reason = io::read_to_string(owner.0.stderr.take().unwrap())?;
+                return Err(io::Error::other(format!("Owner exited: {reason}")));
+            }
+            match self.call(Command::Snapshot) {
+                Ok(_) => Ok(true),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        })?;
+        Ok(owner)
+    }
+
+    fn call(&self, command: Command) -> io::Result<Snapshot> {
+        call(&self.root, command)
+    }
+
+    fn status(&self, command: Command) -> io::Result<Outcome> {
+        Ok(self.call(command)?.operation.expect("operation").outcome)
+    }
+
+    fn pair(&self) -> io::Result<Owner> {
+        self.pair_with("download")
+    }
+
+    fn pair_with(&self, mode: &str) -> io::Result<Owner> {
+        let owner = self.start()?;
+        let config = format!(
+            "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = '{mode}'\n",
+            self.local
+        );
+        let preview = self.call(Command::Preview {
+            account: 7,
+            revision: 1,
+            config,
+        })?;
+        let token = preview.folders.unwrap().preview.unwrap().token;
+        assert_eq!(self.call(Command::Apply { token })?.revision, 2);
+        Ok(owner)
+    }
+
+    fn verify(&self, request: &str, id: u64) -> io::Result<()> {
+        assert_eq!(self.status(prepare(request, id))?, Outcome::Intent);
+        assert_eq!(self.status(op(request, Step::Stage))?, Outcome::Staged);
+        assert_eq!(self.status(op(request, Step::Verify))?, Outcome::Verified);
+        Ok(())
+    }
+
+    fn commit(&self, request: &str, id: u64) -> io::Result<()> {
+        self.verify(request, id)?;
+        assert_eq!(self.status(commit(request))?, Outcome::Committed);
+        Ok(())
+    }
+
+    fn plan(&self) -> io::Result<Vec<sync_client::PlanItem>> {
+        Ok(self
+            .call(Command::Plan {
+                account: 7,
+                name: "films".into(),
+            })?
+            .folders
+            .unwrap()
+            .plan
+            .unwrap()
+            .items)
+    }
+
+    fn hold(&self, phase: &str) -> io::Result<()> {
+        let next = self.root.join("next");
+        fs::write(&next, phase)?;
+        fs::rename(next, self.root.join("hold"))
+    }
+
+    fn paused(&self, phase: &str) -> io::Result<()> {
+        wait(|| Ok(fs::read_to_string(self.root.join("paused")).is_ok_and(|text| text == phase)))
+    }
+
+    fn release(&self) -> io::Result<()> {
+        fs::remove_file(self.root.join("hold"))?;
+        fs::remove_file(self.root.join("paused"))
+    }
+
+    fn crash(&self, owner: Owner, phase: &str, command: Command) -> io::Result<()> {
+        self.hold(phase)?;
+        thread::scope(|scope| -> io::Result<()> {
+            let reply = scope.spawn(|| self.call(command));
+            self.paused(phase)?;
+            drop(owner);
+            self.release()?;
+            assert!(reply.join().unwrap().is_err(), "reply escaped at {phase}");
+            Ok(())
+        })
+    }
+
+    fn checkpoint(&self, revision: u64, files: &[(u64, &str, &str)]) -> io::Result<()> {
+        let db = Connection::open_with_flags(
+            self.root.join("runtime.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (generation, names, baseline): (u64, Vec<u8>, Vec<u8>) = db
+            .query_row("SELECT revision,names,files FROM directories", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(generation, revision);
+        let entries: serde_json::Value = serde_json::from_slice(&baseline)?;
+        assert_eq!(entries.as_object().unwrap().len(), files.len());
+        let scope = Directory {
+            account: 7,
+            pair: "films".into(),
+            parent: 1,
+            root_marker: fs::read_to_string(self.local.join(".putio-sync-root"))?,
+        };
+        let map = NameMap::reopen(scope.clone(), &names)?;
+        for &(id, remote, local) in files {
+            let entry = map.get(id).expect("missing filename checkpoint");
+            assert_eq!((&*entry.remote, &*entry.local), (remote, local));
+            assert_eq!(map.reverse(local), Some(entry));
+            assert!(entries[id.to_string()]["identity"].is_u64());
+        }
+        for changed in [
+            Directory {
+                account: 8,
+                ..scope.clone()
+            },
+            Directory {
+                pair: "music".into(),
+                ..scope.clone()
+            },
+            Directory {
+                parent: 3,
+                ..scope.clone()
+            },
+            Directory {
+                root_marker: "other".into(),
+                ..scope.clone()
+            },
+        ] {
+            assert!(NameMap::reopen(changed, &names).is_err());
+        }
+        let mut query = db
+            .prepare("SELECT data FROM operations ORDER BY rowid")
+            .unwrap();
+        let mut receipts = std::collections::BTreeMap::new();
+        let mut count = 0;
+        for blob in query.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap() {
+            let record: serde_json::Value = serde_json::from_slice(&blob.unwrap())?;
+            for outcome in ["Committed", "Recovered"] {
+                let value = &record["outcome"][outcome];
+                if !value.is_null() {
+                    count += 1;
+                    receipts.insert(record["mapping"]["id"].to_string(), value.clone());
+                }
+            }
+        }
+        assert_eq!(count, revision);
+        assert_eq!(serde_json::to_value(receipts)?, entries);
+        if files.len() == 1 && files[0].0 == 2 {
+            let file = &entries["2"];
+            assert_eq!(file["identity"], self.local.join(MOVIE).metadata()?.ino());
+            assert_eq!(file["content"]["size"], 3);
+            let digest = file["content"]["sha256"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| format!("{:02x}", x.as_u64().unwrap()))
+                .collect::<String>();
+            assert_eq!(
+                digest,
+                if revision == 1 {
+                    "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4"
+                } else {
+                    "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+fn wait(mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready()? {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    let build = case.root.join("build");
+    assert!(
+        Process::new(env!("CARGO"))
+            .args([
+                "build",
+                "--quiet",
+                "--frozen",
+                "-p",
+                "putio-sync",
+                "--target-dir"
+            ])
+            .arg(&build)
+            .status()?
+            .success()
+    );
+    let cli = || {
+        let mut cmd = isolated(&build.join("debug/putio-sync"), &case.root);
+        cmd.args(["--profile", ".", "operation", "commit", "7", FIRST])
+            .stdout(Stdio::piped());
+        cmd
+    };
+    let owner = case.pair()?;
+    let initial = case.call(Command::Snapshot)?;
+    case.verify(FIRST, 2)?;
+    case.hold("Committed")?;
+    let mut lost = cli().stderr(Stdio::piped()).spawn()?;
+    case.paused("Committed")?;
+    drop(owner);
+    assert!(!lost.wait()?.success());
+    case.release()?;
+    let target = case.local.join(MOVIE);
+    let installed = target.metadata()?.ino();
+    let restarted = case.start()?;
+    let fresh = case.call(Command::Snapshot)?;
+    assert!(fresh.cursor > initial.cursor + 1);
+    let last = fresh.operation.unwrap();
+    assert_eq!(
+        (last.request.as_str(), last.outcome),
+        (FIRST, Outcome::Committed)
+    );
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let clients = [cli().spawn()?, cli().spawn()?];
+    for client in clients {
+        let result = client.wait_with_output()?;
+        assert!(result.status.success());
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains(&format!("Request {FIRST} | Committed"))
+        );
+    }
+    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Committed);
+    assert!(case.call(prepare(FIRST, 3)).is_err());
+    assert_eq!(case.call(Command::Snapshot)?.cursor, fresh.cursor);
+    assert_eq!(target.metadata()?.ino(), installed);
+    assert_eq!(fs::read(target)?, b"old");
+    assert!(case.plan()?.is_empty());
+    let other = Case::new()?;
+    let _other_owner = other.pair()?;
+    assert!(other.call(op(FIRST, Step::Inspect)).is_err());
+    drop(restarted);
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    Ok(())
+}
+
+#[test]
+fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()> {
+    for (phase, before, expected) in [
+        ("Intent", 0, Outcome::Intent),
+        ("Allocated", 1, Outcome::Allocated),
+        ("StageWritten", 1, Outcome::Allocated),
+        ("Staged", 1, Outcome::Staged),
+        ("Verified", 2, Outcome::Verified),
+        ("Ambiguous", 3, Outcome::Ambiguous),
+        ("Backup", 3, Outcome::Ambiguous),
+        ("Installed", 3, Outcome::Ambiguous),
+        ("Recording", 3, Outcome::Ambiguous),
+        ("Committed", 3, Outcome::Committed),
+    ] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        let remote = fs::read(case.root.join("replica.json"))?;
+        let mut commands = [
+            prepare(SECOND, 2),
+            op(SECOND, Step::Stage),
+            op(SECOND, Step::Verify),
+            commit(SECOND),
+        ]
+        .into_iter();
+        for _ in 0..before {
+            case.call(commands.next().unwrap())?;
+        }
+        case.crash(owner, phase, commands.next().unwrap())?;
+        let target = case.local.join(MOVIE);
+        let backup = case.root.join(format!("{SECOND}.previous"));
+        if matches!(phase, "Installed" | "Recording" | "Committed") {
+            assert_eq!(fs::read(&target)?, b"new");
+            assert_eq!(fs::read(&backup)?, b"old");
+        } else if phase == "Backup" {
+            assert!(!target.try_exists()?);
+            assert_eq!(fs::read(&backup)?, b"old");
+        } else {
+            assert_eq!(fs::read(&target)?, b"old");
+        }
+        let restarted = case.start()?;
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, expected, "{phase}");
+        if expected == Outcome::Ambiguous {
+            assert!(case.call(op(SECOND, Step::Cancel)).is_err());
+        }
+        assert_eq!(case.status(prepare(SECOND, 2))?, expected);
+        case.call(op(SECOND, Step::Stage))?;
+        case.call(op(SECOND, Step::Verify))?;
+        let state = case.status(commit(SECOND))?;
+        assert_eq!(
+            state,
+            if expected == Outcome::Ambiguous {
+                Outcome::Recovered
+            } else {
+                Outcome::Committed
+            },
+            "{phase}"
+        );
+        assert_eq!(fs::read(target)?, b"new");
+        assert_eq!(fs::read(backup)?, b"old");
+        assert_eq!(fs::read(case.root.join("replica.json"))?, remote);
+        assert!(case.plan()?.is_empty(), "{phase}");
+        drop(restarted);
+        case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_names_rename_once_while_another_reservation_is_blocked() -> io::Result<()> {
+    for phase in ["Staged", "Installed", "Committed"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let listing = |name: &str| {
+            case.files(&[
+                (2, name, b"two"),
+                (3, MOVIE, b"three"),
+                (4, "keep", b"four"),
+            ])
+        };
+        listing(MOVIE)?;
+        case.commit(FIRST, 2)?;
+        case.commit(SECOND, 3)?;
+        case.commit(THIRD, 4)?;
+        let blocked = case.local.join("keep");
+        fs::rename(&blocked, case.root.join("preserve"))?;
+        fs::write(&blocked, b"unrelated")?;
+        fs::write(case.local.join("taken.mp4"), b"taken")?;
+        listing("taken.mp4")?;
+        assert!(case.call(prepare(FOURTH, 4)).is_err());
+        let original = case.local.join(MOVIE).metadata()?.ino();
+        if phase == "Staged" {
+            case.call(prepare(FOURTH, 2))?;
+        } else {
+            case.verify(FOURTH, 2)?;
+        }
+        let step = if phase == "Staged" {
+            Step::Stage
+        } else {
+            Step::Commit
+        };
+        case.crash(owner, phase, op(FOURTH, step))?;
+        let next = case.start()?;
+        case.call(op(FOURTH, Step::Verify))?;
+        case.call(commit(FOURTH))?;
+        let movie = case.local.join("taken-2.mp4");
+        assert_eq!(movie.metadata()?.ino(), original);
+        assert_eq!(fs::read(movie)?, b"two");
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(fs::read(case.local.join("movie-3.mp4"))?, b"three");
+        assert_eq!(fs::read(case.local.join("taken.mp4"))?, b"taken");
+        assert_eq!(fs::read(&blocked)?, b"unrelated");
+        assert_eq!(fs::read(case.root.join("preserve"))?, b"four");
+        let changes = case.plan()?;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            (changes[0].remote, changes[0].action),
+            (Some(4), Action::Blocked)
+        );
+        drop(next);
+        case.checkpoint(
+            4,
+            &[
+                (2, "taken.mp4", "taken-2.mp4"),
+                (3, MOVIE, "movie-3.mp4"),
+                (4, "keep", "keep"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Commit,
+        Retry,
+        Cancel,
+        Stop,
+        ContendAndRestart,
+    }
+    use Event::*;
+    let mut schedules = vec![Vec::new()];
+    for event in [Commit, Retry, Cancel, Stop, ContendAndRestart] {
+        schedules = schedules
+            .into_iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(move |index| {
+                    let mut next = order.clone();
+                    next.insert(index, event);
+                    next
+                })
+            })
+            .collect();
+    }
+    schedules.retain(|order| order.iter().find(|e| matches!(e, Commit | Retry)) == Some(&Commit));
+    assert_eq!(schedules.len(), 60);
+    for order in schedules {
+        let case = Case::new()?;
+        let mut owner = case.pair()?;
+        case.verify(FIRST, 2)?;
+        let target = case.local.join(MOVIE);
+        let writes = order.iter().find(|e| matches!(e, Commit | Stop | Cancel)) == Some(&Commit);
+        let mut published = None;
+        let mut stopped = false;
+        for event in &order {
+            match event {
+                Commit if writes => {
+                    case.crash(owner, "Committed", commit(FIRST))?;
+                    published = Some(target.metadata()?.ino());
+                    owner = case.start()?;
+                }
+                Commit | Retry => {
+                    let applied = case.status(commit(FIRST));
+                    assert_eq!(
+                        matches!(applied, Ok(Outcome::Committed)),
+                        writes,
+                        "{order:?}"
+                    );
+                }
+                Cancel => {
+                    let cancelled = case.status(op(FIRST, Step::Cancel))?;
+                    assert_eq!(cancelled == Outcome::Cancelled, !writes, "{order:?}");
+                }
+                Stop => {
+                    assert!(case.call(Command::Stop)?.stopped);
+                    stopped = true;
+                }
+                ContendAndRestart => {
+                    let mut loser = case.spawn()?;
+                    wait(|| Ok(loser.0.try_wait()?.is_some()))?;
+                    assert!(!loser.0.wait()?.success());
+                    drop(owner);
+                    owner = case.start()?;
+                }
+            }
+            assert_eq!(
+                case.call(Command::Snapshot)?.stopped,
+                stopped,
+                "{order:?} after {event:?}"
+            );
+            assert_eq!(
+                target.try_exists()?,
+                published.is_some(),
+                "{order:?} after {event:?}"
+            );
+            if let Some(inode) = published {
+                assert_eq!(target.metadata()?.ino(), inode, "{order:?} after {event:?}");
+            }
+        }
+        case.call(Command::Start)?;
+        let retry = case.status(commit(FIRST))?;
+        assert_eq!(
+            retry,
+            if writes {
+                Outcome::Committed
+            } else {
+                Outcome::Cancelled
+            },
+            "{order:?}"
+        );
+        assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
+        assert_eq!(case.plan()?.is_empty(), writes, "{order:?}");
+        if writes {
+            assert_eq!(fs::read(target)?, b"old");
+        }
+        drop(owner);
+        if writes {
+            case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_remote_edit_or_missing_backup_blocks_the_commit() -> io::Result<()> {
+    for replace in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        if replace {
+            case.commit(FIRST, 2)?;
+            case.files(&[(2, MOVIE, b"new")])?;
+        }
+        case.verify(SECOND, 2)?;
+        let boundary = if replace { "Backup" } else { "Publishing" };
+        case.hold(boundary)?;
+        thread::scope(|scope| -> io::Result<()> {
+            let reply = scope.spawn(|| case.call(commit(SECOND)));
+            case.paused(boundary)?;
+            case.files(&[(2, MOVIE, b"bad")])?;
+            case.release()?;
+            assert!(reply.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        drop(owner);
+        let _next = case.start()?;
+        let stage = case.root.join(format!("{SECOND}.stage"));
+        let expected = if replace { b"new" } else { b"old" };
+        assert_eq!(fs::read(&stage)?, expected);
+        case.files(&[(2, MOVIE, expected)])?;
+        if replace {
+            let backup = case.root.join(format!("{SECOND}.previous"));
+            let saved = case.root.join("saved");
+            fs::rename(&backup, &saved)?;
+            assert!(case.call(commit(SECOND)).is_err());
+            assert_eq!(fs::read(&saved)?, b"old");
+            assert!(!case.local.join(MOVIE).try_exists()?);
+            fs::rename(saved, backup)?;
+        }
+        assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
+        assert_eq!(fs::read(case.local.join(MOVIE))?, expected);
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.verify(FIRST, 2)?;
+    case.call(Command::Stop)?;
+    assert!(case.call(commit(FIRST)).is_err());
+    drop(owner);
+    let _next = case.start()?;
+    assert!(case.call(commit(FIRST)).is_err());
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    case.call(Command::Start)?;
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.call(prepare(FIRST, 2))?;
+    case.call(prepare(SECOND, 2))?;
+    let fault = case.root.join("source-timeout");
+    let clock = case.root.join("clock-ms");
+    let mut ms = 1_900_000_000_000_u128;
+    fs::write(&clock, ms.to_string())?;
+    fs::write(&fault, b"")?;
+    case.crash(owner, "Deferred", op(FIRST, Step::Stage))?;
+    let _restart = case.start()?;
+    assert!(case.call(op(SECOND, Step::Stage)).is_err());
+    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    for (i, backoff) in [1000, 2000, 4000].into_iter().enumerate() {
+        let inspect = || -> io::Result<_> {
+            Ok(case
+                .call(op(FIRST, Step::Inspect))?
+                .operation
+                .unwrap()
+                .retry
+                .unwrap())
+        };
+        let saved = inspect()?;
+        assert_eq!(usize::from(saved.attempts), i + 1);
+        assert!(saved.message.contains("timed out"));
+        let deadline = saved
+            .after
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert!((backoff..backoff + backoff / 2).contains(&(deadline - ms)));
+        fs::remove_file(&fault)?;
+        fs::write(&clock, (deadline - 1).to_string())?;
+        for step in [Step::Stage, Step::Retry] {
+            assert!(case.call(op(FIRST, step)).is_err());
+            assert_eq!(inspect()?, saved);
+        }
+        assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
+        ms = deadline;
+        fs::write(&clock, ms.to_string())?;
+        if i < 2 {
+            fs::write(&fault, b"")?;
+            assert!(case.call(op(FIRST, Step::Stage)).is_err());
+        } else {
+            assert!(
+                case.call(op(FIRST, Step::Stage))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("operation retry")
+            );
+            assert!(
+                case.call(op(FIRST, Step::Retry))?
+                    .operation
+                    .unwrap()
+                    .retry
+                    .is_none()
+            );
+        }
+    }
+    case.verify(FIRST, 2)?;
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.call(prepare(FIRST, 2))?;
+    case.call(prepare(SECOND, 2))?;
+    drop(owner);
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let reserved: u64 = db
+        .query_row("SELECT sum(reserved) FROM operations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(reserved, 6);
+    db.execute(
+        "UPDATE operations SET reserved=?1 WHERE id=?2",
+        rusqlite::params![i64::MAX, FIRST],
+    )
+    .unwrap();
+    drop(db);
+    let _restart = case.start()?;
+    assert!(
+        case.call(op(SECOND, Step::Stage))
+            .unwrap_err()
+            .to_string()
+            .contains("Free space")
+    );
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(case.status(op(SECOND, Step::Stage))?, Outcome::Staged);
+    assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<()> {
+    let first = Case::new()?;
+    let owner = first.pair()?;
+    first.commit(FIRST, 2)?;
+    let lock = first.root.join("owner.lock");
+    fs::rename(&lock, first.root.join("held"))?;
+    let mut competing = first.spawn()?;
+    wait(|| Ok(competing.0.try_wait()?.is_some()))?;
+    assert!(!competing.0.wait()?.success());
+    assert_eq!(first.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+    drop(owner);
+    let other = Case::new()?;
+    fs::copy(first.root.join("held"), other.root.join("owner.lock"))?;
+    fs::copy(
+        first.root.join("runtime.sqlite"),
+        other.root.join("runtime.sqlite"),
+    )?;
+    let mut copied = other.spawn()?;
+    wait(|| Ok(copied.0.try_wait()?.is_some()))?;
+    assert!(!copied.0.wait()?.success());
+    assert!(!other.root.join(sync_client::SOCKET).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_inconsistent_checkpoint_cannot_be_reused() -> io::Result<()> {
+    for damage in [
+        "DELETE FROM directories",
+        "DELETE FROM operations",
+        "UPDATE directories SET revision=0",
+        "UPDATE directories SET files=CAST('{}' AS BLOB)",
+        "UPDATE directories SET names=CAST(replace(CAST(names AS TEXT),'movie.mp4','other.mp4') AS BLOB)",
+    ] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        drop(owner);
+        let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+        assert_eq!(db.execute(damage, []).unwrap(), 1);
+        drop(db);
+        let mut next = case.spawn()?;
+        wait(|| Ok(next.0.try_wait()?.is_some() || case.call(Command::Snapshot).is_ok()))?;
+        assert!(
+            next.0.try_wait()?.is_some_and(|exit| !exit.success()),
+            "reopened damaged evidence after {damage}"
+        );
+        assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_stage_and_verify_replies_cannot_authorize_publication() -> io::Result<()> {
+    let case = Case::new()?;
+    let mut owner = case.pair()?;
+    case.call(prepare(FIRST, 2))?;
+    for (step, phase, outcome) in [
+        (Step::Stage, "Staged", Outcome::Staged),
+        (Step::Verify, "Verified", Outcome::Verified),
+    ] {
+        assert!(case.call(commit(FIRST)).is_err());
+        case.crash(owner, phase, op(FIRST, step))?;
+        owner = case.start()?;
+        let snapshot = case.call(Command::Snapshot)?;
+        for _ in 0..2 {
+            assert_eq!(case.status(op(FIRST, step))?, outcome);
+            assert!(!case.local.join(MOVIE).try_exists()?);
+        }
+        assert_eq!(snapshot.cursor, case.call(Command::Snapshot)?.cursor);
+    }
+    case.crash(owner, "Publishing", commit(FIRST))?;
+    let _next = case.start()?;
+    assert_eq!(
+        case.status(op(FIRST, Step::Cancel)).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Recovered);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.call(prepare(FIRST, 2))?;
+    case.crash(owner, "Created", op(FIRST, Step::Stage))?;
+    let _next = case.start()?;
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    assert_eq!(fs::read(&stage)?, b"");
+    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    fs::write(&stage, b"preserve")?;
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    case.commit(SECOND, 2)?;
+    assert_eq!(fs::read(&stage)?, b"preserve");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn partial_stage_requires_a_verified_prefix_before_resuming_or_cleaning_up() -> io::Result<()> {
+    for cancel in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let bytes: Vec<u8> = (0..100).collect();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        case.call(prepare(FIRST, 2))?;
+        case.crash(owner, "Allocated", op(FIRST, Step::Stage))?;
+        let stage = case.root.join(format!("{FIRST}.stage"));
+        let inode = stage.metadata()?.ino();
+        fs::write(&stage, &bytes[..68])?;
+        let stopped = case.start()?;
+        case.call(Command::Stop)?;
+        drop(stopped);
+        let _restart = case.start()?;
+        assert!(case.call(op(FIRST, Step::Stage)).is_err());
+        assert_eq!(fs::read(&stage)?, &bytes[..68]);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        case.call(Command::Start)?;
+        let step = if cancel { Step::Cancel } else { Step::Stage };
+        fs::write(&stage, &bytes[1..69])?;
+        assert!(case.call(op(FIRST, step)).is_err());
+        assert_eq!(fs::read(&stage)?, &bytes[1..69]);
+        fs::write(&stage, &bytes[..68])?;
+        if cancel {
+            assert_eq!(case.status(op(FIRST, step))?, Outcome::Cancelled);
+            assert!(!case.local.join(MOVIE).try_exists()?);
+        } else {
+            assert_eq!(case.status(op(FIRST, step))?, Outcome::Staged);
+            case.call(op(FIRST, Step::Verify))?;
+            case.call(commit(FIRST))?;
+            assert_eq!(fs::read(case.local.join(MOVIE))?, bytes);
+            assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
+            assert!(case.plan()?.is_empty());
+        }
+        assert!(!stage.try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::Result<()> {
+    use sync_core::folders::{Catalog, Entry, FileId};
+    use sync_core::profile::{Profile, RemoteDecision, Source};
+    use sync_testkit::api::{APPEND, CREATE, Client};
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    let local = case.local.join(MOVIE);
+    fs::write(&local, b"new")?;
+    assert_eq!(case.plan()?[0].action, Action::Upload);
+    drop(owner);
+    let source = || -> io::Result<Source> {
+        let files = sync_testkit::replica(&case.root)?;
+        let catalog = Catalog::new(
+            7,
+            [
+                Entry {
+                    id: FileId::new(1),
+                    parent: FileId::ROOT,
+                    name: "Films".into(),
+                    directory: true,
+                },
+                Entry {
+                    id: FileId::new(2),
+                    parent: FileId::new(1),
+                    name: MOVIE.into(),
+                    directory: false,
+                },
+            ],
+        )?
+        .with_complete_trees(&[FileId::new(1)])?;
+        Source::new(
+            catalog,
+            files.into_iter().map(|(id, _, v)| (id, v)).collect(),
+        )
+    };
+    let server = Fixture::start(42)?;
+    let client = Client::new(&server.address, server.token.clone())?;
+    let update = |request| -> io::Result<RemoteDecision> {
+        let mut profile = Profile::open(&case.root)?;
+        let decision = profile.remote_update(&source()?, 2, "films", 2, request)?;
+        if let RemoteDecision::SubmitOnce(file) = decision {
+            let data = fs::read(&local)?;
+            assert_eq!(file.identity, local.metadata()?.ino());
+            assert_eq!(data, b"new");
+            let created =
+                client.request(CREATE, "Tus-Resumable: 1.0.0\r\nUpload-Length: 3\r\n", &[])?;
+            assert_eq!(created.status, 201);
+            let reply = client.request(APPEND,
+                "Tus-Resumable: 1.0.0\r\nUpload-Offset: 0\r\nContent-Type: application/offset+octet-stream\r\nX-Fixture-Drop-Reply: 1\r\n",
+                &data);
+            assert_eq!(
+                reply.err().unwrap().to_string(),
+                "Incomplete fixture response."
+            );
+        }
+        Ok(decision)
+    };
+    assert!(matches!(update(SECOND)?, RemoteDecision::SubmitOnce(_)));
+    let restart = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    assert!(case.call(commit(SECOND)).is_err());
+    assert!(case.call(op(SECOND, Step::Cancel)).is_err());
+    drop(restart);
+    assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
+    assert!(update(THIRD).is_err());
+    case.files(&[(2, MOVIE, b"bad")])?;
+    assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
+    let record = server.finish()?;
+    assert_eq!(record.requests, [CREATE, APPEND]);
+    assert_eq!(record.uploaded, b"new");
+    case.files(&[(2, MOVIE, &record.uploaded)])?;
+    assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
+    assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
+    case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
+    let last = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(fs::read(&local)?, b"new");
+    drop(last);
+    fs::write(&local, b"next")?;
+    Profile::open(&case.root)?
+        .deadlines()
+        .record_api(std::time::SystemTime::now() + Duration::from_secs(600))?;
+    let mut limited = Profile::open(&case.root)?;
+    assert!(
+        limited
+            .remote_update(&source()?, 2, "films", 2, THIRD)
+            .unwrap_err()
+            .to_string()
+            .contains("Rate limited")
+    );
+    assert!(limited.operation(7, THIRD).is_err());
+    Ok(())
+}
+
+#[test]
+fn competing_confirmations_only_consume_one_verified_generation() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.verify(FIRST, 2)?;
+    case.verify(SECOND, 2)?;
+    let (a, b) = thread::scope(|scope| {
+        let a = scope.spawn(|| case.status(commit(FIRST)));
+        let b = scope.spawn(|| case.status(commit(SECOND)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let loser = match (a, b) {
+        (Ok(Outcome::Committed), Err(_)) => SECOND,
+        (Err(_), Ok(Outcome::Committed)) => FIRST,
+        other => panic!("expected one receipt, got {other:?}"),
+    };
+    drop(owner);
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let _restart = case.start()?;
+    assert!(case.call(commit(loser)).is_err());
+    assert_eq!(case.status(op(loser, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancel_survives_cleanup_failure_and_never_unlinks_a_substitute() -> io::Result<()> {
+    for phase in ["CleanupPending", "Cleaned", "Cancelled"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.verify(FIRST, 2)?;
+        let stage = case.root.join(format!("{FIRST}.stage"));
+        case.crash(owner, phase, op(FIRST, Step::Cancel))?;
+        let _restart = case.start()?;
+        if phase == "CleanupPending" {
+            let saved = case.root.join("intact");
+            fs::rename(&stage, &saved)?;
+            fs::write(&stage, b"old")?;
+            assert!(case.call(op(FIRST, Step::Cancel)).is_err());
+            assert_eq!(case.status(commit(FIRST))?, Outcome::CleanupPending);
+            assert_eq!(fs::read(&stage)?, b"old");
+            fs::rename(&stage, case.root.join("other"))?;
+            fs::rename(saved, &stage)?;
+        }
+        assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+        assert!(!stage.try_exists()?);
+        assert_eq!(case.status(commit(FIRST))?, Outcome::Cancelled);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.call(prepare(FIRST, 2))?;
+    let target = case.local.join(MOVIE);
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    assert!(!stage.try_exists()? && !target.try_exists()?);
+    case.files(&[(2, MOVIE, b"old")])?;
+    fs::write(&stage, b"unowned")?;
+    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    assert_eq!(fs::read(&stage)?, b"unowned");
+    fs::rename(&stage, case.root.join("intact"))?;
+    case.verify(FIRST, 2)?;
+    drop(owner);
+    let _owner = case.start()?;
+    let marker = case.local.join(".putio-sync-root");
+    let saved = fs::read(&marker)?;
+    fs::write(&marker, b"0123456789abcdef0123456789abcdef")?;
+    assert!(case.call(commit(FIRST)).is_err());
+    fs::write(&marker, &saved)?;
+    let away = case.root.join("away");
+    fs::rename(&case.local, &away)?;
+    fs::create_dir(&case.local)?;
+    fs::write(&marker, &saved)?;
+    assert!(case.call(commit(FIRST)).is_err());
+    assert_eq!(fs::read_dir(&case.local)?.count(), 1);
+    fs::rename(&case.local, case.root.join("substitute"))?;
+    fs::rename(away, &case.local)?;
+    assert!(
+        case.call(Command::Operation {
+            account: 8,
+            request: FIRST.into(),
+            step: Step::Commit
+        })
+        .is_err()
+    );
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert!(case.call(commit(FIRST)).is_err());
+    case.files(&[(2, MOVIE, b"old")])?;
+    fs::write(&target, b"occupant")?;
+    assert!(case.call(commit(FIRST)).is_err());
+    assert_eq!(fs::read(&target)?, b"occupant");
+    fs::rename(&target, case.root.join("first-arrival"))?;
+    case.hold("Publishing")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let commit = scope.spawn(|| case.call(commit(FIRST)));
+        case.paused("Publishing")?;
+        fs::write(&target, b"last-instant arrival")?;
+        case.release()?;
+        assert!(
+            commit.join().unwrap().is_err(),
+            "late occupant was overwritten"
+        );
+        Ok(())
+    })?;
+    assert_eq!(fs::read(&target)?, b"last-instant arrival");
+    assert_eq!(fs::read(&stage)?, b"old");
+    assert!(case.call(commit(FIRST)).is_err());
+    assert_eq!(fs::read(&target)?, b"last-instant arrival");
+    Ok(())
+}
+
+#[test]
+fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.verify(FIRST, 2)?;
+    let pause = |revision, paused| Command::Pause {
+        account: 7,
+        revision,
+        name: "films".into(),
+        paused,
+    };
+    case.call(pause(2, true))?;
+    drop(owner);
+    let _owner = case.start()?;
+    assert!(case.call(commit(FIRST)).is_err());
+    case.call(Command::Stop)?;
+    case.call(Command::Start)?;
+    assert!(case.plan().is_err());
+    case.call(pause(3, false))?;
+    assert!(case.call(commit(FIRST)).is_err());
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn competing_owners_and_interrupted_schema_upgrade_preserve_pending_config() -> io::Result<()> {
+    for phase in ["Migrating", "SchemaCommitted", "Migrated"] {
+        for exchanged in [false, true] {
+            let case = Case::new()?;
+            let next = "download_limit_kib = 250\n";
+            let checkpoint =
+                serde_json::json!({"active":INITIAL, "bindings":{}, "prepared":[next,{}]});
+            let original = format!("7\n\0{checkpoint}");
+            fs::write(case.root.join("sync.db"), &original)?;
+            fs::write(
+                case.root.join("config.toml"),
+                if exchanged { next } else { INITIAL },
+            )?;
+            fs::write(
+                case.root.join("config.pending"),
+                if exchanged { INITIAL } else { next },
+            )?;
+            case.hold(phase)?;
+            let mut owners = [case.spawn()?, case.spawn()?];
+            case.paused(phase)?;
+            wait(|| Ok(owners[0].0.try_wait()?.is_some() || owners[1].0.try_wait()?.is_some()))?;
+            let exits = owners
+                .iter_mut()
+                .filter_map(|child| child.0.try_wait().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(exits.len(), 1);
+            assert!(!exits[0].success());
+            drop(owners);
+            case.release()?;
+            assert_eq!(fs::read_to_string(case.root.join("sync.db"))?, original);
+            assert!(case.root.join("config.pending").try_exists()?);
+            let _winner = case.start()?;
+            let status = case.call(Command::Snapshot)?;
+            let expected = if exchanged { (8, 250) } else { (7, 100) };
+            assert_eq!((status.revision, status.download_limit_kib), expected);
+            assert!(!case.root.join("config.pending").try_exists()?);
+            assert_eq!(
+                fs::read_to_string(case.root.join("config.toml"))?,
+                if exchanged { next } else { INITIAL }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn locked_or_newer_database_and_incompatible_client_fail_closed() -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let case = Case::new()?;
+    fs::write(case.root.join("sync.db"), format!("7\n{INITIAL}"))?;
+    let db = case.root.join("runtime.sqlite");
+    let blocker = Connection::open(&db).unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600))?;
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let reject = || -> io::Result<()> {
+        let mut child = case.spawn()?;
+        wait(|| Ok(child.0.try_wait()?.is_some()))?;
+        assert!(!child.0.wait()?.success());
+        assert_eq!(
+            fs::read_to_string(case.root.join("sync.db"))?,
+            format!("7\n{INITIAL}")
+        );
+        Ok(())
+    };
+    reject()?;
+    blocker
+        .execute_batch("ROLLBACK; PRAGMA user_version=99")
+        .unwrap();
+    reject()?;
+    blocker.execute_batch("PRAGMA user_version=0").unwrap();
+    drop(blocker);
+    let _owner = case.start()?;
+    let mut stream = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(b"[4,{\"SetLimit\":{\"revision\":7,\"kib\":123}}]\n")?;
+    assert_eq!(stream.read(&mut [0])?, 0);
+    assert_eq!(case.call(Command::Snapshot)?.revision, 7);
+    assert_eq!(fs::read_to_string(case.root.join("config.toml"))?, INITIAL);
+    Ok(())
+}

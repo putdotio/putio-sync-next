@@ -14,7 +14,11 @@ on:
       - crates/sync-core/src/folders/**
       - crates/sync-core/src/planner.rs
       - crates/sync-core/src/profile.rs
+      - crates/sync-core/src/profile/**
       - crates/sync-client/**
+      - crates/putio-sync/**
+      - crates/sync-daemon/tests/recovery.rs
+      - crates/sync-daemon/tests/recovery/**
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/**
       - crates/sync-daemon/tests/apfs.rs
@@ -49,6 +53,8 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-daemon --bin sync-daemon service::auth::tests::terminal
+          cargo test --frozen -p sync-daemon --features fixture --test recovery
           cargo test --frozen -p sync-core --lib --test folders --test planner
           cargo test --frozen -p sync-daemon --features fixture --test apfs --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/apfs-build.jsonl"
       - name: Check replacement, recovery and the overwrite control
