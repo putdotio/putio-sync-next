@@ -1,2 +1,7 @@
-# putio-sync-next
-Rust SDK, sync engine, CLI and Rune desktop app for put.io
+# put.io Sync
+
+The Rust rewrite of the folder sync CLI and desktop app is in development.
+The CLI and Rune desktop app will share a sync engine. The Rust SDK will ship separately.
+
+Follow the [rewrite epic](https://github.com/putdotio/putio-sync-next/issues/1) for progress.
+For current releases, use the [CLI](https://github.com/putdotio/putio-sync/releases/latest) or [desktop app](https://github.com/putdotio/putio-sync-desktop/releases/latest).
