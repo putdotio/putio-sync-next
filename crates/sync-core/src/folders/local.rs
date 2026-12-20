@@ -2,6 +2,7 @@ use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, openat,
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
@@ -79,7 +80,11 @@ fn marker(dir: &File) -> io::Result<Option<String>> {
 }
 
 impl Root {
-    pub fn inspect(path: &Path, profile: &Path) -> io::Result<(Self, File)> {
+    pub fn inspect(
+        path: &Path,
+        profile: &Path,
+        expected: Option<&Self>,
+    ) -> io::Result<(Self, File)> {
         let (dir, parents) = open(path).map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -87,6 +92,11 @@ impl Root {
             )
         })?;
         let id = identity(&dir)?;
+        if let Some(original) = expected
+            && original.id != id
+        {
+            return Err(Self::replaced());
+        }
         let (owner, ancestors) = open(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
         if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
@@ -105,19 +115,27 @@ impl Root {
         {
             return Err(io::Error::other("Restore write access to the folder."));
         }
-        Ok((
-            Self {
-                id,
-                parents,
-                marker: marker(&dir).map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        "Restore the original .putio-sync-root marker without symlinks.",
-                    )
-                })?,
-            },
-            dir,
-        ))
+        let root = Self {
+            id,
+            parents,
+            marker: marker(&dir).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    "Restore the original .putio-sync-root marker without symlinks.",
+                )
+            })?,
+        };
+        if let Some(original) = expected {
+            original.check(&root)?;
+        }
+        Ok((root, dir))
+    }
+
+    pub fn overlaps_location(&self, path: &Path) -> bool {
+        open(path).is_ok_and(|(dir, parents)| {
+            parents.contains(&self.id)
+                || identity(&dir).is_ok_and(|id| self.id == id || self.parents.contains(&id))
+        })
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -129,11 +147,15 @@ impl Root {
 
     pub fn check(&self, current: &Self) -> io::Result<()> {
         if self.id != current.id || self.marker.is_none() || self.marker != current.marker {
-            return Err(io::Error::other(
-                "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
-            ));
+            return Err(Self::replaced());
         }
         Ok(())
+    }
+
+    fn replaced() -> io::Error {
+        io::Error::other(
+            "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
+        )
     }
 
     pub fn mark(&mut self, dir: File) -> io::Result<()> {
@@ -165,11 +187,16 @@ pub(super) fn walk(
     }
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
-        let name = entry.file_name().to_str().map_err(io::Error::other)?;
-        if matches!(name, "." | "..") || (prefix.as_os_str().is_empty() && name == MARKER) {
+        let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." || (prefix.as_os_str().is_empty() && name == MARKER) {
             continue;
         }
         let path = prefix.join(name);
+        if name.to_str().is_none() {
+            return Err(io::Error::other(format!(
+                "Rename {path:?} using UTF-8 before previewing."
+            )));
+        }
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
         if filters.excluded(&path) {
@@ -182,7 +209,7 @@ pub(super) fn walk(
                 if filters.excluded_directory(&path) {
                     continue;
                 }
-                let sub = child(dir, name.as_ref())?;
+                let sub = child(dir, name)?;
                 if identity(&sub)?.device != identity(dir)?.device {
                     return Err(io::Error::other("Select nested volumes separately."));
                 }
@@ -190,9 +217,9 @@ pub(super) fn walk(
             }
             FileType::RegularFile => visit(&path, false)?,
             _ => {
-                return Err(io::Error::other(
-                    "Preview cannot follow links or special files.",
-                ));
+                return Err(io::Error::other(format!(
+                    "Exclude the link or special file {path:?} before previewing."
+                )));
             }
         }
     }

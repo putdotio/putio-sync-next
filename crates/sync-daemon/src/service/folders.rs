@@ -63,6 +63,7 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal) -> Preview {
             .settings
             .pairs
             .iter()
+            .filter(|(name, _)| preview.reviewed.contains(*name))
             .map(|(name, spec)| {
                 let remote = catalog
                     .directories()

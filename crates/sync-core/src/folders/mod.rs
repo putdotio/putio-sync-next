@@ -7,7 +7,7 @@ pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +47,7 @@ pub struct Observation {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Preview {
     pub settings: Settings,
+    pub reviewed: BTreeSet<String>,
     pub removed: Vec<String>,
     pub observations: Vec<Observation>,
     bindings: Bindings,
@@ -90,11 +91,9 @@ impl Bindings {
             let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
             let valid = (|| -> io::Result<()> {
                 remote?;
-                let (root, _) = Root::inspect(&pair.local, profile)?;
-                binding
-                    .ok_or_else(|| io::Error::other("Verify this folder first."))?
-                    .root
-                    .check(&root)?;
+                let expected =
+                    binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
+                let (root, _) = Root::inspect(&pair.local, profile, Some(&expected.root))?;
                 roots.insert(name.clone(), root);
                 Ok(())
             })();
@@ -186,9 +185,33 @@ impl Preview {
         let mut handles = BTreeMap::new();
         let mut proposed = bindings.clone();
         let mut saved = BTreeMap::new();
+        let old = bindings.0.get(&account);
+        let saved_pair = |name: &str| {
+            old.and_then(|m| m.get(name))
+                .ok_or_else(|| io::Error::other("Missing original folder identity."))
+        };
+        let full_scan = settings == previous || settings.exclude != previous.exclude;
         for (name, pair) in &settings.pairs {
             catalog.directory(pair.remote)?;
-            let (root, dir) = Root::inspect(&pair.local, profile)
+            if !full_scan && previous.pairs.get(name) == Some(pair) {
+                let binding = saved_pair(name)?;
+                roots.insert(name.clone(), binding.root.clone());
+                saved.insert(name.clone(), binding.clone());
+                continue;
+            }
+            if let Some(before) = previous.pairs.get(name)
+                && before.local != pair.local
+            {
+                Root::inspect(&before.local, profile, Some(&saved_pair(name)?.root))
+                    .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+            }
+            let existing = previous
+                .pairs
+                .iter()
+                .find(|(_, spec)| spec.local == pair.local)
+                .map(|(key, _)| saved_pair(key))
+                .transpose()?;
+            let (root, dir) = Root::inspect(&pair.local, profile, existing.map(|b| &b.root))
                 .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
@@ -196,6 +219,7 @@ impl Preview {
                     if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
+                        || (existing.is_none() && root.overlaps_location(&spec.local))
                     {
                         return Err(io::Error::other(format!(
                             "{name}: choose a folder separate from other accounts."
@@ -203,13 +227,16 @@ impl Preview {
                     }
                 }
             }
-            let old = bindings.0.get(&account);
-            for (key, spec) in &previous.pairs {
-                if spec.local == pair.local {
-                    old.and_then(|m| m.get(key))
-                        .ok_or_else(|| io::Error::other("Missing original folder identity."))?
-                        .root
-                        .check(&root)?;
+            if existing.is_none() {
+                for (key, spec) in &previous.pairs {
+                    if root.overlaps_location(&spec.local) {
+                        if let Some(retained) = settings.pairs.get(key)
+                            && retained.local == spec.local
+                        {
+                            return Err(overlap(name, key, "local"));
+                        }
+                        Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root))?;
+                    }
                 }
             }
             saved.insert(
@@ -227,7 +254,8 @@ impl Preview {
         }
         let mut observations = Vec::new();
         let mut budget = 128 * 1024_usize;
-        for (name, pair) in &settings.pairs {
+        for (name, dir) in &handles {
+            let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
             let mut observe = |path: &Path, directory, remote_id| {
                 budget = budget
@@ -246,12 +274,10 @@ impl Preview {
                 });
                 Ok::<_, io::Error>(())
             };
-            local::walk(
-                &handles[name],
-                Path::new(""),
-                &filters,
-                &mut |path, directory| observe(path, directory, None),
-            )?;
+            local::walk(dir, Path::new(""), &filters, &mut |path, directory| {
+                observe(path, directory, None)
+            })
+            .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
             let base = &catalog.directory(pair.remote)?.path;
             for (&id, entry) in &catalog.entries {
                 if entry.ancestors.contains(&pair.remote) {
@@ -280,6 +306,7 @@ impl Preview {
             .collect();
         Ok(Self {
             settings,
+            reviewed: handles.into_keys().collect(),
             removed,
             observations,
             bindings: proposed,
@@ -290,7 +317,11 @@ impl Preview {
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {
         if let Some(pairs) = self.bindings.0.get_mut(&self.catalog.account) {
             for (name, binding) in pairs {
-                let (current, dir) = Root::inspect(&self.settings.pairs[name].local, profile)?;
+                if !self.reviewed.contains(name) {
+                    continue;
+                }
+                let (current, dir) =
+                    Root::inspect(&self.settings.pairs[name].local, profile, None)?;
                 if current != binding.root {
                     return Err(io::Error::other("Folder changed. Preview again."));
                 }

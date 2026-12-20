@@ -141,7 +141,7 @@ fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> i
             .iter()
             .any(|(path, _, _)| path.ends_with("preview.jpg"))
     );
-    assert_eq!(after.len(), before.len() + 4);
+    assert!(clean.preview.observations.iter().all(|o| o.pair == "films"));
     for id in [None, Some(5)] {
         assert!(after.contains(&("Extras/cache/preview.jpg".into(), id, false)));
     }
@@ -159,6 +159,126 @@ fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> i
     );
     assert_eq!(fs::read(disk.music.join("Static Bloom.flac"))?, b"music");
     assert_eq!(p.folders(&remote)?.1[1], states[1]);
+    Ok(())
+}
+
+#[test]
+fn editing_music_preserves_the_missing_or_substituted_films_binding() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let catalog = catalog(7)?;
+    let original = disk.films.with_file_name("Original");
+    let mut p = disk.configured(&catalog)?;
+    p.pause(&catalog, 2, "films", true)?;
+    let first = disk.config().replace("= 42", "= 43");
+    let second = disk.config().replace("= 42", "= 44");
+    fs::rename(&disk.films, &original)?;
+    let preview = p.preview(&catalog, 3, first.clone())?;
+    assert!(
+        preview
+            .preview
+            .observations
+            .iter()
+            .all(|o| o.pair == "music")
+    );
+    let token = preview.token.clone();
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    assert!(!disk.films.try_exists()?);
+    fs::create_dir(&disk.films)?;
+    symlink(&disk.music, disk.films.join("do-not-read"))?;
+    let relocation = disk.films.with_file_name("Relocated");
+    fs::create_dir(&relocation)?;
+    for invalid in [
+        first.clone(),
+        first.replace("download'", "two-way'"),
+        first.replace("Films", "Relocated"),
+        first.replace("*.tmp", "*.part"),
+        first.replace("**/cache/**", "cache"),
+        first.replace("remote = 2", "remote = 3"),
+        first.replace("Music", "Films"),
+        first.replace("Music", "Original"),
+    ] {
+        assert!(
+            p.preview(&catalog, 4, invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    let token = p.preview(&catalog, 4, second.clone())?.token.clone();
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    drop(p);
+    let mut p = disk.open()?;
+    let states = p.folders(&catalog)?.1;
+    assert!(states[0].paused && states[0].unavailable.is_some());
+    assert!(states[1].unavailable.is_none());
+    assert_eq!(states[1].pair.download_limit_kib, Some(44));
+    assert_eq!(fs::read_dir(&disk.films)?.count(), 1);
+    assert!(!disk.films.join(MARKER).try_exists()?);
+    assert_eq!(fs::read_to_string(disk.root.join("config.toml"))?, second);
+    fs::remove_file(disk.films.join("do-not-read"))?;
+    fs::remove_dir(&disk.films)?;
+    fs::rename(original, &disk.films)?;
+    let states = p.folders(&catalog)?.1;
+    assert!(states[0].paused && states[0].unavailable.is_none());
+    p.pause(&catalog, 5, "films", false)?;
+    Ok(())
+}
+
+#[test]
+fn case_alias_below_a_replacement_cannot_acquire_a_marker() -> io::Result<()> {
+    let disk = Disk::new()?;
+    if !disk.films.with_file_name("fILMS").try_exists()? {
+        return Ok(());
+    }
+    let remote = catalog(7)?;
+    let mut p = disk.configured(&remote)?;
+    fs::rename(&disk.films, disk.films.with_file_name("Original"))?;
+    fs::create_dir_all(disk.films.join("Extras"))?;
+    let config = disk.config().replace("Music", "fILMS/Extras");
+    assert!(p.preview(&remote, 2, config).is_err());
+    assert_eq!(fs::read_dir(disk.films.join("Extras"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn an_unchanged_tree_does_not_consume_an_edits_preview_budget() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let catalog = catalog(7)?;
+    let mut p = disk.configured(&catalog)?;
+    for i in 0..550 {
+        fs::write(disk.films.join(format!("{i}-{}", "x".repeat(190))), [])?;
+    }
+    let config = disk.config();
+    let edited = config.replace("= 42", "= 43");
+    let full = p
+        .preview(&catalog, 2, config.clone())
+        .err()
+        .expect("whole tree");
+    assert!(full.to_string().contains("smaller tree"));
+    assert!(
+        p.preview(&catalog, 2, config.replace("*.tmp", "*.part"))
+            .is_err()
+    );
+    let token = p.preview(&catalog, 2, edited)?.token.clone();
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    assert_eq!(p.folders(&catalog)?.1[1].pair.download_limit_kib, Some(43));
+    Ok(())
+}
+
+#[test]
+fn an_unsafe_path_is_named_without_terminal_control_sequences() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.open()?;
+    symlink(&disk.music, disk.films.join("Extras/unsafe\n\u{1b}[2J"))?;
+    let err = p
+        .preview(&remote, 1, disk.config())
+        .err()
+        .expect("symlink")
+        .to_string();
+    assert!(
+        err.contains("films") && err.contains("Extras/unsafe"),
+        "{err}"
+    );
+    assert!(!err.chars().any(char::is_control), "{err:?}");
     Ok(())
 }
 
