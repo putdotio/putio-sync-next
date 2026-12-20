@@ -920,6 +920,18 @@ fn partial_stage_requires_a_verified_prefix_before_resuming_or_cleaning_up() -> 
 
 #[test]
 fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::Result<()> {
+    remote_receipt(None)
+}
+
+#[test]
+fn remote_receipt_preserves_later_local_changes() -> io::Result<()> {
+    for edit in ["atomic", "in-place", "delete"] {
+        remote_receipt(Some(edit))?;
+    }
+    Ok(())
+}
+
+fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     use sync_core::folders::{Catalog, Entry, FileId};
     use sync_core::profile::{Profile, RemoteDecision, Source};
     use sync_testkit::api::{APPEND, CREATE, Client};
@@ -994,12 +1006,24 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
     })?;
     reconcile::other(&case)?;
     drop(restart);
+    match edit {
+        Some("atomic") => {
+            let temp = case.local.join("temp");
+            fs::write(&temp, b"later")?;
+            fs::rename(temp, &local)?;
+        }
+        Some("in-place") => fs::write(&local, b"later")?,
+        Some("delete") => fs::remove_file(&local)?,
+        _ => {}
+    }
     case.files(&[(2, MOVIE, b"bad"), (3, "other", b"x")])?;
     assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
     let record = server.finish()?;
     assert_eq!(record.requests, [CREATE, APPEND]);
     assert_eq!(record.uploaded, b"new");
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
+    case.files(&[(2, "different", &record.uploaded), (3, "other", b"x")])?;
+    assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
     case.files(&[(2, MOVIE, &record.uploaded), (3, "other", b"x")])?;
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
@@ -1007,6 +1031,23 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
     fs::remove_file(case.local.join("notes.txt"))?;
     case.checkpoint(3, &[(2, MOVIE, MOVIE), (3, "other", "other")])?;
     let last = case.start()?;
+    if let Some(edit) = edit {
+        let plan = case.plan()?;
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Recovered);
+        if edit == "delete" {
+            assert!(!local.try_exists()?);
+            assert_eq!(plan[0].action, Action::ReviewMissingLocal);
+        } else {
+            assert_eq!(fs::read(&local)?, b"later");
+            let expected = if edit == "atomic" {
+                Action::Blocked
+            } else {
+                Action::Upload
+            };
+            assert!(plan.iter().any(|item| item.action == expected), "{plan:?}");
+        }
+        return Ok(());
+    }
     assert!(case.plan()?.is_empty());
     assert_eq!(fs::read(&local)?, b"new");
     drop(last);

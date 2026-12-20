@@ -60,23 +60,26 @@ Start ==
     /\ UNCHANGED <<phase, armed, sends, applied, verified, limited, gate, now,
                    early, sibling, inspected>>
 
-Inspect(matches) ==
+Inspect(matches, localChanged) ==
     /\ phase = "unknown" /\ ~armed /\ ~gate /\ ~stopped
     /\ early' = (early \/ (limited /\ now < 600))
     /\ inspected' = TRUE
     /\ verified' = (matches /\ applied /\ ~(sibling /\ Fault = "NoInspection"))
     /\ phase' = IF sibling /\ Fault = "NoInspection" THEN "blocked"
+                ELSE IF verified' /\ localChanged /\ Fault = "RequireLocal" THEN "unknown"
                 ELSE IF verified' THEN "recovered"
                 ELSE IF Fault = "BlindRetry" THEN "ready" ELSE "unknown"
     /\ UNCHANGED <<armed, sends, applied, limited, gate, now, sibling, stopped, lostStop>>
 
 Next ==
     \/ Reserve \/ Throttle \/ Restart \/ Tick \/ AddSibling \/ Stop \/ Start
-    \/ \E result \in BOOLEAN : Send(result) \/ Inspect(result)
+    \/ \E result \in BOOLEAN : Send(result)
+    \/ \E result, changed \in BOOLEAN : Inspect(result, changed)
 
 AtMostOnce == sends <= 1
 HonorsReset == ~early
 Evidence == phase = "recovered" => (verified /\ applied /\ sends = 1)
+ReleasesClaim == verified => phase = "recovered"
 CanInspect == inspected => phase \in {"unknown", "recovered"}
 PreservesStop == ~lostStop
 =========================================================================

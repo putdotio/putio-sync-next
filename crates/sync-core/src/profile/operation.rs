@@ -365,7 +365,8 @@ impl Profile {
     }
 
     /// Only the first call can authorize one remote effect. A lost reply needs
-    /// a complete observation of the same file, verified at both ends.
+    /// a complete observation matching the submitted receipt. Later local
+    /// edits remain separate from the recovered baseline.
     pub fn remote_update(
         &mut self,
         source: &Source,
@@ -403,17 +404,21 @@ impl Profile {
             let Outcome::Ambiguous(file) = op.outcome else {
                 return Err(stale());
             };
-            if receipt(&poll.dir, &mapping.local)? != Some(file)
-                || source.catalog.verified(remote) != Some(file.content)
+            if source.catalog.verified(remote) != Some(file.content)
                 || !source
                     .catalog
                     .matches_file(remote, op.directory.parent, &op.mapping.remote)
                 || poll.plan.proposed.get(remote) != Some(mapping)
-                || !poll
-                    .plan
-                    .changes
-                    .iter()
-                    .any(|change| change.remote == Some(remote) && change.action == Action::Matched)
+                || !poll.plan.changes.iter().any(|change| {
+                    change.remote == Some(remote)
+                        && matches!(
+                            change.action,
+                            Action::Matched
+                                | Action::Conflict
+                                | Action::Download
+                                | Action::Blocked(crate::filenames::Blocked::Occupied)
+                        )
+                })
             {
                 return Ok(RemoteDecision::Inspect);
             }

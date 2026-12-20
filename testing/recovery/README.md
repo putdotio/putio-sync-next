@@ -50,8 +50,10 @@ check -workers 1 -Xmx256m -config WideLock.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config Clobber.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config IgnoreRevision.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config RequireOldInode.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config RequireLocal.cfg Remote.tla
 ```
 
+`RequireLocal` must violate `ReleasesClaim` when local edits follow submission.
 All three searches must exit `0` with empty queues. The broken trace checks
 must exit `20` at `Die` (receipt survived) and `Rollback` (phase changed to
 `RollingBack`). Require exit `0` and no ignored observations on each real config.
