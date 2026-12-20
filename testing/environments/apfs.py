@@ -108,8 +108,8 @@ def main() -> None:
                      for row in map(json.loads, build) if row.get("executable")}
     for name in ("sync-daemon", "apfs"):
         print(name, hashlib.sha256(artifacts[name].read_bytes()).hexdigest())
-    exercise(artifacts["apfs"], temp, "candidate")
     exercise(artifacts["apfs"], temp, "overwrite")
+    exercise(artifacts["apfs"], temp, "candidate")
 
 
 if __name__ == "__main__":

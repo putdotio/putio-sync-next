@@ -224,12 +224,33 @@ fn no_clobber(before: &BTreeMap<PathBuf, Entry>) -> io::Result<()> {
     Ok(())
 }
 
+fn matching_folders() -> io::Result<(String, String, PathBuf)> {
+    let other = mount("other")?;
+    let mut slots = BTreeMap::new();
+    for i in 0..64 {
+        let slot = PathBuf::from(format!("drive/slot-{i}"));
+        fs::create_dir(&slot)?;
+        slots.insert(slot.metadata()?.ino(), slot);
+    }
+    let original = mount("original")?;
+    assert_ne!(original, other);
+    for i in 0..64 {
+        let slot = PathBuf::from(format!("drive/slot-{i}"));
+        fs::create_dir(&slot)?;
+        if let Some(twin) = slots.remove(&slot.metadata()?.ino()) {
+            fs::rename(slot, FILMS)?;
+            return Ok((original, other, twin));
+        }
+    }
+    Err(io::Error::other("Could not exercise APFS inode reuse"))
+}
+
 #[test]
 #[ignore = "requires the disposable macOS APFS driver"]
 fn drive_replaced() -> io::Result<()> {
     let case = env::var("APFS_CASE").expect("run through testing/environments/apfs.py");
     assert!(matches!(case.as_str(), "candidate" | "overwrite"));
-    let original = mount("original")?;
+    let (original, other, twin) = matching_folders()?;
     let fixture = Fixture::start(42)?;
     let profile = Path::new("profile");
     fs::create_dir(profile)?;
@@ -240,7 +261,6 @@ fn drive_replaced() -> io::Result<()> {
     fs::create_dir("Music")?;
     fs::write("Music/song.flac", "music")?;
 
-    fs::create_dir(FILMS)?;
     let identity = fs::metadata(FILMS)?;
     fs::write(FILE, "original")?;
     let daemon = start(profile)?;
@@ -262,14 +282,10 @@ fn drive_replaced() -> io::Result<()> {
     check(profile, 4, 43, true, missing)?;
     assert!(!Path::new("drive").try_exists()?);
 
-    assert_ne!(mount("other")?, original);
+    assert_eq!(mount("other")?, other);
     fs::create_dir(FILMS)?;
-    let other = fs::metadata(FILMS)?;
-    eprintln!(
-        "Distinct APFS UUIDs; same device number: {}, same folder inode: {}",
-        identity.dev() == other.dev(),
-        identity.ino() == other.ino()
-    );
+    assert_ne!(fs::metadata(FILMS)?.ino(), identity.ino());
+    eprintln!("Distinct APFS UUIDs and folder inodes");
     fs::write(FILE, "preserve")?;
     let replaced = Some("Restore the original drive");
     let blank = manifest()?;
@@ -320,8 +336,43 @@ fn drive_replaced() -> io::Result<()> {
     assert_eq!(fs::read(MARKER)?, marker);
     assert_eq!(fs::read(FILE)?, b"original");
     assert_eq!(fs::read("Music/song.flac")?, b"music");
+    eprintln!("Original recovered, markers and both files intact after restart");
+
+    assert_eq!(mount("other")?, other);
+    no_clobber(&copied)?;
+    fs::rename(FILMS, "drive/first-replacement")?;
+    fs::rename(twin, FILMS)?;
+    let current = fs::metadata(FILMS)?;
+    assert_eq!(current.ino(), identity.ino());
+    assert_eq!(
+        current.dev(),
+        identity.dev(),
+        "device number reuse required"
+    );
+    fs::write(FILE, "preserve")?;
+    fs::write(MARKER, &marker)?;
+    eprintln!("Distinct APFS UUIDs; same device number, folder inode and marker");
+    let collision = manifest()?;
+    let state = call(profile, Command::Folders)?.folders.unwrap();
+    let review = preview(profile, 9, 47);
+    let paused = call(profile, pause(9, true))?;
+    let resume = call(profile, pause(paused.revision, false));
+    no_clobber(&collision)?;
+    let unavailable = state.pairs[0].unavailable.is_some();
+    eprintln!(
+        "Collision: unavailable={unavailable}, resume rejected={}, preview rejected={}, tree unchanged",
+        resume.is_err(),
+        review.is_err()
+    );
+    let rejected = unavailable && resume.is_err() && review.is_err();
+    if rejected {
+        check(profile, 10, 47, true, replaced)?;
+        no_clobber(&collision)?;
+    }
     drop(daemon);
     assert_eq!(fixture.finish()?.requests, [VALIDATE; 3]);
+    eprintln!("Fixture: only three loopback validations");
+    assert!(rejected, "unsafe Films root accepted");
     eprintln!("APFS recovery complete");
     Ok(())
 }
