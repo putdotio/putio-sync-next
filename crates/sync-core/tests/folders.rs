@@ -90,6 +90,37 @@ impl Disk {
 }
 
 #[test]
+fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> {
+    use sync_core::folders::PlanItem;
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let profile = disk.configured(&catalog(7)?)?;
+    let remote = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(3, 1, "Extras", true),
+            entry(8, 3, "cache", false),
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1)])?;
+    let expected = [PlanItem {
+        path: "Extras/cache-8".into(),
+        remote: Some(8),
+        action: Action::Download,
+    }];
+    assert_eq!(profile.plan(&remote, "films")?, expected);
+    assert_eq!(profile.plan(&remote, "films")?, expected);
+    assert_eq!(
+        fs::read(disk.films.join("Extras/cache/preview.jpg"))?,
+        b"original"
+    );
+    assert!(!disk.films.join("Extras/cache-8").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn plan_needs_a_complete_tree_and_the_bound_root_for_just_this_pair() -> io::Result<()> {
     use sync_core::folders::PlanItem;
     use sync_core::planner::Action;

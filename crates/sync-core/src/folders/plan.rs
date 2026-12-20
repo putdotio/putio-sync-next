@@ -1,3 +1,11 @@
+//! `plan ACCOUNT NAME` polls one configured pair with an empty baseline.
+//! Listing metadata cannot prove matching content or prior ownership. Report
+//! same-name files as conflicts and never infer a removal from a missing copy.
+//! Each local scan and the result have separate 128 KiB budgets. Each entry
+//! costs its relative path length in bytes plus 96 bytes. The local walk
+//! rejects depth 64. New names use a 1024-byte path budget including the
+//! separator and terminator, and a 255-byte maximum per component.
+
 use super::{Bindings, Catalog, Filters, Root, Settings, local};
 use crate::filenames::Directory;
 use crate::planner::{Action, Baseline, Generation, Kind, Local, Observation, Remote};
@@ -85,8 +93,21 @@ impl Bindings {
         if !catalog.complete.contains(&pair.remote) {
             return Err(incomplete());
         }
-        let filters = Filters::new(&settings.exclude, &pair.exclude)?;
         let inspect = || Root::inspect(&pair.local, profile, Some(&binding.root));
+        settings.poll(catalog, name, revision, inspect)
+    }
+}
+
+impl Settings {
+    fn poll(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        revision: u64,
+        mut inspect: impl FnMut() -> io::Result<(Root, File)>,
+    ) -> io::Result<Vec<PlanItem>> {
+        let pair = &self.pairs[name];
+        let filters = Filters::new(&self.exclude, &pair.exclude)?;
         let (root, dir) = inspect()?;
         let marker = root.marker.ok_or_else(incomplete)?;
         let local = scan(&dir, &filters)?;
@@ -125,7 +146,7 @@ impl Bindings {
         let mut items = Vec::new();
         let mut budget = 128 * 1024;
         let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
-        let poll = getrandom::u64().map_err(|_| incomplete())?;
+        let epoch = getrandom::u64().map_err(|_| incomplete())?;
         while let Some((prefix, parent)) = queue.pop_front() {
             let directory = Directory {
                 account: catalog.account,
@@ -138,8 +159,8 @@ impl Bindings {
                 revision,
                 baseline: 0,
                 mode: pair.mode,
-                local: poll,
-                remote: poll,
+                local: epoch,
+                remote: epoch,
             };
             let children = parent
                 .and_then(|id| remotes.remove(&id))
@@ -189,5 +210,73 @@ impl Bindings {
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folders::{Entry, FileId, Mode, Pair};
+    use std::fs;
+
+    #[test]
+    fn late_occupant_discards_the_entire_plan_until_a_fresh_scan() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let profile = base.join("profile");
+        let library = base.join("library");
+        fs::create_dir(&profile)?;
+        fs::create_dir(&library)?;
+        let (mut root, handle) = Root::inspect(&library, &profile, None)?;
+        root.mark(handle)?;
+        let catalog = Catalog::new(
+            7,
+            [(2, "film"), (3, "extras")].map(|(id, name)| Entry {
+                id: FileId::new(id),
+                parent: FileId::ROOT,
+                name: name.into(),
+                directory: false,
+            }),
+        )?
+        .with_complete_trees(&[FileId::ROOT])?;
+        let pair = Pair {
+            local: library.clone(),
+            remote: 0,
+            mode: Mode::Download,
+            download_limit_kib: None,
+            exclude: vec![],
+        };
+        let settings = Settings {
+            pairs: BTreeMap::from([("films".into(), pair)]),
+            ..Settings::default()
+        };
+        let inspect = || Root::inspect(&library, &profile, Some(&root));
+        let mut opens = 0;
+        let result = settings.poll(&catalog, "films", 1, || {
+            opens += 1;
+            if opens == 2 {
+                fs::write(library.join("film"), b"local edit")?;
+            }
+            inspect()
+        });
+        assert_eq!(result.unwrap_err().to_string(), incomplete().to_string());
+        assert_eq!(fs::read(library.join("film"))?, b"local edit");
+        assert!(!library.join("extras").try_exists()?);
+        assert_eq!(
+            settings.poll(&catalog, "films", 1, inspect)?,
+            [
+                PlanItem {
+                    path: "extras".into(),
+                    remote: Some(3),
+                    action: Action::Download
+                },
+                PlanItem {
+                    path: "film".into(),
+                    remote: Some(2),
+                    action: Action::Conflict
+                },
+            ]
+        );
+        Ok(())
     }
 }
