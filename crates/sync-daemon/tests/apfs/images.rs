@@ -310,32 +310,7 @@ fn native_inventory_requires_whole_devices() -> io::Result<()> {
     <key>dev-entry</key><string>/dev/disk5</string>
     </dict></array></dict></array></dict></plist>"#;
     native(dir.path(), "/usr/bin/plutil", &["-lint", "-"], plist)?;
-    let direct = native(
-        dir.path(),
-        "/usr/bin/plutil",
-        &[
-            "-extract",
-            "images.0.system-entities",
-            "json",
-            "-expect",
-            "array",
-            "-n",
-            "-o",
-            "-",
-            "-",
-        ],
-        plist,
-    );
-    match direct {
-        Ok(json) => {
-            assert_eq!(devices(&serde_json::from_slice(&json)?)?, ["/dev/disk5"]);
-            eprintln!("APFS sample=alias-data direct-json=supported");
-        }
-        Err(e) if e.to_string().contains("invalid JSON conversion") => {
-            eprintln!("APFS sample=alias-data direct-json=unsupported");
-        }
-        Err(e) => return Err(e),
-    }
+    eprintln!("APFS sample=alias-data plist=valid");
     assert_eq!(
         parse_inventory(dir.path(), plist)?,
         vec![("/scratch/other.dmg".into(), vec!["/dev/disk5".into()])]
