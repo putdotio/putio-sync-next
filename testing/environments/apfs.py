@@ -58,8 +58,8 @@ def exercise(test: Path, temp: Path, case: str) -> None:
     try:
         for name in ("original", "other"):
             subprocess.run(
-                ["hdiutil", "create", "-quiet", "-size", "128m", "-fs", "APFS",
-                 "-volname", name, "-format", "UDRW", root / f"{name}.dmg"],
+                ["hdiutil", "create", "-type", "UDIF", "-size", "256m", "-fs", "APFS",
+                 "-volname", name, "-nospotlight", root / f"{name}.dmg"],
                 check=True, timeout=60,
             )
         result = subprocess.run(
@@ -88,7 +88,7 @@ def exercise(test: Path, temp: Path, case: str) -> None:
             with lock.open("rb") as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         shutil.rmtree(root)
-        print(f"{case}: images detached, profile released, scratch removed")
+        print(f"{case}: no attached images, scratch removed")
 
 
 def main() -> None:
