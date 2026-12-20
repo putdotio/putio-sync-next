@@ -93,17 +93,27 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal) -> Preview {
 pub(super) fn view(
     profile: &Profile,
     catalog: &Catalog,
-    choices: bool,
+    page: Option<(u64, Option<u64>)>,
     preview: Option<Preview>,
 ) -> io::Result<Folders> {
     let (settings, statuses) = profile.folders(catalog)?;
+    let mut choices = Vec::new();
+    let mut next = None;
+    if let Some((parent, after)) = page {
+        let mut remaining = catalog.choices(parent, after)?;
+        choices = remaining
+            .by_ref()
+            .take(64)
+            .map(|(id, path)| (id, path.to_owned()))
+            .collect();
+        if remaining.next().is_some() {
+            next = choices.last().map(|(id, _)| (parent, *id));
+        }
+    }
     Ok(Folders {
         account: catalog.account(),
-        choices: catalog
-            .directories()
-            .filter(|_| choices)
-            .map(|(id, path)| (id, path.to_owned()))
-            .collect(),
+        choices,
+        next,
         exclude: settings.exclude,
         pairs: statuses
             .into_iter()

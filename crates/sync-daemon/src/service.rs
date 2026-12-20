@@ -7,14 +7,17 @@ use sync_client::{Command, SOCKET, Snapshot, check_profile, respond};
 use sync_core::folders::Catalog;
 use sync_core::profile::{Profile, SavePhase};
 
+mod auth;
 mod folders;
 #[cfg(test)]
 mod tests;
 
 pub fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [directory] = args.as_slice() else {
-        return Err(io::Error::other("Supply a profile directory."));
+    let (directory, headless) = match args.as_slice() {
+        [directory] => (directory, false),
+        [directory, flag] if flag == "--token-stdin" => (directory, true),
+        _ => return Err(io::Error::other("Use sync-daemon PROFILE [--token-stdin].")),
     };
     let root = Path::new(directory);
     check_profile(root)?;
@@ -33,6 +36,19 @@ pub fn run() -> io::Result<()> {
     };
     #[cfg(not(feature = "fixture"))]
     let catalog = None;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let owner = runtime.block_on(auth::Owner::open(root, &mut profile, headless, catalog))?;
+    serve(root, profile, owner, runtime)
+}
+
+fn serve(
+    root: &Path,
+    mut profile: Profile,
+    mut owner: auth::Owner,
+    runtime: tokio::runtime::Runtime,
+) -> io::Result<()> {
     let socket = root.join(SOCKET);
     match fs::symlink_metadata(&socket) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
@@ -49,6 +65,8 @@ pub fn run() -> io::Result<()> {
             {
                 if let Command::SetLimit { revision, kib } = command {
                     volatile = Some(Snapshot {
+                        account: None,
+                        link: None,
                         revision: revision + 1,
                         download_limit_kib: kib,
                         warning: None,
@@ -59,7 +77,9 @@ pub fn run() -> io::Result<()> {
                     return Ok(snapshot.clone());
                 }
             }
-            handle(&mut profile, root, catalog.as_ref(), command).map_err(|error| error.to_string())
+            runtime
+                .block_on(owner.dispatch(&mut profile, root, command))
+                .map_err(|error| error.to_string())
         });
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
@@ -91,12 +111,27 @@ fn handle(
             io::Error::other("Verify the signed-in account and folder listing first.")
         })
     };
-    let choices = matches!(command, Command::Folders);
+    let mut choices = None;
     let mut preview = None;
     let warning = match command {
         Command::Snapshot => profile.refresh().err().map(|err| err.to_string()),
+        Command::Login | Command::Check { .. } | Command::Restore | Command::Logout => {
+            return Err(io::Error::other(
+                "Sign-in is unavailable in the settings fixture.",
+            ));
+        }
         Command::Folders => {
             require()?;
+            choices = Some((0, None));
+            profile.refresh().err().map(|err| err.to_string())
+        }
+        Command::Browse {
+            account,
+            parent,
+            after,
+        } => {
+            folders::check_account(require()?, account)?;
+            choices = Some((parent, after));
             profile.refresh().err().map(|err| err.to_string())
         }
         Command::Preview {
@@ -133,6 +168,8 @@ fn handle(
     };
     let (revision, download_limit_kib) = profile.current()?;
     Ok(Snapshot {
+        account: None,
+        link: None,
         revision,
         download_limit_kib,
         warning,

@@ -1,0 +1,102 @@
+use putio_sdk::{AccessToken, Session};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    Missing,
+    Locked,
+    Invalid,
+    Unavailable,
+}
+
+impl From<keyring::Error> for Failure {
+    fn from(error: keyring::Error) -> Self {
+        match error {
+            keyring::Error::NoEntry => Self::Missing,
+            keyring::Error::NoStorageAccess(_) => Self::Locked,
+            keyring::Error::BadEncoding(_) => Self::Invalid,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+pub(super) trait Vault {
+    fn load(&self) -> Result<(Session, AccessToken), Failure>;
+    fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure>;
+    fn remove(&self) -> Result<(), Failure>;
+}
+
+pub(in super::super) struct OsVault(keyring::Entry);
+
+impl OsVault {
+    pub(super) fn open(profile: &Path) -> Result<Self, Failure> {
+        let path = profile.canonicalize().map_err(|_| Failure::Unavailable)?;
+        let key = path.to_str().ok_or(Failure::Unavailable)?;
+        Ok(Self(keyring::Entry::new("io.put.sync", key)?))
+    }
+}
+
+pub(super) fn decode(value: String) -> Result<(Session, AccessToken), Failure> {
+    let mut fields = value.splitn(3, ':');
+    let mut id = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|id| *id != 0)
+            .ok_or(Failure::Invalid)
+    };
+    let session = Session {
+        user_id: id()?,
+        token_id: id()?,
+    };
+    let token = AccessToken::new(fields.next().ok_or(Failure::Invalid)?.to_owned())
+        .map_err(|_| Failure::Invalid)?;
+    Ok((session, token))
+}
+
+pub(super) fn encode(session: &Session, token: &AccessToken) -> String {
+    format!(
+        "{}:{}:{}",
+        session.user_id,
+        session.token_id,
+        token.expose()
+    )
+}
+
+impl Vault for OsVault {
+    fn load(&self) -> Result<(Session, AccessToken), Failure> {
+        decode(self.0.get_password()?)
+    }
+
+    fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
+        self.0.set_password(&encode(session, token))?;
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<(), Failure> {
+        match self.0.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_data_never_escapes_via_failures() {
+        for value in ["", "0:1:x", "1:0:x", "7:8:", "7:8:x\n", "7:secret"] {
+            assert_eq!(decode(value.into()).unwrap_err(), Failure::Invalid);
+        }
+        let (session, token) = decode("7:8:x:y".into()).unwrap();
+        assert_eq!(session.user_id, 7);
+        assert_eq!(session.token_id, 8);
+        assert_eq!(token.expose(), "x:y");
+        assert_eq!(
+            Failure::from(keyring::Error::BadEncoding(b"secret".to_vec())),
+            Failure::Invalid
+        );
+    }
+}

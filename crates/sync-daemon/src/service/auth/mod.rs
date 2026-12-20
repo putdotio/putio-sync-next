@@ -1,0 +1,280 @@
+mod catalog;
+mod dispatch;
+mod transport;
+mod vault;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) use catalog::Scope;
+pub(super) use dispatch::Owner;
+use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+use transport::Https;
+use vault::{Failure, OsVault, Vault};
+
+const SYNC_DESKTOP: u64 = 4865;
+const POLL: Duration = Duration::from_secs(2);
+const LIFETIME: Duration = Duration::from_secs(120);
+
+pub(super) struct Link {
+    pub ticket: String,
+    pub code: String,
+}
+
+struct Pending {
+    ticket: String,
+    code: DeviceCode,
+    next: Instant,
+    expires: Instant,
+}
+
+enum State {
+    Out,
+    Linking(Pending),
+    Active(Session),
+}
+
+pub(super) struct Auth {
+    transport: Https,
+    client: Client<Https>,
+    vault: Option<Box<dyn Vault>>,
+    state: State,
+    retry: Option<SystemTime>,
+    next_login: Option<Instant>,
+}
+
+fn storage(error: Failure) -> io::Error {
+    io::Error::other(match error {
+        Failure::Missing => "No saved sign-in. Request a new link.",
+        Failure::Invalid => "Invalid saved credential. Sign out and link again.",
+        Failure::Locked => "Unlock secure storage and try again.",
+        Failure::Unavailable => "Secure storage unavailable. Check the OS credential service.",
+    })
+}
+
+fn expired() -> io::Error {
+    io::Error::other("Link expired or already used. Request a new link.")
+}
+
+fn signed_out() -> io::Error {
+    io::Error::other("Sign in before accessing folders.")
+}
+
+fn changed() -> io::Error {
+    io::Error::other("Account or credential changed. Sign in again.")
+}
+
+fn remote(error: putio_sdk::Error) -> io::Error {
+    match error.kind {
+        ErrorKind::Auth => io::Error::other("Credential refused. Sign in again."),
+        ErrorKind::RateLimited => io::Error::other("Rate limited. Wait before trying again."),
+        _ => io::Error::other(error),
+    }
+}
+
+fn read_token(input: impl Read) -> io::Result<AccessToken> {
+    let invalid = || io::Error::other("Pipe one valid API token to the daemon.");
+    let mut text = String::new();
+    input
+        .take(4097)
+        .read_to_string(&mut text)
+        .map_err(|_| invalid())?;
+    if text.len() > 4096 {
+        return Err(invalid());
+    }
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    AccessToken::new(text).map_err(|_| invalid())
+}
+
+impl Auth {
+    fn new(transport: Https, vault: Option<Box<dyn Vault>>) -> Self {
+        Self {
+            client: Client::new(transport.clone(), None),
+            transport,
+            vault,
+            state: State::Out,
+            retry: None,
+            next_login: None,
+        }
+    }
+
+    pub(super) fn desktop(root: &Path) -> io::Result<Self> {
+        let vault = OsVault::open(root).map_err(storage)?;
+        Ok(Self::new(Https::new()?, Some(Box::new(vault))))
+    }
+
+    pub(super) async fn headless(input: impl Read) -> io::Result<Self> {
+        let mut auth = Self::new(Https::new()?, None);
+        auth.authenticate(read_token(input)?, None).await?;
+        Ok(auth)
+    }
+
+    pub(super) fn account(&self) -> Option<u64> {
+        match &self.state {
+            State::Active(session) => Some(session.user_id),
+            State::Out | State::Linking(_) => None,
+        }
+    }
+
+    fn vault(&self) -> io::Result<&dyn Vault> {
+        self.vault.as_deref().ok_or_else(|| {
+            io::Error::other("Restart the headless daemon to supply another credential.")
+        })
+    }
+
+    fn reset(&mut self) {
+        self.retry = self.retry.max(self.client.rate_limit().map(|r| r.retry_at));
+        self.client = Client::new(self.transport.clone(), None);
+        self.state = State::Out;
+    }
+
+    pub(super) fn logout(&mut self) -> io::Result<()> {
+        self.reset();
+        if let Some(vault) = &self.vault {
+            vault.remove().map_err(|error| {
+                io::Error::other(format!(
+                    "Session stopped. Could not remove the saved credential. {} Retry logout.",
+                    storage(error)
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn ready(&self) -> io::Result<()> {
+        if self.retry.is_some_and(|at| at > SystemTime::now()) {
+            return Err(io::Error::other("Rate limited. Wait before trying again."));
+        }
+        Ok(())
+    }
+
+    fn login(&mut self, now: Instant) -> io::Result<()> {
+        self.vault()?;
+        if self.account().is_some() {
+            return Err(io::Error::other("Sign out before changing accounts."));
+        }
+        if self.next_login.is_some_and(|next| now < next) {
+            return Err(io::Error::other("Wait before starting another sign-in."));
+        }
+        self.reset();
+        self.ready()?;
+        self.next_login = Some(now + POLL);
+        Ok(())
+    }
+
+    pub(super) async fn begin(&mut self, now: Instant) -> io::Result<Link> {
+        self.login(now)?;
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot start sign-in."))?;
+        let ticket = format!("{:032x}", u128::from_be_bytes(bytes));
+        let code = self
+            .client
+            .device_code(SYNC_DESKTOP, "put.io Sync")
+            .await
+            .map_err(remote)?;
+        if code.code().len() != 6 || !code.code().bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(io::Error::other("Invalid link code. Request a new link."));
+        }
+        let link = Link {
+            ticket: ticket.clone(),
+            code: code.code().to_owned(),
+        };
+        self.state = State::Linking(Pending {
+            ticket,
+            code,
+            next: now + POLL,
+            expires: now + LIFETIME,
+        });
+        Ok(link)
+    }
+
+    pub(super) async fn poll(&mut self, ticket: &str, now: Instant) -> io::Result<()> {
+        let State::Linking(pending) = &mut self.state else {
+            return Err(expired());
+        };
+        if pending.ticket != ticket {
+            return Err(expired());
+        }
+        if now >= pending.expires {
+            self.reset();
+            return Err(expired());
+        }
+        if now < pending.next {
+            return Ok(());
+        }
+        pending.next = now + POLL;
+        let result = self.client.check_code(&pending.code).await;
+        if matches!(result, Ok(None)) {
+            return Ok(());
+        }
+        self.reset();
+        match result {
+            Ok(Some(token)) => self.authenticate(token, None).await,
+            Err(error) if error.status != Some(404) => Err(remote(error)),
+            _ => Err(expired()),
+        }
+    }
+
+    pub(super) async fn restore(&mut self, now: Instant) -> io::Result<()> {
+        self.login(now)?;
+        let (session, token) = self.vault()?.load().map_err(storage)?;
+        self.authenticate(token, Some(session)).await
+    }
+
+    async fn authenticate(
+        &mut self,
+        token: AccessToken,
+        expected: Option<Session>,
+    ) -> io::Result<()> {
+        self.ready()?;
+        let credential = AccessToken::new(token.expose().to_owned()).map_err(remote)?;
+        let mut client = Client::new(self.transport.clone(), Some(credential));
+        let result = client.validate().await;
+        self.retry = client.rate_limit().map(|r| r.retry_at);
+        let session = result.map_err(remote)?;
+        if let Some(expected) = expected {
+            if expected != session {
+                return Err(changed());
+            }
+        } else if let Some(vault) = &self.vault {
+            vault.save(&session, &token).map_err(storage)?;
+        }
+        self.client = client;
+        self.state = State::Active(session);
+        Ok(())
+    }
+
+    async fn verify(&mut self) -> io::Result<()> {
+        let State::Active(expected) = &self.state else {
+            return Err(signed_out());
+        };
+        match self.client.validate().await {
+            Ok(session) if &session == expected => Ok(()),
+            Ok(_) => {
+                self.reset();
+                Err(changed())
+            }
+            Err(error) => Err(self.failure(error)),
+        }
+    }
+
+    fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
+        if error.kind == ErrorKind::Auth
+            || matches!(
+                error.code,
+                Some(ApiCode::InvalidToken | ApiCode::InvalidScope)
+            )
+        {
+            self.reset();
+        }
+        remote(error)
+    }
+}

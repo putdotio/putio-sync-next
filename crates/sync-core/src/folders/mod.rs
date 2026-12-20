@@ -54,12 +54,20 @@ pub struct Preview {
     catalog: Catalog,
 }
 
-struct ReviewPlan {
+pub(crate) struct ReviewPlan {
     reviewed: BTreeSet<String>,
     rebind: bool,
 }
 
 impl ReviewPlan {
+    pub(crate) fn remote_trees(previous: &Settings, next: &Settings) -> Vec<FileId> {
+        Self::between(previous, next)
+            .reviewed
+            .iter()
+            .map(|name| FileId::new(next.pairs[name].remote))
+            .collect()
+    }
+
     fn between(previous: &Settings, next: &Settings) -> Self {
         let full = next == previous || next.exclude != previous.exclude;
         let mut reviewed = BTreeSet::new();
