@@ -94,6 +94,10 @@ struct Server {
 
 impl Server {
     fn new(script: impl IntoIterator<Item = Reply>) -> Self {
+        Self::scripted(script, TOKEN)
+    }
+
+    fn scripted(script: impl IntoIterator<Item = Reply>, token: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let CertifiedKey { cert, signing_key } =
@@ -138,7 +142,7 @@ impl Server {
                     }
                     let (key, value) = line.split_once(':').unwrap();
                     if key.eq_ignore_ascii_case("authorization") {
-                        assert!(value.trim() == format!("Token {TOKEN}"));
+                        assert!(value.trim() == format!("Token {token}"));
                         auth += 1;
                     }
                     if key.eq_ignore_ascii_case("content-length") {
@@ -185,6 +189,23 @@ impl Server {
         drop(TcpStream::connect(self.addr).unwrap());
         self.worker.join().unwrap();
     }
+}
+
+pub(super) fn validation<T>(
+    expected: Option<(&'static str, &Session)>,
+    exercise: impl FnOnce(Https) -> T,
+) -> T {
+    let script = expected.map(|(_, session)| {
+        let body = json!({
+            "result": true, "token_scope": "default",
+            "user_id": session.user_id, "token_id": session.token_id,
+        });
+        ok(VALIDATE, &body.to_string())
+    });
+    let server = Server::scripted(script, expected.map_or(TOKEN, |(token, _)| token));
+    let result = exercise(server.transport.clone());
+    server.done();
+    result
 }
 
 fn run(future: impl Future<Output = ()>) {

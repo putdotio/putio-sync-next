@@ -1,6 +1,7 @@
-use super::super::Auth;
+use super::super::{Auth, changed, storage, tests::validation};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
+use std::time::Instant;
 use std::{env, fs};
 
 mod driver;
@@ -60,7 +61,7 @@ fn hosted() -> Result<(), String> {
     assert!(!path.try_exists().unwrap());
     println!("native-vault: {proof}");
     println!(
-        "native-vault: fresh test processes reloaded both profiles via OsVault; Auth::restore untested"
+        "native-vault: fresh daemon test processes restored both profiles via Auth::restore and loopback TLS; changed token identity rejected"
     );
     println!(
         "native-vault: skipped logout rejected; first logout and repeat preserved second; both absent after final logout"
@@ -123,6 +124,102 @@ fn verify(vault: &OsVault, expected: &Session, value: &str) {
     );
 }
 
+enum SignIn {
+    Save(&'static str, &'static Session),
+    Restore(&'static str, &'static Session),
+    Missing,
+}
+
+fn sign_in(vault: OsVault, attempt: SignIn) -> Auth {
+    let expected = match attempt {
+        SignIn::Save(token, session) | SignIn::Restore(token, session) => Some((token, session)),
+        SignIn::Missing => None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (auth, result) = validation(expected, |transport| {
+        let mut auth = Auth::new(transport, Some(Box::new(vault)));
+        assert_eq!(auth.account(), None);
+        let result = runtime.block_on(async {
+            match attempt {
+                SignIn::Save(token, _) => {
+                    auth.authenticate(AccessToken::new(token.into()).unwrap(), None)
+                        .await
+                }
+                SignIn::Restore(..) | SignIn::Missing => auth.restore(Instant::now()).await,
+            }
+        });
+        (auth, result)
+    });
+    match expected {
+        Some((_, session)) => {
+            if let Err(error) = result {
+                assert_eq!(auth.account(), None);
+                assert!(error.to_string() == changed().to_string());
+                panic!("restore rejected changed identity");
+            }
+            assert_eq!(auth.account(), Some(session.user_id));
+        }
+        None => {
+            assert!(result.unwrap_err().to_string() == storage(Failure::Missing).to_string());
+            assert_eq!(auth.account(), None);
+        }
+    }
+    auth
+}
+
+fn logout(mut auth: Auth) {
+    auth.logout().unwrap();
+    assert_eq!(auth.account(), None);
+    assert!(matches!(
+        auth.vault().unwrap().load(),
+        Err(Failure::Missing)
+    ));
+}
+
+fn mock_vault() -> OsVault {
+    OsVault(keyring::Entry::new_with_credential(Box::new(
+        keyring::mock::MockCredential::default(),
+    )))
+}
+
+const ALICE: Session = Session {
+    user_id: 7,
+    token_id: 42,
+};
+const ONE: &str = "dummy-vault-first:one";
+const BOB: Session = Session {
+    user_id: 8,
+    token_id: 52,
+};
+const TWO: &str = "dummy-vault-second:two";
+const CHANGED: Session = Session {
+    token_id: ALICE.token_id + 1,
+    ..ALICE
+};
+
+#[test]
+fn loopback_restore_and_logout_with_mock_entry() {
+    let auth = sign_in(mock_vault(), SignIn::Save(ONE, &ALICE));
+    let (session, token) = auth.vault().unwrap().load().unwrap();
+    let vault = mock_vault();
+    vault.save(&session, &token).unwrap();
+    logout(sign_in(vault, SignIn::Restore(ONE, &ALICE)));
+    sign_in(mock_vault(), SignIn::Missing);
+}
+
+#[test]
+#[should_panic(expected = "restore rejected changed identity")]
+fn loopback_rejects_changed_token_with_mock_entry() {
+    let vault = mock_vault();
+    vault
+        .save(&ALICE, &AccessToken::new(ONE.into()).unwrap())
+        .unwrap();
+    sign_in(vault, SignIn::Restore(ONE, &CHANGED));
+}
+
 #[test]
 #[ignore = "requires the isolated native vault workflow"]
 fn profiles() {
@@ -150,25 +247,13 @@ fn profiles() {
     let second = root.join("second");
     let a = open(&first);
     let b = open(&second);
-    let alice = Session {
-        user_id: 7,
-        token_id: 42,
-    };
-    let bob = Session {
-        user_id: 8,
-        token_id: 52,
-    };
-    let one = "dummy-vault-first:one";
-    let two = "dummy-vault-second:two";
     match phase.as_str() {
         "save" => {
             absent(&a);
             absent(&b);
-            a.save(&alice, &AccessToken::new(one.into()).unwrap())
-                .unwrap();
+            sign_in(a, SignIn::Save(ONE, &ALICE));
             absent(&b);
-            b.save(&bob, &AccessToken::new(two.into()).unwrap())
-                .unwrap();
+            sign_in(b, SignIn::Save(TWO, &BOB));
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, true);
@@ -186,24 +271,33 @@ fn profiles() {
             println!("locked read denied: {error:?}");
         }
         "reload" => {
-            verify(&a, &alice, one);
-            verify(&b, &bob, two);
+            verify(&a, &ALICE, ONE);
+            verify(&b, &BOB, TWO);
+            sign_in(a, SignIn::Restore(ONE, &ALICE));
+            sign_in(b, SignIn::Restore(TWO, &BOB));
+        }
+        "changed-token" => {
+            sign_in(a, SignIn::Restore(ONE, &CHANGED));
         }
         "logout-first" => {
-            Auth::desktop(&first).unwrap().logout().unwrap();
+            logout(sign_in(a, SignIn::Restore(ONE, &ALICE)));
         }
         "check-first" => {
             absent(&a);
-            verify(&b, &bob, two);
+            sign_in(a, SignIn::Missing);
+            verify(&b, &BOB, TWO);
+            sign_in(b, SignIn::Restore(TWO, &BOB));
         }
         "logout-second" => {
             Auth::desktop(&first).unwrap().logout().unwrap();
-            verify(&b, &bob, two);
-            Auth::desktop(&second).unwrap().logout().unwrap();
+            verify(&b, &BOB, TWO);
+            logout(sign_in(b, SignIn::Restore(TWO, &BOB)));
         }
         "empty" => {
             absent(&a);
             absent(&b);
+            sign_in(a, SignIn::Missing);
+            sign_in(b, SignIn::Missing);
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, false);

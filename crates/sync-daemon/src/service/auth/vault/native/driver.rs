@@ -100,12 +100,14 @@ pub(super) fn run(root: &Path, name: &str, cmd: &mut Command) -> Check<(ExitStat
     }
 }
 
-fn check_phase(name: &str, control: bool, code: Option<i32>, text: &str) -> Check {
-    if control {
-        if code == Some(101) && text.contains("credential survived logout") {
+fn check_phase(name: &str, control: Option<&str>, code: Option<i32>, text: &str) -> Check {
+    if let Some(failure) = control {
+        if code == Some(101) && text.lines().any(|line| line == failure) {
             return Ok(());
         }
-        return Err("skipped logout was not detected".into());
+        return Err(format!(
+            "control {name} did not fail as expected ({code:?})"
+        ));
     }
     if code != Some(0)
         || !text
@@ -117,7 +119,7 @@ fn check_phase(name: &str, control: bool, code: Option<i32>, text: &str) -> Chec
     Ok(())
 }
 
-fn test(root: &Path, name: &str, control: bool) -> Check<String> {
+fn test(root: &Path, name: &str, control: Option<&str>) -> Check<String> {
     let mut cmd = command(root, env::current_exe().map_err(|_| "find daemon test")?);
     for key in [
         "GITHUB_ACTIONS",
@@ -142,12 +144,17 @@ fn test(root: &Path, name: &str, control: bool) -> Check<String> {
 }
 
 pub(super) fn phase(root: &Path, name: &str) -> Check<String> {
-    test(root, name, false)
+    test(root, name, None)
 }
 
 pub(super) fn reload_and_logout(root: &Path) -> Check {
+    test(
+        root,
+        "changed-token",
+        Some("restore rejected changed identity"),
+    )?;
     phase(root, "reload")?;
-    test(root, "check-first", true)?;
+    test(root, "check-first", Some("credential survived logout"))?;
     for name in ["logout-first", "check-first", "logout-second", "empty"] {
         phase(root, name)?;
     }
@@ -156,9 +163,15 @@ pub(super) fn reload_and_logout(root: &Path) -> Check {
 
 #[test]
 fn reject_missing_evidence_and_keep_cleanup_failures_redacted() {
-    assert!(check_phase("reload", false, Some(0), "running 0 tests").is_err());
-    assert!(check_phase("check-first", true, Some(101), "unrelated failure").is_err());
-    assert!(check_phase("check-first", true, Some(0), "credential survived logout").is_err());
+    assert!(check_phase("reload", None, Some(0), "running 0 tests").is_err());
+    for (name, reason) in [
+        ("check-first", "credential survived logout"),
+        ("changed-token", "restore rejected changed identity"),
+    ] {
+        assert!(check_phase(name, Some(reason), Some(101), "unrelated failure").is_err());
+        assert!(check_phase(name, Some(reason), Some(0), reason).is_err());
+        assert!(check_phase(name, Some(reason), Some(101), reason).is_ok());
+    }
     let failed = finish(clean(UNLOCK), Err("delete keychain".into()));
     assert_eq!(
         failed.unwrap_err(),
