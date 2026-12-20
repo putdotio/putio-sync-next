@@ -2,17 +2,18 @@ use std::io;
 use std::process::ExitCode;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod local {
-    use super::{Run, io};
+    use super::io;
     use crate::cargo;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::{
-        env, fs, thread,
+        fs, thread,
         time::{Duration, Instant},
     };
-    use sync_testkit::scratch::Scratch;
-
-    const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
+    use sync_testkit::{
+        runner::{self, Destination, Job},
+        scratch::Scratch,
+    };
 
     pub fn build(dir: &Path, control: bool) -> io::Result<Command> {
         let mut command = if control {
@@ -45,29 +46,10 @@ mod local {
         Ok(command)
     }
 
-    fn replay(scratch: &mut Scratch, name: &str, seed: u64, drop_writes: bool) -> io::Result<bool> {
-        scratch.build(drop_writes)?;
-        let output = Command::new(scratch.path().join("debug/sync-testkit"))
-            .arg(name)
-            .arg(seed.to_string())
-            .output()?;
-        if output.status.success() {
-            eprint!("{}", String::from_utf8_lossy(&output.stdout));
-            return Ok(true);
-        }
-        let error = String::from_utf8_lossy(&output.stderr);
-        if drop_writes && error.matches(LOST).count() == 2 {
-            eprintln!("Failing control: {LOST} in both runs.");
-            return Ok(false);
-        }
-        eprint!("{error}");
-        Err(io::Error::other("Scenario failed."))
-    }
-
     fn interrupt_build(dir: &Path) -> io::Result<()> {
         let scope = dir.join("interruption");
         fs::create_dir(&scope)?;
-        let mut child = Command::new(env::current_exe()?)
+        let mut child = sync_testkit::scratch::reexec()?
             .args(["scenario", "shared-state"])
             .env("TMPDIR", &scope)
             .env("CARGO_BUILD_JOBS", "1")
@@ -105,96 +87,174 @@ mod local {
         fs::remove_dir(scope)
     }
 
-    pub(super) fn execute(name: &str, seed: u64, mode: Run) -> io::Result<bool> {
+    pub(super) fn verify() -> io::Result<bool> {
         sync_testkit::api::reject_ambient_auth()?;
         let mut scratch = Scratch::open()?;
-        if matches!(mode, Run::Verify) {
-            interrupt_build(scratch.path())?;
-        }
-        if !matches!(mode, Run::Control) {
-            replay(&mut scratch, name, seed, false)?;
-        } else {
-            scratch.build(false)?;
-        }
-        let passed = match mode {
-            Run::Scenario => true,
-            Run::Control => replay(&mut scratch, name, seed, true)?,
-            Run::Verify => !replay(&mut scratch, name, seed, true)?,
+        interrupt_build(scratch.path())?;
+        let job = Job {
+            seed: 42,
+            control: false,
         };
+        let candidate = job.execute(&mut scratch, None)?;
+        let control = Job {
+            control: true,
+            ..job
+        }
+        .execute(&mut scratch, None)?;
+        let bundle = scratch.path().join("failure.json");
+        Destination::prepare(&bundle)?.save(&control)?;
+        let replay = Job::replay(&bundle)?;
         scratch.close()?;
-        Ok(passed)
+        Ok(candidate["status"] == "passed"
+            && control["lost_both"] == true
+            && replay.control
+            && replay.seed == 42)
+    }
+
+    pub(super) fn execute(request: super::Request<'_>, json: bool) -> io::Result<bool> {
+        sync_testkit::api::reject_ambient_auth()?;
+        if !runner::checkout_root() {
+            return Err(io::Error::other(runner::ROOT_REMEDY));
+        }
+        if request.replay.is_some() || request.bundle.is_some() {
+            runner::require_clean_source()?;
+        }
+        let job = match request.replay {
+            Some(path) => Job::replay(Path::new(path))?,
+            None => Job {
+                seed: request.seed.unwrap_or(42),
+                control: request.control,
+            },
+        };
+        let destination = request
+            .bundle
+            .map(|file| Destination::prepare(Path::new(file)))
+            .transpose()
+            .map_err(|error| io::Error::other(format!("Cannot prepare --bundle: {error} Use a new file in an existing, writable directory outside the checkout.")))?;
+        let mut scratch = Scratch::open()?;
+        if request.legacy {
+            scratch.build(false)?;
+            let output = Command::new(scratch.path().join("debug/sync-testkit"))
+                .arg("legacy")
+                .arg(job.seed.to_string())
+                .output()?;
+            scratch.close()?;
+            eprint!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let passed = output.status.success();
+            let status = if passed { "passed" } else { "failed" };
+            if json {
+                println!(
+                    r#"{{"check":"legacy","status":"{status}","seed":{}}}"#,
+                    job.seed
+                );
+            }
+            return Ok(passed);
+        }
+        let report = job.execute(&mut scratch, request.required)?;
+        runner::finish(
+            &report,
+            destination,
+            scratch.close(),
+            json,
+            io::stdout().lock(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Request<'a> {
+    replay: Option<&'a str>,
+    legacy: bool,
+    seed: Option<u64>,
+    control: bool,
+    bundle: Option<&'a str>,
+    required: Option<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    fn parse(args: &'a [String]) -> Option<Self> {
+        let mut flags = args.iter().map(String::as_str);
+        let value = |s: &&str| !s.is_empty() && !s.starts_with('-');
+        let action = flags.next()?;
+        let name = flags.next().filter(value)?;
+        let mut request = Self::default();
+        match (action, name) {
+            ("replay", path) => request.replay = Some(path),
+            ("scenario", "legacy") => request.legacy = true,
+            ("scenario", "shared-state") => (),
+            _ => return None,
+        }
+        let mut json = false;
+        while let Some(flag) = flags.next() {
+            match flag {
+                "--seed" if request.replay.is_none() && request.seed.is_none() => {
+                    request.seed = Some(flags.next()?.parse().ok()?)
+                }
+                "--drop-persistence"
+                    if request.replay.is_none() && !request.legacy && !request.control =>
+                {
+                    request.control = true
+                }
+                "--bundle" if !request.legacy && request.bundle.is_none() => {
+                    request.bundle = Some(flags.next().filter(value)?)
+                }
+                "--require" if !request.legacy && request.required.is_none() => {
+                    request.required = Some(flags.next().filter(value)?)
+                }
+                "--json" if !json => json = true,
+                _ => return None,
+            }
+        }
+        Some(request)
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use local::build;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use local::execute;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn execute(_: &str, _: u64, _: Run) -> io::Result<bool> {
-    Err(io::Error::other("Local scenarios need Linux or macOS."))
-}
-
-enum Run {
-    Verify,
-    Scenario,
-    Control,
-}
-
 pub fn verify() -> bool {
-    execute("shared-state", 42, Run::Verify).unwrap_or_else(|error| {
+    local::verify().unwrap_or_else(|error| {
         eprintln!("{error}");
         false
     })
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn verify() -> bool {
+    false
+}
+
 pub fn run(args: &[String]) -> ExitCode {
-    let usage = || {
+    let json = args.iter().any(|s| s == "--json");
+    let Some(request) = Request::parse(args) else {
         eprintln!(
-            "cargo xtask scenario <shared-state|legacy> [--seed N] [--drop-persistence] [--json]"
+            "Use cargo xtask scenario shared-state [--seed N] [--drop-persistence] or replay FILE [--bundle NEW_FILE] [--json]"
         );
-        ExitCode::from(2)
-    };
-    let Some(name @ ("shared-state" | "legacy")) = args.first().map(String::as_str) else {
-        return usage();
-    };
-    let mut seed = 42;
-    let mut json = false;
-    let mut drop_writes = false;
-    let mut flags = args[1..].iter();
-    while let Some(flag) = flags.next() {
-        match flag.as_str() {
-            "--seed" => {
-                let Some(value) = flags.next().and_then(|value| value.parse().ok()) else {
-                    return usage();
-                };
-                seed = value;
-            }
-            "--json" => json = true,
-            "--drop-persistence" if name == "shared-state" => drop_writes = true,
-            _ => return usage(),
+        if json {
+            println!(r#"{{"version":2,"check":"usage","status":"usage"}}"#);
         }
-    }
-    let mode = if drop_writes {
-        Run::Control
-    } else {
-        Run::Scenario
+        return ExitCode::from(2);
     };
-    let passed = execute(name, seed, mode).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        false
-    });
-    let status = if passed { "passed" } else { "failed" };
-    if json {
-        println!(
-            r#"{{"check":"{name}","status":"{status}","seed":{seed},"drop_persistence":{drop_writes}}}"#
-        );
-    } else {
-        println!("{status}: {name} seed {seed}");
-    }
-    if passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let result = local::execute(request, json);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let result: io::Result<bool> = {
+        let _ = request;
+        Err(io::Error::other("Local scenarios need Linux or macOS."))
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("{error}");
+            if json {
+                println!(r#"{{"version":2,"check":"runner","status":"blocked"}}"#);
+            }
+            ExitCode::from(3)
+        }
     }
 }
