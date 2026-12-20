@@ -1,5 +1,6 @@
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{Winsize, openpty};
+use nix::sys::termios::{Termios, tcgetattr};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -173,13 +174,15 @@ pub fn cli(root: &Path, args: &[&str]) -> io::Result<Process> {
     )
 }
 
-pub struct Terminal {
+pub struct Terminal<'a> {
     pub child: Process,
     master: File,
+    original: Termios,
+    frames: &'a mut Vec<String>,
 }
 
-impl Terminal {
-    pub fn start(root: &Path) -> io::Result<Self> {
+impl<'a> Terminal<'a> {
+    pub fn start(root: &Path, frames: &'a mut Vec<String>) -> io::Result<Self> {
         let size = Winsize {
             ws_row: 24,
             ws_col: 80,
@@ -187,6 +190,7 @@ impl Terminal {
             ws_ypixel: 0,
         };
         let pty = openpty(Some(&size), None)?;
+        let original = tcgetattr(&pty.master)?;
         fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
@@ -199,7 +203,23 @@ impl Terminal {
         Ok(Self {
             child,
             master: File::from(pty.master),
+            original,
+            frames,
         })
+    }
+
+    pub fn resize(&self) -> io::Result<()> {
+        let status = Process::spawn(
+            Command::new("/bin/stty")
+                .args(["rows", "30", "cols", "100"])
+                .stdin(self.master.try_clone()?)
+                .env_clear(),
+        )?
+        .output()?;
+        if !status.status.success() {
+            return Err(io::Error::other("PTY resize failed."));
+        }
+        Ok(())
     }
 
     pub fn expect(&mut self, text: &str) -> io::Result<()> {
@@ -215,13 +235,18 @@ impl Terminal {
             if seen.len() > 8192 {
                 return Err(io::Error::other("PTY output budget exceeded."));
             }
-            Ok(String::from_utf8_lossy(&seen).contains(text))
+            let rendered = String::from_utf8_lossy(&seen);
+            if let Some((_, matched)) = rendered.match_indices(text).next() {
+                self.frames.push(matched.to_owned());
+                return Ok(true);
+            }
+            Ok(false)
         })
     }
 
     pub fn quit(mut self) -> io::Result<()> {
         self.master.write_all(b"q\n")?;
-        if !self.child.output()?.status.success() {
+        if !self.child.output()?.status.success() || tcgetattr(&self.master)? != self.original {
             return Err(io::Error::other("TUI quit failed."));
         }
         Ok(())

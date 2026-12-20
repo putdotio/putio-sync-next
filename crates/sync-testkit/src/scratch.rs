@@ -1,14 +1,63 @@
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::fs::Permissions;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{fs, thread};
+
+pub const BUILD_SECONDS: u64 = 300;
+pub const RUN_SECONDS: u64 = 60;
+pub const DISK_MIB: u64 = 2048;
+pub const WORKERS: usize = 2;
+
+pub fn reexec() -> io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    let program = Path::new("/proc/self/exe");
+    #[cfg(target_os = "macos")]
+    let program = std::env::current_exe()?;
+    Ok(Command::new(program))
+}
+
+pub(crate) fn stop_group(child: &mut Child) -> io::Result<()> {
+    // SAFETY: the unreaped direct child reserves its PID and leads this private group.
+    let group = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
+    match killpg(group, Signal::SIGKILL) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => (),
+        Err(error) => return Err(error.into()),
+    }
+    child.wait()?;
+    Ok(())
+}
+
+pub fn check_disk(root: &Path, limit_mib: u64) -> io::Result<()> {
+    let mut remaining = limit_mib.saturating_mul(2048);
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let directory = match fs::read_dir(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path != root => continue,
+            result => result?,
+        };
+        for entry in directory {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            remaining = remaining
+                .checked_sub(meta.blocks())
+                .ok_or_else(|| io::Error::other("Scratch disk budget exceeded."))?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
 
 pub struct Scratch {
     guardian: Child,
@@ -18,8 +67,9 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn open() -> io::Result<Self> {
-        let mut guardian = Command::new(env::current_exe()?)
+        let mut guardian = reexec()?
             .arg("__scratch")
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -42,19 +92,31 @@ impl Scratch {
         &self.path
     }
 
-    pub fn build(&mut self, control: bool) -> io::Result<()> {
+    fn request(&mut self, action: &str) -> io::Result<String> {
         let stdin = self
             .guardian
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::other("Guardian stopped."))?;
-        stdin.write_all(if control { b"C" } else { b"B" })?;
+        writeln!(stdin, "{action}")?;
         let mut line = String::new();
         self.replies.read_line(&mut line)?;
-        if line.trim() != "built" {
+        Ok(line.trim().to_owned())
+    }
+
+    pub fn build(&mut self, control: bool) -> io::Result<()> {
+        if self.request(if control { "control" } else { "build" })? != "built" {
             return Err(io::Error::other("Fixture build failed."));
         }
         Ok(())
+    }
+
+    pub fn run(&mut self, seed: u64) -> io::Result<bool> {
+        match self.request(&seed.to_string())?.as_str() {
+            "passed" => Ok(true),
+            "failed" => Ok(false),
+            _ => Err(io::Error::other("Fixture runner stopped.")),
+        }
     }
 
     pub fn close(mut self) -> io::Result<()> {
@@ -98,43 +160,71 @@ pub fn serve(build: impl Fn(&Path, bool) -> io::Result<Command>) -> io::Result<(
 fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        for byte in io::stdin().lock().bytes().map_while(Result::ok) {
-            if tx.send(byte).is_err() {
+        for action in io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(action).is_err() {
                 break;
             }
         }
     });
     writeln!(io::stdout(), "{}", serde_json::to_string(root)?)?;
     io::stdout().flush()?;
-    while let Ok(action @ (b'B' | b'C')) = rx.recv_timeout(Duration::from_secs(600)) {
-        let mut child = build(root, action == b'C')?
-            .stdin(Stdio::null())
-            .stdout(io::stderr())
-            .process_group(0)
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(300);
+    while let Ok(action) = rx.recv_timeout(Duration::from_secs(600)) {
+        let building = matches!(action.as_str(), "control" | "build");
+        let mut command = if building {
+            let mut cmd = build(root, action == "control")?;
+            cmd.env("CARGO_BUILD_JOBS", WORKERS.to_string())
+                .stdout(io::stderr());
+            cmd
+        } else {
+            let seed = action.parse::<u64>().map_err(io::Error::other)?;
+            let mut cmd = Command::new(root.join("debug/sync-testkit"));
+            cmd.args(["shared-state", &seed.to_string()])
+                .env_clear()
+                .env("TMPDIR", root)
+                .stdout(fs::File::create(root.join("observations"))?)
+                .stderr(fs::File::create(root.join("diagnostics"))?);
+            cmd
+        };
+        let mut child = command.stdin(Stdio::null()).process_group(0).spawn()?;
+        let deadline = Instant::now()
+            + Duration::from_secs(if building { BUILD_SECONDS } else { RUN_SECONDS });
+        let mut next_check = Instant::now() + Duration::from_secs(1);
         loop {
             if let Some(status) = child.try_wait()? {
-                if !status.success() {
+                if building && !status.success() {
                     return Err(io::Error::other(format!(
                         "Fixture build exited with {status}."
                     )));
                 }
-                writeln!(io::stdout(), "built")?;
+                check_disk(root, DISK_MIB)?;
+                let reply = if building {
+                    "built"
+                } else if status.success() {
+                    "passed"
+                } else {
+                    "failed"
+                };
+                writeln!(io::stdout(), "{reply}")?;
                 io::stdout().flush()?;
                 break;
             }
-            if Instant::now() >= deadline
+            let mut budget = Ok(());
+            if Instant::now() >= next_check {
+                budget = check_disk(root, DISK_MIB);
+                next_check = Instant::now() + Duration::from_secs(1);
+            }
+            if budget.is_err()
+                || Instant::now() >= deadline
                 || !matches!(
                     rx.recv_timeout(Duration::from_millis(20)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 )
             {
-                // SAFETY: the unreaped direct child reserves its PID and leads this private group.
-                let group = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
-                killpg(group, Signal::SIGKILL)?;
-                child.wait()?;
-                return Ok(());
+                stop_group(&mut child)?;
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("Fixture deadline exceeded."));
+                }
+                return budget;
             }
         }
     }

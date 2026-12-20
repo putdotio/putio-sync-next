@@ -2,7 +2,10 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 pub mod api;
+pub mod runner;
 pub mod scratch;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod ubuntu;
 
 use std::io;
 use std::path::Path;

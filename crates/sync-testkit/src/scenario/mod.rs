@@ -2,6 +2,7 @@ mod legacy;
 mod process;
 
 use process::{Process, Terminal, Worker, binary, cli, home, isolated, wait};
+use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -212,13 +213,19 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     )
 }
 
-fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
+fn exercise(
+    root: &Path,
+    fixture: &Fixture,
+    trace: &mut Vec<&str>,
+    frames: &mut Vec<String>,
+) -> io::Result<bool> {
     fs::write(root.join("config.toml"), INITIAL)?;
     fs::write(root.join("endpoint"), &fixture.address)?;
     fs::write(root.join("credential"), &fixture.token)?;
     let mut daemon = owner(root, FIRST)?;
-    let mut tui = Terminal::start(root)?;
+    let mut tui = Terminal::start(root, frames)?;
     tui.expect(FIRST)?;
+    trace.push("started at revision 1 in 80x24 PTY");
     println!(
         "{} {} {} {}",
         root.display(),
@@ -238,12 +245,18 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
         return Ok(false);
     }
     require(signal.as_deref() == Some("run"), "Invalid lease command.")?;
+    tui.resize()?;
     expect_cli(root, &["set-limit", "250", "1"], SAVED)?;
+    trace.push("CLI acknowledged revision 2");
     tui.expect(SAVED)?;
+    trace.push("observed revision 2 after resize to 100x30");
     daemon.kill()?;
-    tui.expect("Disconnected")?;
+    const DISCONNECTED: &str = "Disconnected. Reconnecting…";
+    tui.expect(DISCONNECTED)?;
+    trace.push("daemon killed; TUI disconnected");
     let mut daemon = owner(root, SAVED)?;
     tui.expect(SAVED)?;
+    trace.push("TUI reconnected at revision 2");
     let config = root.join("config.toml");
     require(
         fs::read_to_string(&config)? == INITIAL.replace("100", "250"),
@@ -251,6 +264,7 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
     )?;
     edit(root, "333")?;
     tui.expect(MANUAL)?;
+    trace.push("observed manual edit");
     edit(root, "false")?;
     tui.expect(&format!("{MANUAL}\r\nSet download_limit_kib"))?;
     let rejected = cli(root, &["set-limit", "555", "3"])?.output()?;
@@ -276,6 +290,7 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
         "Racing edit was acknowledged.",
     )?;
     tui.expect(RACE)?;
+    trace.push("preserved racing editor save");
     require(
         !cli(root, &["set-limit", "555", "3"])?
             .output()?
@@ -288,6 +303,7 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
     let daemon = owner(root, RACE)?;
     tui.expect(RACE)?;
     tui.quit()?;
+    trace.push("staged save recovered; terminal restored");
     expect_cli(root, &["status"], RACE)?;
     let intact = INITIAL.replace("100", "444");
     require(
@@ -297,21 +313,77 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
         "Incorrect durable state after recovery.",
     )?;
     exchange_race(root, daemon)?;
+    trace.push("post-exchange recovery and conflict resolution");
     Ok(true)
+}
+
+fn manifest(root: &Path) -> io::Result<serde_json::Value> {
+    let mut files = json!({});
+    for name in [
+        "config.toml",
+        "sync.db",
+        "config.pending",
+        "client-copy.toml",
+    ] {
+        let path = root.join(name);
+        if path.try_exists()? {
+            let content = fs::read_to_string(path)?;
+            let known = ["100", "250", "333", "444", "666", "777", "999"]
+                .iter()
+                .any(|limit| {
+                    let toml = INITIAL.replace("100", limit);
+                    content == toml
+                        || (1..=6).any(|revision| content == format!("{revision}\n{toml}"))
+                });
+            files[name] = if known {
+                json!(content)
+            } else {
+                json!("redacted")
+            };
+        }
+    }
+    Ok(files)
 }
 
 fn lease(seed: u64) -> io::Result<()> {
     let dir = home()?;
     let fixture = Fixture::start(seed)?;
     check_api(&fixture, seed)?;
-    let completed = exercise(dir.path(), &fixture)?;
+    let mut trace = Vec::new();
+    let mut frames = Vec::new();
+    let completed = exercise(dir.path(), &fixture, &mut trace, &mut frames);
     let record = fixture.finish()?;
+    let files = manifest(dir.path())?;
     dir.close()?;
-    if !completed {
+    if matches!(completed, Ok(false)) {
         println!("released");
         return Ok(());
     }
     use api::*;
+    let routes = [
+        TOKEN, LIST, RANGE, CREATE, APPEND, OFFSET, TRANSFERS, VALIDATE,
+    ];
+    let requests: Vec<_> = record
+        .requests
+        .iter()
+        .map(|route| {
+            if routes.contains(&route.as_str()) {
+                route.as_str()
+            } else {
+                "redacted"
+            }
+        })
+        .collect();
+    let actual = match &completed {
+        Ok(_) => "revision 2 restored",
+        Err(e) if e.to_string() == LOST => LOST,
+        Err(_) => "scenario assertion failed",
+    };
+    println!(
+        "{}",
+        json!({"actual":actual,"trace":trace,"pty":frames,"requests":requests,"before":{"config.toml":INITIAL},"after":files})
+    );
+    completed?;
     require(
         record.requests
             == [
@@ -425,6 +497,10 @@ pub fn run() -> io::Result<()> {
             )?;
             first.resume()?;
             second.resume()?;
+            let observations = [first.next()?, second.next()?];
+            for observation in observations {
+                println!("{observation}");
+            }
             let a = first.finish()?;
             let b = second.finish()?;
             require(a && b, "Concurrent shared-state replay failed.")?;
