@@ -8,6 +8,16 @@ use std::path::Path;
 use std::process::Command;
 
 const IMAGES: [&str; 2] = ["original", "other"];
+const DIAGNOSTIC_LIMIT: u64 = 1024;
+
+fn operation(args: &[&str]) -> String {
+    match args {
+        ["-extract", key, format, ..] => format!("extract:{key}:{format}"),
+        ["-convert", format, ..] => format!("convert:{format}"),
+        [verb, ..] => verb.to_string(),
+        [] => "unknown".into(),
+    }
+}
 
 fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
     let mut stdin = tempfile::tempfile_in(root)?;
@@ -15,7 +25,8 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
     stdin.rewind()?;
     let mut output = tempfile::tempfile_in(root)?;
     let mut errors = tempfile::tempfile_in(root)?;
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .env_clear()
         .env("HOME", root)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -23,15 +34,22 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
         .args(args)
         .stdin(stdin)
         .stdout(output.try_clone()?)
-        .stderr(errors.try_clone()?)
-        .spawn()?;
-    let status = events::exit(child, if args[0] == "create" { 60 } else { 30 })?;
+        .stderr(errors.try_clone()?);
+    let seconds = if args[0] == "create" { 60 } else { 30 };
+    let operation = operation(args);
+    let status = if std::env::var_os("APFS_CASE").is_some() {
+        events::nested(&mut command, seconds)
+    } else {
+        events::group(&mut command, seconds)
+    }
+    .inspect_err(|e| eprintln!("APFS native={operation} error={:?}", e.kind()))?;
     let mut bytes = Vec::new();
     if !status.success() {
         errors.rewind()?;
-        errors.read_to_end(&mut bytes)?;
+        errors.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
+        output.rewind()?;
+        output.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
         let reason = diagnostic(status.code(), &bytes);
-        let operation = args[0];
         eprintln!("APFS native={operation} status={status} reason={reason}");
         return Err(io::Error::other(format!(
             "{operation}: {status} ({reason})"
@@ -43,28 +61,31 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
 }
 
 fn diagnostic(code: Option<i32>, stderr: &[u8]) -> &'static str {
-    if code == Some(16)
-        && String::from_utf8_lossy(stderr)
-            .trim_end()
-            .ends_with("Resource busy")
-    {
+    let text = String::from_utf8_lossy(stderr);
+    if code == Some(16) && text.contains("Resource busy") {
         "Resource busy"
+    } else if text.contains("JSON") || text.contains("Invalid object in plist") {
+        "invalid JSON conversion"
+    } else if text.contains("No value") || text.contains("key path") {
+        "missing plist key"
+    } else if text.contains("Expected") || text.contains("type mismatch") {
+        "unexpected plist type"
+    } else if text.contains("Unexpected character")
+        || text.contains("parse")
+        || text.contains("XML")
+    {
+        "invalid plist syntax"
     } else {
         "command failed"
     }
 }
 
 fn extract(root: &Path, plist: &[u8], key: &str, kind: &str) -> io::Result<String> {
-    let format = if key.ends_with("system-entities") {
-        "json"
-    } else {
-        "raw"
-    };
     let bytes = native(
         root,
         "/usr/bin/plutil",
         &[
-            "-extract", key, format, "-expect", kind, "-n", "-o", "-", "-",
+            "-extract", key, "raw", "-expect", kind, "-n", "-o", "-", "-",
         ],
         plist,
     )?;
@@ -72,8 +93,19 @@ fn extract(root: &Path, plist: &[u8], key: &str, kind: &str) -> io::Result<Strin
 }
 
 fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
-    let json = extract(root, plist, key, "array")?;
-    devices(&serde_json::from_str(&json)?)
+    let array = native(
+        root,
+        "/usr/bin/plutil",
+        &["-extract", key, "xml1", "-expect", "array", "-o", "-", "-"],
+        plist,
+    )?;
+    let json = native(
+        root,
+        "/usr/bin/plutil",
+        &["-convert", "json", "-o", "-", "-"],
+        &array,
+    )?;
+    devices(&serde_json::from_slice(&json)?)
 }
 
 fn devices(entities: &Value) -> io::Result<Vec<String>> {
@@ -277,10 +309,38 @@ fn native_inventory_requires_whole_devices() -> io::Result<()> {
     <key>system-entities</key><array><dict>
     <key>dev-entry</key><string>/dev/disk5</string>
     </dict></array></dict></array></dict></plist>"#;
+    native(dir.path(), "/usr/bin/plutil", &["-lint", "-"], plist)?;
+    let direct = native(
+        dir.path(),
+        "/usr/bin/plutil",
+        &[
+            "-extract",
+            "images.0.system-entities",
+            "json",
+            "-expect",
+            "array",
+            "-n",
+            "-o",
+            "-",
+            "-",
+        ],
+        plist,
+    );
+    match direct {
+        Ok(json) => {
+            assert_eq!(devices(&serde_json::from_slice(&json)?)?, ["/dev/disk5"]);
+            eprintln!("APFS sample=alias-data direct-json=supported");
+        }
+        Err(e) if e.to_string().contains("invalid JSON conversion") => {
+            eprintln!("APFS sample=alias-data direct-json=unsupported");
+        }
+        Err(e) => return Err(e),
+    }
     assert_eq!(
         parse_inventory(dir.path(), plist)?,
         vec![("/scratch/other.dmg".into(), vec!["/dev/disk5".into()])]
     );
+    eprintln!("APFS sample=alias-data isolated-entities=passed");
     for bad in [
         "",
         "disk5",
@@ -348,5 +408,12 @@ fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
     assert_eq!(diagnostic(Some(16), busy), "Resource busy");
     assert_eq!(diagnostic(Some(1), busy), "command failed");
     assert_eq!(diagnostic(Some(16), b"private detail"), "command failed");
+    assert_eq!(
+        diagnostic(
+            Some(1),
+            b"private detail: Invalid object in plist for JSON format"
+        ),
+        "invalid JSON conversion"
+    );
     Ok(())
 }

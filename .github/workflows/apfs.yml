@@ -75,3 +75,4 @@ jobs:
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-daemon --features fixture --test apfs -- --nocapture
+          test -f "$RUNNER_TEMP/apfs-complete"

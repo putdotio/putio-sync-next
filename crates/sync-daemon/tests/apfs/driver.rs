@@ -60,7 +60,9 @@ pub(super) fn run() -> io::Result<()> {
     digest("apfs", &test)?;
     exercise(&temp, &test, "overwrite")?;
     nested_control(&temp)?;
-    exercise(&temp, &test, "candidate")
+    exercise(&temp, &test, "candidate")?;
+    File::create_new(temp.join("apfs-complete"))?;
+    Ok(())
 }
 
 fn digest(name: &str, path: &Path) -> io::Result<()> {
@@ -175,8 +177,9 @@ fn cleanup(root: &Path) -> io::Result<()> {
 
 fn execute(temp: &Path, root: &Path, test: &Path, case: &str) -> io::Result<()> {
     let mut log = tempfile::tempfile_in(root)?;
-    let child = Command::new(test)
-        .args(["--exact", "drive_replaced", "--nocapture"])
+    let mut command = Command::new(test);
+    command
+        .args(["--exact", "drive_replacement_boundary", "--nocapture"])
         .current_dir(root)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -186,11 +189,11 @@ fn execute(temp: &Path, root: &Path, test: &Path, case: &str) -> io::Result<()> 
         .env("RUNNER_ENVIRONMENT", "github-hosted")
         .env("RUNNER_OS", "macOS")
         .env("RUNNER_TEMP", temp)
+        .env("APFS_REVISION", env::var_os("APFS_REVISION").unwrap())
         .env("APFS_CASE", case)
         .stdout(Stdio::null())
-        .stderr(log.try_clone()?)
-        .spawn()?;
-    let status = events::exit(child, 180);
+        .stderr(log.try_clone()?);
+    let status = events::group(&mut command, 180);
     log.rewind()?;
     let mut text = String::new();
     log.read_to_string(&mut text)?;

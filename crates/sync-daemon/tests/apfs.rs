@@ -375,8 +375,22 @@ fn reverify_legacy_pairs(profile: &Path) -> io::Result<()> {
 }
 
 #[test]
-fn drive_replaced() -> io::Result<()> {
-    driver::run()
+fn drive_replacement_boundary() -> io::Result<()> {
+    if env::var_os("APFS_REVISION").is_some() {
+        return driver::run();
+    }
+    let refused = Process::new(env::current_exe()?)
+        .args(["--exact", "drive_replacement_boundary", "--nocapture"])
+        .env_clear()
+        .env("APFS_REVISION", "local-control")
+        .output()?;
+    assert_eq!(refused.status.code(), Some(101));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("Requires a standard hosted macOS runner")
+    );
+    eprintln!("APFS verified=refused-outside-hosted-macos");
+    Ok(())
 }
 
 fn scenario(case: &str) -> io::Result<()> {
