@@ -1,0 +1,4 @@
+[package]
+name = "sync-desktop"
+edition.workspace = true
+publish.workspace = true

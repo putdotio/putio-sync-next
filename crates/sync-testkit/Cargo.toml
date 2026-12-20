@@ -1,0 +1,4 @@
+[package]
+name = "sync-testkit"
+edition.workspace = true
+publish.workspace = true
