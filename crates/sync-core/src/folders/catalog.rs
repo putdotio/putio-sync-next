@@ -80,6 +80,17 @@ impl Catalog {
             .map(|(&id, n)| (id, n.path.as_path()))
     }
 
+    pub(super) fn overlaps(&self, a: u64, b: u64) -> bool {
+        let contains = |parent, child| {
+            parent == FileId::ROOT.get()
+                || self
+                    .entries
+                    .get(&child)
+                    .is_some_and(|node| node.ancestors.contains(&parent))
+        };
+        a == b || contains(a, b) || contains(b, a)
+    }
+
     pub(super) fn directory(&self, id: u64) -> io::Result<&Node> {
         self.entries
             .get(&id)

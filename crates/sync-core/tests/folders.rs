@@ -222,6 +222,138 @@ fn editing_music_preserves_the_missing_or_substituted_films_binding() -> io::Res
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Local {
+    Original,
+    Missing,
+    Replacement,
+}
+
+#[test]
+fn independent_edits_across_local_and_remote_loss_and_return() -> io::Result<()> {
+    for local in [Local::Original, Local::Missing, Local::Replacement] {
+        for remote_missing in [false, true] {
+            verify_independent_edit(local, remote_missing)
+                .unwrap_or_else(|e| panic!("{local:?}, remote missing: {remote_missing}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_independent_edit(local: Local, remote_missing: bool) -> io::Result<()> {
+    let disk = Disk::new()?;
+    let listing = |films: Option<u64>| {
+        let mut entries = vec![
+            entry(2, 0, "Music", true),
+            entry(6, 2, "Static Bloom.flac", false),
+            entry(8, 0, "Other", true),
+        ];
+        if let Some(parent) = films {
+            entries.push(entry(1, parent, "Films", true));
+        }
+        Catalog::new(7, entries)
+    };
+    let complete = listing(Some(0))?;
+    let missing = listing(None)?;
+    let nested = listing(Some(2))?;
+    let active = if remote_missing { &missing } else { &complete };
+    let healthy = local == Local::Original && !remote_missing;
+    let mut p = disk.configured(&complete)?;
+    p.pause(&complete, 2, "films", true)?;
+    let original = p.folders(&complete)?.1.remove(0);
+    let marker = fs::read(disk.films.join(MARKER))?;
+    let held = disk.films.with_file_name("Original");
+    let next = disk.films.with_file_name("Other");
+    fs::create_dir(&next)?;
+    if local != Local::Original {
+        fs::rename(&disk.films, &held)?;
+    }
+    if local == Local::Replacement {
+        fs::create_dir(&disk.films)?;
+        fs::write(disk.films.join("untouched"), "replacement")?;
+        fs::copy(held.join(MARKER), disk.films.join(MARKER))?;
+    }
+    let config = disk.config();
+    let edit = config.replace("= 42", "= 43");
+    let proposal = p.preview(active, 3, edit.clone())?;
+    assert_eq!(proposal.preview.reviewed, ["music".into()].into());
+    assert!(
+        proposal
+            .preview
+            .observations
+            .iter()
+            .any(|o| o.remote_id == Some(6))
+    );
+    let stale = proposal.token.clone();
+    assert!(p.apply(&nested, &stale, |_| Ok(())).is_err());
+    for affected in [
+        config.clone(),
+        edit.replace("*.tmp", "*.part"),
+        edit.replace("download'", "two-way'"),
+        edit.replace("**/cache/**", "cache"),
+        edit.replace("Films", "Other"),
+        edit.replace("remote = 1", "remote = 8"),
+        edit.replace("Music", "Other"),
+        edit.replace("remote = 2", "remote = 8"),
+        format!("{edit}[folders.7.pairs.extra]\nlocal = {next:?}\nremote = 8\nmode = 'download'\n"),
+    ] {
+        assert_eq!(
+            p.preview(active, 3, affected.clone()).is_ok(),
+            healthy,
+            "{local:?}, remote missing: {remote_missing}: {affected}"
+        );
+    }
+    for invalid in [
+        edit.replace("remote = 2", "remote = 1"),
+        edit.replace("remote = 2", "remote = 0"),
+        edit.replace("Music", "Films/Extras"),
+    ] {
+        assert!(p.preview(active, 3, invalid.clone()).is_err(), "{invalid}");
+    }
+    let token = p.preview(active, 3, edit.clone())?.token.clone();
+    p.apply(active, &token, |_| Ok(()))?;
+    drop(p);
+    let mut p = disk.open()?;
+    assert_eq!(p.current()?, (4, 100));
+    assert_eq!(fs::read_to_string(disk.root.join("config.toml"))?, edit);
+    let states = p.folders(active)?.1;
+    assert!(states[0].paused);
+    assert_eq!(states[0].unavailable.is_none(), healthy);
+    assert_eq!(states[0].remote_path.is_none(), remote_missing);
+    assert_eq!(states[0].pair, original.pair);
+    assert!(states[1].unavailable.is_none());
+    assert_eq!(states[1].pair.download_limit_kib, Some(43));
+    if !healthy {
+        assert!(p.pause(active, 4, "films", false).is_err());
+    }
+    assert!(!next.join(MARKER).try_exists()?);
+    if local == Local::Replacement {
+        assert_eq!(fs::read_dir(&disk.films)?.count(), 2);
+        assert_eq!(fs::read(disk.films.join("untouched"))?, b"replacement");
+        assert_eq!(fs::read(disk.films.join(MARKER))?, marker);
+        fs::remove_file(disk.films.join(MARKER))?;
+        fs::remove_file(disk.films.join("untouched"))?;
+        fs::remove_dir(&disk.films)?;
+    }
+    if local != Local::Original {
+        assert!(!disk.films.try_exists()?);
+        fs::rename(held, &disk.films)?;
+    }
+    assert_eq!(fs::read(disk.films.join(MARKER))?, marker);
+    for status in p.folders(&nested)?.1 {
+        let reason = status.unavailable.expect("overlap on return");
+        assert!(
+            reason.contains("music") && reason.contains("films"),
+            "{reason}"
+        );
+        assert!(p.pause(&nested, 4, &status.name, false).is_err());
+    }
+    assert!(p.preview(&nested, 4, config).is_err());
+    assert_eq!(p.folders(&complete)?.1[0], original);
+    p.pause(&complete, 4, "films", false)?;
+    Ok(())
+}
+
 #[test]
 fn case_alias_below_a_replacement_cannot_acquire_a_marker() -> io::Result<()> {
     let disk = Disk::new()?;

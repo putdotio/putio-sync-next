@@ -54,6 +54,29 @@ pub struct Preview {
     catalog: Catalog,
 }
 
+struct ReviewPlan {
+    reviewed: BTreeSet<String>,
+    rebind: bool,
+}
+
+impl ReviewPlan {
+    fn between(previous: &Settings, next: &Settings) -> Self {
+        let full = next == previous || next.exclude != previous.exclude;
+        let mut reviewed = BTreeSet::new();
+        let mut rebind = false;
+        for (name, pair) in &next.pairs {
+            let before = previous.pairs.get(name);
+            if full || before != Some(pair) {
+                reviewed.insert(name.clone());
+            }
+            if before.is_none_or(|old| old.local != pair.local || old.remote != pair.remote) {
+                rebind = true;
+            }
+        }
+        Self { reviewed, rebind }
+    }
+}
+
 fn overlap(name: &str, other: &str, side: &str) -> io::Error {
     io::Error::other(format!(
         "{name} overlaps {other}. Choose separate {side} folders."
@@ -131,7 +154,6 @@ fn check_overlap(
     catalog: &Catalog,
 ) -> io::Result<()> {
     let pair = &settings.pairs[name];
-    let node = catalog.directory(pair.remote)?;
     for (other, spec) in &settings.pairs {
         if other == name {
             continue;
@@ -145,12 +167,7 @@ fn check_overlap(
         {
             return Err(overlap(name, other, "local"));
         }
-        if pair.remote == spec.remote
-            || node.ancestors.contains(&spec.remote)
-            || catalog
-                .directory(spec.remote)
-                .is_ok_and(|n| n.ancestors.contains(&pair.remote))
-        {
+        if catalog.overlaps(pair.remote, spec.remote) {
             return Err(overlap(name, other, "remote"));
         }
     }
@@ -181,6 +198,7 @@ impl Preview {
                 "Change folders only for the signed-in account.",
             ));
         }
+        let plan = ReviewPlan::between(&previous, &settings);
         let mut roots = BTreeMap::new();
         let mut handles = BTreeMap::new();
         let mut proposed = bindings.clone();
@@ -190,21 +208,24 @@ impl Preview {
             old.and_then(|m| m.get(name))
                 .ok_or_else(|| io::Error::other("Missing original folder identity."))
         };
-        let full_scan = settings == previous || settings.exclude != previous.exclude;
+        if plan.rebind {
+            for (name, pair) in &previous.pairs {
+                catalog.directory(pair.remote)?;
+                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
+                    .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+                roots.insert(name.clone(), root);
+            }
+        }
         for (name, pair) in &settings.pairs {
-            catalog.directory(pair.remote)?;
-            if !full_scan && previous.pairs.get(name) == Some(pair) {
+            if !plan.reviewed.contains(name) {
                 let binding = saved_pair(name)?;
-                roots.insert(name.clone(), binding.root.clone());
+                roots
+                    .entry(name.clone())
+                    .or_insert_with(|| binding.root.clone());
                 saved.insert(name.clone(), binding.clone());
                 continue;
             }
-            if let Some(before) = previous.pairs.get(name)
-                && before.local != pair.local
-            {
-                Root::inspect(&before.local, profile, Some(&saved_pair(name)?.root))
-                    .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
-            }
+            catalog.directory(pair.remote)?;
             let existing = previous
                 .pairs
                 .iter()
@@ -306,7 +327,7 @@ impl Preview {
             .collect();
         Ok(Self {
             settings,
-            reviewed: handles.into_keys().collect(),
+            reviewed: plan.reviewed,
             removed,
             observations,
             bindings: proposed,
