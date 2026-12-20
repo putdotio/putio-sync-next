@@ -27,7 +27,42 @@ pub(super) fn fixture() -> io::Result<Catalog> {
                 name: name.into(),
                 directory,
             }),
-    )
+    )?
+    .with_complete_trees(&[
+        FileId::ROOT,
+        FileId::new(1),
+        FileId::new(3),
+        FileId::new(5),
+        FileId::new(6),
+    ])
+}
+
+pub(super) fn plan(
+    profile: &Profile,
+    catalog: &Catalog,
+    name: String,
+) -> io::Result<sync_client::Plan> {
+    use sync_client::{Action, Plan, PlanItem};
+    use sync_core::planner::{Action as Core, Side};
+    let mut items = Vec::new();
+    for item in profile.plan(catalog, &name)? {
+        let action = match item.action {
+            Core::Matched => continue,
+            Core::Upload => Action::Upload,
+            Core::Download => Action::Download,
+            Core::Conflict => Action::Conflict,
+            Core::Blocked(_) => Action::Blocked,
+            Core::RenameLocal => Action::RenameLocal,
+            Core::ReviewMissing(Side::Local) => Action::ReviewMissingLocal,
+            Core::ReviewMissing(Side::Remote) => Action::ReviewMissingRemote,
+        };
+        items.push(PlanItem {
+            path: item.path,
+            remote: item.remote,
+            action,
+        });
+    }
+    Ok(Plan { name, items })
 }
 
 pub(super) fn check_account(catalog: &Catalog, account: u64) -> io::Result<()> {
@@ -95,6 +130,7 @@ pub(super) fn view(
     catalog: &Catalog,
     page: Option<(u64, Option<u64>)>,
     preview: Option<Preview>,
+    plan: Option<sync_client::Plan>,
 ) -> io::Result<Folders> {
     let (settings, statuses) = profile.folders(catalog)?;
     let mut choices = Vec::new();
@@ -124,5 +160,6 @@ pub(super) fn view(
             })
             .collect(),
         preview,
+        plan,
     })
 }

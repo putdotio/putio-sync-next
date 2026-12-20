@@ -1,0 +1,395 @@
+//! Read-only reconciliation of one directory. A plan never establishes ownership.
+
+use crate::filenames::{Blocked, Directory, Mapping, NameMap};
+use crate::folders::Mode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Generation {
+    pub directory: Directory,
+    pub revision: u64,
+    pub baseline: u64,
+    pub mode: Mode,
+    pub local: u64,
+    pub remote: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interruption {
+    Changed,
+    Overflow,
+    Poll,
+    Truncated,
+    Inaccessible,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Observation<T> {
+    Unavailable,
+    Incomplete(Interruption),
+    Complete(Generation, Vec<T>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pause {
+    Unavailable(Side),
+    Incomplete(Side, Interruption),
+    Stale,
+    Invalid(Side),
+}
+
+impl Generation {
+    /// Discard pending scans too: a scan must return the generation at its start.
+    pub fn invalidate_local(
+        &mut self,
+        local: &mut Observation<Local>,
+        reason: Interruption,
+    ) -> Result<(), Pause> {
+        *local = Observation::Incomplete(reason);
+        self.local = self.local.checked_add(1).ok_or(Pause::Stale)?;
+        Ok(())
+    }
+}
+
+impl<T> Observation<T> {
+    fn entries(&self, current: &Generation, side: Side) -> Result<&[T], Pause> {
+        match self {
+            Self::Unavailable => Err(Pause::Unavailable(side)),
+            Self::Incomplete(reason) => Err(Pause::Incomplete(side, *reason)),
+            Self::Complete(generation, entries) if generation == current => Ok(entries),
+            Self::Complete(..) => Err(Pause::Stale),
+        }
+    }
+}
+
+/// Only a digest obtained from verified bytes can establish file equality.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Verified {
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    File(Option<Verified>),
+    Directory,
+    /// Excluded items, links, metadata and other occupied names.
+    Reserved,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Local {
+    pub name: String,
+    pub identity: Option<u64>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Remote {
+    pub id: u64,
+    pub name: String,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub identity: u64,
+    pub content: Verified,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Baseline {
+    directory: Directory,
+    revision: u64,
+    names: NameMap,
+    files: BTreeMap<u64, Receipt>,
+    identities: BTreeSet<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Upload,
+    Download,
+    Matched,
+    RenameLocal,
+    Conflict,
+    ReviewMissing(Side),
+    Blocked(Blocked),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    pub local: String,
+    pub remote: Option<u64>,
+    pub action: Action,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Plan {
+    generation: Generation,
+    pub proposed: NameMap,
+    pub changes: Vec<Change>,
+}
+
+impl Plan {
+    pub fn revalidate(
+        &self,
+        current: &Generation,
+        local: &Observation<Local>,
+        remote: &Observation<Remote>,
+    ) -> Result<(), Pause> {
+        if &self.generation != current {
+            return Err(Pause::Stale);
+        }
+        local.entries(current, Side::Local)?;
+        remote.entries(current, Side::Remote)?;
+        Ok(())
+    }
+}
+
+impl Baseline {
+    pub fn empty(directory: Directory) -> io::Result<Self> {
+        Ok(Self {
+            names: NameMap::new(directory.clone())?,
+            directory,
+            revision: 0,
+            files: BTreeMap::new(),
+            identities: BTreeSet::new(),
+        })
+    }
+
+    pub fn reopen(
+        directory: Directory,
+        revision: u64,
+        checkpoint: &[u8],
+        files: BTreeMap<u64, Receipt>,
+    ) -> io::Result<Self> {
+        let names = NameMap::reopen(directory.clone(), checkpoint)?;
+        let mut identities = BTreeSet::new();
+        for (&id, file) in &files {
+            if names.get(id).is_none() || !identities.insert(file.identity) {
+                return Err(io::Error::other("Check the verified file baseline."));
+            }
+        }
+        Ok(Self {
+            directory,
+            revision,
+            names,
+            files,
+            identities,
+        })
+    }
+
+    fn owns(&self, item: &Local, remotes: &BTreeMap<u64, &Remote>) -> bool {
+        let Some(mapping) = self.names.reverse(&item.name) else {
+            return false;
+        };
+        remotes
+            .get(&mapping.id)
+            .is_some_and(|r| r.kind != Kind::Reserved)
+            && matches!(item.kind, Kind::File(_))
+            && self
+                .files
+                .get(&mapping.id)
+                .is_some_and(|file| Some(file.identity) == item.identity)
+    }
+
+    fn tracked(
+        &self,
+        old: &Mapping,
+        target: &Mapping,
+        local: Option<&Local>,
+        remote: &Remote,
+        mode: Mode,
+    ) -> Action {
+        let Some(file) = self.files.get(&old.id) else {
+            return Action::Conflict;
+        };
+        let Some(item) = local else {
+            return if remote.kind == Kind::File(Some(file.content)) && old.remote == remote.name {
+                Action::ReviewMissing(Side::Local)
+            } else {
+                Action::Conflict
+            };
+        };
+        let action = compare(item.kind, remote.kind, Some(file.content), mode);
+        if target.local == old.local {
+            action
+        } else if action == Action::Matched {
+            Action::RenameLocal
+        } else {
+            Action::Conflict
+        }
+    }
+
+    pub fn plan(
+        &self,
+        current: &Generation,
+        local: &Observation<Local>,
+        remote: &Observation<Remote>,
+        remaining: usize,
+    ) -> Result<Plan, Pause> {
+        if self.directory != current.directory || self.revision != current.baseline {
+            return Err(Pause::Stale);
+        }
+        let mut locals = BTreeMap::new();
+        let mut observed_ids = BTreeSet::new();
+        for item in local.entries(current, Side::Local)? {
+            if let Some(id) = item.identity {
+                observed_ids.insert(id);
+            }
+            if matches!(item.name.as_str(), "" | "." | "..")
+                || item.name.contains(['/', '\0'])
+                || locals.insert(item.name.as_str(), item).is_some()
+            {
+                return Err(Pause::Invalid(Side::Local));
+            }
+        }
+        let mut remotes = BTreeMap::new();
+        let mut counts = BTreeMap::<_, usize>::new();
+        for item in remote.entries(current, Side::Remote)? {
+            if item.id == 0
+                || item.id == self.directory.parent
+                || item.name.is_empty()
+                || remotes.insert(item.id, item).is_some()
+            {
+                return Err(Pause::Invalid(Side::Remote));
+            }
+            *counts.entry(item.name.as_str()).or_default() += 1;
+        }
+        let mut changes = Vec::new();
+        let mut siblings = Vec::new();
+        let mut paired = BTreeSet::new();
+        for (&id, item) in &remotes {
+            if item.kind == Kind::Reserved {
+                continue;
+            }
+            if self.names.get(id).is_none()
+                && let Some(existing) = locals.get(item.name.as_str())
+                && existing.kind != Kind::Reserved
+                && self.names.reverse(&item.name).is_none()
+            {
+                paired.insert(item.name.as_str());
+                let action = if counts[item.name.as_str()] == 1
+                    && existing
+                        .identity
+                        .is_none_or(|id| !self.identities.contains(&id))
+                {
+                    compare(existing.kind, item.kind, None, current.mode)
+                } else {
+                    Action::Conflict
+                };
+                changes.push(Change {
+                    local: item.name.clone(),
+                    remote: Some(id),
+                    action,
+                });
+            } else {
+                siblings.push((id, item.name.as_str()));
+            }
+        }
+        let unowned = locals
+            .values()
+            .filter(|item| !self.owns(item, &remotes))
+            .map(|item| item.name.as_str());
+        let names = self
+            .names
+            .plan(siblings.iter().copied(), unowned, remaining);
+        for (id, name) in siblings {
+            let old = self.names.get(id);
+            let target = names.proposed.get(id);
+            let action = if let Some(&reason) = names.blocked.get(&id) {
+                Action::Blocked(reason)
+            } else if let Some(old) = old {
+                let item = locals.get(old.local.as_str()).copied();
+                if item.is_none()
+                    && self
+                        .files
+                        .get(&id)
+                        .is_some_and(|f| observed_ids.contains(&f.identity))
+                {
+                    Action::Conflict
+                } else {
+                    self.tracked(
+                        old,
+                        target.ok_or(Pause::Invalid(Side::Remote))?,
+                        item,
+                        remotes[&id],
+                        current.mode,
+                    )
+                }
+            } else {
+                Action::Download
+            };
+            changes.push(Change {
+                local: target.map_or_else(|| name.to_owned(), |entry| entry.local.clone()),
+                remote: Some(id),
+                action,
+            });
+        }
+        for (&name, item) in &locals {
+            if item.kind == Kind::Reserved || paired.contains(name) {
+                continue;
+            }
+            let (remote, action) = if let Some(old) = self.names.reverse(name) {
+                if remotes.contains_key(&old.id) {
+                    continue;
+                }
+                let unchanged = self.files.get(&old.id).is_some_and(|file| {
+                    Some(file.identity) == item.identity
+                        && item.kind == Kind::File(Some(file.content))
+                });
+                let action = if unchanged && !counts.contains_key(old.remote.as_str()) {
+                    Action::ReviewMissing(Side::Remote)
+                } else {
+                    Action::Conflict
+                };
+                (Some(old.id), action)
+            } else if item
+                .identity
+                .is_some_and(|id| self.identities.contains(&id))
+            {
+                (None, Action::Conflict)
+            } else if current.mode == Mode::TwoWay && !counts.contains_key(name) {
+                (None, Action::Upload)
+            } else {
+                continue;
+            };
+            changes.push(Change {
+                local: name.to_owned(),
+                remote,
+                action,
+            });
+        }
+        Ok(Plan {
+            generation: current.clone(),
+            proposed: names.proposed,
+            changes,
+        })
+    }
+}
+
+fn compare(local: Kind, remote: Kind, baseline: Option<Verified>, mode: Mode) -> Action {
+    match (local, remote) {
+        (Kind::Directory, Kind::Directory) if baseline.is_none() => Action::Matched,
+        (Kind::File(Some(a)), Kind::File(Some(b))) => {
+            if a == b {
+                Action::Matched
+            } else if Some(a) == baseline {
+                Action::Download
+            } else if Some(b) == baseline && mode == Mode::TwoWay {
+                Action::Upload
+            } else {
+                Action::Conflict
+            }
+        }
+        _ => Action::Conflict,
+    }
+}

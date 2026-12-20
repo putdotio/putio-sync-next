@@ -55,6 +55,11 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Use `folders` to list the root. `folders list ACCOUNT PARENT` opens a folder.
   Follow `Next page` for more results. Preview and confirmation each verify the account, ancestry and selected trees.
   Incomplete listings cannot authorize changes.
+- Run `putio-sync --profile PROFILE plan ACCOUNT NAME` to preview a configured pair.
+  Each request polls both trees. The daemon reports a conflict when it cannot verify matching content.
+  An incomplete scan returns an error without a partial plan. The command cannot apply changes.
+  Run `cargo test --frozen -p sync-core --test planner` for the [Go comparison](testing/legacy)
+  and `cargo test --frozen -p sync-daemon plan_polls_both_trees` for the isolated CLI replay.
 - Use `logout` before switching accounts. It ends local access and clears the saved credential for this profile.
   If removal fails, unlock the vault and repeat `logout`. Remote revocation is separate.
 

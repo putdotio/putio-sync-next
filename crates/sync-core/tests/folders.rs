@@ -90,6 +90,80 @@ impl Disk {
 }
 
 #[test]
+fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> {
+    use sync_core::folders::PlanItem;
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let profile = disk.configured(&catalog(7)?)?;
+    let remote = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(3, 1, "Extras", true),
+            entry(8, 3, "cache", false),
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1)])?;
+    let expected = [PlanItem {
+        path: "Extras/cache-8".into(),
+        remote: Some(8),
+        action: Action::Download,
+    }];
+    assert_eq!(profile.plan(&remote, "films")?, expected);
+    assert_eq!(profile.plan(&remote, "films")?, expected);
+    assert_eq!(
+        fs::read(disk.films.join("Extras/cache/preview.jpg"))?,
+        b"original"
+    );
+    assert!(!disk.films.join("Extras/cache-8").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn plan_needs_a_complete_tree_and_the_bound_root_for_just_this_pair() -> io::Result<()> {
+    use sync_core::folders::PlanItem;
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let partial = catalog(7)?;
+    let mut profile = disk.configured(&partial)?;
+    assert!(profile.plan(&partial, "films").is_err());
+    let full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    fs::write(disk.films.join("local"), "only here")?;
+    assert_eq!(profile.plan(&full, "films")?, []);
+    fs::create_dir(disk.music.join("live"))?;
+    fs::write(disk.music.join("live/track"), b"track")?;
+    let expected = [
+        PlanItem {
+            path: "Static Bloom.flac".into(),
+            remote: Some(6),
+            action: Action::Conflict,
+        },
+        PlanItem {
+            path: "live".into(),
+            remote: None,
+            action: Action::Upload,
+        },
+        PlanItem {
+            path: "live/track".into(),
+            remote: None,
+            action: Action::Upload,
+        },
+    ];
+    assert_eq!(profile.plan(&full, "music")?, expected);
+    let away = disk.root.with_file_name("away");
+    fs::rename(&disk.films, &away)?;
+    fs::create_dir(&disk.films)?;
+    fs::copy(away.join(MARKER), disk.films.join(MARKER))?;
+    assert!(profile.plan(&full, "films").is_err());
+    assert_eq!(fs::read_dir(&disk.films)?.count(), 1);
+    assert_eq!(profile.plan(&full, "music")?, expected);
+    profile.pause(&full, 2, "music", true)?;
+    assert!(profile.plan(&full, "music").is_err());
+    Ok(())
+}
+
+#[test]
 fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> io::Result<()> {
     let disk = Disk::new()?;
     let remote = catalog(7)?;

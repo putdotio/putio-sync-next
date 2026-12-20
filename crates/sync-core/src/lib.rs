@@ -6,4 +6,7 @@ pub mod filenames;
 pub mod folders;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod planner;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod profile;

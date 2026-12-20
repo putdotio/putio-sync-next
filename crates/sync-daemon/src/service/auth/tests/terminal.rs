@@ -303,10 +303,7 @@ fn replaced_root_only_pauses_its_own_pair() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let base = dir.path().canonicalize()?;
+fn build_cli(base: &Path) -> io::Result<std::path::PathBuf> {
     let target = base.join("target");
     assert!(
         Command::new(env!("CARGO"))
@@ -322,7 +319,130 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             .status()?
             .success()
     );
-    let client = target.join("debug/putio-sync");
+    Ok(target.join("debug/putio-sync"))
+}
+
+#[test]
+fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let client = build_cli(&base)?;
+    let profile = configured(&base, &[("films", 1)])?;
+    let local = base.join("films");
+    let movie = "Northbound (2019).mkv";
+    let bytes = (!42_u64).to_be_bytes();
+    fs::write(local.join(movie), bytes)?;
+    fs::write(local.join("hidden.tmp"), "excluded")?;
+    let settings = profile.join("config.toml");
+    let config =
+        fs::read_to_string(&settings)?.replace("'download'", "'two-way'\nexclude = ['hidden.tmp']");
+    let catalog = crate::service::folders::fixture()?;
+    {
+        let mut state = Profile::open(&profile)?;
+        let token = state.preview(&catalog, 2, config.clone())?.token.clone();
+        state.apply(&catalog, &token, |_| Ok(()))?;
+        std::os::unix::fs::symlink("hidden.tmp", local.join("link"))?;
+    }
+    let database = fs::read(profile.join("sync.db"))?;
+    let marker = fs::read(local.join(".putio-sync-root"))?;
+    let mut remote = file(2, 1, movie, false);
+    remote["size"] = json!(8);
+    remote["crc32"] = json!("be9916bf");
+    let listing = json!({
+        "status": "OK", "parent": {"id": 1, "file_type": "FOLDER"},
+        "cursor": null, "total": 3,
+        "files": [remote, file(3,1,"HIDDEN.tmp",false), file(4,1,"link",false)]
+    })
+    .to_string();
+    let scan = || {
+        [
+            ok(VALIDATE, USER),
+            films(0),
+            root(),
+            ok(LIST, &listing),
+            ok(VALIDATE, USER),
+        ]
+    };
+    let api = Server::new(
+        [
+            ok(VALIDATE, USER),
+            ok(VALIDATE, USER),
+            films(0),
+            root(),
+            ok(VALIDATE, USER),
+        ]
+        .into_iter()
+        .chain(scan())
+        .chain(scan())
+        .chain([
+            ok(VALIDATE, USER),
+            films(0),
+            root(),
+            first_page(),
+            reply(MORE, 503, TOKEN),
+        ])
+        .chain(scan())
+        .chain(scan())
+        .chain(scan()),
+    );
+    let daemon = start_headless(&profile, &api)?;
+    assert!(settled(&profile)?.warning.is_none());
+    let plan = |account, success: bool| -> io::Result<String> {
+        let output = isolated(&client, &profile)
+            .args(["--profile", ".", "plan", account, "films"])
+            .output()?;
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(TOKEN) && !String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{text} {:?}",
+            output.stderr
+        );
+        if !success {
+            assert!(text.is_empty());
+        }
+        Ok(text)
+    };
+    plan("8", false)?;
+    let first = plan("7", true)?;
+    assert_eq!(first, plan("7", true)?);
+    assert_eq!(
+        first
+            .split_once("Read-only plan for films. No files changed.\n")
+            .unwrap()
+            .1,
+        "Download | \"HIDDEN-3.tmp\" | remote 3\nConflict: keep both copies | \"Northbound (2019).mkv\" | remote 2\nDownload | \"link-4\" | remote 4\n"
+    );
+    plan("7", false)?;
+    fs::write(local.join("new"), "new")?;
+    assert!(plan("7", true)?.contains("Upload | \"new\""));
+    let away = base.join("away");
+    fs::rename(&local, &away)?;
+    plan("7", false)?;
+    assert!(!local.try_exists()?);
+    fs::rename(&away, &local)?;
+    fs::remove_file(local.join("new"))?;
+    assert_eq!(first, plan("7", true)?);
+    fs::write(&settings, format!("{config}\n"))?;
+    plan("7", false)?;
+    assert_eq!(fs::read_to_string(settings)?, format!("{config}\n"));
+    assert_eq!(fs::read(profile.join("sync.db"))?, database);
+    assert_eq!(fs::read(local.join(".putio-sync-root"))?, marker);
+    assert_eq!(fs::read(local.join(movie))?, bytes);
+    assert_eq!(fs::read(local.join("hidden.tmp"))?, b"excluded");
+    assert_eq!(fs::read_link(local.join("link"))?, Path::new("hidden.tmp"));
+    assert_eq!(fs::read_dir(local)?.count(), 4);
+    drop(daemon);
+    api.done();
+    Ok(())
+}
+
+#[test]
+fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let client = build_cli(&base)?;
     let profile = base.join("p");
     fs::create_dir(&profile)?;
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o700))?;

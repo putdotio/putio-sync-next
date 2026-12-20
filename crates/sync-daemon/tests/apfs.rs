@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
-use sync_client::{Command, Mode, Preview, call};
+use sync_client::{Action, Command, Mode, Plan, PlanItem, Preview, call};
 use sync_testkit::api::{Fixture, VALIDATE};
 
 const FILMS: &str = "drive/Films";
@@ -30,6 +30,12 @@ fn mount(action: &str) -> io::Result<String> {
     let uuid = uuid.trim();
     if action == "unplug" {
         assert!(!Path::new("drive").try_exists()?);
+        assert!(!Path::new("Music/nested").try_exists()?);
+    } else if action == "nested" {
+        assert_ne!(
+            fs::metadata("Music/nested")?.dev(),
+            fs::metadata("Music")?.dev()
+        );
     } else {
         assert_eq!(uuid.len(), 36);
         assert_ne!(fs::metadata("drive")?.dev(), fs::metadata(".")?.dev());
@@ -126,6 +132,46 @@ fn pause(revision: u64, paused: bool) -> Command {
     }
 }
 
+fn pair_plan(profile: &Path, name: &str) -> io::Result<Plan> {
+    let db = profile.join("sync.db");
+    let config = profile.join("config.toml");
+    let state = fs::read(&db)?;
+    let settings = fs::read(&config)?;
+    let result = call(
+        profile,
+        Command::Plan {
+            account: 7,
+            name: name.into(),
+        },
+    );
+    assert!(fs::read(db)? == state, "plan changed sync.db");
+    assert!(fs::read(config)? == settings, "plan changed config.toml");
+    let plan = result?.folders.unwrap().plan.unwrap();
+    assert_eq!(plan.name, name);
+    Ok(plan)
+}
+
+fn check_original_plan(profile: &Path) -> io::Result<()> {
+    let before = manifest()?;
+    let expected = [
+        (5, "Extras"),
+        (6, "Extras/cache"),
+        (8, "Extras/cache/preview.jpg"),
+        (7, "Extras/cache/preview.tmp"),
+        (2, "Northbound (2019).mkv"),
+    ]
+    .map(|(id, path)| PlanItem {
+        path: path.into(),
+        remote: Some(id),
+        action: Action::Download,
+    });
+    assert_eq!(pair_plan(profile, "films")?.items, expected);
+    assert_eq!(pair_plan(profile, "films")?.items, expected);
+    no_clobber(&before)?;
+    eprintln!("Films plan repeated on verified original; tree and profile unchanged");
+    Ok(())
+}
+
 fn check(
     profile: &Path,
     revision: u64,
@@ -159,6 +205,8 @@ fn check(
             .as_deref()
             .expect("unsafe Films root accepted");
         assert!(reason.contains(problem), "{reason}");
+        assert_eq!(pair_plan(profile, "films").unwrap_err().to_string(), reason);
+        eprintln!("Films plan rejected: {reason}");
         assert_eq!(
             call(profile, pause(revision, false))
                 .unwrap_err()
@@ -187,13 +235,20 @@ struct Entry {
 }
 
 fn manifest() -> io::Result<BTreeMap<PathBuf, Entry>> {
-    let mut paths = vec![PathBuf::from(FILMS)];
+    tree(FILMS)
+}
+
+fn tree(root: &str) -> io::Result<BTreeMap<PathBuf, Entry>> {
+    let device = fs::metadata(root)?.dev();
+    let mut paths = vec![PathBuf::from(root)];
     let mut entries = BTreeMap::new();
     while let Some(path) = paths.pop() {
         let meta = path.symlink_metadata()?;
         let bytes = if meta.is_dir() {
-            for entry in path.read_dir()? {
-                paths.push(entry?.path());
+            if meta.dev() == device {
+                for entry in path.read_dir()? {
+                    paths.push(entry?.path());
+                }
             }
             Vec::new()
         } else {
@@ -211,6 +266,35 @@ fn manifest() -> io::Result<BTreeMap<PathBuf, Entry>> {
         );
     }
     Ok(entries)
+}
+
+fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
+    let expected = [
+        PlanItem {
+            path: "Static Bloom – Main Theme.flac".into(),
+            remote: Some(4),
+            action: Action::Download,
+        },
+        PlanItem {
+            path: "song.flac".into(),
+            remote: None,
+            action: Action::Upload,
+        },
+    ];
+    assert_eq!(pair_plan(profile, "music")?.items, expected);
+    assert_eq!(mount("nested")?, original);
+    let before = tree("Music")?;
+    let mounted = tree("Music/nested/Films")?;
+    let error = pair_plan(profile, "music").expect_err("Music plan crossed a nested volume");
+    assert_eq!(error.to_string(), "Select nested volumes separately.");
+    assert!(tree("Music")? == before);
+    assert!(tree("Music/nested/Films")? == mounted);
+    mount("unplug")?;
+    let detached = tree("Music")?;
+    assert_eq!(pair_plan(profile, "music")?.items, expected);
+    assert!(tree("Music")? == detached);
+    eprintln!("Music: {error} No partial plan or writes; rescan after detach succeeded");
+    Ok(())
 }
 
 fn no_clobber(before: &BTreeMap<PathBuf, Entry>) -> io::Result<()> {
@@ -394,6 +478,8 @@ fn drive_replaced() -> io::Result<()> {
     check(profile, 6, 45, true, None)?;
     call(profile, pause(6, false))?;
     check(profile, 7, 45, false, None)?;
+    check_original_plan(profile)?;
+    check_nested_volume(profile, &original)?;
     assert_eq!(mount("readonly")?, original);
     check(profile, 7, 45, false, Some("Restore write access"))?;
     edit(profile, 7, 46)?;
@@ -438,17 +524,19 @@ fn drive_replaced() -> io::Result<()> {
     let collision = manifest()?;
     let state = call(profile, Command::Folders)?.folders.unwrap();
     let review = preview(profile, 9, 47);
+    let planning = pair_plan(profile, "films");
     let paused = call(profile, pause(9, true))?;
     let resume = call(profile, pause(paused.revision, false));
     no_clobber(&collision)?;
     let unavailable = state.pairs[0].unavailable.is_some();
     eprintln!(
-        "Collision: unavailable={unavailable}, resume rejected={}, preview rejected={}, tree unchanged",
+        "Collision: unavailable={unavailable}, resume rejected={}, preview rejected={}, plan rejected={}, tree unchanged",
         resume.is_err(),
-        review.is_err()
+        review.is_err(),
+        planning.is_err()
     );
     assert!(
-        unavailable && resume.is_err() && review.is_err(),
+        unavailable && resume.is_err() && review.is_err() && planning.is_err(),
         "unsafe Films root accepted"
     );
     check(profile, 10, 47, true, replaced)?;
@@ -456,6 +544,7 @@ fn drive_replaced() -> io::Result<()> {
     let daemon = start(profile)?;
     check(profile, 10, 47, true, replaced)?;
     no_clobber(&collision)?;
+    eprintln!("Copied marker after restart: Films plan rejected, replacement unchanged");
     drop(daemon);
     assert_eq!(mount("renumbered")?, original);
     assert_ne!(fs::metadata(FILMS)?.dev(), identity.dev());
@@ -463,6 +552,7 @@ fn drive_replaced() -> io::Result<()> {
     check(profile, 10, 47, true, None)?;
     call(profile, pause(10, false))?;
     check(profile, 11, 47, false, None)?;
+    check_original_plan(profile)?;
     assert_eq!(fs::read(MARKER)?, marker);
     assert_eq!(fs::read(FILE)?, b"original");
     drop(daemon);

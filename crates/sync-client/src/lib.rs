@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SOCKET: &str = "owner.sock";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -26,6 +26,10 @@ pub enum Command {
         kib: u32,
     },
     Folders,
+    Plan {
+        account: u64,
+        name: String,
+    },
     Browse {
         account: u64,
         parent: u64,
@@ -77,6 +81,31 @@ pub struct Folders {
     pub exclude: Vec<String>,
     pub pairs: Vec<Pair>,
     pub preview: Option<Preview>,
+    pub plan: Option<Plan>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Plan {
+    pub name: String,
+    pub items: Vec<PlanItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlanItem {
+    pub path: PathBuf,
+    pub remote: Option<u64>,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Action {
+    Download,
+    Upload,
+    Conflict,
+    Blocked,
+    RenameLocal,
+    ReviewMissingLocal,
+    ReviewMissingRemote,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
