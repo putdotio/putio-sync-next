@@ -38,16 +38,12 @@ impl Operation {
                     Err(blocked())
                 }
             }
-            Change::Create => {
-                let stage = receipt(scratch, &self.stage())?;
-                if stage.is_some_and(|found| found.identity == file.identity) {
-                    Ok(Undo::Finish)
-                } else if stage.is_none() && target == Some(file) {
-                    Ok(Undo::Retract)
-                } else {
-                    Err(blocked())
-                }
-            }
+            Change::Create => match (receipt(scratch, &self.stage())?, target) {
+                (None, None) => Ok(Undo::Finish),
+                (Some(stage), _) if stage.identity == file.identity => Ok(Undo::Finish),
+                (None, Some(installed)) if installed == file => Ok(Undo::Retract),
+                _ => Err(blocked()),
+            },
             Change::Replace(old) => {
                 let backup = receipt(scratch, &self.backup())?;
                 if backup.is_none()

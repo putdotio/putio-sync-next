@@ -368,6 +368,66 @@ fn installed_create_and_rename_can_be_undone_without_removing_edits() -> io::Res
 }
 
 #[test]
+fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io::Result<()> {
+    for change in ["create", "rename", "replace"] {
+        for edit in ["in-place", "atomic", "delete"] {
+            let case = Case::new()?;
+            let owner = case.pair()?;
+            if change != "create" {
+                case.commit(FIRST, 2)?;
+            }
+            let name = if change == "replace" { MOVIE } else { "other" };
+            let content = if change == "rename" { b"old" } else { b"new" };
+            case.files(&[(2, name, content)])?;
+            case.verify(SECOND, 2)?;
+            case.crash(owner, "Installed", commit(SECOND))?;
+            let next = case.start()?;
+            let target = case.local.join(name);
+            let saved = case.local.join("saved");
+            assert_eq!(fs::read(&target)?, content);
+            match edit {
+                "in-place" => fs::write(&target, b"user")?,
+                "atomic" => {
+                    let temp = case.local.join(".tmp-save");
+                    fs::write(&temp, b"user")?;
+                    fs::rename(temp, &target)?;
+                }
+                _ => fs::remove_file(&target)?,
+            }
+            let undo = || op(SECOND, Step::Rollback);
+            if edit != "delete" {
+                let result = case.status(undo());
+                assert_eq!(fs::read(&target)?, b"user");
+                if change == "rename" && edit == "atomic" {
+                    assert_eq!(result?, Outcome::RolledBack);
+                } else {
+                    assert!(result.is_err(), "{change} {edit}");
+                }
+                fs::rename(&target, &saved)?;
+            }
+            assert_eq!(case.status(undo())?, Outcome::RolledBack, "{change} {edit}");
+            drop(next);
+            let _again = case.start()?;
+            assert_eq!(case.status(undo())?, Outcome::RolledBack);
+            if change == "replace" {
+                assert_eq!(fs::read(&target)?, b"old");
+            } else {
+                assert!(!target.try_exists()?);
+            }
+            if edit != "delete" {
+                assert_eq!(fs::read(&saved)?, b"user");
+            }
+            if change == "create" {
+                case.commit(THIRD, 2)?;
+                assert_eq!(fs::read(&target)?, b"new");
+            }
+            case.plan()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn version_one_claim_migrates_atomically() -> io::Result<()> {
     let case = Case::new()?;
     drop(interrupted(&case, "Backup")?);
