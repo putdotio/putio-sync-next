@@ -289,6 +289,35 @@ impl Profile {
         Ok((settings, statuses))
     }
 
+    pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
+        if self.root.join("config.pending").try_exists()? || self.config()? != self.active {
+            return Err(io::Error::other(STALE));
+        }
+        parse(&self.active)?
+            .2
+            .get(&account)
+            .and_then(|settings| settings.pairs.get(name))
+            .map(|pair| FileId::new(pair.remote))
+            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))
+    }
+
+    pub fn plan(&self, catalog: &Catalog, name: &str) -> io::Result<Vec<folders::PlanItem>> {
+        self.plan_root(catalog.account(), name)?;
+        let (settings, statuses) = self.folders(catalog)?;
+        let status = statuses
+            .into_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
+        if let Some(reason) = status.unavailable {
+            return Err(io::Error::other(reason));
+        }
+        let items = self
+            .bindings
+            .plan(&self.root, catalog, &settings, name, self.revision)?;
+        self.plan_root(catalog.account(), name)?;
+        Ok(items)
+    }
+
     pub fn pause(
         &mut self,
         catalog: &Catalog,

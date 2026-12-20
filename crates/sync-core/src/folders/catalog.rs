@@ -1,5 +1,6 @@
 pub use putio_sdk::FileId;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 
@@ -14,6 +15,7 @@ pub struct Entry {
 pub struct Catalog {
     pub(super) account: u64,
     pub(super) entries: BTreeMap<u64, Node>,
+    pub(super) complete: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,6 +35,7 @@ impl Catalog {
         let mut catalog = Self {
             account,
             entries: BTreeMap::new(),
+            complete: BTreeSet::new(),
         };
         catalog.entries.insert(
             FileId::ROOT.get(),
@@ -71,6 +74,15 @@ impl Catalog {
 
     pub fn account(&self) -> u64 {
         self.account
+    }
+
+    /// Call only after every page and descendant of each root has been verified.
+    pub fn with_complete_trees(mut self, roots: &[FileId]) -> io::Result<Self> {
+        for root in roots {
+            self.directory(root.get())?;
+            self.complete.insert(root.get());
+        }
+        Ok(self)
     }
 
     pub fn directories(&self) -> impl Iterator<Item = (u64, &std::path::Path)> {

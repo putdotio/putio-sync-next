@@ -176,6 +176,7 @@ fn handle(
     };
     let mut choices = None;
     let mut preview = None;
+    let mut plan = None;
     let warning = match command {
         Command::Snapshot => profile.refresh().err().map(|err| err.to_string()),
         Command::Login | Command::Check { .. } | Command::Restore | Command::Logout => {
@@ -187,6 +188,12 @@ fn handle(
             require()?;
             choices = Some((0, None));
             profile.refresh().err().map(|err| err.to_string())
+        }
+        Command::Plan { account, name } => {
+            let catalog = require()?;
+            folders::check_account(catalog, account)?;
+            plan = Some(folders::plan(profile, catalog, name)?);
+            None
         }
         Command::Browse {
             account,
@@ -237,7 +244,7 @@ fn handle(
         download_limit_kib,
         warning,
         folders: catalog
-            .map(|catalog| folders::view(profile, catalog, choices, preview))
+            .map(|catalog| folders::view(profile, catalog, choices, preview, plan))
             .transpose()?,
     })
 }

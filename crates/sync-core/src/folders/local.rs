@@ -180,7 +180,7 @@ pub(super) fn walk(
     dir: &File,
     prefix: &Path,
     filters: &super::Filters,
-    visit: &mut impl FnMut(&Path, bool) -> io::Result<()>,
+    visit: &mut impl FnMut(&Path, FileType, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
         return Err(io::Error::other("Folder preview exceeds 64 levels."));
@@ -199,28 +199,16 @@ pub(super) fn walk(
         }
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
-        if filters.excluded(&path) {
-            visit(&path, kind == FileType::Directory)?;
-            continue;
-        }
-        match kind {
-            FileType::Directory => {
-                visit(&path, true)?;
-                if filters.excluded_directory(&path) {
-                    continue;
-                }
-                let sub = child(dir, name)?;
-                if identity(&sub)?.device != identity(dir)?.device {
-                    return Err(io::Error::other("Select nested volumes separately."));
-                }
-                walk(&sub, &path, filters, visit)?;
+        visit(&path, kind, stat.st_ino)?;
+        if kind == FileType::Directory && !filters.excluded_directory(&path) {
+            let sub = child(dir, name)?;
+            let opened = identity(&sub)?;
+            if opened.device != identity(dir)?.device || opened.inode != stat.st_ino {
+                return Err(io::Error::other(
+                    "Check for a changed folder or nested volume.",
+                ));
             }
-            FileType::RegularFile => visit(&path, false)?,
-            _ => {
-                return Err(io::Error::other(format!(
-                    "Exclude the link or special file {path:?} before previewing."
-                )));
-            }
+            walk(&sub, &path, filters, visit)?;
         }
     }
     Ok(())

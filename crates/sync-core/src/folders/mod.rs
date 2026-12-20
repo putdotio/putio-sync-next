@@ -1,11 +1,13 @@
 mod catalog;
 mod config;
 mod local;
+mod plan;
 
 pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
+pub use plan::PlanItem;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -303,8 +305,16 @@ impl Preview {
                 });
                 Ok::<_, io::Error>(())
             };
-            local::walk(dir, Path::new(""), &filters, &mut |path, directory| {
-                observe(path, directory, None)
+            local::walk(dir, Path::new(""), &filters, &mut |path, kind, _| {
+                use rustix::fs::FileType;
+                if !matches!(kind, FileType::Directory | FileType::RegularFile)
+                    && !filters.excluded(path)
+                {
+                    return Err(io::Error::other(format!(
+                        "Exclude the link or special file {path:?} before previewing."
+                    )));
+                }
+                observe(path, kind == FileType::Directory, None)
             })
             .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
             let base = &catalog.directory(pair.remote)?.path;

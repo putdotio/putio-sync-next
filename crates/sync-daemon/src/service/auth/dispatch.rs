@@ -111,6 +111,7 @@ impl Owner {
 
     async fn scan(&mut self, account: u64, roots: &[FileId], scope: Scope) -> io::Result<Catalog> {
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
+        let complete = matches!(scope, Scope::Review { .. });
         let files = auth.catalog(account, roots, scope).await?;
         let entries = files
             .into_iter()
@@ -125,7 +126,12 @@ impl Owner {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        Catalog::new(account, entries)
+        let catalog = Catalog::new(account, entries)?;
+        if complete {
+            catalog.with_complete_trees(roots)
+        } else {
+            Ok(catalog)
+        }
     }
 
     pub(in crate::service) async fn dispatch(
@@ -168,11 +174,22 @@ impl Owner {
             }
             Command::Snapshot | Command::SetLimit { .. } => command,
             Command::Preview { account, .. }
+            | Command::Plan { account, .. }
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
                 if *account != active()? =>
             {
                 return Err(super::changed());
+            }
+            Command::Plan { account, name } => {
+                refresh = Some((
+                    *account,
+                    vec![profile.plan_root(*account, name)?],
+                    Scope::Review {
+                        existing: profile.remote_roots(*account, None)?,
+                    },
+                ));
+                command
             }
             Command::Preview {
                 account, config, ..

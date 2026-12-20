@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
-use sync_client::{Command, Mode, Pair, Snapshot, call};
+use sync_client::{Action, Command, Mode, Pair, Snapshot, call};
 
 fn render_pair(text: &mut String, pair: &Pair) {
     let (mode, direction) = match pair.mode {
@@ -56,6 +56,30 @@ fn render(snapshot: Snapshot) -> String {
         ));
         for pair in &view.pairs {
             render_pair(&mut text, pair);
+        }
+        if let Some(plan) = view.plan {
+            text.push_str(&format!(
+                "\nRead-only plan for {}. No files changed.",
+                plan.name
+            ));
+            if plan.items.is_empty() {
+                text.push_str("\nNo changes proposed.");
+            }
+            for item in plan.items {
+                let action = match item.action {
+                    Action::Download => "Download",
+                    Action::Upload => "Upload",
+                    Action::Conflict => "Conflict: keep both copies",
+                    Action::Blocked => "Blocked: check the destination name",
+                    Action::RenameLocal => "Rename local copy",
+                    Action::ReviewMissingLocal => "Review missing local copy",
+                    Action::ReviewMissingRemote => "Review missing remote copy",
+                };
+                text.push_str(&format!("\n{action} | {:?}", item.path));
+                if let Some(id) = item.remote {
+                    text.push_str(&format!(" | remote {id}"));
+                }
+            }
         }
         if !view.choices.is_empty() || view.preview.is_some() {
             text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. Changes and deletions can reach both sides.");
@@ -252,7 +276,7 @@ fn login(profile: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<()> {
     let usage = || {
         io::Error::other(
-            "Use --profile DIR login | restore | logout | status | tui | folders | set-limit KIB REVISION",
+            "Use --profile DIR login | restore | logout | status | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION",
         )
     };
     let args: Vec<_> = env::args().skip(1).collect();
@@ -273,6 +297,10 @@ pub fn run() -> io::Result<()> {
             return Ok(());
         }
         [cmd] if cmd == "status" => Command::Snapshot,
+        [cmd, account, name] if cmd == "plan" => Command::Plan {
+            account: account.parse().map_err(|_| usage())?,
+            name: name.clone(),
+        },
         [cmd, ..] if cmd == "folders" => folder_command(rest)?,
         [cmd, kib, revision] if cmd == "set-limit" => Command::SetLimit {
             kib: kib.parse().map_err(|_| usage())?,
