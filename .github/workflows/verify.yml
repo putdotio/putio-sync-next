@@ -19,7 +19,7 @@ jobs:
       - name: Set up locked workspace and verify offline
         run: |
           unset RUSTUP_TOOLCHAIN
-          rustup show active-toolchain
+          rustup toolchain install --no-self-update
           export CARGO_HOME="$(mktemp -d)"
           cargo fetch --locked
           tools="$(dirname "$(rustup which cargo)")"

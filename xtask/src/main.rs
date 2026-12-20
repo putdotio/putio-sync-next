@@ -68,6 +68,8 @@ fn main() -> ExitCode {
     let report = |check: &str, status: &str, message: &str| {
         if json {
             println!(r#"{{"check":"{check}","status":"{status}","message":"{message}"}}"#);
+        } else if message.is_empty() {
+            println!("{status}: {check}");
         } else {
             println!("{status}: {check} {message}");
         }
@@ -95,7 +97,7 @@ fn main() -> ExitCode {
     let mut passed = check(
         "rustc",
         version.is_ok_and(|v| v.status.success() && v.stdout.starts_with(b"rustc 1.100.1 ")),
-        "Unset RUSTUP_TOOLCHAIN and run rustup show active-toolchain in the checkout.",
+        "Unset RUSTUP_TOOLCHAIN and run rustup toolchain install --no-self-update in the checkout.",
     );
     passed &= check(
         "rustfmt",

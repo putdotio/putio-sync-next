@@ -4,7 +4,7 @@ Install [rustup](https://rustup.rs/) and a native linker (Ubuntu: `build-essenti
 Clear any `RUSTUP_TOOLCHAIN` override. Run these commands from the repository root:
 
 ```sh
-rustup show active-toolchain
+rustup toolchain install --no-self-update
 cargo fetch --locked
 ```
 
