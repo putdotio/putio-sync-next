@@ -1,0 +1,136 @@
+use std::time::{Duration, SystemTime};
+use std::{fmt, io};
+
+/// Result of a single SDK operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Stable classifications for request handling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorKind {
+    /// Invalid input; no request was sent.
+    Validation,
+    /// Missing, expired or insufficient authorization.
+    Auth,
+    /// The service rejected the operation.
+    Api,
+    /// A request failed before a complete response arrived.
+    Transport,
+    /// The service returned an invalid success response.
+    Contract,
+    /// The server's retry deadline has not elapsed.
+    RateLimited,
+    /// A listing repeated a cursor.
+    RepeatedCursor,
+    /// The listing exceeded its page budget.
+    PageLimit,
+}
+
+/// Recognized server errors. Unknown response text stays private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiCode {
+    /// The token is invalid or expired.
+    InvalidToken,
+    /// The token cannot perform this operation.
+    InvalidScope,
+    /// The requested file is unavailable.
+    FileLost,
+    /// The server is still preparing the file.
+    FileNotReady,
+    /// The TUS server rejected a stale offset.
+    OffsetMismatch,
+    /// The upload session is missing or expired.
+    UploadExpired,
+    /// An unrecognized error.
+    Other,
+}
+
+/// Server guidance. `retry_at` includes the most restrictive applicable deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RateLimit {
+    /// First permitted retry time.
+    pub retry_at: SystemTime,
+    /// Absolute reset timestamp from X-RateLimit-Reset.
+    pub reset: Option<SystemTime>,
+    /// Wait requested by Retry-After.
+    pub retry_after: Option<Duration>,
+    /// Requests remaining in the window.
+    pub remaining: Option<u64>,
+    /// Requests allowed per window.
+    pub limit: Option<u64>,
+}
+
+/// Underlying failure. Display and Debug omit raw input and transport details.
+pub enum Cause {
+    /// Original transport error. Its message may contain private data.
+    Transport(io::Error),
+    /// Original JSON error. Its message may contain private data.
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport: {:?}", e.kind()),
+            Self::Json(e) => write!(f, "invalid JSON at {}:{}", e.line(), e.column()),
+        }
+    }
+}
+
+impl fmt::Debug for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Cause {}
+
+/// Redacted failure. Inspect the structured fields before deciding whether to retry.
+#[derive(Debug)]
+pub struct Error {
+    /// Category for control flow.
+    pub kind: ErrorKind,
+    /// HTTP status when the server rejected the request.
+    pub status: Option<u16>,
+    /// Recognized service error, if present.
+    pub code: Option<ApiCode>,
+    /// Active server retry deadline.
+    pub rate_limit: Option<RateLimit>,
+    /// Private underlying failure, when available.
+    pub cause: Option<Cause>,
+}
+
+impl Error {
+    pub(crate) fn new(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            status: None,
+            code: None,
+            rate_limit: None,
+            cause: None,
+        }
+    }
+
+    pub(crate) fn contract() -> Self {
+        Self::new(ErrorKind::Contract)
+    }
+
+    pub(crate) fn invalid() -> Self {
+        Self::new(ErrorKind::Validation)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "put.io request failed: {:?}", self.kind)?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_ref().map(|cause| cause as _)
+    }
+}
