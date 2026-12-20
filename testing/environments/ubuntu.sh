@@ -14,9 +14,10 @@ chmod 700 rustup-init
 ./rustup-init -y --no-modify-path --default-toolchain none >&2
 export PATH="$HOME/.cargo/bin:/usr/bin:/bin"
 rustup toolchain install --no-self-update >&2
-cargo fetch --locked
 tools="$(dirname "$(rustup which cargo)")"
+cache="$(mktemp -d)"
+CARGO_HOME="$cache" "$tools/cargo" fetch --locked
 exec sudo unshare --net bash -ec 'ip link set lo up; exec "$@"' bash \
     setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
-    env -i HOME="$(mktemp -d)" CARGO_HOME="$HOME/.cargo" PATH="$tools:/usr/bin:/bin" \
+    env -i HOME="$(mktemp -d)" CARGO_HOME="$cache" PATH="$tools:/usr/bin:/bin" \
     bash testing/environments/offline.sh

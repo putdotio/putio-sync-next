@@ -35,6 +35,7 @@ Use Linux or macOS with a pseudo-terminal, loopback and a temporary filesystem
 that supports atomic file exchange. Other platforms fail this part of `verify`.
 Remove `PUTIO_*`, `AUTHORIZATION`, `OAUTH_TOKEN` and `ACCESS_TOKEN` from the environment first.
 Keep `git`, `stty` and the system SHA-256 tool on `PATH`.
+Linux also needs `findmnt` from `util-linux` to identify the scratch filesystem.
 
 ```sh
 cargo xtask scenario shared-state --seed 42 --json
@@ -85,7 +86,7 @@ The same applies to `volume_mount` and `installed_client`.
 ### Disposable Ubuntu
 
 The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, Lima 2.3 or later, network access for setup,
-and space for a 16 GiB disk and image cache. Use a short, private temporary directory.
+and 20 GiB free for the disk and image cache. Use a short, private temporary directory.
 
 ```sh
 scratch="$(mktemp -d /tmp/sync.XXXXXX)"

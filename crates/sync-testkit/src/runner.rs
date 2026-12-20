@@ -39,6 +39,17 @@ fn revision() -> io::Result<String> {
     Ok(revision)
 }
 
+pub fn require_clean_source() -> io::Result<()> {
+    if Path::new(".git").exists()
+        && !output(Command::new("git").args(["status", "--porcelain"]))?.is_empty()
+    {
+        return Err(io::Error::other(
+            "Use a clean checkout for portable evidence.",
+        ));
+    }
+    Ok(())
+}
+
 fn digest(path: &Path) -> io::Result<String> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/shasum");
@@ -68,8 +79,8 @@ fn probe() -> io::Result<Value> {
     let filesystem = stat.filesystem_type_name();
     #[cfg(target_os = "linux")]
     let filesystem = output(
-        Command::new("stat")
-            .args(["-f", "-c", "%T"])
+        Command::new("findmnt")
+            .args(["-n", "-o", "FSTYPE", "-T"])
             .arg(dir.path()),
     )?;
     let executable = dir.path().join("executable");

@@ -12,6 +12,19 @@ const TEMPLATE: &str = include_str!("../../../testing/environments/ubuntu.yaml")
 
 pub fn run() -> io::Result<()> {
     crate::api::reject_ambient_auth()?;
+    crate::runner::require_clean_source()?;
+    let temp = env::temp_dir().canonicalize()?;
+    let stat = nix::sys::statfs::statfs(&temp)?;
+    if temp.starts_with(env::current_dir()?)
+        || stat
+            .blocks_available()
+            .saturating_mul(u64::from(stat.block_size()))
+            < 20 * 1024 * 1024 * 1024
+    {
+        return Err(io::Error::other(
+            "Use scratch storage outside the checkout with 20 GiB free.",
+        ));
+    }
     let mut guardian = Command::new(env::current_exe()?)
         .arg("__ubuntu")
         .process_group(0)

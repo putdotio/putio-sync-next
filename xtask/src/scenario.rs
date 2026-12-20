@@ -147,6 +147,9 @@ mod local {
                 _ => return Err(usage()),
             }
         }
+        if replay || bundle.is_some() {
+            runner::require_clean_source()?;
+        }
         let mut scratch = Scratch::open()?;
         if legacy {
             scratch.build(false)?;
