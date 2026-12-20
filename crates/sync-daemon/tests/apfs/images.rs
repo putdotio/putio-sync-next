@@ -1,0 +1,352 @@
+use super::events;
+use nix::sys::statvfs::{FsFlags, statvfs};
+use serde_json::Value;
+use std::fs;
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::Command;
+
+const IMAGES: [&str; 2] = ["original", "other"];
+
+fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stdin = tempfile::tempfile_in(root)?;
+    stdin.write_all(input)?;
+    stdin.rewind()?;
+    let mut output = tempfile::tempfile_in(root)?;
+    let mut errors = tempfile::tempfile_in(root)?;
+    let child = Command::new(program)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .current_dir(root)
+        .args(args)
+        .stdin(stdin)
+        .stdout(output.try_clone()?)
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let status = events::exit(child, if args[0] == "create" { 60 } else { 30 })?;
+    let mut bytes = Vec::new();
+    if !status.success() {
+        errors.rewind()?;
+        errors.read_to_end(&mut bytes)?;
+        let reason = diagnostic(status.code(), &bytes);
+        let operation = args[0];
+        eprintln!("APFS native={operation} status={status} reason={reason}");
+        return Err(io::Error::other(format!(
+            "{operation}: {status} ({reason})"
+        )));
+    }
+    output.rewind()?;
+    output.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn diagnostic(code: Option<i32>, stderr: &[u8]) -> &'static str {
+    if code == Some(16)
+        && String::from_utf8_lossy(stderr)
+            .trim_end()
+            .ends_with("Resource busy")
+    {
+        "Resource busy"
+    } else {
+        "command failed"
+    }
+}
+
+fn extract(root: &Path, plist: &[u8], key: &str, kind: &str) -> io::Result<String> {
+    let format = if key.ends_with("system-entities") {
+        "json"
+    } else {
+        "raw"
+    };
+    let bytes = native(
+        root,
+        "/usr/bin/plutil",
+        &[
+            "-extract", key, format, "-expect", kind, "-n", "-o", "-", "-",
+        ],
+        plist,
+    )?;
+    String::from_utf8(bytes).map_err(|_| io::Error::other("Invalid plist output"))
+}
+
+fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
+    let json = extract(root, plist, key, "array")?;
+    devices(&serde_json::from_str(&json)?)
+}
+
+fn devices(entities: &Value) -> io::Result<Vec<String>> {
+    let invalid = || io::Error::other("Invalid image devices");
+    let entries = entities.as_array().ok_or_else(invalid)?;
+    let devices = entries
+        .iter()
+        .map(|item| {
+            item["dev-entry"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if !devices
+        .first()
+        .and_then(|s| s.strip_prefix("/dev/disk"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid());
+    }
+    Ok(devices)
+}
+
+type Inventory = Vec<(String, Vec<String>)>;
+
+fn inventory(root: &Path) -> io::Result<Inventory> {
+    let info = native(root, "/usr/bin/hdiutil", &["info", "-plist"], &[])?;
+    parse_inventory(root, &info)
+}
+
+fn parse_inventory(root: &Path, info: &[u8]) -> io::Result<Inventory> {
+    let count = extract(root, info, "images", "array")?
+        .parse::<usize>()
+        .map_err(io::Error::other)?;
+    (0..count)
+        .map(|i| {
+            let path = extract(root, info, &format!("images.{i}.image-path"), "string")?;
+            let devices = entities(root, info, &format!("images.{i}.system-entities"))?;
+            Ok((path, devices))
+        })
+        .collect()
+}
+
+fn detach_owned(
+    root: &Path,
+    name: &str,
+    inspect: impl FnOnce(&Path) -> io::Result<Inventory>,
+    eject: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let claim = root.join(format!("{name}.device"));
+    if !claim.try_exists()? {
+        return Ok(());
+    }
+    let expected = fs::read_to_string(&claim)?;
+    fs::remove_file(claim)?;
+    let image = root.join(format!("{name}.dmg"));
+    let images = inspect(root)?;
+    let mut matches = images.iter().filter(|(path, _)| Path::new(path) == image);
+    if matches.next().and_then(|(_, devices)| devices.first()) != Some(&expected)
+        || matches.next().is_some()
+        || images
+            .iter()
+            .flat_map(|(_, devices)| devices)
+            .filter(|d| *d == &expected)
+            .count()
+            != 1
+    {
+        return Err(io::Error::other(
+            "Changed or ambiguous APFS device ownership",
+        ));
+    }
+    eject(&expected)
+}
+
+pub(super) fn detach(root: &Path) -> io::Result<()> {
+    let mut failure = None;
+    for name in IMAGES {
+        if let Err(error) = detach_owned(root, name, inventory, |disk| {
+            native(root, "/usr/bin/hdiutil", &["detach", disk], &[]).map(drop)
+        }) {
+            eprintln!("APFS detach={name} failed: {error}");
+            failure.get_or_insert(error);
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    for (path, _) in inventory(root)? {
+        if IMAGES
+            .iter()
+            .any(|name| root.join(format!("{name}.dmg")) == Path::new(&path))
+        {
+            return Err(io::Error::other("APFS image still attached"));
+        }
+    }
+    for dir in ["drive", "parked", "Music/nested"] {
+        let mount = root.join(dir);
+        if mount.try_exists()? {
+            let meta = mount.symlink_metadata()?;
+            if !meta.is_dir() || meta.dev() != root.metadata()?.dev() {
+                return Err(io::Error::other("APFS mount remains"));
+            }
+            fs::remove_dir(mount)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn create(root: &Path) -> io::Result<()> {
+    for name in IMAGES {
+        native(
+            root,
+            "/usr/bin/hdiutil",
+            &[
+                "create",
+                "-type",
+                "UDIF",
+                "-size",
+                "256m",
+                "-fs",
+                "APFS",
+                "-volname",
+                name,
+                "-nospotlight",
+                &format!("{name}.dmg"),
+            ],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn attach(root: &Path, name: &str, dir: &str, readonly: bool) -> io::Result<String> {
+    let mount = root.join(dir);
+    fs::create_dir(&mount)?;
+    let point = mount
+        .to_str()
+        .ok_or_else(|| io::Error::other("Invalid mount path"))?;
+    let image = format!("{name}.dmg");
+    let mut args = vec![
+        "attach",
+        "-plist",
+        "-nobrowse",
+        "-noautoopen",
+        "-mountpoint",
+        point,
+    ];
+    if readonly {
+        args.push("-readonly");
+    }
+    args.push(&image);
+    let attached = native(root, "/usr/bin/hdiutil", &args, &[])?;
+    let devices = entities(root, &attached, "system-entities")?;
+    fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())?;
+    let info = native(root, "/usr/sbin/diskutil", &["info", "-plist", point], &[])?;
+    let field = |key| extract(root, &info, key, "string");
+    let uuid = field("VolumeUUID")?;
+    if field("MountPoint")? != point
+        || field("FilesystemType")? != "apfs"
+        || mount.metadata()?.dev() == root.metadata()?.dev()
+        || statvfs(&mount)?.flags().contains(FsFlags::ST_RDONLY) != readonly
+        || uuid.len() != 36
+        || !uuid.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(io::Error::other("Invalid private APFS mount"));
+    }
+    Ok(uuid)
+}
+
+pub(super) fn mount(action: &str) -> io::Result<String> {
+    let root = std::env::current_dir()?;
+    eprintln!("APFS phase={action}");
+    detach(&root)?;
+    match action {
+        "unplug" => Ok(String::new()),
+        "nested" => attach(&root, "original", "Music/nested", true),
+        "renumbered" => {
+            attach(&root, "other", "parked", true)?;
+            attach(&root, "original", "drive", false)
+        }
+        "readonly" => attach(&root, "original", "drive", true),
+        "original" | "other" => attach(&root, action, "drive", false),
+        _ => Err(io::Error::other("Unknown APFS operation")),
+    }
+}
+
+#[test]
+fn native_inventory_requires_whole_devices() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0"><dict><key>images</key><array><dict>
+    <key>image-path</key><string>/scratch/other.dmg</string>
+    <key>image-alias</key><data>YWJj</data>
+    <key>system-entities</key><array><dict>
+    <key>dev-entry</key><string>/dev/disk5</string>
+    </dict></array></dict></array></dict></plist>"#;
+    assert_eq!(
+        parse_inventory(dir.path(), plist)?,
+        vec![("/scratch/other.dmg".into(), vec!["/dev/disk5".into()])]
+    );
+    for bad in [
+        "",
+        "disk5",
+        "/dev/disk",
+        "/dev/disk5s1",
+        "/dev/disk5\n",
+        "-force",
+    ] {
+        assert!(devices(&serde_json::json!([{"dev-entry": bad}])).is_err());
+    }
+    for bad in ["null", "[]", "[{}]", "[{\"dev-entry\":5}]"] {
+        assert!(devices(&serde_json::from_str(bad)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_missing_or_ambiguous_mapping_never_ejects() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let image =
+        |name: &str, disk: &str| (root.join(name).display().to_string(), vec![disk.to_owned()]);
+    let owned = image("other.dmg", "/dev/disk5");
+    let unrelated = image("unrelated.dmg", "/dev/disk5");
+    for images in [
+        vec![],
+        vec![unrelated.clone()],
+        vec![image("other.dmg", "/dev/disk6"), unrelated.clone()],
+        vec![owned.clone(), unrelated],
+        vec![owned.clone(), owned],
+    ] {
+        fs::write(root.join("other.device"), "/dev/disk5")?;
+        assert!(detach_owned(root, "other", |_| Ok(images), |_| panic!("unsafe eject")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for code in [16, 1] {
+        fs::write(root.join("other.device"), "/dev/disk5")?;
+        let inventory = |root: &Path| {
+            Ok(vec![
+                (
+                    root.join("other.dmg").display().to_string(),
+                    vec!["/dev/disk5".into()],
+                ),
+                (
+                    root.join("unrelated.dmg").display().to_string(),
+                    vec!["/dev/disk9".into()],
+                ),
+            ])
+        };
+        let error = detach_owned(root, "other", inventory, |disk| {
+            assert_eq!(disk, "/dev/disk5");
+            Err(io::Error::from_raw_os_error(code))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(code));
+        detach_owned(root, "other", inventory, |_| panic!("repeated detach"))?;
+    }
+    let busy = b"hdiutil: couldn't eject \"disk5\" - Resource busy\n";
+    assert_eq!(diagnostic(Some(16), busy), "Resource busy");
+    assert_eq!(diagnostic(Some(1), busy), "command failed");
+    assert_eq!(diagnostic(Some(16), b"private detail"), "command failed");
+    Ok(())
+}

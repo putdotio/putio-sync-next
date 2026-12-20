@@ -1,9 +1,16 @@
 name: APFS folder pairs
 
 on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit SHA to test
+        required: true
+        type: string
   pull_request:
     paths: &inputs
       - .github/workflows/apfs.yml
+      - .agents/skills/verify-drive-replacement/**
       - .cargo/config.toml
       - Cargo.toml
       - Cargo.lock
@@ -18,10 +25,9 @@ on:
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/**
       - crates/sync-daemon/tests/apfs.rs
+      - crates/sync-daemon/tests/apfs/**
       - crates/sync-testkit/src/api.rs
       - crates/sync-testkit/src/lib.rs
-      - testing/environments/apfs.py
-      - testing/environments/test_apfs.py
   push:
     branches: [main]
     paths: *inputs
@@ -35,43 +41,37 @@ jobs:
     timeout-minutes: 15
     env:
       CARGO_BUILD_JOBS: '2'
+      APFS_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
     steps:
+      - name: Require a full commit SHA
+        run: '[[ "$APFS_REVISION" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: source
         with:
+          ref: ${{ env.APFS_REVISION }}
           persist-credentials: false
-      - name: Check detach retries and ownership with simulated devices
-        run: python3 -I -B -m unittest discover -s testing/environments -p test_apfs.py -v
+      - name: Verify and record the checked-out revision
+        env:
+          CHECKED_OUT: ${{ steps.source.outputs.commit }}
+        run: |
+          test "$CHECKED_OUT" = "$APFS_REVISION"
+          echo "APFS revision=$CHECKED_OUT"
+          echo "gh workflow run apfs.yml -R $GITHUB_REPOSITORY --ref main -f revision=$CHECKED_OUT"
       - name: Install pinned Rust and fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
           rustc -vV
-          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
-      - name: Build the fixture daemon and volume test offline
+          cargo fetch --locked --target aarch64-apple-darwin
+      - name: Check folder policy and planning offline
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-core --lib --test folders --test planner
-          cargo test --frozen -p sync-daemon --features fixture --test apfs --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/apfs-build.jsonl"
-      - name: Check replacement, recovery and the overwrite control
-        run: python3 -I testing/environments/apfs.py
-      - name: Verify the nested volume regression with only the device check removed
+      - name: Exercise disposable APFS images and negative controls
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
-          control=$(mktemp -d "$RUNNER_TEMP/control.XXXXXX")
-          git archive HEAD | tar -xf - -C "$control"
-          cd "$control"
-          source=crates/sync-core/src/folders/local.rs
-          sed -i '' '/if opened.dev() != dir.metadata()?.dev() {/,/^            }$/d' "$source"
-          grep -F 'if opened.ino() != stat.st_ino {' "$source"
-          diff -u "$GITHUB_WORKSPACE/$source" "$source" || test $? -eq 1
-          cargo test --frozen -p sync-daemon --features fixture --test apfs --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/apfs-build.jsonl"
-          if python3 -I testing/environments/apfs.py > control.log 2>&1; then
-            exit 1
-          fi
-          cat control.log
-          grep -F 'Music plan crossed a nested volume' control.log
-          grep -F 'candidate: no attached images, scratch removed' control.log
+          cargo test --frozen -p sync-daemon --features fixture --test apfs -- --nocapture
