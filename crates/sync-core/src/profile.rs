@@ -8,6 +8,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use toml_edit::Document;
 
+mod journal;
+mod operation;
+pub use journal::{Boundary, Deadlines};
+pub use operation::{Goal, Operation, Outcome, RemoteDecision, Retry, Source};
+
 const LIMIT: &str = "download_limit_kib";
 const INVALID: &str = "Set download_limit_kib to an integer from 1 to 1048576.";
 const STALE: &str = "Config changed. Read status and retry.";
@@ -66,7 +71,7 @@ fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
 
 pub struct Profile {
     root: PathBuf,
-    _lock: File,
+    journal: journal::Journal,
     active: String,
     revision: u64,
     bindings: Bindings,
@@ -97,9 +102,17 @@ pub enum SavePhase {
 
 impl Profile {
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with(root, |_| Ok(()))
+    }
+
+    pub fn open_with(
+        root: &Path,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
             .mode(0o600)
@@ -136,9 +149,10 @@ impl Profile {
             }
             Err(error) => return Err(error),
         };
+        let journal = journal::Journal::open(root, lock, observe)?;
         let mut profile = Self {
             root: root.to_owned(),
-            _lock: lock,
+            journal,
             active,
             revision,
             bindings,
@@ -170,6 +184,18 @@ impl Profile {
             profile.commit(initial, Bindings::default())?;
         }
         Ok(profile)
+    }
+
+    pub fn deadlines(&self) -> Deadlines {
+        self.journal.deadlines()
+    }
+
+    pub fn runtime(&self) -> io::Result<(u64, bool)> {
+        self.journal.runtime()
+    }
+
+    pub fn stop(&self, stopped: bool) -> io::Result<()> {
+        self.journal.stop(stopped)
     }
 
     fn config(&self) -> io::Result<String> {
@@ -302,6 +328,10 @@ impl Profile {
     }
 
     pub fn plan(&self, catalog: &Catalog, name: &str) -> io::Result<Vec<folders::PlanItem>> {
+        Ok(self.poll(catalog, name)?.items)
+    }
+
+    fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
         self.plan_root(catalog.account(), name)?;
         let (settings, statuses) = self.folders(catalog)?;
         let status = statuses
@@ -311,9 +341,14 @@ impl Profile {
         if let Some(reason) = status.unavailable {
             return Err(io::Error::other(reason));
         }
-        let items = self
-            .bindings
-            .plan(&self.root, catalog, &settings, name, self.revision)?;
+        let items = self.bindings.plan(
+            &self.root,
+            catalog,
+            &settings,
+            name,
+            self.revision,
+            |directory, identity| self.journal.baseline(directory, identity),
+        )?;
         self.plan_root(catalog.account(), name)?;
         Ok(items)
     }

@@ -1,6 +1,5 @@
-//! `plan ACCOUNT NAME` polls one configured pair with an empty baseline.
-//! Listing metadata cannot prove matching content or prior ownership. Report
-//! same-name files as conflicts and never infer a removal from a missing copy.
+//! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
+//! Listing metadata alone cannot prove matching content or prior ownership.
 //! Each local scan and the result have separate 128 KiB budgets. Each entry
 //! costs its relative path length in bytes plus 96 bytes. The local walk
 //! rejects depth 64. New names use a 1024-byte path budget including the
@@ -8,8 +7,9 @@
 
 use super::{Bindings, Catalog, Filters, Root, Settings, local};
 use crate::filenames::Directory;
-use crate::planner::{Action, Baseline, Generation, Kind, Local, Observation, Remote};
+use crate::planner::{Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote};
 use rustix::fs::FileType;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io;
@@ -20,6 +20,17 @@ pub struct PlanItem {
     pub path: PathBuf,
     pub remote: Option<u64>,
     pub action: Action,
+}
+
+#[derive(Debug)]
+pub(crate) struct Poll {
+    pub items: Vec<PlanItem>,
+    pub dir: File,
+    pub identity: Vec<u8>,
+    pub baseline: Baseline,
+    pub plan: Plan,
+    pub local: Vec<Local>,
+    pub remote: [u8; 32],
 }
 
 fn incomplete() -> io::Error {
@@ -80,7 +91,8 @@ impl Bindings {
         settings: &Settings,
         name: &str,
         revision: u64,
-    ) -> io::Result<Vec<PlanItem>> {
+        load: impl FnOnce(Directory, &[u8]) -> io::Result<Baseline>,
+    ) -> io::Result<Poll> {
         let binding = self
             .0
             .get(&catalog.account)
@@ -94,7 +106,7 @@ impl Bindings {
             return Err(incomplete());
         }
         let inspect = || Root::inspect(&pair.local, profile, Some(&binding.root));
-        settings.poll(catalog, name, revision, inspect)
+        settings.poll(catalog, name, revision, inspect, load)
     }
 }
 
@@ -105,11 +117,22 @@ impl Settings {
         name: &str,
         revision: u64,
         mut inspect: impl FnMut() -> io::Result<(Root, File)>,
-    ) -> io::Result<Vec<PlanItem>> {
+        load: impl FnOnce(Directory, &[u8]) -> io::Result<Baseline>,
+    ) -> io::Result<Poll> {
         let pair = &self.pairs[name];
         let filters = Filters::new(&self.exclude, &pair.exclude)?;
         let (root, dir) = inspect()?;
+        let identity = root.key()?;
         let marker = root.marker.ok_or_else(incomplete)?;
+        let mut baseline = Some(load(
+            Directory {
+                account: catalog.account,
+                pair: name.into(),
+                root_marker: marker.clone(),
+                parent: pair.remote,
+            },
+            &identity,
+        )?);
         let local = scan(&dir, &filters)?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
@@ -131,7 +154,7 @@ impl Settings {
             } else if node.directory {
                 Kind::Directory
             } else {
-                Kind::File(None)
+                Kind::File(catalog.verified(id))
             };
             remotes.entry(parent).or_default().push(Remote {
                 id,
@@ -144,6 +167,8 @@ impl Settings {
             });
         }
         let mut items = Vec::new();
+        let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
+        let mut top = None;
         let mut budget = 128 * 1024;
         let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
         let epoch = getrandom::u64().map_err(|_| incomplete())?;
@@ -154,10 +179,15 @@ impl Settings {
                 root_marker: marker.clone(),
                 parent: parent.unwrap_or_default(),
             };
+            let saved = if prefix.as_os_str().is_empty() {
+                baseline.take().ok_or_else(incomplete)?
+            } else {
+                Baseline::empty(directory.clone())?
+            };
             let generation = Generation {
                 directory: directory.clone(),
                 revision,
-                baseline: 0,
+                baseline: saved.revision,
                 mode: pair.mode,
                 local: epoch,
                 remote: epoch,
@@ -165,20 +195,34 @@ impl Settings {
             let children = parent
                 .and_then(|id| remotes.remove(&id))
                 .unwrap_or_default();
-            let leaves = locals.remove(prefix.as_path()).unwrap_or_default();
+            let mut leaves = locals.remove(prefix.as_path()).unwrap_or_default();
+            for item in &mut leaves {
+                if let Some(entry) = saved.names.reverse(&item.name)
+                    && let Some(old) = saved.files.get(&entry.id)
+                    && item.identity == Some(old.identity)
+                    && matches!(item.kind, Kind::File(_))
+                    && let Some(file) = local::receipt(&dir, &item.name)?
+                    && file.identity == old.identity
+                {
+                    item.kind = Kind::File(Some(file.content));
+                }
+            }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
-            let plan = Baseline::empty(directory)?
+            let plan = saved
                 .plan(
                     &generation,
-                    &Observation::Complete(generation.clone(), leaves),
+                    &Observation::Complete(generation.clone(), leaves.clone()),
                     &Observation::Complete(generation.clone(), children),
                     1024usize.saturating_sub(used),
                 )
                 .map_err(|_| incomplete())?;
-            for change in plan.changes {
-                let path = prefix.join(change.local);
+            for change in &plan.changes {
+                let path = prefix.join(&change.local);
                 let folder = match change.remote {
-                    Some(id) => catalog.entries[&id].directory,
+                    Some(id) => catalog
+                        .entries
+                        .get(&id)
+                        .is_some_and(|entry| entry.directory),
                     None => local
                         .get(&path)
                         .is_some_and(|item| item.kind == Kind::Directory),
@@ -203,13 +247,25 @@ impl Settings {
                     });
                 }
             }
+            if prefix.as_os_str().is_empty() {
+                top = Some((saved, plan, leaves));
+            }
         }
         if scan(&inspect()?.1, &filters)? != local {
             return Err(incomplete());
         }
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
-        Ok(items)
+        let (baseline, plan, local) = top.ok_or_else(incomplete)?;
+        Ok(Poll {
+            items,
+            dir,
+            identity,
+            baseline,
+            plan,
+            local,
+            remote,
+        })
     }
 }
 
@@ -252,18 +308,25 @@ mod tests {
         };
         let inspect = || Root::inspect(&library, &profile, Some(&root));
         let mut opens = 0;
-        let result = settings.poll(&catalog, "films", 1, || {
-            opens += 1;
-            if opens == 2 {
-                fs::write(library.join("film"), b"local edit")?;
-            }
-            inspect()
-        });
+        let empty = |directory, _: &[u8]| Baseline::empty(directory);
+        let result = settings.poll(
+            &catalog,
+            "films",
+            1,
+            || {
+                opens += 1;
+                if opens == 2 {
+                    fs::write(library.join("film"), b"local edit")?;
+                }
+                inspect()
+            },
+            empty,
+        );
         assert_eq!(result.unwrap_err().to_string(), incomplete().to_string());
         assert_eq!(fs::read(library.join("film"))?, b"local edit");
         assert!(!library.join("extras").try_exists()?);
         assert_eq!(
-            settings.poll(&catalog, "films", 1, inspect)?,
+            settings.poll(&catalog, "films", 1, inspect, empty)?.items,
             [
                 PlanItem {
                     path: "extras".into(),

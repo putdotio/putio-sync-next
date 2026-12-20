@@ -1,4 +1,6 @@
+use crate::planner::Verified;
 pub use putio_sdk::FileId;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
@@ -16,6 +18,7 @@ pub struct Catalog {
     pub(super) account: u64,
     pub(super) entries: BTreeMap<u64, Node>,
     pub(super) complete: BTreeSet<u64>,
+    verified: BTreeMap<u64, Verified>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +39,7 @@ impl Catalog {
             account,
             entries: BTreeMap::new(),
             complete: BTreeSet::new(),
+            verified: BTreeMap::new(),
         };
         catalog.entries.insert(
             FileId::ROOT.get(),
@@ -74,6 +78,32 @@ impl Catalog {
 
     pub fn account(&self) -> u64 {
         self.account
+    }
+
+    pub fn verify_bytes(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.entries.get(&id).is_none_or(|node| node.directory) {
+            return Err(io::Error::other("Verify a listed file."));
+        }
+        self.verified.insert(
+            id,
+            Verified {
+                size: bytes.len() as u64,
+                sha256: Sha256::digest(bytes).into(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verified(&self, id: u64) -> Option<Verified> {
+        self.verified.get(&id).copied()
+    }
+
+    pub(crate) fn matches_file(&self, id: u64, parent: u64, name: &str) -> bool {
+        self.entries.get(&id).is_some_and(|node| {
+            !node.directory
+                && node.ancestors.last() == Some(&parent)
+                && node.path.file_name().is_some_and(|leaf| leaf == name)
+        })
     }
 
     /// Call only after every page and descendant of each root has been verified.

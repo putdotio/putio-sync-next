@@ -267,7 +267,16 @@ impl Api {
                     return Err(io::Error::other("Fixture body too large."));
                 }
                 if used == start + len {
-                    break self.route(&req, &bytes[start..used])?;
+                    let response = self.route(&req, &bytes[start..used])?;
+                    if response.status == 204
+                        && req.headers.iter().any(|header| {
+                            header.name.eq_ignore_ascii_case("X-Fixture-Drop-Reply")
+                                && header.value == b"1"
+                        })
+                    {
+                        return Ok(());
+                    }
+                    break response;
                 }
             }
         };

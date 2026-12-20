@@ -1,8 +1,9 @@
 use putio_sdk::{RateLimit, Request, Response, Transport};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+use sync_core::profile::Deadlines;
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 
@@ -10,6 +11,7 @@ pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 pub(super) struct Https {
     client: Client,
     retry: Arc<Mutex<Option<SystemTime>>>,
+    deadlines: Arc<OnceLock<Deadlines>>,
     #[cfg(test)]
     clock: Arc<Mutex<SystemTime>>,
 }
@@ -41,10 +43,17 @@ impl Https {
             .map(|client| Self {
                 client,
                 retry: Arc::default(),
+                deadlines: Arc::default(),
                 #[cfg(test)]
                 clock: Arc::new(Mutex::new(SystemTime::now())),
             })
             .map_err(failed)
+    }
+
+    pub(super) fn attach(&self, deadlines: Deadlines) -> io::Result<()> {
+        self.deadlines
+            .set(deadlines)
+            .map_err(|_| io::Error::other("Transport already assigned."))
     }
 
     pub(super) fn defer(&self, limit: Option<RateLimit>) {
@@ -54,11 +63,32 @@ impl Https {
         }
     }
 
-    pub(super) fn limited(&self) -> bool {
-        self.retry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|at| at > self.now())
+    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
+        let local = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = self
+            .deadlines
+            .get()
+            .map(Deadlines::api)
+            .transpose()?
+            .flatten();
+        let now = self.now();
+        if let Some(at) = local.max(saved).max(client.map(|limit| limit.retry_at))
+            && at > now
+        {
+            let deadline = at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            let seconds = deadline.as_secs() + u64::from(deadline.subsec_nanos() != 0);
+            return Err(io::Error::other(format!(
+                "Rate limited. This profile must wait until Unix time {seconds}. If that looks wrong, check the system clock and confirm the reset with support."
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_time(&self, seconds: u64) {
+        *self.clock.lock().unwrap() = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
     }
 
     #[cfg(test)]
@@ -86,6 +116,7 @@ impl Transport for Https {
     }
 
     async fn send(&mut self, request: Request) -> io::Result<Response> {
+        self.ready(None)?;
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
         let url = Url::parse(&request.url).map_err(|_| invalid())?;
         if !request.url.starts_with("https://api.put.io/v2/")
@@ -122,7 +153,11 @@ impl Transport for Https {
             headers,
             body: Vec::new(),
         };
-        self.defer(response.rate_limit(self.now()));
+        let limit = response.rate_limit(self.now());
+        self.defer(limit);
+        if let (Some(deadlines), Some(limit)) = (self.deadlines.get(), limit) {
+            deadlines.record_api(limit.retry_at)?;
+        }
         if invalid_header {
             return Err(invalid());
         }

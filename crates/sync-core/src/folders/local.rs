@@ -1,5 +1,6 @@
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, openat, statat};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -32,6 +33,47 @@ fn identity(file: &File) -> io::Result<Identity> {
         volume_uuid: Some(macos::volume_uuid(file)?),
         inode: meta.ino(),
     })
+}
+
+pub(crate) fn directory_key(file: &File) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&identity(file)?)?)
+}
+
+pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
+    use crate::planner::{Receipt, Verified};
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = match openat(dir, name, SAFE | OFlags::RDONLY, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        result => File::from(result?),
+    };
+    let before = file.metadata()?;
+    let changed =
+        || io::Error::other("File identity changed. Keep both copies and inspect the folder.");
+    if !before.is_file() || before.nlink() != 1 || before.dev() != dir.metadata()?.dev() {
+        return Err(changed());
+    }
+    let mut hash = Sha256::new();
+    let size = io::copy(&mut file, &mut hash)?;
+    let after = file.metadata()?;
+    let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if size != before.len()
+        || after.len() != size
+        || before.modified()? != after.modified()?
+        || after.nlink() != 1
+        || entry.st_ino != after.ino()
+        || FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
+    {
+        return Err(changed());
+    }
+    Ok(Some(Receipt {
+        identity: after.ino(),
+        content: Verified {
+            size,
+            sha256: hash.finalize().into(),
+        },
+    }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -89,6 +131,10 @@ fn marker(dir: &File) -> io::Result<Option<String>> {
 }
 
 impl Root {
+    pub(super) fn key(&self) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self.id)?)
+    }
+
     pub fn inspect(
         path: &Path,
         profile: &Path,

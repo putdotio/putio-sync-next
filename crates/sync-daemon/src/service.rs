@@ -3,12 +3,14 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::{env, fs};
-use sync_client::{Command, SOCKET, Snapshot, check_profile, respond};
+use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request, respond};
 use sync_core::folders::Catalog;
 use sync_core::profile::{Profile, SavePhase};
 
 mod auth;
 mod folders;
+#[cfg(feature = "fixture")]
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +30,9 @@ pub fn run() -> io::Result<()> {
             std::process::exit(0);
         });
     }
+    #[cfg(feature = "fixture")]
+    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))?;
+    #[cfg(not(feature = "fixture"))]
     let profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
     let catalog = {
@@ -39,7 +44,7 @@ pub fn run() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let owner = runtime.block_on(auth::Owner::open(root, headless, catalog))?;
+    let owner = runtime.block_on(auth::Owner::open(root, headless, catalog, &profile))?;
     serve(root, profile, owner, runtime)
 }
 
@@ -68,8 +73,11 @@ fn serve(
             owner.resume(&mut profile),
         ))?;
         listener.set_nonblocking(false)?;
-        if cancelled {
-            runtime.block_on(owner.dispatch(&mut profile, root, Command::Logout))?;
+        if let Some((command, response)) = cancelled {
+            let result = runtime.block_on(owner.dispatch(&mut profile, root, command));
+            if let Err(error) = response.reply(result.map_err(|e| e.to_string())) {
+                eprintln!("Service connection closed: {}", error.kind());
+            }
         }
     }
     #[cfg(all(feature = "fixture", drop_persistence))]
@@ -80,6 +88,9 @@ fn serve(
             {
                 if let Command::SetLimit { revision, kib } = command {
                     volatile = Some(Snapshot {
+                        cursor: 0,
+                        stopped: false,
+                        operation: None,
                         account: None,
                         link: None,
                         revision: revision + 1,
@@ -107,7 +118,7 @@ async fn verify_startup(
     listener: UnixListener,
     pending: Snapshot,
     scan: impl Future<Output = io::Result<()>>,
-) -> io::Result<bool> {
+) -> io::Result<Option<(Command, Responder)>> {
     use std::future::poll_fn;
     use std::task::Poll;
 
@@ -125,28 +136,20 @@ async fn verify_startup(
         })
         .await;
         let Some(stream) = incoming else {
-            return Ok(false);
+            return Ok(None);
         };
         let stream = stream?.0.into_std()?;
         stream.set_nonblocking(false)?;
-        let mut cancel = false;
-        let result = respond(stream, |command| match command {
-            Command::Snapshot => Ok(pending.clone()),
-            Command::Logout => {
-                cancel = true;
-                Ok(Snapshot {
-                    account: None,
-                    warning: None,
-                    ..pending.clone()
-                })
+        let result = match request(stream) {
+            Ok(pair @ (Command::Logout | Command::Stop, _)) => return Ok(Some(pair)),
+            Ok((Command::Snapshot, response)) => response.reply(Ok(pending.clone())),
+            Ok((_, response)) => {
+                response.reply(Err("Verifying remote folders. Try again shortly.".into()))
             }
-            _ => Err("Verifying remote folders. Try again shortly.".into()),
-        });
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
-        }
-        if cancel {
-            return Ok(true);
         }
     }
 }
@@ -177,8 +180,36 @@ fn handle(
     let mut choices = None;
     let mut preview = None;
     let mut plan = None;
+    #[cfg(feature = "fixture")]
+    let replica =
+        if matches!(command, Command::Plan { .. }) && _root.join("replica.json").try_exists()? {
+            Some(recovery::source(_root)?)
+        } else {
+            None
+        };
+    #[cfg(feature = "fixture")]
+    let mut operation = None;
+    #[cfg(not(feature = "fixture"))]
+    let operation = None;
     let warning = match command {
-        Command::Snapshot => profile.refresh().err().map(|err| err.to_string()),
+        Command::Snapshot | Command::Stop | Command::Start => {
+            #[cfg(feature = "fixture")]
+            if let Some(catalog) = catalog {
+                operation = profile.latest(catalog.account())?.map(recovery::view);
+            }
+            profile.refresh().err().map(|err| err.to_string())
+        }
+        #[cfg(feature = "fixture")]
+        Command::PrepareLocal { .. } | Command::Operation { .. } => {
+            operation = Some(recovery::dispatch(profile, _root, require()?, command)?);
+            None
+        }
+        #[cfg(not(feature = "fixture"))]
+        Command::PrepareLocal { .. } | Command::Operation { .. } => {
+            return Err(io::Error::other(
+                "Local recovery requires a verified replica.",
+            ));
+        }
         Command::Login | Command::Check { .. } | Command::Restore | Command::Logout => {
             return Err(io::Error::other(
                 "Sign-in is unavailable in the settings fixture.",
@@ -191,6 +222,8 @@ fn handle(
         }
         Command::Plan { account, name } => {
             let catalog = require()?;
+            #[cfg(feature = "fixture")]
+            let catalog = replica.as_ref().map_or(catalog, |source| &source.catalog);
             folders::check_account(catalog, account)?;
             plan = Some(folders::plan(profile, catalog, name)?);
             None
@@ -237,7 +270,11 @@ fn handle(
         }
     };
     let (revision, download_limit_kib) = profile.current()?;
+    let (cursor, stopped) = profile.runtime()?;
     Ok(Snapshot {
+        cursor,
+        stopped,
+        operation,
         account: None,
         link: None,
         revision,
