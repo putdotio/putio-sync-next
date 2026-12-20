@@ -1,6 +1,7 @@
 # Verify a clean checkout
 
 Install [rustup](https://rustup.rs/) and a native linker (Ubuntu: `build-essential`, macOS: Xcode Command Line Tools, Windows: MSVC Build Tools with the Windows SDK).
+Install `tar` with gzip support and make sure it is on `PATH` for SDK verification.
 Clear any `RUSTUP_TOOLCHAIN` override. Run these commands from the repository root:
 
 ```sh
