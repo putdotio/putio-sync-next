@@ -6,6 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 pub(super) const MARKER: &str = ".putio-sync-root";
 const SAFE: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
@@ -13,14 +16,20 @@ const SAFE: OFlags = OFlags::NOFOLLOW
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Identity {
+    #[cfg(target_os = "linux")]
     device: u64,
+    #[cfg(target_os = "macos")]
+    volume_uuid: Option<[u8; 16]>,
     inode: u64,
 }
 
 fn identity(file: &File) -> io::Result<Identity> {
     let meta = file.metadata()?;
     Ok(Identity {
+        #[cfg(target_os = "linux")]
         device: meta.dev(),
+        #[cfg(target_os = "macos")]
+        volume_uuid: Some(macos::volume_uuid(file)?),
         inode: meta.ino(),
     })
 }
@@ -92,10 +101,8 @@ impl Root {
             )
         })?;
         let id = identity(&dir)?;
-        if let Some(original) = expected
-            && original.id != id
-        {
-            return Err(Self::replaced());
+        if let Some(original) = expected {
+            original.check_identity(&id)?;
         }
         let (owner, ancestors) = open(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
@@ -145,8 +152,22 @@ impl Root {
             || (self.marker.is_some() && self.marker == other.marker)
     }
 
+    fn check_identity(&self, current: &Identity) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.id.volume_uuid.is_none() {
+            return Err(io::Error::other(
+                "No saved volume UUID. Confirm removal of this pair before adding it again.",
+            ));
+        }
+        if self.id != *current {
+            return Err(Self::replaced());
+        }
+        Ok(())
+    }
+
     pub fn check(&self, current: &Self) -> io::Result<()> {
-        if self.id != current.id || self.marker.is_none() || self.marker != current.marker {
+        self.check_identity(&current.id)?;
+        if self.marker.is_none() || self.marker != current.marker {
             return Err(Self::replaced());
         }
         Ok(())
@@ -210,7 +231,7 @@ pub(super) fn walk(
                     continue;
                 }
                 let sub = child(dir, name)?;
-                if identity(&sub)?.device != identity(dir)?.device {
+                if sub.metadata()?.dev() != dir.metadata()?.dev() {
                     return Err(io::Error::other("Select nested volumes separately."));
                 }
                 walk(&sub, &path, filters, visit)?;

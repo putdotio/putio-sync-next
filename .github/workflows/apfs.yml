@@ -1,0 +1,53 @@
+name: APFS folder pairs
+
+on:
+  pull_request:
+    paths: &inputs
+      - .github/workflows/apfs.yml
+      - .cargo/config.toml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/sync-core/Cargo.toml
+      - crates/sync-core/src/lib.rs
+      - crates/sync-core/src/folders/**
+      - crates/sync-core/src/profile.rs
+      - crates/sync-client/**
+      - crates/sync-daemon/Cargo.toml
+      - crates/sync-daemon/src/**
+      - crates/sync-daemon/tests/apfs.rs
+      - crates/sync-testkit/src/api.rs
+      - crates/sync-testkit/src/lib.rs
+      - testing/environments/apfs.py
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  apfs:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and fetch locked dependencies
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          rustc -vV
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Build the fixture daemon and volume test offline
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-core --lib --test folders
+          cargo test --frozen -p sync-daemon --features fixture --test apfs --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/apfs-build.jsonl"
+      - name: Check replacement, recovery and the overwrite control
+        run: python3 -I testing/environments/apfs.py
