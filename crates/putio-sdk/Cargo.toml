@@ -4,7 +4,13 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "LicenseRef-UNLICENSED"
-description = "Rust types for the put.io API"
+description = "Async put.io API contracts for Sync"
 repository = "https://github.com/putdotio/putio-sync-next"
 readme = "README.md"
 include = ["src/**", "tests/**", "README.md"]
+
+[dependencies]
+base64 = "0.22"
+httpdate = "1"
+percent-encoding = "2"
+serde_json = "1"
