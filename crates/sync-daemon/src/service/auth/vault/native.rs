@@ -1,25 +1,79 @@
 use super::super::Auth;
 use super::*;
-use std::env;
 use std::os::unix::fs::PermissionsExt;
+use std::{env, fs};
 
+mod driver;
 #[cfg(target_os = "macos")]
 mod keychain;
+#[cfg(target_os = "linux")]
+mod secret_service;
+
+fn hosted_only() {
+    assert_eq!(
+        option_env!("SYNC_BUILD_NATIVE_VAULT"),
+        Some("github-hosted")
+    );
+    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        env::var("GITHUB_REPOSITORY").as_deref(),
+        Ok("putdotio/putio-sync-next")
+    );
+    assert_eq!(
+        env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    assert_eq!(env::var("SYNC_NATIVE_VAULT").as_deref(), Ok("isolated"));
+    let os = if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
+    assert_eq!(env::var("RUNNER_OS").as_deref(), Ok(os));
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    assert_ne!(unsafe { nix::libc::geteuid() }, 0);
+}
+
+#[test]
+#[ignore = "requires the isolated native vault workflow"]
+fn hosted() -> Result<(), String> {
+    hosted_only();
+    let temp = fs::canonicalize(env::var_os("RUNNER_TEMP").unwrap()).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("vault-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp)
+        .unwrap();
+    let root = scratch.path();
+    for name in ["first", "second"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    let result = keychain::exercise(root);
+    #[cfg(target_os = "linux")]
+    let result = secret_service::exercise(root);
+    let path = root.to_owned();
+    let cleanup = scratch
+        .close()
+        .map_err(|_| "remove private home".to_owned());
+    let proof = driver::finish(result, cleanup)?;
+    assert!(!path.try_exists().unwrap());
+    println!("native-vault: {proof}");
+    println!(
+        "native-vault: fresh test processes reloaded both profiles via OsVault; Auth::restore untested"
+    );
+    println!(
+        "native-vault: skipped logout rejected; first logout and repeat preserved second; both absent after final logout"
+    );
+    println!("native-vault: cleanup complete; diagnostics clean");
+    Ok(())
+}
 
 #[cfg(target_os = "macos")]
 fn check_store(root: &Path) {
     let keychain = root.join("isolated.keychain-db");
     assert!(keychain.symlink_metadata().unwrap().is_file());
-    for command in ["default-keychain", "list-keychains"] {
-        let result = std::process::Command::new("/usr/bin/security")
-            .args([command, "-d", "user"])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stdout).trim() == format!("\"{}\"", keychain.display())
-        );
-    }
+    keychain::preferences(root, &format!("\"{}\"", keychain.display())).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -72,18 +126,13 @@ fn verify(vault: &OsVault, expected: &Session, value: &str) {
 #[test]
 #[ignore = "requires the isolated native vault workflow"]
 fn profiles() {
-    assert_eq!(
-        option_env!("SYNC_BUILD_NATIVE_VAULT"),
-        Some("github-hosted")
-    );
-    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    assert_eq!(
-        env::var("RUNNER_ENVIRONMENT").as_deref(),
-        Ok("github-hosted")
-    );
+    hosted_only();
     let phase = env::var("SYNC_NATIVE_VAULT_PHASE").unwrap();
     let root = env::current_dir().unwrap();
-    assert!(root.starts_with(env::var_os("RUNNER_TEMP").unwrap()));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(&env::var_os("RUNNER_TEMP").unwrap()))
+    );
     assert!(
         root.file_name()
             .unwrap()
@@ -163,5 +212,5 @@ fn profiles() {
         }
         _ => panic!("unknown native vault phase"),
     }
-    println!("vault phase complete: {phase}");
+    println!("\nvault phase complete: {phase}");
 }
