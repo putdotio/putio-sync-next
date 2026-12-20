@@ -104,6 +104,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// Check once. `None` means the user has not linked the device yet.
+    /// HTTP 404 means the code is unavailable, including after expiry or consumption.
+    /// Stop polling that code and restart linking with [`Self::device_code`].
     pub async fn check_code(&mut self, code: &DeviceCode) -> Result<Option<AccessToken>> {
         let request = Request::api(&format!("oauth2/oob/code/{}", encode(code.code())));
         let data = envelope(self.json(request, false).await?)?;

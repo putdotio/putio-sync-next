@@ -246,32 +246,61 @@ fn listings_require_complete_valid_pages() {
     );
 }
 
-#[test]
-fn distinct_cursors_cannot_hide_duplicate_identities() {
+fn assert_duplicate_rejected(domain: &str, first: &str, second: &str) {
     use putio_sdk::FileId;
     let net = Network::default();
     let mut client = net.client();
-    for (domain, item) in [
-        ("transfers", r#"{"id":9,"file_id":2,"status":"COMPLETED"}"#),
-        ("files", FILE),
-        (
-            "files",
-            r#"{"id":-2,"parent_id":0,"file_type":"FOLDER","folder_type":"SHARED_ROOT"}"#,
-        ),
-    ] {
-        for cursor in [r#""next""#, "null"] {
-            net.ok(&format!(
-                r#"{{"status":"OK","{domain}":[{item}],"parent":null,"total":2,"cursor":{cursor}}}"#
-            ));
-        }
-        let error = if domain == "files" {
-            ready(client.files(FileId::ROOT, 2)).unwrap_err()
+    for duplicate in [false, true] {
+        let prefix = if duplicate {
+            format!("{first},")
         } else {
-            ready(client.transfers(2)).unwrap_err()
+            String::new()
         };
-        assert_eq!(error.kind, ErrorKind::Contract);
+        net.ok(&format!(
+            r#"{{"status":"OK","{domain}":[{first}],"parent":null,"total":2,"cursor":"next"}}"#
+        ));
+        net.ok(&format!(
+            r#"{{"status":"OK","{domain}":[{prefix}{second}],"total":2,"cursor":null}}"#
+        ));
+        let result = if domain == "files" {
+            ready(client.files(FileId::ROOT, 2)).map(|_| ())
+        } else {
+            ready(client.transfers(2)).map(|_| ())
+        };
+        if duplicate {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Contract);
+        } else {
+            result.unwrap();
+        }
         assert_eq!(net.take().len(), 2);
     }
+}
+
+#[test]
+fn reject_duplicate_transfer_across_pages() {
+    assert_duplicate_rejected(
+        "transfers",
+        r#"{"id":9,"file_id":2,"status":"COMPLETED"}"#,
+        r#"{"id":10,"file_id":null,"status":"WAITING"}"#,
+    );
+}
+
+#[test]
+fn reject_duplicate_file_across_pages() {
+    assert_duplicate_rejected(
+        "files",
+        FILE,
+        r#"{"id":3,"parent_id":0,"file_type":"FOLDER","name":"Home","size":0,"crc32":null,"updated_at":"2026-01-01T12:00:00"}"#,
+    );
+}
+
+#[test]
+fn reject_duplicate_virtual_root_across_pages() {
+    assert_duplicate_rejected(
+        "files",
+        r#"{"id":-2,"parent_id":0,"file_type":"FOLDER","folder_type":"SHARED_ROOT"}"#,
+        FILE,
+    );
 }
 
 #[test]

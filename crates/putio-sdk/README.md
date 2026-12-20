@@ -15,11 +15,13 @@ async fn root(transport: impl Transport, token: AccessToken) -> Result<Vec<File>
 ```
 
 Use `device_code` and `check_code` on a signed-out client for device linking.
+If `check_code` returns HTTP 404, restart linking. The code may have expired or been consumed.
 Store the returned token securely. Verify the account identity before opening its state.
 Only `Account::download` builds media requests. It uses the separate account download token.
 Strip authorization before following a media redirect.
 
 Treat listing errors as incomplete scans. Never infer deletions from a failed listing.
+The server caps `transfers` at 10,000 results. Check a missing transfer directly with `transfer(id)`.
 After a rate limit, wait until `RateLimit::retry_at` before retrying a safe read.
 If an upload reply is lost, call `upload_offset`. Only `ResumeAt` permits sending more bytes.
 The server returns the receipt on the final PATCH and can then remove the session.

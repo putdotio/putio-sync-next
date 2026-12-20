@@ -227,6 +227,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// List transfers with the same page budget as [`Self::files`].
+    /// The server caps paginated results at 10,000 transfers, including the reported total.
+    /// Use [`Self::transfer`] to check a known ID absent from the list.
     pub async fn transfers(&mut self, max_pages: usize) -> Result<Vec<Transfer>> {
         self.pages(None, max_pages, Transfer::parse).await
     }
