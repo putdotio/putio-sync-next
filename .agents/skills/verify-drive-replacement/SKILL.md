@@ -1,0 +1,73 @@
+---
+name: verify-drive-replacement
+description: Verify the APFS drive swap journey and model after changes to folder binding, volume identity, planner scans, daemon restart or the hosted APFS fixture.
+---
+
+# Verify drive replacement
+
+Sync must refuse a replacement drive even when its folder and marker look identical.
+Accepting it can expose another volume's files for upload.
+
+synced-at: `a1cc293ac81b0de25f1989b7e06094e1a401fabc`
+
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50665976892):
+both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
+The nested volume blocked planning without writes. Rescanning succeeded after detach.
+All three cases released the profile, detached the images and removed scratch.
+
+## Run
+
+Use [everystate 0.4.13](https://github.com/mattzcarey/everystate/releases/tag/v0.4.13) on `PATH`.
+Check `everystate -version` and the release asset digest. From this skill's `model/` directory, run red first:
+
+```sh
+everystate -json -config Broken.cfg Drive.tla
+```
+
+Require exit 12, `OriginalOnly`, and an accepted replacement after `Swap`, `Swap`, `Open`, `CheckIdentity`, `CheckMarker`.
+Then check [Drive.cfg](model/Drive.cfg):
+
+```sh
+everystate -json Drive.tla
+```
+
+Require exit 0, `status: ok` and an empty queue. Local macOS ARM64: 63 distinct states.
+Exit 13 indicates a liveness violation. Any unexpected exit or property fails verification.
+
+## Hosted macOS
+
+From the checkout root, use the [drive journey](features/drive.md) on a clean, reviewed main revision.
+Confirm `git merge-base --is-ancestor HEAD origin/main`. Record `git rev-parse HEAD`.
+Launch the [workflow](../../../.github/workflows/apfs.yml) with:
+
+```sh
+gh workflow run apfs.yml -R putdotio/putio-sync-next --ref main -f revision="$(git rev-parse HEAD)"
+```
+
+Set `RUN` to the returned run ID. Check `gh run view "$RUN" --json headSha,event,jobs,url`.
+`headSha` identifies the dispatch branch. Require `APFS revision=` in the log to match the requested SHA.
+Use `gh run watch "$RUN" --exit-status` and keep the run URL and attempt number.
+Set `PROOF` to a private directory outside the checkout. Save `gh run view "$RUN" --log > "$PROOF/apfs-$RUN.log"`, including failures.
+Never attach images on a developer machine.
+
+## Covers and limits
+
+[Drive.tla](model/Drive.tla) starts with one saved original, a matching inode and copied marker.
+`Swap` changes the path. `Open` captures the handle used by [Root::inspect](../../../crates/sync-core/src/folders/local.rs).
+`CheckIdentity` compares its volume UUID. `CheckMarker` assumes both markers match.
+`InspectAgain` follows the three inspections in [Settings::poll](../../../crates/sync-core/src/folders/plan.rs).
+`Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
+The invariant covers accepted handles. A later path change still requires validation before a write.
+Exact clones, physical unplug, transfers and power loss remain untested.
+Installed and live checks require a disposable machine, approved test account and deployed candidate.
+
+## On red
+
+Keep the base branch's check. Report the first wrong transition, error, revision and affected files.
+Preserve logs. Never retry a busy detach or force an eject to get green.
+The [earlier busy detach](https://github.com/putdotio/putio-sync-next/actions/runs/50660920027/job/156323263484) has no confirmed cause.
+
+## Upkeep
+
+Run `sync-verify-skill` in Update mode when covered code changes.
+Advance `synced-at` only after fresh red and green evidence. Ship check changes separately.
