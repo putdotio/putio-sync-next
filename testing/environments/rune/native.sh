@@ -32,9 +32,10 @@ if [[ "$RUNNER_OS" == macOS ]]; then
 else
     executable="target/native/sync-rune-probe-windows-x86_64/$bin"
     cmp "target/debug/$bin" "$executable"
-    LC_ALL=C grep -aFq 'RNWININSTALL_V1' "$executable"
+    perl -e 'binmode STDIN; while (<STDIN>) { exit 0 if /RNWININSTALL_V1\x00/ } exit 1' < "$executable"
     tail -c 80 target/native/*-setup.exe > target/footer
-    LC_ALL=C grep -aEq '^RNWINSETUP_V1' target/footer
+    printf 'RNWINSETUP_V1\0\0\0' > target/magic
+    head -c 16 target/footer | cmp - target/magic
 fi
 "$executable" --script activity.json --frames 40 --tree target/activity.json
 grep -Fq '"text": "src"' target/activity.json

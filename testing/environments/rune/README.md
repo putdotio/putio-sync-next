@@ -7,10 +7,25 @@ The status window shows fixed data. It never contacts the daemon or starts a tra
 ## Prepare a disposable Ubuntu guest
 
 Use a fresh [Ubuntu 24.04 guest](../ubuntu.yaml) without shared folders, forwarded credentials
-or a desktop session. Copy the checkout into the guest. Run the following there as a regular
-user with sudo, starting in the repository root. Use the [pinned Rust toolchain](../../../rust-toolchain.toml).
+or a desktop session. Start with rustup installed for the guest user and on `PATH`.
+See the [ARM64 guest bootstrap](../ubuntu.sh#L8-L15) for prerequisites and the verified installer.
+
+From the checkout root, archive the full revision to a new file:
 
 ```bash
+scratch=$(mktemp -d)
+git archive --format=tar -o "$scratch/source.tar" HEAD
+```
+
+Copy `source.tar` into the guest and extract it in a fresh directory. Keep the archive for the
+negative control. Both copies need [rust-toolchain.toml](../../../rust-toolchain.toml)
+at the repository root so rustup can select the pinned toolchain.
+
+Start in the extracted root as a regular user with sudo. Use the same Bash shell through
+verification and packaging so `source_dir` and the `offline` function remain available.
+
+```bash
+unset RUSTUP_TOOLCHAIN
 sudo apt-get update
 sudo apt-get install --no-install-recommends build-essential git ca-certificates iproute2 \
   file time pkg-config libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers
@@ -29,7 +44,10 @@ source_dir=$(git -C "$HOME"/.cargo/git/checkouts/rune-*/966489f rev-parse --show
 cargo fetch --locked --manifest-path "$source_dir/crates/rune-cli/Cargo.toml"
 ```
 
-## Run offline
+## Run with loopback only
+
+The Ubuntu wrapper creates a network namespace with only loopback enabled.
+Skip the `offline bundle.sh` command if you skipped packaging setup.
 
 ```bash
 offline() {
@@ -45,8 +63,6 @@ offline bundle.sh "$source_dir"
 [Verification](verify.sh) runs [Rune runtime tests](src/tests.rs) and renders two frames
 with Mesa software Vulkan. Inspect the PNGs and trees under `target/render.*`.
 The [script](activity.json) uses Tab and Enter to pick `src` and paste a magnet.
-Remove the last Enter in a scratch copy, keeping the JSON valid. Verification must reject
-`Folder selected` in place of `Magnet received`. Use a separate target directory for each copy.
 
 [Packaging](bundle.sh) checks the extracted Debian executable, the Windows GUI subsystem,
 the installer marker and the setup footer. It also type-checks the macOS target.
@@ -54,6 +70,22 @@ The [X11 check](x11.sh) uses a virtual display without a tray or session bus. It
 window detection and Ctrl+Q, focuses the window explicitly and samples RSS after two seconds.
 Install the X11 libraries in the guest first. Rune's Debian control file omits runtime dependencies.
 All artifacts are unsigned debug builds. Keep them in the guest and destroy it after inspection.
+
+### Negative control
+
+Extract the same full archive into a second empty directory. Keep its `target` directories
+separate. From that copy's `testing/environments/rune`, remove the last Enter event and
+the preceding comma from `activity.json`. Run `offline verify.sh` in the same shell.
+Expect exit 1 and `Folder selected` instead of `Magnet received` in `target/render.*/activity.json`.
+A rustup or build failure invalidates the control.
+
+## Hosted native checks
+
+The [PR workflow](../../../.github/workflows/rune.yml) fetches locked dependencies on macOS
+and Windows. [The native script](native.sh) links the probe, runs its tests and drives the
+packaged executable headlessly with memory backends. It inspects the Windows setup file
+without running it. `CARGO_NET_OFFLINE=true` and `--frozen` prevent Cargo downloads.
+The hosted jobs leave network access available to other processes.
 
 ## What still needs a desktop
 
