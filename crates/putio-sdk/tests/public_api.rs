@@ -247,6 +247,34 @@ fn listings_require_complete_valid_pages() {
 }
 
 #[test]
+fn distinct_cursors_cannot_hide_duplicate_identities() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    for (domain, item) in [
+        ("transfers", r#"{"id":9,"file_id":2,"status":"COMPLETED"}"#),
+        ("files", FILE),
+        (
+            "files",
+            r#"{"id":-2,"parent_id":0,"file_type":"FOLDER","folder_type":"SHARED_ROOT"}"#,
+        ),
+    ] {
+        for cursor in [r#""next""#, "null"] {
+            net.ok(&format!(
+                r#"{{"status":"OK","{domain}":[{item}],"parent":null,"total":2,"cursor":{cursor}}}"#
+            ));
+        }
+        let error = if domain == "files" {
+            ready(client.files(FileId::ROOT, 2)).unwrap_err()
+        } else {
+            ready(client.transfers(2)).unwrap_err()
+        };
+        assert_eq!(error.kind, ErrorKind::Contract);
+        assert_eq!(net.take().len(), 2);
+    }
+}
+
+#[test]
 fn virtual_folders_do_not_hide_owned_items_or_truncated_scans() {
     use putio_sdk::FileId;
     let net = Network::default();

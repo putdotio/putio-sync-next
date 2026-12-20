@@ -135,7 +135,7 @@ impl<T: Transport> Client<T> {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut total = None;
-        let mut count = 0;
+        let mut ids = HashSet::new();
         let (domain, mut request) = match parent {
             Some(id) => (
                 "files",
@@ -167,8 +167,11 @@ impl<T: Transport> Client<T> {
                     return Err(Error::contract());
                 }
             }
-            count += values.len() as u64;
             for value in values {
+                let id = value["id"].as_number().ok_or_else(Error::contract)?;
+                if !ids.insert(id.clone()) {
+                    return Err(Error::contract());
+                }
                 if parent == Some(FileId::ROOT)
                     && value["id"] == -2
                     && value["file_type"] == "FOLDER"
@@ -180,7 +183,7 @@ impl<T: Transport> Client<T> {
                 items.push(parse(value)?);
             }
             let cursor = match data.get("cursor") {
-                Some(Value::Null) if total.is_some_and(|total| total != count) => {
+                Some(Value::Null) if total.is_some_and(|total| total != ids.len() as u64) => {
                     return Err(Error::contract());
                 }
                 Some(Value::Null) => return Ok(items),
@@ -201,10 +204,9 @@ impl<T: Transport> Client<T> {
     /// Fetch owned items within 1–1024 pages, excluding the virtual shared-items root.
     /// An incomplete scan fails without returning partial results.
     pub async fn files(&mut self, parent: FileId, max_pages: usize) -> Result<Vec<File>> {
-        let mut ids = HashSet::new();
         self.pages(Some(parent), max_pages, |value| {
             let file = File::parse(value)?;
-            if file.parent != Some(parent) || !ids.insert(file.id) {
+            if file.parent != Some(parent) {
                 return Err(Error::contract());
             }
             Ok(file)
