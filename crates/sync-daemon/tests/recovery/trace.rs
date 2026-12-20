@@ -121,3 +121,89 @@ fn replay_volatile_receipt() -> io::Result<()> {
     drop(next);
     case.checkpoint(2, &[(2, MOVIE, MOVIE)])
 }
+
+fn observe_rollback(case: &Case, action: &str) -> io::Result<()> {
+    let db = Connection::open_with_flags(
+        case.root.join("runtime.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let record: Vec<u8> = db
+        .query_row("SELECT data FROM operations WHERE id=?1", [SECOND], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let operation: Value = serde_json::from_slice(&record)?;
+    let outcome = &operation["outcome"];
+    let phase = match outcome {
+        Value::String(name) => name.as_str(),
+        Value::Object(fields) if fields.len() == 1 => fields.keys().next().unwrap(),
+        _ => panic!("unexpected rollback state"),
+    };
+    let backup = bytes(&case.root.join(format!("{SECOND}.previous")))?;
+    assert!(matches!(backup.as_str(), "old" | "missing"));
+    assert_eq!(bytes(&case.root.join(format!("{SECOND}.stage")))?, "new");
+    let changes = match fs::read_to_string(case.root.join("sync.db"))?
+        .lines()
+        .next()
+    {
+        Some("2") => vec![],
+        Some("3") => vec!["limit"],
+        _ => panic!("unexpected configuration revision"),
+    };
+    let mut event = json!({"state": {
+        "phase":phase, "target":bytes(&case.local.join(MOVIE))?,
+        "backup":backup=="old", "stage":true, "changes":changes
+    }});
+    if !action.is_empty() {
+        event["action"] = json!(action);
+    }
+    println!("{event}");
+    Ok(())
+}
+
+#[test]
+fn replay_stranded_backup() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    case.verify(SECOND, 2)?;
+    case.hold("Ambiguous")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let reply = scope.spawn(|| case.call(commit(SECOND)));
+        case.paused("Ambiguous")?;
+        observe_rollback(&case, "")?;
+        case.hold("Backup")?;
+        case.paused("Backup")?;
+        observe_rollback(&case, "Backup")?;
+        drop(owner);
+        assert!(reply.join().unwrap().is_err());
+        case.release()?;
+        observe_rollback(&case, "Die")
+    })?;
+    let _next = case.start()?;
+    observe_rollback(&case, "Launch")?;
+    case.call(Command::SetLimit {
+        revision: 2,
+        kib: 200,
+    })?;
+    observe_rollback(&case, "Change")?;
+    assert!(case.call(commit(SECOND)).is_err());
+    case.hold("RollingBack")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let reply = scope.spawn(|| case.status(op(SECOND, Step::Rollback)));
+        case.paused("RollingBack")?;
+        observe_rollback(&case, "Rollback")?;
+        for phase in ["Restored", "RolledBack"] {
+            case.hold(phase)?;
+            case.paused(phase)?;
+            observe_rollback(&case, "Rollback")?;
+        }
+        case.release()?;
+        assert_eq!(reply.join().unwrap()?, Outcome::RolledBack);
+        Ok(())
+    })?;
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    reconcile::other(&case)
+}

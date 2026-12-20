@@ -63,7 +63,7 @@ impl Https {
         }
     }
 
-    pub(super) fn limited(&self) -> io::Result<bool> {
+    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
         let local = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self
             .deadlines
@@ -71,7 +71,19 @@ impl Https {
             .map(Deadlines::api)
             .transpose()?
             .flatten();
-        Ok(local.max(saved).is_some_and(|at| at > self.now()))
+        let now = self.now();
+        if let Some(at) = local.max(saved).max(client.map(|limit| limit.retry_at))
+            && at > now
+        {
+            let deadline = at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            let seconds = deadline.as_secs() + u64::from(deadline.subsec_nanos() != 0);
+            return Err(io::Error::other(format!(
+                "Rate limited. This profile must wait until Unix time {seconds}. If that looks wrong, check the system clock and confirm the reset with support."
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -104,9 +116,7 @@ impl Transport for Https {
     }
 
     async fn send(&mut self, request: Request) -> io::Result<Response> {
-        if self.limited()? {
-            return Err(io::Error::other("Rate limited. Wait before trying again."));
-        }
+        self.ready(None)?;
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
         let url = Url::parse(&request.url).map_err(|_| invalid())?;
         if !request.url.starts_with("https://api.put.io/v2/")

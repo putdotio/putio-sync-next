@@ -71,6 +71,7 @@ pub(super) fn dispatch(
                 Step::Commit => advance(Goal::Commit)?,
                 Step::Retry => advance(Goal::Retry)?,
                 Step::Cancel => profile.cancel(account, &request, read, observe)?,
+                Step::Rollback => profile.rollback(account, &request, observe)?,
             }
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
@@ -95,6 +96,8 @@ pub(super) fn view(op: sync_core::profile::Operation) -> Operation {
             State::Staged(_) => Outcome::Staged,
             State::Verified(_) => Outcome::Verified,
             State::Ambiguous(_) => Outcome::Ambiguous,
+            State::RollingBack(_) => Outcome::RollingBack,
+            State::RolledBack => Outcome::RolledBack,
             State::Committed(_) => Outcome::Committed,
             State::Recovered(_) => Outcome::Recovered,
             State::Cancelled => Outcome::Cancelled,

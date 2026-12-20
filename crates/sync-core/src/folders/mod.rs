@@ -96,6 +96,33 @@ fn overlap(name: &str, other: &str, side: &str) -> io::Error {
 }
 
 impl Bindings {
+    pub(crate) fn recovery_root(
+        &self,
+        profile: &Path,
+        settings: &Settings,
+        directory: &crate::filenames::Directory,
+        identity: &[u8],
+    ) -> io::Result<std::fs::File> {
+        let changed = || io::Error::other("Reconnect the original folder pair before rollback.");
+        let pair = settings.pairs.get(&directory.pair).ok_or_else(changed)?;
+        let binding = self
+            .0
+            .get(&directory.account)
+            .and_then(|pairs| pairs.get(&directory.pair))
+            .ok_or_else(changed)?;
+        if binding.paused {
+            return Err(io::Error::other("Resume the folder pair before rollback."));
+        }
+        let (root, dir) = Root::inspect(&pair.local, profile, Some(&binding.root))?;
+        if pair.remote != directory.parent
+            || root.key()? != identity
+            || root.marker.as_ref() != Some(&directory.root_marker)
+        {
+            return Err(changed());
+        }
+        Ok(dir)
+    }
+
     pub(crate) fn check(&self, accounts: &Accounts) -> io::Result<()> {
         for (account, settings) in accounts {
             for name in settings.pairs.keys() {

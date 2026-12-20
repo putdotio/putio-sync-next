@@ -1,7 +1,7 @@
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
 use crate::folders::{Catalog, Poll, receipt};
-use crate::planner::{Action, Local, Receipt, Verified};
+use crate::planner::{Action, Baseline, Local, Receipt, Verified};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+
+mod rollback;
 
 pub struct Source {
     pub catalog: Catalog,
@@ -33,6 +35,8 @@ pub enum Outcome {
     Staged(Receipt),
     Verified(Receipt),
     Ambiguous(Receipt),
+    RollingBack(Receipt),
+    RolledBack,
     Committed(Receipt),
     Recovered(Receipt),
     Cancelled,
@@ -138,7 +142,9 @@ pub struct Operation {
 }
 
 fn stale() -> io::Error {
-    io::Error::other("Operation changed or lacks verified evidence. Keep both copies and rescan.")
+    io::Error::other(
+        "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
+    )
 }
 
 fn generation(local: &[Local], target: &str, change: &Change) -> io::Result<[u8; 32]> {
@@ -153,12 +159,38 @@ fn generation(local: &[Local], target: &str, change: &Change) -> io::Result<[u8;
 }
 
 fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Result<()> {
-    renameat_with(from, name, to, target, RenameFlags::NOREPLACE)?;
+    match renameat_with(from, name, to, target, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::EXIST) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Destination occupied. Keep both copies and move the new occupant aside before retrying.",
+            ));
+        }
+        result => result?,
+    }
     to.sync_all()?;
     from.sync_all()
 }
 
 impl Operation {
+    pub(super) fn claimed(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Ambiguous(_) | Outcome::RollingBack(_)
+        )
+    }
+
+    pub(super) fn resources(&self) -> Vec<String> {
+        let mut keys = vec![
+            format!("id:{}", self.mapping.id),
+            format!("name:{}", crate::filenames::key(&self.mapping.local)),
+        ];
+        if let Change::Rename { from, .. } = &self.change {
+            keys.push(format!("name:{}", crate::filenames::key(from)));
+        }
+        keys
+    }
+
     fn remote_update(&self) -> bool {
         matches!(self.change, Change::RemoteUpdate(_))
     }
@@ -196,11 +228,12 @@ impl Operation {
 
     pub fn receipt(&self) -> Option<Receipt> {
         match self.outcome {
-            Outcome::Intent | Outcome::Cancelled => None,
+            Outcome::Intent | Outcome::Cancelled | Outcome::RolledBack => None,
             Outcome::Allocated(r)
             | Outcome::Staged(r)
             | Outcome::Verified(r)
             | Outcome::Ambiguous(r)
+            | Outcome::RollingBack(r)
             | Outcome::Committed(r)
             | Outcome::Recovered(r)
             | Outcome::CleanupPending { file: r, .. } => Some(r),
@@ -229,8 +262,7 @@ impl Operation {
         Ok(offset)
     }
 
-    fn check(&self, poll: &Poll) -> io::Result<()> {
-        let saved = &poll.baseline;
+    fn check_baseline(&self, saved: &Baseline) -> io::Result<()> {
         let old = saved.files.get(&self.mapping.id).copied();
         let name = saved.names.get(self.mapping.id).map(|m| &m.local);
         let same = match &self.change {
@@ -242,12 +274,19 @@ impl Operation {
                 old == Some(*receipt) && name == Some(from) && from != &self.mapping.local
             }
         };
-        if !same
-            || self.identity != poll.identity
-            || self.directory != saved.directory
-            || self.baseline != saved.revision
-            || (!self.remote_update() && self.remote != poll.remote)
-            || self.local != generation(&poll.local, &self.mapping.local, &self.change)?
+        if !same || self.directory != saved.directory || self.baseline > saved.revision {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    fn check(&self, poll: &Poll) -> io::Result<()> {
+        self.check_baseline(&poll.baseline)?;
+        if self.identity != poll.identity
+            || (!self.claimed()
+                && (self.baseline != poll.baseline.revision
+                    || self.remote != poll.remote
+                    || self.local != generation(&poll.local, &self.mapping.local, &self.change)?))
         {
             return Err(stale());
         }
@@ -354,7 +393,6 @@ impl Profile {
                 || op.directory != saved.directory
                 || op.identity != poll.identity
                 || op.mapping != *mapping
-                || op.revision != revision
             {
                 return Err(stale());
             }
@@ -367,6 +405,9 @@ impl Profile {
             };
             if receipt(&poll.dir, &mapping.local)? != Some(file)
                 || source.catalog.verified(remote) != Some(file.content)
+                || !source
+                    .catalog
+                    .matches_file(remote, op.directory.parent, &op.mapping.remote)
                 || poll.plan.proposed.get(remote) != Some(mapping)
                 || !poll
                     .plan
@@ -376,6 +417,7 @@ impl Profile {
             {
                 return Ok(RemoteDecision::Inspect);
             }
+            op.baseline = poll.baseline.revision;
             op.outcome = Outcome::Recovered(file);
             self.journal.save(&op, Some(poll.baseline), |_| Ok(()))?;
             return Ok(RemoteDecision::Recovered);
@@ -503,12 +545,17 @@ impl Profile {
         let mut op = self.operation(account, id)?;
         op.retry = None;
         match op.outcome {
-            Outcome::Ambiguous(_) => {
-                return Err(io::Error::other(
-                    "Inspect the pending commit before cancelling.",
-                ));
+            Outcome::Ambiguous(_) | Outcome::RollingBack(_) => {
+                return Err(io::Error::other(if op.remote_update() {
+                    "Inspect the remote update. Only matching remote evidence can resolve it."
+                } else {
+                    "Inspect the local commit. Retry commit or use operation rollback with the same request ID."
+                }));
             }
-            Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Cancelled => return Ok(op),
+            Outcome::Committed(_)
+            | Outcome::Recovered(_)
+            | Outcome::Cancelled
+            | Outcome::RolledBack => return Ok(op),
             Outcome::Allocated(file)
             | Outcome::Staged(file)
             | Outcome::Verified(file)
@@ -561,6 +608,11 @@ impl Profile {
         if op.remote_update() {
             return Err(io::Error::other(
                 "Reconcile the remote update before retrying.",
+            ));
+        }
+        if matches!(op.outcome, Outcome::RollingBack(_)) {
+            return Err(io::Error::other(
+                "Repeat operation rollback with the same request ID.",
             ));
         }
         if let Some(retry) = op.retry {
@@ -633,12 +685,17 @@ impl Profile {
                             op.original(&poll)?;
                             observe(Boundary::Publishing)?;
                             let (_, poll) = inspect(&mut op, &mut observe)?;
+                            op.original(&poll)?;
                             op.staged(&scratch, &poll)?;
+                            observe(Boundary::BeforeInstall)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
                         }
                         Change::Replace(old) => {
                             let old = *old;
                             if receipt(&scratch, &op.backup())?.is_none() {
+                                observe(Boundary::BeforeBackup)?;
+                                let (_, poll) = inspect(&mut op, &mut observe)?;
+                                op.staged(&scratch, &poll)?;
                                 op.original(&poll)?;
                                 move_exclusive(&poll.dir, &target, &scratch, &op.backup())?;
                                 observe(Boundary::Backup)?;
@@ -646,6 +703,11 @@ impl Profile {
                             let (_, poll) = inspect(&mut op, &mut observe)?;
                             if receipt(&scratch, &op.backup())? != Some(old)
                                 || receipt(&poll.dir, &target)?.is_some()
+                                || poll.plan.proposed.get(op.mapping.id) != Some(&op.mapping)
+                                || poll.plan.changes.iter().any(|item| {
+                                    item.remote == Some(op.mapping.id)
+                                        && matches!(item.action, Action::Blocked(_))
+                                })
                             {
                                 return Err(stale());
                             }
@@ -659,6 +721,7 @@ impl Profile {
                 if !op.installed(&scratch, &poll, file)? {
                     return Err(stale());
                 }
+                op.baseline = poll.baseline.revision;
                 op.outcome = if recovering {
                     Outcome::Recovered(file)
                 } else {
@@ -670,6 +733,8 @@ impl Profile {
                 return Ok(op);
             }
             Outcome::Cancelled
+            | Outcome::RollingBack(_)
+            | Outcome::RolledBack
             | Outcome::CleanupPending { .. }
             | Outcome::Committed(_)
             | Outcome::Recovered(_) => return Ok(op),
@@ -704,6 +769,9 @@ impl Profile {
         };
         if source.catalog.account() != op.directory.account
             || source.catalog.verified(op.mapping.id) != Some(op.content)
+            || !source
+                .catalog
+                .matches_file(op.mapping.id, op.directory.parent, &op.mapping.remote)
         {
             return Err(stale());
         }

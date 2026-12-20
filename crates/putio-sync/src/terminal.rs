@@ -297,7 +297,7 @@ fn login(profile: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<()> {
     let usage = || {
         io::Error::other(
-            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel> ACCOUNT REQUEST",
+            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
         )
     };
     let args: Vec<_> = env::args().skip(1).collect();
@@ -341,6 +341,7 @@ pub fn run() -> io::Result<()> {
                 "commit" => Step::Commit,
                 "retry" => Step::Retry,
                 "cancel" => Step::Cancel,
+                "rollback" => Step::Rollback,
                 _ => return Err(usage()),
             },
         },

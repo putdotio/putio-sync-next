@@ -1,0 +1,157 @@
+use super::{
+    Boundary, Change, File, MetadataExt, Operation, Outcome, Profile, Receipt, io, move_exclusive,
+    receipt, stale,
+};
+use crate::folders::Filters;
+use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Undo {
+    Retract,
+    Restore,
+    Rename,
+    Finish,
+}
+
+impl Operation {
+    fn undo(&self, scratch: &File, dir: &File, file: Receipt) -> io::Result<Undo> {
+        let target = receipt(dir, &self.mapping.local)?;
+        let blocked = || {
+            io::Error::other(format!(
+                "Cannot prove ownership. Keep {:?}, {} and {}. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback.",
+                self.mapping.local,
+                self.backup(),
+                self.stage()
+            ))
+        };
+        match &self.change {
+            Change::RemoteUpdate(_) => Err(stale()),
+            Change::Rename { from, receipt: old } => {
+                let original = receipt(dir, from)?;
+                if original.is_some_and(|found| found.identity == old.identity) {
+                    Ok(Undo::Finish)
+                } else if original.is_none() && target == Some(*old) {
+                    Ok(Undo::Rename)
+                } else {
+                    Err(blocked())
+                }
+            }
+            Change::Create => {
+                let stage = receipt(scratch, &self.stage())?;
+                if stage.is_some_and(|found| found.identity == file.identity) {
+                    Ok(Undo::Finish)
+                } else if stage.is_none() && target == Some(file) {
+                    Ok(Undo::Retract)
+                } else {
+                    Err(blocked())
+                }
+            }
+            Change::Replace(old) => {
+                let backup = receipt(scratch, &self.backup())?;
+                if backup.is_none() && target.is_some_and(|found| found.identity == old.identity) {
+                    Ok(Undo::Finish)
+                } else if backup != Some(*old) {
+                    Err(blocked())
+                } else if target.is_none() {
+                    Ok(Undo::Restore)
+                } else if target == Some(file) && receipt(scratch, &self.stage())?.is_none() {
+                    Ok(Undo::Retract)
+                } else {
+                    Err(blocked())
+                }
+            }
+        }
+    }
+}
+
+impl Profile {
+    fn rollback_root(&self, op: &Operation, scratch: &File) -> io::Result<File> {
+        self.running()?;
+        let scope = &op.directory;
+        self.plan_root(scope.account, &scope.pair)?;
+        let settings = super::super::parse(&self.active)?
+            .2
+            .remove(&scope.account)
+            .ok_or_else(stale)?;
+        let pair = settings.pairs.get(&scope.pair).ok_or_else(stale)?;
+        let filters = Filters::new(&settings.exclude, &pair.exclude)?;
+        if filters.excluded(Path::new(&op.mapping.local))
+            || matches!(&op.change, Change::Rename { from, .. } if filters.excluded(Path::new(from)))
+        {
+            return Err(io::Error::other(
+                "Review the folder exclusions before rollback.",
+            ));
+        }
+        let dir = self
+            .bindings
+            .recovery_root(&self.root, &settings, scope, &op.identity)?;
+        if dir.metadata()?.dev() != scratch.metadata()?.dev() {
+            return Err(stale());
+        }
+        op.check_baseline(&self.journal.baseline(scope.clone(), &op.identity)?)?;
+        Ok(dir)
+    }
+
+    /// Reverse an interrupted local commit. Retain staged bytes for inspection.
+    pub fn rollback(
+        &mut self,
+        account: u64,
+        id: &str,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        let mut op = self.operation(account, id)?;
+        if op.remote_update() {
+            return Err(io::Error::other(
+                "Inspect the remote update. Local rollback cannot undo it.",
+            ));
+        }
+        let file = match op.outcome {
+            Outcome::RolledBack => return Ok(op),
+            Outcome::Ambiguous(file) | Outcome::RollingBack(file) => file,
+            _ => {
+                return Err(io::Error::other(
+                    "Only interrupted local commits can roll back.",
+                ));
+            }
+        };
+        let scratch = self.journal.scratch(&self.root)?;
+        if matches!(op.outcome, Outcome::Ambiguous(_)) {
+            op.undo(&scratch, &self.rollback_root(&op, &scratch)?, file)?;
+            op.outcome = Outcome::RollingBack(file);
+            op.retry = None;
+            self.journal.save(&op, None, &mut observe)?;
+            observe(Boundary::RollingBack)?;
+        }
+        let target = &op.mapping.local;
+        let mut previous = None;
+        loop {
+            let dir = self.rollback_root(&op, &scratch)?;
+            let action = op.undo(&scratch, &dir, file)?;
+            match (previous, action) {
+                (_, Undo::Finish) => break,
+                (None, Undo::Retract) => {
+                    move_exclusive(&dir, target, &scratch, &op.stage())?;
+                    observe(Boundary::Retracted)?;
+                }
+                (None | Some(Undo::Retract), Undo::Restore) => {
+                    observe(Boundary::BeforeRestore)?;
+                    move_exclusive(&scratch, &op.backup(), &dir, target)?;
+                    observe(Boundary::Restored)?;
+                }
+                (None, Undo::Rename) => {
+                    let Change::Rename { from, .. } = &op.change else {
+                        return Err(stale());
+                    };
+                    move_exclusive(&dir, target, &dir, from)?;
+                    observe(Boundary::Restored)?;
+                }
+                _ => return Err(stale()),
+            }
+            previous = Some(action);
+        }
+        op.outcome = Outcome::RolledBack;
+        self.journal.save(&op, None, &mut observe)?;
+        observe(Boundary::RolledBack)?;
+        Ok(op)
+    }
+}

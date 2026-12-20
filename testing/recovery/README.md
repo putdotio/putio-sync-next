@@ -14,6 +14,8 @@ cp "$EVERYSTATE" "$scratch/everystate"
 cp testing/recovery/*.tla testing/recovery/*.cfg "$scratch/"
 cargo test --frozen -p sync-daemon --features fixture --test recovery trace::replay_volatile_receipt -- --exact --nocapture > "$scratch/replay.log"
 grep '^{' "$scratch/replay.log" > "$scratch/trace.jsonl"
+cargo test --frozen -p sync-daemon --features fixture --test recovery trace::replay_stranded_backup -- --exact --nocapture > "$scratch/rollback.log"
+grep '^{' "$scratch/rollback.log" > "$scratch/rollback.jsonl"
 cd "$scratch"
 check() {
   env -i HOME="$PWD" TMPDIR="$PWD" PATH=/usr/bin:/bin /usr/bin/sandbox-exec \
@@ -35,15 +37,32 @@ check -workers 1 -Xmx256m -config BlindRetry.cfg Remote.tla
 check -workers 1 -Xmx256m -config VolatileDeadline.cfg Remote.tla
 ```
 
-Both searches below must exit `0` with empty queues. The first trace check must
-exit `20` at `Die`: the reopened database still has the receipt. The second
-must exit `0` with every observation matched and none ignored.
+Require exit `12` for each additional control. In order, expect `PreservesStop`,
+`CanInspect`, `RollbackProgress`, `ScopedRecovery`, `IndependentCommit`,
+`NoClobber` and `FreshPublication`.
+
+```sh
+check -workers 1 -Xmx256m -config EarlyStart.cfg Remote.tla
+check -workers 1 -Xmx256m -config NoInspection.cfg Remote.tla
+check -workers 1 -Xmx256m -config Stranded.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config WholeGeneration.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config WideLock.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config Clobber.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config IgnoreRevision.cfg Reconcile.tla
+```
+
+All three searches must exit `0` with empty queues. The broken trace checks
+must exit `20` at `Die` (receipt survived) and `Rollback` (phase changed to
+`RollingBack`). Require exit `0` and no ignored observations on each real config.
 
 ```sh
 check -workers 1 -Xmx256m -json -config Recovery.cfg Recovery.tla
 check -workers 1 -Xmx256m -json -config Remote.cfg Remote.tla
+check -workers 1 -Xmx256m -json -config Reconcile.cfg Reconcile.tla
 check conform -json -config VolatileReceipt.cfg -trace trace.jsonl Recovery.tla
 check conform -json -config Recovery.cfg -trace trace.jsonl Recovery.tla
+check conform -json -config Stranded.cfg -trace rollback.jsonl Reconcile.tla
+check conform -json -config Reconcile.cfg -trace rollback.jsonl Reconcile.tla
 ```
 
 [Recovery](Recovery.tla) starts with two verified replacements for one generation.
@@ -53,10 +72,19 @@ from the original file. The daemon dies after recording the replacement and befo
 
 [Remote](Remote.tla) checks one uncertain submission and a server deadline at
 0, 599 and 600 seconds. The [loopback test](../../crates/sync-daemon/src/service/auth/tests/terminal.rs)
-uses a controlled clock. Neither model establishes progress, power-loss durability or live server behavior.
+uses a controlled clock. Upload inspection exercises the core library with synthetic evidence.
+
+[Reconcile](Reconcile.tla) starts with a claimed replacement. The second trace
+kills the owner after backup, changes a limit and rolls back. It observes the
+journal phase, configuration revision and both copies. `RollbackProgress`
+checks that each attempted rollback advances when the original pair is available
+and the path is clear. It assumes intact private files. No model guarantees
+eventual execution, power-loss durability or live server behavior.
 
 The fixture runs explicit operations on files at the root of a folder pair.
 It stages files on the same volume in the private profile. A replacement leaves
 the old file at `REQUEST.previous`. After an interrupted commit, inspect the
-request and repeat `commit` with the same ID. Keep both copies if verification fails.
+request and repeat `commit` with the same ID. If the plan is stale, run
+`putio-sync --profile DIR operation rollback ACCOUNT REQUEST` to undo an
+interrupted local commit. Keep both copies if verification fails.
 An unclaimed `REQUEST.stage` stays in place after cancellation. Use a fresh ID.

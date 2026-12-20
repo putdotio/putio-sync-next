@@ -2,7 +2,7 @@ use super::operation::{Operation, Outcome};
 use crate::filenames::Directory;
 use crate::planner::Baseline;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -23,11 +23,18 @@ pub enum Boundary {
     Verified,
     Deferred,
     Ambiguous,
+    BeforeBackup,
     Backup,
     Publishing,
+    BeforeInstall,
     Installed,
     Recording,
     Committed,
+    RollingBack,
+    Retracted,
+    BeforeRestore,
+    Restored,
+    RolledBack,
     CleanupPending,
     Cleaned,
     Cancelled,
@@ -67,9 +74,7 @@ pub(super) fn scope(directory: &Directory, identity: &[u8]) -> io::Result<Vec<u8
 fn decode(id: &str, data: &[u8], key: &[u8], ambiguous: bool) -> io::Result<Operation> {
     let op: Operation = serde_json::from_slice(data)?;
     op.validate(id)?;
-    if scope(&op.directory, &op.identity)? != key
-        || ambiguous != matches!(op.outcome, Outcome::Ambiguous(_))
-    {
+    if scope(&op.directory, &op.identity)? != key || ambiguous != op.claimed() {
         return Err(invalid());
     }
     Ok(op)
@@ -77,6 +82,7 @@ fn decode(id: &str, data: &[u8], key: &[u8], ambiguous: bool) -> io::Result<Oper
 
 fn verify_checkpoints(db: &Connection) -> io::Result<()> {
     let mut expected = BTreeMap::new();
+    let mut claims = BTreeSet::new();
     let mut operations = db
         .prepare("SELECT id,data,scope,ambiguous FROM operations ORDER BY updated")
         .map_err(sql)?;
@@ -89,6 +95,14 @@ fn verify_checkpoints(db: &Connection) -> io::Result<()> {
             &key,
             row.get(3).map_err(sql)?,
         )?;
+        if op.claimed()
+            && op
+                .resources()
+                .into_iter()
+                .any(|resource| !claims.insert((key.clone(), resource)))
+        {
+            return Err(invalid());
+        }
         if let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome {
             let (revision, _, names, files) = expected
                 .entry(key)
@@ -183,12 +197,12 @@ impl Journal {
                      CREATE TABLE operations (id TEXT PRIMARY KEY, scope BLOB NOT NULL, data BLOB NOT NULL,
                         ambiguous INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK (reserved >= 0),
                         account TEXT NOT NULL, updated INTEGER NOT NULL) STRICT;
-                     CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1;
+                     CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;
                      CREATE UNIQUE INDEX sequence ON operations(updated);
                      CREATE INDEX recent ON operations(account,updated DESC);
                      CREATE TABLE directories (scope BLOB PRIMARY KEY, revision INTEGER NOT NULL, names BLOB NOT NULL, files BLOB NOT NULL) STRICT;
                      CREATE TABLE deadlines (scope TEXT PRIMARY KEY, seconds INTEGER NOT NULL, nanos INTEGER NOT NULL) STRICT;
-                     PRAGMA user_version=1;"
+                     PRAGMA user_version=2;"
                 ).map_err(sql)?;
                 tx.execute(
                     "INSERT INTO runtime VALUES (?1,?2,0,0)",
@@ -197,7 +211,16 @@ impl Journal {
                 .map_err(sql)?;
                 observe(Boundary::Migrating)?;
             }
-            1 => (),
+            1 => {
+                tx.execute_batch(
+                    "DROP INDEX committing;
+                     CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;
+                     PRAGMA user_version=2;",
+                )
+                .map_err(sql)?;
+                observe(Boundary::Migrating)?;
+            }
+            2 => (),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -367,6 +390,26 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        if op.claimed() {
+            let resources = op.resources();
+            let mut claims = tx
+                .prepare("SELECT id,data FROM operations WHERE scope=?1 AND ambiguous=1 AND id<>?2")
+                .map_err(sql)?;
+            let mut rows = claims.query(params![key, op.id]).map_err(sql)?;
+            while let Some(row) = rows.next().map_err(sql)? {
+                let id: String = row.get(0).map_err(sql)?;
+                let pending = decode(&id, &row.get::<_, Vec<u8>>(1).map_err(sql)?, &key, true)?;
+                if pending
+                    .resources()
+                    .iter()
+                    .any(|resource| resources.contains(resource))
+                {
+                    return Err(io::Error::other(format!(
+                        "File already reserved. Inspect request {id} before retrying."
+                    )));
+                }
+            }
+        }
         if let Some(mut baseline) = commit {
             if baseline.directory != op.directory || baseline.revision != op.baseline {
                 return Err(invalid());
@@ -405,7 +448,7 @@ impl Journal {
                     op.id,
                     key,
                     data,
-                    matches!(op.outcome, Outcome::Ambiguous(_)),
+                    op.claimed(),
                     op.reserved(),
                     op.directory.account.to_string()
                 ],

@@ -1,5 +1,7 @@
 #![cfg(all(feature = "fixture", any(target_os = "macos", target_os = "linux")))]
 
+#[path = "recovery/reconcile.rs"]
+mod reconcile;
 #[path = "recovery/trace.rs"]
 mod trace;
 
@@ -930,24 +932,19 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
     drop(owner);
     let source = || -> io::Result<Source> {
         let files = sync_testkit::replica(&case.root)?;
-        let catalog = Catalog::new(
-            7,
-            [
-                Entry {
-                    id: FileId::new(1),
-                    parent: FileId::ROOT,
-                    name: "Films".into(),
-                    directory: true,
-                },
-                Entry {
-                    id: FileId::new(2),
-                    parent: FileId::new(1),
-                    name: MOVIE.into(),
-                    directory: false,
-                },
-            ],
-        )?
-        .with_complete_trees(&[FileId::new(1)])?;
+        let entries = std::iter::once(Entry {
+            id: FileId::new(1),
+            parent: FileId::ROOT,
+            name: "Films".into(),
+            directory: true,
+        })
+        .chain(files.iter().map(|(id, name, _)| Entry {
+            id: FileId::new(*id),
+            parent: FileId::new(1),
+            name: name.clone(),
+            directory: false,
+        }));
+        let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(1)])?;
         Source::new(
             catalog,
             files.into_iter().map(|(id, _, v)| (id, v)).collect(),
@@ -957,7 +954,8 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
     let client = Client::new(&server.address, server.token.clone())?;
     let update = |request| -> io::Result<RemoteDecision> {
         let mut profile = Profile::open(&case.root)?;
-        let decision = profile.remote_update(&source()?, 2, "films", 2, request)?;
+        let decision =
+            profile.remote_update(&source()?, profile.current()?.0, "films", 2, request)?;
         if let RemoteDecision::SubmitOnce(file) = decision {
             let data = fs::read(&local)?;
             assert_eq!(file.identity, local.metadata()?.ino());
@@ -976,22 +974,38 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
         Ok(decision)
     };
     assert!(matches!(update(SECOND)?, RemoteDecision::SubmitOnce(_)));
+    fs::write(case.local.join("notes.txt"), b"user")?;
     let restart = case.start()?;
     assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
     assert!(case.call(commit(SECOND)).is_err());
     assert!(case.call(op(SECOND, Step::Cancel)).is_err());
+    assert!(case.call(op(SECOND, Step::Rollback)).is_err());
     drop(restart);
     assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
-    assert!(update(THIRD).is_err());
-    case.files(&[(2, MOVIE, b"bad")])?;
+    let error = update(THIRD).unwrap_err().to_string();
+    assert!(
+        error.contains(SECOND) && error.contains("Inspect"),
+        "{error}"
+    );
+    let restart = case.start()?;
+    case.call(Command::SetLimit {
+        revision: 2,
+        kib: 200,
+    })?;
+    reconcile::other(&case)?;
+    drop(restart);
+    case.files(&[(2, MOVIE, b"bad"), (3, "other", b"x")])?;
     assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
     let record = server.finish()?;
     assert_eq!(record.requests, [CREATE, APPEND]);
     assert_eq!(record.uploaded, b"new");
-    case.files(&[(2, MOVIE, &record.uploaded)])?;
+    assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
+    case.files(&[(2, MOVIE, &record.uploaded), (3, "other", b"x")])?;
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
-    case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
+    assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
+    fs::remove_file(case.local.join("notes.txt"))?;
+    case.checkpoint(3, &[(2, MOVIE, MOVIE), (3, "other", "other")])?;
     let last = case.start()?;
     assert!(case.plan()?.is_empty());
     assert_eq!(fs::read(&local)?, b"new");
@@ -1003,12 +1017,12 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
     let mut limited = Profile::open(&case.root)?;
     assert!(
         limited
-            .remote_update(&source()?, 2, "films", 2, THIRD)
+            .remote_update(&source()?, 3, "films", 2, FOURTH)
             .unwrap_err()
             .to_string()
             .contains("Rate limited")
     );
-    assert!(limited.operation(7, THIRD).is_err());
+    assert!(limited.operation(7, FOURTH).is_err());
     Ok(())
 }
 
@@ -1111,10 +1125,10 @@ fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()>
     assert!(case.call(commit(FIRST)).is_err());
     assert_eq!(fs::read(&target)?, b"occupant");
     fs::rename(&target, case.root.join("first-arrival"))?;
-    case.hold("Publishing")?;
+    case.hold("BeforeInstall")?;
     thread::scope(|scope| -> io::Result<()> {
         let commit = scope.spawn(|| case.call(commit(FIRST)));
-        case.paused("Publishing")?;
+        case.paused("BeforeInstall")?;
         fs::write(&target, b"last-instant arrival")?;
         case.release()?;
         assert!(

@@ -75,6 +75,7 @@ pub enum Step {
     Commit,
     Retry,
     Cancel,
+    Rollback,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -84,6 +85,8 @@ pub enum Outcome {
     Staged,
     Verified,
     Ambiguous,
+    RollingBack,
+    RolledBack,
     Committed,
     Recovered,
     Cancelled,

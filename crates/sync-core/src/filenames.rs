@@ -199,7 +199,7 @@ impl NameMap {
     }
 }
 
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     name.trim_end_matches(['.', ' '])
         .nfd()
         .default_case_fold()

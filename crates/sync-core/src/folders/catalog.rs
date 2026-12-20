@@ -98,6 +98,14 @@ impl Catalog {
         self.verified.get(&id).copied()
     }
 
+    pub(crate) fn matches_file(&self, id: u64, parent: u64, name: &str) -> bool {
+        self.entries.get(&id).is_some_and(|node| {
+            !node.directory
+                && node.ancestors.last() == Some(&parent)
+                && node.path.file_name().is_some_and(|leaf| leaf == name)
+        })
+    }
+
     /// Call only after every page and descendant of each root has been verified.
     pub fn with_complete_trees(mut self, roots: &[FileId]) -> io::Result<Self> {
         for root in roots {

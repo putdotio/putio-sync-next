@@ -161,6 +161,12 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
                 .contains("Rate limited")
         );
     }
+    let stopped = call(&path, Command::Stop)?;
+    assert!(stopped.stopped);
+    assert!(call(&path, Command::Start).is_err());
+    let failed = call(&path, Command::Snapshot)?;
+    assert!(failed.stopped, "a failed start cleared the durable stop");
+    assert_eq!(failed.cursor, stopped.cursor);
     let other = tempfile::tempdir()?;
     let other_path = configured(&other.path().canonicalize()?, &[])?;
     let fresh = Server::new([ok(VALIDATE, USER)]);
@@ -179,11 +185,47 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
     ]);
     let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_900_000_600)?;
     restarted.wait_for_ipc(&path)?;
+    assert!(settled(&path)?.stopped);
+    call(&path, Command::Start)?;
     let valid = settled(&path)?;
     assert_eq!(valid.account, Some(7));
     assert!(valid.warning.is_none() && valid.folders.unwrap().pairs[0].unavailable.is_none());
     drop(restarted);
     api.done();
+    Ok(())
+}
+
+#[test]
+fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Result<()> {
+    use sync_client::{Command, call};
+    for reset in [1_900_086_400_u64, 1_900_000_600_000] {
+        let dir = tempfile::tempdir()?;
+        let path = configured(&dir.path().canonicalize()?, &[])?;
+        let api = Server::new([Reply {
+            route: VALIDATE.into(),
+            raw: format!(
+                "HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nX-RateLimit-Reset: {reset}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        }]);
+        let daemon = start_headless(&path, &api)?;
+        drop(daemon);
+        api.done();
+        let silent = Server::new([]);
+        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_600)?;
+        waiting.wait_for_ipc(&path)?;
+        let warning = settled(&path)?.warning.unwrap();
+        assert!(warning.contains(&reset.to_string()), "{warning}");
+        assert!(warning.contains("clock"), "{warning}");
+        assert!(call(&path, Command::Folders).is_err());
+        drop(waiting);
+        silent.done();
+        let api = Server::new([ok(VALIDATE, USER)]);
+        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), reset)?;
+        restarted.wait_for_ipc(&path)?;
+        assert_eq!(settled(&path)?.account, Some(7));
+        drop(restarted);
+        api.done();
+    }
     Ok(())
 }
 

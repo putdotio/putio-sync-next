@@ -102,6 +102,10 @@ impl Owner {
         if profile.runtime()?.1 {
             return Ok(());
         }
+        self.verify_folders(profile).await
+    }
+
+    async fn verify_folders(&mut self, profile: &mut Profile) -> io::Result<()> {
         self.validate_pending().await?;
         let Some(account) = self.account() else {
             return Ok(());
@@ -168,11 +172,12 @@ impl Owner {
     ) -> io::Result<Snapshot> {
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
-            profile.stop(stopped)?;
             profile.discard_previews();
-            if !stopped && self.auth.is_some() {
-                self.resume(profile).await?;
+            if !stopped && let Some(auth) = &self.auth {
+                auth.ready()?;
+                self.verify_folders(profile).await?;
             }
+            profile.stop(stopped)?;
         } else if profile.runtime()?.1
             && !matches!(
                 command,
@@ -282,12 +287,24 @@ impl Owner {
             let result = self.scan(account, &roots, scope).await;
             self.install(profile, result)?;
         }
+        let status = matches!(command, Command::Snapshot | Command::Stop);
         let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {
                 Some(warning) => format!("{warning}\n{reason}"),
                 None => reason.clone(),
             });
+        }
+        if status
+            && let Some(auth) = &self.auth
+            && let Err(error) = auth.ready()
+        {
+            let message = error.to_string();
+            let warning = snapshot.warning.get_or_insert_with(|| message.clone());
+            if !warning.contains(&message) {
+                warning.push('\n');
+                warning.push_str(&message);
+            }
         }
         snapshot.link = link;
         snapshot.account = self.account();
