@@ -75,6 +75,15 @@ fn ok(route: &str, body: &str) -> Reply {
     reply(route, 200, body)
 }
 
+fn limited(route: &str, status: u16) -> Reply {
+    Reply {
+        route: route.into(),
+        raw: format!(
+            "HTTP/1.1 {status} Busy\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    }
+}
+
 struct Server {
     transport: Https,
     certificate: Vec<u8>,
@@ -148,6 +157,15 @@ impl Server {
                 stream.read_exact(&mut body).unwrap();
                 if expected.route.starts_with("POST ") {
                     assert!(body == b"cursor=more");
+                }
+                if expected.raw.is_empty() {
+                    stream
+                        .get_ref()
+                        .sock
+                        .set_read_timeout(Some(Duration::from_secs(15)))
+                        .unwrap();
+                    let _ = stream.read(&mut [0]);
+                    continue;
                 }
                 let _ = stream.get_mut().write_all(expected.raw.as_bytes());
             }
@@ -451,6 +469,72 @@ fn reject_missing_ancestors_partial_lists_and_revocation_between_pages() {
             if !active {
                 assert!(auth.catalog(7, &[], Scope::Status).await.is_err());
             }
+            api.done();
+        }
+    });
+}
+
+#[test]
+fn ambiguous_poll_failures_end_the_ticket_and_respect_retry_after() {
+    run(async {
+        for failure in [
+            limited(CHECK, 429),
+            limited(CHECK, 503),
+            Reply {
+                route: CHECK.into(),
+                raw: "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n".into(),
+            },
+        ] {
+            let delayed = failure.raw.contains("Retry-After");
+            let api = Server::new([ok(START, CODE), failure, ok(START, CODE)]);
+            let vault = Memory::default();
+            let mut auth = api.auth(&vault);
+            let now = Instant::now();
+            let ticket = auth.begin(now).await.unwrap().ticket;
+            for n in 1..=4 {
+                assert!(auth.poll(&ticket, now + POLL * n).await.is_err());
+            }
+            assert!(auth.account().is_none() && vault.saved.borrow().is_none());
+            if delayed {
+                api.transport.advance(Duration::from_secs(599));
+                assert!(auth.begin(now + POLL * 5).await.is_err());
+                api.transport.advance(Duration::from_secs(1));
+            }
+            assert_ne!(auth.begin(now + POLL * 6).await.unwrap().ticket, ticket);
+            api.done();
+        }
+    });
+}
+
+#[test]
+fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
+    run(async {
+        let regular = |id, route| {
+            ok(
+                route,
+                &json!({"status":"OK","file":file(id,0,"regular",false)}).to_string(),
+            )
+        };
+        for (scope, responses) in [
+            (Scope::Status, vec![films(9), regular(9, "GET /v2/files/9")]),
+            (
+                Scope::Status,
+                vec![films(9), reply("GET /v2/files/9", 404, "")],
+            ),
+            (Scope::Review { existing: vec![] }, vec![regular(1, FILMS)]),
+            (Scope::Browse(FileId::new(1)), vec![regular(1, FILMS)]),
+            (
+                Scope::Browse(FileId::ROOT),
+                vec![reply(FILMS, 404, ""), root()],
+            ),
+        ] {
+            let api = Server::new(
+                [ok(VALIDATE, USER), ok(VALIDATE, USER)]
+                    .into_iter()
+                    .chain(responses),
+            );
+            let mut auth = headless(&api).await;
+            assert!(auth.catalog(7, &[FileId::new(1)], scope).await.is_err());
             api.done();
         }
     });

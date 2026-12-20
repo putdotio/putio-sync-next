@@ -28,7 +28,7 @@ pub fn run() -> io::Result<()> {
             std::process::exit(0);
         });
     }
-    let mut profile = Profile::open(root)?;
+    let profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
     let catalog = {
         sync_testkit::connect_fixture(root)?;
@@ -39,7 +39,7 @@ pub fn run() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let owner = runtime.block_on(auth::Owner::open(root, &mut profile, headless, catalog))?;
+    let owner = runtime.block_on(auth::Owner::open(root, headless, catalog))?;
     serve(root, profile, owner, runtime)
 }
 
@@ -57,6 +57,21 @@ fn serve(
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(socket)?;
+    if let Some(account) = owner.account() {
+        let mut pending = handle(&mut profile, root, None, Command::Snapshot)?;
+        pending.account = Some(account);
+        pending.warning = Some("Verifying remote folders.".into());
+        listener.set_nonblocking(true)?;
+        let cancelled = runtime.block_on(verify_startup(
+            listener.try_clone()?,
+            pending,
+            owner.resume(&mut profile),
+        ))?;
+        listener.set_nonblocking(false)?;
+        if cancelled {
+            runtime.block_on(owner.dispatch(&mut profile, root, Command::Logout))?;
+        }
+    }
     #[cfg(all(feature = "fixture", drop_persistence))]
     let mut volatile = None;
     for stream in listener.incoming() {
@@ -86,6 +101,57 @@ fn serve(
         }
     }
     Ok(())
+}
+
+async fn verify_startup(
+    listener: UnixListener,
+    pending: Snapshot,
+    scan: impl Future<Output = io::Result<()>>,
+) -> io::Result<bool> {
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let mut scan = std::pin::pin!(scan);
+    loop {
+        let incoming = poll_fn(|cx| {
+            if let Poll::Ready(result) = scan.as_mut().poll(cx) {
+                if let Err(error) = result {
+                    eprintln!("Folders paused: {error}");
+                }
+                return Poll::Ready(None);
+            }
+            listener.poll_accept(cx).map(Some)
+        })
+        .await;
+        let Some(stream) = incoming else {
+            return Ok(false);
+        };
+        let stream = stream?.0.into_std()?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut cancel = false;
+        let result = respond(stream, |command| match command {
+            Command::Snapshot => Ok(pending.clone()),
+            Command::Logout => {
+                cancel = true;
+                Ok(Snapshot {
+                    account: None,
+                    warning: None,
+                    ..pending.clone()
+                })
+            }
+            _ => Err("Verifying remote folders. Try again shortly.".into()),
+        });
+        if let Err(error) = result {
+            eprintln!("Service connection closed: {}", error.kind());
+        }
+        if cancel {
+            return Ok(true);
+        }
+    }
 }
 
 fn handle(

@@ -14,7 +14,7 @@ getrandom = "0.4"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 putio-sdk = { path = "../putio-sdk" }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 rcgen = "0.14"

@@ -8,7 +8,7 @@ mod tests;
 
 pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
-use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
+use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session, Transport};
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -67,6 +67,14 @@ fn changed() -> io::Error {
     io::Error::other("Account or credential changed. Sign in again.")
 }
 
+fn revoked(error: &putio_sdk::Error) -> bool {
+    error.kind == ErrorKind::Auth
+        || matches!(
+            error.code,
+            Some(ApiCode::InvalidToken | ApiCode::InvalidScope)
+        )
+}
+
 fn remote(error: putio_sdk::Error) -> io::Error {
     match error.kind {
         ErrorKind::Auth => io::Error::other("Credential refused. Sign in again."),
@@ -111,12 +119,6 @@ impl Auth {
         Ok(Self::new(Https::new()?, Some(Box::new(vault))))
     }
 
-    pub(super) async fn headless(input: impl Read) -> io::Result<Self> {
-        let mut auth = Self::new(Https::new()?, None);
-        auth.authenticate(read_token(input)?, None).await?;
-        Ok(auth)
-    }
-
     pub(super) fn account(&self) -> Option<u64> {
         match &self.state {
             State::Active(session) => Some(session.user_id),
@@ -150,7 +152,9 @@ impl Auth {
     }
 
     fn ready(&self) -> io::Result<()> {
-        if self.retry.is_some_and(|at| at > SystemTime::now()) {
+        if self.retry.is_some_and(|at| at > self.transport.now())
+            || self.client.rate_limit().is_some()
+        {
             return Err(io::Error::other("Rate limited. Wait before trying again."));
         }
         Ok(())
@@ -207,7 +211,7 @@ impl Auth {
             self.reset();
             return Err(expired());
         }
-        if now < pending.next {
+        if now < pending.next || self.client.rate_limit().is_some() {
             return Ok(());
         }
         pending.next = now + POLL;
@@ -218,6 +222,15 @@ impl Auth {
         self.reset();
         match result {
             Ok(Some(token)) => self.authenticate(token, None).await,
+            Err(error)
+                if error.kind == ErrorKind::Transport
+                    || matches!(error.status, Some(500..=599)) =>
+            {
+                Err(io::Error::other(format!(
+                    "Could not confirm the link: {} Request a fresh link.",
+                    remote(error)
+                )))
+            }
             Err(error) if error.status != Some(404) => Err(remote(error)),
             _ => Err(expired()),
         }
@@ -238,7 +251,7 @@ impl Auth {
         let credential = AccessToken::new(token.expose().to_owned()).map_err(remote)?;
         let mut client = Client::new(self.transport.clone(), Some(credential));
         let result = client.validate().await;
-        self.retry = client.rate_limit().map(|r| r.retry_at);
+        self.retry = self.retry.max(client.rate_limit().map(|r| r.retry_at));
         let session = result.map_err(remote)?;
         if let Some(expected) = expected {
             if expected != session {
@@ -267,12 +280,8 @@ impl Auth {
     }
 
     fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
-        if error.kind == ErrorKind::Auth
-            || matches!(
-                error.code,
-                Some(ApiCode::InvalidToken | ApiCode::InvalidScope)
-            )
-        {
+        self.retry = self.retry.max(error.rate_limit.map(|limit| limit.retry_at));
+        if revoked(&error) {
             self.reset();
         }
         remote(error)

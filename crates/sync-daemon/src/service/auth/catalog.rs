@@ -25,6 +25,7 @@ fn too_large() -> io::Error {
 #[derive(Default)]
 struct Tree {
     positions: HashMap<FileId, usize>,
+    unavailable: HashSet<FileId>,
     entries: Vec<File>,
     paths: HashMap<FileId, usize>,
     bytes: usize,
@@ -32,6 +33,9 @@ struct Tree {
 
 impl Tree {
     fn insert(&mut self, file: File) -> io::Result<()> {
+        if self.unavailable.contains(&file.id) {
+            return Err(incomplete());
+        }
         let parent = file.parent.ok_or_else(incomplete)?;
         if let Some(&index) = self.positions.get(&file.id) {
             let known = &self.entries[index];
@@ -68,13 +72,23 @@ impl Auth {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
-            if !seen.insert(id) || seen.len() > 64 {
+            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > 64 {
                 return Err(incomplete());
             }
+            let optional_root = !required && chain.is_empty();
             let file = match self.client.file(id).await {
                 Ok(file) if file.folder => file,
+                Ok(_) if optional_root => {
+                    tree.unavailable.insert(id);
+                    return Ok(());
+                }
                 Ok(_) => return Err(incomplete()),
-                Err(error) if !required && error.status == Some(404) => return Ok(()),
+                Err(error)
+                    if optional_root && error.status == Some(404) && !super::revoked(&error) =>
+                {
+                    tree.unavailable.insert(id);
+                    return Ok(());
+                }
                 Err(error) => return Err(self.failure(error)),
             };
             id = file.parent.ok_or_else(incomplete)?;
@@ -96,6 +110,7 @@ impl Auth {
         if active != account {
             return Err(super::changed());
         }
+        self.ready()?;
         tokio::time::timeout(Duration::from_secs(30), self.scan(roots, scope))
             .await
             .map_err(|_| io::Error::other("Folder refresh timed out. Try again."))?

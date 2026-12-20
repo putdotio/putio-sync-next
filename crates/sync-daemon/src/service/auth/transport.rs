@@ -6,7 +6,11 @@ use std::time::Duration;
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Https(Client);
+pub(super) struct Https {
+    client: Client,
+    #[cfg(test)]
+    clock: std::sync::Arc<std::sync::Mutex<std::time::SystemTime>>,
+}
 
 fn failed(error: reqwest::Error) -> io::Error {
     let kind = if error.is_timeout() {
@@ -32,8 +36,17 @@ impl Https {
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .build()
-            .map(Self)
+            .map(|client| Self {
+                client,
+                #[cfg(test)]
+                clock: std::sync::Arc::new(std::sync::Mutex::new(std::time::SystemTime::now())),
+            })
             .map_err(failed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance(&self, duration: Duration) {
+        *self.clock.lock().unwrap() += duration;
     }
 
     #[cfg(test)]
@@ -50,6 +63,11 @@ impl Https {
 }
 
 impl Transport for Https {
+    #[cfg(test)]
+    fn now(&self) -> std::time::SystemTime {
+        *self.clock.lock().unwrap()
+    }
+
     async fn send(&mut self, request: Request) -> io::Result<Response> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
         let url = Url::parse(&request.url).map_err(|_| invalid())?;
@@ -64,7 +82,7 @@ impl Transport for Https {
             "POST" => Method::POST,
             _ => return Err(invalid()),
         };
-        let mut outgoing = self.0.request(method, url);
+        let mut outgoing = self.client.request(method, url);
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
         }
