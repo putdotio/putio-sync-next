@@ -127,6 +127,76 @@ fn edit_to_original_while_confirmation_is_pending() -> io::Result<()> {
 }
 
 #[test]
+fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
+    for rename in [false, true] {
+        for delete in [false, true] {
+            let case = Case::new()?;
+            let owner = case.pair()?;
+            case.commit(FIRST, 2)?;
+            let phase = if rename {
+                case.files(&[(2, "renamed.mp4", b"old")])?;
+                "Ambiguous"
+            } else {
+                case.files(&[(2, MOVIE, b"new")])?;
+                "BeforeBackup"
+            };
+            case.verify(SECOND, 2)?;
+            let original = case.local.join(MOVIE);
+            case.hold(phase)?;
+            thread::scope(|scope| -> io::Result<()> {
+                let reply = scope.spawn(|| case.call(commit(SECOND)));
+                case.paused(phase)?;
+                if delete {
+                    fs::remove_file(&original)?;
+                } else {
+                    let temp = case.local.join(".tmp-save");
+                    fs::write(&temp, b"user edit")?;
+                    fs::rename(temp, &original)?;
+                }
+                case.release()?;
+                assert!(reply.join().unwrap().is_err());
+                Ok(())
+            })?;
+            drop(owner);
+            let next = case.start()?;
+            assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+            assert!(!case.root.join(format!("{SECOND}.previous")).try_exists()?);
+            assert_eq!(
+                case.status(op(SECOND, Step::Rollback))?,
+                Outcome::RolledBack
+            );
+            drop(next);
+            let _again = case.start()?;
+            assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::RolledBack);
+            assert!(!case.local.join("renamed.mp4").try_exists()?);
+            if delete {
+                assert!(!original.try_exists()?);
+            } else {
+                assert_eq!(fs::read(&original)?, b"user edit");
+            }
+            if !rename {
+                assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+            }
+            let db = Connection::open_with_flags(
+                case.root.join("runtime.sqlite"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let reserved: bool = db
+                .query_row(
+                    "SELECT ambiguous FROM operations WHERE id=?1",
+                    [SECOND],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!reserved);
+            case.plan()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rollback_is_durable_at_every_reverse_move() -> io::Result<()> {
     for phase in ["RollingBack", "Retracted", "Restored", "RolledBack"] {
         let case = Case::new()?;

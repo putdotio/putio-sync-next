@@ -28,7 +28,9 @@ impl Operation {
             Change::RemoteUpdate(_) => Err(stale()),
             Change::Rename { from, receipt: old } => {
                 let original = receipt(dir, from)?;
-                if original.is_some_and(|found| found.identity == old.identity) {
+                if original.is_some_and(|found| found.identity == old.identity)
+                    || target.is_none_or(|found| found.identity != old.identity)
+                {
                     Ok(Undo::Finish)
                 } else if original.is_none() && target == Some(*old) {
                     Ok(Undo::Rename)
@@ -48,7 +50,10 @@ impl Operation {
             }
             Change::Replace(old) => {
                 let backup = receipt(scratch, &self.backup())?;
-                if backup.is_none() && target.is_some_and(|found| found.identity == old.identity) {
+                if backup.is_none()
+                    && (target.is_some_and(|found| found.identity == old.identity)
+                        || receipt(scratch, &self.stage())? == Some(file))
+                {
                     Ok(Undo::Finish)
                 } else if backup != Some(*old) {
                     Err(blocked())

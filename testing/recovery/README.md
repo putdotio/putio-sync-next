@@ -39,7 +39,7 @@ check -workers 1 -Xmx256m -config VolatileDeadline.cfg Remote.tla
 
 Require exit `12` for each additional control. In order, expect `PreservesStop`,
 `CanInspect`, `RollbackProgress`, `ScopedRecovery`, `IndependentCommit`,
-`NoClobber` and `FreshPublication`.
+`NoClobber`, `FreshPublication` and `RollbackProgress` after an atomic save.
 
 ```sh
 check -workers 1 -Xmx256m -config EarlyStart.cfg Remote.tla
@@ -49,6 +49,7 @@ check -workers 1 -Xmx256m -config WholeGeneration.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config WideLock.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config Clobber.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config IgnoreRevision.cfg Reconcile.tla
+check -workers 1 -Xmx256m -config RequireOldInode.cfg Reconcile.tla
 ```
 
 All three searches must exit `0` with empty queues. The broken trace checks
@@ -74,7 +75,8 @@ from the original file. The daemon dies after recording the replacement and befo
 0, 599 and 600 seconds. The [loopback test](../../crates/sync-daemon/src/service/auth/tests/terminal.rs)
 uses a controlled clock. Upload inspection exercises the core library with synthetic evidence.
 
-[Reconcile](Reconcile.tla) starts with a claimed replacement. The second trace
+[Reconcile](Reconcile.tla) starts with a claimed replacement. `Edit` distinguishes
+an in-place edit, an atomic save and a deletion before the backup move. The second trace
 kills the owner after backup, changes a limit and rolls back. It observes the
 journal phase, configuration revision and both copies. `RollbackProgress`
 checks that each attempted rollback advances when the original pair is available

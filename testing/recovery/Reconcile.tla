@@ -30,8 +30,8 @@ Pending == phase \in {"Ambiguous", "RollingBack"}
 Allowed == owner /\ gate = "open"
 Current == "limit" \notin changes /\ "source" \notin changes
 
-Edit ==
-    /\ Pending /\ target = "old" /\ target' = "edit"
+Edit(result) ==
+    /\ Pending /\ target = "old" /\ target' = result
     /\ UNCHANGED <<owner, gate, changes, phase, backup, stage, other, error>>
 
 Arrival ==
@@ -76,7 +76,8 @@ Remaining(p, t) ==
 
 Rollback ==
     /\ Allowed /\ Pending
-    /\ LET stranded == Fault = "Stranded" /\ ~Current /\ backup
+    /\ LET stranded == (Fault = "Stranded" /\ ~Current /\ backup)
+                       \/ (Fault = "RequireOldInode" /\ target \in {"saved", "deleted"})
            blocked == target = "arrival" /\ Fault # "Clobber"
            begin == phase = "Ambiguous"
        IN /\ phase' = IF stranded \/ blocked THEN phase
@@ -92,15 +93,16 @@ Rollback ==
     /\ UNCHANGED <<owner, gate, changes, other>>
 
 Next ==
-    \/ Die \/ Launch \/ Edit \/ Arrival \/ MoveAside
+    \/ Die \/ Launch \/ Arrival \/ MoveAside
+    \/ \E result \in {"edit", "saved", "deleted"} : Edit(result)
     \/ \E item \in {"limit", "local", "remote", "source"} : Change(item)
     \/ \E value \in {"open", "paused", "stopped", "wrongRoot"} : SetGate(value)
     \/ Backup \/ Install \/ Record \/ CommitOther \/ Rollback
 
 Copies ==
-    /\ (target \in {"old", "edit"}) = ~backup
+    /\ (target \in {"old", "edit", "saved", "deleted"}) = ~backup
     /\ (target = "new") = ~stage
-    /\ phase = "RolledBack" => (target \in {"old", "edit"} /\ stage)
+    /\ phase = "RolledBack" => (target \in {"old", "edit", "saved", "deleted"} /\ stage)
     /\ phase = "Recovered" => (target = "new" /\ backup)
 NoClobber == error # "overwrite"
 FreshPublication == error # "stale"
