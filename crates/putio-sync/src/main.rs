@@ -1,6 +1,11 @@
-use std::process::ExitCode;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod terminal;
 
-fn main() -> ExitCode {
-    eprintln!("The Sync CLI is not implemented yet.");
-    ExitCode::FAILURE
+fn main() -> std::io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return terminal::run();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(std::io::Error::other(
+        "Local IPC is unavailable on this platform.",
+    ))
 }
