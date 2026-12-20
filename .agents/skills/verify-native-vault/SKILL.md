@@ -18,13 +18,22 @@ macOS denied a locked read without UI and returned [Unavailable](https://github.
 ## Run
 
 Use [everystate 0.4.13](https://github.com/mattzcarey/everystate/releases/tag/v0.4.13) on `PATH`.
-Check `everystate -version` and the release asset digest. From this skill's `model/` directory, run red first:
+Check `everystate -version` and the release asset digest. From this skill's `model/` directory, run each control separately:
 
 ```sh
 everystate -json -config Broken.cfg Vault.tla
+everystate -json -config WrongProfile.cfg Vault.tla
+everystate -json -config SkipReset.cfg Vault.tla
 ```
 
-Require the observed exit 12 and `LogoutRemoved`: `Reset`, `Remove`, `Reply` acknowledged logout with both entries still saved.
+Require exit 12 for each control. Match the observed failure:
+
+| Config | Invariant | First failure |
+| --- | --- | --- |
+| `Broken.cfg` | `LogoutRemoved` | `Reply` acknowledged logout with both entries still saved. |
+| `WrongProfile.cfg` | `Isolation` | `Remove` deleted the other profile's entry. |
+| `SkipReset.cfg` | `Stopped` | `Reset` left the session active. |
+
 Then check [Vault.cfg](model/Vault.cfg):
 
 ```sh

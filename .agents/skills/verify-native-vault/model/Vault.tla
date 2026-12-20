@@ -1,6 +1,6 @@
 ---- MODULE Vault ----
 EXTENDS Naturals
-CONSTANT DeleteEntry
+CONSTANT Fault
 VARIABLES saved, active, phase, locked, target
 vars == <<saved, active, phase, locked, target>>
 Profiles == {"first", "second"}
@@ -12,12 +12,15 @@ Init ==
 
 Reset ==
   /\ phase = "request"
-  /\ active' = FALSE /\ phase' = "remove"
+  /\ active' = IF Fault = "skipReset" THEN active ELSE FALSE
+  /\ phase' = "remove"
   /\ UNCHANGED <<saved, locked, target>>
 
 Remove ==
   /\ phase = "remove"
-  /\ saved' = IF locked \/ ~DeleteEntry THEN saved ELSE saved \ {target}
+  /\ saved' = IF locked \/ Fault = "skipRemoval" THEN saved
+              ELSE IF Fault = "wrongProfile" THEN saved \ (Profiles \ {target})
+              ELSE saved \ {target}
   /\ phase' = IF locked THEN "failed" ELSE "reply"
   /\ UNCHANGED <<active, locked, target>>
 
@@ -38,6 +41,7 @@ ChangeLock ==
 Next == Reset \/ Remove \/ Reply \/ Restart \/ ChangeLock
 Spec == Init /\ [][Next]_vars
 TypeOK ==
+  /\ Fault \in {"none", "skipRemoval", "wrongProfile", "skipReset"}
   /\ saved \subseteq Profiles /\ target \in Profiles
   /\ active \in BOOLEAN /\ locked \in BOOLEAN
   /\ phase \in {"request", "remove", "failed", "reply", "acknowledged"}
