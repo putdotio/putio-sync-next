@@ -7,7 +7,11 @@ publish.workspace = true
 putio-sdk = { path = "../putio-sdk" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+getrandom = "0.4"
+globset = "0.4"
 rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
