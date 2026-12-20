@@ -63,7 +63,11 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
 fn diagnostic(code: Option<i32>, stderr: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(stderr);
     if code == Some(16) && text.contains("Resource busy") {
-        "Resource busy"
+        if text.contains("couldn't eject") {
+            "Resource busy stage=eject"
+        } else {
+            "Resource busy"
+        }
     } else if text.contains("JSON") || text.contains("Invalid object in plist") {
         "invalid JSON conversion"
     } else if text.contains("No value") || text.contains("key path") {
@@ -135,6 +139,13 @@ type Inventory = Vec<(String, Vec<String>)>;
 fn inventory(root: &Path) -> io::Result<Inventory> {
     let info = native(root, "/usr/bin/hdiutil", &["info", "-plist"], &[])?;
     parse_inventory(root, &info)
+}
+
+pub(super) fn other_attached(root: &Path) -> io::Result<bool> {
+    let other = root.join("other.dmg");
+    Ok(inventory(root)?
+        .iter()
+        .any(|(path, _)| Path::new(path) == other))
 }
 
 fn parse_inventory(root: &Path, info: &[u8]) -> io::Result<Inventory> {
@@ -354,6 +365,14 @@ fn changed_missing_or_ambiguous_mapping_never_ejects() -> io::Result<()> {
 }
 
 #[test]
+fn busy_diagnostic_distinguishes_eject_without_exposing_the_device() {
+    let eject = b"hdiutil: couldn't eject \"disk5\" - Resource busy\n";
+    assert_eq!(diagnostic(Some(16), eject), "Resource busy stage=eject");
+    assert_eq!(diagnostic(Some(16), b"Resource busy"), "Resource busy");
+    assert_eq!(diagnostic(Some(1), eject), "command failed");
+}
+
+#[test]
 fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -379,9 +398,6 @@ fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
         assert_eq!(error.raw_os_error(), Some(code));
         detach_owned(root, "other", inventory, |_| panic!("repeated detach"))?;
     }
-    let busy = b"hdiutil: couldn't eject \"disk5\" - Resource busy\n";
-    assert_eq!(diagnostic(Some(16), busy), "Resource busy");
-    assert_eq!(diagnostic(Some(1), busy), "command failed");
     assert_eq!(diagnostic(Some(16), b"private detail"), "command failed");
     assert_eq!(
         diagnostic(
