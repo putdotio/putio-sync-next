@@ -31,7 +31,7 @@ pub fn probe_ipc() -> io::Result<()> {
 }
 
 fn supports_ipc(dir: &Path) -> io::Result<bool> {
-    Ok(Command::new(env::current_exe()?)
+    Ok(crate::scratch::reexec()?
         .env_clear()
         .current_dir(dir)
         .arg("__probe_ipc")

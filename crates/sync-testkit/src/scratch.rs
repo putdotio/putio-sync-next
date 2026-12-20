@@ -8,12 +8,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{fs, thread};
 
 pub const BUILD_SECONDS: u64 = 300;
 pub const RUN_SECONDS: u64 = 60;
 pub const DISK_MIB: u64 = 2048;
 pub const WORKERS: usize = 2;
+
+pub fn reexec() -> io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    let program = Path::new("/proc/self/exe");
+    #[cfg(target_os = "macos")]
+    let program = std::env::current_exe()?;
+    Ok(Command::new(program))
+}
 
 pub(crate) fn stop_group(child: &mut Child) -> io::Result<()> {
     // SAFETY: the unreaped direct child reserves its PID and leads this private group.
@@ -59,7 +67,7 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn open() -> io::Result<Self> {
-        let mut guardian = Command::new(env::current_exe()?)
+        let mut guardian = reexec()?
             .arg("__scratch")
             .process_group(0)
             .stdin(Stdio::piped())

@@ -7,7 +7,7 @@ mod local {
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::{
-        env, fs, thread,
+        fs, thread,
         time::{Duration, Instant},
     };
     use sync_testkit::{
@@ -49,7 +49,7 @@ mod local {
     fn interrupt_build(dir: &Path) -> io::Result<()> {
         let scope = dir.join("interruption");
         fs::create_dir(&scope)?;
-        let mut child = Command::new(env::current_exe()?)
+        let mut child = sync_testkit::scratch::reexec()?
             .args(["scenario", "shared-state"])
             .env("TMPDIR", &scope)
             .env("CARGO_BUILD_JOBS", "1")
