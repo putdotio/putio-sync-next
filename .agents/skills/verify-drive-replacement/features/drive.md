@@ -18,6 +18,7 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    Removing only the device guard must fail with `Music plan crossed a nested volume`.
 6. Require both controls to exit 101 with `oracle=passed`. The overwrite control must report `no-clobber: replacement bytes changed`.
    Require `APFS recovery=complete loopback_validations=6` and exit 0 for the candidate.
+   Require `APFS holder-control open=detected closed=released` for the harness's own file.
    Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
 
 Retain the hosted logs. A missing control, busy volume, unmatched revision or absent cleanup evidence blocks the claim.

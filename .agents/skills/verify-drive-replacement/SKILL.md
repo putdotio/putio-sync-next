@@ -8,12 +8,12 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `a1cc293ac81b0de25f1989b7e06094e1a401fabc`
+synced-at: `283a3569ba313b87fbf070fb8cedffe967702d12`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50665976892):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50667959531):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 The nested volume blocked planning without writes. Rescanning succeeded after detach.
-All three cases released the profile, detached the images and removed scratch.
+The probe detected its open file and confirmed release. All three cases released the profile, detached the images and removed scratch.
 
 ## Run
 
@@ -54,7 +54,7 @@ Never attach images on a developer machine.
 
 [Drive.tla](model/Drive.tla) starts with one saved original, a matching inode and copied marker.
 `Swap` changes the path. `Open` captures the handle used by [Root::inspect](../../../crates/sync-core/src/folders/local.rs).
-`CheckIdentity` compares its volume UUID. `CheckMarker` assumes both markers match.
+`CheckIdentity` compares the saved identity, including the volume UUID. `CheckMarker` assumes both markers match.
 `InspectAgain` follows the three inspections in [Settings::poll](../../../crates/sync-core/src/folders/plan.rs).
 `Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
 The invariant covers accepted handles. A later path change still requires validation before a write.
@@ -65,7 +65,10 @@ Installed and live checks require a disposable machine, approved test account an
 
 Keep the base branch's check. Report the first wrong transition, error, revision and affected files.
 Preserve logs. Never retry a busy detach or force an eject to get green.
-The [earlier busy detach](https://github.com/putdotio/putio-sync-next/actions/runs/50660920027/job/156323263484) has no confirmed cause.
+The [recurring busy detach](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7892602496) has no confirmed cause.
+Record `profile_released`, `visible_holders`, the native failure stage, mount and image state when available.
+The [probe](../../../crates/sync-daemon/tests/apfs/busy.rs) can miss other users' processes, event-only handles and short-lived holders.
+An empty set cannot rule them out. A released profile lock says nothing about other processes.
 
 ## Upkeep
 
