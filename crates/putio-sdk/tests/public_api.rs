@@ -311,7 +311,51 @@ fn cancelled_append_can_be_reconciled_without_resending() {
                 .is_pending()
         );
     }
-    assert_eq!(ready(client.upload_offset(&upload)).unwrap(), 2);
+    assert_eq!(
+        ready(client.upload_offset(&upload)).unwrap(),
+        UploadState::ResumeAt(2)
+    );
+}
+
+#[test]
+fn lost_final_reply_cannot_authorize_another_write() {
+    for status in [200, 404, 410] {
+        let net = Network::default();
+        let mut client = net.client();
+        let upload = Upload::restore(LOCATION, 2).unwrap();
+        net.0
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(Err(io::ErrorKind::UnexpectedEof.into()));
+        assert_eq!(
+            ready(client.append(&upload, 0, vec![1, 2]))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Transport
+        );
+        net.reply(
+            status,
+            &[
+                ("Tus-Resumable", "1.0.0"),
+                ("Upload-Offset", "2"),
+                ("Upload-Length", "2"),
+            ],
+            "",
+        );
+        let result = ready(client.upload_offset(&upload));
+        if status == 200 {
+            assert_eq!(result.unwrap(), UploadState::ReceiptUnknown);
+        } else {
+            assert_eq!(result.unwrap_err().code, Some(ApiCode::UploadMissing));
+        }
+        assert_eq!(
+            ready(client.append(&upload, 2, vec![])).unwrap_err().kind,
+            ErrorKind::Validation
+        );
+        let methods: Vec<_> = net.take().into_iter().map(|r| r.method).collect();
+        assert_eq!(methods, ["PATCH", "HEAD"]);
+    }
 }
 
 #[test]
@@ -377,7 +421,10 @@ fn tus_reconciles_offsets_and_returns_the_remote_receipt() {
         &[tus, ("Upload-Offset", "1"), ("Upload-Length", "3")],
         "",
     );
-    assert_eq!(ready(client.upload_offset(&upload)).unwrap(), 1);
+    assert_eq!(
+        ready(client.upload_offset(&upload)).unwrap(),
+        UploadState::ResumeAt(1)
+    );
     net.reply(
         204,
         &[
@@ -457,7 +504,7 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
     net.reply(404, &[tus], "upload expired");
     assert_eq!(
         ready(client.upload_offset(&upload)).unwrap_err().code,
-        Some(ApiCode::UploadExpired)
+        Some(ApiCode::UploadMissing)
     );
     net.reply(204, &[tus], "");
     ready(client.terminate(&upload)).unwrap();
@@ -465,7 +512,7 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
 }
 use putio_sdk::{
     AccessToken, ApiCode, Append, Cause, Client, ErrorKind, Request, Response, TransferStatus,
-    Transport, Upload,
+    Transport, Upload, UploadState,
 };
 use std::collections::VecDeque;
 use std::error::Error as _;

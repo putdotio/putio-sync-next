@@ -21,7 +21,10 @@ Strip authorization before following a media redirect.
 
 Treat listing errors as incomplete scans. Never infer deletions from a failed listing.
 After a rate limit, wait until `RateLimit::retry_at` before retrying a safe read.
-If an upload reply is lost, reconcile the offset before sending more bytes.
+If an upload reply is lost, call `upload_offset`. Only `ResumeAt` permits sending more bytes.
+The server returns the receipt on the final PATCH and can then remove the session.
+For `ReceiptUnknown` or `UploadMissing`, check remote identity against the saved operation.
+Keep the operation unresolved if identity is uncertain. Never replay a final write to recover a receipt.
 Keep upload locations, raw requests, responses and underlying error details private.
 
 ## Development

@@ -38,8 +38,8 @@ pub enum ApiCode {
     FileNotReady,
     /// The TUS server rejected a stale offset.
     OffsetMismatch,
-    /// The upload session is missing or expired.
-    UploadExpired,
+    /// The session may have expired or already completed.
+    UploadMissing,
     /// An unrecognized error.
     Other,
 }

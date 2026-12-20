@@ -190,7 +190,7 @@ impl<T: Transport> Client<T> {
             Some("FILE_LOST") => ApiCode::FileLost,
             Some("FILE_NOT_READY") => ApiCode::FileNotReady,
             _ if tus && status == 409 => ApiCode::OffsetMismatch,
-            _ if tus && matches!(status, 404 | 410) => ApiCode::UploadExpired,
+            _ if tus && matches!(status, 404 | 410) => ApiCode::UploadMissing,
             _ => ApiCode::Other,
         };
         Err(Error {

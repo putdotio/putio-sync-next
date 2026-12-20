@@ -34,6 +34,15 @@ impl Upload {
     }
 }
 
+/// Result of probing an interrupted upload.
+#[derive(Debug, Eq, PartialEq)]
+pub enum UploadState {
+    /// The server still needs bytes starting at this offset.
+    ResumeAt(u64),
+    /// The server has all bytes. Reconcile remote identity before doing anything else.
+    ReceiptUnknown,
+}
+
 /// Acknowledgment of an upload chunk.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Append {
@@ -101,16 +110,17 @@ impl<T: Transport> Client<T> {
         Upload::restore(location, length).map_err(|_| Error::contract())
     }
 
-    /// Reconcile an interrupted upload with the server before appending again.
-    pub async fn upload_offset(&mut self, upload: &Upload) -> Result<u64> {
+    /// Probe an interrupted upload. A full offset or missing session cannot prove completion.
+    pub async fn upload_offset(&mut self, upload: &Upload) -> Result<UploadState> {
         let response = self.tus(request("HEAD", &upload.url), 200).await?;
         if response.number("Upload-Length") != Some(upload.length) {
             return Err(Error::contract());
         }
-        response
-            .number("Upload-Offset")
-            .filter(|n| *n <= upload.length)
-            .ok_or_else(Error::contract)
+        match response.number("Upload-Offset") {
+            Some(n) if n < upload.length => Ok(UploadState::ResumeAt(n)),
+            Some(n) if n == upload.length => Ok(UploadState::ReceiptUnknown),
+            _ => Err(Error::contract()),
+        }
     }
 
     /// Send one chunk once. A lost acknowledgment requires an offset query.
