@@ -42,14 +42,46 @@ pub enum Boundary {
 
 struct Database {
     connection: Mutex<Connection>,
-    _owner: File,
+    ownership: Ownership,
+}
+
+struct Ownership {
+    owner: File,
     directory: File,
+}
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        let _ = self.directory.unlock();
+        let _ = self.owner.unlock();
+    }
 }
 
 pub(super) struct Journal(Arc<Database>);
 
 #[derive(Clone)]
 pub struct Deadlines(Arc<Database>);
+
+#[test]
+fn inherited_descriptors_do_not_extend_database_ownership() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("config.toml"),
+        "download_limit_kib = 100\n",
+    )?;
+    let profile = super::Profile::open(root.path())?;
+    let deadlines = profile.deadlines();
+    let owner = deadlines.0.ownership.owner.try_clone()?;
+    let directory = deadlines.0.ownership.directory.try_clone()?;
+    drop(profile);
+    assert!(super::Profile::open(root.path()).is_err());
+    drop(deadlines);
+    let next = super::Profile::open(root.path())?;
+    drop((owner, directory));
+    assert!(super::Profile::open(root.path()).is_err());
+    drop(next);
+    Ok(())
+}
 
 impl Database {
     fn lock(&self) -> io::Result<MutexGuard<'_, Connection>> {
@@ -246,13 +278,12 @@ impl Journal {
         }
         Ok(Self(Arc::new(Database {
             connection: Mutex::new(db),
-            _owner: owner,
-            directory,
+            ownership: Ownership { owner, directory },
         })))
     }
 
     pub(super) fn scratch(&self, root: &Path) -> io::Result<File> {
-        let directory = &self.0.directory;
+        let directory = &self.0.ownership.directory;
         if crate::folders::directory_key(&File::open(root)?)?
             != crate::folders::directory_key(directory)?
         {
