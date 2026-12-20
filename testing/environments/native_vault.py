@@ -29,16 +29,25 @@ def keychain(root: Path, env: dict[str, str]):
         )
         check_output(result.stdout + result.stderr)
         if result.returncode:
-            raise RuntimeError(f"security {command} failed ({result.returncode})")
+            if (command == "default-keychain" and args == ("-d", "user")
+                    and result.returncode == 1 and not result.stdout
+                    and result.stderr.strip().endswith(b"A default keychain could not be found.")):
+                print("No default keychain in scratch home")
+                return []
+            operation = "set" if "-s" in args else "run"
+            raise RuntimeError(f"Cannot {operation} security {command} ({result.returncode})")
         return shlex.split(result.stdout.decode())
 
     def settings():
         return (security("default-keychain", "-d", "user"),
                 security("list-keychains", "-d", "user"))
 
+    for directory in ("Keychains", "Preferences"):
+        (root / "Library" / directory).mkdir(parents=True, mode=0o700)
     default, search = settings()
-    if len(default) != 1 or default[0] not in search:
+    if len(default) > 1 or (default and default[0] not in search):
         raise RuntimeError("Cannot restore runner keychain preferences")
+    print("Captured runner keychain preferences")
     path = str(root / "isolated.keychain-db")
     try:
         security("create-keychain", "-p", UNLOCK, path)
@@ -55,6 +64,7 @@ def keychain(root: Path, env: dict[str, str]):
             security("delete-keychain", path)
         if settings() != (default, search) or Path(path).exists():
             raise RuntimeError("Keychain cleanup failed")
+        print("Restored runner keychain preferences")
 
 
 @contextmanager
