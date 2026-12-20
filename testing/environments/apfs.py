@@ -2,33 +2,70 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def plist(*args: str | Path) -> dict:
     return plistlib.loads(subprocess.check_output(args, timeout=30))
 
 
-def attached(root: Path) -> list[str]:
-    devices = []
-    for image in plist("hdiutil", "info", "-plist")["images"]:
-        if image.get("image-path") in (str(root / "original.dmg"), str(root / "other.dmg")):
-            devices.append(image["system-entities"][0]["dev-entry"])
-    return devices
+def attached(root: Path) -> dict[str, str]:
+    images = plist("hdiutil", "info", "-plist")["images"]
+    owned = {}
+    for image in images:
+        path = image.get("image-path")
+        if path not in (str(root / "original.dmg"), str(root / "other.dmg")):
+            continue
+        device = image["system-entities"][0]["dev-entry"]
+        if path in owned or not re.fullmatch(r"/dev/disk[0-9]+", device):
+            raise RuntimeError("Unexpected APFS image mapping")
+        if any(
+            entity.get("dev-entry") == device
+            for other in images if other is not image
+            for entity in other.get("system-entities", [])
+        ):
+            raise RuntimeError("Ambiguous APFS device ownership")
+        owned[path] = device
+    return owned
+
+
+def detach_image(root: Path, image: str, device: str) -> None:
+    delays = (0.25, 0.75)
+    for attempt in range(len(delays) + 1):
+        if attached(root).get(image) != device:
+            raise RuntimeError("APFS image to device mapping changed before detach")
+        try:
+            result = subprocess.run(
+                ["hdiutil", "detach", device], check=True, timeout=30,
+                stdout=sys.stderr, stderr=subprocess.PIPE, text=True,
+            )
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            return
+        except subprocess.CalledProcessError as error:
+            message = (error.stderr or "").strip()
+            print(message, file=sys.stderr)
+            busy = error.returncode == errno.EBUSY and message.endswith(" - Resource busy")
+            if not busy or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def detach(root: Path) -> None:
-    for device in attached(root):
-        subprocess.run(["hdiutil", "detach", device], stdout=sys.stderr, check=True, timeout=30)
+    for image, device in attached(root).items():
+        detach_image(root, image, device)
     if attached(root):
         raise RuntimeError("APFS image still attached")
     for mount in (root / "drive", root / "parked", root / "Music/nested"):

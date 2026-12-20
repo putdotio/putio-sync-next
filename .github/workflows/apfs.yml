@@ -21,6 +21,7 @@ on:
       - crates/sync-testkit/src/api.rs
       - crates/sync-testkit/src/lib.rs
       - testing/environments/apfs.py
+      - testing/environments/test_apfs.py
   push:
     branches: [main]
     paths: *inputs
@@ -38,6 +39,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Check detach retries and ownership with simulated devices
+        run: python3 -I -B -m unittest discover -s testing/environments -p test_apfs.py -v
       - name: Install pinned Rust and fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
