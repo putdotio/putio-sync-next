@@ -1,0 +1,49 @@
+name: Windows filenames
+
+on:
+  pull_request:
+    paths: &inputs
+      - .github/workflows/filenames.yml
+      - .cargo/config.toml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/sync-core/Cargo.toml
+      - crates/sync-core/src/lib.rs
+      - crates/sync-core/src/filenames*
+      - crates/sync-core/src/filenames/**
+      - crates/sync-core/tests/filenames.rs
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  ntfs:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and fetch locked dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          rustup toolchain install --no-self-update
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Run the filename corpus and overwrite control offline on NTFS
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'filenames')
+          $env:TMP = $env:TEMP = $scratch.FullName
+          $probe = [IO.Path]::GetTempFileName()
+          $fs = (Get-Volume -FilePath $probe).FileSystem
+          if ($fs -ne 'NTFS') { throw "Expected NTFS for $probe, found '$fs'" }
+          Write-Host "Filename scratch: $($scratch.FullName) ($fs)"
+          cargo test --frozen -p sync-core --test filenames
