@@ -213,14 +213,19 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     )
 }
 
-fn exercise(root: &Path, fixture: &Fixture, trace: &mut Vec<&str>) -> io::Result<bool> {
+fn exercise(
+    root: &Path,
+    fixture: &Fixture,
+    trace: &mut Vec<&str>,
+    frames: &mut Vec<String>,
+) -> io::Result<bool> {
     fs::write(root.join("config.toml"), INITIAL)?;
     fs::write(root.join("endpoint"), &fixture.address)?;
     fs::write(root.join("credential"), &fixture.token)?;
     let mut daemon = owner(root, FIRST)?;
-    let mut tui = Terminal::start(root)?;
+    let mut tui = Terminal::start(root, frames)?;
     tui.expect(FIRST)?;
-    trace.push(FIRST);
+    trace.push("started at revision 1 in 80x24 PTY");
     println!(
         "{} {} {} {}",
         root.display(),
@@ -244,14 +249,14 @@ fn exercise(root: &Path, fixture: &Fixture, trace: &mut Vec<&str>) -> io::Result
     expect_cli(root, &["set-limit", "250", "1"], SAVED)?;
     trace.push("CLI acknowledged revision 2");
     tui.expect(SAVED)?;
-    trace.push(SAVED);
+    trace.push("observed revision 2 after resize to 100x30");
     daemon.kill()?;
     const DISCONNECTED: &str = "Disconnected. Reconnecting…";
     tui.expect(DISCONNECTED)?;
-    trace.push(DISCONNECTED);
+    trace.push("daemon killed; TUI disconnected");
     let mut daemon = owner(root, SAVED)?;
     tui.expect(SAVED)?;
-    trace.push(SAVED);
+    trace.push("TUI reconnected at revision 2");
     let config = root.join("config.toml");
     require(
         fs::read_to_string(&config)? == INITIAL.replace("100", "250"),
@@ -259,7 +264,7 @@ fn exercise(root: &Path, fixture: &Fixture, trace: &mut Vec<&str>) -> io::Result
     )?;
     edit(root, "333")?;
     tui.expect(MANUAL)?;
-    trace.push(MANUAL);
+    trace.push("observed manual edit");
     edit(root, "false")?;
     tui.expect(&format!("{MANUAL}\r\nSet download_limit_kib"))?;
     let rejected = cli(root, &["set-limit", "555", "3"])?.output()?;
@@ -285,7 +290,7 @@ fn exercise(root: &Path, fixture: &Fixture, trace: &mut Vec<&str>) -> io::Result
         "Racing edit was acknowledged.",
     )?;
     tui.expect(RACE)?;
-    trace.push(RACE);
+    trace.push("preserved racing editor save");
     require(
         !cli(root, &["set-limit", "555", "3"])?
             .output()?
@@ -345,7 +350,8 @@ fn lease(seed: u64) -> io::Result<()> {
     let fixture = Fixture::start(seed)?;
     check_api(&fixture, seed)?;
     let mut trace = Vec::new();
-    let completed = exercise(dir.path(), &fixture, &mut trace);
+    let mut frames = Vec::new();
+    let completed = exercise(dir.path(), &fixture, &mut trace, &mut frames);
     let record = fixture.finish()?;
     let files = manifest(dir.path())?;
     dir.close()?;
@@ -375,7 +381,7 @@ fn lease(seed: u64) -> io::Result<()> {
     };
     println!(
         "{}",
-        json!({"actual":actual,"trace":trace,"requests":requests,"before":{"config.toml":INITIAL},"after":files})
+        json!({"actual":actual,"trace":trace,"pty":frames,"requests":requests,"before":{"config.toml":INITIAL},"after":files})
     );
     completed?;
     require(

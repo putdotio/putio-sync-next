@@ -174,14 +174,15 @@ pub fn cli(root: &Path, args: &[&str]) -> io::Result<Process> {
     )
 }
 
-pub struct Terminal {
+pub struct Terminal<'a> {
     pub child: Process,
     master: File,
     original: Termios,
+    frames: &'a mut Vec<String>,
 }
 
-impl Terminal {
-    pub fn start(root: &Path) -> io::Result<Self> {
+impl<'a> Terminal<'a> {
+    pub fn start(root: &Path, frames: &'a mut Vec<String>) -> io::Result<Self> {
         let size = Winsize {
             ws_row: 24,
             ws_col: 80,
@@ -203,6 +204,7 @@ impl Terminal {
             child,
             master: File::from(pty.master),
             original,
+            frames,
         })
     }
 
@@ -233,7 +235,12 @@ impl Terminal {
             if seen.len() > 8192 {
                 return Err(io::Error::other("PTY output budget exceeded."));
             }
-            Ok(String::from_utf8_lossy(&seen).contains(text))
+            let rendered = String::from_utf8_lossy(&seen);
+            if let Some((_, matched)) = rendered.match_indices(text).next() {
+                self.frames.push(matched.to_owned());
+                return Ok(true);
+            }
+            Ok(false)
         })
     }
 

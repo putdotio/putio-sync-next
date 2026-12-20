@@ -1,17 +1,15 @@
-use crate::scratch::{BUILD_SECONDS, DISK_MIB, Scratch, WORKERS, check_disk};
+use crate::scratch::{BUILD_SECONDS, DISK_MIB, RUN_SECONDS, Scratch, WORKERS};
 use nix::sys::statfs::statfs;
 use serde_json::{Value, json};
+use std::env;
 use std::env::consts::{ARCH, OS};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-use std::{env, thread};
+use std::process::Command;
 
 const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
-const RUN_SECONDS: u64 = 60;
 const MAX_BUNDLE: u64 = 65536;
 
 fn output(command: &mut Command) -> io::Result<String> {
@@ -191,27 +189,7 @@ impl Job {
         let input = self.input(&revision, &hashes);
         let stdout = scratch.path().join("observations");
         let stderr = scratch.path().join("diagnostics");
-        let mut child = Command::new(bin.join("sync-testkit"))
-            .args(["shared-state", &self.seed.to_string()])
-            .env_clear()
-            .env("TMPDIR", scratch.path())
-            .stdin(Stdio::null())
-            .stdout(File::create(&stdout)?)
-            .stderr(File::create(&stderr)?)
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(RUN_SECONDS);
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                child.kill()?;
-                child.wait()?;
-                return Err(io::Error::other("Scenario timeout."));
-            }
-            thread::sleep(Duration::from_millis(25));
-        };
-        check_disk(scratch.path(), DISK_MIB)?;
+        let success = scratch.run(self.seed)?;
         let observations: Vec<Value> =
             serde_json::Deserializer::from_reader(File::open(stdout)?.take(MAX_BUNDLE))
                 .into_iter()
@@ -221,11 +199,11 @@ impl Job {
             .take(8192)
             .read_to_string(&mut diagnostics)?;
         eprint!("{diagnostics}");
-        let lost = !status.success()
+        let lost = !success
             && observations.len() == WORKERS
             && observations.iter().all(|o| o["actual"] == LOST)
             && diagnostics.matches(LOST).count() == WORKERS;
-        let passed = status.success()
+        let passed = success
             && observations.len() == WORKERS
             && observations
                 .iter()
@@ -262,6 +240,7 @@ pub fn save(path: &Path, report: &Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::check_disk;
 
     #[test]
     fn replay_cannot_choose_paths_or_weaken_the_oracle() -> io::Result<()> {

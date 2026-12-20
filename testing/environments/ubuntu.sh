@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+cloud-init status --wait --long >&2 || test "$?" -eq 2
 test "$(uname -m)" = aarch64
+test "$(id -un)" = contributor
 test -z "${SSH_AUTH_SOCK:-}"
 if findmnt -rn -t virtiofs,9p,fuse.sshfs; then exit 1; fi
-cloud-init status --wait >&2
 sudo apt-get -qq update >&2
 sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends build-essential git curl ca-certificates iproute2 >&2
 git get-tar-commit-id < ../source.tar > .archive-revision
