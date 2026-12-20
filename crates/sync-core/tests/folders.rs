@@ -343,6 +343,26 @@ fn competing_confirmations_and_root_replacement_in_every_order() -> io::Result<(
 }
 
 #[test]
+fn first_start_with_a_manual_config_requires_confirmation_before_binding() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let config = disk.config();
+    let path = disk.root.join("config.toml");
+    fs::write(&path, &config)?;
+    let remote = catalog(7)?;
+    let mut profile = disk.open()?;
+    assert!(profile.folders(&remote)?.1.is_empty());
+    assert!(profile.refresh().is_err());
+    assert!(!disk.films.join(MARKER).try_exists()?);
+    let token = profile.preview(&remote, 1, config.clone())?.token.clone();
+    profile.apply(&remote, &token, |_| Ok(()))?;
+    drop(profile);
+    let profile = disk.open()?;
+    assert_eq!(profile.folders(&remote)?.1.len(), 2);
+    assert_eq!(fs::read_to_string(path)?, config);
+    Ok(())
+}
+
+#[test]
 fn invalid_manual_rules_and_manual_relocations_wait_for_a_valid_preview() -> io::Result<()> {
     let disk = Disk::new()?;
     let remote = catalog(7)?;

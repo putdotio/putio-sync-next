@@ -23,6 +23,50 @@ fn require_a_verified_account_and_tree() -> io::Result<()> {
 }
 
 #[test]
+fn manual_preview_matches_the_next_terminal_snapshot() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let profile_path = base.join("profile");
+    let root = profile_path.as_path();
+    let films = base.join("Films");
+    fs::create_dir(root)?;
+    fs::create_dir(&films)?;
+    let initial = "download_limit_kib = 1\n";
+    let file = root.join("config.toml");
+    fs::write(&file, initial)?;
+    let mut profile = Profile::open(root)?;
+    let catalog = folders::fixture()?;
+    let config = format!(
+        "{initial}[folders.7.pairs.films]\nlocal = {films:?}\nremote = 1\nmode = 'download'\n"
+    );
+    fs::write(file, &config)?;
+    let mut preview = handle(
+        &mut profile,
+        root,
+        Some(&catalog),
+        Command::Preview {
+            account: 7,
+            revision: 1,
+            config,
+        },
+    )?;
+    let token = preview
+        .folders
+        .as_mut()
+        .and_then(|v| v.preview.take())
+        .expect("preview")
+        .token;
+    assert_eq!(
+        preview,
+        handle(&mut profile, root, Some(&catalog), Command::Snapshot)?
+    );
+    let saved = handle(&mut profile, root, Some(&catalog), Command::Apply { token })?;
+    assert!(saved.warning.is_none());
+    assert_eq!(saved.revision, 2);
+    Ok(())
+}
+
+#[test]
 fn simultaneous_clients_cannot_commit_overlapping_roots() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;

@@ -160,7 +160,14 @@ impl Profile {
             }
         }
         if profile.revision == 0 {
-            profile.refresh()?;
+            let text = profile.config()?;
+            let (limit, _, accounts) = parse(&text)?;
+            let initial = if accounts.is_empty() {
+                text
+            } else {
+                format!("{LIMIT} = {limit}\n")
+            };
+            profile.commit(initial, Bindings::default())?;
         }
         Ok(profile)
     }
@@ -178,15 +185,11 @@ impl Profile {
             return Err(io::Error::other(CONFLICT));
         }
         let text = self.config()?;
-        if self.revision != 0 && text == self.active {
+        if text == self.active {
             return Ok(());
         }
         let accounts = parse(&text)?.2;
-        let previous = if self.revision == 0 {
-            Accounts::new()
-        } else {
-            parse(&self.active)?.2
-        };
+        let previous = parse(&self.active)?.2;
         if accounts != previous {
             return Err(io::Error::other(
                 "Review folder changes with folders preview before applying.",

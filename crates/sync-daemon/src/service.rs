@@ -106,9 +106,10 @@ fn handle(
         } => {
             let catalog = require()?;
             folders::check_account(catalog, account)?;
+            let warning = profile.refresh().err().map(|err| err.to_string());
             let proposal = profile.preview(catalog, revision, config)?;
             preview = Some(folders::preview(catalog, proposal));
-            None
+            warning
         }
         Command::Apply { token } => {
             profile.apply(require()?, &token, save)?;
