@@ -1,0 +1,58 @@
+name: Native vault
+
+on:
+  pull_request:
+    paths: &inputs
+      - .github/workflows/native-vault.yml
+      - testing/environments/native_vault.py
+      - crates/sync-daemon/src/service/auth/**
+      - crates/sync-daemon/Cargo.toml
+      - crates/putio-sdk/src/auth.rs
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  vault:
+    if: github.repository == 'putdotio/putio-sync-next' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
+      - name: Fetch locked dependencies
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Build the opt-in daemon test offline
+        env:
+          SYNC_BUILD_NATIVE_VAULT: ${{ runner.environment }}
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-daemon --bin sync-daemon --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/vault-build.jsonl"
+      - name: Verify isolation, cold reads and logout
+        env:
+          SYNC_NATIVE_VAULT: isolated
+        run: |
+          env -i PATH="/usr/bin:/bin" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_OS="$RUNNER_OS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            RUNNER_TEMP="$RUNNER_TEMP" SYNC_NATIVE_VAULT="$SYNC_NATIVE_VAULT" \
+            python3 -I testing/environments/native_vault.py
