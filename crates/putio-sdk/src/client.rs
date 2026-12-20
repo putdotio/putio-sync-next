@@ -75,7 +75,8 @@ impl Response {
             .flatten()
     }
 
-    fn rate_limit(&self, now: SystemTime) -> Option<RateLimit> {
+    /// Derive the retry deadline from status and headers, even before reading the body.
+    pub fn rate_limit(&self, now: SystemTime) -> Option<RateLimit> {
         let remaining = self.number("x-ratelimit-remaining");
         let reset = self
             .number("x-ratelimit-reset")

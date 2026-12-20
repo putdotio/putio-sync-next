@@ -110,7 +110,6 @@ async fn verify_startup(
 ) -> io::Result<bool> {
     use std::future::poll_fn;
     use std::task::Poll;
-    use std::time::Duration;
 
     let listener = tokio::net::UnixListener::from_std(listener)?;
     let mut scan = std::pin::pin!(scan);
@@ -130,8 +129,6 @@ async fn verify_startup(
         };
         let stream = stream?.0.into_std()?;
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         let mut cancel = false;
         let result = respond(stream, |command| match command {
             Command::Snapshot => Ok(pending.clone()),

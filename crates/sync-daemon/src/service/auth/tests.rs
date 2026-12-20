@@ -310,6 +310,8 @@ fn redirects_truncation_and_rate_limits_never_replay_a_request() {
             "302 Found\r\nLocation: https://api.put.io/v2/oauth2/validate\r\nContent-Length: 0",
             "200 OK\r\nContent-Length: 99",
             "429 Busy\r\nRetry-After: 600\r\nContent-Length: 0",
+            "429 Busy\r\nRetry-After: 600\r\nContent-Length: 99",
+            "503 Busy\r\nRetry-After: 600\r\nContent-Length: 99999999",
         ] {
             let api = Server::new([Reply {
                 route: START.into(),
@@ -319,8 +321,10 @@ fn redirects_truncation_and_rate_limits_never_replay_a_request() {
             let now = Instant::now();
             assert!(auth.begin(now).await.is_err());
             assert!(auth.begin(now).await.is_err());
-            if headers.starts_with("429") {
-                assert!(auth.begin(now + POLL).await.is_err());
+            if headers.contains("Retry-After") {
+                assert!(
+                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("Rate limited"))
+                );
             }
             api.done();
         }

@@ -180,6 +180,10 @@ fn cold_start_scan_failure_keeps_ipc_and_pauses_folders() -> io::Result<()> {
         reply(FILMS, 503, TOKEN),
         limited(FILMS, 429),
         limited(FILMS, 503),
+        Reply {
+            route: FILMS.into(),
+            raw: "HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nContent-Length: 99\r\nConnection: close\r\n\r\n".into(),
+        },
         ok(FILMS, r#"{"status":"OK","file":{}}"#),
     ] {
         let dir = tempfile::tempdir()?;

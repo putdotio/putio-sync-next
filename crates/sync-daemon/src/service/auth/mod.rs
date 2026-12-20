@@ -8,10 +8,10 @@ mod tests;
 
 pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
-use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session, Transport};
+use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
 use std::io::{self, Read};
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use transport::Https;
 use vault::{Failure, OsVault, Vault};
 
@@ -42,7 +42,6 @@ pub(super) struct Auth {
     client: Client<Https>,
     vault: Option<Box<dyn Vault>>,
     state: State,
-    retry: Option<SystemTime>,
     next_login: Option<Instant>,
 }
 
@@ -109,7 +108,6 @@ impl Auth {
             transport,
             vault,
             state: State::Out,
-            retry: None,
             next_login: None,
         }
     }
@@ -133,7 +131,7 @@ impl Auth {
     }
 
     fn reset(&mut self) {
-        self.retry = self.retry.max(self.client.rate_limit().map(|r| r.retry_at));
+        self.transport.defer(self.client.rate_limit());
         self.client = Client::new(self.transport.clone(), None);
         self.state = State::Out;
     }
@@ -152,9 +150,7 @@ impl Auth {
     }
 
     fn ready(&self) -> io::Result<()> {
-        if self.retry.is_some_and(|at| at > self.transport.now())
-            || self.client.rate_limit().is_some()
-        {
+        if self.transport.limited() || self.client.rate_limit().is_some() {
             return Err(io::Error::other("Rate limited. Wait before trying again."));
         }
         Ok(())
@@ -251,7 +247,7 @@ impl Auth {
         let credential = AccessToken::new(token.expose().to_owned()).map_err(remote)?;
         let mut client = Client::new(self.transport.clone(), Some(credential));
         let result = client.validate().await;
-        self.retry = self.retry.max(client.rate_limit().map(|r| r.retry_at));
+        self.transport.defer(client.rate_limit());
         let session = result.map_err(remote)?;
         if let Some(expected) = expected {
             if expected != session {
@@ -280,7 +276,6 @@ impl Auth {
     }
 
     fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
-        self.retry = self.retry.max(error.rate_limit.map(|limit| limit.retry_at));
         if revoked(&error) {
             self.reset();
         }

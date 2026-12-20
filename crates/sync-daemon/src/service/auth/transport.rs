@@ -1,15 +1,17 @@
-use putio_sdk::{Request, Response, Transport};
+use putio_sdk::{RateLimit, Request, Response, Transport};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use std::io;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(super) struct Https {
     client: Client,
+    retry: Arc<Mutex<Option<SystemTime>>>,
     #[cfg(test)]
-    clock: std::sync::Arc<std::sync::Mutex<std::time::SystemTime>>,
+    clock: Arc<Mutex<SystemTime>>,
 }
 
 fn failed(error: reqwest::Error) -> io::Error {
@@ -38,10 +40,25 @@ impl Https {
             .build()
             .map(|client| Self {
                 client,
+                retry: Arc::default(),
                 #[cfg(test)]
-                clock: std::sync::Arc::new(std::sync::Mutex::new(std::time::SystemTime::now())),
+                clock: Arc::new(Mutex::new(SystemTime::now())),
             })
             .map_err(failed)
+    }
+
+    pub(super) fn defer(&self, limit: Option<RateLimit>) {
+        if let Some(limit) = limit {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            *retry = (*retry).max(Some(limit.retry_at));
+        }
+    }
+
+    pub(super) fn limited(&self) -> bool {
+        self.retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at > self.now())
     }
 
     #[cfg(test)]
@@ -64,7 +81,7 @@ impl Https {
 
 impl Transport for Https {
     #[cfg(test)]
-    fn now(&self) -> std::time::SystemTime {
+    fn now(&self) -> SystemTime {
         *self.clock.lock().unwrap()
     }
 
@@ -87,29 +104,37 @@ impl Transport for Https {
             outgoing = outgoing.header(name, value);
         }
         let mut reply = outgoing.body(request.body).send().await.map_err(failed)?;
-        if reply.content_length().is_some_and(|n| n > MAX_BODY as u64) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let status = reply.status().as_u16();
+        let mut invalid_header = false;
         let headers = reply
             .headers()
             .iter()
             .map(|(name, value)| {
-                let value = value.to_str().map_err(|_| invalid())?;
-                Ok((name.to_string(), value.into()))
+                let value = value.to_str().unwrap_or_else(|_| {
+                    invalid_header = true;
+                    ""
+                });
+                (name.to_string(), value.into())
             })
-            .collect::<io::Result<_>>()?;
-        let mut body = Vec::new();
-        while let Some(chunk) = reply.chunk().await.map_err(failed)? {
-            if chunk.len() > MAX_BODY - body.len() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Response {
+            .collect();
+        let mut response = Response {
             status,
             headers,
-            body,
-        })
+            body: Vec::new(),
+        };
+        self.defer(response.rate_limit(self.now()));
+        if invalid_header {
+            return Err(invalid());
+        }
+        if reply.content_length().is_some_and(|n| n > MAX_BODY as u64) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        while let Some(chunk) = reply.chunk().await.map_err(failed)? {
+            if chunk.len() > MAX_BODY - response.body.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            response.body.extend_from_slice(&chunk);
+        }
+        Ok(response)
     }
 }
