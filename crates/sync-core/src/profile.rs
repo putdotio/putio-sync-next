@@ -64,6 +64,13 @@ pub struct Profile {
     revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePhase {
+    Staged,
+    Checked,
+    Exchanged,
+}
+
 impl Profile {
     pub fn open(root: &Path) -> io::Result<Self> {
         let lock = OpenOptions::new()
@@ -150,7 +157,7 @@ impl Profile {
         &mut self,
         revision: u64,
         kib: u32,
-        staged: impl FnOnce() -> io::Result<()>,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         self.refresh()?;
         if revision != self.revision {
@@ -158,6 +165,9 @@ impl Profile {
         }
         let mut next = self.active.clone();
         next.replace_range(parse(&self.active)?.1, &kib.to_string());
+        if next == self.active {
+            return Ok(());
+        }
         parse(&next)?;
         if next.len() > MAX_CONFIG as usize {
             return Err(io::Error::other("Reduce config.toml to 64 KiB."));
@@ -165,13 +175,15 @@ impl Profile {
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");
         write_new(&pending, &next)?;
-        staged()?;
+        observe(SavePhase::Staged)?;
         if self.config()? != self.active {
             fs::remove_file(pending)?;
             return Err(io::Error::other(STALE));
         }
+        observe(SavePhase::Checked)?;
         renameat_with(CWD, &pending, CWD, &path, RenameFlags::EXCHANGE)?;
         File::open(&self.root)?.sync_all()?;
+        observe(SavePhase::Exchanged)?;
         if read(&pending, MAX_CONFIG)? != self.active {
             return Err(io::Error::other(CONFLICT));
         }
@@ -179,6 +191,72 @@ impl Profile {
         self.refresh()?;
         if self.active != next {
             return Err(io::Error::other(STALE));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SavePhase::{Checked, Exchanged, Staged};
+    use super::*;
+
+    #[test]
+    fn editor_and_process_exit_at_each_save_boundary() -> io::Result<()> {
+        let points = [Some(Staged), Some(Checked), Some(Exchanged), None];
+        for edit in points {
+            for crash in points {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("config.toml");
+                let pending = dir.path().join("config.pending");
+                let original = "download_limit_kib = 1\n";
+                let manual = "download_limit_kib = 2\n";
+                let proposed = "download_limit_kib = 3\n";
+                fs::write(&path, original)?;
+                let mut profile = Profile::open(dir.path())?;
+                let mut edited = false;
+                let mut exchanged = false;
+                let result = profile.set_limit(1, 3, |phase| {
+                    exchanged |= phase == Exchanged;
+                    if edit == Some(phase) {
+                        let replacement = dir.path().join("editor");
+                        fs::write(&replacement, manual)?;
+                        fs::rename(replacement, &path)?;
+                        edited = true;
+                    }
+                    if crash == Some(phase) {
+                        return Err(io::Error::other("process exit"));
+                    }
+                    Ok(())
+                });
+                drop(profile);
+                assert_eq!(
+                    result.is_ok(),
+                    edit.is_none() && crash.is_none(),
+                    "{edit:?} {crash:?}"
+                );
+                let recovered = Profile::open(dir.path());
+                let current = fs::read_to_string(&path)?;
+                if edited && edit == Some(Checked) && exchanged {
+                    assert!(recovered.is_err());
+                    assert_eq!(current, proposed);
+                    assert_eq!(fs::read_to_string(&pending)?, manual);
+                } else if edited {
+                    assert_eq!(current, manual);
+                    if let Ok(mut profile) = recovered {
+                        profile.refresh()?;
+                        assert_eq!(profile.current()?, (2, 2));
+                    } else {
+                        assert_eq!(fs::read_to_string(&pending)?, proposed);
+                    }
+                } else {
+                    let mut profile = recovered?;
+                    profile.refresh()?;
+                    assert_eq!(current, if exchanged { proposed } else { original });
+                    assert_eq!(profile.current()?, if exchanged { (2, 3) } else { (1, 1) });
+                    assert!(!pending.try_exists()?);
+                }
+            }
         }
         Ok(())
     }

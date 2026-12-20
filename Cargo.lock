@@ -259,6 +259,7 @@ version = "0.0.0"
 dependencies = [
  "putio-sdk",
  "rustix",
+ "tempfile",
  "toml_edit",
 ]
 
@@ -363,6 +364,9 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.0.0"
+dependencies = [
+ "sync-testkit",
+]
 
 [[package]]
 name = "zmij"

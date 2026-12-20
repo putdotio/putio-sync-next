@@ -90,6 +90,16 @@ fn run(args: &[&str]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if args == ["__scratch"] {
+        return match sync_testkit::scratch::serve(scenario::build) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let json = args.iter().any(|arg| arg == "--json");
     let report = |check: &str, status: &str, message: &str| {
         if json {

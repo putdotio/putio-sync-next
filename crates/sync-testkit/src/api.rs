@@ -166,19 +166,23 @@ impl Api {
                     .is_some_and(|code| body == code.as_bytes()) =>
             {
                 self.grant = None;
-                Response::data(json!({"token_type":"Bearer","access_token":self.token}))
+                Response::data(json!({"access_token":self.token}))
             }
-            TOKEN => Response::new(400, "", br#"{"error":"invalid_grant"}"#),
-            VALIDATE => Response::data(json!({"user_id":7})),
-            ROOT => Response::data(json!({"files":[dir]})),
-            FOLDER => Response::data(json!({"file":dir})),
-            LIST => Response::data(json!({"files":[{
+            TOKEN => Response::new(400, "", br#"{"error":"invalid_request"}"#),
+            VALIDATE => Response::data(
+                json!({"result":true,"token_id":1,"token_scope":"default","user_id":7}),
+            ),
+            ROOT => {
+                Response::data(json!({"status":"OK","parent":null,"cursor":null,"files":[dir]}))
+            }
+            FOLDER => Response::data(json!({"status":"OK","file":dir})),
+            LIST => Response::data(json!({"status":"OK","parent":dir,"cursor":null,"files":[{
                 "id":2,"parent_id":1,"name":NAME,"size":self.bytes.len(),
                 "crc32":format!("{:08x}",crc32fast::hash(&self.bytes))
             }]})),
-            TRANSFERS => {
-                Response::data(json!({"transfers":[{"id":3,"file_id":2,"status":"COMPLETED"}]}))
-            }
+            TRANSFERS => Response::data(
+                json!({"status":"OK","transfers":[{"id":3,"file_id":2,"status":"COMPLETED"}]}),
+            ),
             RANGE => {
                 let size = self.bytes.len();
                 let start = value("Range").and_then(|s| {

@@ -1,69 +1,31 @@
-use crate::cargo;
 use std::io;
-use std::path::Path;
-use std::process::{Command, ExitCode};
-use std::{env, fs};
+use std::process::ExitCode;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod local {
+    use super::{Run, io};
+    use crate::cargo;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::{
+        env, fs, thread,
+        time::{Duration, Instant},
+    };
+    use sync_testkit::scratch::Scratch;
 
-const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
+    const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
 
-fn build(dir: &Path, args: &[&str]) -> io::Result<()> {
-    if !cargo(args).arg("--target-dir").arg(dir).status()?.success() {
-        return Err(io::Error::other("Fixture build failed."));
-    }
-    Ok(())
-}
-
-fn replay(dir: &Path, name: &str, seed: u64, drop_writes: bool) -> io::Result<bool> {
-    if drop_writes {
-        let status = cargo(&[
-            "rustc",
-            "--frozen",
-            "-p",
-            "sync-daemon",
-            "--features",
-            "fixture",
-        ])
-        .arg("--target-dir")
-        .arg(dir)
-        .args(["--", "--cfg", "drop_persistence"])
-        .status()?;
-        if !status.success() {
-            return Err(io::Error::other("Control build failed."));
-        }
-    }
-    let output = Command::new(dir.join("debug/sync-testkit"))
-        .arg(name)
-        .arg(seed.to_string())
-        .output()?;
-    if output.status.success() {
-        eprint!("{}", String::from_utf8_lossy(&output.stdout));
-        return Ok(true);
-    }
-    let error = String::from_utf8_lossy(&output.stderr);
-    if drop_writes && error.matches(LOST).count() == 2 {
-        eprintln!("Failing control: {LOST} in both runs.");
-        return Ok(false);
-    }
-    eprint!("{error}");
-    Err(io::Error::other("Scenario failed."))
-}
-
-enum Run {
-    Verify,
-    Scenario,
-    Control,
-}
-
-fn execute(name: &str, seed: u64, mode: Run) -> io::Result<bool> {
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
-        return Err(io::Error::other("Local scenarios need Linux or macOS."));
-    }
-    let dir = env::temp_dir().join(format!("sync-fixture-build-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let result = (|| {
-        build(
-            &dir,
-            &[
+    pub fn build(dir: &Path, control: bool) -> io::Result<Command> {
+        let mut command = if control {
+            cargo(&[
+                "rustc",
+                "--frozen",
+                "-p",
+                "sync-daemon",
+                "--features",
+                "fixture",
+            ])
+        } else {
+            cargo(&[
                 "build",
                 "--frozen",
                 "-p",
@@ -74,19 +36,109 @@ fn execute(name: &str, seed: u64, mode: Run) -> io::Result<bool> {
                 "sync-daemon",
                 "--features",
                 "sync-daemon/fixture",
-            ],
-        )?;
+            ])
+        };
+        command.arg("--target-dir").arg(dir).env("TMPDIR", dir);
+        if control {
+            command.args(["--", "--cfg", "drop_persistence"]);
+        }
+        Ok(command)
+    }
+
+    fn replay(scratch: &mut Scratch, name: &str, seed: u64, drop_writes: bool) -> io::Result<bool> {
+        scratch.build(drop_writes)?;
+        let output = Command::new(scratch.path().join("debug/sync-testkit"))
+            .arg(name)
+            .arg(seed.to_string())
+            .output()?;
+        if output.status.success() {
+            eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            return Ok(true);
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        if drop_writes && error.matches(LOST).count() == 2 {
+            eprintln!("Failing control: {LOST} in both runs.");
+            return Ok(false);
+        }
+        eprint!("{error}");
+        Err(io::Error::other("Scenario failed."))
+    }
+
+    fn interrupt_build(dir: &Path) -> io::Result<()> {
+        let scope = dir.join("interruption");
+        fs::create_dir(&scope)?;
+        let mut child = Command::new(env::current_exe()?)
+            .args(["scenario", "shared-state"])
+            .env("TMPDIR", &scope)
+            .env("CARGO_BUILD_JOBS", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = loop {
+            if child.try_wait()?.is_some() {
+                return Err(io::Error::other("Build probe exited early."));
+            }
+            if fs::read_dir(&scope)?
+                .flatten()
+                .any(|e| e.path().join("debug/build").is_dir())
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        child.kill()?;
+        child.wait()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_dir(&scope)?.next().is_some() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("Interrupted build left scratch files."));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !started {
+            return Err(io::Error::other("Build probe did not start."));
+        }
+        fs::remove_dir(scope)
+    }
+
+    pub(super) fn execute(name: &str, seed: u64, mode: Run) -> io::Result<bool> {
+        sync_testkit::api::reject_ambient_auth()?;
+        let mut scratch = Scratch::open()?;
+        if matches!(mode, Run::Verify) {
+            interrupt_build(scratch.path())?;
+        }
         if !matches!(mode, Run::Control) {
-            replay(&dir, name, seed, false)?;
+            replay(&mut scratch, name, seed, false)?;
+        } else {
+            scratch.build(false)?;
         }
-        match mode {
-            Run::Scenario => Ok(true),
-            Run::Control => replay(&dir, name, seed, true),
-            Run::Verify => Ok(!replay(&dir, name, seed, true)?),
-        }
-    })();
-    fs::remove_dir_all(&dir)?;
-    result
+        let passed = match mode {
+            Run::Scenario => true,
+            Run::Control => replay(&mut scratch, name, seed, true)?,
+            Run::Verify => !replay(&mut scratch, name, seed, true)?,
+        };
+        scratch.close()?;
+        Ok(passed)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use local::build;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use local::execute;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn execute(_: &str, _: u64, _: Run) -> io::Result<bool> {
+    Err(io::Error::other("Local scenarios need Linux or macOS."))
+}
+
+enum Run {
+    Verify,
+    Scenario,
+    Control,
 }
 
 pub fn verify() -> bool {

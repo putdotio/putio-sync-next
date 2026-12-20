@@ -1,20 +1,16 @@
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::pty::{Winsize, openpty};
-use std::fs::{File, Permissions};
+use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, thread};
-use tempfile::{Builder, TempDir};
+use sync_testkit::scratch::Scratch;
 
-pub fn home() -> io::Result<TempDir> {
-    Builder::new()
-        .prefix("sync-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
+pub fn home() -> io::Result<Scratch> {
+    Scratch::open()
 }
 
 pub fn binary(name: &str) -> io::Result<PathBuf> {

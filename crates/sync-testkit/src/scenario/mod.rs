@@ -39,7 +39,11 @@ fn check_api(fixture: &Fixture, seed: u64) -> io::Result<()> {
     let listing = client.request(LIST, "", &[])?.json()?;
     let file = &listing["files"][0];
     require(
-        file["name"] == NAME && file["size"] == 8,
+        listing["status"] == "OK"
+            && listing["parent"]["id"] == 1
+            && listing["cursor"] == serde_json::Value::Null
+            && file["name"] == NAME
+            && file["size"] == 8,
         "Wrong fixture listing.",
     )?;
     let bytes = seed.to_be_bytes();
@@ -80,15 +84,21 @@ fn check_api(fixture: &Fixture, seed: u64) -> io::Result<()> {
             && append(3, &bytes[3..])?.status == 204,
         "TUS resume failed.",
     )?;
+    let transfers = client.request(TRANSFERS, "", &[])?.json()?;
     require(
-        client.request(TRANSFERS, "", &[])?.json()?["transfers"][0]["file_id"] == 2,
+        transfers["status"] == "OK" && transfers["transfers"][0]["file_id"] == 2,
         "Wrong transfer.",
     )?;
     Ok(())
 }
 
 fn owner(root: &Path, expected: &str) -> io::Result<Process> {
-    let mut owner = Process::spawn(isolated(root, &binary("sync-daemon")?).arg("."))?;
+    let mut owner = Process::spawn(
+        isolated(root, &binary("sync-daemon")?)
+            .arg(".")
+            .env("FIXTURE_SUPERVISED", "1")
+            .stdin(Stdio::piped()),
+    )?;
     wait("daemon startup", || {
         require(
             owner.0.try_wait()?.is_none(),
@@ -127,12 +137,79 @@ fn edit(root: &Path, value: &str) -> io::Result<()> {
     fs::rename(temp, root.join("config.toml"))
 }
 
-fn held_save(root: &Path, revision: &str) -> io::Result<Process> {
-    fs::write(root.join("hold"), [])?;
-    let client = cli(root, &["set-limit", "999", revision])?;
-    wait("save reached fsync", || root.join("staged").try_exists())?;
-    fs::remove_file(root.join("staged"))?;
+fn held_save(root: &Path, revision: &str, limit: &str, phase: &str) -> io::Result<Process> {
+    fs::write(root.join("hold"), phase)?;
+    let client = cli(root, &["set-limit", limit, revision])?;
+    let paused = root.join("paused");
+    wait(phase, || {
+        Ok(paused.try_exists()? && fs::read_to_string(&paused)? == phase)
+    })?;
+    fs::remove_file(paused)?;
     Ok(client)
+}
+
+fn crash_mid_save(root: &Path, daemon: &mut Process, phase: &str) -> io::Result<()> {
+    let interrupted = held_save(root, "4", "999", phase)?;
+    daemon.kill()?;
+    require(
+        !interrupted.output()?.status.success(),
+        "Interrupted save acknowledged.",
+    )?;
+    fs::remove_file(root.join("hold"))
+}
+
+fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
+    let config = root.join("config.toml");
+    let pending = root.join("config.pending");
+    let db = root.join("sync.db");
+    let old = INITIAL.replace("100", "444");
+    let saved = INITIAL.replace("100", "999");
+    crash_mid_save(root, &mut daemon, "exchanged")?;
+    require(
+        fs::read_to_string(&config)? == saved
+            && fs::read_to_string(&pending)? == old
+            && fs::read_to_string(&db)? == format!("4\n{old}"),
+        "Wrong files at post-exchange crash.",
+    )?;
+    let mut daemon = owner(root, "Revision 5 | Download limit: 999 KiB/s")?;
+    require(
+        !pending.try_exists()? && fs::read_to_string(&db)? == format!("5\n{saved}"),
+        "Exchanged save did not recover.",
+    )?;
+    let client = held_save(root, "5", "777", "checked")?;
+    edit(root, "666")?;
+    fs::remove_file(root.join("hold"))?;
+    let rejected = client.output()?;
+    require(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("Concurrent save"),
+        "Exchange lost the editor save.",
+    )?;
+    let both_versions = || -> io::Result<()> {
+        require(
+            fs::read_to_string(&config)? == INITIAL.replace("100", "777")
+                && fs::read_to_string(&pending)? == INITIAL.replace("100", "666")
+                && fs::read_to_string(&db)? == format!("5\n{saved}"),
+            "Lost a conflicting version.",
+        )
+    };
+    both_versions()?;
+    daemon.kill()?;
+    let reopen = Process::spawn(isolated(root, &binary("sync-daemon")?).arg("."))?.output()?;
+    require(
+        !reopen.status.success()
+            && String::from_utf8_lossy(&reopen.stderr).contains("Concurrent save"),
+        "Restart ignored pending conflict.",
+    )?;
+    both_versions()?;
+    fs::rename(&config, root.join("client-copy.toml"))?;
+    fs::rename(pending, &config)?;
+    let _daemon = owner(root, "Revision 6 | Download limit: 666 KiB/s")?;
+    require(
+        fs::read_to_string(&config)? == INITIAL.replace("100", "666")
+            && fs::read_to_string(root.join("client-copy.toml"))? == INITIAL.replace("100", "777"),
+        "Conflict resolution lost a version.",
+    )
 }
 
 fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
@@ -189,7 +266,7 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
     tui.expect(&format!("{MANUAL}\r\n{warning}"))?;
     edit(root, "333")?;
     tui.expect(MANUAL)?;
-    let stale = held_save(root, "3")?;
+    let stale = held_save(root, "3", "999", "staged")?;
     edit(root, "444")?;
     fs::remove_file(root.join("hold"))?;
     let rejection = stale.output()?;
@@ -206,15 +283,9 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
             .success(),
         "Stale revision accepted.",
     )?;
-    let interrupted = held_save(root, "4")?;
-    daemon.kill()?;
-    require(
-        !interrupted.output()?.status.success(),
-        "Interrupted save acknowledged.",
-    )?;
-    fs::remove_file(root.join("hold"))?;
+    crash_mid_save(root, &mut daemon, "staged")?;
     tui.expect("Disconnected")?;
-    let _daemon = owner(root, RACE)?;
+    let daemon = owner(root, RACE)?;
     tui.expect(RACE)?;
     tui.quit()?;
     expect_cli(root, &["status"], RACE)?;
@@ -225,6 +296,7 @@ fn exercise(root: &Path, fixture: &Fixture) -> io::Result<bool> {
             && !root.join("config.pending").try_exists()?,
         "Incorrect durable state after recovery.",
     )?;
+    exchange_race(root, daemon)?;
     Ok(true)
 }
 
@@ -244,7 +316,7 @@ fn lease(seed: u64) -> io::Result<()> {
         record.requests
             == [
                 TOKEN, TOKEN, LIST, RANGE, RANGE, CREATE, APPEND, APPEND, OFFSET, APPEND,
-                TRANSFERS, VALIDATE, VALIDATE, VALIDATE, VALIDATE,
+                TRANSFERS, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE,
             ],
         "Unexpected API trace.",
     )?;
@@ -263,8 +335,8 @@ fn child(action: &str, seed: u64) -> io::Result<Command> {
     Ok(command)
 }
 
-fn verify_cleanup(seed: u64) -> io::Result<()> {
-    let mut runner = Worker::start(&mut child("runner", seed)?)?;
+fn verify_cleanup(seed: u64, victim: &str) -> io::Result<()> {
+    let mut runner = Worker::start(&mut child(victim, seed)?)?;
     let ready = runner.next()?;
     let fields: Vec<_> = ready.rsplitn(4, ' ').collect();
     let [tui, daemon, endpoint, home] = fields.as_slice() else {
@@ -275,16 +347,18 @@ fn verify_cleanup(seed: u64) -> io::Result<()> {
         "No lease to clean up.",
     )?;
     runner.interrupt()?;
-    require(
-        runner.next()? == "released" && !Path::new(home).try_exists()?,
-        "Orphan home survived.",
-    )?;
+    if victim == "runner" {
+        require(
+            runner.next()? == "released",
+            "Worker did not acknowledge release.",
+        )?;
+    }
+    wait("orphan home", || Ok(!Path::new(home).try_exists()?))?;
     for pid in [tui, daemon] {
         let pid = nix::unistd::Pid::from_raw(pid.parse().map_err(io::Error::other)?);
-        require(
-            nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH),
-            "Orphan process survived.",
-        )?;
+        wait("orphan process", || {
+            Ok(nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH))
+        })?;
     }
     let endpoint = endpoint
         .parse::<std::net::SocketAddrV4>()
@@ -294,9 +368,39 @@ fn verify_cleanup(seed: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn daemon_controls() -> io::Result<()> {
+    let dir = home()?;
+    let root = dir.path();
+    fs::write(root.join("config.toml"), INITIAL)?;
+    fs::write(root.join("credential"), "0".repeat(32))?;
+    fs::write(root.join("deny-network"), [])?;
+    for (endpoint, ambient, expected) in [
+        ("127.0.0.1:1", false, "Fixture tried to dial"),
+        ("127.0.0.1:1", true, "ambient authentication"),
+        ("192.0.2.1:80", false, "Expected a loopback socket address"),
+    ] {
+        fs::write(root.join("endpoint"), endpoint)?;
+        let mut command = isolated(root, &binary("sync-daemon")?);
+        if ambient {
+            command.env("PUTIO_PASSWORD", "synthetic");
+        }
+        let output = Process::spawn(command.arg("."))?.output()?;
+        require(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains(expected)
+                && !root.join("owner.sock").try_exists()?,
+            &format!("Expected daemon refusal: {expected}"),
+        )?;
+    }
+    dir.close()
+}
+
 pub fn run() -> io::Result<()> {
     api::reject_ambient_auth()?;
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["__scratch"] {
+        return sync_testkit::scratch::serve(|_, _| Err(io::Error::other("Profile cannot build.")));
+    }
     let [action, seed] = args.as_slice() else {
         return Err(io::Error::other("Supply a scenario and seed."));
     };
@@ -324,7 +428,9 @@ pub fn run() -> io::Result<()> {
             let a = first.finish()?;
             let b = second.finish()?;
             require(a && b, "Concurrent shared-state replay failed.")?;
-            verify_cleanup(seed)?;
+            daemon_controls()?;
+            verify_cleanup(seed, "runner")?;
+            verify_cleanup(seed, "lease")?;
             let control = Process::spawn(
                 child("lease", seed)?
                     .env("PUTIO_PASSWORD", "synthetic")

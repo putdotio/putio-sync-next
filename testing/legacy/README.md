@@ -16,12 +16,12 @@ git -C ../putio-sync archive "$revision" | tar -x -C target/legacy/src
   cd target/legacy/src
   export HOME="$PWD/../home"
   tools="$(dirname "$(command -v go)"):/usr/bin:/bin"
-  env -i HOME="$HOME" PATH="$tools" GOPROXY=https://proxy.golang.org go mod download
-  env -i HOME="$HOME" PATH="$tools" GOPROXY=off go build -mod=readonly \
+  env -i HOME="$HOME" PATH="$tools" GOTOOLCHAIN=local GOFLAGS=-modcacherw GOPROXY=https://proxy.golang.org go mod download
+  env -i HOME="$HOME" PATH="$tools" GOTOOLCHAIN=local GOFLAGS=-modcacherw GOPROXY=off go build -mod=readonly \
     -overlay ../../../testing/legacy/overlay.json \
     -ldflags "-X main.version=2.1.4 -X main.commit=$revision" \
     -o ../legacy-sync ./cmd/putio-sync
-  env -i HOME="$HOME" PATH="$tools" GOPROXY=off go build -mod=readonly \
+  env -i HOME="$HOME" PATH="$tools" GOTOOLCHAIN=local GOFLAGS=-modcacherw GOPROXY=off go build -mod=readonly \
     -o ../inspect ../../../testing/legacy/inspect/main.go
 )
 cargo xtask scenario legacy --seed 42

@@ -46,3 +46,22 @@ acknowledges revision 2 but returns revision 1 after restart. `verify` requires 
 
 The fixture probes range requests, TUS and transfers directly. The Sync clients only change settings.
 The optional [Go v2.1.4 replay](testing/legacy) needs a separate source archive and Go toolchain.
+
+`verify` also kills the lease process with its daemon and TUI attached, and interrupts a separate fixture build.
+Each run has a private directory and a cleanup process that watches a pipe from the owner.
+Only the fixture daemon watches the lease pipe. Closing a client leaves the daemon running.
+The save tests cover process death before and after file exchange. They cannot establish power-loss durability.
+If an editor replaces the file during the exchange, compare `config.pending` with `config.toml`.
+Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside and restart.
+
+### Fixture substitutions
+
+The [loopback service](crates/sync-testkit/src/api.rs) implements the subset below.
+Use the SDK schemas for full response validation.
+
+| Probe | What the fixture substitutes |
+|---|---|
+| [OAuth](https://github.com/putdotio/putio-sdk-typescript/blob/63723cf3c2119367078b27d83aa98c21fcdfeadf/src/domains/auth.ts) | A single-use synthetic code replaces browser consent. The form omits client credentials and the redirect URI. Validation uses the [Go SDK](https://github.com/putdotio/go-putio/blob/v1.7.0/client.go) bearer header to keep tokens out of URLs. |
+| [Files](https://github.com/putdotio/putio-sdk-typescript/blob/63723cf3c2119367078b27d83aa98c21fcdfeadf/src/domains/files.ts) and [transfers](https://github.com/putdotio/putio-sdk-typescript/blob/63723cf3c2119367078b27d83aa98c21fcdfeadf/src/domains/transfers.ts) | One page with abbreviated file and transfer objects. The Go walker reads the directory and file fields. Media, timestamps and transfer statistics are omitted. |
+| [Range](https://github.com/putdotio/go-putio/blob/v1.7.0/files.go) | `/media/2` serves eight seed bytes with open-ended ranges. It replaces URL discovery, redirects and media authorization with a local bearer check. |
+| [TUS](https://github.com/putdotio/go-putio/blob/v1.7.0/upload.go) | `/tus` and `/tus/1` replace the upload host and `/files/`. The probe requires `Tus-Resumable: 1.0.0`, uses a relative location and fixed lengths, and omits upload metadata and final file ID and CRC headers. |

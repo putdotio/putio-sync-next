@@ -13,6 +13,13 @@ pub fn run() -> io::Result<()> {
     };
     let root = Path::new(directory);
     check_profile(root)?;
+    #[cfg(feature = "fixture")]
+    if env::var_os("FIXTURE_SUPERVISED").is_some() {
+        std::thread::spawn(|| {
+            let _ = std::io::Read::read(&mut io::stdin(), &mut [0]);
+            std::process::exit(0);
+        });
+    }
     let mut profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
     sync_testkit::connect_fixture(root)?;
@@ -54,9 +61,16 @@ fn handle(profile: &mut Profile, _root: &Path, command: Command) -> io::Result<S
     let warning = match command {
         Command::Snapshot => profile.refresh().err().map(|err| err.to_string()),
         Command::SetLimit { revision, kib } => {
-            profile.set_limit(revision, kib, || {
+            profile.set_limit(revision, kib, |_phase| {
                 #[cfg(feature = "fixture")]
-                sync_testkit::save_barrier(_root)?;
+                sync_testkit::save_barrier(
+                    _root,
+                    match _phase {
+                        sync_core::profile::SavePhase::Staged => "staged",
+                        sync_core::profile::SavePhase::Checked => "checked",
+                        sync_core::profile::SavePhase::Exchanged => "exchanged",
+                    },
+                )?;
                 Ok(())
             })?;
             None
