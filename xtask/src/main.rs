@@ -1,6 +1,8 @@
 use std::env;
 use std::process::{Command, ExitCode, Stdio};
 
+mod sdk_package;
+
 fn cargo(args: &[&str]) -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.args(args)
@@ -111,6 +113,14 @@ fn main() -> ExitCode {
         "Run rustup component add clippy.",
     );
     passed &= check(
+        "tar",
+        Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success()),
+        "Install tar with gzip support and add it to PATH.",
+    );
+    passed &= check(
         "dependencies",
         run(&["fetch", "--frozen"]),
         "Run cargo fetch --locked with network access.",
@@ -143,6 +153,11 @@ fn main() -> ExitCode {
             "tests",
             run(&["test", "--frozen", "--workspace"]),
             "Fix workspace test failures.",
+        );
+        passed &= check(
+            "sdk-package",
+            sdk_package::verify(),
+            "Check the SDK archive, standalone dependencies and external public API test.",
         );
     }
     report(

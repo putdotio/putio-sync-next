@@ -1,0 +1,144 @@
+use super::cargo;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::{env, fs, io, process};
+
+pub fn verify() -> bool {
+    match isolated_check() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("SDK package: {error}");
+            false
+        }
+    }
+}
+
+fn isolated_check() -> io::Result<()> {
+    let temp = env::temp_dir().canonicalize()?;
+    if temp.starts_with(env::current_dir()?.canonicalize()?) {
+        return Err(io::Error::other(
+            "Use a temporary directory outside the checkout.",
+        ));
+    }
+    let root = temp.join(format!("putio-sdk-{}", process::id()));
+    fs::create_dir(&root)?;
+    let result = check(&root);
+    let cleanup = fs::remove_dir_all(root);
+    result.and(cleanup)
+}
+
+fn run(command: &mut Command) -> io::Result<()> {
+    let status = command.stdout(io::stderr()).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "{command:?} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn graph(dir: &Path, package: &str, expected: &[&str]) -> io::Result<()> {
+    let output = cargo(&[
+        "tree",
+        "--frozen",
+        "-p",
+        package,
+        "--target",
+        "all",
+        "--all-features",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ])
+    .current_dir(dir)
+    .output()?;
+    let tree = String::from_utf8_lossy(&output.stdout);
+    eprint!("{tree}");
+    let names = tree
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap_or_default());
+    if !output.status.success() || !names.eq(expected.iter().copied()) {
+        return Err(io::Error::other(
+            "Expected a standalone SDK with no dependencies.",
+        ));
+    }
+    Ok(())
+}
+
+fn check(root: &Path) -> io::Result<()> {
+    graph(Path::new("."), "putio-sdk", &["putio-sdk"])?;
+    let target = root.join("build");
+    run(cargo(&[
+        "package",
+        "-p",
+        "putio-sdk",
+        "--locked",
+        "--allow-dirty",
+        "--target-dir",
+    ])
+    .arg(&target))?;
+    let archive = fs::read_dir(target.join("package"))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "crate"))
+        .ok_or_else(|| io::Error::other("Cargo produced no .crate archive."))?;
+    let sdk = root.join("sdk");
+    fs::create_dir(&sdk)?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("--strip-components=1")
+        .current_dir(&sdk))?;
+    graph(&sdk, "putio-sdk", &["putio-sdk"])?;
+
+    let consumer = root.join("consumer");
+    fs::create_dir(&consumer)?;
+    fs::write(
+        consumer.join("Cargo.toml"),
+        r#"[package]
+name = "sdk-consumer"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+putio-sdk = { path = "../sdk" }
+
+[[test]]
+name = "public_api"
+path = "public_api.rs"
+"#,
+    )?;
+    fs::copy(
+        sdk.join("tests/public_api.rs"),
+        consumer.join("public_api.rs"),
+    )?;
+    let test = |target: &str| {
+        let mut command = cargo(&["test", "--frozen", "--test", "public_api"]);
+        command
+            .current_dir(&consumer)
+            .env("CARGO_TARGET_DIR", consumer.join(target))
+            .env("CARGO_TERM_COLOR", "never");
+        command
+    };
+    run(cargo(&["generate-lockfile", "--offline"]).current_dir(&consumer))?;
+    graph(&consumer, "sdk-consumer", &["sdk-consumer", "putio-sdk"])?;
+    run(&mut test("target"))?;
+
+    fs::write(sdk.join("src/lib.rs"), "")?;
+    let broken = test("broken").stderr(Stdio::piped()).output()?;
+    if broken.status.success()
+        || !String::from_utf8_lossy(&broken.stderr)
+            .contains("unresolved import `putio_sdk::FileId`")
+    {
+        eprint!("{}", String::from_utf8_lossy(&broken.stderr));
+        return Err(io::Error::other(
+            "The consumer must detect a missing FileId export.",
+        ));
+    }
+    eprintln!("The external consumer rejected the missing FileId export.");
+    fs::copy(sdk.join("Cargo.toml.orig"), sdk.join("Cargo.toml"))?;
+    graph(&sdk, "putio-sdk", &["putio-sdk"])
+}
