@@ -1,4 +1,4 @@
-use super::{events, images, scenario};
+use super::{busy, events, images, scenario};
 use nix::unistd::geteuid;
 use serde_json::Value;
 use std::fs::File;
@@ -115,6 +115,7 @@ fn nested_control(temp: &Path) -> io::Result<()> {
         .args([
             "test",
             "--frozen",
+            "--quiet",
             "-p",
             "sync-daemon",
             "--features",
@@ -156,7 +157,9 @@ fn exercise(temp: &Path, test: &Path, case: &str) -> io::Result<()> {
     if let Err(error) = &result {
         eprintln!("APFS case={case} failed: {error}");
     }
-    let cleanup = cleanup(&root);
+    let overwrite = case == "overwrite" && result.is_ok();
+    let observation = overwrite.then(|| busy::observe(&root));
+    let cleanup = cleanup(&root, observation);
     match &cleanup {
         Ok(()) => eprintln!(
             "APFS case={case} cleanup=passed images=detached profile=released scratch=removed"
@@ -166,8 +169,12 @@ fn exercise(temp: &Path, test: &Path, case: &str) -> io::Result<()> {
     result.and(cleanup)
 }
 
-fn cleanup(root: &Path) -> io::Result<()> {
-    images::detach(root)?;
+fn cleanup(root: &Path, observation: Option<busy::Observation>) -> io::Result<()> {
+    images::detach(root).inspect_err(|_| {
+        if let Some(observation) = observation {
+            observation.after_failure(root);
+        }
+    })?;
     let lock = root.join("profile/owner.lock");
     if lock.try_exists()? {
         File::open(lock)?.try_lock()?;
