@@ -52,16 +52,27 @@ fn graph(dir: &Path, package: &str, expected: &[&str]) -> io::Result<()> {
         "{p}",
     ])
     .current_dir(dir)
-    .output()?;
+    .output()
+    .map_err(|error| {
+        io::Error::other(format!("Could not run cargo tree for {package}: {error}"))
+    })?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "cargo tree for {package} in {} failed with {}",
+            dir.display(),
+            output.status
+        )));
+    }
     let tree = String::from_utf8_lossy(&output.stdout);
     eprint!("{tree}");
     let names = tree
         .lines()
         .map(|line| line.split_whitespace().next().unwrap_or_default());
-    if !output.status.success() || !names.eq(expected.iter().copied()) {
-        return Err(io::Error::other(
-            "Expected a standalone SDK with no dependencies.",
-        ));
+    if !names.eq(expected.iter().copied()) {
+        return Err(io::Error::other(format!(
+            "Unexpected dependency graph for {package}. Expected only: {}.",
+            expected.join(", ")
+        )));
     }
     Ok(())
 }
@@ -111,10 +122,10 @@ name = "public_api"
 path = "public_api.rs"
 "#,
     )?;
-    fs::copy(
-        sdk.join("tests/public_api.rs"),
-        consumer.join("public_api.rs"),
-    )?;
+    let source = sdk.join("tests/public_api.rs");
+    fs::copy(&source, consumer.join("public_api.rs")).map_err(|error| {
+        io::Error::other(format!("Could not copy {}: {error}", source.display()))
+    })?;
     let test = |target: &str| {
         let mut command = cargo(&["test", "--frozen", "--test", "public_api"]);
         command
