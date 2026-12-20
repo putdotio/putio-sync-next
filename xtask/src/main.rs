@@ -5,6 +5,7 @@ fn cargo(args: &[&str]) -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.args(args)
         .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_BUILD_WARNINGS", "deny")
         .env("RUSTFLAGS", "-Dwarnings")
         .env("RUSTDOCFLAGS", "-Dwarnings")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -136,7 +137,7 @@ fn main() -> ExitCode {
                 "-D",
                 "warnings",
             ]),
-            "Fix compiler and Clippy diagnostics.",
+            "Fix Cargo, compiler and Clippy diagnostics.",
         );
         passed &= check(
             "tests",
@@ -158,7 +159,41 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::cli_only;
+    use super::{cargo, cli_only};
+    use std::{env, fs, io, process};
+
+    #[test]
+    fn cargo_rejects_unused_dependencies() -> io::Result<()> {
+        let root = env::temp_dir().join(format!("xtask-unused-{}", process::id()));
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("dep"))?;
+        let dependency = "[workspace]\n[dependencies]\ndep = { path = 'dep' }\n";
+        for (dir, name, extra) in [
+            (root.clone(), "app", dependency),
+            (root.join("dep"), "dep", ""),
+        ] {
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = '{name}'\nedition = '2024'\n[lib]\npath = 'lib.rs'\n{extra}"
+                ),
+            )?;
+            fs::write(dir.join("lib.rs"), "")?;
+        }
+        let result = cargo(&["check"])
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .stderr(process::Stdio::piped())
+            .output();
+        fs::remove_dir_all(root)?;
+        let output = result?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("cargo::unused_dependencies"),
+            "{stderr}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn reject_unreviewed_cli_dependencies_and_empty_graphs() {
