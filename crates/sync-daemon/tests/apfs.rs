@@ -8,6 +8,8 @@ use std::{env, fs, io};
 use sync_client::{Action, Command, Mode, Plan, PlanItem, Preview, call};
 use sync_testkit::api::{Fixture, VALIDATE};
 
+#[path = "apfs/busy.rs"]
+mod busy;
 #[path = "apfs/driver.rs"]
 mod driver;
 #[path = "apfs/events.rs"]
@@ -407,6 +409,9 @@ fn scenario(case: &str) -> io::Result<()> {
 
     let identity = fs::metadata(FILMS)?;
     fs::write(FILE, "original")?;
+    if case == "candidate" {
+        busy::check_probe(Path::new(FILE))?;
+    }
     let daemon = start(profile)?;
     edit(profile, 1, 42)?;
     check(profile, 2, 42, false, None)?;
@@ -445,6 +450,7 @@ fn scenario(case: &str) -> io::Result<()> {
     check(profile, 6, 45, true, replaced)?;
     no_clobber(&copied)?;
     if case == "overwrite" {
+        fs::write("overwrite.volume", fs::metadata(FILMS)?.dev().to_string())?;
         fs::write(FILE, "replaced")?;
         eprintln!("APFS probe=same-length-overwrite");
         no_clobber(&copied)?;
