@@ -81,9 +81,10 @@ fn marker(dir: &File) -> io::Result<Option<String>> {
 impl Root {
     pub fn inspect(path: &Path, profile: &Path) -> io::Result<(Self, File)> {
         let (dir, parents) = open(path).map_err(|e| {
-            io::Error::other(format!(
-                "Reconnect the original folder without symlinks ({e})."
-            ))
+            io::Error::new(
+                e.kind(),
+                "Reconnect the original folder. Use a direct path without symlinks.",
+            )
         })?;
         let id = identity(&dir)?;
         let (owner, ancestors) = open(&profile.canonicalize()?)?;
@@ -108,7 +109,12 @@ impl Root {
             Self {
                 id,
                 parents,
-                marker: marker(&dir)?,
+                marker: marker(&dir).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        "Restore the original .putio-sync-root marker without symlinks.",
+                    )
+                })?,
             },
             dir,
         ))
@@ -124,7 +130,7 @@ impl Root {
     pub fn check(&self, current: &Self) -> io::Result<()> {
         if self.id != current.id || self.marker.is_none() || self.marker != current.marker {
             return Err(io::Error::other(
-                "Restore the original drive, folder and marker.",
+                "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
             ));
         }
         Ok(())
@@ -151,6 +157,7 @@ impl Root {
 pub(super) fn walk(
     dir: &File,
     prefix: &Path,
+    filters: &super::Filters,
     visit: &mut impl FnMut(&Path, bool) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
@@ -164,14 +171,22 @@ pub(super) fn walk(
         }
         let path = prefix.join(name);
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        match FileType::from_raw_mode(stat.st_mode) {
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if filters.excluded(&path) {
+            visit(&path, kind == FileType::Directory)?;
+            continue;
+        }
+        match kind {
             FileType::Directory => {
                 visit(&path, true)?;
+                if filters.excluded_directory(&path) {
+                    continue;
+                }
                 let sub = child(dir, name.as_ref())?;
                 if identity(&sub)?.device != identity(dir)?.device {
                     return Err(io::Error::other("Select nested volumes separately."));
                 }
-                walk(&sub, &path, visit)?;
+                walk(&sub, &path, filters, visit)?;
             }
             FileType::RegularFile => visit(&path, false)?,
             _ => {

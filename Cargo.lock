@@ -326,6 +326,7 @@ dependencies = [
 name = "sync-daemon"
 version = "0.0.0"
 dependencies = [
+ "nix",
  "sync-client",
  "sync-core",
  "sync-testkit",

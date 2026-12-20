@@ -238,21 +238,32 @@ impl Preview {
                     remote_id,
                     path: path.to_owned(),
                     directory,
-                    excluded: filters.excluded(path),
+                    excluded: if directory {
+                        filters.excluded_directory(path)
+                    } else {
+                        filters.excluded(path)
+                    },
                 });
                 Ok::<_, io::Error>(())
             };
-            local::walk(&handles[name], Path::new(""), &mut |path, directory| {
-                observe(path, directory, None)
-            })?;
+            local::walk(
+                &handles[name],
+                Path::new(""),
+                &filters,
+                &mut |path, directory| observe(path, directory, None),
+            )?;
             let base = &catalog.directory(pair.remote)?.path;
             for (&id, entry) in &catalog.entries {
                 if entry.ancestors.contains(&pair.remote) {
-                    observe(
-                        entry.path.strip_prefix(base).map_err(io::Error::other)?,
-                        entry.directory,
-                        Some(id),
-                    )?;
+                    let path = entry.path.strip_prefix(base).map_err(io::Error::other)?;
+                    if !path
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .any(|parent| filters.excluded_directory(parent))
+                    {
+                        observe(path, entry.directory, Some(id))?;
+                    }
                 }
             }
         }

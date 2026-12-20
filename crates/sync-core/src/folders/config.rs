@@ -48,28 +48,37 @@ fn patterns(table: &Table) -> io::Result<Vec<String>> {
     Ok(rules)
 }
 
-pub struct Filters(GlobSet);
+pub struct Filters {
+    paths: GlobSet,
+    subtrees: GlobSet,
+}
 
 impl Filters {
     pub fn new(global: &[String], pair: &[String]) -> io::Result<Self> {
         let mut builder = GlobSetBuilder::new();
+        let mut subtrees = GlobSetBuilder::new();
         for rule in global.iter().chain(pair) {
             let pattern = if rule.contains('/') {
                 rule.clone()
             } else {
                 format!("**/{rule}")
             };
-            builder.add(
-                GlobBuilder::new(&pattern)
+            let compile = |pattern: &str| {
+                GlobBuilder::new(pattern)
                     .literal_separator(true)
                     .build()
-                    .map_err(|_| io::Error::other(format!("Fix exclude pattern {rule:?}.")))?,
-            );
+                    .map_err(|_| io::Error::other(format!("Fix exclude pattern {rule:?}.")))
+            };
+            builder.add(compile(&pattern)?);
+            if let Some(parent) = pattern.strip_suffix("/**") {
+                subtrees.add(compile(parent)?);
+            }
         }
-        builder
-            .build()
-            .map(Self)
-            .map_err(|_| io::Error::other("Simplify exclude patterns."))
+        let invalid = |_| io::Error::other("Simplify exclude patterns.");
+        Ok(Self {
+            paths: builder.build().map_err(invalid)?,
+            subtrees: subtrees.build().map_err(invalid)?,
+        })
     }
 
     pub fn excluded(&self, relative: &Path) -> bool {
@@ -83,9 +92,13 @@ impl Filters {
                 ]
                 .iter()
                 .any(|item| name.eq_ignore_ascii_case(item))
-                    || self.0.is_match(path)
+                    || self.paths.is_match(path)
             })
         })
+    }
+
+    pub fn excluded_directory(&self, relative: &Path) -> bool {
+        self.excluded(relative) || self.subtrees.is_match(relative)
     }
 }
 

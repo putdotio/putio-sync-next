@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use sync_core::folders::{Catalog, Entry, FileId, Mode};
 use sync_core::profile::{Profile, SavePhase};
@@ -103,9 +104,8 @@ fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> i
     };
     let before = selected(&proposal.preview);
     for (path, id, excluded) in [
-        ("Extras/cache/preview.jpg", None, true),
-        ("Extras/cache/preview.jpg", Some(5), true),
-        ("Extras/cache/preview.tmp", Some(7), true),
+        ("Extras/cache", None, true),
+        ("Extras/cache", Some(4), true),
         ("Static Bloom.flac", None, false),
         ("Static Bloom.flac", Some(6), false),
         (".DS_Store", None, true),
@@ -136,7 +136,12 @@ fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> i
     let next = disk.config().replace("'**/cache/**'", "");
     let clean = p.preview(&remote, 3, next.clone())?;
     let after = selected(&clean.preview);
-    assert_eq!(after.len(), before.len());
+    assert!(
+        !before
+            .iter()
+            .any(|(path, _, _)| path.ends_with("preview.jpg"))
+    );
+    assert_eq!(after.len(), before.len() + 4);
     for id in [None, Some(5)] {
         assert!(after.contains(&("Extras/cache/preview.jpg".into(), id, false)));
     }
@@ -154,6 +159,134 @@ fn preview_is_read_only_and_filters_keep_both_observations_across_restart() -> i
     );
     assert_eq!(fs::read(disk.music.join("Static Bloom.flac"))?, b"music");
     assert_eq!(p.folders(&remote)?.1[1], states[1]);
+    Ok(())
+}
+
+#[test]
+fn excluded_subtrees_cannot_block_or_expand_a_preview() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.open()?;
+    let cache = disk.films.join("Extras/cache");
+    let link = cache.join("loop");
+    symlink(&disk.films, &link)?;
+    let socket = cache.join("socket");
+    let _socket = UnixListener::bind(&socket)?;
+    let deep = cache.join("deep");
+    fs::create_dir_all(deep.join("a/".repeat(70)))?;
+    let config = disk.config();
+    let unfiltered = config.replace("'**/cache/**'", "");
+    for pattern in ["**/cache/**", "**/cache", "Extras", "Extras/cache/**"] {
+        let preview = p.preview(&remote, 1, config.replace("**/cache/**", pattern))?;
+        let excluded = if pattern == "Extras" {
+            "Extras"
+        } else {
+            "Extras/cache"
+        };
+        let paths = &preview.preview.observations;
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|item| item.path == std::path::Path::new(excluded)
+                    && item.excluded
+                    && item.directory)
+                .count(),
+            2
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|item| item.path.parent().is_some_and(|p| p.starts_with(excluded)))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|item| item.pair == "music" && !item.excluded)
+        );
+    }
+    fs::remove_dir_all(deep)?;
+    assert!(p.preview(&remote, 1, unfiltered.clone()).is_err());
+    fs::remove_file(&link)?;
+    assert!(p.preview(&remote, 1, unfiltered.clone()).is_err());
+    fs::remove_file(socket)?;
+    symlink(&disk.music, link)?;
+    assert!(p.preview(&remote, 1, unfiltered).is_err());
+    assert!(!disk.music.join(MARKER).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn case_aliases_are_rejected_within_and_across_accounts_where_supported() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let alias = disk.films.with_file_name("fILMS");
+    if !alias.try_exists()? {
+        return Ok(());
+    }
+    let remote = catalog(7)?;
+    let mut p = disk.open()?;
+    let config = disk.config();
+    for alias in [alias.clone(), alias.join("Extras")] {
+        let same = config.replace(&format!("{:?}", disk.music), &format!("{alias:?}"));
+        let err = p.preview(&remote, 1, same).err().expect("local alias");
+        assert!(err.to_string().contains("overlaps"));
+    }
+    drop(p);
+    let mut p = disk.configured(&remote)?;
+    let other = catalog(8)?;
+    for alias in [alias.clone(), alias.join("Extras")] {
+        let cross = format!(
+            "{config}[folders.8.pairs.other]\nlocal = {alias:?}\nremote = 1\nmode = 'download'\n"
+        );
+        let err = p
+            .preview(&other, 2, cross)
+            .err()
+            .expect("cross-account alias");
+        assert!(err.to_string().contains("other accounts"));
+    }
+    Ok(())
+}
+
+#[test]
+fn copied_markers_and_moved_identities_cannot_alias_a_saved_pair() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.configured(&remote)?;
+    let other = disk.films.with_file_name("Other");
+    fs::create_dir(&other)?;
+    fs::copy(disk.films.join(MARKER), other.join(MARKER))?;
+    let config = disk.config();
+    let same = config.replace("Music", "Other");
+    let cross = format!(
+        "{config}[folders.8.pairs.other]\nlocal = {other:?}\nremote = 1\nmode = 'download'\n"
+    );
+    assert!(p.preview(&remote, 2, same).is_err());
+    assert!(p.preview(&catalog(8)?, 2, cross.clone()).is_err());
+    fs::remove_file(other.join(MARKER))?;
+    fs::remove_dir(&other)?;
+    fs::rename(&disk.films, &other)?;
+    fs::rename(other.join(MARKER), other.join("held"))?;
+    assert!(p.preview(&catalog(8)?, 2, cross).is_err());
+    assert!(!other.join(MARKER).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn replacing_a_root_at_the_same_path_requires_separate_removal_and_confirmation() -> io::Result<()>
+{
+    let disk = Disk::new()?;
+    let remote = catalog(7)?;
+    let mut p = disk.configured(&remote)?;
+    fs::rename(&disk.films, disk.films.with_file_name("Original"))?;
+    fs::create_dir(&disk.films)?;
+    assert!(p.preview(&remote, 2, disk.config()).is_err());
+    let remove = p.preview(&remote, 2, BASE.to_owned())?.token.clone();
+    assert!(p.preview(&remote, 2, disk.config()).is_err());
+    p.apply(&remote, &remove, |_| Ok(()))?;
+    let replace = p.preview(&remote, 3, disk.config())?.token.clone();
+    assert!(!disk.films.join(MARKER).try_exists()?);
+    p.apply(&remote, &replace, |_| Ok(()))?;
+    assert!(disk.films.join(MARKER).is_file());
+    assert!(p.folders(&remote)?.1[0].unavailable.is_none());
     Ok(())
 }
 
@@ -232,12 +365,24 @@ fn only_verified_originals_resume_and_unrelated_pairs_stay_available() -> io::Re
     fs::remove_dir(&disk.films)?;
     symlink(&original, &disk.films)?;
     unavailable(&mut p)?;
+    assert!(
+        p.folders(&remote)?.1[0]
+            .unavailable
+            .as_ref()
+            .is_some_and(|s| s.contains("without symlinks"))
+    );
     fs::remove_file(&disk.films)?;
     fs::rename(&original, &disk.films)?;
     fs::rename(&marker, &held)?;
     unavailable(&mut p)?;
     symlink(&held, &marker)?;
     unavailable(&mut p)?;
+    assert!(
+        p.folders(&remote)?.1[0]
+            .unavailable
+            .as_ref()
+            .is_some_and(|s| s.contains("marker") && s.contains("symlink"))
+    );
     fs::remove_file(&marker)?;
     fs::rename(&held, &marker)?;
     fs::set_permissions(&disk.films, fs::Permissions::from_mode(0o555))?;
