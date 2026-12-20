@@ -48,11 +48,19 @@ fn isolated_owner() -> io::Result<()> {
         &fs::read("../ca.der")?,
     );
     let state = Profile::open(profile)?;
+    transport.attach(state.deadlines())?;
+    if let Ok(seconds) = std::env::var("SYNC_TEST_TIME") {
+        transport.set_time(seconds.parse().unwrap());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let owner = if std::env::var_os("SYNC_TEST_HEADLESS").is_some() {
-        runtime.block_on(Owner::headless(io::stdin().lock(), transport))?
+        runtime.block_on(Owner::headless(
+            io::stdin().lock(),
+            transport,
+            state.runtime()?.1,
+        ))?
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
@@ -89,12 +97,17 @@ fn configured(base: &Path, pairs: &[(&str, u64)]) -> io::Result<std::path::PathB
 }
 
 fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon> {
+    spawn_at(path, api, input, 1_900_000_000)
+}
+
+fn spawn_at(path: &Path, api: &Server, input: &[u8], seconds: u64) -> io::Result<Daemon> {
     fs::write(path.join("../ca.der"), &api.certificate)?;
     let mut child = Daemon(
         isolated(&std::env::current_exe()?, path)
             .args(["--exact", "service::auth::tests::terminal::isolated_owner"])
             .env("SYNC_TEST_TLS_SOCKET", api.addr.to_string())
             .env("SYNC_TEST_HEADLESS", "1")
+            .env("SYNC_TEST_TIME", seconds.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -102,6 +115,204 @@ fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon>
     );
     child.0.stdin.take().unwrap().write_all(input)?;
     Ok(child)
+}
+
+#[test]
+fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io::Result<()> {
+    use sync_client::{Command, call};
+    let dir = tempfile::tempdir()?;
+    let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
+    let api = Server::new([
+        ok(VALIDATE,USER), ok(VALIDATE,USER),
+        Reply {
+            route: FILMS.into(),
+            raw: "HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nContent-Length: 99\r\nConnection: close\r\n\r\ntruncated".into(),
+        },
+    ]);
+    let daemon = start_headless(&path, &api)?;
+    assert!(settled(&path)?.warning.is_some());
+    assert!(
+        call(&path, Command::Folders)
+            .unwrap_err()
+            .to_string()
+            .contains("Rate limited")
+    );
+    drop(daemon);
+    api.done();
+    let bytes = fs::read(path.join("runtime.sqlite"))?;
+    for private in [TOKEN, "truncated", "Authorization"] {
+        assert!(
+            !bytes
+                .windows(private.len())
+                .any(|b| b == private.as_bytes())
+        );
+    }
+    let silent = Server::new([]);
+    let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_599)?;
+    waiting.wait_for_ipc(&path)?;
+    let blocked = settled(&path)?;
+    assert!(blocked.warning.unwrap().contains("Rate limited"));
+    assert!(blocked.account.is_none());
+    for command in [Command::Folders, Command::Start] {
+        assert!(
+            call(&path, command)
+                .unwrap_err()
+                .to_string()
+                .contains("Rate limited")
+        );
+    }
+    let stopped = call(&path, Command::Stop)?;
+    assert!(stopped.stopped);
+    assert!(call(&path, Command::Start).is_err());
+    let failed = call(&path, Command::Snapshot)?;
+    assert!(failed.stopped, "a failed start cleared the durable stop");
+    assert_eq!(failed.cursor, stopped.cursor);
+    let other = tempfile::tempdir()?;
+    let other_path = configured(&other.path().canonicalize()?, &[])?;
+    let fresh = Server::new([ok(VALIDATE, USER)]);
+    let unrelated = start_headless(&other_path, &fresh)?;
+    assert_eq!(settled(&other_path)?.account, Some(7));
+    drop(unrelated);
+    fresh.done();
+    drop(waiting);
+    silent.done();
+    let api = Server::new([
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        films(0),
+        root(),
+        ok(VALIDATE, USER),
+    ]);
+    let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_900_000_600)?;
+    restarted.wait_for_ipc(&path)?;
+    assert!(settled(&path)?.stopped);
+    call(&path, Command::Start)?;
+    let valid = settled(&path)?;
+    assert_eq!(valid.account, Some(7));
+    assert!(valid.warning.is_none() && valid.folders.unwrap().pairs[0].unavailable.is_none());
+    drop(restarted);
+    api.done();
+    Ok(())
+}
+
+#[test]
+fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Result<()> {
+    use sync_client::{Command, call};
+    for reset in [1_900_086_400_u64, 1_900_000_600_000] {
+        let dir = tempfile::tempdir()?;
+        let path = configured(&dir.path().canonicalize()?, &[])?;
+        let api = Server::new([Reply {
+            route: VALIDATE.into(),
+            raw: format!(
+                "HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nX-RateLimit-Reset: {reset}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        }]);
+        let daemon = start_headless(&path, &api)?;
+        drop(daemon);
+        api.done();
+        let silent = Server::new([]);
+        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_600)?;
+        waiting.wait_for_ipc(&path)?;
+        let warning = settled(&path)?.warning.unwrap();
+        assert!(warning.contains(&reset.to_string()), "{warning}");
+        assert!(warning.contains("clock"), "{warning}");
+        assert!(call(&path, Command::Folders).is_err());
+        drop(waiting);
+        silent.done();
+        let api = Server::new([ok(VALIDATE, USER)]);
+        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), reset)?;
+        restarted.wait_for_ipc(&path)?;
+        assert_eq!(settled(&path)?.account, Some(7));
+        drop(restarted);
+        api.done();
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use sync_client::{Command, SOCKET, call};
+    let dir = tempfile::tempdir()?;
+    let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
+    let api = Server::gated(
+        [
+            ok(VALIDATE, USER),
+            ok(VALIDATE, USER),
+            films(0),
+            root(),
+            ok(VALIDATE, USER),
+        ],
+        Some(FILMS),
+    );
+    let daemon = start_headless(&path, &api)?;
+    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    for prefix in [&b""[..], b"[5,\"Logout\"]"] {
+        let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
+        interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
+        interrupted.write_all(prefix)?;
+        let start = Instant::now();
+        let pending = call(&path, Command::Snapshot)?;
+        assert!(start.elapsed() < Duration::from_millis(2800));
+        assert_eq!(interrupted.read(&mut [0])?, 0);
+        assert_eq!(pending.account, Some(7));
+        assert_eq!(pending.revision, 2);
+        assert_eq!(
+            pending.warning.as_deref(),
+            Some("Verifying remote folders.")
+        );
+    }
+    api.release.send(()).unwrap();
+    let complete = settled(&path)?;
+    assert_eq!(complete.account, Some(7));
+    assert!(complete.warning.is_none() && complete.folders.unwrap().pairs[0].unavailable.is_none());
+    assert_eq!(call(&path, Command::Logout)?.account, None);
+    assert_eq!(call(&path, Command::Snapshot)?.account, None);
+    drop(daemon);
+    api.done();
+    Ok(())
+}
+
+#[test]
+fn stop_joins_the_scan_and_restart_needs_explicit_start() -> io::Result<()> {
+    use sync_client::{Command, call};
+    let dir = tempfile::tempdir()?;
+    let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
+    let api = Server::new([
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        Reply {
+            route: FILMS.into(),
+            raw: String::new(),
+        },
+    ]);
+    let daemon = start_headless(&path, &api)?;
+    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(call(&path, Command::Stop)?.stopped);
+    drop(daemon);
+    api.done();
+    let silent = Server::new([]);
+    let stopped = start_headless(&path, &silent)?;
+    assert!(settled(&path)?.stopped);
+    assert!(call(&path, Command::Folders).is_err());
+    drop(stopped);
+    silent.done();
+    let api = Server::new([
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        films(0),
+        root(),
+        ok(VALIDATE, USER),
+    ]);
+    let restarted = start_headless(&path, &api)?;
+    assert!(settled(&path)?.stopped);
+    let active = call(&path, Command::Start)?;
+    assert!(!active.stopped);
+    assert_eq!(active.account, Some(7));
+    assert!(active.folders.unwrap().pairs[0].unavailable.is_none());
+    drop(restarted);
+    api.done();
+    Ok(())
 }
 
 fn start_headless(path: &Path, api: &Server) -> io::Result<Daemon> {

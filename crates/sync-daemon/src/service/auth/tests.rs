@@ -88,12 +88,17 @@ struct Server {
     transport: Https,
     certificate: Vec<u8>,
     stalled: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
     worker: thread::JoinHandle<()>,
     addr: std::net::SocketAddr,
 }
 
 impl Server {
     fn new(script: impl IntoIterator<Item = Reply>) -> Self {
+        Self::gated(script, None)
+    }
+
+    fn gated(script: impl IntoIterator<Item = Reply>, pause: Option<&'static str>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let CertifiedKey { cert, signing_key } =
@@ -114,6 +119,8 @@ impl Server {
         );
         let mut queue = script.into_iter().collect::<VecDeque<_>>();
         let (notify, stalled) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut pause = pause;
         let worker = thread::spawn(move || {
             for incoming in listener.incoming() {
                 let tcp = incoming.unwrap();
@@ -164,6 +171,13 @@ impl Server {
                     let _ = stream.read(&mut [0]);
                     continue;
                 }
+                if pause == Some(expected.route.as_str()) {
+                    pause = None;
+                    notify.send(()).unwrap();
+                    resume
+                        .recv_timeout(Duration::from_secs(8))
+                        .expect("release scan");
+                }
                 let _ = stream.get_mut().write_all(expected.raw.as_bytes());
             }
             assert!(queue.is_empty(), "missing requests");
@@ -172,6 +186,7 @@ impl Server {
             transport,
             certificate: cert.der().to_vec(),
             stalled,
+            release,
             worker,
             addr,
         }

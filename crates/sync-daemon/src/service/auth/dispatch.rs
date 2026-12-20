@@ -11,6 +11,7 @@ use sync_core::profile::Profile;
 pub(in crate::service) struct Owner {
     auth: Option<Auth>,
     listing: Listing,
+    deferred: Option<putio_sdk::AccessToken>,
 }
 
 enum Listing {
@@ -33,6 +34,7 @@ impl Owner {
         Self {
             auth: Some(auth),
             listing: Listing::Unverified,
+            deferred: None,
         }
     }
 
@@ -40,6 +42,7 @@ impl Owner {
         root: &Path,
         headless: bool,
         fixture: Option<Catalog>,
+        profile: &Profile,
     ) -> io::Result<Self> {
         if let Some(catalog) = fixture {
             if headless {
@@ -48,28 +51,47 @@ impl Owner {
             return Ok(Self {
                 auth: None,
                 listing: Listing::Verified(catalog),
+                deferred: None,
             });
         }
         if headless {
             if io::stdin().is_terminal() {
                 return Err(io::Error::other("Pipe one API token to standard input."));
             }
-            return Self::headless(io::stdin().lock(), Https::new()?).await;
+            let transport = Https::new()?;
+            transport.attach(profile.deadlines())?;
+            return Self::headless(io::stdin().lock(), transport, profile.runtime()?.1).await;
         }
-        Ok(Self::new(Auth::desktop(root)?))
+        let auth = Auth::desktop(root)?;
+        auth.transport.attach(profile.deadlines())?;
+        Ok(Self::new(auth))
     }
 
-    pub(super) async fn headless(input: impl io::Read, transport: Https) -> io::Result<Self> {
-        let mut auth = Auth::new(transport, None);
-        let token = read_token(input)?;
-        let validation = auth.authenticate(token, None).await;
-        let mut owner = Self::new(auth);
-        if let Err(error) = validation {
-            owner.listing = Listing::Paused(format!(
-                "Token validation failed: {error} Restart the daemon to supply a credential."
-            ));
+    pub(super) async fn headless(
+        input: impl io::Read,
+        transport: Https,
+        stopped: bool,
+    ) -> io::Result<Self> {
+        let mut owner = Self::new(Auth::new(transport, None));
+        owner.deferred = Some(read_token(input)?);
+        if !stopped && let Err(error) = owner.validate_pending().await {
+            owner.listing = Listing::Paused(error.to_string());
         }
         Ok(owner)
+    }
+
+    async fn validate_pending(&mut self) -> io::Result<()> {
+        if self.deferred.is_none() {
+            return Ok(());
+        }
+        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
+        auth.ready()?;
+        let token = self.deferred.take().ok_or_else(signed_out)?;
+        auth.authenticate(token, None).await.map_err(|error| {
+            io::Error::other(format!(
+                "Token validation failed: {error} Restart the daemon to supply a credential."
+            ))
+        })
     }
 
     pub(in crate::service) fn account(&self) -> Option<u64> {
@@ -77,6 +99,14 @@ impl Owner {
     }
 
     pub(in crate::service) async fn resume(&mut self, profile: &mut Profile) -> io::Result<()> {
+        if profile.runtime()?.1 {
+            return Ok(());
+        }
+        self.verify_folders(profile).await
+    }
+
+    async fn verify_folders(&mut self, profile: &mut Profile) -> io::Result<()> {
+        self.validate_pending().await?;
         let Some(account) = self.account() else {
             return Ok(());
         };
@@ -140,9 +170,29 @@ impl Owner {
         root: &Path,
         command: Command,
     ) -> io::Result<Snapshot> {
-        let Some(auth) = self.auth.as_mut() else {
+        if matches!(command, Command::Stop | Command::Start) {
+            let stopped = matches!(command, Command::Stop);
+            profile.discard_previews();
+            if !stopped && let Some(auth) = &self.auth {
+                auth.ready()?;
+                self.verify_folders(profile).await?;
+            }
+            profile.stop(stopped)?;
+        } else if profile.runtime()?.1
+            && !matches!(
+                command,
+                Command::Snapshot | Command::Logout | Command::Operation { .. }
+            )
+        {
+            return Err(io::Error::other("Sync stopped. Run start to resume."));
+        }
+        if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
-        };
+        }
+        if matches!(command, Command::Folders) {
+            self.validate_pending().await?;
+        }
+        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let mut link = None;
         let now = Instant::now();
         let active = || auth.account().ok_or_else(signed_out);
@@ -167,12 +217,20 @@ impl Owner {
                 Command::Snapshot
             }
             Command::Logout => {
+                self.deferred = None;
                 self.listing = Listing::Unverified;
                 profile.discard_previews();
                 auth.logout()?;
                 Command::Snapshot
             }
-            Command::Snapshot | Command::SetLimit { .. } => command,
+            Command::Snapshot | Command::SetLimit { .. } | Command::Stop | Command::Start => {
+                command
+            }
+            Command::PrepareLocal { .. } | Command::Operation { .. } => {
+                return Err(io::Error::other(
+                    "Local recovery requires a verified replica.",
+                ));
+            }
             Command::Preview { account, .. }
             | Command::Plan { account, .. }
             | Command::Browse { account, .. }
@@ -229,12 +287,24 @@ impl Owner {
             let result = self.scan(account, &roots, scope).await;
             self.install(profile, result)?;
         }
+        let status = matches!(command, Command::Snapshot | Command::Stop);
         let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {
                 Some(warning) => format!("{warning}\n{reason}"),
                 None => reason.clone(),
             });
+        }
+        if status
+            && let Some(auth) = &self.auth
+            && let Err(error) = auth.ready()
+        {
+            let message = error.to_string();
+            let warning = snapshot.warning.get_or_insert_with(|| message.clone());
+            if !warning.contains(&message) {
+                warning.push('\n');
+                warning.push_str(&message);
+            }
         }
         snapshot.link = link;
         snapshot.account = self.account();

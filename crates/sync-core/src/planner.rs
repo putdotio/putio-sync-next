@@ -2,6 +2,7 @@
 
 use crate::filenames::{Blocked, Directory, Mapping, NameMap};
 use crate::folders::Mode;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -70,13 +71,13 @@ impl<T> Observation<T> {
 }
 
 /// Only a digest obtained from verified bytes can establish file equality.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Verified {
     pub size: u64,
     pub sha256: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Kind {
     File(Option<Verified>),
     Directory,
@@ -84,21 +85,21 @@ pub enum Kind {
     Reserved,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Local {
     pub name: String,
     pub identity: Option<u64>,
     pub kind: Kind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Remote {
     pub id: u64,
     pub name: String,
     pub kind: Kind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub identity: u64,
     pub content: Verified,
@@ -106,10 +107,10 @@ pub struct Receipt {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Baseline {
-    directory: Directory,
-    revision: u64,
-    names: NameMap,
-    files: BTreeMap<u64, Receipt>,
+    pub(crate) directory: Directory,
+    pub(crate) revision: u64,
+    pub(crate) names: NameMap,
+    pub(crate) files: BTreeMap<u64, Receipt>,
     identities: BTreeSet<u64>,
 }
 

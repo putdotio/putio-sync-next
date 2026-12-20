@@ -247,8 +247,10 @@ fn main() -> ExitCode {
                     "fixture",
                     "--test",
                     "first_launch",
+                    "--test",
+                    "recovery",
                 ]),
-                "Run cargo test --frozen -p sync-daemon --features fixture --test first_launch with a PTY and loopback.",
+                "Run cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery with a PTY and loopback.",
             );
         }
         passed &= check(

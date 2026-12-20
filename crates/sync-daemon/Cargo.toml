@@ -28,4 +28,5 @@ sync-testkit = { path = "../sync-testkit", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 nix = { version = "0.31", features = ["fs", "term"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 tempfile = "3"

@@ -13,7 +13,9 @@ unicode-normalization = "0.1"
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = "0.4"
 globset = "0.4"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
 rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
-use sync_client::{Action, Command, Mode, Pair, Snapshot, call};
+use sync_client::{Action, Command, Mode, Pair, Snapshot, Step, call};
 
 fn render_pair(text: &mut String, pair: &Pair) {
     let (mode, direction) = match pair.mode {
@@ -38,6 +38,27 @@ fn render(snapshot: Snapshot) -> String {
         "Revision {} | Download limit: {} KiB/s",
         snapshot.revision, snapshot.download_limit_kib
     );
+    if snapshot.stopped {
+        text.push_str("\nSync stopped. Run start to resume.");
+    }
+    if let Some(op) = snapshot.operation {
+        text.push_str(&format!(
+            "\nRequest {} | {:?} | {} | remote {} | {:?}",
+            op.request, op.outcome, op.pair, op.remote, op.local
+        ));
+        if let Some(retry) = op.retry {
+            let wait = retry
+                .after
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "\nAttempt {} | wait {} ms | {}",
+                retry.attempts,
+                wait.as_millis(),
+                retry.message
+            ));
+        }
+    }
     if let Some(warning) = snapshot.warning {
         text.push_str(&format!("\n{warning}"));
     }
@@ -276,7 +297,7 @@ fn login(profile: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<()> {
     let usage = || {
         io::Error::other(
-            "Use --profile DIR login | restore | logout | status | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION",
+            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
         )
     };
     let args: Vec<_> = env::args().skip(1).collect();
@@ -297,6 +318,33 @@ pub fn run() -> io::Result<()> {
             return Ok(());
         }
         [cmd] if cmd == "status" => Command::Snapshot,
+        [cmd] if cmd == "stop" => Command::Stop,
+        [cmd] if cmd == "start" => Command::Start,
+        [cmd, action, account, revision, name, remote, request]
+            if cmd == "operation" && action == "prepare" =>
+        {
+            Command::PrepareLocal {
+                account: account.parse().map_err(|_| usage())?,
+                revision: revision.parse().map_err(|_| usage())?,
+                name: name.clone(),
+                remote: remote.parse().map_err(|_| usage())?,
+                request: request.clone(),
+            }
+        }
+        [cmd, action, account, request] if cmd == "operation" => Command::Operation {
+            account: account.parse().map_err(|_| usage())?,
+            request: request.clone(),
+            step: match action.as_str() {
+                "inspect" => Step::Inspect,
+                "stage" => Step::Stage,
+                "verify" => Step::Verify,
+                "commit" => Step::Commit,
+                "retry" => Step::Retry,
+                "cancel" => Step::Cancel,
+                "rollback" => Step::Rollback,
+                _ => return Err(usage()),
+            },
+        },
         [cmd, account, name] if cmd == "plan" => Command::Plan {
             account: account.parse().map_err(|_| usage())?,
             name: name.clone(),

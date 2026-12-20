@@ -9,8 +9,32 @@ pub mod ubuntu;
 
 use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
+
+pub fn clock(root: &Path) -> io::Result<SystemTime> {
+    match fs::read_to_string(root.join("clock-ms")) {
+        Ok(ms) => SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_millis(ms.parse().map_err(io::Error::other)?))
+            .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SystemTime::now()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn replica(root: &Path) -> io::Result<Vec<(u64, String, Vec<u8>)>> {
+    use std::io::Read;
+    if root.join("source-timeout").try_exists()? {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let input = fs::File::open(root.join("replica.json"))?;
+    let mut bytes = Vec::new();
+    input.take(131_073).read_to_end(&mut bytes)?;
+    if bytes.len() > 131_072 {
+        return Err(io::Error::other("Reduce the synthetic replica to 128 KiB."));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
 
 pub fn connect_fixture(root: &Path) -> io::Result<()> {
     api::reject_ambient_auth()?;
@@ -32,10 +56,15 @@ pub fn connect_fixture(root: &Path) -> io::Result<()> {
 
 pub fn save_barrier(root: &Path, phase: &str) -> io::Result<()> {
     let gate = root.join("hold");
-    if gate.try_exists()? && fs::read_to_string(&gate)? == phase {
+    let held = || match fs::read_to_string(&gate) {
+        Ok(name) => Ok(name == phase),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if held()? {
         fs::write(root.join("paused"), phase)?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while gate.try_exists()? {
+        while held()? {
             if Instant::now() >= deadline {
                 return Err(io::Error::other("Save barrier timeout."));
             }
