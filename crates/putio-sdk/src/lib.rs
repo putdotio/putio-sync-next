@@ -2,6 +2,18 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod auth;
+mod client;
+mod error;
+mod files;
+mod tus;
+
+pub use auth::{AccessToken, Account, DeviceCode, Session};
+pub use client::{Client, Request, Response, Transport};
+pub use error::{ApiCode, Cause, Error, ErrorKind, RateLimit, Result};
+pub use files::{File, Transfer, TransferStatus};
+pub use tus::{Append, Upload, UploadState};
+
 /// A remote file or folder identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FileId(u64);

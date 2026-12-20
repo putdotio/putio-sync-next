@@ -65,13 +65,35 @@ fn graph(dir: &Path, package: &str, expected: &[&str]) -> io::Result<()> {
     }
     let tree = String::from_utf8_lossy(&output.stdout);
     eprint!("{tree}");
-    let names = tree
-        .lines()
-        .map(|line| line.split_whitespace().next().unwrap_or_default());
-    if !names.eq(expected.iter().copied()) {
+    const REGISTRY: &[&str] = &[
+        "base64",
+        "httpdate",
+        "percent-encoding",
+        "serde_json",
+        "itoa",
+        "memchr",
+        "serde",
+        "serde_core",
+        "serde_derive",
+        "proc-macro2",
+        "unicode-ident",
+        "quote",
+        "syn",
+        "zmij",
+    ];
+    let mut entries = tree.lines().map(|line| line.split_whitespace());
+    if !expected
+        .iter()
+        .all(|name| entries.next().and_then(|mut row| row.next()) == Some(name))
+        || !entries.all(|mut row| {
+            row.next().is_some_and(|name| REGISTRY.contains(&name))
+                && row
+                    .skip(1)
+                    .all(|field| matches!(field, "(*)" | "(proc-macro)"))
+        })
+    {
         return Err(io::Error::other(format!(
-            "Unexpected dependency graph for {package}. Expected only: {}.",
-            expected.join(", ")
+            "Unexpected dependency graph for {package}. Review the SDK registry allowlist and remove local or Git dependencies."
         )));
     }
     Ok(())
