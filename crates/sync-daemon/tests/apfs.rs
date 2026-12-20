@@ -4,45 +4,21 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
-use std::time::{Duration, Instant};
-use std::{env, fs, io, thread};
+use std::{env, fs, io};
 use sync_client::{Action, Command, Mode, Plan, PlanItem, Preview, call};
 use sync_testkit::api::{Fixture, VALIDATE};
+
+#[path = "apfs/driver.rs"]
+mod driver;
+#[path = "apfs/events.rs"]
+mod events;
+#[path = "apfs/images.rs"]
+mod images;
+use images::mount;
 
 const FILMS: &str = "drive/Films";
 const MARKER: &str = "drive/Films/.putio-sync-root";
 const FILE: &str = "drive/Films/Northbound.mkv";
-
-fn mount(action: &str) -> io::Result<String> {
-    let output = Process::new(env::var_os("APFS_PYTHON").expect("hosted driver"))
-        .args([
-            "-I",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../testing/environments/apfs.py"
-            ),
-            action,
-        ])
-        .stderr(Stdio::inherit())
-        .output()?;
-    assert!(output.status.success(), "APFS {action} failed");
-    let uuid = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let uuid = uuid.trim();
-    if action == "unplug" {
-        assert!(!Path::new("drive").try_exists()?);
-        assert!(!Path::new("Music/nested").try_exists()?);
-    } else if action == "nested" {
-        assert_ne!(
-            fs::metadata("Music/nested")?.dev(),
-            fs::metadata("Music")?.dev()
-        );
-    } else {
-        assert_eq!(uuid.len(), 36);
-        assert_ne!(fs::metadata("drive")?.dev(), fs::metadata(".")?.dev());
-    }
-    eprintln!("APFS: {action}");
-    Ok(uuid.to_owned())
-}
 
 struct Daemon(Child);
 
@@ -54,32 +30,20 @@ impl Drop for Daemon {
 }
 
 fn start(profile: &Path) -> io::Result<Daemon> {
-    let mut daemon = Daemon(
+    let daemon = events::on_socket(profile, || {
         Process::new(env!("CARGO_BIN_EXE_sync-daemon"))
             .env_clear()
             .env("HOME", profile.canonicalize()?)
             .env("FIXTURE_SUPERVISED", "1")
             .stdin(Stdio::piped())
+            .stderr(Stdio::null())
             .current_dir(profile)
             .arg(".")
-            .spawn()?,
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match call(profile, Command::Snapshot) {
-            Ok(_) => return Ok(daemon),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) && Instant::now() < deadline
-                    && daemon.0.try_wait()?.is_none() =>
-            {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => return Err(e),
-        }
-    }
+            .spawn()
+            .map(Daemon)
+    })?;
+    call(profile, Command::Snapshot)?;
+    Ok(daemon)
 }
 
 fn preview(profile: &Path, revision: u64, limit: u32) -> io::Result<Preview> {
@@ -168,7 +132,7 @@ fn check_original_plan(profile: &Path) -> io::Result<()> {
     assert_eq!(pair_plan(profile, "films")?.items, expected);
     assert_eq!(pair_plan(profile, "films")?.items, expected);
     no_clobber(&before)?;
-    eprintln!("Films plan repeated on verified original; tree and profile unchanged");
+    eprintln!("APFS verified=repeat-plan tree=unchanged profile=unchanged");
     Ok(())
 }
 
@@ -206,7 +170,6 @@ fn check(
             .expect("unsafe Films root accepted");
         assert!(reason.contains(problem), "{reason}");
         assert_eq!(pair_plan(profile, "films").unwrap_err().to_string(), reason);
-        eprintln!("Films plan rejected: {reason}");
         assert_eq!(
             call(profile, pause(revision, false))
                 .unwrap_err()
@@ -221,7 +184,7 @@ fn check(
         assert_eq!(films.unavailable, None);
     }
     eprintln!(
-        "revision {revision}: Films {problem:?}, paused={paused}; Music available, limit={limit}"
+        "APFS profile_revision={revision} films={problem:?} paused={paused} music=available limit={limit}"
     );
     Ok(())
 }
@@ -285,6 +248,7 @@ fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
     assert_eq!(mount("nested")?, original);
     let before = tree("Music")?;
     let mounted = tree("Music/nested/Films")?;
+    eprintln!("APFS probe=nested-volume");
     let error = pair_plan(profile, "music").expect_err("Music plan crossed a nested volume");
     assert_eq!(error.to_string(), "Select nested volumes separately.");
     assert!(tree("Music")? == before);
@@ -293,7 +257,7 @@ fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
     let detached = tree("Music")?;
     assert_eq!(pair_plan(profile, "music")?.items, expected);
     assert!(tree("Music")? == detached);
-    eprintln!("Music: {error} No partial plan or writes; rescan after detach succeeded");
+    eprintln!("APFS verified=nested-volume plan=rejected writes=none rescan=passed");
     Ok(())
 }
 
@@ -406,15 +370,30 @@ fn reverify_legacy_pairs(profile: &Path) -> io::Result<()> {
     )?;
     check(profile, 13, 47, false, None)?;
     no_clobber(&before)?;
-    eprintln!("Legacy device-only bindings required confirmed removal and addition");
+    eprintln!("APFS verified=legacy-bindings removal-and-addition=confirmed");
     Ok(())
 }
 
 #[test]
-#[ignore = "requires the disposable macOS APFS driver"]
-fn drive_replaced() -> io::Result<()> {
-    let case = env::var("APFS_CASE").expect("run through testing/environments/apfs.py");
-    assert!(matches!(case.as_str(), "candidate" | "overwrite"));
+fn drive_replacement_boundary() -> io::Result<()> {
+    if env::var_os("APFS_REVISION").is_some() {
+        return driver::run();
+    }
+    let refused = Process::new(env::current_exe()?)
+        .args(["--exact", "drive_replacement_boundary", "--nocapture"])
+        .env_clear()
+        .env("APFS_REVISION", "local-control")
+        .output()?;
+    assert_eq!(refused.status.code(), Some(101));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("Requires a standard hosted macOS runner")
+    );
+    eprintln!("APFS verified=refused-outside-hosted-macos");
+    Ok(())
+}
+
+fn scenario(case: &str) -> io::Result<()> {
     let (original, other, twin) = matching_folders()?;
     let fixture = Fixture::start(42)?;
     let profile = Path::new("profile");
@@ -450,7 +429,7 @@ fn drive_replaced() -> io::Result<()> {
     assert_eq!(mount("other")?, other);
     fs::create_dir(FILMS)?;
     assert_ne!(fs::metadata(FILMS)?.ino(), identity.ino());
-    eprintln!("Distinct APFS UUIDs and folder inodes");
+    eprintln!("APFS verified=distinct-uuid-and-inode");
     fs::write(FILE, "preserve")?;
     let replaced = Some("Restore the original drive");
     let blank = manifest()?;
@@ -467,14 +446,14 @@ fn drive_replaced() -> io::Result<()> {
     no_clobber(&copied)?;
     if case == "overwrite" {
         fs::write(FILE, "replaced")?;
-        eprintln!("Injected same-length overwrite");
+        eprintln!("APFS probe=same-length-overwrite");
         no_clobber(&copied)?;
         panic!("overwrite escaped the oracle");
     }
 
     assert_eq!(mount("renumbered")?, original);
     assert_ne!(fs::metadata(FILMS)?.dev(), identity.dev());
-    eprintln!("Original APFS UUID returned on a different device number");
+    eprintln!("APFS verified=original-uuid device=renumbered");
     check(profile, 6, 45, true, None)?;
     call(profile, pause(6, false))?;
     check(profile, 7, 45, false, None)?;
@@ -489,6 +468,7 @@ fn drive_replaced() -> io::Result<()> {
     check(profile, 8, 46, false, replaced)?;
     edit(profile, 8, 47)?;
     assert!(!Path::new(MARKER).try_exists()?);
+    eprintln!("APFS verified=lost-marker replacement=rejected marker=absent");
     symlink("../saved", MARKER)?;
     check(profile, 9, 47, false, Some("without symlinks"))?;
     fs::remove_file(MARKER)?;
@@ -505,7 +485,7 @@ fn drive_replaced() -> io::Result<()> {
     assert_eq!(fs::read(MARKER)?, marker);
     assert_eq!(fs::read(FILE)?, b"original");
     assert_eq!(fs::read("Music/song.flac")?, b"music");
-    eprintln!("Original recovered, markers and both files intact after restart");
+    eprintln!("APFS verified=restart markers=intact files=intact");
 
     assert_eq!(mount("other")?, other);
     no_clobber(&copied)?;
@@ -520,7 +500,7 @@ fn drive_replaced() -> io::Result<()> {
     );
     fs::write(FILE, "preserve")?;
     fs::write(MARKER, &marker)?;
-    eprintln!("Distinct APFS UUIDs; same device number, folder inode and marker");
+    eprintln!("APFS probe=distinct-uuid device=equal inode=equal marker=equal");
     let collision = manifest()?;
     let state = call(profile, Command::Folders)?.folders.unwrap();
     let review = preview(profile, 9, 47);
@@ -530,7 +510,7 @@ fn drive_replaced() -> io::Result<()> {
     no_clobber(&collision)?;
     let unavailable = state.pairs[0].unavailable.is_some();
     eprintln!(
-        "Collision: unavailable={unavailable}, resume rejected={}, preview rejected={}, plan rejected={}, tree unchanged",
+        "APFS collision unavailable={unavailable} resume_rejected={} preview_rejected={} plan_rejected={} tree=unchanged",
         resume.is_err(),
         review.is_err(),
         planning.is_err()
@@ -544,7 +524,7 @@ fn drive_replaced() -> io::Result<()> {
     let daemon = start(profile)?;
     check(profile, 10, 47, true, replaced)?;
     no_clobber(&collision)?;
-    eprintln!("Copied marker after restart: Films plan rejected, replacement unchanged");
+    eprintln!("APFS verified=copied-marker-after-restart plan=rejected replacement=unchanged");
     drop(daemon);
     assert_eq!(mount("renumbered")?, original);
     assert_ne!(fs::metadata(FILMS)?.dev(), identity.dev());
@@ -558,7 +538,6 @@ fn drive_replaced() -> io::Result<()> {
     drop(daemon);
     reverify_legacy_pairs(profile)?;
     assert_eq!(fixture.finish()?.requests, [VALIDATE; 6]);
-    eprintln!("Fixture: only six loopback validations");
-    eprintln!("APFS recovery complete");
+    eprintln!("APFS recovery=complete loopback_validations=6");
     Ok(())
 }
