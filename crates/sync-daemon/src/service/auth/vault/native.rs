@@ -4,6 +4,9 @@ use std::env;
 use std::os::unix::fs::PermissionsExt;
 
 #[cfg(target_os = "macos")]
+mod keychain;
+
+#[cfg(target_os = "macos")]
 fn check_store(root: &Path) {
     let keychain = root.join("isolated.keychain-db");
     assert!(keychain.symlink_metadata().unwrap().is_file());
@@ -92,6 +95,8 @@ fn profiles() {
     assert!(Path::new(&env::var_os("HOME").unwrap()) == root);
     check_store(&root);
 
+    #[cfg(target_os = "macos")]
+    let store = keychain::Scratch::open(&root, phase == "locked");
     let first = root.join("first");
     let second = root.join("second");
     let a = open(&first);
@@ -115,10 +120,27 @@ fn profiles() {
             absent(&b);
             b.save(&bob, &AccessToken::new(two.into()).unwrap())
                 .unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                store.expect_item(&first, true);
+                store.expect_item(&second, true);
+            }
         }
-        "logout-first" => {
+        #[cfg(target_os = "macos")]
+        "locked" => {
+            let error = match a.load() {
+                Err(error @ (Failure::Locked | Failure::Unavailable)) => error,
+                Err(error) => panic!("unexpected lock result: {error:?}"),
+                Ok(_) => panic!("read succeeded while locked"),
+            };
+            store.expect_locked(true);
+            println!("locked read denied: {error:?}");
+        }
+        "reload" => {
             verify(&a, &alice, one);
             verify(&b, &bob, two);
+        }
+        "logout-first" => {
             Auth::desktop(&first).unwrap().logout().unwrap();
         }
         "check-first" => {
@@ -133,6 +155,11 @@ fn profiles() {
         "empty" => {
             absent(&a);
             absent(&b);
+            #[cfg(target_os = "macos")]
+            {
+                store.expect_item(&first, false);
+                store.expect_item(&second, false);
+            }
         }
         _ => panic!("unknown native vault phase"),
     }
