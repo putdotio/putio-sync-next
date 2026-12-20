@@ -23,6 +23,8 @@ Keep desktop and GPU libraries out of that tree.
 
 Append `--json` to either command for one JSON object per check on stdout.
 Diagnostics go to stderr. Exit codes: `0` passed, `1` failed, `2` invalid arguments.
+`scenario` and `replay` report `usage` and exit `2` for invalid arguments.
+They report `blocked` and exit `3` when a prerequisite or bundle blocks execution.
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
 The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and only loopback networking.
@@ -33,6 +35,8 @@ Local commands use Cargo's offline mode. It does not restrict sockets opened by 
 Use Linux or macOS with a pseudo-terminal, loopback and a temporary filesystem
 that supports atomic file exchange. Other platforms fail this part of `verify`.
 Remove `PUTIO_*`, `AUTHORIZATION`, `OAUTH_TOKEN` and `ACCESS_TOKEN` from the environment first.
+Keep `git`, `stty` and the system SHA-256 tool on `PATH`.
+Linux also needs `findmnt` from `util-linux` to identify the scratch filesystem.
 
 ```sh
 cargo xtask scenario shared-state --seed 42 --json
@@ -53,6 +57,57 @@ Only the fixture daemon watches the lease pipe. Closing a client leaves the daem
 The save tests cover process death before and after file exchange. They cannot establish power-loss durability.
 If an editor replaces the file during the exchange, compare `config.pending` with `config.toml`.
 Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside and restart.
+
+### Replay a bundle in another checkout
+
+Start from a clean commit. Keep evidence outside the checkout.
+
+```sh
+evidence="$(mktemp -d)"
+cargo xtask scenario shared-state --seed 42 --drop-persistence --json --bundle "$evidence/first.json"
+```
+
+Copy `first.json` to the other machine. Check out `input.revision` and repeat locked setup.
+Use the path to the copied file:
+
+```sh
+cargo xtask replay "$evidence/first.json" --json --bundle "$evidence/replay.json"
+```
+
+Both commands must exit `1` with `lost_both: true`. A different failure needs investigation.
+Use a new filename in an existing, writable directory for every retry.
+The runner checks the destination before building and refuses to overwrite prior evidence.
+If saving fails after execution, the command exits `1` and prints the sanitized JSON report even without `--json`.
+Save that output under a new name to retain the first failure.
+The [versioned contract](crates/sync-testkit/src/runner.rs) pins the scenario, fixture, fault schedule, expected result and budget.
+Version 2 requires Unix socket IPC. Replay version 1 bundles with the original checkout at `input.revision`.
+Replay rebuilds local executables. Compare each run's SHA-256 values separately because debug builds include checkout paths.
+Review the allowlisted observations before sharing. Keep raw diagnostics private.
+
+Use `cargo xtask doctor --json` from the checkout root to check the runner.
+If `unix_socket` is false, set `TMPDIR` to a filesystem that permits Unix sockets.
+The probe binds and connects to `./owner.sock` inside a private directory.
+A detected desktop session cannot establish isolated input coverage.
+`cargo xtask scenario shared-state --require interactive_desktop --json` must report `blocked`.
+The same applies to `volume_mount` and `installed_client`.
+
+### Disposable Ubuntu
+
+The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, Lima 2.3 or later, network access for setup,
+and 20 GiB free for the disk and image cache. Use a short, private temporary directory.
+
+```sh
+scratch="$(mktemp -d /tmp/sync.XXXXXX)"
+TMPDIR="$scratch" cargo xtask ubuntu
+rmdir "$scratch"
+```
+
+The [driver](crates/sync-testkit/src/ubuntu.rs) sends a Git archive of `HEAD` over SSH.
+It creates a fresh Lima home without host mounts or agent forwarding.
+[Setup](testing/environments/ubuntu.sh) installs build tools inside the guest.
+[Offline verification](testing/environments/offline.sh) runs with only loopback networking.
+Keep the guardian running if you interrupt the runner. It deletes only its own guest.
+If deletion fails, use the reported directory's `l` subdirectory as `LIMA_HOME` for manual inspection.
 
 ### Fixture substitutions
 
