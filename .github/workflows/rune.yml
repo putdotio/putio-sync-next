@@ -1,0 +1,46 @@
+name: Rune probe
+
+on:
+  pull_request:
+    paths:
+      - testing/environments/rune/**
+      - .github/workflows/rune.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: testing/environments/rune
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUNE_CREDENTIALS: memory
+      RUNE_LOGIN_ITEM: memory
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Fetch locked probe and packaging dependencies
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          rustc -vV
+          cargo fetch --locked
+          rune=$(git -C "$HOME"/.cargo/git/checkouts/rune-*/966489f rev-parse --show-toplevel)
+          test "$(git -C "$rune" rev-parse HEAD)" = 966489f0d58087b2ae6b415f23ec2662a6bbf7c6
+          cargo fetch --locked --manifest-path "$rune/crates/rune-cli/Cargo.toml"
+          echo "RUNE_SOURCE=$rune" >> "$GITHUB_ENV"
+      - name: Link, test and exercise the native bundle offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash native.sh
