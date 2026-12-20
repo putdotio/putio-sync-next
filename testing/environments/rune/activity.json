@@ -1,0 +1,8 @@
+[
+  {"t": 0.05, "type": "key", "name": "Tab"},
+  {"t": 0.10, "type": "key", "name": "Enter"},
+  {"t": 0.15, "type": "file-dialog", "path": "src"},
+  {"t": 0.20, "type": "key", "name": "Tab"},
+  {"t": 0.25, "clipboard": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"},
+  {"t": 0.30, "type": "key", "name": "Enter"}
+]

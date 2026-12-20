@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "sync-rune-probe"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "966489f0d58087b2ae6b415f23ec2662a6bbf7c6", features = ["native-file-dialog", "tooling"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "966489f0d58087b2ae6b415f23ec2662a6bbf7c6", default-features = false, features = ["win-install"] }
+
+[profile.dev]
+debug = 0
+incremental = false
