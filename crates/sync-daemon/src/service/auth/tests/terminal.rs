@@ -8,6 +8,27 @@ use sync_core::profile::Profile;
 
 struct Daemon(Child);
 
+impl Daemon {
+    fn wait_for_ipc(&mut self, path: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match sync_client::call(path, sync_client::Command::Snapshot) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) && Instant::now() < deadline
+                        && self.0.try_wait()?.is_none() =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -85,15 +106,7 @@ fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon>
 
 fn start_headless(path: &Path, api: &Server) -> io::Result<Daemon> {
     let mut child = spawn_headless(path, api, TOKEN.as_bytes())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.join(sync_client::SOCKET).try_exists()? {
-        assert!(
-            child.0.try_wait()?.is_none(),
-            "daemon exited before IPC startup"
-        );
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
+    child.wait_for_ipc(path)?;
     Ok(child)
 }
 
@@ -339,11 +352,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             .stdout(Stdio::null())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !profile.join(sync_client::SOCKET).try_exists()? {
-        assert!(daemon.0.try_wait()?.is_none() && Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
+    daemon.wait_for_ipc(&profile)?;
     let command = || {
         let mut cmd = isolated(&client, &profile);
         cmd.args(["--profile", "."]);
