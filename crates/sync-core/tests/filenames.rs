@@ -163,6 +163,34 @@ fn round_trip_real_siblings_and_resume_without_renumbering() {
 }
 
 #[test]
+fn negative_control_late_collision_refuses_overwrite_and_replans() {
+    let root = tempdir().unwrap();
+    let input = [(1, "movie.mp4")];
+    let stale = empty().plan(input, [], 255);
+    let destination = root.path().join(&stale.proposed.get(1).unwrap().local);
+    let arrival = if cfg!(windows) {
+        "MOVIE.MP4"
+    } else {
+        "movie.mp4"
+    };
+    let existing = root.path().join(arrival);
+    fs::write(&existing, "local").unwrap();
+    assert_eq!(
+        File::create_new(&destination).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let retry = empty().plan(input, [arrival], 255);
+    let safe = root.path().join(&retry.proposed.get(1).unwrap().local);
+    File::create_new(&safe)
+        .unwrap()
+        .write_all(b"remote")
+        .unwrap();
+    assert_eq!(fs::read(existing).unwrap(), b"local");
+    assert_eq!(fs::read(safe).unwrap(), b"remote");
+    assert_eq!(reopen(&retry.proposed).plan(input, [arrival], 255), retry);
+}
+
+#[test]
 fn equivalent_renames_keep_their_disambiguator_and_fit_a_tight_path() {
     let original = empty().plan([(1, "film"), (2, "film"), (3, "long name")], [], 6);
     let renamed = original
