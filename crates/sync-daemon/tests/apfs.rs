@@ -30,6 +30,12 @@ fn mount(action: &str) -> io::Result<String> {
     let uuid = uuid.trim();
     if action == "unplug" {
         assert!(!Path::new("drive").try_exists()?);
+        assert!(!Path::new("Music/nested").try_exists()?);
+    } else if action == "nested" {
+        assert_ne!(
+            fs::metadata("Music/nested")?.dev(),
+            fs::metadata("Music")?.dev()
+        );
     } else {
         assert_eq!(uuid.len(), 36);
         assert_ne!(fs::metadata("drive")?.dev(), fs::metadata(".")?.dev());
@@ -126,7 +132,7 @@ fn pause(revision: u64, paused: bool) -> Command {
     }
 }
 
-fn films_plan(profile: &Path) -> io::Result<Plan> {
+fn pair_plan(profile: &Path, name: &str) -> io::Result<Plan> {
     let db = profile.join("sync.db");
     let config = profile.join("config.toml");
     let state = fs::read(&db)?;
@@ -135,13 +141,13 @@ fn films_plan(profile: &Path) -> io::Result<Plan> {
         profile,
         Command::Plan {
             account: 7,
-            name: "films".into(),
+            name: name.into(),
         },
     );
     assert!(fs::read(db)? == state, "plan changed sync.db");
     assert!(fs::read(config)? == settings, "plan changed config.toml");
     let plan = result?.folders.unwrap().plan.unwrap();
-    assert_eq!(plan.name, "films");
+    assert_eq!(plan.name, name);
     Ok(plan)
 }
 
@@ -159,8 +165,8 @@ fn check_original_plan(profile: &Path) -> io::Result<()> {
         remote: Some(id),
         action: Action::Download,
     });
-    assert_eq!(films_plan(profile)?.items, expected);
-    assert_eq!(films_plan(profile)?.items, expected);
+    assert_eq!(pair_plan(profile, "films")?.items, expected);
+    assert_eq!(pair_plan(profile, "films")?.items, expected);
     no_clobber(&before)?;
     eprintln!("Films plan repeated on verified original; tree and profile unchanged");
     Ok(())
@@ -199,7 +205,7 @@ fn check(
             .as_deref()
             .expect("unsafe Films root accepted");
         assert!(reason.contains(problem), "{reason}");
-        assert_eq!(films_plan(profile).unwrap_err().to_string(), reason);
+        assert_eq!(pair_plan(profile, "films").unwrap_err().to_string(), reason);
         eprintln!("Films plan rejected: {reason}");
         assert_eq!(
             call(profile, pause(revision, false))
@@ -229,13 +235,20 @@ struct Entry {
 }
 
 fn manifest() -> io::Result<BTreeMap<PathBuf, Entry>> {
-    let mut paths = vec![PathBuf::from(FILMS)];
+    tree(FILMS)
+}
+
+fn tree(root: &str) -> io::Result<BTreeMap<PathBuf, Entry>> {
+    let device = fs::metadata(root)?.dev();
+    let mut paths = vec![PathBuf::from(root)];
     let mut entries = BTreeMap::new();
     while let Some(path) = paths.pop() {
         let meta = path.symlink_metadata()?;
         let bytes = if meta.is_dir() {
-            for entry in path.read_dir()? {
-                paths.push(entry?.path());
+            if meta.dev() == device {
+                for entry in path.read_dir()? {
+                    paths.push(entry?.path());
+                }
             }
             Vec::new()
         } else {
@@ -253,6 +266,35 @@ fn manifest() -> io::Result<BTreeMap<PathBuf, Entry>> {
         );
     }
     Ok(entries)
+}
+
+fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
+    let expected = [
+        PlanItem {
+            path: "Static Bloom – Main Theme.flac".into(),
+            remote: Some(4),
+            action: Action::Download,
+        },
+        PlanItem {
+            path: "song.flac".into(),
+            remote: None,
+            action: Action::Upload,
+        },
+    ];
+    assert_eq!(pair_plan(profile, "music")?.items, expected);
+    assert_eq!(mount("nested")?, original);
+    let before = tree("Music")?;
+    let mounted = tree("Music/nested/Films")?;
+    let error = pair_plan(profile, "music").expect_err("Music plan crossed a nested volume");
+    assert_eq!(error.to_string(), "Select nested volumes separately.");
+    assert!(tree("Music")? == before);
+    assert!(tree("Music/nested/Films")? == mounted);
+    mount("unplug")?;
+    let detached = tree("Music")?;
+    assert_eq!(pair_plan(profile, "music")?.items, expected);
+    assert!(tree("Music")? == detached);
+    eprintln!("Music: {error} No partial plan or writes; rescan after detach succeeded");
+    Ok(())
 }
 
 fn no_clobber(before: &BTreeMap<PathBuf, Entry>) -> io::Result<()> {
@@ -437,6 +479,7 @@ fn drive_replaced() -> io::Result<()> {
     call(profile, pause(6, false))?;
     check(profile, 7, 45, false, None)?;
     check_original_plan(profile)?;
+    check_nested_volume(profile, &original)?;
     assert_eq!(mount("readonly")?, original);
     check(profile, 7, 45, false, Some("Restore write access"))?;
     edit(profile, 7, 46)?;
@@ -481,7 +524,7 @@ fn drive_replaced() -> io::Result<()> {
     let collision = manifest()?;
     let state = call(profile, Command::Folders)?.folders.unwrap();
     let review = preview(profile, 9, 47);
-    let planning = films_plan(profile);
+    let planning = pair_plan(profile, "films");
     let paused = call(profile, pause(9, true))?;
     let resume = call(profile, pause(paused.revision, false));
     no_clobber(&collision)?;

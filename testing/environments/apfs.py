@@ -31,7 +31,7 @@ def detach(root: Path) -> None:
         subprocess.run(["hdiutil", "detach", device], stdout=sys.stderr, check=True, timeout=30)
     if attached(root):
         raise RuntimeError("APFS image still attached")
-    for mount in (root / "drive", root / "parked"):
+    for mount in (root / "drive", root / "parked", root / "Music/nested"):
         if mount.is_mount():
             raise RuntimeError("APFS volume still mounted")
         if mount.exists():
@@ -53,6 +53,9 @@ def attach(image: Path, mount: Path, readonly: bool = False) -> str:
 def switch(root: Path, action: str) -> None:
     detach(root)
     if action == "unplug":
+        return
+    if action == "nested":
+        print(attach(root / "original.dmg", root / "Music/nested", readonly=True))
         return
     if action == "renumbered":
         attach(root / "other.dmg", root / "parked", readonly=True)
