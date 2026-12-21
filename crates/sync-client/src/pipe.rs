@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
 use tokio::time::timeout;
+use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
 fn name(id: u128) -> String {
@@ -51,6 +52,15 @@ impl Listener {
     }
 
     pub async fn serve_once(mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        self.exchange(dispatch).await
+    }
+
+    pub async fn serve_next(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        self.exchange(dispatch).await?;
+        self.pipe.disconnect()
+    }
+
+    async fn exchange(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
         timeout(Duration::from_secs(10), self.pipe.connect()).await??;
         let bytes = timeout(Duration::from_secs(1), read(&mut self.pipe)).await??;
         identity::client(&self.pipe, &self.user)?;
@@ -67,9 +77,20 @@ impl Listener {
 }
 
 pub async fn call(id: u128, command: Command) -> io::Result<Snapshot> {
-    let mut pipe = ClientOptions::new()
-        .security_qos_flags(SECURITY_IDENTIFICATION)
-        .open(name(id))?;
+    let mut options = ClientOptions::new();
+    options.security_qos_flags(SECURITY_IDENTIFICATION);
+    let address = name(id);
+    let mut pipe = timeout(Duration::from_secs(1), async {
+        loop {
+            match options.open(&address) {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await??;
     identity::owner(&pipe, &identity::current()?)?;
     timeout(Duration::from_secs(3), send(&mut pipe, command)).await??;
     let bytes = timeout(Duration::from_secs(60), read(&mut pipe)).await??;
@@ -81,6 +102,38 @@ pub async fn call(id: u128, command: Command) -> io::Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_pipe_waits_for_the_next_connection_before_sending() -> io::Result<()> {
+        use std::task::{Context, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let id = (u128::from(std::process::id()) << 64) + 2;
+                let mut listener = Listener::bind(id)?;
+                let mut first = ClientOptions::new()
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(name(id))?;
+                let mut next = std::pin::pin!(call(id, Command::Snapshot));
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                let server = tokio::spawn(async move {
+                    listener.serve_next(|_| Err("first".into())).await?;
+                    listener.serve_once(|_| Err("second".into())).await
+                });
+                send(&mut first, Command::Snapshot).await?;
+                let bytes = timeout(Duration::from_secs(3), read(&mut first)).await??;
+                assert_eq!(wire::receive::<Reply>(&bytes[..])?.unwrap_err(), "first");
+                first.write_u8(b'\n').await?;
+                assert_eq!(next.await.unwrap_err().to_string(), "second");
+                server.await??;
+                Ok(())
+            })
+    }
 
     #[test]
     fn partial_request_and_missing_acknowledgment_expire() -> io::Result<()> {
