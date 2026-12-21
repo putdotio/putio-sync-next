@@ -66,7 +66,7 @@ fn delayed_patch_times_out_then_restarts_at_the_server_offset() -> io::Result<()
         [
             ("POST", Reply::Headers(CREATED)),
             ("HEAD", Reply::Offset),
-            ("PATCH", Reply::Delay(first, wait)),
+            ("PATCH", Reply::Delay(first, wait, None)),
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Stall(second)),
             ("HEAD", Reply::Offset),

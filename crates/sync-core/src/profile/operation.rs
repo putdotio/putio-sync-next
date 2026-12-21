@@ -1115,6 +1115,13 @@ impl Profile {
             }
             Outcome::Verified(file) | Outcome::Ambiguous(file) => {
                 let recovering = matches!(op.outcome, Outcome::Ambiguous(_));
+                if poll.baseline.identity_conflicts(op.mapping.id, file) {
+                    return Err(io::Error::other(if recovering {
+                        "Another file has this saved identity. Inspect this request and use operation rollback before rescanning."
+                    } else {
+                        "Another file has this saved identity. Cancel this request, rescan, then retry with a new request ID."
+                    }));
+                }
                 if !recovering {
                     op.original(&poll)?;
                     op.staged(&scratch, &poll)?;

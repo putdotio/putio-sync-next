@@ -39,6 +39,9 @@ Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests
 - Lose the creation reply or fail the private save. Reopen without a second POST.
 - Interrupt journal binding after the private save. Two reopens must preserve the entry and the ambiguous claim without scheduling a retry.
 - Check [both PATCH timeouts](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921750213). Advance the clock on the runtime that drives PATCH.
+- Require [the privacy control](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7922383740) to catch a synthetic location present only in the uncheckpointed WAL.
+  While the owner is open, check `runtime.sqlite` and any `-wal`, `-shm` and `-journal` files for the literal marker.
+  This samples saved bytes. It cannot detect arbitrary encodings or writes between checks.
 
 Require all five [restart tests](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/restart.rs) to run and pass:
 
@@ -49,7 +52,15 @@ Require all five [restart tests](../../../../crates/sync-daemon/src/service/auth
 - A lost final reply followed by a full offset and a transfer-only receipt each retain the location.
 - Hold PATCH at offset four. Queue Snapshot and Logout. Stop must reply before release with account 7 and the rate-limit warning.
   After release, Snapshot retains account 7. Logout clears it. Both replies retain Stop and the warning.
-  Require nine bytes on the server. This case checks command ordering and leaves receipt state untested.
+  Require nine bytes on the server and the saved private location in both [final PATCH cases](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7922554051).
+
+Reopen the profile. Require Stop, API deadline 120 seconds after the Unix epoch and no wakeups.
+Start syncing. Account 8 must have no wakeups. Check account 7:
+
+| Final PATCH reply | Saved state | Next action |
+|---|---|---|
+| Offset 9 alone | `Bound`, bounds `4..9`, `Inspect` | No cleanup or automatic retry |
+| File ID 42 | `Confirmed`, bounds `9..9`, cleanup pending | One immediate cleanup wakeup |
 
 These tests use mock upload locations. Logout clears the session without a credential vault.
 See the [binding controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911003552)
@@ -88,7 +99,7 @@ In each isolated [native run](../SKILL.md#hosted-macos-and-linux):
 
 1. In `save`, require [owner creation](../../../../crates/sync-daemon/src/service/auth/dispatch.rs) on the [single-threaded runtime](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921538300).
    A separate native handle must read the saved location. Reopen the profile and require `Bound` at `0..0` before sending bytes.
-   In `locked`, check that the store refuses read, overwrite and removal of the [scoped entries](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
+   In `locked`, require the store to refuse read, overwrite and removal of the [first scoped entry](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
 2. Require the [driver](../../../../crates/sync-daemon/src/service/auth/vault/native/driver.rs) to catch both controls with exit 101:
    `wrong-profile` → `missing saved upload location`; `unlocked-upload` → `upload location readable while expecting a lock`.
 3. Require `reload` to restore the interrupted session in a fresh process.

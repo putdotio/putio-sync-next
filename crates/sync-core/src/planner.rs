@@ -188,6 +188,14 @@ impl Baseline {
         })
     }
 
+    pub(crate) fn identity_conflicts(&self, id: u64, receipt: Receipt) -> bool {
+        self.identities.contains(&receipt.identity)
+            && self
+                .files
+                .get(&id)
+                .is_none_or(|old| old.identity != receipt.identity)
+    }
+
     fn owns(&self, item: &Local, remotes: &BTreeMap<u64, &Remote>) -> bool {
         let Some(mapping) = self.names.reverse(&item.name) else {
             return false;
