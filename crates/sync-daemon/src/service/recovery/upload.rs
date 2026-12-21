@@ -25,18 +25,35 @@ impl Transport for Loopback {
 
 impl Loopback {
     fn request(&self, request: Request) -> io::Result<Response> {
-        if request.url != LOCATION {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let reply = match request.method {
-            "HEAD" if request.body.is_empty() => self.client.request(OFFSET, TUS, &[])?,
-            "PATCH" => {
-                let offset = request
-                    .headers
-                    .iter()
-                    .find(|(name, _)| *name == "Upload-Offset")
-                    .and_then(|(_, value)| value.parse::<u64>().ok())
-                    .ok_or(io::ErrorKind::InvalidInput)?;
+        let header = |key| {
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.as_str())
+                .ok_or(io::ErrorKind::InvalidInput)
+        };
+        let reply = match (request.method, request.url.as_str()) {
+            ("POST", "https://upload.put.io/files/") if request.body.is_empty() => {
+                let length = header("Upload-Length")?;
+                let metadata = header("Upload-Metadata")?;
+                let headers =
+                    format!("{TUS}Upload-Length: {length}\r\nUpload-Metadata: {metadata}\r\n");
+                let reply = self.client.request(CREATE, &headers, &[])?;
+                if reply.status == 201
+                    && !reply.headers.lines().any(|line| line == "Location: /tus/1")
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                reply
+            }
+            ("HEAD", LOCATION) if request.body.is_empty() => {
+                self.client.request(OFFSET, TUS, &[])?
+            }
+            ("PATCH", LOCATION) => {
+                let offset = header("Upload-Offset")?
+                    .parse::<u64>()
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
                 let mut headers = format!(
                     "{TUS}Upload-Offset: {offset}\r\nContent-Type: application/offset+octet-stream\r\nX-Fixture-Drop-Reply: 1\r\n"
                 );
@@ -58,7 +75,13 @@ impl Loopback {
                 .lines()
                 .skip(1)
                 .filter_map(|line| line.split_once(':'))
-                .map(|(name, value)| (name.into(), value.trim().into()))
+                .map(|(name, value)| {
+                    let value = match (name, value.trim()) {
+                        ("Location", "/tus/1") => LOCATION,
+                        (_, value) => value,
+                    };
+                    (name.into(), value.into())
+                })
                 .collect(),
             body: reply.body,
         })
@@ -81,13 +104,27 @@ fn session(length: u64) -> io::Result<Upload> {
     Upload::restore(LOCATION, length).map_err(io::Error::other)
 }
 
-pub(super) fn create(root: &Path, length: u64) -> io::Result<Upload> {
-    let headers = format!("{TUS}Upload-Length: {length}\r\n");
-    let reply = client(root)?.request(CREATE, &headers, &[])?;
-    if reply.status != 201 || !reply.headers.lines().any(|line| line == "Location: /tus/1") {
+fn sdk(root: &Path) -> io::Result<putio_sdk::Client<Loopback>> {
+    let transport = Loopback {
+        client: Arc::new(client(root)?),
+        root: root.to_owned(),
+    };
+    let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
+    Ok(putio_sdk::Client::new(transport, Some(token)))
+}
+
+pub(in crate::service) fn create(
+    root: &Path,
+    runtime: &tokio::runtime::Runtime,
+    target: sync_core::profile::upload::Creation<'_>,
+) -> io::Result<Upload> {
+    let session = runtime
+        .block_on(sdk(root)?.create_upload(target.name, target.parent, target.length))
+        .map_err(io::Error::other)?;
+    if session.location() != LOCATION {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    session(length)
+    Ok(session)
 }
 
 pub(in crate::service) enum Trigger<'a> {
@@ -102,12 +139,7 @@ pub(in crate::service) fn resume(
     length: u64,
     trigger: Trigger<'_>,
 ) -> io::Result<()> {
-    let transport = Loopback {
-        client: Arc::new(client(root)?),
-        root: root.to_owned(),
-    };
-    let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
-    let mut sdk = putio_sdk::Client::new(transport, Some(token));
+    let mut sdk = sdk(root)?;
     let frozen = root
         .join("clock-ms")
         .try_exists()?

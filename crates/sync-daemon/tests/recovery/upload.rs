@@ -22,6 +22,11 @@ fn race(case: &Case, commands: [Command; 2]) -> [io::Result<Outcome>; 2] {
 }
 
 fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Result<()> {
+    check_progress(case, request, phase, bounds)?;
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])
+}
+
+fn check_progress(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Result<()> {
     let db = Connection::open_with_flags(
         case.root.join("runtime.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -41,7 +46,7 @@ fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Re
         record["outcome"]["Ambiguous"],
         serde_json::to_value(progress.source())?
     );
-    case.checkpoint(1, &[(2, MOVIE, MOVIE)])
+    Ok(())
 }
 
 fn set_clock(case: &Case, ms: u128) -> io::Result<()> {
@@ -54,6 +59,50 @@ fn wait_for_upload(case: &Case, request: &str) -> io::Result<()> {
     let signal = case.root.join(format!("upload-advanced-{request}"));
     wait(|| signal.try_exists())?;
     fs::remove_file(signal)
+}
+
+#[test]
+fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    case.files(&[(2, "movie?.mp4", b"old")])?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    let local = case.local.join("movie_.mp4");
+    assert_eq!(fs::read(&local)?, b"old");
+    fs::write(&local, b"new")?;
+    fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+    case.call(Command::Stop)?;
+    assert!(
+        case.call(prepare(SECOND, 2))
+            .unwrap_err()
+            .to_string()
+            .contains("Sync stopped")
+    );
+    case.call(Command::Start)?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    drop(owner);
+    let owner = case.start()?;
+    case.call(Command::Stop)?;
+    fs::remove_file(case.root.join("replica.json"))?;
+    assert!(
+        case.call(prepare(SECOND, 2))
+            .unwrap_err()
+            .to_string()
+            .contains("Sync stopped")
+    );
+    case.files(&[(2, "movie?.mp4", b"old")])?;
+    case.call(Command::Start)?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    drop(owner);
+    case.checkpoint(1, &[(2, "movie?.mp4", "movie_.mp4")])?;
+    check_progress(&case, SECOND, Phase::Bound, (0, 0))?;
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE, CREATE, VALIDATE]);
+    assert_eq!(
+        record.upload_metadata.as_deref(),
+        Some("name bW92aWU/Lm1wNA==,parent_id MQ==,no-torrent dHJ1ZQ==,overwrite ZmFsc2U=")
+    );
+    Ok(())
 }
 
 #[test]

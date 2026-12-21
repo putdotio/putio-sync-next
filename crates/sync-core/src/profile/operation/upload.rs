@@ -9,6 +9,12 @@ pub use retry::{InFlight, Schedule, Worker};
 
 pub const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 
+pub struct Creation<'a> {
+    pub name: &'a str,
+    pub parent: putio_sdk::FileId,
+    pub length: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Completion {
     File(u64),
@@ -291,12 +297,16 @@ impl Profile {
         pair: &str,
         remote: u64,
         request: &str,
-        create_and_store: impl FnOnce(Receipt) -> io::Result<Upload>,
+        create_and_store: impl FnOnce(Creation<'_>) -> io::Result<Upload>,
     ) -> io::Result<RemoteDecision> {
         let decision = self.remote_update(source, revision, pair, remote, request)?;
         if let RemoteDecision::SubmitOnce(file) = decision {
             let mut op = self.operation(source.catalog.account(), request)?;
-            let session = create_and_store(file)?;
+            let session = create_and_store(Creation {
+                name: &op.mapping.remote,
+                parent: putio_sdk::FileId::new(op.directory.parent),
+                length: file.content.size,
+            })?;
             if session.length() != file.content.size {
                 return Err(invalid());
             }
