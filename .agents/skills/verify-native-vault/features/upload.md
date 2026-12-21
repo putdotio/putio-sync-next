@@ -28,12 +28,22 @@ The model excludes writes after deletion and makes no guarantee of eventual unlo
 From the checkout root run:
 
 ```sh
-cargo test --frozen -p sync-daemon --bin sync-daemon journey::restart
+cargo test --frozen -p sync-daemon --bin sync-daemon transport::tests::journey::
 ```
 
-Require all four [restart tests](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/restart.rs) to run and pass:
+Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey.rs) and [journal recovery](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/retry.rs):
+
+- Reject the wrong account, a future API deadline, unavailable storage and an occupied entry before reserving a request.
+- Reopen with an [occupied entry](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921889365). Keep its address private. Require guidance to check the destination and avoid resubmission.
+- Change the local source while opening storage. Require an unchanged cursor and no claim.
+- Lose the creation reply or fail the private save. Reopen without a second POST.
+- Interrupt journal binding after the private save. Two reopens must preserve the entry and the ambiguous claim without scheduling a retry.
+- Check [both PATCH timeouts](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921750213). Advance the clock on the runtime that drives PATCH.
+
+Require all five [restart tests](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/restart.rs) to run and pass:
 
 - The live transport refuses dispatch before vault access.
+- A [failed listing](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921424503) or missing isolation blocks creation before storage opens.
 - A different location of equal length survives cleanup. A failed SQLite save after removal leaves cleanup pending.
   Reopen the profile. Missing storage entries complete cleanup without another HTTP request. Reconciliation then binds file 42.
 - A lost final reply followed by a full offset and a transfer-only receipt each retain the location.
@@ -51,11 +61,13 @@ and [reversed cleanup order](https://github.com/putdotio/putio-sync-next/issues/
 cargo test --frozen -p sync-daemon --features fixture --test recovery upload::in_flight
 ```
 
-Require ten [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
+Require eleven [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
 Check the [queue and offset controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7913489388) when changing request ordering.
 Stop and Cancel must respond during the request. Reject the wrong account.
 Queue up to 16 ordinary commands in arrival order. Reject overflow and superseded Start or Retry.
 Check that restart respects the saved control after a lost reply or owner exit.
+Edit bytes beyond the next chunk during HEAD. Require no PATCH and no automatic retry after restoring the source.
+Explicit retry sends four bytes. Automatic continuation sends the last two. Reconcile only file 42 after restart.
 
 | Outstanding request | Required recovery state |
 |---|---|
@@ -74,7 +86,9 @@ Vault starts at logout execution. Retire starts from a saved operation. Neither 
 
 In each isolated [native run](../SKILL.md#hosted-macos-and-linux):
 
-1. Check that the locked store refuses read, overwrite and removal of the [scoped entries](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
+1. In `save`, require [owner creation](../../../../crates/sync-daemon/src/service/auth/dispatch.rs) on the [single-threaded runtime](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921538300).
+   A separate native handle must read the saved location. Reopen the profile and require `Bound` at `0..0` before sending bytes.
+   Check that the locked store refuses read, overwrite and removal of the [scoped entries](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
 2. Require the [driver](../../../../crates/sync-daemon/src/service/auth/vault/native/driver.rs) to catch both controls with exit 101:
    `wrong-profile` → `missing saved upload location`; `unlocked-upload` → `upload location readable while expecting a lock`.
 3. Require `reload` to restore the interrupted session in a fresh process.
