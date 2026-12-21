@@ -819,17 +819,22 @@ impl Profile {
             return Ok((op, warning));
         }
         if matches!(op.outcome, Outcome::Ambiguous(_))
-            && op
-                .upload
-                .as_ref()
-                .is_some_and(|progress| progress.phase() == upload::Phase::Review)
+            && let Some(progress) = &op.upload
         {
-            return Ok((
-                op,
-                Some(
+            use upload::{Completion, Phase};
+            let warning = match progress.phase() {
+                Phase::Review => Some(
                     "Sync could not verify the upload session. Check the remote file before taking further action. Do not resubmit the upload.",
                 ),
-            ));
+                Phase::ReceiptUnknown => Some(
+                    "Sync could not confirm the upload. Check the original file and the destination folder. Do not resubmit the upload.",
+                ),
+                Phase::Confirmed(Completion::Transfer(_)) => Some(
+                    "Sync received a transfer ID instead of a file ID. Check Transfers and the destination folder. Do not resubmit the upload.",
+                ),
+                Phase::Bound | Phase::Confirmed(Completion::File(_)) => None,
+            };
+            return Ok((op, warning));
         }
         if !matches!(op.change, Change::Create | Change::Replace(_)) {
             return Ok((op, None));

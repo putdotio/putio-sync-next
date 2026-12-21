@@ -131,6 +131,38 @@ fn confirmed_file_cannot_be_recovered_from_identical_bytes_at_original_id() -> i
 }
 
 #[test]
+fn inspection_explains_missing_file_receipts_without_resubmitting() -> io::Result<()> {
+    use sync_testkit::api::VALIDATE;
+    for (receipt, reason) in [
+        (None, "could not confirm"),
+        (Some(Completion::Transfer(9)), "transfer ID"),
+    ] {
+        let case = pending(receipt)?;
+        case.files(&[(9, MOVIE, b"new")])?;
+        for _ in 0..2 {
+            let owner = case.start()?;
+            let snapshot = case.call(op(SECOND, Step::Inspect))?;
+            let operation = snapshot.operation.unwrap();
+            assert_eq!(operation.outcome, Outcome::Ambiguous);
+            assert_eq!(operation.remote, 2);
+            assert!(operation.retry.is_none());
+            let warning = snapshot.warning.expect("missing file receipt guidance");
+            assert!(warning.contains(reason));
+            assert!(warning.contains("Do not resubmit"));
+            assert!(!warning.contains("https:"));
+            drop(owner);
+            case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+            assert_eq!(
+                retry(&case, &upload_listing(&case, true)?)?,
+                RemoteDecision::Inspect
+            );
+        }
+        assert_eq!(case._fixture.finish()?.requests, [VALIDATE; 3]);
+    }
+    Ok(())
+}
+
+#[test]
 fn only_a_matching_file_receipt_can_identify_a_replacement() -> io::Result<()> {
     for receipt in [
         Some(Completion::Transfer(9)),
