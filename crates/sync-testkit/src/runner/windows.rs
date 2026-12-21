@@ -100,11 +100,22 @@ fn directory_junction(root: &Path) -> io::Result<bool> {
     fs::create_dir(&target)?;
     fs::write(target.join("sample"), b"keep")?;
     let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
-    let result = Command::new(Path::new(&windows).join("System32/cmd.exe"))
+    let result = Command::new(Path::new(&windows).join("System32").join("cmd.exe"))
         .current_dir(root)
         .args(["/d", "/c", "mklink", "/J", "junction", "directory"])
         .output()?;
     if !result.status.success() {
+        let message = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+        let reason = if message.contains("access is denied") || message.contains("privilege") {
+            "permission"
+        } else if message.contains("syntax") || message.contains("not recognized") {
+            "command"
+        } else if message.contains("cannot find") {
+            "path"
+        } else {
+            "unknown"
+        };
+        eprintln!("mklink: {} ({reason})", result.status);
         return Err(io::Error::other("Cannot create a directory junction."));
     }
     let linked = is_junction(&link)? && fs::read(link.join("sample"))? == b"keep";
