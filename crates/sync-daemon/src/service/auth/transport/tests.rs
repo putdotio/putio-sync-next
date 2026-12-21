@@ -69,6 +69,7 @@ enum Reply {
     Offset,
     Lost,
     LostAfterPrefix { sent: Range<usize>, accepted: usize },
+    DisconnectAfterRead { declared: Range<usize>, read: usize },
     Stall(mpsc::Sender<()>),
 }
 
@@ -134,12 +135,21 @@ fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut 
         assert_eq!(headers["upload-offset"], stored.len().to_string());
         let start = stored.len();
         assert!((1..=DATA.len() - start).contains(&length));
-        let mut body = vec![0; length];
+        let read = match reply {
+            Reply::DisconnectAfterRead { declared, read } => {
+                assert_eq!(start..start + length, *declared);
+                assert!((1..length).contains(read));
+                *read
+            }
+            _ => length,
+        };
+        let mut body = vec![0; read];
         stream.read_exact(&mut body).unwrap();
-        assert_eq!(body, &DATA[start..start + length]);
+        assert_eq!(body, &DATA[start..start + read]);
         let accepted = match reply {
             Reply::Headers(raw) if !raw.starts_with("204 ") => 0,
             Reply::Headers(_) | Reply::Lost | Reply::Stall(_) => length,
+            Reply::DisconnectAfterRead { .. } => read,
             Reply::LostAfterPrefix { sent, accepted } => {
                 assert_eq!(start..start + length, *sent);
                 assert!(*accepted < length);
@@ -204,7 +214,9 @@ fn exercise<const N: usize>(
                         "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: {}",
                         stored.len()
                     ),
-                    Reply::Lost | Reply::LostAfterPrefix { .. } => continue,
+                    Reply::Lost
+                    | Reply::LostAfterPrefix { .. }
+                    | Reply::DisconnectAfterRead { .. } => continue,
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();
                         let closed = stream.read(&mut [0]).map_err(|e| e.kind());

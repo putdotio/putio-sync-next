@@ -296,6 +296,49 @@ fn check_pending(root: &Path, phase: Phase, bounds: (u64, u64)) -> io::Result<()
 }
 
 #[test]
+fn disconnected_patch_reopens_at_the_prefix_read_by_the_server() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, local) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::DisconnectAfterRead {
+                    declared: 0..9,
+                    read: 4,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::DisconnectAfterRead {
+                    declared: 4..7,
+                    read: 1,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Headers(FINISHED)),
+        ],
+        |root, server| {
+            let attempt = attempts(root, server);
+            failure(attempt(9), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (0, 9))?;
+            failure(attempt(3), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (4, 7))?;
+            let confirmed = Phase::Confirmed(Completion::File(42));
+            assert_eq!(attempt(9)?, confirmed);
+            check_pending(root, confirmed, (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
+    assert_eq!(fs::read(local.join(NAME))?, DATA);
+    check_private(&root)
+}
+
+#[test]
 fn partial_patches_resume_with_smaller_then_larger_chunks_after_reopen() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
