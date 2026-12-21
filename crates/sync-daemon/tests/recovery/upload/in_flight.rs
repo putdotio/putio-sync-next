@@ -34,6 +34,15 @@ fn reply(stream: UnixStream) -> io::Result<Snapshot> {
 }
 
 fn receive(server: &TcpListener, route: &str, body: &[u8]) -> io::Result<TcpStream> {
+    receive_at(server, route, body, 0).map(|(socket, _)| socket)
+}
+
+fn receive_at(
+    server: &TcpListener,
+    route: &str,
+    body: &[u8],
+    offset: usize,
+) -> io::Result<(TcpStream, Vec<u8>)> {
     let mut stream = None;
     wait(|| match server.accept() {
         Ok((socket, _)) => {
@@ -50,6 +59,7 @@ fn receive(server: &TcpListener, route: &str, body: &[u8]) -> io::Result<TcpStre
     let mut lines = reader.by_ref().lines();
     assert_eq!(lines.next().unwrap()?, format!("{route} HTTP/1.1"));
     let mut length = None;
+    let mut upload_offset = None;
     for line in lines {
         let line = line?;
         if line.is_empty() {
@@ -58,12 +68,16 @@ fn receive(server: &TcpListener, route: &str, body: &[u8]) -> io::Result<TcpStre
         if let Some(value) = line.strip_prefix("Content-Length: ") {
             length = Some(value.parse::<usize>().unwrap());
         }
+        if let Some(value) = line.strip_prefix("Upload-Offset: ") {
+            upload_offset = Some(value.parse::<usize>().unwrap());
+        }
     }
     assert_eq!(length, Some(body.len()));
+    assert_eq!(upload_offset, (route == APPEND).then_some(offset));
     let mut bytes = vec![0; body.len()];
     reader.read_exact(&mut bytes)?;
     assert_eq!(bytes, body);
-    Ok(reader.into_inner())
+    Ok((reader.into_inner(), bytes))
 }
 
 fn answer(mut socket: TcpStream, status: u16, length: usize, extra: &str) -> io::Result<()> {
@@ -355,4 +369,127 @@ fn automatic_patch_preserves_control_before_owner_death() -> io::Result<()> {
         restart(case, server, Held::Lost, stop)?;
     }
     Ok(())
+}
+
+fn delayed_patch(data: &[u8], stop: bool, crash: bool) -> io::Result<()> {
+    let (case, owner, server) = begin(data)?;
+    let endpoint = case.root.join("endpoint");
+    let (owner, outstanding, delayed) = thread::scope(|scope| -> io::Result<_> {
+        let retry = scope.spawn(|| case.call(op(SECOND, Step::Retry)));
+        answer(
+            receive(&server, OFFSET, &[])?,
+            200,
+            data.len(),
+            "Upload-Offset: 0\r\n",
+        )?;
+        let (socket, delayed) = receive_at(&server, APPEND, &data[..4], 0)?;
+        case.hold("UploadTimer")?;
+        let result = if crash {
+            drop(owner);
+            fs::write(&endpoint, &case._fixture.address)?;
+            (case.spawn()?, Some(socket), delayed)
+        } else {
+            drop(socket);
+            (owner, None, delayed)
+        };
+        assert!(retry.join().unwrap().is_err());
+        Ok(result)
+    })?;
+    case.paused("UploadTimer")?;
+    claim(&case, SECOND, Phase::Bound, (0, 4))?;
+    fs::write(&endpoint, server.local_addr()?.to_string())?;
+    set_clock(&case, 102000)?;
+    case.release()?;
+    case.call(Command::Snapshot)?;
+    let probe = receive(&server, OFFSET, &[])?;
+    interrupt_request(&case, &probe, stop)?;
+    case.hold("UploadTimer")?;
+    answer(probe, 200, data.len(), "Upload-Offset: 0\r\n")?;
+    case.paused("UploadTimer")?;
+    claim(&case, SECOND, Phase::Bound, (0, 4))?;
+    let mut stored = delayed;
+    drop(outstanding);
+    drop(owner);
+    case.release()?;
+
+    fs::write(&endpoint, &case._fixture.address)?;
+    set_clock(&case, 900000)?;
+    let owner = case.start()?;
+    fs::write(&endpoint, server.local_addr()?.to_string())?;
+    let inspected = case.call(op(SECOND, Step::Inspect))?;
+    assert_eq!(inspected.stopped, stop);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let phase = thread::scope(|scope| -> io::Result<_> {
+        let resume = scope.spawn(|| -> io::Result<()> {
+            if stop {
+                assert!(!case.call(Command::Start)?.stopped);
+                wait_for_upload(&case, SECOND)
+            } else {
+                assert!(inspected.warning.unwrap().contains("retries cancelled"));
+                case.call(op(SECOND, Step::Retry))?;
+                Ok(())
+            }
+        });
+        let head = receive(&server, OFFSET, &[])?;
+        answer(
+            head,
+            200,
+            data.len(),
+            &format!("Upload-Offset: {}\r\n", stored.len()),
+        )?;
+        let phase = if stored.len() == data.len() {
+            Phase::ReceiptUnknown
+        } else {
+            let (socket, suffix) =
+                receive_at(&server, APPEND, &data[stored.len()..], stored.len())?;
+            stored.extend(suffix);
+            answer(
+                socket,
+                204,
+                data.len(),
+                &format!("Upload-Offset: {}\r\nPutio-File-Id: 42\r\n", stored.len()),
+            )?;
+            Phase::Confirmed(Completion::File(42))
+        };
+        resume.join().unwrap()?;
+        Ok(phase)
+    })?;
+    assert_eq!(stored, data);
+    let length = data.len() as u64;
+    claim(&case, SECOND, phase, (length, length))?;
+    drop(owner);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let record = case._fixture.finish()?;
+    let mut expected = vec![VALIDATE, CREATE, VALIDATE];
+    if crash {
+        expected.push(VALIDATE);
+    }
+    assert_eq!(record.requests, expected);
+    Ok(())
+}
+
+#[test]
+fn delayed_patch_after_owner_death_and_stop() -> io::Result<()> {
+    delayed_patch(b"longer", true, true)
+}
+
+#[test]
+fn delayed_patch_after_lost_reply_and_cancel() -> io::Result<()> {
+    delayed_patch(b"longer", false, false)
+}
+
+#[test]
+fn delayed_patch_without_receipt_after_stop() -> io::Result<()> {
+    delayed_patch(b"full", true, true)
+}
+
+#[test]
+fn delayed_patch_without_receipt_after_cancel() -> io::Result<()> {
+    delayed_patch(b"full", false, false)
 }
