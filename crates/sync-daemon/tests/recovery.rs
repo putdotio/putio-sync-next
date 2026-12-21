@@ -2,6 +2,8 @@
 
 #[path = "recovery/reconcile.rs"]
 mod reconcile;
+#[path = "recovery/removals.rs"]
+mod removals;
 #[path = "recovery/trace.rs"]
 mod trace;
 
@@ -376,6 +378,23 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
     assert!(other.call(op(FIRST, Step::Inspect)).is_err());
     drop(restarted);
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let _owner = case.start()?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    let cli = |args: &[&str]| -> io::Result<String> {
+        let output = isolated(&build.join("debug/putio-sync"), &case.root)
+            .args(["--profile", "."])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        Ok(String::from_utf8(output.stdout).unwrap())
+    };
+    assert!(cli(&["plan", "7", "films"])?.contains("Review missing local copy"));
+    let rescan = ["operation", "rescan", "7", "2", "films"];
+    assert!(cli(&rescan)?.contains("RemovedLocally"));
+    assert!(cli(&["plan", "7", "films"])?.contains("No changes proposed."));
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert!(cli(&rescan)?.contains("Committed"));
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
     Ok(())
 }
 
@@ -1358,7 +1377,7 @@ fn locked_or_newer_database_and_incompatible_client_fail_closed() -> io::Result<
     let _owner = case.start()?;
     let mut stream = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(b"[4,{\"SetLimit\":{\"revision\":7,\"kib\":123}}]\n")?;
+    stream.write_all(b"[5,{\"SetLimit\":{\"revision\":7,\"kib\":123}}]\n")?;
     assert_eq!(stream.read(&mut [0])?, 0);
     assert_eq!(case.call(Command::Snapshot)?.revision, 7);
     assert_eq!(fs::read_to_string(case.root.join("config.toml"))?, INITIAL);

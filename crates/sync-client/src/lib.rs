@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SOCKET: &str = "owner.sock";
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -19,6 +19,11 @@ pub enum Command {
     Snapshot,
     Stop,
     Start,
+    RescanLocal {
+        account: u64,
+        revision: u64,
+        name: String,
+    },
     PrepareLocal {
         account: u64,
         revision: u64,
@@ -89,6 +94,7 @@ pub enum Outcome {
     RolledBack,
     Committed,
     Recovered,
+    RemovedLocally,
     Cancelled,
     CleanupPending,
 }

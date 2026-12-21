@@ -40,7 +40,7 @@ impl Operation {
             ))
         };
         match &self.change {
-            Change::RemoteUpdate(_) => Err(stale()),
+            Change::RemoteUpdate(_) | Change::Remove => Err(stale()),
             Change::Rename { from, receipt: old } => {
                 let original = receipt(dir, from)?;
                 if original.is_some_and(|found| found.identity == old.identity)
@@ -84,23 +84,21 @@ impl Profile {
     fn rollback_root(&self, op: &Operation, scratch: &File) -> io::Result<File> {
         self.running()?;
         let scope = &op.directory;
-        self.plan_root(scope.account, &scope.pair)?;
-        let settings = super::super::parse(&self.active)?
-            .2
-            .remove(&scope.account)
-            .ok_or_else(stale)?;
+        let settings = Self::checked_settings(&self.root, &self.active, scope.account)?;
         let pair = settings.pairs.get(&scope.pair).ok_or_else(stale)?;
         let filters = Filters::new(&settings.exclude, &pair.exclude)?;
-        if filters.excluded(Path::new(&op.mapping.local))
-            || matches!(&op.change, Change::Rename { from, .. } if filters.excluded(Path::new(from)))
+        let prefix = op
+            .subfolder
+            .as_ref()
+            .map_or(Path::new(""), |s| s.path.as_path());
+        if filters.excluded(&prefix.join(&op.mapping.local))
+            || matches!(&op.change, Change::Rename { from, .. } if filters.excluded(&prefix.join(from)))
         {
             return Err(io::Error::other(
                 "Review the folder exclusions before rollback.",
             ));
         }
-        let dir = self
-            .bindings
-            .recovery_root(&self.root, &settings, scope, &op.identity)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
         if dir.metadata()?.dev() != scratch.metadata()?.dev() {
             return Err(stale());
         }
@@ -135,7 +133,7 @@ impl Profile {
             op.undo(&scratch, &self.rollback_root(&op, &scratch)?, file)?;
             op.outcome = Outcome::RollingBack(file);
             op.retry = None;
-            self.journal.save(&op, None, &mut observe)?;
+            self.journal.save(&op, &mut observe)?;
             observe(Boundary::RollingBack)?;
         }
         let target = &op.mapping.local;
@@ -167,7 +165,7 @@ impl Profile {
             previous = Some(action);
         }
         op.outcome = Outcome::RolledBack;
-        self.journal.save(&op, None, &mut observe)?;
+        self.journal.finish(&op, None, &mut observe)?;
         observe(Boundary::RolledBack)?;
         Ok(op)
     }

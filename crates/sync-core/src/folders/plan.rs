@@ -5,14 +5,18 @@
 //! rejects depth 64. New names use a 1024-byte path budget including the
 //! separator and terminator, and a 255-byte maximum per component.
 
-use super::{Bindings, Catalog, Filters, Root, Settings, local};
+use super::{Bindings, Catalog, Filters, Mode, Root, Settings, local};
 use crate::filenames::Directory;
-use crate::planner::{Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote};
+use crate::planner::{
+    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Verified,
+};
 use rustix::fs::FileType;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Eq, PartialEq)]
@@ -31,6 +35,29 @@ pub(crate) struct Poll {
     pub plan: Plan,
     pub local: Vec<Local>,
     pub remote: [u8; 32],
+    pub mode: Mode,
+    pub subfolder: Option<Subfolder>,
+    pub observed: BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Subfolder {
+    pub root: u64,
+    pub root_identity: Vec<u8>,
+    pub path: PathBuf,
+}
+
+impl Subfolder {
+    pub(crate) fn key(&self, dir: &File) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(self, local::directory_key(dir)?))?)
+    }
+}
+
+pub(crate) struct Request<'a> {
+    pub name: &'a str,
+    pub revision: u64,
+    pub file: Option<u64>,
 }
 
 fn incomplete() -> io::Error {
@@ -89,10 +116,11 @@ impl Bindings {
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
-        name: &str,
-        revision: u64,
-        load: impl FnOnce(Directory, &[u8]) -> io::Result<Baseline>,
+        request: Request<'_>,
+        load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
+        removals: impl FnOnce(&Directory, &[u8]) -> io::Result<BTreeMap<u64, Verified>>,
     ) -> io::Result<Poll> {
+        let name = request.name;
         let binding = self
             .0
             .get(&catalog.account)
@@ -106,7 +134,7 @@ impl Bindings {
             return Err(incomplete());
         }
         let inspect = || Root::inspect(&pair.local, profile, Some(&binding.root));
-        settings.poll(catalog, name, revision, inspect, load)
+        settings.poll(catalog, request, inspect, load, removals)
     }
 }
 
@@ -114,25 +142,39 @@ impl Settings {
     fn poll(
         &self,
         catalog: &Catalog,
-        name: &str,
-        revision: u64,
+        request: Request<'_>,
         mut inspect: impl FnMut() -> io::Result<(Root, File)>,
-        load: impl FnOnce(Directory, &[u8]) -> io::Result<Baseline>,
+        load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
+        removals: impl FnOnce(&Directory, &[u8]) -> io::Result<BTreeMap<u64, Verified>>,
     ) -> io::Result<Poll> {
+        let Request {
+            name,
+            revision,
+            file,
+        } = request;
         let pair = &self.pairs[name];
+        let focus = match file {
+            None => pair.remote,
+            Some(id) => *catalog
+                .entries
+                .get(&id)
+                .filter(|entry| !entry.directory && entry.ancestors.contains(&pair.remote))
+                .and_then(|entry| entry.ancestors.last())
+                .ok_or_else(incomplete)?,
+        };
         let filters = Filters::new(&self.exclude, &pair.exclude)?;
         let (root, dir) = inspect()?;
         let identity = root.key()?;
-        let marker = root.marker.ok_or_else(incomplete)?;
-        let mut baseline = Some(load(
-            Directory {
-                account: catalog.account,
-                pair: name.into(),
-                root_marker: marker.clone(),
-                parent: pair.remote,
-            },
-            &identity,
-        )?);
+        let root = Directory {
+            account: catalog.account,
+            pair: name.into(),
+            root_marker: root.marker.ok_or_else(incomplete)?,
+            parent: pair.remote,
+        };
+        let removed = match pair.mode {
+            Mode::Download => removals(&root, &identity)?,
+            Mode::TwoWay => BTreeMap::new(),
+        };
         let local = scan(&dir, &filters)?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
@@ -168,19 +210,39 @@ impl Settings {
         }
         let mut items = Vec::new();
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
-        let mut top = None;
+        let mut selected = None;
         let mut budget = 128 * 1024;
         let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
         let epoch = getrandom::u64().map_err(|_| incomplete())?;
         while let Some((prefix, parent)) = queue.pop_front() {
             let directory = Directory {
-                account: catalog.account,
-                pair: name.into(),
-                root_marker: marker.clone(),
                 parent: parent.unwrap_or_default(),
+                ..root.clone()
             };
-            let saved = if prefix.as_os_str().is_empty() {
-                baseline.take().ok_or_else(incomplete)?
+            let (handle, key, subfolder) = if prefix.as_os_str().is_empty() {
+                (Some(dir.try_clone()?), identity.clone(), None)
+            } else if pair.mode == Mode::Download
+                && parent.is_some()
+                && local
+                    .get(&prefix)
+                    .is_some_and(|item| item.kind == Kind::Directory)
+            {
+                let handle = local::descendant(&dir, &prefix)?;
+                if Some(handle.metadata()?.ino()) != local[&prefix].identity {
+                    return Err(incomplete());
+                }
+                let folder = Subfolder {
+                    root: pair.remote,
+                    root_identity: identity.clone(),
+                    path: prefix.clone(),
+                };
+                let key = folder.key(&handle)?;
+                (Some(handle), key, Some(folder))
+            } else {
+                (None, Vec::new(), None)
+            };
+            let saved = if handle.is_some() {
+                load(directory.clone(), &key)?
             } else {
                 Baseline::empty(directory.clone())?
             };
@@ -192,23 +254,28 @@ impl Settings {
                 local: epoch,
                 remote: epoch,
             };
-            let children = parent
+            let mut children = parent
                 .and_then(|id| remotes.remove(&id))
                 .unwrap_or_default();
+            children.retain(|entry| match entry.kind {
+                Kind::File(Some(version)) => removed.get(&entry.id) != Some(&version),
+                _ => true,
+            });
             let mut leaves = locals.remove(prefix.as_path()).unwrap_or_default();
             for item in &mut leaves {
                 if let Some(entry) = saved.names.reverse(&item.name)
                     && let Some(old) = saved.files.get(&entry.id)
                     && item.identity == Some(old.identity)
                     && matches!(item.kind, Kind::File(_))
-                    && let Some(file) = local::receipt(&dir, &item.name)?
+                    && let Some(file) =
+                        local::receipt(handle.as_ref().ok_or_else(incomplete)?, &item.name)?
                     && file.identity == old.identity
                 {
                     item.kind = Kind::File(Some(file.content));
                 }
             }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
-            let plan = saved
+            let mut plan = saved
                 .plan(
                     &generation,
                     &Observation::Complete(generation.clone(), leaves.clone()),
@@ -216,7 +283,13 @@ impl Settings {
                     1024usize.saturating_sub(used),
                 )
                 .map_err(|_| incomplete())?;
-            for change in &plan.changes {
+            for change in &mut plan.changes {
+                if let Some(id) = change.remote
+                    && removed.contains_key(&id)
+                    && catalog.verified(id).is_none()
+                {
+                    change.action = Action::Conflict;
+                }
                 let path = prefix.join(&change.local);
                 let folder = match change.remote {
                     Some(id) => catalog
@@ -247,8 +320,15 @@ impl Settings {
                     });
                 }
             }
-            if prefix.as_os_str().is_empty() {
-                top = Some((saved, plan, leaves));
+            if parent == Some(focus) {
+                selected = Some((
+                    saved,
+                    plan,
+                    leaves,
+                    handle.ok_or_else(incomplete)?,
+                    key,
+                    subfolder,
+                ));
             }
         }
         if scan(&inspect()?.1, &filters)? != local {
@@ -256,7 +336,8 @@ impl Settings {
         }
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
-        let (baseline, plan, local) = top.ok_or_else(incomplete)?;
+        let observed = local.values().filter_map(|item| item.identity).collect();
+        let (baseline, plan, local, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
         Ok(Poll {
             items,
             dir,
@@ -265,6 +346,9 @@ impl Settings {
             plan,
             local,
             remote,
+            mode: pair.mode,
+            subfolder,
+            observed,
         })
     }
 }
@@ -309,10 +393,15 @@ mod tests {
         let inspect = || Root::inspect(&library, &profile, Some(&root));
         let mut opens = 0;
         let empty = |directory, _: &[u8]| Baseline::empty(directory);
+        let no_removals = |_: &Directory, _: &[u8]| Ok(BTreeMap::new());
+        let request = || Request {
+            name: "films",
+            revision: 1,
+            file: None,
+        };
         let result = settings.poll(
             &catalog,
-            "films",
-            1,
+            request(),
             || {
                 opens += 1;
                 if opens == 2 {
@@ -321,12 +410,15 @@ mod tests {
                 inspect()
             },
             empty,
+            no_removals,
         );
         assert_eq!(result.unwrap_err().to_string(), incomplete().to_string());
         assert_eq!(fs::read(library.join("film"))?, b"local edit");
         assert!(!library.join("extras").try_exists()?);
         assert_eq!(
-            settings.poll(&catalog, "films", 1, inspect, empty)?.items,
+            settings
+                .poll(&catalog, request(), inspect, empty, no_removals)?
+                .items,
             [
                 PlanItem {
                     path: "extras".into(),
