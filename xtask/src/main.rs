@@ -151,7 +151,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if !sync_testkit::runner::checkout_root() {
         report("runner", "blocked", sync_testkit::runner::ROOT_REMEDY);
         return ExitCode::from(3);
@@ -188,12 +188,17 @@ fn main() -> ExitCode {
             .is_ok_and(|out| out.status.success()),
         "Install tar with gzip support and add it to PATH.",
     );
+    let fetch: &[&str] = if cfg!(windows) {
+        &["fetch", "--frozen", "--target", "host-tuple"]
+    } else {
+        &["fetch", "--frozen"]
+    };
     passed &= check(
         "dependencies",
-        run(&["fetch", "--frozen"]),
+        run(fetch),
         "Run cargo fetch --locked with network access.",
     );
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         passed &= sync_testkit::runner::doctor(json).unwrap_or_else(|error| {
             eprintln!("{error}");
@@ -263,7 +268,7 @@ fn main() -> ExitCode {
             scenario::verify(),
             "Run cargo xtask scenario shared-state --seed 42 on Linux or macOS with a PTY and loopback.",
         );
-    } else if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    } else if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         report(
             "sync-scenario",
             "unsupported",

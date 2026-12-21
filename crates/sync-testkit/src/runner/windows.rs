@@ -1,0 +1,123 @@
+use crate::capabilities::{DISK_MIB, output};
+pub use crate::capabilities::{ROOT_REMEDY, WINDOWS_REMEDY, checkout_root, doctor};
+use serde_json::{Value, json};
+use std::env::consts::{ARCH, OS};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{OpenOptionsExt, symlink_file};
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::process::Command;
+use std::ptr::null_mut;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, GetDiskFreeSpaceExW, GetVolumeInformationByHandleW,
+};
+
+fn filesystem(root: &Path) -> io::Result<String> {
+    let file = File::create_new(root.join("volume"))?;
+    let mut name = [0u16; 261];
+    let capacity = u32::try_from(name.len()).map_err(io::Error::other)?;
+    // SAFETY: file owns the handle, name is writable for the supplied UTF-16 length.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            capacity,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = name
+        .iter()
+        .position(|&n| n == 0)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let filesystem = String::from_utf16(&name[..end]).map_err(io::Error::other)?;
+    Ok(match filesystem.as_str() {
+        "NTFS" | "ReFS" | "FAT" | "FAT32" | "exFAT" => filesystem,
+        _ => "other".into(),
+    })
+}
+
+fn disk(root: &Path) -> bool {
+    let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated and available is writable for this call.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) };
+    ok != 0 && available >= DISK_MIB * 1024 * 1024
+}
+
+fn file_symlink(root: &Path) -> io::Result<bool> {
+    let target = root.join("target");
+    let link = root.join("link");
+    fs::write(&target, b"sample")?;
+    symlink_file(&target, &link)?;
+    Ok(link.is_symlink() && fs::read(link)? == b"sample")
+}
+
+fn rename_sharing(root: &Path, share: u32) -> io::Result<bool> {
+    let from = root.join("from");
+    let to = root.join("to");
+    fs::write(&from, b"keep")?;
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(&from)?;
+    let denied = fs::rename(&from, &to).is_err_and(|e| {
+        e.raw_os_error().and_then(|n| u32::try_from(n).ok()) == Some(ERROR_SHARING_VIOLATION)
+    });
+    if !denied || to.try_exists()? || fs::read(&from)? != b"keep" {
+        return Ok(false);
+    }
+    drop(reader);
+    let _shared = File::open(&from)?;
+    fs::rename(&from, &to)?;
+    Ok(!from.try_exists()? && fs::read(to)? == b"keep")
+}
+
+fn loopback() -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
+    Ok(())
+}
+
+pub(crate) fn probe() -> io::Result<Value> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().to_owned();
+    let filesystem = filesystem(&root).ok();
+    let disk = disk(&root);
+    let symlink = file_symlink(&root).unwrap_or(false);
+    let sharing = rename_sharing(&root, FILE_SHARE_READ).unwrap_or(false);
+    let cleanup = dir.close().is_ok() && matches!(root.try_exists(), Ok(false));
+    Ok(json!({
+        "os":OS, "arch":ARCH, "filesystem":filesystem, "disk":disk,
+        "file_symlink":symlink, "rename_sharing":sharing, "cleanup":cleanup,
+        "loopback":loopback().is_ok(), "interactive_terminal":io::stdin().is_terminal(),
+        "pty":false, "unix_socket":false, "private_profile":false, "executable":null,
+        "desktop_session_detected":null, "interactive_desktop":false,
+        "volume_mount":false, "installed_client":false,
+        "rustc":output(Command::new("rustc").arg("--version"))?,
+        "cargo":output(Command::new("cargo").arg("--version"))?,
+    }))
+}
+
+#[test]
+fn delete_sharing_does_not_count_as_a_blocked_rename() -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    let dir = tempfile::tempdir()?;
+    assert!(!rename_sharing(
+        dir.path(),
+        FILE_SHARE_READ | FILE_SHARE_DELETE
+    )?);
+    assert_eq!(fs::read(dir.path().join("to"))?, b"keep");
+    dir.close()
+}

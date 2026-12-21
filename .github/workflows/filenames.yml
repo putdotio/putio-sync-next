@@ -13,6 +13,8 @@ on:
       - crates/sync-core/src/filenames*
       - crates/sync-core/src/filenames/**
       - crates/sync-core/tests/filenames.rs
+      - crates/sync-testkit/**
+      - xtask/**
   push:
     branches: [main]
     paths: *inputs
@@ -44,6 +46,18 @@ jobs:
           $env:TMP = $env:TEMP = $scratch.FullName
           $probe = [IO.Path]::GetTempFileName()
           $fs = (Get-Volume -FilePath $probe).FileSystem
-          if ($fs -ne 'NTFS') { throw "Expected NTFS for $probe, found '$fs'" }
-          Write-Host "Filename scratch: $($scratch.FullName) ($fs)"
+          Remove-Item -LiteralPath $probe
+          if ($fs -ne 'NTFS') { throw 'Expected NTFS scratch' }
           cargo test --frozen -p sync-core --test filenames
+      - name: Check the rename control, xtask doctor --json and blocked shared-state
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          $scratch = Join-Path $env:RUNNER_TEMP 'filenames'
+          $env:TMP = $env:TEMP = $scratch
+          cargo test --frozen -p sync-testkit --lib
+          cargo test --frozen -p xtask --test windows -- --nocapture
+          if (Get-ChildItem -Force $scratch) { throw 'Expected empty scratch after the checks' }
+          Remove-Item -LiteralPath $scratch

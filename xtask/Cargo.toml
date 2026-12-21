@@ -3,5 +3,9 @@ name = "xtask"
 edition.workspace = true
 publish.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 sync-testkit = { path = "../crates/sync-testkit" }
+
+[target.'cfg(windows)'.dev-dependencies]
+serde_json = "1"
+tempfile = "3"

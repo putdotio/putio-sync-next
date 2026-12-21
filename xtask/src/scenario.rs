@@ -243,6 +243,18 @@ pub fn run(args: &[String]) -> ExitCode {
     let result = local::execute(request, json);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let result: io::Result<bool> = {
+        #[cfg(windows)]
+        if !request.legacy && request.replay.is_none() {
+            let message = sync_testkit::runner::WINDOWS_REMEDY;
+            if json {
+                println!(
+                    r#"{{"version":2,"check":"runner","scenario":"shared-state","status":"blocked","message":"{message}"}}"#
+                );
+            } else {
+                eprintln!("{message}");
+            }
+            return ExitCode::from(3);
+        }
         let _ = request;
         Err(io::Error::other("Local scenarios need Linux or macOS."))
     };

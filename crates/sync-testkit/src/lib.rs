@@ -1,8 +1,11 @@
 //! Isolated environments and scenarios for Sync tests.
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
 pub mod api;
+mod capabilities;
+#[cfg_attr(windows, path = "runner/windows.rs")]
 pub mod runner;
+#[cfg(not(windows))]
 pub mod scratch;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ubuntu;

@@ -3,10 +3,15 @@ name = "sync-testkit"
 edition.workspace = true
 publish.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 crc32fast = "1"
 getrandom = "0.4"
 httparse = "1"
-nix = { version = "0.31", features = ["fs", "term", "process", "signal"] }
 serde_json = "1"
 tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix = { version = "0.31", features = ["fs", "term", "process", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
