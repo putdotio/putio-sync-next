@@ -61,7 +61,11 @@ fn rename_denied_after_backup_keeps_both_files_for_recovery() -> io::Result<()> 
             },
         );
         assert!(denied);
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("Restore write access"));
+        assert!(error.to_string().contains("retry the same request"));
+        assert!(std::error::Error::source(&error).is_some());
         assert_eq!(
             pair.advance_request(REPLACEMENT, Goal::Commit)
                 .unwrap_err()
