@@ -206,10 +206,11 @@ pub(super) fn detach(root: &Path) -> io::Result<()> {
         return Err(error);
     }
     for (path, _) in inventory(root)? {
-        if IMAGES
+        if let Some(name) = IMAGES
             .iter()
-            .any(|name| root.join(format!("{name}.dmg")) == Path::new(&path))
+            .find(|name| root.join(format!("{name}.dmg")) == Path::new(&path))
         {
+            eprintln!("APFS inventory={name} state=still-attached");
             return Err(io::Error::other("APFS image still attached"));
         }
     }
@@ -270,24 +271,29 @@ fn attach(root: &Path, name: &str, dir: &str, readonly: bool) -> io::Result<Stri
     }
     args.push(&image);
     let attached = native(root, "/usr/bin/hdiutil", &args, &[])?;
-    let devices = entities(root, &attached, "system-entities")?;
+    let devices = entities(root, &attached, "system-entities")
+        .inspect_err(|_| eprintln!("APFS attach={name} failed=inventory"))?;
     fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())?;
     let info = native(root, "/usr/sbin/diskutil", &["info", "-plist", point], &[])?;
     let field = |key| extract(root, &info, key, "string");
     let uuid = field("VolumeUUID")?;
-    if field("MountPoint")? != point
-        || field("FilesystemType")? != "apfs"
-        || mount.metadata()?.dev() == root.metadata()?.dev()
-        || statvfs(&mount)?.flags().contains(FsFlags::ST_RDONLY) != readonly
-        || uuid.len() != 36
-        || !uuid.bytes().enumerate().all(|(i, c)| {
+    let valid_uuid = uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {
                 c == b'-'
             } else {
                 c.is_ascii_hexdigit()
             }
-        })
-    {
+        });
+    let expected_path = field("MountPoint")? == point;
+    let apfs = field("FilesystemType")? == "apfs";
+    let separate = mount.metadata()?.dev() != root.metadata()?.dev();
+    let actual_readonly = statvfs(&mount)?.flags().contains(FsFlags::ST_RDONLY);
+    if !expected_path || !apfs || !separate || actual_readonly != readonly || !valid_uuid {
+        eprintln!(
+            "APFS attach={name} expected_path={expected_path} apfs={apfs} separate={separate} \
+             readonly={actual_readonly} expected_readonly={readonly} valid_uuid={valid_uuid}"
+        );
         return Err(io::Error::other("Invalid private APFS mount"));
     }
     Ok(uuid)
@@ -296,7 +302,7 @@ fn attach(root: &Path, name: &str, dir: &str, readonly: bool) -> io::Result<Stri
 pub(super) fn mount(action: &str) -> io::Result<String> {
     let root = std::env::current_dir()?;
     eprintln!("APFS phase={action}");
-    detach(&root)?;
+    detach(&root).inspect_err(|_| eprintln!("APFS phase={action} failed=detach"))?;
     match action {
         "unplug" => Ok(String::new()),
         "nested" => attach(&root, "original", "Music/nested", true),
