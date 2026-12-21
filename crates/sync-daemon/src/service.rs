@@ -82,8 +82,47 @@ fn serve(
     }
     #[cfg(all(feature = "fixture", drop_persistence))]
     let mut volatile = None;
-    for stream in listener.incoming() {
-        let result = respond(stream?, |command| {
+    #[cfg(feature = "fixture")]
+    let listener = {
+        listener.set_nonblocking(true)?;
+        let _guard = runtime.enter();
+        tokio::net::UnixListener::from_std(listener)?
+    };
+    #[cfg(feature = "fixture")]
+    let mut wakeups = recovery::upload::Wakeups::default();
+    loop {
+        #[cfg(not(feature = "fixture"))]
+        let stream = listener.accept()?.0;
+        #[cfg(feature = "fixture")]
+        let stream = {
+            let delay = match owner.verified_account() {
+                Some(account) => {
+                    wakeups
+                        .next(&mut profile, root, account)
+                        .unwrap_or_else(|error| {
+                            eprintln!("Cannot schedule uploads: {}", error.kind());
+                            Some(std::time::Duration::from_secs(30))
+                        })
+                }
+                None => None,
+            };
+            let accepted = if let Some(delay) = delay {
+                sync_testkit::save_barrier(root, "UploadTimer")?;
+                let delay = delay.min(std::time::Duration::from_secs(60));
+                let Ok(result) = runtime
+                    .block_on(async { tokio::time::timeout(delay, listener.accept()).await })
+                else {
+                    continue;
+                };
+                result?
+            } else {
+                runtime.block_on(listener.accept())?
+            };
+            let stream = accepted.0.into_std()?;
+            stream.set_nonblocking(false)?;
+            stream
+        };
+        let result = respond(stream, |command| {
             #[cfg(all(feature = "fixture", drop_persistence))]
             {
                 if let Command::SetLimit { revision, kib } = command {
@@ -111,7 +150,6 @@ fn serve(
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
-    Ok(())
 }
 
 async fn verify_startup(

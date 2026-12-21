@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::Barrier;
 use sync_client::PlanItem;
+use sync_core::profile::Profile;
 use sync_core::profile::upload::{Phase, Progress};
 use sync_testkit::api::{APPEND, CREATE, OFFSET, VALIDATE};
 
@@ -38,6 +39,103 @@ fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Re
         serde_json::to_value(progress.source())?
     );
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])
+}
+
+fn set_clock(case: &Case, ms: u128) -> io::Result<()> {
+    let next = case.root.join("next-clock");
+    fs::write(&next, ms.to_string())?;
+    fs::rename(next, case.root.join("clock-ms"))
+}
+
+fn wait_for_phase(case: &Case, request: &str, expected: Phase) -> io::Result<()> {
+    let db = Connection::open_with_flags(
+        case.root.join("runtime.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(io::Error::other)?;
+    wait(|| {
+        let data: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM operations WHERE id=?1",
+                [request],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)?;
+        let mut record: serde_json::Value = serde_json::from_slice(&data)?;
+        let progress: Progress = serde_json::from_value(record["upload"].take())?;
+        Ok(progress.phase() == expected)
+    })
+}
+
+#[test]
+fn dropped_reply_arms_an_idle_timer_without_an_owner_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+    set_clock(&case, 100000)?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    case.hold("UploadTimer")?;
+    let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
+    assert!(error.to_string().contains("Transport"), "{error}");
+    case.paused("UploadTimer")?;
+    claim(&case, SECOND, Phase::Bound, (0, 3))?;
+    set_clock(&case, 102000)?;
+    case.release()?;
+    wait_for_phase(&case, SECOND, Phase::ReceiptUnknown)?;
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE, CREATE, OFFSET, APPEND, OFFSET]);
+    assert_eq!(record.uploaded, b"new");
+    Ok(())
+}
+
+#[test]
+fn idle_owner_wakes_after_restart_and_honors_cancellation() -> io::Result<()> {
+    for cancel in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair_with("two-way")?;
+        case.commit(FIRST, 2)?;
+        fs::write(case.local.join(MOVIE), b"new")?;
+        fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+        set_clock(&case, 100000)?;
+        assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+        case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
+        let profile = Profile::open(&case.root)?;
+        let deadline = std::time::UNIX_EPOCH + Duration::from_secs(102);
+        profile.deadlines().record_api(deadline)?;
+        assert_eq!(profile.upload_wakeups(7)?, [(SECOND.to_owned(), deadline)]);
+        assert!(profile.upload_wakeups(8)?.is_empty());
+        drop(profile);
+        set_clock(&case, 101900)?;
+        let owner = case.start()?;
+        claim(&case, SECOND, Phase::Bound, (0, 3))?;
+        if cancel {
+            assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Ambiguous);
+            drop(owner);
+            set_clock(&case, 102000)?;
+            let owner = case.start()?;
+            let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+            assert!(warning.contains("retries cancelled"));
+            claim(&case, SECOND, Phase::Bound, (0, 3))?;
+            drop(owner);
+        } else {
+            set_clock(&case, 102000)?;
+            wait_for_phase(&case, SECOND, Phase::ReceiptUnknown)?;
+            claim(&case, SECOND, Phase::ReceiptUnknown, (3, 3))?;
+            drop(owner);
+        }
+        assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
+        let record = case._fixture.finish()?;
+        let last = if cancel { VALIDATE } else { OFFSET };
+        assert_eq!(
+            record.requests,
+            [VALIDATE, CREATE, OFFSET, APPEND, VALIDATE, last]
+        );
+        assert_eq!(record.uploaded, b"new");
+    }
+    Ok(())
 }
 
 #[test]
@@ -108,8 +206,13 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     let restarted = case.start()?;
     assert!(case.call(op(SECOND, Step::Retry)).is_err());
-    fs::write(case.root.join("clock-ms"), "102000")?;
-    let retry = case.call(op(SECOND, Step::Retry))?;
+    assert!(case.call(Command::Stop)?.stopped);
+    set_clock(&case, 102000)?;
+    assert!(case.call(Command::Snapshot)?.stopped);
+    claim(&case, SECOND, Phase::Bound, (0, 3))?;
+    assert!(!case.call(Command::Start)?.stopped);
+    wait_for_phase(&case, SECOND, Phase::Review)?;
+    let retry = case.call(op(SECOND, Step::Inspect))?;
     assert_eq!(retry.operation.unwrap().outcome, Outcome::Ambiguous);
     let warning = retry.warning.unwrap();
     assert!(warning.contains("Do not resubmit"));
@@ -177,14 +280,20 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
         .unwrap()
         .as_millis();
     assert!((101000..101500).contains(&ms));
-    fs::write(case.root.join("clock-ms"), (ms - 1).to_string())?;
+    set_clock(&case, ms - 1)?;
     assert!(case.call(op(winner, Step::Retry)).is_err());
-    fs::write(case.root.join("clock-ms"), ms.to_string())?;
+    set_clock(&case, ms)?;
+    wait_for_phase(&case, winner, Phase::ReceiptUnknown)?;
     assert_eq!(case.status(op(winner, Step::Inspect))?, Outcome::Ambiguous);
     assert_eq!(case.status(prepare(winner, 2))?, Outcome::Ambiguous);
     let [competing, resumed] = race(&case, [prepare(loser, 2), op(winner, Step::Retry)]);
     assert_eq!(competing.unwrap_err().to_string(), reserved);
-    assert_eq!(resumed?, Outcome::Ambiguous);
+    assert!(
+        resumed
+            .unwrap_err()
+            .to_string()
+            .contains("Inspect the upload")
+    );
     assert!(case.call(op(loser, Step::Inspect)).is_err());
     claim(&case, winner, Phase::ReceiptUnknown, (3, 3))?;
     assert_eq!(case.call(op(winner, Step::Inspect))?.warning, None);

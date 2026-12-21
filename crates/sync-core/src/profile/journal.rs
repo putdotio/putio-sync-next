@@ -515,6 +515,30 @@ impl Journal {
         Ok(true)
     }
 
+    pub(super) fn waiting_uploads(&self, account: u64) -> io::Result<Vec<(String, SystemTime)>> {
+        use super::operation::upload::Schedule;
+
+        let db = self.db.lock()?;
+        let mut query = db.prepare(
+            "SELECT id,data,scope FROM operations WHERE account=?1 AND ambiguous=1 ORDER BY updated",
+        ).map_err(sql)?;
+        let mut rows = query.query([account.to_string()]).map_err(sql)?;
+        let mut waiting = Vec::new();
+        while let Some(row) = rows.next().map_err(sql)? {
+            let id: String = row.get(0).map_err(sql)?;
+            let data: Vec<u8> = row.get(1).map_err(sql)?;
+            let key: Vec<u8> = row.get(2).map_err(sql)?;
+            let op = decode(&id, &data, &key, true)?;
+            if op.directory.account != account {
+                return Err(invalid());
+            }
+            if let Some(Schedule::Waiting { after, .. }) = op.upload_schedule() {
+                waiting.push((id, after));
+            }
+        }
+        Ok(waiting)
+    }
+
     pub(super) fn latest(&self, account: u64) -> io::Result<Option<String>> {
         self.db
             .lock()?

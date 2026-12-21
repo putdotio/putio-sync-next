@@ -4,7 +4,7 @@ use sync_client::{Command, Operation, Outcome, Step};
 use sync_core::folders::{Catalog, Entry, FileId};
 use sync_core::profile::{Boundary, Goal, Outcome as State, Profile, Source};
 
-mod upload;
+pub(super) mod upload;
 
 pub(super) fn barrier(root: &Path, phase: Boundary) -> io::Result<()> {
     sync_testkit::save_barrier(root, &format!("{phase:?}"))
@@ -101,7 +101,13 @@ pub(super) fn dispatch(
                 if let State::Ambiguous(file) = pending.outcome
                     && upload::enabled(root, pending.mapping.id)?
                 {
-                    upload::resume(profile, root, &request, file.content.size)?;
+                    upload::resume(
+                        profile,
+                        root,
+                        &request,
+                        file.content.size,
+                        upload::Trigger::Manual,
+                    )?;
                     let (op, warning) = profile.inspect_operation(account, &request)?;
                     return Ok((Some(view(op)), warning.map(str::to_owned)));
                 }

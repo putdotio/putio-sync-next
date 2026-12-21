@@ -178,6 +178,21 @@ pub struct Worker<'a, Clock> {
 }
 
 impl Profile {
+    /// Return pending automatic retries in deadline order for the active account.
+    pub fn upload_wakeups(&self, account: u64) -> io::Result<Vec<(String, SystemTime)>> {
+        if self.runtime()?.1 {
+            return Ok(Vec::new());
+        }
+        let mut waiting = self.journal.waiting_uploads(account)?;
+        if let Some(limit) = self.deadlines().api()? {
+            for (_, after) in &mut waiting {
+                *after = limit.max(*after);
+            }
+        }
+        waiting.sort_by_key(|(_, after)| *after);
+        Ok(waiting)
+    }
+
     pub fn upload_worker(
         &mut self,
         now: impl Fn() -> SystemTime,
