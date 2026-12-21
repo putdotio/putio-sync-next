@@ -633,6 +633,14 @@ impl Profile {
         self.reserve_remote(source, revision, pair, remote, request, Ok)
     }
 
+    fn can_reconcile_upload(&self, op: &Operation, target: u64) -> io::Result<bool> {
+        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let pair = settings.pairs.get(&op.directory.pair).ok_or_else(stale)?;
+        let filters = crate::folders::Filters::new(&settings.exclude, &pair.exclude)?;
+        Ok(!filters.excluded(op.mapping.local.as_ref())
+            && self.journal.can_reconcile_upload(op, target)?)
+    }
+
     fn reserve_remote<T>(
         &mut self,
         source: &Source,
@@ -672,12 +680,7 @@ impl Profile {
             let Some(target) = op.upload_target(source, &poll) else {
                 return Ok(RemoteDecision::Inspect);
             };
-            let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
-            let pair = settings.pairs.get(pair).ok_or_else(stale)?;
-            let filters = crate::folders::Filters::new(&settings.exclude, &pair.exclude)?;
-            if filters.excluded(op.mapping.local.as_ref())
-                || !self.journal.can_reconcile_upload(&op, target)?
-            {
+            if !self.can_reconcile_upload(&op, target)? {
                 return Ok(RemoteDecision::Inspect);
             }
             if target == remote {
