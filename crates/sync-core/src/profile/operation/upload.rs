@@ -1,5 +1,5 @@
 use super::{Digest, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
-use putio_sdk::{ApiCode, ErrorKind, Upload};
+use putio_sdk::{ApiCode, ErrorKind, Transfer, TransferStatus, Upload};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::time::SystemTime;
@@ -14,6 +14,13 @@ pub struct Readback {
     pub parent: putio_sdk::FileId,
     pub name: String,
     pub length: u64,
+    transfer: Option<Transfer>,
+}
+
+impl Readback {
+    pub fn transfer_id(&self) -> Option<u64> {
+        self.transfer.as_ref().map(|transfer| transfer.id)
+    }
 }
 
 pub struct Creation<'a> {
@@ -279,11 +286,12 @@ impl Profile {
         pair: &str,
         remote: u64,
         request: &str,
+        resolve: impl FnOnce(u64) -> io::Result<Transfer>,
     ) -> io::Result<Option<Readback>> {
         let Some(op) = self.journal.get(request)? else {
             return Ok(None);
         };
-        let Some(id) = op.confirmed_file() else {
+        let Some(Phase::Confirmed(receipt)) = op.upload.as_ref().map(Progress::phase) else {
             return Ok(None);
         };
         if !matches!(op.outcome, Outcome::Ambiguous(_))
@@ -294,10 +302,6 @@ impl Profile {
             || revision != self.revision
             || op.revision != revision
             || op.content.size > MAX_CHUNK
-            || !catalog.unique_file(id, op.directory.parent, &op.mapping.remote, remote)
-            || catalog
-                .verified(id)
-                .is_some_and(|content| content != op.content)
         {
             return Ok(None);
         }
@@ -306,7 +310,28 @@ impl Profile {
         op.check(&poll)?;
         if poll.mode != crate::folders::Mode::TwoWay
             || poll.baseline.names.get(remote) != Some(&op.mapping)
-            || !self.can_reconcile_upload(&op, id)?
+            || !self.can_reconcile_upload(&op, remote)?
+        {
+            return Ok(None);
+        }
+        let (id, transfer) = match receipt {
+            Completion::File(id) => (id, None),
+            Completion::Transfer(expected) => {
+                let transfer = resolve(expected)?;
+                let Some(file) = transfer.file else {
+                    return Ok(None);
+                };
+                if transfer.id != expected || transfer.status != TransferStatus::Completed {
+                    return Ok(None);
+                }
+                (file.get(), Some(transfer))
+            }
+        };
+        if !catalog.unique_file(id, op.directory.parent, &op.mapping.remote, remote)
+            || catalog
+                .verified(id)
+                .is_some_and(|content| content != op.content)
+            || (id != remote && !self.journal.can_reconcile_upload(&op, id)?)
         {
             return Ok(None);
         }
@@ -315,7 +340,45 @@ impl Profile {
             parent: putio_sdk::FileId::new(op.directory.parent),
             name: op.mapping.remote,
             length: op.content.size,
+            transfer,
         }))
+    }
+
+    /// A transfer must still identify the same completed file after reading its bytes.
+    /// Save the file receipt before allowing private cleanup or baseline reconciliation.
+    pub fn confirm_transfer(
+        &mut self,
+        request: &str,
+        target: Readback,
+        after: Transfer,
+        source: &Source,
+    ) -> io::Result<()> {
+        if target.transfer.as_ref() != Some(&after) || after.file != Some(target.id) {
+            return Ok(());
+        }
+        self.running()?;
+        let mut op = self.operation(source.catalog.account(), request)?;
+        let phase = Phase::Confirmed(Completion::Transfer(after.id));
+        if op.upload.as_ref().map(Progress::phase) != Some(phase)
+            || op.revision != self.revision
+            || !matches!(op.outcome, Outcome::Ambiguous(_))
+        {
+            return Err(invalid());
+        }
+        let poll = self.poll(&source.catalog, &op.directory.pair)?;
+        op.check(&poll)?;
+        let id = target.id.get();
+        if !self.can_reconcile_upload(&op, id)? {
+            return Ok(());
+        }
+        op.upload.as_mut().ok_or_else(invalid)?.0.phase = Phase::Confirmed(Completion::File(id));
+        if poll.baseline.names.get(op.mapping.id) != Some(&op.mapping)
+            || op.upload_target(source, &poll) != Some(id)
+        {
+            return Ok(());
+        }
+        op.upload.as_mut().ok_or_else(invalid)?.0.cleanup_pending = true;
+        self.journal.save(&op, |_| Ok(()))
     }
 
     /// Retire only a durably confirmed file session. The callback must verify

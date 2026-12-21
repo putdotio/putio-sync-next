@@ -285,6 +285,35 @@ fn replacement_cannot_take_another_files_binding_or_request() -> io::Result<()> 
 }
 
 #[test]
+fn shared_transfer_receipt_blocks_both_lookups_after_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    case.commit(THIRD, 3)?;
+    for name in [MOVIE, "other"] {
+        fs::write(case.local.join(name), b"new")?;
+    }
+    drop(owner);
+    for (id, request) in [(2, SECOND), (3, FOURTH)] {
+        submit(&case, id, request, Some(Completion::Transfer(55)))?;
+    }
+    for (id, name, request) in [(2, MOVIE, SECOND), (3, "other", FOURTH)] {
+        case.files(&[(9, name, b"new")])?;
+        let source = upload_listing(&case, true)?;
+        let profile = Profile::open(&case.root)?;
+        let before = profile.runtime()?;
+        let target = profile.upload_readback(&source.catalog, 2, "films", id, request, |_| {
+            panic!("lookup with conflicting transfer ownership")
+        })?;
+        assert!(target.is_none());
+        assert_eq!(profile.runtime()?, before);
+        assert!(!profile.operation(7, request)?.upload_cleanup_pending());
+    }
+    Ok(())
+}
+
+#[test]
 fn conflicting_file_receipts_stay_pending_across_restart() -> io::Result<()> {
     let case = Case::new()?;
     case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;

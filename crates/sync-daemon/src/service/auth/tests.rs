@@ -26,6 +26,13 @@ const READBACK: &str = "GET /v2/files/42/download";
 const REDIRECTED: &str = "GET /content/42";
 
 pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<()> {
+    receipt_server(false, run)
+}
+
+pub(super) fn receipt_server(
+    transfer: bool,
+    run: impl FnOnce(Https) -> io::Result<()>,
+) -> io::Result<()> {
     let mut item = file(42, 0, "test", false);
     item["size"] = json!(9);
     let metadata = || {
@@ -64,6 +71,56 @@ pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<
     changed["name"] = json!("renamed");
     let mut bad_crc = item.clone();
     bad_crc["crc32"] = json!("00000000");
+    if transfer {
+        let status = |id: u64, state: &str, file: Option<u64>| {
+            ok(
+                "GET /v2/transfers/55",
+                &json!({"status":"OK","transfer":{"id":id,"status":state,"file_id":file}})
+                    .to_string(),
+            )
+        };
+        let complete = || status(55, "COMPLETED", Some(42));
+        let mut script = vec![ok(VALIDATE, USER), listing(), ok(VALIDATE, USER)];
+        for reply in [
+            status(56, "COMPLETED", Some(42)),
+            status(55, "DOWNLOADING", Some(42)),
+            status(55, "SEEDING", Some(42)),
+            status(55, "ERROR", Some(42)),
+            status(55, "COMPLETED", None),
+            status(55, "COMPLETED", Some(99)),
+        ] {
+            script.extend([ok(VALIDATE, USER), reply]);
+        }
+        for (bytes, after) in [
+            ("123456789", status(55, "COMPLETED", Some(99))),
+            ("123456780", complete()),
+            ("123456789", complete()),
+        ] {
+            script.extend([
+                ok(VALIDATE, USER),
+                complete(),
+                metadata(),
+                identity(7),
+                redirect(),
+                media(bytes),
+                metadata(),
+                after,
+                ok(VALIDATE, USER),
+            ]);
+        }
+        script.extend([
+            metadata(),
+            identity(7),
+            redirect(),
+            media("123456789"),
+            metadata(),
+            ok(VALIDATE, USER),
+        ]);
+        let server = Server::scripted(script, None, "fixture-token");
+        let result = run(server.transport.clone());
+        server.done();
+        return result;
+    }
     let server = Server::scripted(
         [
             ok(VALIDATE, USER),

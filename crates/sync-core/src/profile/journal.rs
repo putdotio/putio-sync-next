@@ -530,6 +530,9 @@ impl Journal {
                 continue;
             }
             if (target != op.mapping.id && other.mapping.id == target)
+                || op
+                    .confirmed_transfer()
+                    .is_some_and(|id| other.confirmed_transfer() == Some(id))
                 || (other.claimed() && other.mapping.id == op.mapping.id)
                 || other
                     .confirmed_file()
