@@ -186,14 +186,22 @@ fn listener_ready(pid: i32) -> io::Result<bool> {
     if bytes <= 0 {
         return Err(io::Error::last_os_error());
     }
-    for entry in fds
-        .iter()
-        .take(usize::try_from(bytes).map_err(io::Error::other)? / size_of::<libc::proc_fdinfo>())
-    {
-        if i32::try_from(entry.proc_fdtype) == Ok(libc::PROX_FDTYPE_SOCKET)
-            && accepting(pid, entry.proc_fd)?
-        {
-            return Ok(true);
+    let count = usize::try_from(bytes).map_err(io::Error::other)? / size_of::<libc::proc_fdinfo>();
+    listed_listener(pid, &fds[..count])
+}
+
+fn listed_listener(pid: i32, fds: &[libc::proc_fdinfo]) -> io::Result<bool> {
+    for entry in fds {
+        if i32::try_from(entry.proc_fdtype) != Ok(libc::PROX_FDTYPE_SOCKET) {
+            continue;
+        }
+        match accepting(pid, entry.proc_fd) {
+            Ok(true) => return Ok(true),
+            Ok(false) => (),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) => {
+                continue;
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(false)
@@ -247,10 +255,17 @@ fn bound_socket_is_not_ready_until_listening() -> io::Result<()> {
     )?;
     bind(fd.as_raw_fd(), &UnixAddr::new(&path)?)?;
     let pid = nix::unistd::getpid().as_raw();
+    let reused = File::open(dir.path())?;
+    let listed = [i32::MAX, reused.as_raw_fd(), fd.as_raw_fd()].map(|proc_fd| libc::proc_fdinfo {
+        proc_fd,
+        proc_fdtype: libc::PROX_FDTYPE_SOCKET as u32,
+    });
     assert!(path.exists());
     assert!(!accepting(pid, fd.as_raw_fd())?);
+    assert!(!listed_listener(pid, &listed)?);
     listen(&fd, Backlog::MAXCONN)?;
     assert!(accepting(pid, fd.as_raw_fd())?);
+    assert!(listed_listener(pid, &listed)?);
     assert!(listener_ready(pid)?);
     Ok(())
 }
