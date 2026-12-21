@@ -18,6 +18,17 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
         name: "Films".into(),
         directory: true,
     }];
+    let mut complete = vec![FileId::new(1)];
+    if files.iter().any(|(_, name, _)| name.starts_with("Music/")) {
+        let music = FileId::new(3);
+        entries.push(Entry {
+            id: music,
+            parent: FileId::ROOT,
+            name: "Music".into(),
+            directory: true,
+        });
+        complete.push(music);
+    }
     if files.iter().any(|(_, name, _)| name.starts_with("Extras/")) {
         entries.push(Entry {
             id: FileId::new(5),
@@ -27,9 +38,10 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
         });
     }
     entries.extend(files.iter().map(|(id, path, _)| {
-        let (parent, name) = match path.strip_prefix("Extras/") {
-            Some(leaf) => (5, leaf),
-            None => (1, path.as_str()),
+        let (parent, name) = match path.split_once('/') {
+            Some(("Extras", leaf)) => (5, leaf),
+            Some(("Music", leaf)) => (3, leaf),
+            _ => (1, path.as_str()),
         };
         Entry {
             id: FileId::new(*id),
@@ -38,7 +50,7 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
             directory: false,
         }
     }));
-    let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(1)])?;
+    let catalog = Catalog::new(7, entries)?.with_complete_trees(&complete)?;
     Source::new(
         catalog,
         files.into_iter().map(|(id, _, data)| (id, data)).collect(),
