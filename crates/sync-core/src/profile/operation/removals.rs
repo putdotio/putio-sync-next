@@ -95,6 +95,27 @@ impl Profile {
         Ok(op)
     }
 
+    /// Return allocated automatic streams for this account and settings revision.
+    /// The caller must revalidate the source and destination through stage_with.
+    pub fn interrupted_streams(&self, account: u64) -> io::Result<Vec<String>> {
+        let mut requests = Vec::new();
+        if self.runtime()?.1 {
+            return Ok(requests);
+        }
+        for request in self.journal.pending_requests() {
+            let op = self.journal.get(request)?.ok_or_else(stale)?;
+            if op.directory.account == account
+                && op.revision == self.revision
+                && op.streamed
+                && op.resumable_download()
+                && matches!(op.outcome, Outcome::Allocated(_))
+            {
+                requests.push(op.id);
+            }
+        }
+        Ok(requests)
+    }
+
     /// Rescan one download-only pair against a bounded synthetic replica.
     /// The reader must use only the replica; it runs again inside the journal transaction.
     /// Returns the last operation recorded by this scan, if any.

@@ -504,24 +504,28 @@ impl Journal {
         decode(id, &data, &key, ambiguous).map(Some)
     }
 
+    pub(super) fn pending_requests(&self) -> impl Iterator<Item = &String> {
+        self.downloads
+            .values()
+            .flat_map(|pair| pair.pending.values().flatten())
+    }
+
     pub(super) fn can_reconcile_upload(&self, op: &Operation, target: u64) -> io::Result<bool> {
-        for downloads in self.downloads.values() {
-            for request in downloads.pending.values().flatten() {
-                if request == &op.id {
-                    continue;
-                }
-                let other = self.get(request)?.ok_or_else(invalid)?;
-                if other.directory.account != op.directory.account {
-                    continue;
-                }
-                if (target != op.mapping.id && other.mapping.id == target)
-                    || (other.claimed() && other.mapping.id == op.mapping.id)
-                    || other
-                        .confirmed_file()
-                        .is_some_and(|id| id == target || id == op.mapping.id)
-                {
-                    return Ok(false);
-                }
+        for request in self.pending_requests() {
+            if request == &op.id {
+                continue;
+            }
+            let other = self.get(request)?.ok_or_else(invalid)?;
+            if other.directory.account != op.directory.account {
+                continue;
+            }
+            if (target != op.mapping.id && other.mapping.id == target)
+                || (other.claimed() && other.mapping.id == op.mapping.id)
+                || other
+                    .confirmed_file()
+                    .is_some_and(|id| id == target || id == op.mapping.id)
+            {
+                return Ok(false);
             }
         }
         if target != op.mapping.id {

@@ -109,6 +109,63 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
     )
 }
 
+fn range_bytes(root: &Path) -> io::Result<[u8; 8]> {
+    let files = sync_testkit::replica(root)?;
+    let [(2, _, bytes)] = files.as_slice() else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn range_source(root: &Path, expected: &[u8; 8]) -> io::Result<Source> {
+    let current = source(root)?.catalog;
+    let mut verified = current.clone();
+    verified.verify_bytes(2, expected)?;
+    if current != verified {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Source::new(current, Default::default())
+}
+
+pub(super) fn resume_downloads(profile: &mut Profile, root: &Path, account: u64) -> io::Result<()> {
+    if !root.join("resume-downloads").try_exists()? || !root.join("range-download").try_exists()? {
+        return Ok(());
+    }
+    for request in profile.interrupted_streams(account)? {
+        let now = sync_testkit::clock(root)?;
+        let limits = profile.deadlines();
+        if limits
+            .api()?
+            .max(limits.media()?)
+            .is_some_and(|after| now < after)
+        {
+            continue;
+        }
+        let expected = range_bytes(root)?;
+        let read = || range_source(root, &expected);
+        let observe = |phase| barrier(root, phase);
+        profile.stage_with(
+            account,
+            &request,
+            now,
+            read,
+            |op, offset, stage| {
+                if op.mapping.id != 2 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                range_download(root, &expected, offset, stage)
+            },
+            observe,
+        )?;
+        profile.advance(account, &request, Goal::Verify, now, read, observe)?;
+        profile.advance(account, &request, Goal::Commit, now, read, observe)?;
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(
     profile: &mut Profile,
     root: &Path,
@@ -125,14 +182,7 @@ pub(super) fn dispatch(
         } => {
             super::folders::check_account(catalog, account)?;
             if root.join("range-download").try_exists()? {
-                let files = sync_testkit::replica(root)?;
-                let [(2, _, bytes)] = files.as_slice() else {
-                    return Err(io::ErrorKind::InvalidData.into());
-                };
-                let expected: &[u8; 8] = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let expected = range_bytes(root)?;
                 let scan = sync_core::profile::Rescan {
                     account,
                     revision,
@@ -141,20 +191,12 @@ pub(super) fn dispatch(
                 };
                 let op = profile.rescan_with(
                     scan,
-                    || {
-                        let current = read()?.catalog;
-                        let mut verified = current.clone();
-                        verified.verify_bytes(2, expected)?;
-                        if current != verified {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                        Source::new(current, Default::default())
-                    },
+                    || range_source(root, &expected),
                     |op, offset, stage| {
                         if op.mapping.id != 2 {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
-                        range_download(root, expected, offset, stage)
+                        range_download(root, &expected, offset, stage)
                     },
                     observe,
                 )?;
