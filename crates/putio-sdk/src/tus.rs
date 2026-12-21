@@ -1,5 +1,5 @@
 use crate::files::checksum;
-use crate::{Client, Error, FileId, Request, Response, Result, Transport};
+use crate::{ApiCode, Client, Error, FileId, Request, Response, Result, Transport};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 const ENDPOINT: &str = "https://upload.put.io/files/";
@@ -64,33 +64,46 @@ fn request(method: &'static str, url: &str) -> Request {
 }
 
 impl<T: Transport> Client<T> {
-    async fn tus(&mut self, request: Request, status: u16) -> Result<Response> {
-        let response = self.send(request, true).await?;
-        if response.status != status || response.header("Tus-Resumable") != Some("1.0.0") {
+    async fn tus(&mut self, request: Request, status: u16, length: u64) -> Result<Response> {
+        let method = request.method;
+        let response = self.send(request, true).await.map_err(|mut error| {
+            error.code = match (method, error.status) {
+                ("PATCH", Some(409)) => Some(ApiCode::OffsetMismatch),
+                ("HEAD" | "PATCH" | "DELETE", Some(404 | 410)) => Some(ApiCode::UploadMissing),
+                _ => error.code,
+            };
+            error
+        })?;
+        if response.status != status || response.header("Tus-Resumable")? != Some("1.0.0") {
             return Err(Error::contract());
         }
-        for key in ["Putio-File-Id", "Putio-Transfer-Id", "Putio-File-Crc32"] {
-            if response
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(key))
-                .count()
-                > 1
-            {
-                return Err(Error::contract());
-            }
+        let reported = response.number("Upload-Length")?;
+        if reported.is_some_and(|n| n != length)
+            || (method == "HEAD" && reported.is_none())
+            || response.header("Upload-Defer-Length")?.is_some()
+        {
+            return Err(Error::contract());
+        }
+        if method != "PATCH"
+            && (response.header("Putio-File-Id")?.is_some()
+                || response.header("Putio-Transfer-Id")?.is_some()
+                || response.header("Putio-File-Crc32")?.is_some())
+        {
+            return Err(Error::contract());
         }
         Ok(response)
     }
 
     /// Create a fixed-length upload. Preserve torrent files and disable overwrites.
+    /// A cancelled request or lost reply may have created a session. Do not retry automatically.
     pub async fn create_upload(
         &mut self,
         name: &str,
         parent: FileId,
         length: u64,
     ) -> Result<Upload> {
-        if name.is_empty() || i64::try_from(length).is_err() {
+        if name.is_empty() || i64::try_from(parent.get()).is_err() || i64::try_from(length).is_err()
+        {
             return Err(Error::invalid());
         }
         let mut req = request("POST", ENDPOINT);
@@ -105,25 +118,29 @@ impl<T: Transport> Client<T> {
             ("Upload-Length", length.to_string()),
             ("Upload-Metadata", metadata),
         ]);
-        let response = self.tus(req, 201).await?;
-        let location = response.header("Location").ok_or_else(Error::contract)?;
+        let response = self.tus(req, 201, length).await?;
+        if response.number("Upload-Offset")?.is_some_and(|n| n != 0) {
+            return Err(Error::contract());
+        }
+        let location = response.header("Location")?.ok_or_else(Error::contract)?;
         Upload::restore(location, length).map_err(|_| Error::contract())
     }
 
     /// Probe an interrupted upload. A full offset or missing session cannot prove completion.
+    /// Check the source identity and the range of bytes actually sent before resuming.
     pub async fn upload_offset(&mut self, upload: &Upload) -> Result<UploadState> {
-        let response = self.tus(request("HEAD", &upload.url), 200).await?;
-        if response.number("Upload-Length") != Some(upload.length) {
-            return Err(Error::contract());
-        }
-        match response.number("Upload-Offset") {
+        let response = self
+            .tus(request("HEAD", &upload.url), 200, upload.length)
+            .await?;
+        match response.number("Upload-Offset")? {
             Some(n) if n < upload.length => Ok(UploadState::ResumeAt(n)),
             Some(n) if n == upload.length => Ok(UploadState::ReceiptUnknown),
             _ => Err(Error::contract()),
         }
     }
 
-    /// Send one chunk once. A lost acknowledgment requires an offset query.
+    /// Send one chunk once. After cancellation or a lost acknowledgment, query the offset.
+    /// Only the final PATCH can provide a receipt. Never repeat it to obtain a missing receipt.
     pub async fn append(&mut self, upload: &Upload, offset: u64, body: Vec<u8>) -> Result<Append> {
         let end = offset
             .checked_add(body.len() as u64)
@@ -138,37 +155,33 @@ impl<T: Transport> Client<T> {
             ("Upload-Offset", offset.to_string()),
         ]);
         req.body = body;
-        let response = self.tus(req, 204).await?;
-        if response.number("Upload-Offset") != Some(end) {
+        let response = self.tus(req, 204, upload.length).await?;
+        if response.number("Upload-Offset")? != Some(end) {
             return Err(Error::contract());
         }
-        let file = response.header("Putio-File-Id");
-        let transfer = response.header("Putio-Transfer-Id");
-        match (end == upload.length, file, transfer) {
-            (false, None, None) => Ok(Append::Continue(end)),
-            (true, Some(_), None) => {
-                let id = response
-                    .number("Putio-File-Id")
-                    .filter(|id| *id > 0)
-                    .ok_or_else(Error::contract)?;
-                let crc = response
-                    .header("Putio-File-Crc32")
-                    .map(checksum)
-                    .transpose()?;
-                Ok(Append::File(FileId::new(id), crc))
-            }
-            (true, None, Some(_)) => response
-                .number("Putio-Transfer-Id")
-                .filter(|id| *id > 0)
-                .map(Append::Transfer)
-                .ok_or_else(Error::contract),
+        let file = response.number("Putio-File-Id")?;
+        let transfer = response.number("Putio-Transfer-Id")?;
+        let crc = response
+            .header("Putio-File-Crc32")?
+            .map(checksum)
+            .transpose()?;
+        const MAX_ID: u64 = i64::MAX as u64;
+        match (end == upload.length, file, transfer, crc) {
+            (false, None, None, None) => Ok(Append::Continue(end)),
+            (true, Some(id @ 1..=MAX_ID), None, crc) => Ok(Append::File(FileId::new(id), crc)),
+            (true, None, Some(id @ 1..=MAX_ID), None) => Ok(Append::Transfer(id)),
             _ => Err(Error::contract()),
         }
     }
 
-    /// Terminate an incomplete upload.
+    /// Terminate an incomplete upload once. A missing session cannot confirm termination.
     pub async fn terminate(&mut self, upload: &Upload) -> Result<()> {
-        self.tus(request("DELETE", &upload.url), 204).await?;
+        let response = self
+            .tus(request("DELETE", &upload.url), 204, upload.length)
+            .await?;
+        if response.header("Upload-Offset")?.is_some() {
+            return Err(Error::contract());
+        }
         Ok(())
     }
 }
