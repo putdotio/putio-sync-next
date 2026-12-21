@@ -507,6 +507,7 @@ fn streamed_refresh_reuses_complete_bytes_after_owner_death() -> io::Result<()> 
 
 #[test]
 fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
+    use sync_testkit::api::{RANGE, VALIDATE};
     for phase in ["Verified", "Backup", "Installed"] {
         let case = Case::new()?;
         let owner = case.pair()?;
@@ -528,9 +529,21 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
         fs::write(&target, edited)?;
         fs::write(case.root.join("resume-downloads"), b"")?;
         let owner = case.start()?;
-        let snapshot = case.call(Command::Snapshot)?;
-        assert_eq!(snapshot.cursor, cursor, "{phase}");
-        assert_eq!(snapshot.operation.unwrap().request, request);
+        let expected = if phase == "Verified" {
+            Outcome::Verified
+        } else {
+            Outcome::Ambiguous
+        };
+        for rescan_again in [false, true] {
+            if rescan_again {
+                assert!(case.call(rescan(2)).is_err(), "{phase}");
+            }
+            let snapshot = case.call(Command::Snapshot)?;
+            assert_eq!(snapshot.cursor, cursor, "{phase}");
+            let pending = snapshot.operation.unwrap();
+            assert_eq!(pending.request, request);
+            assert_eq!(pending.outcome, expected, "{phase}");
+        }
         assert_eq!(fs::read(target)?, edited);
         if phase != "Installed" {
             assert_eq!(fs::read(case.root.join(format!("{request}.stage")))?, bytes);
@@ -543,6 +556,7 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
         }
         drop(owner);
         let record = case._fixture.finish()?;
+        assert_eq!(record.requests, [VALIDATE, RANGE, VALIDATE]);
         assert_eq!(record.range_starts, [0]);
         assert!(record.uploaded.is_empty());
     }
@@ -551,7 +565,14 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
 
 #[test]
 fn startup_finishes_streamed_refresh_without_a_rescan() -> io::Result<()> {
-    for phase in ["Staged", "Verified", "Ambiguous", "Backup", "Installed"] {
+    for phase in [
+        "StageWritten",
+        "Staged",
+        "Verified",
+        "Ambiguous",
+        "Backup",
+        "Installed",
+    ] {
         recover_refresh(phase, true)?;
     }
     Ok(())
