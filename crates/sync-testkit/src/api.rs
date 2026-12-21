@@ -134,6 +134,7 @@ pub struct Record {
 }
 
 struct Api {
+    limit_range: Arc<AtomicBool>,
     token: String,
     grant: Option<String>,
     bytes: Vec<u8>,
@@ -199,6 +200,9 @@ impl Api {
                 });
                 self.record.range_starts.extend(start);
                 match start {
+                    Some(_) if self.limit_range.swap(false, Ordering::AcqRel) => {
+                        Response::new(429, "Retry-After: 60\r\n", &[])
+                    }
                     Some(n) if n < size => Response::new(
                         206,
                         &format!("Content-Range: bytes {n}-{}/{size}\r\n", size - 1),
@@ -303,6 +307,7 @@ impl Api {
 }
 
 pub struct Fixture {
+    limit_range: Arc<AtomicBool>,
     pub address: String,
     pub token: String,
     pub grant: String,
@@ -311,6 +316,10 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub fn limit_next_range(&self) {
+        self.limit_range.store(true, Ordering::Release);
+    }
+
     pub fn start(seed: u64) -> io::Result<Self> {
         reject_ambient_auth()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -324,7 +333,9 @@ impl Fixture {
         };
         let token = nonce()?;
         let grant = format!("grant_type=authorization_code&code={}", nonce()?);
+        let limit_range = Arc::new(AtomicBool::new(false));
         let mut api = Api {
+            limit_range: limit_range.clone(),
             token: token.clone(),
             grant: Some(grant.clone()),
             bytes: seed.to_be_bytes().into(),
@@ -348,6 +359,7 @@ impl Fixture {
             Ok(api.record)
         });
         Ok(Self {
+            limit_range,
             address,
             token,
             grant,
