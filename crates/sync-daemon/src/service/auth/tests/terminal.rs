@@ -247,7 +247,7 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
     );
     let daemon = start_headless(&path, &api)?;
     api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    for prefix in [&b""[..], b"[5,\"Logout\"]"] {
+    for prefix in [&b""[..], b"[6,\"Logout\"]"] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
         interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
         interrupted.write_all(prefix)?;
@@ -598,6 +598,11 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
     );
     let daemon = start_headless(&profile, &api)?;
     assert!(settled(&profile)?.warning.is_none());
+    let rescan = isolated(&client, &profile)
+        .args(["--profile", ".", "operation", "rescan", "7", "3", "films"])
+        .output()?;
+    assert!(!rescan.status.success());
+    assert!(String::from_utf8_lossy(&rescan.stderr).contains("requires a verified replica"));
     let plan = |account, success: bool| -> io::Result<String> {
         let output = isolated(&client, &profile)
             .args(["--profile", ".", "plan", account, "films"])

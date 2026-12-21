@@ -226,7 +226,9 @@ impl Owner {
             Command::Snapshot | Command::SetLimit { .. } | Command::Stop | Command::Start => {
                 command
             }
-            Command::PrepareLocal { .. } | Command::Operation { .. } => {
+            Command::PrepareLocal { .. }
+            | Command::Operation { .. }
+            | Command::RescanLocal { .. } => {
                 return Err(io::Error::other(
                     "Local recovery requires a verified replica.",
                 ));

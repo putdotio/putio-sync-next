@@ -200,12 +200,12 @@ fn handle(
             profile.refresh().err().map(|err| err.to_string())
         }
         #[cfg(feature = "fixture")]
-        Command::PrepareLocal { .. } | Command::Operation { .. } => {
-            operation = Some(recovery::dispatch(profile, _root, require()?, command)?);
+        Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
+            operation = recovery::dispatch(profile, _root, require()?, command)?;
             None
         }
         #[cfg(not(feature = "fixture"))]
-        Command::PrepareLocal { .. } | Command::Operation { .. } => {
+        Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
             return Err(io::Error::other(
                 "Local recovery requires a verified replica.",
             ));

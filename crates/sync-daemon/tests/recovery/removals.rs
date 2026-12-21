@@ -1,0 +1,600 @@
+use super::*;
+use sync_core::folders::{Catalog, Entry, FileId};
+use sync_core::profile::{Profile, Source};
+
+fn rescan(revision: u64) -> Command {
+    Command::RescanLocal {
+        account: 7,
+        revision,
+        name: "films".into(),
+    }
+}
+
+#[test]
+fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let original = case.local.join(MOVIE);
+    fs::remove_file(&original)?;
+    let before = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.call(Command::Snapshot)?.cursor, before);
+    drop(owner);
+    let owner = case.start()?;
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    let event = case.call(rescan(2))?;
+    assert_eq!(event.operation.unwrap().outcome, Outcome::RemovedLocally);
+    let removed = event.cursor;
+    assert_eq!(removed, before + 1);
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(2))?.cursor, removed);
+    drop(owner);
+    let owner = case.start()?;
+    fs::create_dir(case.local.join("Extras"))?;
+    let renamed = "renamed.mp4";
+    let moved = "Extras/renamed.mp4";
+    let remote = case.root.join("replica.json");
+    case.files(&[(3, MOVIE, b"old")])?;
+    assert_eq!(case.plan()?[0].remote, Some(3));
+    assert_eq!(case.plan()?[0].action, Action::Download);
+    assert_eq!(case.call(rescan(2))?.cursor, removed);
+    for name in [MOVIE, renamed, moved] {
+        case.files(&[(2, name, b"old")])?;
+        let replica = fs::read(&remote)?;
+        assert!(case.plan()?.is_empty(), "{name}");
+        assert_eq!(case.call(rescan(2))?.cursor, removed);
+        assert!(case.call(prepare(SECOND, 2)).is_err());
+        assert!(!case.local.join(name).try_exists()?);
+        assert_eq!(fs::read(&remote)?, replica);
+    }
+    let new = b"\0\xff\x80";
+    case.files(&[(2, moved, new)])?;
+    let replica = fs::read(&remote)?;
+    assert_eq!(
+        case.plan()?,
+        [sync_client::PlanItem {
+            path: moved.into(),
+            remote: Some(2),
+            action: Action::Download,
+        }]
+    );
+    let target = case.local.join(moved);
+    assert!(!target.try_exists()?);
+    let (a, b) = thread::scope(|scope| {
+        let first = scope.spawn(|| case.call(rescan(2)));
+        let second = scope.spawn(|| case.call(rescan(2)));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (a, b) = (a?, b?);
+    assert_eq!(a.cursor, b.cursor);
+    assert_ne!(a.operation.is_some(), b.operation.is_some());
+    let applied = a.operation.or(b.operation).unwrap();
+    assert_eq!(applied.outcome, Outcome::Committed);
+    assert_eq!(applied.local, moved);
+    let installed = target.metadata()?.ino();
+    drop(owner);
+    let owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(2))?.cursor, a.cursor);
+    assert_eq!(target.metadata()?.ino(), installed);
+    assert_eq!(fs::read(&target)?, new);
+    assert!(!original.try_exists()? && !case.local.join(renamed).try_exists()?);
+    assert_eq!(fs::read(&remote)?, replica);
+    drop(owner);
+    let db = Connection::open_with_flags(
+        case.root.join("runtime.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count: u64 = db
+        .query_row("SELECT count(*) FROM operations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+    let record = case._fixture.finish()?;
+    assert!(record.uploaded.is_empty());
+    assert_eq!(record.requests, ["GET /v2/oauth2/validate"; 4]);
+    Ok(())
+}
+
+#[test]
+fn a_missing_download_parent_does_not_block_an_unrelated_removal() -> io::Result<()> {
+    let case = Case::new()?;
+    let _owner = case.pair()?;
+    let other = "b.mp4";
+    let moved = "Extras/movie.mp4";
+    case.files(&[(2, MOVIE, b"old"), (3, other, b"other")])?;
+    case.commit(FIRST, 2)?;
+    case.commit(SECOND, 3)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    case.files(&[(2, moved, b"new"), (3, other, b"other")])?;
+    fs::remove_file(case.local.join(other))?;
+    let download = sync_client::PlanItem {
+        path: moved.into(),
+        remote: Some(2),
+        action: Action::Download,
+    };
+    let plan = case.plan()?;
+    assert!(plan.contains(&download));
+    assert!(plan.contains(&sync_client::PlanItem {
+        path: other.into(),
+        remote: Some(3),
+        action: Action::ReviewMissingLocal,
+    }));
+    let result = case.call(rescan(2))?;
+    let removal = result.operation.unwrap();
+    assert_eq!(removal.outcome, Outcome::RemovedLocally);
+    assert_eq!(removal.local, other);
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    assert!(case.plan()?.contains(&download));
+    fs::create_dir(case.local.join("Extras"))?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(moved))?, b"new");
+    assert!(!case.local.join(other).try_exists()?);
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let movie = case.local.join(MOVIE);
+    let moved = case.local.join("sub/moved");
+    fs::create_dir(case.local.join("sub"))?;
+    fs::rename(&movie, &moved)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    let saved = case.root.join("saved");
+    fs::rename(&moved, &saved)?;
+    fs::write(&movie, b"replacement")?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(fs::read(&movie)?, b"replacement");
+    fs::remove_file(&movie)?;
+    fs::remove_file(&saved)?;
+    let away = case.root.join("away");
+    fs::rename(&case.local, &away)?;
+    assert!(case.call(rescan(2)).is_err());
+    assert!(!case.local.try_exists()?);
+    fs::create_dir(&case.local)?;
+    fs::copy(
+        away.join(".putio-sync-root"),
+        case.local.join(".putio-sync-root"),
+    )?;
+    assert!(case.call(rescan(2)).is_err());
+    fs::rename(&case.local, case.root.join("substitute"))?;
+    fs::rename(away, &case.local)?;
+    assert!(case.call(rescan(1)).is_err());
+    assert!(
+        case.call(Command::RescanLocal {
+            account: 8,
+            revision: 2,
+            name: "films".into()
+        })
+        .is_err()
+    );
+    let path = case.root.join("config.toml");
+    let original = fs::read_to_string(&path)?;
+    fs::write(&path, format!("{original}exclude = ['{MOVIE}']\n"))?;
+    assert!(case.call(rescan(2)).is_err());
+    fs::write(&path, original)?;
+    case.files(&[])?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    case.files(&[(3, MOVIE, b"old")])?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    case.files(&[(2, MOVIE, b"old")])?;
+    let deep = case.local.join("too-deep");
+    fs::create_dir_all(deep.join("a/".repeat(64)))?;
+    assert!(case.call(rescan(2)).is_err());
+    fs::remove_dir_all(deep)?;
+    let timeout = case.root.join("source-timeout");
+    fs::write(&timeout, [])?;
+    assert!(case.call(rescan(2)).is_err());
+    fs::remove_file(timeout)?;
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    drop(owner);
+    let mut profile = Profile::open(&case.root)?;
+    for complete in [false, true] {
+        let source = || {
+            let catalog = Catalog::new(
+                7,
+                [
+                    Entry {
+                        id: FileId::new(1),
+                        parent: FileId::ROOT,
+                        name: "Films".into(),
+                        directory: true,
+                    },
+                    Entry {
+                        id: FileId::new(2),
+                        parent: FileId::new(1),
+                        name: MOVIE.into(),
+                        directory: false,
+                    },
+                ],
+            )?;
+            if complete {
+                Source::new(
+                    catalog.with_complete_trees(&[FileId::new(1)])?,
+                    Default::default(),
+                )
+            } else {
+                Source::new(catalog, [(2, b"old".to_vec())].into())
+            }
+        };
+        let result =
+            profile.rescan_local(7, 2, "films", std::time::SystemTime::now(), source, |_| {
+                Ok(())
+            });
+        if complete {
+            assert!(result?.is_none());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(profile.runtime()?.0, cursor);
+    }
+    drop(profile);
+    let _restart = case.start()?;
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
+    Ok(())
+}
+
+fn configure(case: &Case, revision: u64, name: &str, mode: &str, extra: &str) -> io::Result<u64> {
+    let config = format!(
+        "{INITIAL}[folders.7.pairs.{name}]\nlocal = {:?}\nremote = 1\nmode = '{mode}'\n{extra}",
+        case.local
+    );
+    let snapshot = case.call(Command::Preview {
+        account: 7,
+        revision,
+        config,
+    })?;
+    let token = snapshot.folders.unwrap().preview.unwrap().token;
+    Ok(case.call(Command::Apply { token })?.revision)
+}
+
+#[test]
+fn exclusions_modes_and_pair_identity_do_not_share_removals() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    let revision = configure(&case, 2, "films", "download", "exclude = ['*.mp4']\n")?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    let revision = configure(&case, revision, "films", "two-way", "")?;
+    assert!(case.call(rescan(revision)).is_err());
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    let revision = configure(&case, revision, "films", "download", "")?;
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor + 1);
+    drop(owner);
+    let _restart = case.start()?;
+    assert!(case.plan()?.is_empty());
+    let revision = configure(&case, revision, "films", "two-way", "")?;
+    assert_eq!(case.plan()?[0].action, Action::Download);
+    configure(&case, revision, "elsewhere", "download", "")?;
+    let plan = case.call(Command::Plan {
+        account: 7,
+        name: "elsewhere".into(),
+    })?;
+    assert_eq!(
+        plan.folders.unwrap().plan.unwrap().items[0].action,
+        Action::Download
+    );
+    Ok(())
+}
+
+#[test]
+fn two_way_receipts_cannot_authorize_a_removal_after_switching_modes() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    let revision = configure(&case, 2, "films", "download", "")?;
+    drop(owner);
+    let _owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    Ok(())
+}
+
+#[test]
+fn a_legacy_receipt_without_mode_evidence_stays_read_only() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    drop(owner);
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let record: Vec<u8> = db
+        .query_row("SELECT data FROM operations", [], |row| row.get(0))
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&record)?;
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("download").unwrap();
+    fields.remove("subfolder").unwrap();
+    db.execute(
+        "UPDATE operations SET data=?1",
+        [serde_json::to_vec(&record)?],
+    )
+    .unwrap();
+    drop(db);
+    let _owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    fs::remove_file(case.local.join(MOVIE))?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    Ok(())
+}
+
+#[test]
+fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let folder = case.local.join("Extras");
+    let movie = "Extras/movie.mp4";
+    fs::create_dir(&folder)?;
+    case.files(&[(2, movie, b"old")])?;
+    case.commit(FIRST, 2)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    fs::remove_file(case.local.join(movie))?;
+    let revision = configure(&case, 2, "films", "download", "exclude = ['Extras/**']\n")?;
+    drop(owner);
+    let _owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    let revision = configure(&case, revision, "films", "download", "")?;
+    let saved = case.root.join("original");
+    fs::rename(&folder, &saved)?;
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    assert!(!folder.try_exists()?);
+    fs::create_dir(&folder)?;
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    fs::remove_dir(&folder)?;
+    fs::rename(saved, &folder)?;
+    assert_eq!(case.status(rescan(revision))?, Outcome::RemovedLocally);
+    case.files(&[(2, MOVIE, b"old")])?;
+    assert!(case.plan()?.is_empty());
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert_eq!(case.status(rescan(revision))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interrupted_nested_download_requires_the_original_parent_for_recovery() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    let parent = case.local.join("Extras");
+    let moved = "Extras/movie.mp4";
+    fs::create_dir(&parent)?;
+    case.files(&[(2, moved, b"new")])?;
+    case.crash(owner, "Installed", rescan(2))?;
+    let original = case.root.join("original");
+    fs::rename(&parent, &original)?;
+    fs::create_dir(&parent)?;
+    fs::write(parent.join(MOVIE), b"editor")?;
+    let _owner = case.start()?;
+    let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+    assert!(case.call(rescan(2)).is_err());
+    assert!(case.call(op(&request, Step::Rollback)).is_err());
+    assert_eq!(fs::read(parent.join(MOVIE))?, b"editor");
+    assert_eq!(fs::read(original.join(MOVIE))?, b"new");
+    fs::rename(&parent, case.root.join("other"))?;
+    fs::rename(original, &parent)?;
+    assert_eq!(
+        case.status(op(&request, Step::Rollback))?,
+        Outcome::RolledBack
+    );
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
+    assert!(!parent.join(MOVIE).try_exists()?);
+    case.files(&[(2, MOVIE, b"old")])?;
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Result<()> {
+    for replace in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        if replace {
+            case.commit(FIRST, 2)?;
+            case.files(&[(2, MOVIE, b"new")])?;
+        }
+        case.verify(SECOND, 2)?;
+        let phase = if replace { "Backup" } else { "Installed" };
+        case.crash(owner, phase, commit(SECOND))?;
+        if !replace {
+            fs::remove_file(case.local.join(MOVIE))?;
+        }
+        case.files(&[(2, MOVIE, b"old")])?;
+        let _restart = case.start()?;
+        let cursor = case.call(Command::Snapshot)?.cursor;
+        assert_eq!(case.call(rescan(2))?.cursor, cursor);
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        assert_eq!(
+            case.status(op(SECOND, Step::Rollback))?,
+            Outcome::RolledBack
+        );
+        if replace {
+            assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+            assert!(case.plan()?.is_empty());
+        } else {
+            assert_eq!(case.plan()?[0].action, Action::Download);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let target = case.local.join(MOVIE);
+    fs::remove_file(&target)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    for (phase, local) in [
+        ("ConfirmingRemoval", false),
+        ("ConfirmingRemoval", true),
+        ("Recording", false),
+        ("Recording", true),
+    ] {
+        case.hold(phase)?;
+        thread::scope(|scope| -> io::Result<()> {
+            let reply = scope.spawn(|| case.call(rescan(2)));
+            case.paused(phase)?;
+            if local {
+                fs::write(&target, b"edit")?;
+            } else {
+                case.files(&[(2, MOVIE, b"new")])?;
+            }
+            case.release()?;
+            assert!(reply.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+        if local {
+            assert_eq!(fs::read(&target)?, b"edit");
+            fs::remove_file(&target)?;
+        } else {
+            case.files(&[(2, MOVIE, b"old")])?;
+        }
+    }
+    case.crash(owner, "Recording", rescan(2))?;
+    let owner = case.start()?;
+    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    case.crash(owner, "Removed", rescan(2))?;
+    let _owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
+    assert!(!target.try_exists()?);
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    Ok(())
+}
+
+#[test]
+fn changed_version_is_exclusive_and_a_lost_commit_does_not_download_again() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let target = case.local.join(MOVIE);
+    fs::remove_file(&target)?;
+    let removed = case.call(rescan(2))?.cursor;
+    case.files(&[(2, MOVIE, b"new")])?;
+    fs::write(&target, b"edit")?;
+    assert_eq!(case.call(rescan(2))?.cursor, removed);
+    assert_eq!(fs::read(&target)?, b"edit");
+    fs::rename(&target, case.local.join("preserved"))?;
+    case.crash(owner, "Committed", rescan(2))?;
+    let inode = target.metadata()?.ino();
+    let _owner = case.start()?;
+    let snapshot = case.call(Command::Snapshot)?;
+    assert_eq!(snapshot.operation.unwrap().outcome, Outcome::Committed);
+    assert_eq!(case.call(rescan(2))?.cursor, snapshot.cursor);
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(&target)?, b"new");
+    assert!(case.plan()?.is_empty());
+    fs::remove_file(&target)?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    assert!(case.plan()?.is_empty());
+    assert_eq!(fs::read(case.local.join("preserved"))?, b"edit");
+    Ok(())
+}
+
+#[test]
+fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
+    for phase in [
+        "Intent",
+        "Allocated",
+        "StageWritten",
+        "Staged",
+        "Verified",
+        "Ambiguous",
+        "Publishing",
+        "BeforeInstall",
+        "Installed",
+        "Recording",
+    ] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        let target = case.local.join(MOVIE);
+        fs::remove_file(&target)?;
+        assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.verify(SECOND, 2)?;
+        let cursor = case.call(Command::Snapshot)?.cursor;
+        assert_eq!(case.call(rescan(2))?.cursor, cursor);
+        assert!(!target.try_exists()?);
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+        case.crash(owner, phase, rescan(2))?;
+        let owner = case.start()?;
+        let pending = case.call(Command::Snapshot)?.operation.unwrap();
+        let stage = case.root.join(format!("{}.stage", pending.request));
+        let original = if target.try_exists()? {
+            &target
+        } else {
+            &stage
+        };
+        let inode = if phase == "Intent" {
+            assert!(!original.try_exists()?);
+            None
+        } else {
+            Some(original.metadata()?.ino())
+        };
+        let finished = case.call(rescan(2))?;
+        let applied = finished.operation.expect(phase);
+        assert_eq!(applied.request, pending.request);
+        assert!(matches!(
+            applied.outcome,
+            Outcome::Committed | Outcome::Recovered
+        ));
+        assert!(!stage.try_exists()?);
+        if let Some(inode) = inode {
+            assert_eq!(target.metadata()?.ino(), inode);
+        }
+        drop(owner);
+        let _restart = case.start()?;
+        assert_eq!(fs::read(&target)?, b"new");
+        assert_eq!(case.call(rescan(2))?.cursor, finished.cursor);
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_removal_record_cannot_silently_restore_a_download() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    let removed = case.call(rescan(2))?.operation.unwrap();
+    drop(owner);
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM operations WHERE id=?1", [removed.request])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let mut next = case.spawn()?;
+    wait(|| Ok(next.0.try_wait()?.is_some() || case.call(Command::Snapshot).is_ok()))?;
+    assert!(next.0.try_wait()?.is_some_and(|exit| !exit.success()));
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    Ok(())
+}

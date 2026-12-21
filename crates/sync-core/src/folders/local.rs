@@ -93,6 +93,21 @@ fn child(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     .into())
 }
 
+pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
+    let mut dir = root.try_clone()?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let next = child(&dir, name)?;
+        if next.metadata()?.dev() != dir.metadata()?.dev() {
+            return Err(io::Error::other("Select nested volumes separately."));
+        }
+        dir = next;
+    }
+    Ok(dir)
+}
+
 fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     let mut dir = File::open("/")?;
     let mut parents = Vec::new();

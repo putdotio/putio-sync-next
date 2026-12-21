@@ -1,6 +1,6 @@
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
-use crate::folders::{Catalog, Poll, receipt};
+use crate::folders::{Catalog, Poll, Subfolder, receipt};
 use crate::planner::{Action, Baseline, Local, Receipt, Verified};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+mod removals;
 mod rollback;
 
 pub struct Source {
@@ -39,6 +39,7 @@ pub enum Outcome {
     RolledBack,
     Committed(Receipt),
     Recovered(Receipt),
+    Removed(Receipt),
     Cancelled,
     CleanupPending { file: Receipt, partial: bool },
 }
@@ -109,12 +110,19 @@ impl Retry {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Change {
     Create,
+    Remove,
     Rename { from: String, receipt: Receipt },
     Replace(Receipt),
     RemoteUpdate(Receipt),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Download {
+    Explicit,
+    Rescan,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -124,7 +132,7 @@ pub enum RemoteDecision {
     Recovered,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
     pub id: String,
@@ -133,6 +141,10 @@ pub struct Operation {
     pub outcome: Outcome,
     pub retry: Option<Retry>,
     pub(super) identity: Vec<u8>,
+    #[serde(default)]
+    download: Option<Download>,
+    #[serde(default)]
+    subfolder: Option<Subfolder>,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -173,6 +185,30 @@ fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Resul
 }
 
 impl Operation {
+    pub(super) fn download_only(&self) -> bool {
+        self.download.is_some()
+    }
+
+    fn resumable_download(&self) -> bool {
+        self.download == Some(Download::Rescan)
+            && matches!(self.change, Change::Create)
+            && matches!(
+                self.outcome,
+                Outcome::Intent
+                    | Outcome::Allocated(_)
+                    | Outcome::Staged(_)
+                    | Outcome::Verified(_)
+                    | Outcome::Ambiguous(_)
+            )
+    }
+
+    pub fn local_path(&self) -> std::path::PathBuf {
+        self.subfolder.as_ref().map_or_else(
+            || self.mapping.local.clone().into(),
+            |folder| folder.path.join(&self.mapping.local),
+        )
+    }
+
     pub(super) fn claimed(&self) -> bool {
         matches!(
             self.outcome,
@@ -207,6 +243,12 @@ impl Operation {
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
         if self.id != id
+            || (matches!(self.change, Change::Remove)
+                != matches!(self.outcome, Outcome::Removed(_)))
+            || (matches!(self.change, Change::Remove) && !self.download_only())
+            || (self.download_only() && self.remote_update())
+            || (self.download == Some(Download::Rescan)
+                && !matches!(self.change, Change::Create | Change::Remove))
             || self
                 .retry
                 .is_some_and(|r| !(1..=Retry::LIMIT).contains(&r.attempts))
@@ -218,6 +260,19 @@ impl Operation {
             return Err(stale());
         }
         NameMap::new(self.directory.clone())?.promote(self.mapping.clone())?;
+        if let Some(folder) = &self.subfolder {
+            let (saved, _): (Subfolder, Vec<u8>) = serde_json::from_slice(&self.identity)?;
+            if saved != *folder
+                || folder.path.as_os_str().is_empty()
+                || folder.root == self.directory.parent
+                || folder
+                    .path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(stale());
+            }
+        }
         if let Some(receipt) = self.receipt()
             && receipt.content != self.content
         {
@@ -236,6 +291,7 @@ impl Operation {
             | Outcome::RollingBack(r)
             | Outcome::Committed(r)
             | Outcome::Recovered(r)
+            | Outcome::Removed(r)
             | Outcome::CleanupPending { file: r, .. } => Some(r),
         }
     }
@@ -266,6 +322,7 @@ impl Operation {
         let old = saved.files.get(&self.mapping.id).copied();
         let name = saved.names.get(self.mapping.id).map(|m| &m.local);
         let same = match &self.change {
+            Change::Remove => false,
             Change::Create => old.is_none() && name.is_none(),
             Change::Replace(file) | Change::RemoteUpdate(file) => {
                 old == Some(*file) && name == Some(&self.mapping.local)
@@ -283,6 +340,7 @@ impl Operation {
     fn check(&self, poll: &Poll) -> io::Result<()> {
         self.check_baseline(&poll.baseline)?;
         if self.identity != poll.identity
+            || self.subfolder != poll.subfolder
             || (!self.claimed()
                 && (self.baseline != poll.baseline.revision
                     || self.remote != poll.remote
@@ -297,19 +355,19 @@ impl Operation {
         let action = match self.change {
             Change::Rename { .. } => Action::RenameLocal,
             Change::Replace(_) | Change::Create => Action::Download,
-            Change::RemoteUpdate(_) => return Err(stale()),
+            Change::RemoteUpdate(_) | Change::Remove => return Err(stale()),
         };
         if !poll.items.iter().any(|item| {
             item.remote == Some(self.mapping.id)
                 && item.action == action
-                && item.path == Path::new(&self.mapping.local)
+                && item.path == self.local_path()
         }) || poll.plan.proposed.get(self.mapping.id) != Some(&self.mapping)
         {
             return Err(stale());
         }
         let target = receipt(&poll.dir, &self.mapping.local)?;
         let valid = match &self.change {
-            Change::RemoteUpdate(_) => false,
+            Change::RemoteUpdate(_) | Change::Remove => false,
             Change::Create => target.is_none(),
             Change::Replace(old) => target == Some(*old),
             Change::Rename { from, receipt: old } => {
@@ -339,7 +397,7 @@ impl Operation {
             return Ok(false);
         }
         let done = match &self.change {
-            Change::RemoteUpdate(_) => false,
+            Change::RemoteUpdate(_) | Change::Remove => false,
             Change::Create => receipt(scratch, &self.stage())?.is_none(),
             Change::Rename { from, .. } => receipt(&poll.dir, from)?.is_none(),
             Change::Replace(old) => {
@@ -424,7 +482,7 @@ impl Profile {
             }
             op.baseline = poll.baseline.revision;
             op.outcome = Outcome::Recovered(file);
-            self.journal.save(&op, Some(poll.baseline), |_| Ok(()))?;
+            self.journal.finish(&op, Some(poll.baseline), |_| Ok(()))?;
             return Ok(RemoteDecision::Recovered);
         }
         let old = *saved.files.get(&remote).ok_or_else(stale)?;
@@ -444,6 +502,8 @@ impl Profile {
             id: request.into(),
             directory: saved.directory.clone(),
             identity: poll.identity,
+            download: None,
+            subfolder: None,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -465,10 +525,10 @@ impl Profile {
         pair: &str,
         remote: u64,
         request: &str,
-        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         if let Some(op) = self.journal.get(request)? {
-            if op.remote_update()
+            if matches!(op.change, Change::Remove | Change::RemoteUpdate(_))
                 || op.directory.account != source.catalog.account()
                 || op.directory.pair != pair
                 || op.revision != revision
@@ -482,7 +542,19 @@ impl Profile {
         if revision != self.revision {
             return Err(stale());
         }
-        let poll = self.poll(&source.catalog, pair)?;
+        self.prepare(source, pair, remote, request, Download::Explicit, observe)
+    }
+
+    fn prepare(
+        &mut self,
+        source: &Source,
+        pair: &str,
+        remote: u64,
+        request: &str,
+        download: Download,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        let poll = self.poll_file(&source.catalog, pair, Some(remote))?;
         let content = source.catalog.verified(remote).ok_or_else(stale)?;
         let mapping = poll.plan.proposed.get(remote).cloned().ok_or_else(stale)?;
         let saved = &poll.baseline;
@@ -499,7 +571,9 @@ impl Profile {
             id: request.to_owned(),
             directory: saved.directory.clone(),
             identity: poll.identity.clone(),
-            revision,
+            download: (poll.mode == crate::folders::Mode::Download).then_some(download),
+            subfolder: poll.subfolder.clone(),
+            revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
             remote: poll.remote,
@@ -559,6 +633,7 @@ impl Profile {
             }
             Outcome::Committed(_)
             | Outcome::Recovered(_)
+            | Outcome::Removed(_)
             | Outcome::Cancelled
             | Outcome::RolledBack => return Ok(op),
             Outcome::Allocated(file)
@@ -573,7 +648,7 @@ impl Profile {
                 );
                 if !matches!(op.outcome, Outcome::CleanupPending { .. }) {
                     op.outcome = Outcome::CleanupPending { file, partial };
-                    self.journal.save(&op, None, &mut observe)?;
+                    self.journal.save(&op, &mut observe)?;
                     observe(Boundary::CleanupPending)?;
                 }
                 let scratch = self.journal.scratch(&self.root)?;
@@ -595,7 +670,7 @@ impl Profile {
             _ => (),
         }
         op.outcome = Outcome::Cancelled;
-        self.journal.save(&op, None, &mut observe)?;
+        self.journal.finish(&op, None, &mut observe)?;
         observe(Boundary::Cancelled)?;
         Ok(op)
     }
@@ -627,7 +702,7 @@ impl Profile {
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
                 op.retry = None;
-                self.journal.save(&op, None, &mut observe)?;
+                self.journal.save(&op, &mut observe)?;
                 return Ok(op);
             }
             if retry.attempts >= Retry::LIMIT {
@@ -673,7 +748,7 @@ impl Profile {
                     op.original(&poll)?;
                     op.staged(&scratch, &poll)?;
                     op.outcome = Outcome::Ambiguous(file);
-                    self.journal.save(&op, None, &mut observe)?;
+                    self.journal.save(&op, &mut observe)?;
                     observe(Boundary::Ambiguous)?;
                 }
                 let (_, poll) = inspect(&mut op, &mut observe)?;
@@ -681,7 +756,7 @@ impl Profile {
                     op.staged(&scratch, &poll)?;
                     let target = op.mapping.local.clone();
                     match &op.change {
-                        Change::RemoteUpdate(_) => return Err(stale()),
+                        Change::RemoteUpdate(_) | Change::Remove => return Err(stale()),
                         Change::Rename { from, .. } => {
                             op.original(&poll)?;
                             move_exclusive(&poll.dir, from, &poll.dir, &target)?;
@@ -733,7 +808,8 @@ impl Profile {
                     Outcome::Committed(file)
                 };
                 op.retry = None;
-                self.journal.save(&op, Some(poll.baseline), &mut observe)?;
+                self.journal
+                    .finish(&op, Some(poll.baseline), &mut observe)?;
                 observe(Boundary::Committed)?;
                 return Ok(op);
             }
@@ -742,10 +818,11 @@ impl Profile {
             | Outcome::RolledBack
             | Outcome::CleanupPending { .. }
             | Outcome::Committed(_)
+            | Outcome::Removed(_)
             | Outcome::Recovered(_) => return Ok(op),
         };
         op.retry = None;
-        self.journal.save(&op, None, &mut observe)?;
+        self.journal.save(&op, &mut observe)?;
         observe(phase)?;
         Ok(op)
     }
@@ -767,7 +844,7 @@ impl Profile {
                 let kind = error.kind();
                 let retry = Retry::next(op.retry, now, error)?;
                 op.retry = Some(retry);
-                self.journal.save(op, None, |_| Ok(()))?;
+                self.journal.save(op, |_| Ok(()))?;
                 observe(Boundary::Deferred)?;
                 return Err(io::Error::new(kind, retry.message()));
             }
@@ -780,7 +857,7 @@ impl Profile {
         {
             return Err(stale());
         }
-        let poll = self.poll(&source.catalog, &op.directory.pair)?;
+        let poll = self.poll_file(&source.catalog, &op.directory.pair, Some(op.mapping.id))?;
         op.check(&poll)?;
         if poll.dir.metadata()?.dev() != scratch.metadata()?.dev() {
             return Err(io::Error::other(
@@ -819,7 +896,7 @@ impl Profile {
                 identity,
                 content: op.content,
             });
-            self.journal.save(op, None, &mut observe)?;
+            self.journal.save(op, &mut observe)?;
             observe(Boundary::Allocated)?;
         }
         let prefix = receipt(scratch, &op.stage())?.ok_or_else(stale)?;
