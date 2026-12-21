@@ -5,3 +5,8 @@ publish.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 sync-client = { path = "../sync-client" }
+
+[target.'cfg(windows)'.dev-dependencies]
+sync-client = { path = "../sync-client", features = ["fixture-pipe"] }
+sync-testkit = { path = "../sync-testkit" }
+tokio = { version = "1", features = ["net", "rt", "time"] }

@@ -34,10 +34,7 @@ fn render_pair(text: &mut String, pair: &Pair) {
 }
 
 fn render(snapshot: Snapshot) -> String {
-    let mut text = format!(
-        "Revision {} | Download limit: {} KiB/s",
-        snapshot.revision, snapshot.download_limit_kib
-    );
+    let mut text = crate::settings::summary(&snapshot);
     if snapshot.stopped {
         text.push_str("\nSync stopped. Run start to resume.");
     }
@@ -317,7 +314,6 @@ pub fn run() -> io::Result<()> {
             println!("Signed out. Folder pairs are paused.");
             return Ok(());
         }
-        [cmd] if cmd == "status" => Command::Snapshot,
         [cmd] if cmd == "stop" => Command::Stop,
         [cmd] if cmd == "start" => Command::Start,
         [cmd, action, account, revision, name] if cmd == "operation" && action == "rescan" => {
@@ -357,11 +353,7 @@ pub fn run() -> io::Result<()> {
             name: name.clone(),
         },
         [cmd, ..] if cmd == "folders" => folder_command(rest)?,
-        [cmd, kib, revision] if cmd == "set-limit" => Command::SetLimit {
-            kib: kib.parse().map_err(|_| usage())?,
-            revision: revision.parse().map_err(|_| usage())?,
-        },
-        _ => return Err(usage()),
+        _ => crate::settings::parse(rest).ok_or_else(usage)?,
     };
     println!("{}", render(call(profile, command)?));
     Ok(())

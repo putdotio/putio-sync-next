@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod settings;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod terminal;
 
 fn main() -> std::io::Result<()> {
