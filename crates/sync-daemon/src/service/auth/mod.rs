@@ -4,6 +4,8 @@ mod transport;
 mod vault;
 
 #[cfg(test)]
+mod media;
+#[cfg(test)]
 mod tests;
 
 pub(super) use catalog::Scope;
