@@ -95,6 +95,12 @@ impl Downloads {
     }
 }
 
+enum Reservation {
+    Stage,
+    Claim,
+    Update,
+}
+
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
@@ -629,10 +635,15 @@ impl Journal {
     pub(super) fn check_stage_claims(&self, op: &Operation) -> io::Result<()> {
         let key = scope(&op.directory, &op.identity)?;
         let db = self.db.lock()?;
-        Self::check_claims(&db, op, &key, true)
+        Self::check_claims(&db, op, &key, Reservation::Stage)
     }
 
-    fn check_claims(db: &Connection, op: &Operation, key: &[u8], claiming: bool) -> io::Result<()> {
+    fn check_claims(
+        db: &Connection,
+        op: &Operation,
+        key: &[u8],
+        reservation: Reservation,
+    ) -> io::Result<()> {
         let resources = op.resources();
         let mut claims = db
             .prepare("SELECT id,data FROM operations WHERE scope=?1 AND ambiguous=1 AND id<>?2")
@@ -641,12 +652,20 @@ impl Journal {
         while let Some(row) = rows.next().map_err(sql)? {
             let id: String = row.get(0).map_err(sql)?;
             let pending = decode(&id, &row.get::<_, Vec<u8>>(1).map_err(sql)?, key, true)?;
-            if (claiming && pending.confirmed_file() == Some(op.mapping.id))
-                || pending
-                    .resources()
-                    .iter()
-                    .any(|resource| resources.contains(resource))
-            {
+            let blocked = match reservation {
+                Reservation::Stage => {
+                    !pending.remote_update() && pending.mapping.id == op.mapping.id
+                }
+                Reservation::Claim | Reservation::Update => {
+                    (matches!(reservation, Reservation::Claim)
+                        && pending.confirmed_file() == Some(op.mapping.id))
+                        || pending
+                            .resources()
+                            .iter()
+                            .any(|resource| resources.contains(resource))
+                }
+            };
+            if blocked {
                 return Err(io::Error::other(format!(
                     "File already reserved. Inspect request {id} before retrying."
                 )));
@@ -676,10 +695,16 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        if op.claimed() || (insert && matches!(op.outcome, Outcome::Intent)) {
-            let claiming =
-                insert || (!op.remote_update() && matches!(op.outcome, Outcome::Ambiguous(_)));
-            Self::check_claims(&tx, op, &key, claiming)?;
+        if insert && matches!(op.outcome, Outcome::Intent) {
+            Self::check_claims(&tx, op, &key, Reservation::Stage)?;
+        } else if op.claimed() {
+            let reservation =
+                if insert || (!op.remote_update() && matches!(op.outcome, Outcome::Ambiguous(_))) {
+                    Reservation::Claim
+                } else {
+                    Reservation::Update
+                };
+            Self::check_claims(&tx, op, &key, reservation)?;
         }
         if let Some(mut baseline) = commit {
             if baseline.directory != op.directory || baseline.revision != op.baseline {
