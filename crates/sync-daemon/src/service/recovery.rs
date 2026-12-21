@@ -15,6 +15,7 @@ fn client(root: &Path) -> io::Result<sync_testkit::api::Client> {
 
 fn range_download(
     root: &Path,
+    limits: &sync_core::profile::Deadlines,
     expected: &[u8; 8],
     offset: u64,
     stage: &mut (impl io::Read + io::Write),
@@ -33,6 +34,14 @@ fn range_download(
     if start == expected.len() {
         return Ok(());
     }
+    let now = sync_testkit::clock(root)?;
+    if limits
+        .api()?
+        .max(limits.media()?)
+        .is_some_and(|after| now < after)
+    {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     let reply = client(root)?.request(RANGE, &format!("Range: bytes={offset}-\r\n"), &[])?;
     let head = putio_sdk::Response {
         status: reply.status,
@@ -45,6 +54,12 @@ fn range_download(
             .collect(),
         body: Vec::new(),
     };
+    if let Some(limit) = head.rate_limit(sync_testkit::clock(root)?) {
+        limits.record_api(limit.retry_at)?;
+    }
+    if head.status == 429 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     let mut body = head.download_body(offset, 8).map_err(|_| invalid())?;
     let suffix = body.chunk(&reply.body).map_err(|_| invalid())?;
     body.finish().map_err(|_| invalid())?;
@@ -137,11 +152,7 @@ pub(super) fn resume_downloads(profile: &mut Profile, root: &Path, account: u64)
     for request in profile.interrupted_streams(account)? {
         let now = sync_testkit::clock(root)?;
         let limits = profile.deadlines();
-        if limits
-            .api()?
-            .max(limits.media()?)
-            .is_some_and(|after| now < after)
-        {
+        if limits.api()?.is_some_and(|after| now < after) {
             continue;
         }
         let expected = range_bytes(root)?;
@@ -156,7 +167,7 @@ pub(super) fn resume_downloads(profile: &mut Profile, root: &Path, account: u64)
                 if op.mapping.id != 2 {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                range_download(root, &expected, offset, stage)
+                range_download(root, &limits, &expected, offset, stage)
             },
             observe,
         )?;
@@ -182,12 +193,17 @@ pub(super) fn dispatch(
         } => {
             super::folders::check_account(catalog, account)?;
             if root.join("range-download").try_exists()? {
+                let limits = profile.deadlines();
+                let now = sync_testkit::clock(root)?;
+                if limits.api()?.is_some_and(|after| now < after) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 let expected = range_bytes(root)?;
                 let scan = sync_core::profile::Rescan {
                     account,
                     revision,
                     pair: &name,
-                    now: sync_testkit::clock(root)?,
+                    now,
                 };
                 let op = profile.rescan_with(
                     scan,
@@ -196,7 +212,7 @@ pub(super) fn dispatch(
                         if op.mapping.id != 2 {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
-                        range_download(root, &expected, offset, stage)
+                        range_download(root, &limits, &expected, offset, stage)
                     },
                     observe,
                 )?;

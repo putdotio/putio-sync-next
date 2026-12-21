@@ -64,6 +64,104 @@ fn streamed_rescan_reopens_the_same_file_and_requests_only_the_suffix() -> io::R
 }
 
 #[test]
+fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    for marker in ["range-download", "resume-downloads"] {
+        fs::write(case.root.join(marker), b"")?;
+    }
+    case.crash(owner, "StageWritten", rescan(2))?;
+    let request = {
+        let profile = Profile::open(&case.root)?;
+        let limits = profile.deadlines();
+        limits.record_api(UNIX_EPOCH + Duration::from_secs(100))?;
+        limits.record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+        profile.latest(7)?.unwrap().id
+    };
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = stage.metadata()?.ino();
+    let target = case.local.join(MOVIE);
+    let clock = case.root.join("clock-ms");
+    fs::write(&clock, "99999")?;
+    let owner = case.start()?;
+    assert_eq!(
+        case.call(Command::Snapshot)?.operation.unwrap().outcome,
+        Outcome::Allocated
+    );
+    assert!(case.call(rescan(2)).is_err());
+    assert!(!target.try_exists()?);
+    assert_eq!(fs::read(stage)?, bytes);
+    drop(owner);
+    fs::write(clock, "100000")?;
+    let owner = case.start()?;
+    let operation = case.call(Command::Snapshot)?.operation.unwrap();
+    assert_eq!(operation.request, request);
+    assert_eq!(operation.outcome, Outcome::Committed);
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(target)?, bytes);
+    drop(owner);
+    assert_eq!(case._fixture.finish()?.range_starts, [0]);
+    Ok(())
+}
+
+#[test]
+fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), b"")?;
+    }
+    let clock = case.root.join("clock-ms");
+    fs::write(&clock, "100000")?;
+    assert!(
+        case.call(rescan(2))
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted range")
+    );
+    let interrupted = case.call(Command::Snapshot)?;
+    let request = interrupted.operation.unwrap().request;
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = stage.metadata()?.ino();
+    drop(owner);
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    case._fixture.limit_next_range();
+    let owner = case.start()?;
+    assert_eq!(case.call(Command::Snapshot)?.cursor, interrupted.cursor);
+    drop(owner);
+    {
+        let limits = Profile::open(&case.root)?.deadlines();
+        assert_eq!(limits.api()?, Some(UNIX_EPOCH + Duration::from_secs(160)));
+        assert_eq!(limits.media()?, None);
+    }
+    fs::write(&clock, "159999")?;
+    let owner = case.start()?;
+    assert!(case.call(rescan(2)).is_err());
+    assert_eq!(case.call(Command::Snapshot)?.cursor, interrupted.cursor);
+    assert_eq!(fs::read(&stage)?, &bytes[..3]);
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    fs::write(&clock, "160000")?;
+    let operation = case.call(rescan(2))?.operation.unwrap();
+    assert_eq!(operation.request, request);
+    assert_eq!(operation.outcome, Outcome::Committed);
+    let target = case.local.join(MOVIE);
+    assert_eq!(fs::read(&target)?, bytes);
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert!(case.plan()?.is_empty());
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 3, 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn startup_rechecks_stream_version_and_durable_deadlines() -> io::Result<()> {
     use std::time::UNIX_EPOCH;
     use sync_testkit::api::{RANGE, VALIDATE};
