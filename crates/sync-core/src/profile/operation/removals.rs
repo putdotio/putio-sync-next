@@ -112,6 +112,18 @@ impl Profile {
         )
     }
 
+    /// Identify the sole other pending download if this request still blocks its pair.
+    /// Recheck eligibility through interrupted_streams after cancellation or rollback.
+    pub fn waiting_download(&self, account: u64, request: &str) -> io::Result<Option<String>> {
+        let key = self.operation(account, request)?.pair_key()?;
+        let mut pending = self.journal.pending_in(&key);
+        match (pending.next(), pending.next(), pending.next()) {
+            (Some(first), Some(second), None) if first == request => Ok(Some(second.clone())),
+            (Some(first), Some(second), None) if second == request => Ok(Some(first.clone())),
+            _ => Ok(None),
+        }
+    }
+
     /// Return interrupted automatic streams with a saved allocation for this account and settings revision.
     /// Revalidate through stage_with, then advance through verification and commit.
     pub fn interrupted_streams(&self, account: u64) -> io::Result<Vec<String>> {

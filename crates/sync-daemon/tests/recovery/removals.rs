@@ -1156,20 +1156,47 @@ fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
 
 #[test]
 fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Result<()> {
+    release_stream(Release::Disabled)?;
+    release_stream(Release::Cancel)
+}
+
+#[test]
+fn rollback_wakes_a_stream_only_after_the_last_competitor_leaves() -> io::Result<()> {
+    release_stream(Release::Rollback)
+}
+
+enum Release {
+    Disabled,
+    Cancel,
+    Rollback,
+}
+
+fn release_stream(release: Release) -> io::Result<()> {
     use std::io::Write;
+    let resume = !matches!(release, Release::Disabled);
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[
+        (2, MOVIE, &bytes),
+        (4, "other", b"next"),
+        (6, "third", b"last"),
+    ])?;
     assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
     case.verify(SECOND, 4)?;
-    drop(owner);
+    if matches!(release, Release::Rollback) {
+        case.verify(THIRD, 6)?;
+        case.crash(owner, "Ambiguous", commit(SECOND))?;
+    } else {
+        drop(owner);
+    }
     let result = Profile::open(&case.root)?.stage_with(
         7,
         FIRST,
         std::time::SystemTime::now(),
         || upload_listing(&case, true),
         |_, _, stage| {
-            stage.write_all(b"o")?;
+            stage.write_all(&bytes[..3])?;
             Err(io::ErrorKind::Interrupted.into())
         },
         |_| Ok(()),
@@ -1181,10 +1208,51 @@ fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Resul
             .interrupted_streams(7)?
             .is_empty()
     );
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    let inode = stage.metadata()?.ino();
+    fs::write(case.root.join("range-download"), [])?;
+    if resume {
+        fs::write(case.root.join("resume-downloads"), [])?;
+    }
     let owner = case.start()?;
-    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+    assert_eq!(fs::read(&stage)?, &bytes[..3]);
+    if matches!(release, Release::Rollback) {
+        assert_eq!(case.status(op(THIRD, Step::Cancel))?, Outcome::Cancelled);
+        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(
+            case.status(op(SECOND, Step::Rollback))?,
+            Outcome::RolledBack
+        );
+        assert_eq!(
+            fs::read(case.root.join(format!("{SECOND}.stage")))?,
+            b"next"
+        );
+        assert!(!case.local.join("third").try_exists()?);
+    } else {
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    }
+    if resume {
+        let path = case.local.join(MOVIE);
+        wait(|| path.try_exists())?;
+        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(path.metadata()?.ino(), inode);
+        assert!(!case.local.join("other").try_exists()?);
+    }
     drop(owner);
-    assert_eq!(Profile::open(&case.root)?.interrupted_streams(7)?, [FIRST]);
+    let pending = Profile::open(&case.root)?.interrupted_streams(7)?;
+    let record = case._fixture.finish()?;
+    if resume {
+        assert!(pending.is_empty());
+        assert_eq!(record.range_starts, [3]);
+    } else {
+        assert_eq!(pending, [FIRST]);
+        assert!(record.range_starts.is_empty());
+    }
+    assert!(record.uploaded.is_empty());
     Ok(())
 }
 
