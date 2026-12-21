@@ -22,25 +22,32 @@ fn download(pair: &Pair, bytes: &[u8]) -> io::Result<Receipt> {
     let mut file = metadata(bytes);
     file["parent_id"] = json!(EXTRAS.get());
     let mut reads = Api([file.clone(), file].into());
-    let op = serve(full(bytes), |runtime, media, account| {
-        let token = AccessToken::new("synthetic-api".into()).unwrap();
-        let mut api = putio_sdk::Client::new(FileReads(&mut reads), Some(token));
-        pair.open()?.stage_with(
-            account.user_id,
-            REQUEST,
-            SystemTime::now(),
-            || pair.read(),
-            |op, offset, stage| {
-                let source = FixtureSource {
-                    file: runtime.block_on(api.file(FILE)).unwrap(),
-                    bytes,
-                };
-                source.check_operation(op)?;
-                runtime.block_on(media.download(account, &mut api, &source, offset, stage))
-            },
-            |_| Ok(()),
-        )
-    })?;
+    let mut profile = pair.open()?;
+    let op = serve(
+        profile.deadlines(),
+        full(bytes),
+        |runtime, media, account| {
+            let token = AccessToken::new("synthetic-api".into()).unwrap();
+            let mut api = putio_sdk::Client::new(FileReads(&mut reads), Some(token));
+            profile.stage_with(
+                account.user_id,
+                REQUEST,
+                SystemTime::now(),
+                || pair.read(),
+                |op, offset, stage| {
+                    media.ready()?;
+                    let source = FixtureSource {
+                        file: runtime.block_on(api.file(FILE)).unwrap(),
+                        bytes,
+                    };
+                    source.check_operation(op)?;
+                    runtime.block_on(media.download(account, &mut api, &source, offset, stage))
+                },
+                |_| Ok(()),
+            )
+        },
+    )?;
+    drop(profile);
     assert!(reads.0.is_empty());
     let Outcome::Staged(file) = op.outcome else {
         panic!("expected staged download");

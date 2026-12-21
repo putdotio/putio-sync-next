@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
+use sync_core::profile::Deadlines;
 
 const ORIGIN: &str = "download.fixture.test";
 const MEDIA: &str = "media.fixture.test";
@@ -26,6 +27,8 @@ impl Resolve for Loopback {
 struct Media {
     client: Client,
     limit: Option<RateLimit>,
+    deadlines: Deadlines,
+    clock: fn() -> SystemTime,
 }
 
 struct FixtureSource<'a> {
@@ -94,7 +97,7 @@ fn check_destination(url: &Url, host: &str) -> io::Result<()> {
 }
 
 impl Media {
-    fn loopback(addr: SocketAddr, der: &[u8]) -> io::Result<Self> {
+    fn loopback(addr: SocketAddr, der: &[u8], deadlines: Deadlines) -> io::Result<Self> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -117,7 +120,21 @@ impl Media {
         Ok(Self {
             client,
             limit: None,
+            deadlines,
+            clock: SystemTime::now,
         })
+    }
+
+    fn ready(&self) -> io::Result<()> {
+        let after = self
+            .deadlines
+            .media()?
+            .max(self.deadlines.api()?)
+            .max(self.limit.map(|limit| limit.retry_at));
+        if after.is_some_and(|deadline| deadline > (self.clock)()) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        Ok(())
     }
 
     async fn send(
@@ -126,9 +143,7 @@ impl Media {
         authorization: Option<&str>,
         range: Option<&str>,
     ) -> io::Result<(Response, reqwest::Response)> {
-        if self.limit.is_some_and(|l| l.retry_at > SystemTime::now()) {
-            return Err(ErrorKind::WouldBlock.into());
-        }
+        self.ready()?;
         check_destination(
             &url,
             if authorization.is_some() {
@@ -145,21 +160,33 @@ impl Media {
             request = request.header(RANGE, value);
         }
         let reply = request.send().await.map_err(interrupted)?;
+        let mut invalid_header = false;
         let head = Response {
             status: reply.status().as_u16(),
             headers: reply
                 .headers()
                 .iter()
                 .map(|(name, value)| {
-                    Ok((
-                        name.to_string(),
-                        value.to_str().map_err(|_| invalid())?.into(),
-                    ))
+                    let value = value.to_str().unwrap_or_else(|_| {
+                        invalid_header = true;
+                        ""
+                    });
+                    (name.to_string(), value.into())
                 })
-                .collect::<io::Result<_>>()?,
+                .collect(),
             body: Vec::new(),
         };
-        self.limit = head.rate_limit(SystemTime::now());
+        self.limit = head.rate_limit((self.clock)());
+        if let Some(limit) = self.limit {
+            if authorization.is_some() {
+                self.deadlines.record_api(limit.retry_at)?;
+            } else {
+                self.deadlines.record_media(limit.retry_at)?;
+            }
+        }
+        if invalid_header {
+            return Err(invalid());
+        }
         if head.status == 429 {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -182,6 +209,7 @@ impl Media {
         let start = usize::try_from(offset).map_err(|_| invalid())?;
         verify_stage(stage, source.bytes.get(..start).ok_or_else(invalid)?)?;
         if offset != 0 {
+            self.ready()?;
             source.recheck(api).await?;
         }
         if offset == 0 || offset < file.size {
@@ -190,6 +218,13 @@ impl Media {
         }
         if verify_stage(stage, source.bytes)? != checksum {
             return Err(invalid());
+        }
+        if self
+            .deadlines
+            .api()?
+            .is_some_and(|after| after > (self.clock)())
+        {
+            return Err(ErrorKind::WouldBlock.into());
         }
         source.recheck(api).await
     }
