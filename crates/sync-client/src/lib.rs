@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[cfg(windows)]
+pub mod pipe;
 pub mod wire;
 #[cfg(unix)]
 pub use unix::{Responder, SOCKET, call, check_profile, request, respond};
