@@ -216,10 +216,13 @@ fn equivalent_renames_keep_their_disambiguator_and_fit_a_tight_path() {
     assert_eq!(after.reverse("long-3").unwrap().remote, "long title");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn links_and_late_arrivals_are_never_adopted() {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     let scratch = tempdir().unwrap();
     let root = scratch.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -231,6 +234,7 @@ fn links_and_late_arrivals_are_never_adopted() {
     assert_eq!(plan.proposed.get(1).unwrap().local, "LINK-1");
     let destination = root.join(&plan.proposed.get(2).unwrap().local);
     symlink(&outside, &destination).unwrap();
+    assert!(destination.is_symlink());
     assert_eq!(
         File::create_new(&destination).unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists
@@ -238,7 +242,56 @@ fn links_and_late_arrivals_are_never_adopted() {
     let retry = reopen(&plan.proposed).plan(input, ["link", "late"], 255);
     assert_eq!(retry.blocked[&2], Blocked::Occupied);
     assert_eq!(retry.proposed.get(1), plan.proposed.get(1));
+    assert!(destination.is_symlink());
+    assert_eq!(
+        destination.canonicalize().unwrap(),
+        outside.canonicalize().unwrap()
+    );
     assert_eq!(fs::read(outside).unwrap(), b"original");
+}
+
+#[cfg(windows)]
+#[test]
+fn sharing_violation_preserves_the_checkpoint_until_rename_can_resume() -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let scratch = tempdir()?;
+    let root = scratch.path();
+    let saved = root.join("names.json");
+    let original = empty().plan([(1, "original.mkv")], [], 255).proposed;
+    fs::write(&saved, original.checkpoint()?)?;
+    let source = root.join("original.mkv");
+    fs::write(&source, b"original bytes")?;
+    let input = [(1, "movie.mkv")];
+    let plan = original.plan(input, [], 255);
+    let target = root.join(&plan.proposed.get(1).unwrap().local);
+    assert_eq!(target, root.join("movie.mkv"));
+
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&source)?;
+    let denied = fs::rename(&source, &target).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+    assert_eq!(fs::read(&source)?, b"original bytes");
+    assert!(!target.try_exists()?);
+    let restored = NameMap::reopen(directory(), &fs::read(&saved)?)?;
+    assert_eq!(restored, original);
+    assert_eq!(restored.plan(input, [], 255), plan);
+    drop(reader);
+
+    let _shared = File::open(&source)?;
+    fs::rename(&source, &target)?;
+    assert!(!source.try_exists()?);
+    assert_eq!(fs::read(&target)?, b"original bytes");
+    fs::write(&saved, plan.proposed.checkpoint()?)?;
+    let resumed = NameMap::reopen(directory(), &fs::read(saved)?)?;
+    assert_eq!(resumed.plan(input, [], 255), plan);
+    Ok(())
 }
 
 #[test]
