@@ -106,6 +106,22 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn unique_file(&self, id: u64, parent: u64, name: &str, original: u64) -> bool {
+        let key = crate::filenames::key(name);
+        self.complete.contains(&parent)
+            && (original == id || !self.entries.contains_key(&original))
+            && self.matches_file(id, parent, name)
+            && !self.entries.iter().any(|(&other, node)| {
+                other != id
+                    && node.ancestors.last() == Some(&parent)
+                    && node
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|leaf| crate::filenames::key(leaf) == key)
+            })
+    }
+
     /// Call only after every page and descendant of each root has been verified.
     pub fn with_complete_trees(mut self, roots: &[FileId]) -> io::Result<Self> {
         for root in roots {

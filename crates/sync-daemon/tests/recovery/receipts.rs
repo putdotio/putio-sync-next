@@ -1,0 +1,354 @@
+use super::*;
+use putio_sdk::Upload;
+use sync_core::profile::upload::{Acknowledgment, Completion, Phase};
+use sync_core::profile::{Profile, RemoteDecision, Source};
+use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
+
+fn submit(case: &Case, id: u64, request: &str, receipt: Option<Completion>) -> io::Result<()> {
+    let source = upload_listing(case, true)?;
+    let server = Fixture::start(42)?;
+    let client = Client::new(&server.address, server.token.clone())?;
+    let tus = "Tus-Resumable: 1.0.0\r\n";
+    let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
+    assert_eq!(
+        Profile::open(&case.root)?.begin_upload(&source, 2, "films", id, request, |_| {
+            let reply = client.request(CREATE, &format!("{tus}Upload-Length: 3\r\n"), &[])?;
+            assert_eq!(reply.status, 201);
+            Ok(session())
+        })?,
+        RemoteDecision::Inspect
+    );
+    let phase = Profile::open(&case.root)?.resume_upload(
+        &source,
+        request,
+        &session(),
+        3,
+        |_| {
+            let reply = client.request(OFFSET, tus, &[])?;
+            assert_eq!(reply.status, 200);
+            assert!(reply.headers.contains("Upload-Offset: 0\r\n"));
+            Ok(0)
+        },
+        |_, offset, bytes| {
+            let headers = format!(
+                "{tus}Upload-Offset: {offset}\r\nContent-Type: application/offset+octet-stream\r\n"
+            );
+            let reply = client.request(APPEND, &headers, &bytes)?;
+            assert_eq!(reply.status, 204);
+            assert!(reply.headers.contains("Upload-Offset: 3\r\n"));
+            Ok(Acknowledgment { offset: 3, receipt })
+        },
+    )?;
+    assert_eq!(
+        phase,
+        receipt.map_or(Phase::ReceiptUnknown, Phase::Confirmed)
+    );
+    let record = server.finish()?;
+    assert_eq!(record.requests, [CREATE, OFFSET, APPEND]);
+    assert_eq!(record.uploaded, b"new");
+    Ok(())
+}
+
+fn pending(receipt: Option<Completion>) -> io::Result<Case> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    drop(owner);
+    submit(&case, 2, SECOND, receipt)?;
+    Ok(case)
+}
+
+fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
+    let mut profile = Profile::open(&case.root)?;
+    profile.begin_upload(source, profile.current()?.0, "films", 2, SECOND, |_| {
+        panic!("duplicate POST")
+    })
+}
+
+#[test]
+fn confirmed_file_cannot_be_recovered_from_identical_bytes_at_original_id() -> io::Result<()> {
+    let case = pending(Some(Completion::File(9)))?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert_eq!(
+        retry(&case, &upload_listing(&case, true)?)?,
+        RemoteDecision::Inspect
+    );
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let _owner = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    Ok(())
+}
+
+#[test]
+fn only_a_matching_file_receipt_can_identify_a_replacement() -> io::Result<()> {
+    for receipt in [
+        Some(Completion::Transfer(9)),
+        Some(Completion::File(2)),
+        None,
+    ] {
+        let case = pending(receipt)?;
+        case.files(&[(9, MOVIE, b"new")])?;
+        assert_eq!(
+            retry(&case, &upload_listing(&case, true)?)?,
+            RemoteDecision::Inspect
+        );
+        case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        let expected = if matches!(receipt, Some(Completion::Transfer(_))) {
+            RemoteDecision::Inspect
+        } else {
+            RemoteDecision::Recovered
+        };
+        assert_eq!(retry(&case, &upload_listing(&case, true)?)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn wrong_scope_and_missing_or_inconsistent_bytes_keep_the_original_claim() -> io::Result<()> {
+    use sync_core::folders::{Catalog, Entry, FileId};
+    let case = pending(Some(Completion::File(9)))?;
+    let listing = |account, parent| {
+        Catalog::new(
+            account,
+            [(1, 0, "Films"), (5, 1, "Extras"), (9, parent, MOVIE)].map(|(id, parent, name)| {
+                Entry {
+                    id: FileId::new(id),
+                    parent: FileId::new(parent),
+                    name: name.into(),
+                    directory: id != 9,
+                }
+            }),
+        )?
+        .with_complete_trees(&[FileId::new(1)])
+    };
+    let bytes = || [(9, b"new".to_vec())].into();
+    let foreign = Source::new(listing(8, 1)?, bytes())?;
+    assert!(retry(&case, &foreign).is_err());
+    let nested = Source::new(listing(7, 5)?, bytes())?;
+    let missing = Source::new(listing(7, 1)?, Default::default())?;
+    let mut inconsistent = Source::new(listing(7, 1)?, [(9, b"bad".to_vec())].into())?;
+    inconsistent.catalog.verify_bytes(9, b"new")?;
+    for source in [nested, missing, inconsistent] {
+        assert_eq!(retry(&case, &source)?, RemoteDecision::Inspect);
+    }
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    Ok(())
+}
+
+#[test]
+fn replacement_cannot_take_another_files_binding_or_request() -> io::Result<()> {
+    for committed in [false, true] {
+        let case = Case::new()?;
+        case.files(&[(2, MOVIE, b"old"), (9, "other", b"other")])?;
+        let owner = case.pair_with("two-way")?;
+        case.commit(FIRST, 2)?;
+        fs::write(case.local.join(MOVIE), b"new")?;
+        if committed {
+            case.commit(THIRD, 9)?;
+        } else {
+            case.verify(THIRD, 9)?;
+        }
+        drop(owner);
+        submit(&case, 2, SECOND, Some(Completion::File(9)))?;
+        if !committed {
+            let _owner = case.start()?;
+            let error = case.call(commit(THIRD)).unwrap_err();
+            assert!(error.to_string().contains(SECOND), "{error}");
+            assert!(!case.local.join("other").try_exists()?);
+        }
+        case.files(&[(9, MOVIE, b"new")])?;
+        let source = upload_listing(&case, true)?;
+        assert_eq!(retry(&case, &source)?, RemoteDecision::Inspect);
+        let owner = case.start()?;
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        if committed {
+            assert_eq!(fs::read(case.local.join("other"))?, b"other");
+            case.checkpoint(2, &[(2, MOVIE, MOVIE), (9, "other", "other")])?;
+        } else {
+            case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+            assert_eq!(case.status(op(THIRD, Step::Cancel))?, Outcome::Cancelled);
+            drop(owner);
+            assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_file_receipts_stay_pending_across_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    case.commit(THIRD, 3)?;
+    for name in [MOVIE, "other"] {
+        fs::write(case.local.join(name), b"new")?;
+    }
+    drop(owner);
+    submit(&case, 2, SECOND, Some(Completion::File(9)))?;
+    submit(&case, 3, FOURTH, Some(Completion::File(9)))?;
+    for (id, name, request) in [(2, MOVIE, SECOND), (3, "other", FOURTH)] {
+        case.files(&[(9, name, b"new")])?;
+        let source = upload_listing(&case, true)?;
+        assert_eq!(
+            Profile::open(&case.root)?.remote_update(&source, 2, "films", id, request)?,
+            RemoteDecision::Inspect
+        );
+    }
+    case.checkpoint(2, &[(2, MOVIE, MOVIE), (3, "other", "other")])?;
+    Ok(())
+}
+
+#[test]
+fn replacement_requires_unique_verified_file_at_the_exact_destination() -> io::Result<()> {
+    let case = pending(Some(Completion::File(9)))?;
+    for files in [
+        vec![],
+        vec![(8, MOVIE, b"new".as_slice())],
+        vec![(9, "Movie.mp4", b"new")],
+        vec![(9, MOVIE, b"bad")],
+        vec![(9, MOVIE, b"new"), (2, "moved", b"old")],
+        vec![(9, MOVIE, b"new"), (2, MOVIE, b"new")],
+        vec![(9, MOVIE, b"new"), (8, MOVIE, b"new")],
+        vec![(9, MOVIE, b"new"), (8, "MOVIE.MP4", b"old")],
+    ] {
+        case.files(&files)?;
+        assert_eq!(
+            retry(&case, &upload_listing(&case, true)?)?,
+            RemoteDecision::Inspect,
+            "{files:?}"
+        );
+    }
+    case.files(&[(9, MOVIE, b"new")])?;
+    assert!(retry(&case, &upload_listing(&case, false)?).is_err());
+    let owner = case.start()?;
+    let config = fs::read_to_string(case.root.join("config.toml"))?;
+    let preview = case.call(Command::Preview {
+        account: 7,
+        revision: 2,
+        config: format!("{config}\nexclude = ['{MOVIE}']\n"),
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    case.call(Command::Apply { token })?;
+    drop(owner);
+    assert_eq!(
+        retry(&case, &upload_listing(&case, true)?)?,
+        RemoteDecision::Inspect
+    );
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let _owner = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    Ok(())
+}
+
+#[test]
+fn failed_operation_write_rolls_back_the_mapping_and_receipt_together() -> io::Result<()> {
+    let case = pending(Some(Completion::File(9)))?;
+    case.files(&[(9, MOVIE, b"new")])?;
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN OLD.ambiguous=1 AND NEW.ambiguous=0
+         BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;",
+    ).unwrap();
+    let error = retry(&case, &upload_listing(&case, true)?).unwrap_err();
+    assert!(
+        error.to_string().contains("fixture interruption"),
+        "{error}"
+    );
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    assert_eq!(
+        retry(&case, &upload_listing(&case, true)?)?,
+        RemoteDecision::Recovered
+    );
+    case.checkpoint(2, &[(9, MOVIE, MOVIE)])?;
+    let data: Vec<u8> = db
+        .query_row("SELECT data FROM operations WHERE id=?1", [SECOND], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for pointer in [
+        "/upload/phase/Confirmed/File",
+        "/change/Rebind/from",
+        "/change/Rebind/previous/content/size",
+    ] {
+        let mut record: serde_json::Value = serde_json::from_slice(&data)?;
+        *record.pointer_mut(pointer).unwrap() = 8.into();
+        db.execute(
+            "UPDATE operations SET data=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_vec(&record)?, SECOND],
+        )
+        .unwrap();
+        assert!(Profile::open(&case.root).is_err(), "{pointer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_replays_only_the_acknowledged_mapping_and_preserves_edits() -> io::Result<()> {
+    for edit in ["unchanged", "in-place", "atomic", "deleted"] {
+        let case = pending(Some(Completion::File(9)))?;
+        let local = case.local.join(MOVIE);
+        let inode = local.metadata()?.ino();
+        match edit {
+            "in-place" => fs::write(&local, b"later")?,
+            "atomic" => {
+                let temp = case.local.join("save");
+                fs::write(&temp, b"later")?;
+                fs::rename(temp, &local)?;
+            }
+            "deleted" => fs::remove_file(&local)?,
+            _ => (),
+        }
+        case.files(&[(9, MOVIE, b"new")])?;
+        for _ in 0..2 {
+            let source = upload_listing(&case, true)?;
+            assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+            case.checkpoint(2, &[(9, MOVIE, MOVIE)])?;
+            let mut profile = Profile::open(&case.root)?;
+            let recovered = profile.operation(7, SECOND)?;
+            assert_eq!(recovered.mapping.id, 9);
+            assert_eq!(recovered.receipt().unwrap().identity, inode);
+            assert!(
+                profile
+                    .remote_update(&source, 2, "films", 9, SECOND)
+                    .is_err()
+            );
+        }
+        let owner = case.start()?;
+        let operation = case.call(op(SECOND, Step::Inspect))?.operation.unwrap();
+        assert_eq!(operation.outcome, Outcome::Recovered);
+        assert_eq!(operation.remote, 9);
+        let plan = case.plan()?;
+        if edit == "unchanged" {
+            assert!(plan.is_empty(), "{plan:?}");
+            assert_eq!(fs::read(&local)?, b"new");
+        } else {
+            let expected = match edit {
+                "in-place" => Action::Upload,
+                "atomic" => Action::Blocked,
+                "deleted" => Action::ReviewMissingLocal,
+                _ => unreachable!(),
+            };
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert_eq!(plan[0].remote, Some(9));
+            assert_eq!(plan[0].action, expected);
+            if edit == "deleted" {
+                assert!(!local.try_exists()?);
+            } else {
+                assert_eq!(fs::read(&local)?, b"later");
+            }
+        }
+        drop(owner);
+        if edit == "in-place" {
+            let source = upload_listing(&case, true)?;
+            assert!(matches!(
+                Profile::open(&case.root)?.remote_update(&source, 2, "films", 9, THIRD)?,
+                RemoteDecision::SubmitOnce(_)
+            ));
+        }
+    }
+    Ok(())
+}
