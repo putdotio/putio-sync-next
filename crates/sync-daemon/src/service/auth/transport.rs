@@ -1,11 +1,15 @@
-use putio_sdk::{RateLimit, Request, Response, Transport};
+use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use sync_core::profile::Deadlines;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
+const UPLOADS: &str = "https://upload.put.io/files/";
 
 #[derive(Clone)]
 pub(super) struct Https {
@@ -23,6 +27,24 @@ fn failed(error: reqwest::Error) -> io::Error {
         io::ErrorKind::ConnectionAborted
     };
     kind.into()
+}
+
+fn destination(method: &str, target: &str) -> io::Result<(Method, Url)> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let url = Url::parse(target).map_err(|_| invalid())?;
+    let api = target.starts_with("https://api.put.io/v2/")
+        && url.path().starts_with("/v2/")
+        && url.fragment().is_none();
+    let session = || target.starts_with(UPLOADS) && Upload::restore(target, 0).is_ok();
+    let method = match method {
+        "GET" if api => Method::GET,
+        "POST" if api || target == UPLOADS => Method::POST,
+        "HEAD" if session() => Method::HEAD,
+        "PATCH" if session() => Method::PATCH,
+        "DELETE" if session() => Method::DELETE,
+        _ => return Err(invalid()),
+    };
+    Ok((method, url))
 }
 
 impl Https {
@@ -103,7 +125,8 @@ impl Https {
             Client::builder()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
-                .resolve("api.put.io", addr),
+                .resolve("api.put.io", addr)
+                .resolve("upload.put.io", addr),
         )
         .expect("loopback adapter")
     }
@@ -117,19 +140,7 @@ impl Transport for Https {
 
     async fn send(&mut self, request: Request) -> io::Result<Response> {
         self.ready(None)?;
-        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
-        let url = Url::parse(&request.url).map_err(|_| invalid())?;
-        if !request.url.starts_with("https://api.put.io/v2/")
-            || !url.path().starts_with("/v2/")
-            || url.fragment().is_some()
-        {
-            return Err(invalid());
-        }
-        let method = match request.method {
-            "GET" => Method::GET,
-            "POST" => Method::POST,
-            _ => return Err(invalid()),
-        };
+        let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
@@ -159,7 +170,7 @@ impl Transport for Https {
             deadlines.record_api(limit.retry_at)?;
         }
         if invalid_header {
-            return Err(invalid());
+            return Err(io::ErrorKind::InvalidInput.into());
         }
         if reply.content_length().is_some_and(|n| n > MAX_BODY as u64) {
             return Err(io::ErrorKind::InvalidData.into());
