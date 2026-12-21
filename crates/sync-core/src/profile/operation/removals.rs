@@ -147,6 +147,13 @@ impl Profile {
                         .verified(id)
                         .is_some_and(|version| version != file.content) =>
                 {
+                    if item
+                        .path
+                        .parent()
+                        .is_some_and(|parent| scan.missing_parents.contains(parent))
+                    {
+                        continue;
+                    }
                     let request = nonce()?;
                     self.prepare(&source, pair, id, &request, Download::Rescan, &mut observe)?;
                     request
