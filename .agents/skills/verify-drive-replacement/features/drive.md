@@ -51,5 +51,19 @@ In the candidate section of the log, check [download::run](../../../../crates/sy
 
 Preparation, refusal and resume use `Profile` directly. The fixture injects a reset after receiving the loopback response.
 Verify, commit, restart inspection, planning and final rescan use daemon IPC.
-This journey starts with an explicit download. It excludes automatic first downloads, competing claims and rollback during a swap.
-The one-volume replay substitutes directory renames and profile staging. Its log cannot establish cross-volume recovery.
+
+## First download
+
+After the Range recovery line, require `APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty`.
+Check [first_download](../../../../crates/sync-daemon/tests/apfs/download.rs) against these conditions:
+
+1. `RescanLocal` must refuse the missing folder and the copied-marker replacement with the same folder inode.
+   Both refusals must preserve the cursor, running state and settings revision. Compare the entire replacement tree.
+2. Reconnect the original. Require one new path, `Southbound.mkv`, with `new film` as its contents.
+   Verify the prior download's bytes and inode and the original marker.
+3. Restart and rescan. Require no operation, an unchanged cursor and tree, an empty plan and an unchanged replica.
+   The four daemon starts must produce four validations and no uploads.
+
+The daemon reads ID 4 from `replica.json`. Only the earlier download uses loopback Range requests.
+The one-volume replay substitutes directory renames and profile staging. It cannot establish cross-volume recovery.
+Competing claims and rollback during a drive swap remain untested.

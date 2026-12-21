@@ -8,12 +8,13 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `6f7b964df17ee6248d696bb13a223fa976627d04`
+synced-at: `0ca326a22d0b02b2ea011cbf0dfe6be94daef014`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50825006482):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50830474024):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 Both images reported attachment order. The nested volume blocked planning without writes. Planning succeeded after detach.
-The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7916007675) resumed at byte three and kept the staged inode.
+The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7916678226) resumed at byte three and kept the staged inode.
+The first download waited for the original drive. Restart preserved the tree and cursor.
 The probe detected its open file and confirmed release. All three cases released the profile, detached the images and removed scratch.
 
 ## Run
@@ -60,7 +61,8 @@ Never attach images on a developer machine.
 `Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
 The invariant covers accepted handles. It assumes durable bindings and excludes descendant traversal, baselines and publication.
 A later path change still requires validation before a write.
-The hosted [download journey](features/drive.md#interrupted-download) uses loopback media.
+The [interrupted download](features/drive.md#interrupted-download) uses loopback media.
+The [first download](features/drive.md#first-download) uses a synthetic replica.
 Exact clones, physical unplug, live transfers and power loss remain untested.
 Installed and live checks require a disposable machine, approved test account and deployed candidate.
 
