@@ -24,7 +24,16 @@ fn read(path: &Path) -> io::Result<String> {
 impl Settings {
     pub(super) fn open(root: PathBuf) -> io::Result<Self> {
         let mut owner = fixture_file(&root.join("shared-state.fixture"))?;
-        owner.try_lock().map_err(io::Error::other)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match owner.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
         let mut marker = String::new();
         (&mut owner).take(64).read_to_string(&mut marker)?;
         if marker != "sync-shared-state-v1" {
