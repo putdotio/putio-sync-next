@@ -1100,6 +1100,19 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     fs::write(&local, b"New")?;
     assert!(attempt().is_err());
     fs::write(&local, b"new")?;
+    let edit_after_probe = |session: &Upload| {
+        let offset = head(session)?;
+        assert_eq!(offset, 2);
+        fs::write(&local, b"New")?;
+        Ok(offset)
+    };
+    assert!(
+        open()?
+            .resume_upload(&source, SECOND, &session(), 2, edit_after_probe, send)
+            .is_err()
+    );
+    assert_eq!(fs::read(&local)?, b"New");
+    fs::write(&local, b"new")?;
     assert_eq!(
         attempt().unwrap_err().to_string(),
         "Incomplete fixture response."
@@ -1109,7 +1122,7 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     let record = server.finish()?;
     assert_eq!(
         record.requests,
-        [CREATE, OFFSET, APPEND, OFFSET, APPEND, OFFSET]
+        [CREATE, OFFSET, APPEND, OFFSET, OFFSET, APPEND, OFFSET]
     );
     assert_eq!(record.uploaded, b"new");
     let db = fs::read(case.root.join("runtime.sqlite"))?;
