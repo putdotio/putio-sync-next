@@ -11,6 +11,7 @@ use std::path::{Component, Path};
 mod macos;
 
 pub(super) const MARKER: &str = ".putio-sync-root";
+const STAGING: &str = ".putio-sync-stage-";
 const SAFE: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
@@ -22,6 +23,28 @@ pub(super) struct Identity {
     #[cfg(target_os = "macos")]
     volume_uuid: Option<[u8; 16]>,
     inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) type Volume = [u8; 16];
+#[cfg(target_os = "linux")]
+pub(crate) type Volume = u64;
+
+impl Identity {
+    fn volume(&self) -> Option<Volume> {
+        #[cfg(target_os = "macos")]
+        {
+            self.volume_uuid.filter(|uuid| *uuid != [0; 16])
+        }
+        #[cfg(target_os = "linux")]
+        {
+            (self.device != 0).then_some(self.device)
+        }
+    }
+}
+
+pub(crate) fn volume(file: &File) -> io::Result<Option<Volume>> {
+    Ok(identity(file)?.volume())
 }
 
 fn identity(file: &File) -> io::Result<Identity> {
@@ -37,6 +60,129 @@ fn identity(file: &File) -> io::Result<Identity> {
 
 pub(crate) fn directory_key(file: &File) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&identity(file)?)?)
+}
+
+pub(super) fn staging_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == STAGING.len() + 32
+        && bytes[..STAGING.len()].eq_ignore_ascii_case(STAGING.as_bytes())
+        && bytes[STAGING.len()..].iter().all(u8::is_ascii_hexdigit)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Staging {
+    nonce: [u8; 16],
+    id: Identity,
+    marker: String,
+}
+
+impl Staging {
+    fn leaf(nonce: [u8; 16]) -> String {
+        format!("{STAGING}{:032x}", u128::from_be_bytes(nonce))
+    }
+
+    pub(crate) fn name(&self) -> String {
+        Self::leaf(self.nonce)
+    }
+
+    pub(crate) fn volume(&self, root: &[u8]) -> Option<Volume> {
+        let root: Identity = serde_json::from_slice(root).ok()?;
+        self.id.volume().filter(|id| Some(*id) == root.volume())
+    }
+
+    pub(super) fn present(&self, root: &File, owner: &File) -> io::Result<bool> {
+        match statat(root, self.name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+            Ok(_) => self.open(root, owner).map(|_| true),
+        }
+    }
+
+    pub(super) fn create(root: &File, owner: &File, seed: &str) -> io::Result<Self> {
+        Self::allocate(root, owner, seed, Mode::RWXU)
+    }
+
+    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
+        let mut nonce = [0; 16];
+        let digest = Sha256::new()
+            .chain_update(STAGING)
+            .chain_update(seed)
+            .finalize();
+        nonce.copy_from_slice(&digest[..16]);
+        let name = Self::leaf(nonce);
+        match rustix::fs::mkdirat(root, &name, mode) {
+            Err(rustix::io::Errno::EXIST) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Cannot claim {name}. Keep its contents and move it outside the paired folder before retrying. Use a volume that supports private folders (0700)."
+                    ),
+                ));
+            }
+            result => result?,
+        }
+        let dir = Self::private(root, owner, &name)?;
+        let marker = create_marker(&dir)?;
+        root.sync_all()?;
+        Ok(Self {
+            nonce,
+            id: identity(&dir)?,
+            marker,
+        })
+    }
+
+    fn private(root: &File, owner: &File, name: &str) -> io::Result<File> {
+        let dir = child(root, name.as_ref())?;
+        let meta = dir.metadata()?;
+        if meta.dev() != root.metadata()?.dev()
+            || meta.uid() != owner.metadata()?.uid()
+            || meta.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::other(
+                "Staging requires a folder owned by the profile user with mode 0700. Use a volume that supports private folders.",
+            ));
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn open(&self, root: &File, owner: &File) -> io::Result<File> {
+        let dir = Self::private(root, owner, &self.name())?;
+        if identity(&dir)? != self.id || marker(&dir)?.as_ref() != Some(&self.marker) {
+            return Err(io::Error::other("Restore the original staging directory."));
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn next(&self, root: &File, owner: &File) -> io::Result<Self> {
+        if self.present(root, owner)? {
+            return Ok(self.clone());
+        }
+        Self::create(root, owner, &self.marker)
+    }
+}
+
+#[test]
+fn retry_cannot_accumulate_or_adopt_directories_after_mode_failure() -> io::Result<()> {
+    let local = tempfile::tempdir()?;
+    let root = File::open(local.path())?;
+    let marker = super::nonce()?;
+    let error = Staging::allocate(&root, &root, &marker, Mode::RUSR | Mode::XUSR).unwrap_err();
+    assert!(error.to_string().contains("0700"));
+    let entry = std::fs::read_dir(local.path())?.next().unwrap()?.path();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(entry.join("keep"), b"editor")?;
+    for _ in 0..3 {
+        let reopened = File::open(local.path())?;
+        let error = Staging::create(&reopened, &root, &marker).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("move it outside"));
+    }
+    assert_eq!(std::fs::read_dir(local.path())?.count(), 1);
+    assert_eq!(std::fs::read(entry.join("keep"))?, b"editor");
+    assert!(!entry.join(MARKER).try_exists()?);
+    Ok(())
 }
 
 pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
@@ -162,6 +308,20 @@ fn marker(dir: &File) -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
+fn create_marker(dir: &File) -> io::Result<String> {
+    let value = super::nonce()?;
+    let mut file = File::from(openat(
+        dir,
+        MARKER,
+        SAFE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    dir.sync_all()?;
+    Ok(value)
+}
+
 impl Root {
     pub(super) fn key(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.id)?)
@@ -172,6 +332,9 @@ impl Root {
         profile: &Path,
         expected: Option<&Self>,
     ) -> io::Result<(Self, File)> {
+        if path.iter().any(staging_name) {
+            return Err(io::Error::other("Choose a folder outside private staging."));
+        }
         let (dir, parents) = open(path).map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -259,17 +422,7 @@ impl Root {
 
     pub fn mark(&mut self, dir: File) -> io::Result<()> {
         if self.marker.is_none() {
-            let value = super::nonce()?;
-            let mut file = File::from(openat(
-                &dir,
-                MARKER,
-                SAFE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-                Mode::RUSR | Mode::WUSR,
-            )?);
-            file.write_all(value.as_bytes())?;
-            file.sync_all()?;
-            dir.sync_all()?;
-            self.marker = Some(value);
+            self.marker = Some(create_marker(&dir)?);
         }
         Ok(())
     }
@@ -279,15 +432,24 @@ pub(super) fn walk(
     dir: &File,
     prefix: &Path,
     filters: &super::Filters,
+    staging: Option<&Staging>,
     visit: &mut impl FnMut(&Path, FileType, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
         return Err(io::Error::other("Folder preview exceeds 64 levels."));
     }
+    let possible_stage = match staging {
+        Some(stage) if stage.id.inode == dir.metadata()?.ino() => stage.id == identity(dir)?,
+        _ => false,
+    };
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
-        if name == "." || name == ".." || (prefix.as_os_str().is_empty() && name == MARKER) {
+        if name == "."
+            || name == ".."
+            || (prefix.as_os_str().is_empty() && name == MARKER)
+            || staging_name(name)
+        {
             continue;
         }
         let path = prefix.join(name);
@@ -298,6 +460,15 @@ pub(super) fn walk(
         }
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
+        if possible_stage
+            && let Some((id, "stage" | "previous")) = name.to_str().and_then(|s| s.split_once('.'))
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other(
+                "Restore the private staging directory before scanning.",
+            ));
+        }
         visit(&path, kind, stat.st_ino)?;
         if kind == FileType::Directory && !filters.excluded_directory(&path) {
             let sub = child(dir, name)?;
@@ -308,9 +479,49 @@ pub(super) fn walk(
             if opened.ino() != stat.st_ino {
                 return Err(io::Error::other("Folder changed. Preview again."));
             }
-            walk(&sub, &path, filters, visit)?;
+            if marker(&sub)?.is_some() {
+                return Err(io::Error::other(
+                    "Move the nested Sync folder or restore private staging before scanning.",
+                ));
+            }
+            walk(&sub, &path, filters, staging, visit)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reused_staging_inode_allows_ordinary_files_but_never_private_payloads() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let root = File::open(scratch.path())?;
+    let folder = scratch.path().join("Extras");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("notes"), b"ordinary")?;
+    let staging = Staging {
+        nonce: [0; 16],
+        id: identity(&File::open(&folder)?)?,
+        marker: super::nonce()?,
+    };
+    let filters = super::Filters::new(&[], &[])?;
+    let scan = || {
+        walk(
+            &root,
+            Path::new(""),
+            &filters,
+            Some(&staging),
+            &mut |_, _, _| Ok(()),
+        )
+    };
+    scan()?;
+    for suffix in ["stage", "previous"] {
+        let file = folder.join(format!("{}.{suffix}", super::nonce()?));
+        fs::write(&file, b"private")?;
+        assert!(scan().is_err());
+        fs::remove_file(file)?;
+    }
+    create_marker(&File::open(&folder)?)?;
+    assert!(scan().unwrap_err().to_string().contains("nested Sync"));
     Ok(())
 }
 
@@ -328,6 +539,7 @@ fn refuse_a_directory_swapped_between_stat_and_open() -> io::Result<()> {
         &File::open(&library)?,
         Path::new(""),
         &super::Filters::new(&[], &[])?,
+        None,
         &mut |path, _, _| {
             assert_eq!(path, Path::new("child"));
             fs::rename(&child, base.join("saved"))?;

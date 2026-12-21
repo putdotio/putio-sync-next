@@ -80,34 +80,44 @@ fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
     }
 }
 
-fn scan(dir: &File, filters: &Filters) -> io::Result<BTreeMap<PathBuf, Local>> {
+fn scan(
+    dir: &File,
+    filters: &Filters,
+    staging: Option<&local::Staging>,
+) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut budget = 128 * 1024;
     let mut entries = BTreeMap::new();
-    local::walk(dir, Path::new(""), filters, &mut |path, kind, identity| {
-        charge(&mut budget, path)?;
-        let kind = if excluded(filters, path, kind == FileType::Directory) {
-            Kind::Reserved
-        } else {
-            match kind {
-                FileType::Directory => Kind::Directory,
-                FileType::RegularFile => Kind::File(None),
-                _ => Kind::Reserved,
+    local::walk(
+        dir,
+        Path::new(""),
+        filters,
+        staging,
+        &mut |path, kind, identity| {
+            charge(&mut budget, path)?;
+            let kind = if excluded(filters, path, kind == FileType::Directory) {
+                Kind::Reserved
+            } else {
+                match kind {
+                    FileType::Directory => Kind::Directory,
+                    FileType::RegularFile => Kind::File(None),
+                    _ => Kind::Reserved,
+                }
+            };
+            let item = Local {
+                name: path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(incomplete)?
+                    .into(),
+                identity: Some(identity),
+                kind,
+            };
+            if entries.insert(path.to_owned(), item).is_some() {
+                return Err(incomplete());
             }
-        };
-        let item = Local {
-            name: path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(incomplete)?
-                .into(),
-            identity: Some(identity),
-            kind,
-        };
-        if entries.insert(path.to_owned(), item).is_some() {
-            return Err(incomplete());
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(entries)
 }
 
@@ -134,8 +144,15 @@ impl Bindings {
         if !catalog.complete.contains(&pair.remote) {
             return Err(incomplete());
         }
-        let inspect = || Root::inspect(&pair.local, profile, Some(&binding.root));
-        settings.poll(catalog, request, inspect, load, removals)
+        let inspect = || binding.inspect(&pair.local, profile);
+        settings.poll(
+            catalog,
+            request,
+            inspect,
+            binding.staging.as_ref(),
+            load,
+            removals,
+        )
     }
 }
 
@@ -145,6 +162,7 @@ impl Settings {
         catalog: &Catalog,
         request: Request<'_>,
         mut inspect: impl FnMut() -> io::Result<(Root, File)>,
+        staging: Option<&local::Staging>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
         removals: impl FnOnce(&Directory, &[u8]) -> io::Result<BTreeMap<u64, Verified>>,
     ) -> io::Result<Poll> {
@@ -176,7 +194,7 @@ impl Settings {
             Mode::Download => removals(&root, &identity)?,
             Mode::TwoWay => BTreeMap::new(),
         };
-        let local = scan(&dir, &filters)?;
+        let local = scan(&dir, &filters, staging)?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -336,7 +354,7 @@ impl Settings {
                 ));
             }
         }
-        if scan(&inspect()?.1, &filters)? != local {
+        if scan(&inspect()?.1, &filters, staging)? != local {
             return Err(incomplete());
         }
         inspect()?;
@@ -415,6 +433,7 @@ mod tests {
                 }
                 inspect()
             },
+            None,
             empty,
             no_removals,
         );
@@ -423,7 +442,7 @@ mod tests {
         assert!(!library.join("extras").try_exists()?);
         assert_eq!(
             settings
-                .poll(&catalog, request(), inspect, empty, no_removals)?
+                .poll(&catalog, request(), inspect, None, empty, no_removals)?
                 .items,
             [
                 PlanItem {

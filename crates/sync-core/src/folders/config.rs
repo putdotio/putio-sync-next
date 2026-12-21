@@ -92,6 +92,7 @@ impl Filters {
                 ]
                 .iter()
                 .any(|item| name.eq_ignore_ascii_case(item))
+                    || super::local::staging_name(name)
                     || self.paths.is_match(path)
             })
         })

@@ -559,18 +559,32 @@ impl Journal {
         scratch: &File,
         prefix: u64,
     ) -> io::Result<()> {
-        let others: u64 = self
-            .db
-            .lock()?
-            .query_row(
-                "SELECT coalesce(sum(reserved),0) FROM operations WHERE id<>?1 AND reserved>0",
-                [&op.id],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let current = crate::folders::volume(scratch)?;
+        let profile = crate::folders::volume(&self.db.ownership.directory)?;
         let volume = rustix::fs::fstatvfs(scratch)?;
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
+        let db = self.db.lock()?;
+        let mut reservations = db.prepare(
+            "SELECT id,data,scope,ambiguous,reserved FROM operations WHERE id<>?1 AND reserved>0",
+        ).map_err(sql)?;
+        let mut rows = reservations.query([&op.id]).map_err(sql)?;
+        let mut others = 0_u64;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let other = decode(
+                &row.get::<_, String>(0).map_err(sql)?,
+                &row.get::<_, Vec<u8>>(1).map_err(sql)?,
+                &row.get::<_, Vec<u8>>(2).map_err(sql)?,
+                row.get(3).map_err(sql)?,
+            )?;
+            if current
+                .zip(other.reservation_volume(profile))
+                .is_some_and(|(a, b)| a != b)
+            {
+                continue;
+            }
+            others = others.saturating_add(row.get(4).map_err(sql)?);
+        }
         if required > free.saturating_sub(others) {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,

@@ -1,6 +1,6 @@
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
-use crate::folders::{Catalog, Poll, Subfolder, receipt};
+use crate::folders::{Catalog, Poll, Staging, Subfolder, receipt};
 use crate::planner::{Action, Baseline, Local, Receipt, Verified};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,8 @@ pub struct Operation {
     download: Option<Download>,
     #[serde(default)]
     subfolder: Option<Subfolder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging: Option<Staging>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streamed: bool,
     revision: u64,
@@ -276,6 +278,20 @@ impl Operation {
         }
     }
 
+    pub(super) fn reservation_volume(
+        &self,
+        profile: Option<crate::folders::Volume>,
+    ) -> Option<crate::folders::Volume> {
+        match &self.staging {
+            Some(stage) => stage.volume(
+                self.subfolder
+                    .as_ref()
+                    .map_or(&self.identity, |folder| &folder.root_identity),
+            ),
+            None => profile,
+        }
+    }
+
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
         if let Change::Rebind { from, previous } = self.change {
             let progress = self.upload.as_ref().ok_or_else(stale)?;
@@ -293,6 +309,7 @@ impl Operation {
             return Err(stale());
         }
         if self.id != id
+            || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
                 != matches!(self.outcome, Outcome::Removed(_)))
@@ -681,6 +698,7 @@ impl Profile {
             identity: poll.identity,
             download: None,
             subfolder: None,
+            staging: None,
             streamed: false,
             revision,
             baseline: saved.revision,
@@ -747,12 +765,13 @@ impl Profile {
             },
             _ => return Err(stale()),
         };
-        let op = Operation {
+        let mut op = Operation {
             id: request.to_owned(),
             directory: saved.directory.clone(),
             identity: poll.identity.clone(),
             download: (poll.mode == crate::folders::Mode::Download).then_some(download),
             subfolder: poll.subfolder.clone(),
+            staging: None,
             streamed: false,
             revision: self.revision,
             baseline: saved.revision,
@@ -767,12 +786,7 @@ impl Profile {
         };
         op.validate(request)?;
         op.original(&poll)?;
-        let scratch = self.journal.scratch(&self.root)?;
-        if poll.dir.metadata()?.dev() != scratch.metadata()?.dev() {
-            return Err(io::Error::other(
-                "Keep recovery copies on the destination volume.",
-            ));
-        }
+        let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.journal.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
         observe(Boundary::Intent)?;
@@ -841,16 +855,21 @@ impl Profile {
         }
         let warning = match op.outcome {
             Outcome::Intent => UNCLAIMED_STAGE,
+            Outcome::Cancelled if op.staging.is_some() => {
+                "A staging entry remains in the paired folder for this cancelled request. It may still use disk space."
+            }
             Outcome::Cancelled => {
                 "An unverified staging entry remains for this cancelled request. It may still use disk space."
             }
             _ => return Ok((op, None)),
         };
-        let Ok(scratch) = self.journal.scratch(&self.root) else {
-            return Ok((
-                op,
-                Some("Could not check staging. Verify the profile directory before retrying."),
-            ));
+        let Ok(scratch) = self.scratch(&op) else {
+            let message = if op.staging.is_some() {
+                "Could not check staging. Reconnect the original folder and check its private staging directory."
+            } else {
+                "Could not check staging. Verify the profile directory before retrying."
+            };
+            return Ok((op, Some(message)));
         };
         match rustix::fs::statat(&scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => Ok((op, Some(warning))),
@@ -869,8 +888,8 @@ impl Profile {
             .transpose()
     }
 
-    /// An unverified stream can contain unexpected bytes. Leave it in the
-    /// private request slot while releasing the destination for a new request.
+    /// Retain destination-volume stages and unverified streams in their private
+    /// request slots while releasing the destination for a new request.
     pub fn cancel(
         &mut self,
         account: u64,
@@ -915,12 +934,13 @@ impl Profile {
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::CleanupPending)?;
                 }
-                let scratch = self.journal.scratch(&self.root)?;
-                if let Some(found) = receipt(&scratch, &op.stage())? {
+                if let Some(scratch) = self.cancellation_scratch(&op)?
+                    && let Some(found) = receipt(&scratch, &op.stage())?
+                {
                     if found.identity != file.identity || (!partial && found != file) {
                         return Err(stale());
                     }
-                    if found == file || !op.streamed {
+                    if op.staging.is_none() && (found == file || !op.streamed) {
                         if found != file {
                             op.suffix(found, &read()?)?;
                             if receipt(&scratch, &op.stage())? != Some(found) {
@@ -1021,7 +1041,7 @@ impl Profile {
             _ => return Ok(op),
         }
         self.running()?;
-        let scratch = self.journal.scratch(&self.root)?;
+        let scratch = self.scratch(&op)?;
         let inspect = |op: &mut Operation, callback: &mut dyn FnMut(Boundary) -> io::Result<()>| {
             self.inspect_local(op, &scratch, now, &read, callback)
         };
@@ -1068,6 +1088,7 @@ impl Profile {
                             op.original(&poll)?;
                             op.staged(&scratch, &poll)?;
                             observe(Boundary::BeforeInstall)?;
+                            self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
                         }
                         Change::Replace(old) => {
@@ -1093,6 +1114,7 @@ impl Profile {
                             }
                             op.staged(&scratch, &poll)?;
                             observe(Boundary::BeforeInstall)?;
+                            self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
                         }
                     }
@@ -1160,6 +1182,7 @@ impl Profile {
         }
         let poll = self.poll_file(&source.catalog, &op.directory.pair, Some(op.mapping.id))?;
         op.check(&poll)?;
+        self.check_scratch(op)?;
         if poll.dir.metadata()?.dev() != scratch.metadata()?.dev() {
             return Err(io::Error::other(
                 "Keep recovery copies on the destination volume.",
@@ -1217,6 +1240,7 @@ impl Profile {
             self.journal.save(op, &mut observe)?;
             observe(Boundary::Allocated)?;
         }
+        self.check_scratch(op)?;
         let prefix = receipt(scratch, &op.stage())?.ok_or_else(stale)?;
         if prefix.identity != identity {
             return Err(stale());
@@ -1236,6 +1260,7 @@ impl Profile {
         }
         stage.sync_all()?;
         scratch.sync_all()?;
-        observe(Boundary::StageWritten)
+        observe(Boundary::StageWritten)?;
+        self.check_scratch(op)
     }
 }

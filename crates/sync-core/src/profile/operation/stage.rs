@@ -1,6 +1,101 @@
-use super::Operation;
+use super::{Operation, Poll, Profile, stale};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
+
+#[cfg(test)]
+mod volume;
+
+fn profile_device(owner: &File) -> io::Result<u64> {
+    let device = owner.metadata()?.dev();
+    #[cfg(test)]
+    if volume::OTHER_DEVICE.get() {
+        return Ok(!device);
+    }
+    Ok(device)
+}
+
+impl Profile {
+    fn staging_root(&self, op: &Operation) -> io::Result<File> {
+        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        let Some(folder) = &op.subfolder else {
+            return Ok(dir);
+        };
+        let mut root = op.directory.clone();
+        root.parent = folder.root;
+        self.bindings
+            .recovery_root(&self.root, &settings, &root, &folder.root_identity)
+    }
+
+    pub(super) fn prepare_scratch(&mut self, op: &mut Operation, dir: &File) -> io::Result<File> {
+        let owner = self.journal.scratch(&self.root)?;
+        if dir.metadata()?.dev() == profile_device(&owner)? {
+            return Ok(owner);
+        }
+        let root = self.staging_root(op)?;
+        let mut bindings = self.bindings.clone();
+        let staging = bindings.staging(&op.directory, &root, &owner)?;
+        let scratch = staging.open(&root, &owner)?;
+        if bindings != self.bindings {
+            self.persist(self.revision, &self.active, &bindings, None)?;
+            self.bindings = bindings;
+            self.discard_previews();
+        }
+        op.staging = Some(staging);
+        Ok(scratch)
+    }
+
+    pub(super) fn scratch(&self, op: &Operation) -> io::Result<File> {
+        let owner = self.journal.scratch(&self.root)?;
+        match &op.staging {
+            Some(staging) => staging.open(&self.staging_root(op)?, &owner),
+            None => Ok(owner),
+        }
+    }
+
+    pub(super) fn cancellation_scratch(&self, op: &Operation) -> io::Result<Option<File>> {
+        let Some(staging) = &op.staging else {
+            return self.scratch(op).map(Some);
+        };
+        if self.bindings.paused(&op.directory) {
+            return Ok(None);
+        }
+        let root = match self.staging_root(op) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        match staging.open(&root, &self.journal.scratch(&self.root)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    pub(super) fn check_scratch(&self, op: &Operation) -> io::Result<()> {
+        if op.staging.is_some() {
+            self.scratch(op)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_install(
+        &self,
+        op: &Operation,
+        scratch: &File,
+        poll: &Poll,
+    ) -> io::Result<()> {
+        if op.staging.is_some() {
+            self.check_scratch(op)?;
+            op.staged(scratch, poll)?;
+            if let super::Change::Replace(old) = op.change
+                && super::receipt(scratch, &op.backup())? != Some(old)
+            {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(super) type Stream<'a> = dyn FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()> + 'a;
 
@@ -79,7 +174,7 @@ impl Write for Stage<'_> {
 
 #[test]
 fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> {
-    use super::{Outcome, Profile, Source};
+    use super::{Outcome, Source};
     use crate::folders::{Catalog, Entry};
     use putio_sdk::FileId;
     use std::fs;
