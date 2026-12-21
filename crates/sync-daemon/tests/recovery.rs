@@ -885,10 +885,16 @@ fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<(
     let case = Case::new()?;
     let owner = case.pair()?;
     case.call(prepare(FIRST, 2))?;
+    let inspect = || {
+        case.call(op(FIRST, Step::Inspect))
+            .map(|reply| reply.warning)
+    };
+    assert_eq!(inspect()?, None);
     case.crash(owner, "Created", op(FIRST, Step::Stage))?;
     let _next = case.start()?;
     let stage = case.root.join(format!("{FIRST}.stage"));
     assert_eq!(fs::read(&stage)?, b"");
+    assert!(inspect()?.unwrap().contains("Cancel this request"));
     let message = case.call(op(FIRST, Step::Stage)).unwrap_err().to_string();
     assert!(message.contains("Cancel this request and retry with a new request ID."));
     assert!(!message.contains(&format!("{FIRST}.stage")));
@@ -896,6 +902,15 @@ fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<(
     assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
     case.commit(SECOND, 2)?;
     assert_eq!(fs::read(&stage)?, b"preserve");
+    let retained = inspect()?.unwrap();
+    assert!(retained.contains("may still use disk space"));
+    assert!(!retained.contains(FIRST));
+    assert_eq!(case.call(op(SECOND, Step::Inspect))?.warning, None);
+    fs::rename(&stage, case.root.join("saved"))?;
+    assert_eq!(inspect()?, None);
+    std::os::unix::fs::symlink("missing", &stage)?;
+    assert_eq!(inspect()?, Some(retained));
+    assert!(stage.is_symlink());
     assert!(case.plan()?.is_empty());
     Ok(())
 }

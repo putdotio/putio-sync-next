@@ -158,6 +158,9 @@ pub struct Operation {
     change: Change,
 }
 
+const UNCLAIMED_STAGE: &str =
+    "Cannot verify the existing staging file. Cancel this request and retry with a new request ID.";
+
 fn stale() -> io::Error {
     io::Error::other(
         "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
@@ -624,6 +627,30 @@ impl Profile {
         Ok(op)
     }
 
+    pub fn inspect_operation(
+        &self,
+        account: u64,
+        id: &str,
+    ) -> io::Result<(Operation, Option<&'static str>)> {
+        let op = self.operation(account, id)?;
+        if !matches!(op.change, Change::Create | Change::Replace(_)) {
+            return Ok((op, None));
+        }
+        let warning = match op.outcome {
+            Outcome::Intent => UNCLAIMED_STAGE,
+            Outcome::Cancelled => {
+                "An unverified staging entry remains for this cancelled request. It may still use disk space."
+            }
+            _ => return Ok((op, None)),
+        };
+        let scratch = self.journal.scratch(&self.root)?;
+        match rustix::fs::statat(&scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok((op, Some(warning))),
+            Err(rustix::io::Errno::NOENT) => Ok((op, None)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn latest(&self, account: u64) -> io::Result<Option<Operation>> {
         self.journal
             .latest(account)?
@@ -952,7 +979,7 @@ impl Profile {
             Err(rustix::io::Errno::EXIST) if op.outcome == Outcome::Intent => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "Cannot verify the existing staging file. Cancel this request and retry with a new request ID.",
+                    UNCLAIMED_STAGE,
                 ));
             }
             result => File::from(result?),

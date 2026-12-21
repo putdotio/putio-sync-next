@@ -375,6 +375,9 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
         .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
     assert_eq!(pair.outcome()?, Outcome::Cancelled);
     assert_eq!(fs::read(&stage)?, corrupt);
+    let (operation, warning) = pair.open()?.inspect_operation(7, REQUEST)?;
+    assert_eq!(operation.outcome, Outcome::Cancelled);
+    assert!(warning.unwrap().contains("may still use disk space"));
     let mut owner = pair.open()?;
     let next = owner.prepare_local(
         &pair.read()?,
