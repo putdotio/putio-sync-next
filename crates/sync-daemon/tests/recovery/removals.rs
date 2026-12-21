@@ -11,6 +11,93 @@ fn rescan(revision: u64) -> Command {
 }
 
 #[test]
+fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    let music = case.local.with_file_name("music");
+    let away = case.local.with_file_name("away");
+    fs::create_dir(&music)?;
+    case.files(&[(2, MOVIE, b"film"), (4, "Music/track.flac", b"music")])?;
+    let replica = fs::read(case.root.join("replica.json"))?;
+    let owner = case.start()?;
+    let preview = case.call(Command::Preview {
+        account: 7,
+        revision: 1,
+        config: format!(
+            "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n\
+             [folders.7.pairs.music]\nlocal = {music:?}\nremote = 3\nmode = 'download'\n",
+            case.local
+        ),
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    assert_eq!(case.call(Command::Apply { token })?.revision, 2);
+    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
+    assert_eq!(case.status(op(FIRST, Step::Stage))?, Outcome::Staged);
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    let inode = stage.metadata()?.ino();
+    drop(owner);
+    fs::rename(&case.local, &away)?;
+    let owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    for command in [op(FIRST, Step::Verify), rescan(2)] {
+        let error = case.call(command).unwrap_err();
+        assert!(
+            error.to_string().contains("Reconnect the original folder"),
+            "{error}"
+        );
+    }
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    assert_eq!(
+        case.status(Command::PrepareLocal {
+            account: 7,
+            revision: 2,
+            name: "music".into(),
+            remote: 4,
+            request: SECOND.into(),
+        })?,
+        Outcome::Intent
+    );
+    assert_eq!(case.status(op(SECOND, Step::Stage))?, Outcome::Staged);
+    assert_eq!(case.status(op(SECOND, Step::Verify))?, Outcome::Verified);
+    assert_eq!(case.status(commit(SECOND))?, Outcome::Committed);
+    let track = music.join("track.flac");
+    assert_eq!(fs::read(&track)?, b"music");
+    assert!(!case.local.try_exists()?);
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Staged);
+    assert_eq!(fs::read(&stage)?, b"film");
+    drop(owner);
+    fs::rename(&away, &case.local)?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(FIRST, Step::Verify))?, Outcome::Verified);
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    drop(owner);
+    let owner = case.start()?;
+    for name in ["films", "music"] {
+        let snapshot = case.call(Command::RescanLocal {
+            account: 7,
+            revision: 2,
+            name: name.into(),
+        })?;
+        assert!(snapshot.operation.is_none());
+        assert_eq!(snapshot.cursor, cursor);
+        let snapshot = case.call(Command::Plan {
+            account: 7,
+            name: name.into(),
+        })?;
+        assert!(snapshot.folders.unwrap().plan.unwrap().items.is_empty());
+    }
+    drop(owner);
+    assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"film");
+    assert_eq!(fs::read(track)?, b"music");
+    assert_eq!(fs::read(case.root.join("replica.json"))?, replica);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [sync_testkit::api::VALIDATE; 4]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
