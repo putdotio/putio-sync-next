@@ -469,6 +469,7 @@ fn scenario(case: &str) -> io::Result<()> {
     check(profile, 7, 45, false, Some("Restore write access"))?;
     edit(profile, 7, 46)?;
     assert_eq!(mount("original")?, original);
+    let restart_device = fs::metadata(FILMS)?.dev();
     check(profile, 8, 46, false, None)?;
     fs::rename(MARKER, "drive/saved")?;
     check(profile, 8, 46, false, replaced)?;
@@ -493,7 +494,7 @@ fn scenario(case: &str) -> io::Result<()> {
     assert_eq!(fs::read("Music/song.flac")?, b"music");
     eprintln!("APFS verified=restart markers=intact files=intact");
 
-    assert_eq!(mount("other")?, other);
+    assert_eq!(images::replace_after_restart(restart_device)?, other);
     no_clobber(&copied)?;
     fs::rename(FILMS, "drive/first-replacement")?;
     fs::rename(twin, FILMS)?;
