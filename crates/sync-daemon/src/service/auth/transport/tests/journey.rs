@@ -11,6 +11,8 @@ use sync_core::profile::upload::{Acknowledgment, Completion, Phase, Progress};
 use sync_core::profile::{Goal, Outcome, Profile, RemoteDecision, Source};
 use tokio::runtime::Handle;
 
+mod timeout;
+
 const DOWNLOAD: &str = "00000000000000000000000000000001";
 const REQUEST: &str = "00000000000000000000000000000002";
 const OTHER: &str = "00000000000000000000000000000003";
@@ -111,9 +113,17 @@ fn begin(
 }
 
 fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
-    let runtime = Handle::current();
     let slot = Location::mock(root, 7, REQUEST, server.length);
     assert!(matches!(slot.load(), Err(Failure::Missing)));
+    attempts_with_slot(root, server, slot)
+}
+
+fn attempts_with_slot(
+    root: &Path,
+    server: Endpoint,
+    slot: Location,
+) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
+    let runtime = Handle::current();
     move |chunk, now| {
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;

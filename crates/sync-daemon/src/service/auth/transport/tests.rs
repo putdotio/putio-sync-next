@@ -72,6 +72,7 @@ enum Reply {
     LostAfterPrefix { sent: Range<usize>, accepted: usize },
     DisconnectAfterRead { declared: Range<usize>, read: usize },
     Stall(mpsc::Sender<()>),
+    Delay(mpsc::Sender<()>, mpsc::Receiver<()>),
 }
 
 struct Endpoint {
@@ -157,7 +158,11 @@ fn receive(
         assert!(body == data[start..start + read]);
         let accepted = match reply {
             Reply::Headers(raw) if !raw.starts_with("204 ") => 0,
-            Reply::Headers(_) | Reply::Lost | Reply::Stall(_) | Reply::Complete => length,
+            Reply::Headers(_)
+            | Reply::Lost
+            | Reply::Stall(_)
+            | Reply::Delay(..)
+            | Reply::Complete => length,
             Reply::DisconnectAfterRead { .. } => read,
             Reply::LostAfterPrefix { sent, accepted } => {
                 assert_eq!(start..start + length, *sent);
@@ -239,6 +244,11 @@ fn exercise_bytes<const N: usize>(
                     Reply::Lost
                     | Reply::LostAfterPrefix { .. }
                     | Reply::DisconnectAfterRead { .. } => continue,
+                    Reply::Delay(notify, release) => {
+                        notify.send(()).unwrap();
+                        release.recv_timeout(TIMEOUT).unwrap();
+                        format!("204 No Content\r\nUpload-Offset: {}", stored.len())
+                    }
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();
                         let closed = stream.read(&mut [0]).map_err(|e| e.kind());
