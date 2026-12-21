@@ -192,7 +192,7 @@ fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Resul
                 "Destination occupied. Keep both copies and move the new occupant aside before retrying.",
             ));
         }
-        result => result?,
+        result => result.map_err(crate::folders::write_error)?,
     }
     to.sync_all()?;
     from.sync_all()

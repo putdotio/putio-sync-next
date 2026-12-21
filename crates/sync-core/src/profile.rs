@@ -307,6 +307,14 @@ impl Profile {
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
+        let (settings, statuses) = self.folder_status(catalog)?;
+        Ok((
+            settings,
+            statuses.into_iter().map(Status::display).collect(),
+        ))
+    }
+
+    fn folder_status(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status<io::Error>>)> {
         let settings = parse(&self.active)?
             .2
             .remove(&catalog.account())
@@ -347,13 +355,13 @@ impl Profile {
         file: Option<u64>,
     ) -> io::Result<folders::Poll> {
         self.plan_root(catalog.account(), name)?;
-        let (settings, statuses) = self.folders(catalog)?;
+        let (settings, statuses) = self.folder_status(catalog)?;
         let status = statuses
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
         if let Some(reason) = status.unavailable {
-            return Err(io::Error::other(reason));
+            return Err(reason);
         }
         let items = self.bindings.plan(
             &self.root,
@@ -383,13 +391,13 @@ impl Profile {
             return Err(io::Error::other(STALE));
         }
         let status = self
-            .folders(catalog)?
+            .folder_status(catalog)?
             .1
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
         if !paused && let Some(reason) = status.unavailable {
-            return Err(io::Error::other(reason));
+            return Err(reason);
         }
         if paused == status.paused {
             return Ok(());
