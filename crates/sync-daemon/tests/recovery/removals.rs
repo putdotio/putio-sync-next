@@ -693,12 +693,89 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
 }
 
 #[test]
+fn reused_stage_inode_cannot_publish_over_a_missing_baseline() -> io::Result<()> {
+    reused_stage_inode(false)?;
+    reused_stage_inode(true)
+}
+
+fn reused_stage_inode(installed: bool) -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let original = fs::File::open(case.local.join(MOVIE))?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    case.verify(SECOND, 4)?;
+    drop(original);
+    let stage = case.root.join(format!("{SECOND}.stage"));
+    let inode = stage.metadata()?.ino();
+    if installed {
+        case.crash(owner, "Installed", commit(SECOND))?;
+    } else {
+        drop(owner);
+    }
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let data: Vec<u8> = db
+        .query_row("SELECT data FROM operations WHERE id=?1", [FIRST], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let files: Vec<u8> = db
+        .query_row("SELECT files FROM directories", [], |row| row.get(0))
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&data)?;
+    let mut files: serde_json::Value = serde_json::from_slice(&files)?;
+    let original = &mut record["outcome"]["Committed"];
+    assert_eq!(*original, files["2"]);
+    original["identity"] = inode.into();
+    files["2"] = original.clone();
+    db.execute(
+        "UPDATE operations SET data=?1 WHERE id=?2",
+        rusqlite::params![serde_json::to_vec(&record)?, FIRST],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE directories SET files=?1",
+        [serde_json::to_vec(&files)?],
+    )
+    .unwrap();
+    drop(db);
+    let owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    let error = case.call(commit(SECOND)).unwrap_err();
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    let target = case.local.join("other");
+    if installed {
+        assert!(error.to_string().contains("rollback"), "{error}");
+        assert_eq!(fs::read(&target)?, b"next");
+        assert_eq!(
+            case.status(op(SECOND, Step::Rollback))?,
+            Outcome::RolledBack
+        );
+        assert_eq!(fs::read(stage)?, b"next");
+    } else {
+        assert!(error.to_string().contains("Cancel"), "{error}");
+        assert_eq!(fs::read(stage)?, b"next");
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    }
+    assert!(!target.try_exists()?);
+    drop(owner);
+    let _owner = case.start()?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    case.commit(THIRD, 4)?;
+    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result<()> {
     for remembered in [false, true] {
         let case = Case::new()?;
         let owner = case.pair()?;
         case.commit(FIRST, 2)?;
         let target = case.local.join(MOVIE);
+        let original = fs::File::open(&target)?;
         fs::remove_file(&target)?;
         let version = if remembered {
             assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
@@ -708,6 +785,11 @@ fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result
         };
         case.files(&[(2, MOVIE, version), (4, "other", b"next")])?;
         case.verify(SECOND, 4)?;
+        assert_ne!(
+            original.metadata()?.ino(),
+            case.root.join(format!("{SECOND}.stage")).metadata()?.ino()
+        );
+        drop(original);
         let cursor = case.call(Command::Snapshot)?.cursor;
         drop(owner);
         let _owner = case.start()?;
