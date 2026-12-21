@@ -177,7 +177,17 @@ fn serve(
             let starting = matches!(command, Command::Start)
                 && profile.runtime().map_err(|error| error.to_string())?.1;
             #[cfg(feature = "fixture")]
-            let retry = match &command {
+            let wake = match &command {
+                Command::Operation {
+                    account,
+                    request,
+                    step: sync_client::Step::Cancel | sync_client::Step::Rollback,
+                } => profile
+                    .waiting_download(*account, request)
+                    .unwrap_or_else(|error| {
+                        eprintln!("Cannot identify waiting download: {}", error.kind());
+                        None
+                    }),
                 Command::Operation {
                     account,
                     request,
@@ -197,7 +207,7 @@ fn serve(
             if result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
                 if starting {
                     downloads = recovery::DownloadWakeups::default();
-                } else if let Some(request) = retry {
+                } else if let Some(request) = wake {
                     downloads.retry(request);
                 }
             }

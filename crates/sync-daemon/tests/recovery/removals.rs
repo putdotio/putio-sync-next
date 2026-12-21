@@ -1156,10 +1156,16 @@ fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
 
 #[test]
 fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Result<()> {
+    release_stream(false)?;
+    release_stream(true)
+}
+
+fn release_stream(resume: bool) -> io::Result<()> {
     use std::io::Write;
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes), (4, "other", b"next")])?;
     assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
     case.verify(SECOND, 4)?;
     drop(owner);
@@ -1169,7 +1175,7 @@ fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Resul
         std::time::SystemTime::now(),
         || upload_listing(&case, true),
         |_, _, stage| {
-            stage.write_all(b"o")?;
+            stage.write_all(&bytes[..3])?;
             Err(io::ErrorKind::Interrupted.into())
         },
         |_| Ok(()),
@@ -1181,10 +1187,35 @@ fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Resul
             .interrupted_streams(7)?
             .is_empty()
     );
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    let inode = stage.metadata()?.ino();
+    fs::write(case.root.join("range-download"), [])?;
+    if resume {
+        fs::write(case.root.join("resume-downloads"), [])?;
+    }
     let owner = case.start()?;
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+    assert_eq!(fs::read(&stage)?, &bytes[..3]);
     assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    if resume {
+        let path = case.local.join(MOVIE);
+        wait(|| path.try_exists())?;
+        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(path.metadata()?.ino(), inode);
+        assert!(!case.local.join("other").try_exists()?);
+    }
     drop(owner);
-    assert_eq!(Profile::open(&case.root)?.interrupted_streams(7)?, [FIRST]);
+    let pending = Profile::open(&case.root)?.interrupted_streams(7)?;
+    let record = case._fixture.finish()?;
+    if resume {
+        assert!(pending.is_empty());
+        assert_eq!(record.range_starts, [3]);
+    } else {
+        assert_eq!(pending, [FIRST]);
+        assert!(record.range_starts.is_empty());
+    }
+    assert!(record.uploaded.is_empty());
     Ok(())
 }
 
