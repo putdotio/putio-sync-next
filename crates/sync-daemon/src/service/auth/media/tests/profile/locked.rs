@@ -45,6 +45,74 @@ fn verified_replacement() -> io::Result<(Pair, Receipt, Receipt)> {
     Ok((pair, original, file))
 }
 
+fn without_write_access(pair: &Pair, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let directory = File::open(pair.target.parent().unwrap())?;
+    let permissions = directory.metadata()?.permissions();
+    {
+        let _restore = RestorePermissions {
+            directory: &directory,
+            original: &permissions,
+        };
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        directory.set_permissions(locked)?;
+        check()?;
+    }
+    assert_eq!(directory.metadata()?.permissions(), permissions);
+    Ok(())
+}
+
+#[test]
+fn denied_resume_keeps_the_pair_paused_and_preserves_the_prefix() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let allocated = pair.interrupt_at(REQUEST, DATA, 3)?;
+    let stage = pair.entry(allocated.identity)?.path();
+    let mut profile = pair.open()?;
+    profile.pause(&pair.catalog, profile.current()?.0, "films", true)?;
+    let revision = profile.current()?.0;
+    drop(profile);
+    without_write_access(&pair, || {
+        assert_denied(
+            pair.open()?
+                .pause(&pair.catalog, revision, "films", false)
+                .unwrap_err(),
+        );
+        assert!(pair.download(REQUEST, DATA, []).is_err());
+        Ok(())
+    })?;
+    let mut profile = pair.open()?;
+    assert_eq!(profile.current()?.0, revision);
+    assert!(profile.folders(&pair.catalog)?.1[0].paused);
+    assert_eq!(
+        profile.operation(7, REQUEST)?.outcome,
+        Outcome::Allocated(allocated)
+    );
+    assert_eq!(fs::read(&stage)?, &DATA[..3]);
+    assert!(!pair.target.try_exists()?);
+    profile.pause(&pair.catalog, revision, "films", false)?;
+    drop(profile);
+    assert!(!pair.open()?.folders(&pair.catalog)?.1[0].paused);
+    Ok(())
+}
+
+#[test]
+fn restoring_access_without_a_settings_change_resumes_only_the_suffix() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let allocated = pair.interrupt_at(REQUEST, DATA, 3)?;
+    without_write_access(&pair, || {
+        assert_denied(pair.download(REQUEST, DATA, []).unwrap_err());
+        Ok(())
+    })?;
+    assert_eq!(
+        fs::read(pair.entry(allocated.identity)?.path())?,
+        &DATA[..3]
+    );
+    let staged = pair.download(REQUEST, DATA, range(DATA.len(), 3, &DATA[3..]))?;
+    assert_eq!(staged, Outcome::Staged(allocated));
+    pair.commit_download(REQUEST, DATA, staged, None)?;
+    Ok(())
+}
+
 #[test]
 fn rename_denied_after_backup_keeps_both_files_for_recovery() -> io::Result<()> {
     let (pair, original, file) = verified_replacement()?;
@@ -160,20 +228,10 @@ fn locked_destination_preserves_original_and_retries_verified_replacement() -> i
     let bytes = UPDATED;
     let stage = pair.entry(file.identity)?.path();
 
-    let directory = File::open(pair.target.parent().unwrap())?;
-    let permissions = directory.metadata()?.permissions();
-    let result = {
-        let _restore = RestorePermissions {
-            directory: &directory,
-            original: &permissions,
-        };
-        let mut locked = permissions.clone();
-        locked.set_readonly(true);
-        directory.set_permissions(locked)?;
-        pair.advance_request(request, Goal::Commit)
-    };
-    assert_eq!(directory.metadata()?.permissions(), permissions);
-    assert_denied(result.unwrap_err());
+    without_write_access(&pair, || {
+        assert_denied(pair.advance_request(request, Goal::Commit).unwrap_err());
+        Ok(())
+    })?;
     pair.assert_target(Some((original, DATA)))?;
     assert_eq!(stage.metadata()?.ino(), file.identity);
     assert_eq!(fs::read(&stage)?, bytes);
