@@ -454,8 +454,10 @@ fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()>
             assert_eq!(fs::read(&target)?, b"old");
         }
         let restarted = case.start()?;
-        assert_eq!(case.status(op(SECOND, Step::Inspect))?, expected, "{phase}");
+        let snapshot = case.call(op(SECOND, Step::Inspect))?;
+        assert_eq!(snapshot.operation.unwrap().outcome, expected, "{phase}");
         if expected == Outcome::Ambiguous {
+            assert!(snapshot.warning.is_none(), "{phase}");
             assert!(case.call(op(SECOND, Step::Cancel)).is_err());
         }
         assert_eq!(case.status(prepare(SECOND, 2))?, expected);
@@ -1248,7 +1250,11 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     assert!(matches!(update(SECOND)?, RemoteDecision::SubmitOnce(_)));
     fs::write(case.local.join("notes.txt"), b"user")?;
     let restart = case.start()?;
-    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    let snapshot = case.call(op(SECOND, Step::Inspect))?;
+    assert_eq!(snapshot.operation.unwrap().outcome, Outcome::Ambiguous);
+    let warning = snapshot.warning.expect("missing session guidance");
+    assert!(warning.contains("cannot confirm the upload session"));
+    assert!(warning.contains("Do not resubmit"));
     assert!(case.call(commit(SECOND)).is_err());
     assert!(case.call(op(SECOND, Step::Cancel)).is_err());
     assert!(case.call(op(SECOND, Step::Rollback)).is_err());
@@ -1351,9 +1357,11 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     fs::remove_file(case.local.join("notes.txt"))?;
     case.checkpoint(3, &[(2, MOVIE, MOVIE), (3, "other", "other")])?;
     let last = case.start()?;
+    let recovered = case.call(op(SECOND, Step::Inspect))?;
+    assert_eq!(recovered.operation.unwrap().outcome, Outcome::Recovered);
+    assert!(recovered.warning.is_none());
     if let Some(edit) = edit {
         let plan = case.plan()?;
-        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Recovered);
         if edit == "revert" {
             assert_eq!(fs::read(&local)?, original);
             assert_eq!(local.metadata()?.ino(), inode);

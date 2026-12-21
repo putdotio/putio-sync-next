@@ -303,7 +303,12 @@ fn claim(
             "{error} attach_order={order} info_attach_indices={inventory}"
         ))
     })?;
-    fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())
+    fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())?;
+    eprintln!(
+        "APFS attach={name} attach_order={}",
+        attachment_order(entries, &devices, point)
+    );
+    Ok(())
 }
 
 fn detach_owned(
@@ -402,6 +407,8 @@ pub(super) fn create(root: &Path) -> io::Result<()> {
                 "UDIF",
                 "-size",
                 "256m",
+                "-layout",
+                "NONE",
                 "-fs",
                 "APFS",
                 "-volname",
