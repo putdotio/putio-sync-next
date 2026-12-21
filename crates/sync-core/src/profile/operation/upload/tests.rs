@@ -1,0 +1,290 @@
+use super::*;
+use crate::planner::Verified;
+use serde_json::{Value, json};
+
+const LOCATION: &str = "fixture-session";
+const BYTES: &[u8] = b"abcd";
+
+fn source() -> Receipt {
+    Receipt {
+        identity: 7,
+        content: Verified {
+            size: BYTES.len() as u64,
+            sha256: Sha256::digest(BYTES).into(),
+        },
+    }
+}
+
+fn current() -> Current {
+    Current::new(source(), Some(LOCATION), false)
+}
+
+struct Journal(Vec<u8>);
+
+impl Journal {
+    fn bind() -> io::Result<Self> {
+        Ok(Self(serde_json::to_vec(&Progress::bind(current())?)?))
+    }
+
+    fn load(&self) -> io::Result<Progress> {
+        Ok(serde_json::from_slice(&self.0)?)
+    }
+
+    fn save(&mut self, progress: Progress) -> io::Result<()> {
+        self.0 = serde_json::to_vec(&progress)?;
+        Ok(())
+    }
+
+    fn head(&mut self, offset: u64) -> io::Result<Option<Patch>> {
+        self.load()?
+            .resume(current(), 2, || Ok(offset), |progress| self.save(progress))
+    }
+}
+
+#[test]
+fn lost_partial_reply() -> io::Result<()> {
+    let stopped = Current::new(source(), Some(LOCATION), true);
+    let progress = Progress::bind(stopped)?;
+    let mut journal = Journal(serde_json::to_vec(&progress)?);
+    let mut remote = Vec::new();
+    let trace = |action, params: Value, journal: &Journal, remote: &[u8]| -> io::Result<()> {
+        let progress = journal.load()?;
+        let (lower, upper) = progress.bounds();
+        let phase = match progress.phase() {
+            Phase::Bound => "bound",
+            Phase::Confirmed(_) => "confirmed",
+            other => panic!("Unexpected phase: {other:?}"),
+        };
+        let mut event = json!({"action": action, "state": {
+            "lower": lower, "upper": upper, "remote": remote.len(), "phase": phase,
+            "stopped": action == "Bind"
+        }});
+        if !params.is_null() {
+            event["params"] = params;
+        }
+        println!("{event}");
+        Ok(())
+    };
+    trace("Bind", Value::Null, &journal, &remote)?;
+    let first = journal.head(0)?.unwrap();
+    trace("Head", json!([0]), &journal, &remote)?;
+    let lost = first.send(current(), |range| {
+        assert_eq!(range, 0..2);
+        assert_eq!(journal.load()?.bounds(), (0, 2));
+        remote.push(BYTES[0]);
+        Err(io::ErrorKind::ConnectionReset.into())
+    });
+    assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    trace("Patch", json!([1, false]), &journal, &remote)?;
+    trace("Restart", Value::Null, &journal, &remote)?;
+    for expected in [1..3, 3..4] {
+        let offset = remote.len() as u64;
+        let patch = journal.head(offset)?.unwrap();
+        trace("Head", json!([offset]), &journal, &remote)?;
+        let next = patch.send(current(), |range| {
+            assert_eq!(range, expected);
+            assert_eq!(journal.load()?.bounds(), (range.start, range.end));
+            remote.extend_from_slice(&BYTES[range.start as usize..range.end as usize]);
+            Ok(Acknowledgment {
+                offset: remote.len() as u64,
+                receipt: (remote == BYTES).then_some(Completion::File(9)),
+            })
+        })?;
+        journal.save(next)?;
+        trace(
+            "Patch",
+            json!([remote.len() as u64 - offset, true]),
+            &journal,
+            &remote,
+        )?;
+    }
+    assert_eq!(remote, BYTES);
+    assert_eq!(
+        journal.load()?.phase(),
+        Phase::Confirmed(Completion::File(9))
+    );
+    Ok(())
+}
+
+#[test]
+fn no_dispatch_on_failed_write_or_missing_head() -> io::Result<()> {
+    let mut journal = Journal::bind()?;
+    for committed in [false, true] {
+        let result = journal.load()?.resume(
+            current(),
+            2,
+            || Ok(0),
+            |progress| {
+                if committed {
+                    journal.save(progress)?;
+                }
+                Err(io::ErrorKind::StorageFull.into())
+            },
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+        assert_eq!(
+            journal.load()?.bounds(),
+            if committed { (0, 2) } else { (0, 0) }
+        );
+    }
+    assert!(
+        journal
+            .load()?
+            .resume(
+                current(),
+                2,
+                || Err(io::ErrorKind::NotFound.into()),
+                |_| panic!()
+            )
+            .is_err()
+    );
+    assert!(journal.head(0)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn rechecks_source_session_and_stop_before_each_effect() -> io::Result<()> {
+    let mut journal = Journal::bind()?;
+    let mut edited = source();
+    edited.content.sha256 = Sha256::digest(b"abce").into();
+    let replaced = Receipt {
+        identity: 8,
+        ..source()
+    };
+    for (file, location, stopped) in [
+        (edited, Some(LOCATION), false),
+        (replaced, Some(LOCATION), false),
+        (source(), None, false),
+        (source(), Some(""), false),
+        (source(), Some("another-session"), false),
+        (source(), Some(LOCATION), true),
+    ] {
+        let changed = || Current::new(file, location, stopped);
+        assert!(
+            journal
+                .load()?
+                .resume(changed(), 2, || panic!(), |_| panic!())
+                .is_err()
+        );
+        let patch = journal.head(0)?.unwrap();
+        assert!(patch.send(changed(), |_| panic!()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn regressed_and_impossible_offsets_require_review() -> io::Result<()> {
+    for offset in [0, 3, 4, u64::MAX] {
+        let mut journal = Journal::bind()?;
+        let patch = journal.head(0)?.unwrap();
+        journal.save(patch.send(current(), |_| {
+            Ok(Acknowledgment {
+                offset: 2,
+                receipt: None,
+            })
+        })?)?;
+        assert!(journal.head(offset)?.is_none());
+        let review = journal.load()?;
+        assert_eq!(review.phase(), Phase::Review);
+        assert_eq!(review.bounds(), (2, 2));
+        assert!(
+            review
+                .resume(current(), 2, || panic!(), |_| panic!())
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn full_offset_needs_independent_receipt_evidence() -> io::Result<()> {
+    for lost in [false, true] {
+        let mut journal = Journal::bind()?;
+        let patch = journal
+            .load()?
+            .resume(current(), 4, || Ok(0), |p| journal.save(p))?
+            .unwrap();
+        if lost {
+            assert!(
+                patch
+                    .send(current(), |_| Err(io::ErrorKind::TimedOut.into()))
+                    .is_err()
+            );
+            assert!(journal.head(4)?.is_none());
+        } else {
+            journal.save(patch.send(current(), |_| {
+                Ok(Acknowledgment {
+                    offset: 4,
+                    receipt: None,
+                })
+            })?)?;
+        }
+        assert_eq!(journal.load()?.phase(), Phase::ReceiptUnknown);
+        assert!(journal.head(0).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn inconsistent_patch_replies_cannot_advance_the_interval() -> io::Result<()> {
+    for (offset, receipt) in [(1, None), (3, None), (2, Some(Completion::Transfer(1)))] {
+        let mut journal = Journal::bind()?;
+        let patch = journal.head(0)?.unwrap();
+        journal.save(patch.send(current(), |_| Ok(Acknowledgment { offset, receipt }))?)?;
+        assert_eq!(journal.load()?.phase(), Phase::Review);
+        assert_eq!(journal.load()?.bounds(), (0, 2));
+        assert!(journal.head(2).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_source_never_produces_a_patch() -> io::Result<()> {
+    let mut empty = source();
+    empty.content.size = 0;
+    empty.content.sha256 = Sha256::digest([]).into();
+    let observe = || Current::new(empty, Some(LOCATION), false);
+    let mut journal = Journal(serde_json::to_vec(&Progress::bind(observe())?)?);
+    let patch = journal
+        .load()?
+        .resume(observe(), 2, || Ok(0), |p| journal.save(p))?;
+    assert!(patch.is_none());
+    assert_eq!(journal.load()?.phase(), Phase::ReceiptUnknown);
+    Ok(())
+}
+
+#[test]
+fn decoding_rejects_corrupt_intervals_and_invalid_receipts() -> io::Result<()> {
+    let journal = Journal::bind()?;
+    let progress = journal.load()?;
+    assert_eq!(progress.source(), source());
+    assert!(!format!("{progress:?}").contains(LOCATION));
+    assert!(!String::from_utf8_lossy(&journal.0).contains(LOCATION));
+    let record = serde_json::to_value(progress)?;
+    for (lower, upper, size, phase) in [
+        (2, 1, 4, json!("Bound")),
+        (0, 5, 4, json!("Bound")),
+        (0, MAX_CHUNK + 1, MAX_CHUNK + 1, json!("Bound")),
+        (0, 0, u64::MAX, json!("Bound")),
+        (4, 4, 4, json!("Bound")),
+        (0, 4, 4, json!("ReceiptUnknown")),
+        (2, 2, 4, json!({"Confirmed":{"File":1}})),
+        (4, 4, 4, json!({"Confirmed":{"Transfer":0}})),
+    ] {
+        let mut bad = record.clone();
+        bad["lower"] = json!(lower);
+        bad["upper"] = json!(upper);
+        bad["source"]["content"]["size"] = json!(size);
+        bad["phase"] = phase;
+        assert!(serde_json::from_value::<Progress>(bad).is_err());
+    }
+    for chunk in [0, MAX_CHUNK + 1] {
+        assert!(
+            journal
+                .load()?
+                .resume(current(), chunk, || panic!(), |_| panic!())
+                .is_err()
+        );
+    }
+    Ok(())
+}

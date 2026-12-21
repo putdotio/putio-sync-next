@@ -29,6 +29,34 @@ check() {
 check --version
 ```
 
+### Interrupted uploads
+
+From the scratch directory above, check the [upload model](Tus.tla) with
+`check -workers 1 -config Tus.cfg Tus.tla`. Require an empty queue.
+Each other `Tus*.cfg` must exit `12` on its named invariant.
+The model assumes one four-byte source, two-byte chunks and an authoritative
+offset inside the last attempted interval. A full offset cannot prove receipt.
+
+From the checkout root, capture the Rust state transitions:
+
+```sh
+cargo test --frozen -p sync-core --lib profile::operation::upload::tests::lost_partial_reply -- --exact --nocapture > "$scratch/upload.log"
+grep '^{' "$scratch/upload.log" > "$scratch/upload.jsonl"
+cargo test --frozen -p sync-daemon --features fixture --test recovery upload_resume_after_a_lost_patch_uses_the_persisted_interval -- --exact
+cd "$scratch"
+check conform -hidden 4 -json -config Tus.cfg -trace upload.jsonl Tus.tla
+check conform -hidden 4 -json -config TusLateIntent.cfg -trace upload.jsonl Tus.tla
+```
+
+The trace starts at `Bind` while stopped. Allow four unobserved steps for
+`Reserve`, `Post`, `Save` and `Stop`. Only `Start` permits the next `Head`.
+Require all eight observations to match, then exit `20` at the first `Head` for the late intent.
+The trace uses serialized progress in memory. The separate recovery test reopens
+SQLite between requests and uses an isolated HTTP fixture with a synthetic
+session location. Neither check accesses the native credential store.
+
+### Commit and rollback controls
+
 Run the broken configurations first. Expect `OneOwner`, `CancellationWins`,
 `Checkpoint`, `AtMostOnce` and `HonorsReset`, in that order. Each must exit `12`.
 A parser error, deadlock or incomplete search invalidates the check.

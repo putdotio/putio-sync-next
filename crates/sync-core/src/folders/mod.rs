@@ -7,7 +7,7 @@ pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
-pub(crate) use local::{descendant, directory_key, receipt};
+pub(crate) use local::{capture, descendant, directory_key, receipt};
 pub use plan::PlanItem;
 pub(crate) use plan::{Poll, Request, Subfolder};
 use serde::{Deserialize, Serialize};

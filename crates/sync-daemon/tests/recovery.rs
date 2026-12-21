@@ -952,9 +952,216 @@ fn remote_receipt_preserves_later_local_changes() -> io::Result<()> {
     Ok(())
 }
 
-fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
+fn upload_listing(case: &Case, complete: bool) -> io::Result<sync_core::profile::Source> {
     use sync_core::folders::{Catalog, Entry, FileId};
-    use sync_core::profile::{Profile, RemoteDecision, Source};
+    use sync_core::profile::Source;
+    let files = sync_testkit::replica(&case.root)?;
+    let entries = std::iter::once(Entry {
+        id: FileId::new(1),
+        parent: FileId::ROOT,
+        name: "Films".into(),
+        directory: true,
+    })
+    .chain(files.iter().map(|(id, name, _)| Entry {
+        id: FileId::new(*id),
+        parent: FileId::new(1),
+        name: name.clone(),
+        directory: false,
+    }));
+    let mut catalog = Catalog::new(7, entries)?;
+    if complete {
+        catalog = catalog.with_complete_trees(&[FileId::new(1)])?;
+    }
+    Source::new(
+        catalog,
+        files.into_iter().map(|(id, _, v)| (id, v)).collect(),
+    )
+}
+
+#[test]
+fn upload_creation_without_a_durable_binding_stays_reserved() -> io::Result<()> {
+    use putio_sdk::Upload;
+    use sync_core::profile::{Profile, RemoteDecision};
+    for saved in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair_with("two-way")?;
+        case.commit(FIRST, 2)?;
+        fs::write(case.local.join(MOVIE), b"new")?;
+        drop(owner);
+        let source = upload_listing(&case, true)?;
+        let mut stored = None;
+        let session = || Upload::restore("https://upload.put.io/files/unbound", 3).unwrap();
+        let error = Profile::open(&case.root)?
+            .begin_upload(&source, 2, "films", 2, SECOND, |_| {
+                if saved {
+                    stored = Some(session());
+                }
+                Err(io::ErrorKind::Interrupted.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(stored.is_some(), saved);
+        let mut profile = Profile::open(&case.root)?;
+        assert_eq!(
+            profile.begin_upload(&source, 2, "films", 2, SECOND, |_| panic!("duplicate POST"))?,
+            RemoteDecision::Inspect
+        );
+        assert!(
+            profile
+                .resume_upload(
+                    &source,
+                    SECOND,
+                    &stored.unwrap_or_else(session),
+                    2,
+                    |_| panic!("unbound HEAD"),
+                    |_, _, _| panic!("unbound PATCH"),
+                )
+                .is_err()
+        );
+        assert!(
+            profile
+                .remote_update(&source, 2, "films", 2, THIRD)
+                .unwrap_err()
+                .to_string()
+                .contains(SECOND)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<()> {
+    use putio_sdk::Upload;
+    use sync_core::profile::{Profile, RemoteDecision, upload::Phase};
+    use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    let local = case.local.join(MOVIE);
+    fs::write(&local, b"new")?;
+    drop(owner);
+    let source = upload_listing(&case, true)?;
+    let server = Fixture::start(42)?;
+    let client = Client::new(&server.address, server.token.clone())?;
+    let session = || Upload::restore("https://upload.put.io/files/private-fixture", 3).unwrap();
+    let open = || Profile::open(&case.root);
+    let tus = "Tus-Resumable: 1.0.0\r\n";
+    assert_eq!(
+        open()?.begin_upload(&source, 2, "films", 2, SECOND, |_| {
+            assert_eq!(
+                client
+                    .request(CREATE, &format!("{tus}Upload-Length: 3\r\n"), &[])?
+                    .status,
+                201
+            );
+            let runtime = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                runtime
+                    .execute(
+                        "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                        [],
+                    )
+                    .unwrap(),
+                1
+            );
+            Ok(session())
+        })?,
+        RemoteDecision::Inspect
+    );
+    {
+        let mut stopped = open()?;
+        assert!(stopped.runtime()?.1);
+        assert!(
+            stopped
+                .resume_upload(
+                    &source,
+                    SECOND,
+                    &session(),
+                    2,
+                    |_| panic!("HEAD while stopped"),
+                    |_, _, _| panic!("PATCH while stopped"),
+                )
+                .is_err()
+        );
+        stopped.stop(false)?;
+    }
+    let head = |_: &Upload| {
+        let response = client.request(OFFSET, tus, &[])?;
+        assert_eq!(response.status, 200);
+        assert!(response.headers.contains("Upload-Length: 3"));
+        Ok(response
+            .headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Upload-Offset: "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap())
+    };
+    let send = |_: &Upload, offset, data: Vec<u8>| {
+        let headers = format!(
+            "{tus}Upload-Offset: {offset}\r\nContent-Type: application/offset+octet-stream\r\nX-Fixture-Drop-Reply: 1\r\n"
+        );
+        match client.request(APPEND, &headers, &data) {
+            Err(e) => Err(e),
+            Ok(_) => panic!("expected lost reply"),
+        }
+    };
+    let attempt = || open()?.resume_upload(&source, SECOND, &session(), 2, head, send);
+    assert_eq!(
+        attempt().unwrap_err().to_string(),
+        "Incomplete fixture response."
+    );
+    let owner = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    drop(owner);
+    assert_eq!(
+        open()?.begin_upload(&source, 2, "films", 2, SECOND, |_| panic!(
+            "duplicate creation"
+        ))?,
+        RemoteDecision::Inspect
+    );
+    let other = Upload::restore("https://upload.put.io/files/other", 3).unwrap();
+    assert!(
+        open()?
+            .resume_upload(&source, SECOND, &other, 2, head, send)
+            .is_err()
+    );
+    fs::write(&local, b"New")?;
+    assert!(attempt().is_err());
+    fs::write(&local, b"new")?;
+    let edit_after_probe = |session: &Upload| {
+        let offset = head(session)?;
+        assert_eq!(offset, 2);
+        fs::write(&local, b"New")?;
+        Ok(offset)
+    };
+    assert!(
+        open()?
+            .resume_upload(&source, SECOND, &session(), 2, edit_after_probe, send)
+            .is_err()
+    );
+    assert_eq!(fs::read(&local)?, b"New");
+    fs::write(&local, b"new")?;
+    assert_eq!(
+        attempt().unwrap_err().to_string(),
+        "Incomplete fixture response."
+    );
+    assert_eq!(attempt()?, Phase::ReceiptUnknown);
+    assert!(attempt().is_err());
+    let record = server.finish()?;
+    assert_eq!(
+        record.requests,
+        [CREATE, OFFSET, APPEND, OFFSET, OFFSET, APPEND, OFFSET]
+    );
+    assert_eq!(record.uploaded, b"new");
+    let db = fs::read(case.root.join("runtime.sqlite"))?;
+    let marker = b"private-fixture";
+    assert!(!db.windows(marker.len()).any(|w| w == marker));
+    Ok(())
+}
+
+fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
+    use sync_core::profile::{Profile, RemoteDecision};
     use sync_testkit::api::{APPEND, CREATE, Client};
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;
@@ -965,29 +1172,7 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     fs::write(&local, b"new")?;
     assert_eq!(case.plan()?[0].action, Action::Upload);
     drop(owner);
-    let listing = |complete: bool| -> io::Result<Source> {
-        let files = sync_testkit::replica(&case.root)?;
-        let entries = std::iter::once(Entry {
-            id: FileId::new(1),
-            parent: FileId::ROOT,
-            name: "Films".into(),
-            directory: true,
-        })
-        .chain(files.iter().map(|(id, name, _)| Entry {
-            id: FileId::new(*id),
-            parent: FileId::new(1),
-            name: name.clone(),
-            directory: false,
-        }));
-        let mut catalog = Catalog::new(7, entries)?;
-        if complete {
-            catalog = catalog.with_complete_trees(&[FileId::new(1)])?;
-        }
-        Source::new(
-            catalog,
-            files.into_iter().map(|(id, _, v)| (id, v)).collect(),
-        )
-    };
+    let listing = |complete| upload_listing(&case, complete);
     let source = || listing(true);
     let server = Fixture::start(42)?;
     let client = Client::new(&server.address, server.token.clone())?;
@@ -996,7 +1181,19 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
         let decision =
             profile.remote_update(&source()?, profile.current()?.0, "films", 2, request)?;
         if let RemoteDecision::SubmitOnce(file) = decision {
-            let data = fs::read(&local)?;
+            drop(profile);
+            let profile = Profile::open(&case.root)?;
+            let snapshot = source()?;
+            let read = |range| profile.upload_bytes(&snapshot, request, range);
+            assert!(read(0..0).is_err());
+            assert!(read(2..4).is_err());
+            assert!(read(0..u64::MAX).is_err());
+            assert_eq!(read(1..2)?, b"e");
+            fs::write(&local, b"New")?;
+            assert!(read(1..3).is_err());
+            fs::write(&local, b"new")?;
+            let mut data = read(0..1)?;
+            data.extend(read(1..3)?);
             assert_eq!(file.identity, local.metadata()?.ino());
             assert_eq!(data, b"new");
             let created =
