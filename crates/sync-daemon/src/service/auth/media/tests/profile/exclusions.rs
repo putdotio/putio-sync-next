@@ -160,5 +160,52 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
         assert_eq!(fs::read(&local)?, DATA);
         assert_eq!(fs::read(&remote)?, DATA);
     }
+    let original = fs::read_to_string(pair.root.join("config.toml"))?;
+    let global = format!("{original}\n[folders.7]\nexclude = ['{FOLDER}/**']\n");
+    drop(apply(&pair, global, true)?);
+    fs::remove_file(&local)?;
+    let rescan = |mut profile: Profile| {
+        profile.rescan_local(
+            7,
+            profile.current()?.0,
+            "films",
+            SystemTime::now(),
+            || pair.read(),
+            |_| Ok(()),
+        )
+    };
+    assert!(rescan(pair.open()?)?.is_none());
+    assert_eq!(pair.open()?.runtime()?, cursor);
+    let mut profile = pair.open()?;
+    let token = profile
+        .preview(&pair.catalog, profile.current()?.0, original)?
+        .token
+        .clone();
+    profile.apply(&pair.catalog, &token, |_| Ok(()))?;
+    drop(profile);
+    let removal = rescan(pair.open()?)?.expect("re-included file is missing");
+    assert_eq!(removal.outcome, Outcome::Removed(receipt));
+    assert_ne!(removal.id, REQUEST);
+    assert!(rescan(pair.open()?)?.is_none());
+    let reopened = pair.open()?;
+    assert_eq!(
+        reopened.operation(7, REQUEST)?.outcome,
+        Outcome::Committed(receipt)
+    );
+    assert_eq!(
+        reopened.operation(7, &removal.id)?.outcome,
+        Outcome::Removed(receipt)
+    );
+    assert!(reopened.plan(&pair.catalog, "films")?.is_empty());
+    assert_eq!(
+        reopened.plan(&changed, "films")?,
+        [PlanItem {
+            path: relative,
+            remote: Some(FILE.get()),
+            action: Action::Download,
+        }]
+    );
+    assert!(!local.try_exists()?);
+    assert_eq!(fs::read(remote)?, DATA);
     Ok(())
 }
