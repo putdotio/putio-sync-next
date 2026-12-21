@@ -86,6 +86,9 @@ fn check_store(root: &Path) {
         env::var("DBUS_SESSION_BUS_ADDRESS").unwrap() == format!("unix:path={}", bus.display())
     );
     assert!(Path::new(&env::var_os("XDG_RUNTIME_DIR").unwrap()) == root);
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"] {
+        assert!(env::var_os(name).is_none());
+    }
 }
 
 fn open(profile: &Path) -> OsVault {
@@ -212,9 +215,8 @@ fn loopback_restore_and_logout_with_mock_entry() {
     sign_in(mock_vault(), SignIn::FailedRestore(Failure::Missing));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn no_storage_access_is_not_lock_evidence_with_mock_entry() {
+fn no_storage_access_restore_with_mock_entry() {
     let vault = mock_vault();
     vault
         .0
@@ -222,7 +224,11 @@ fn no_storage_access_is_not_lock_evidence_with_mock_entry() {
         .downcast_ref::<keyring::mock::MockCredential>()
         .unwrap()
         .set_error(keyring::Error::NoStorageAccess("read only".into()));
-    sign_in(vault, SignIn::FailedRestore(Failure::Unavailable));
+    #[cfg(target_os = "macos")]
+    let failure = Failure::Unavailable;
+    #[cfg(target_os = "linux")]
+    let failure = Failure::Locked;
+    sign_in(vault, SignIn::FailedRestore(failure));
 }
 
 #[test]
@@ -283,6 +289,10 @@ fn profiles() {
         }
         #[cfg(target_os = "macos")]
         "locked" => store.expect_denial(a, Failure::Locked),
+        #[cfg(target_os = "linux")]
+        "locked" => {
+            sign_in(a, SignIn::FailedRestore(Failure::Locked));
+        }
         "reload" => {
             verify(&a, &ALICE, ONE);
             verify(&b, &BOB, TWO);
