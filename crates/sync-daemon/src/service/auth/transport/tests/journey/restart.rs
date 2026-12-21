@@ -515,9 +515,15 @@ fn resolve_transfer(root: &Path) -> io::Result<()> {
         };
         let before = profile.runtime()?;
         assert!(replay(&mut profile).is_err(), "wrong transfer ID accepted");
-        for _ in 0..7 {
+        for step in 0..7 {
             replay(&mut profile)?;
-            assert_eq!(profile.runtime()?, before);
+            let failed = step >= 2;
+            assert_eq!(profile.runtime()?, (before.0 + u64::from(failed), before.1));
+            let (_, warning) = profile.inspect_operation(7, REQUEST)?;
+            assert_eq!(
+                warning.unwrap().contains("reported a failed transfer"),
+                failed
+            );
             assert!(profile.upload_wakeups(7)?.is_empty());
             assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 2);
         }
