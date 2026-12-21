@@ -925,7 +925,7 @@ fn remote_receipt_requires_fresh_matching_evidence_after_a_lost_reply() -> io::R
 
 #[test]
 fn remote_receipt_preserves_later_local_changes() -> io::Result<()> {
-    for edit in ["atomic", "in-place", "delete"] {
+    for edit in ["revert", "atomic", "in-place", "delete"] {
         remote_receipt(Some(edit))?;
     }
     Ok(())
@@ -939,10 +939,12 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     let owner = case.pair_with("two-way")?;
     case.commit(FIRST, 2)?;
     let local = case.local.join(MOVIE);
+    let original = fs::read(&local)?;
+    let inode = local.metadata()?.ino();
     fs::write(&local, b"new")?;
     assert_eq!(case.plan()?[0].action, Action::Upload);
     drop(owner);
-    let source = || -> io::Result<Source> {
+    let listing = |complete: bool| -> io::Result<Source> {
         let files = sync_testkit::replica(&case.root)?;
         let entries = std::iter::once(Entry {
             id: FileId::new(1),
@@ -956,12 +958,16 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
             name: name.clone(),
             directory: false,
         }));
-        let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(1)])?;
+        let mut catalog = Catalog::new(7, entries)?;
+        if complete {
+            catalog = catalog.with_complete_trees(&[FileId::new(1)])?;
+        }
         Source::new(
             catalog,
             files.into_iter().map(|(id, _, v)| (id, v)).collect(),
         )
     };
+    let source = || listing(true);
     let server = Fixture::start(42)?;
     let client = Client::new(&server.address, server.token.clone())?;
     let update = |request| -> io::Result<RemoteDecision> {
@@ -1013,6 +1019,10 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
             fs::rename(temp, &local)?;
         }
         Some("in-place") => fs::write(&local, b"later")?,
+        Some("revert") => {
+            fs::write(&local, &original)?;
+            assert_eq!(local.metadata()?.ino(), inode);
+        }
         Some("delete") => fs::remove_file(&local)?,
         _ => {}
     }
@@ -1025,6 +1035,45 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     case.files(&[(2, "different", &record.uploaded), (3, "other", b"x")])?;
     assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
     case.files(&[(2, MOVIE, &record.uploaded), (3, "other", b"x")])?;
+    if edit == Some("revert") {
+        {
+            let mut profile = Profile::open(&case.root)?;
+            let revision = profile.current()?.0;
+            let error = profile
+                .remote_update(&listing(false)?, revision, "films", 2, SECOND)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Incomplete or changed folder scan"),
+                "{error}"
+            );
+        }
+        let owner = case.start()?;
+        let config = fs::read_to_string(case.root.join("config.toml"))?;
+        let configure = |config: String| -> io::Result<()> {
+            let preview = case.call(Command::Preview {
+                account: 7,
+                revision: case.call(Command::Snapshot)?.revision,
+                config,
+            })?;
+            let token = preview.folders.unwrap().preview.unwrap().token;
+            case.call(Command::Apply { token })?;
+            Ok(())
+        };
+        configure(format!("{config}\nexclude = ['{MOVIE}']\n"))?;
+        drop(owner);
+        assert_eq!(update(SECOND)?, RemoteDecision::Inspect);
+        let _owner = case.start()?;
+        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        configure(config)?;
+        let plan = case.plan()?;
+        assert!(
+            plan.iter()
+                .any(|item| item.remote == Some(2) && item.action == Action::Download),
+            "{plan:?}"
+        );
+    }
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
@@ -1034,7 +1083,13 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     if let Some(edit) = edit {
         let plan = case.plan()?;
         assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Recovered);
-        if edit == "delete" {
+        if edit == "revert" {
+            assert_eq!(fs::read(&local)?, original);
+            assert_eq!(local.metadata()?.ino(), inode);
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert_eq!(plan[0].remote, Some(2));
+            assert_eq!(plan[0].action, Action::Upload);
+        } else if edit == "delete" {
             assert!(!local.try_exists()?);
             assert_eq!(plan[0].action, Action::ReviewMissingLocal);
         } else {
