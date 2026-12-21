@@ -1,0 +1,145 @@
+use super::*;
+
+const BINARY: &[u8] = b"\x00\xff\r\n\x80\x00\xfe";
+
+impl Pair {
+    fn assert_target(&self, expected: Option<(Receipt, &[u8])>) -> io::Result<()> {
+        if let Some((file, bytes)) = expected {
+            assert_eq!(self.target.metadata()?.ino(), file.identity);
+            assert!(fs::read(&self.target)? == bytes);
+        } else {
+            assert!(!self.target.try_exists()?);
+        }
+        Ok(())
+    }
+
+    fn commit_download(
+        &self,
+        request: &str,
+        bytes: &[u8],
+        staged: Outcome,
+        previous: Option<(Receipt, &[u8])>,
+    ) -> io::Result<Receipt> {
+        let Outcome::Staged(file) = staged else {
+            panic!("expected completed stage");
+        };
+        let path = self.entry(file.identity)?.path();
+        assert!(fs::read(&path)? == bytes);
+        assert!(self.advance_request(request, Goal::Commit).is_err());
+        self.assert_target(previous)?;
+        assert_eq!(
+            self.advance_request(request, Goal::Verify)?,
+            Outcome::Verified(file)
+        );
+        self.assert_target(previous)?;
+        assert_eq!(
+            self.advance_request(request, Goal::Commit)?,
+            Outcome::Committed(file)
+        );
+        assert!(!path.try_exists()?);
+        let profile = self.open()?;
+        assert_eq!(
+            profile.operation(7, request)?.outcome,
+            Outcome::Committed(file)
+        );
+        assert!(profile.plan(&self.catalog, "films")?.is_empty());
+        let cursor = profile.runtime()?;
+        drop(profile);
+        assert_eq!(self.download(request, bytes, [])?, Outcome::Committed(file));
+        assert_eq!(self.open()?.runtime()?, cursor);
+        self.assert_target(Some((file, bytes)))?;
+        Ok(file)
+    }
+}
+
+#[test]
+fn empty_download_requires_unranged_200_before_commit() -> io::Result<()> {
+    let pair = Pair::prepare_bytes(b"")?;
+    for rejected in [
+        reply(416, "Content-Range: bytes */0\r\nContent-Length: 0", ""),
+        reply(200, "Content-Range: bytes */0\r\nContent-Length: 0", ""),
+        reply(206, "Content-Length: 0", ""),
+    ] {
+        let error = pair.download(REQUEST, b"", [(None, rejected)]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        pair.assert_target(None)?;
+    }
+    let Outcome::Allocated(file) = pair.outcome()? else {
+        panic!("unexpected empty download outcome");
+    };
+    assert!(pair.advance(Goal::Verify).is_err());
+    assert!(pair.advance(Goal::Commit).is_err());
+    pair.assert_target(None)?;
+    let staged = pair.download(REQUEST, b"", full(b""))?;
+    assert_eq!(staged, Outcome::Staged(file));
+    pair.commit_download(REQUEST, b"", staged, None)?;
+    Ok(())
+}
+
+#[test]
+fn commits_one_byte_and_small_binary_downloads_once() -> io::Result<()> {
+    for bytes in [b"\xff".as_slice(), BINARY] {
+        let pair = Pair::prepare_bytes(bytes)?;
+        let staged = pair.download(REQUEST, bytes, full(bytes))?;
+        pair.commit_download(REQUEST, bytes, staged, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resumes_allocated_media_then_verifies_and_explicitly_commits() -> io::Result<()> {
+    let bytes: Vec<_> = (0..=512 * 1024_u32).flat_map(u32::to_le_bytes).collect();
+    let pair = Pair::prepare_bytes(&bytes)?;
+    assert!(pair.advance(Goal::Stage).is_err());
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    let start = 1024 * 1024 + 13;
+    let allocated = pair.interrupt_at(REQUEST, &bytes, start)?;
+    pair.assert_target(None)?;
+    let suffix = range(bytes.len(), start, &bytes[start..]);
+    let staged = pair.download(REQUEST, &bytes, suffix)?;
+    assert_eq!(staged, Outcome::Staged(allocated));
+    pair.commit_download(REQUEST, &bytes, staged, None)?;
+    Ok(())
+}
+
+#[test]
+fn same_size_replacement_keeps_previous_copy_until_verified_commit() -> io::Result<()> {
+    let mut pair = Pair::prepare_bytes(BINARY)?;
+    let staged = pair.download(REQUEST, BINARY, full(BINARY))?;
+    let original = pair.commit_download(REQUEST, BINARY, staged, None)?;
+    let previous = Some((original, BINARY));
+    let changed = b"\x00\xff\r\n\x81\x00\xfe";
+    assert_eq!(BINARY.len(), changed.len());
+    pair.catalog.verify_bytes(FILE.get(), changed)?;
+
+    let corrupt = "1123456789abcdef0123456789abcdef";
+    pair.begin("films", FILE, corrupt)?;
+    let error = pair.download(corrupt, changed, full(BINARY)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(pair.advance_request(corrupt, Goal::Verify).is_err());
+    assert!(pair.advance_request(corrupt, Goal::Commit).is_err());
+    pair.assert_target(previous)?;
+    pair.open()?
+        .cancel(7, corrupt, || pair.read(), |_| Ok(()))?;
+
+    let retry = "2123456789abcdef0123456789abcdef";
+    pair.begin("films", FILE, retry)?;
+    let allocated = pair.interrupt_at(retry, changed, 3)?;
+    pair.assert_target(previous)?;
+    let ignored = reply(200, "Content-Length: 7", changed);
+    let error = pair
+        .download(retry, changed, [(Some(3), ignored)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        fs::read(pair.entry(allocated.identity)?.path())?,
+        &changed[..3]
+    );
+    assert!(pair.advance_request(retry, Goal::Commit).is_err());
+    pair.assert_target(previous)?;
+    let staged = pair.download(retry, changed, range(changed.len(), 3, &changed[3..]))?;
+    assert_eq!(staged, Outcome::Staged(allocated));
+    let replacement = pair.commit_download(retry, changed, staged, previous)?;
+    assert_ne!(replacement.identity, original.identity);
+    Ok(())
+}

@@ -1,11 +1,12 @@
 mod independent;
+mod sizes;
 
 use super::*;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use sync_core::folders::{Catalog, Entry};
-use sync_core::planner::Action;
+use sync_core::planner::{Action, Receipt};
 use sync_core::profile::{Boundary, Goal, Operation, Outcome, Profile, Source};
 
 const REQUEST: &str = "0123456789abcdef0123456789abcdef";
@@ -47,6 +48,10 @@ impl Pair {
     }
 
     fn prepare() -> io::Result<Self> {
+        Self::prepare_bytes(DATA)
+    }
+
+    fn prepare_bytes(bytes: &[u8]) -> io::Result<Self> {
         let mut catalog = Catalog::new(
             7,
             [Entry {
@@ -57,7 +62,7 @@ impl Pair {
             }],
         )?
         .with_complete_trees(&[FileId::ROOT])?;
-        catalog.verify_bytes(FILE.get(), DATA)?;
+        catalog.verify_bytes(FILE.get(), bytes)?;
         let pair = Self::configured(catalog, &[("films", FileId::ROOT)])?;
         assert_eq!(pair.open()?.plan(&pair.catalog, "films")?.len(), 1);
         pair.begin("films", FILE, REQUEST)?;
@@ -118,26 +123,46 @@ impl Pair {
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
     ) -> io::Result<Outcome> {
-        self.stage_observed(script, file, |_| Ok(()))
+        self.stage_observed(REQUEST, DATA, script, file, |_| Ok(()))
+    }
+
+    fn download(
+        &self,
+        request: &str,
+        bytes: &[u8],
+        script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
+    ) -> io::Result<Outcome> {
+        self.stage_observed(request, bytes, script, metadata(bytes), |_| Ok(()))
     }
 
     fn stage_observed(
         &self,
+        request: &str,
+        bytes: &[u8],
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Outcome> {
         serve(script, |runtime, media, account| {
             let mut api = api([file.clone(), file.clone(), file]);
-            let source = runtime.block_on(source(DATA, &mut api));
             let op = self.open()?.stage_with(
                 account.user_id,
-                REQUEST,
+                request,
                 SystemTime::now(),
                 || self.read(),
                 |op, offset, stage| {
+                    let source = runtime.block_on(source(bytes, &mut api));
                     source.check_operation(op)?;
-                    runtime.block_on(media.download(account, &mut api, &source, offset, stage))
+                    let mut bounded = Bounded { stage, read: 0 };
+                    runtime.block_on(media.download(
+                        account,
+                        &mut api,
+                        &source,
+                        offset,
+                        &mut bounded,
+                    ))?;
+                    assert!(bounded.read >= offset + source.file.size);
+                    Ok(())
                 },
                 observe,
             )?;
@@ -156,22 +181,55 @@ impl Pair {
     }
 
     fn interrupt(&self) -> io::Result<fs::DirEntry> {
-        let response = reply(
-            206,
-            "Content-Range: bytes 0-7/8\r\nContent-Length: 8",
-            "abc",
-        );
+        let file = self.interrupt_at(REQUEST, DATA, 3)?;
+        assert!(!self.target.try_exists()?);
+        self.entry(file.identity)
+    }
+
+    fn interrupt_at(&self, request: &str, bytes: &[u8], end: usize) -> io::Result<Receipt> {
+        let prefix = &bytes[..end];
         let error = self
-            .stage([(Some(0), response)], metadata(DATA))
+            .download(request, bytes, range(bytes.len(), 0, prefix))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-        let Outcome::Allocated(file) = self.outcome()? else {
+        let Outcome::Allocated(file) = self.open()?.operation(7, request)?.outcome else {
             panic!("lost allocation after disconnect");
         };
-        let entry = self.entry(file.identity)?;
-        assert_eq!(fs::read(entry.path())?, b"abc");
-        assert!(!self.target.try_exists()?);
-        Ok(entry)
+        assert!(fs::read(self.entry(file.identity)?.path())? == prefix);
+        assert!(self.advance_request(request, Goal::Verify).is_err());
+        assert!(self.advance_request(request, Goal::Commit).is_err());
+        Ok(file)
+    }
+}
+
+struct Bounded<T> {
+    stage: T,
+    read: u64,
+}
+
+impl<T: Read> Read for Bounded<T> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        assert!(bytes.len() <= BLOCK);
+        let n = self.stage.read(bytes)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl<T: Seek> Seek for Bounded<T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.stage.seek(pos)
+    }
+}
+
+impl<T: Write> Write for Bounded<T> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        assert!(bytes.len() <= BLOCK);
+        self.stage.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stage.flush()
     }
 }
 
@@ -191,20 +249,26 @@ impl FixtureSource<'_> {
 }
 
 fn full(bytes: &[u8]) -> [(Option<u64>, Vec<u8>); 1] {
-    [(
-        Some(0),
-        reply(
-            206,
-            "Content-Range: bytes 0-7/8\r\nContent-Length: 8",
-            bytes,
-        ),
-    )]
+    if bytes.is_empty() {
+        [(None, reply(200, "Content-Length: 0", bytes))]
+    } else {
+        range(bytes.len(), 0, bytes)
+    }
+}
+
+fn range(size: usize, start: usize, body: &[u8]) -> [(Option<u64>, Vec<u8>); 1] {
+    let headers = format!(
+        "Content-Range: bytes {start}-{}/{size}\r\nContent-Length: {}",
+        size - 1,
+        size - start
+    );
+    [(Some(start as u64), reply(206, &headers, body))]
 }
 
 #[test]
 fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
     let pair = Pair::prepare()?;
-    let interrupted = pair.stage_observed(full(DATA), metadata(DATA), |boundary| {
+    let interrupted = pair.stage_observed(REQUEST, DATA, full(DATA), metadata(DATA), |boundary| {
         if boundary == Boundary::StageWritten {
             return Err(ErrorKind::Interrupted.into());
         }
@@ -229,37 +293,6 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
     assert_eq!(fs::read(&pair.target)?, DATA);
     assert_eq!(pair.target.metadata()?.ino(), file.identity);
-    assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn resumes_allocated_media_then_verifies_and_explicitly_commits() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    assert!(pair.advance(Goal::Stage).is_err());
-    assert_eq!(pair.outcome()?, Outcome::Intent);
-    let prefix = pair.interrupt()?;
-    assert!(pair.advance(Goal::Verify).is_err());
-    assert!(pair.advance(Goal::Commit).is_err());
-    let suffix = reply(
-        206,
-        "Content-Range: bytes 3-7/8\r\nContent-Length: 5",
-        "defgh",
-    );
-    let Outcome::Staged(file) = pair.stage([(Some(3), suffix)], metadata(DATA))? else {
-        panic!("expected completed stage");
-    };
-    assert_eq!(file.identity, prefix.metadata()?.ino());
-    assert_eq!(fs::read(prefix.path())?, DATA);
-    assert!(!pair.target.try_exists()?);
-    assert!(pair.advance(Goal::Commit).is_err());
-    assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
-    assert!(!pair.target.try_exists()?);
-    assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
-    assert_eq!(pair.outcome()?, Outcome::Committed(file));
-    assert!(!prefix.path().try_exists()?);
-    assert_eq!(pair.target.metadata()?.ino(), file.identity);
-    assert_eq!(fs::read(&pair.target)?, DATA);
     assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
     Ok(())
 }
