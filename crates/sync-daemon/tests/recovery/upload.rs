@@ -400,7 +400,10 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
     let last = case.start()?;
     assert_eq!(case.status(op(winner, Step::Inspect))?, Outcome::Recovered);
-    assert_eq!(case.call(op(winner, Step::Inspect))?.warning, None);
+    let warning = case.call(op(winner, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("upload session reference"));
+    assert!(warning.contains("Do not resubmit"));
+    assert!(!warning.contains("https:"));
     assert_eq!(fs::read(local)?, b"later");
     assert_eq!(case.plan()?, upload);
     drop(last);

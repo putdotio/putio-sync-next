@@ -189,6 +189,41 @@ fn inspection_explains_missing_file_receipts_without_resubmitting() -> io::Resul
 }
 
 #[test]
+fn recovered_original_explains_the_retained_binding_after_restart() -> io::Result<()> {
+    for receipt in [None, Some(Completion::File(2))] {
+        let case = pending(receipt)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        let source = upload_listing(&case, true)?;
+        assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+        let before = Profile::open(&case.root)?.runtime()?;
+        for _ in 0..2 {
+            let owner = case.start()?;
+            let snapshot = case.call(op(SECOND, Step::Inspect))?;
+            let operation = snapshot.operation.unwrap();
+            assert_eq!(operation.outcome, Outcome::Recovered);
+            assert_eq!(operation.remote, 2);
+            assert!(operation.retry.is_none());
+            if receipt.is_none() {
+                let warning = snapshot.warning.expect("missing retained session guidance");
+                assert!(warning.contains("upload session reference"));
+                assert!(warning.contains("Do not resubmit"));
+                assert!(!warning.contains("https:"));
+            } else {
+                assert!(snapshot.warning.is_none());
+            }
+            drop(owner);
+            assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+            assert_eq!(Profile::open(&case.root)?.runtime()?, before);
+        }
+        assert_eq!(
+            case._fixture.finish()?.requests,
+            [sync_testkit::api::VALIDATE; 3]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn only_a_matching_file_receipt_can_identify_a_replacement() -> io::Result<()> {
     for receipt in [
         Some(Completion::Transfer(9)),

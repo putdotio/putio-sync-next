@@ -849,6 +849,19 @@ impl Profile {
         id: &str,
     ) -> io::Result<(Operation, Option<&'static str>)> {
         let op = self.operation(account, id)?;
+        if matches!(op.outcome, Outcome::Recovered(_))
+            && op
+                .upload
+                .as_ref()
+                .is_some_and(|progress| progress.phase() == upload::Phase::ReceiptUnknown)
+        {
+            return Ok((
+                op,
+                Some(
+                    "The original file matched. Sync kept the upload session reference because the final receipt is missing. Do not resubmit this upload.",
+                ),
+            ));
+        }
         if op.upload_cleanup_pending() {
             return Ok((
                 op,
