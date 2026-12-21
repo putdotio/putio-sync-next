@@ -1,21 +1,23 @@
-# Sign out one profile
+# Restore two profiles and sign out one
 
-[`putio-sync --profile PROFILE logout`](../../../../crates/putio-sync/src/terminal.rs) sends `Command::Logout`.
-The hosted fixture invokes `Auth::desktop(...).logout()` directly.
-It uses real [OsVault](../../../../crates/sync-daemon/src/service/auth/vault.rs) entries and synthetic sessions.
-No network port, live login, IPC or account token is required.
+The [CLI](../../../../crates/putio-sync/src/terminal.rs) sends `Command::Restore` and `Command::Logout`.
+The [hosted fixture](../../../../crates/sync-daemon/src/service/auth/vault/native.rs) calls daemon `Auth` methods directly in fresh test processes.
+It uses real [OsVault](../../../../crates/sync-daemon/src/service/auth/vault.rs) entries and synthetic identities.
+The [loopback TLS server](../../../../crates/sync-daemon/src/service/auth/tests.rs) checks the validation route and each profile's token.
+Use [dispatch tests](../../../../crates/sync-daemon/src/service/auth/tests/terminal.rs) separately for startup, stop and rate limits.
 
 1. Confirm the checked-out revision, pinned [Rust toolchain](../../../../rust-toolchain.toml) and fresh scratch home.
    Require an isolated default and search list on macOS. On Linux check the Secret Service owner's PID on the private bus.
    Refuse existing profiles and shared stores. Use separate hosted jobs for concurrent runs.
-2. Require two empty profiles at distinct canonical paths. Save distinct synthetic entries.
-   Verify both in a new process. Distinguish a new client process from a restarted backing store.
-3. Run `check-first` before `logout-first` in the control. Require exit 101 with `credential survived logout`.
-   An unavailable backend or zero matching tests cannot satisfy this control.
-4. Sign out the first profile. In a fresh process require `Failure::Missing` for it and the original second entry.
+2. Start with two empty profiles at distinct canonical paths. Validate and save each identity through `Auth::authenticate`.
+3. Require failed restore to leave the account signed out. Denied and missing entries must send zero validation requests.
+   - [macOS](../../../../crates/sync-daemon/src/service/auth/vault/native/keychain.rs): disable interaction. Require `Unavailable` for an access-restricted item while unlocked, then `Locked` for the locked Keychain. Unlock it.
+   - [Linux](../../../../crates/sync-daemon/src/service/auth/vault/native/secret_service.rs): exclude display access and bus activation. Confirm the login collection stays locked across restore and require `Locked`. Restart and unlock with a new owner on the same private storage.
+4. Check the [driver controls](../../../../crates/sync-daemon/src/service/auth/vault/native/driver.rs). Require exit 101 and the exact reason for each.
+   - `changed-token`: `restore rejected changed identity`. Then require `reload` to restore both original sessions.
+   - `check-first` before logout: `credential survived logout`. A backend failure or zero matching tests fails the check.
+5. Sign out the first active session. Require account reset, `Failure::Missing` on restore and successful restore of the second profile.
    Repeat the first logout. Verify the second entry again. Sign out the second and require both missing.
-5. Require both entries after GNOME Keyring restarts with a new owner on the same private storage.
-   On macOS require a denied read without UI, then both entries after unlock. Record `Unavailable` or `Locked` exactly.
 6. Check restored scratch keychain preferences and deletion of the temporary keychain on macOS.
    On Linux check shutdown of the owned keyring and bus. Require scratch cleanup and redacted logs on both platforms.
 
