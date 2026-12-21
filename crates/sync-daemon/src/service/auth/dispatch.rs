@@ -79,6 +79,28 @@ impl Owner {
         wakeups.drive(profile, catalog, auth, runtime, super::upload::native)
     }
 
+    pub(in crate::service) fn prepare_upload(
+        &mut self,
+        profile: &mut Profile,
+        command: Command,
+        runtime: &tokio::runtime::Runtime,
+    ) -> io::Result<Command> {
+        if let Command::PrepareLocal { .. } = &command
+            && let (Some(auth), Some(catalog)) = (&mut self.auth, self.listing.catalog())
+            && auth.transport.uploads_allowed()
+        {
+            auth.begin_upload(
+                profile,
+                catalog,
+                &command,
+                runtime.handle(),
+                super::upload::open_location,
+            )?;
+            return Ok(Command::Snapshot);
+        }
+        Ok(command)
+    }
+
     #[cfg(feature = "fixture")]
     pub(in crate::service) fn manual_upload(
         &self,

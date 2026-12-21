@@ -86,7 +86,6 @@ impl Location {
         Upload::restore(url, self.length).map_err(|_| Failure::Invalid)
     }
 
-    #[cfg(test)]
     pub fn save(&self, upload: &Upload) -> Result<(), Failure> {
         if upload.length() != self.length {
             return Err(Failure::Invalid);

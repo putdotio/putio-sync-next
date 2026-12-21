@@ -626,7 +626,10 @@ impl Profile {
             .api()?
             .is_some_and(|at| at > SystemTime::now())
         {
-            return Err(io::Error::other("Rate limited. Wait before trying again."));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rate limited. Wait before trying again.",
+            ));
         }
         if revision != self.revision {
             return Err(stale());

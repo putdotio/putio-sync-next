@@ -110,26 +110,23 @@ fn begin(
     auth: &mut Auth,
     slot: &Location,
 ) -> io::Result<RemoteDecision> {
-    if !auth.allows_upload(source.catalog.account()) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    auth.ready()?;
-    profile.begin_upload(source, 2, "files", 2, REQUEST, |target| {
-        match slot.load() {
-            Err(Failure::Missing) => (),
-            Err(error) => return Err(storage(error)),
-            Ok(_) => return Err(io::Error::other("An upload location is already saved.")),
-        }
-        let session = Handle::current()
-            .block_on(
-                auth.client
-                    .create_upload(target.name, target.parent, target.length),
-            )
-            .map_err(io::Error::other)?;
-        assert!(session.location() == LOCATION);
-        slot.save(&session).map_err(storage)?;
-        Ok(session)
-    })
+    let command = sync_client::Command::PrepareLocal {
+        account: 7,
+        revision: 2,
+        name: "files".into(),
+        remote: 2,
+        request: REQUEST.into(),
+    };
+    auth.begin_upload(
+        profile,
+        &source.catalog,
+        &command,
+        &Handle::current(),
+        |_, account, request, _| {
+            assert_eq!((account, request), (7, REQUEST));
+            Ok(slot)
+        },
+    )
 }
 
 fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
@@ -261,6 +258,17 @@ fn occupied_private_slot_prevents_creation() -> io::Result<()> {
         let mut auth = authenticated(server.transport());
         let result = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot);
         assert!(result.unwrap_err().to_string().contains("already saved"));
+        let pending = profile.runtime()?;
+        let (operation, warning) = profile.inspect_operation(7, REQUEST)?;
+        assert!(matches!(operation.outcome, Outcome::Ambiguous(_)));
+        assert!(warning.unwrap().contains("Do not resubmit"));
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        assert_eq!(
+            begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot)?,
+            RemoteDecision::Inspect
+        );
+        assert_eq!(profile.runtime()?, pending);
         assert!(slot.load().unwrap().location() == LOCATION);
         assert!(profile.upload_wakeups(7)?.is_empty());
         check_private(root)
