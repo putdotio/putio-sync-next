@@ -184,6 +184,7 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                 assert_eq!(tick(&mut wakeups, &mut owner, &mut auth)?, None);
                 crate::service::auth::tests::readback(|transport| {
                     use sync_client::Command;
+                    transport.set_time(200);
                     transport.attach(owner.deadlines())?;
                     let connect = |owner: &mut Profile| -> io::Result<_> {
                         let mut service =
@@ -229,10 +230,27 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                         assert_eq!(snapshot.cursor, owner.runtime()?.0);
                         Ok(())
                     };
-                    assert_eq!(
-                        replay(&mut owner).unwrap_err().kind(),
-                        io::ErrorKind::InvalidData
-                    );
+                    for now in [200, 799] {
+                        transport.set_time(now);
+                        assert_eq!(
+                            replay(&mut owner).unwrap_err().kind(),
+                            io::ErrorKind::WouldBlock
+                        );
+                        assert_eq!(
+                            owner.deadlines().media()?,
+                            Some(UNIX_EPOCH + Duration::from_secs(800))
+                        );
+                        assert_eq!(owner.deadlines().api()?, None);
+                        assert_eq!(owner.runtime()?, before);
+                    }
+                    transport.set_time(800);
+                    for _ in 0..2 {
+                        assert_eq!(
+                            replay(&mut owner).unwrap_err().kind(),
+                            io::ErrorKind::InvalidData
+                        );
+                        assert_eq!(owner.runtime()?, before);
+                    }
                     assert_eq!(owner.runtime()?, before);
                     replay(&mut owner)?;
                     assert_eq!(owner.runtime()?, before);

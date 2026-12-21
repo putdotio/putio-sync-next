@@ -51,6 +51,20 @@ fn destination(method: &str, target: &str) -> io::Result<(Method, Url)> {
 }
 
 impl Https {
+    pub(super) fn media(
+        &self,
+        deadlines: Deadlines,
+    ) -> io::Result<super::media::Media<impl Fn() -> SystemTime>> {
+        if !self.isolated {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(super::media::Media::new(
+            self.client.clone(),
+            deadlines,
+            || self.now(),
+        ))
+    }
+
     pub(super) fn uploads_allowed(&self) -> bool {
         self.isolated
     }
@@ -137,6 +151,8 @@ impl Https {
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
                 .resolve("api.put.io", addr)
+                .resolve(super::media::ORIGIN, addr)
+                .resolve(super::media::MEDIA, addr)
                 .resolve("upload.put.io", addr),
         )
         .expect("loopback adapter");

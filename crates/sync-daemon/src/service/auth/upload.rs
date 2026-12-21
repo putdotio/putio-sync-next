@@ -52,14 +52,11 @@ impl super::Auth {
             return Err(super::changed());
         }
         ready(self)?;
-        let request = identity.download(target.id, 0).map_err(super::remote)?;
-        let mut response = self.transport.send(request).await?;
-        let bytes = std::mem::take(&mut response.body);
-        let mut body = response
-            .download_body(0, target.length)
-            .map_err(super::remote)?;
-        body.chunk(&bytes).map_err(super::remote)?;
-        body.finish().map_err(super::remote)?;
+        let mut bytes = Vec::new();
+        self.transport
+            .media(limits.clone())?
+            .stream(&identity, target.id, 0, target.length, &mut bytes)
+            .await?;
         if before
             .crc32
             .is_some_and(|crc| crc32fast::hash(&bytes) != crc)
@@ -76,6 +73,7 @@ impl super::Auth {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        self.ready()?;
         self.verify().await?;
         Ok(bytes)
     }
