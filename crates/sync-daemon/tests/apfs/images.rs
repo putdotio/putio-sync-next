@@ -105,7 +105,7 @@ fn extract(root: &Path, plist: &[u8], key: &str, kind: &str) -> io::Result<Strin
     String::from_utf8(bytes).map_err(|_| io::Error::other("Invalid plist output"))
 }
 
-fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
+fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Value> {
     let array = native(
         root,
         "/usr/bin/plutil",
@@ -120,9 +120,9 @@ fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
         &array,
     )
     .inspect_err(|e| eprintln!("APFS entities=convert error={:?}", e.kind()))?;
-    let entries = serde_json::from_slice(&json)
-        .inspect_err(|e| eprintln!("APFS entities=json error={:?}", e.classify()))?;
-    devices(&entries).inspect_err(|e| eprintln!("APFS entities=devices reason={e}"))
+    serde_json::from_slice(&json)
+        .inspect_err(|e| eprintln!("APFS entities=json error={:?}", e.classify()))
+        .map_err(Into::into)
 }
 
 fn disk_number(value: &str) -> bool {
@@ -133,14 +133,27 @@ fn whole_device(value: &str) -> bool {
     value.strip_prefix("/dev/disk").is_some_and(disk_number)
 }
 
-fn devices(entities: &Value) -> io::Result<Vec<String>> {
+fn device_kind(value: &str) -> &'static str {
+    if whole_device(value) {
+        return "whole";
+    }
+    match value
+        .strip_prefix("/dev/disk")
+        .and_then(|s| s.split_once('s'))
+    {
+        Some((disk, part)) if disk_number(disk) && disk_number(part) => "partition",
+        _ => "unknown",
+    }
+}
+
+fn device_entries(entities: &Value) -> io::Result<Vec<String>> {
     let entries = entities
         .as_array()
         .ok_or_else(|| io::Error::other("not-array"))?;
     if entries.is_empty() {
         return Err(io::Error::other("empty-array"));
     }
-    let devices = entries
+    entries
         .iter()
         .enumerate()
         .map(|(index, item)| {
@@ -152,15 +165,13 @@ fn devices(entities: &Value) -> io::Result<Vec<String>> {
                 .map(str::to_owned)
                 .ok_or_else(|| io::Error::other(format!("non-string-entry index={index}")))
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn devices(entities: &Value) -> io::Result<Vec<String>> {
+    let devices = device_entries(entities)?;
     if !whole_device(&devices[0]) {
-        let first = match devices[0]
-            .strip_prefix("/dev/disk")
-            .and_then(|s| s.split_once('s'))
-        {
-            Some((disk, part)) if disk_number(disk) && disk_number(part) => "partition",
-            _ => "unknown",
-        };
+        let first = device_kind(&devices[0]);
         let whole = devices.iter().filter(|device| whole_device(device)).count();
         return Err(io::Error::other(format!(
             "first-device-not-whole first={first} entries={} whole={whole}",
@@ -172,9 +183,12 @@ fn devices(entities: &Value) -> io::Result<Vec<String>> {
 
 type Inventory = Vec<(String, Vec<String>)>;
 
+fn image_info(root: &Path) -> io::Result<Vec<u8>> {
+    native(root, "/usr/bin/hdiutil", &["info", "-plist"], &[])
+}
+
 fn inventory(root: &Path) -> io::Result<Inventory> {
-    let info = native(root, "/usr/bin/hdiutil", &["info", "-plist"], &[])?;
-    parse_inventory(root, &info)
+    parse_inventory(root, &image_info(root)?)
 }
 
 pub(super) fn other_attached(root: &Path) -> io::Result<bool> {
@@ -184,17 +198,112 @@ pub(super) fn other_attached(root: &Path) -> io::Result<bool> {
         .any(|(path, _)| Path::new(path) == other))
 }
 
-fn parse_inventory(root: &Path, info: &[u8]) -> io::Result<Inventory> {
+fn image_paths(root: &Path, info: &[u8]) -> io::Result<Vec<String>> {
     let count = extract(root, info, "images", "array")?
         .parse::<usize>()
         .map_err(io::Error::other)?;
     (0..count)
-        .map(|i| {
-            let path = extract(root, info, &format!("images.{i}.image-path"), "string")?;
-            let devices = entities(root, info, &format!("images.{i}.system-entities"))?;
+        .map(|i| extract(root, info, &format!("images.{i}.image-path"), "string"))
+        .collect()
+}
+
+fn parse_inventory(root: &Path, info: &[u8]) -> io::Result<Inventory> {
+    image_paths(root, info)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let entries = entities(root, info, &format!("images.{i}.system-entities"))?;
+            let devices =
+                devices(&entries).inspect_err(|e| eprintln!("APFS entities=devices reason={e}"))?;
             Ok((path, devices))
         })
         .collect()
+}
+
+fn attachment_order(entries: &Value, attached: &[String], point: &str) -> String {
+    attached
+        .iter()
+        .enumerate()
+        .map(|(i, device)| {
+            let kind = device_kind(device);
+            let entry = &entries[i];
+            if kind == "partition" && entry["mount-point"].as_str() == Some(point) {
+                return "mounted";
+            }
+            match (kind, entry["content-hint"].as_str()) {
+                ("whole", Some("GUID_partition_scheme")) => "guid",
+                ("partition", Some("Apple_APFS")) => "apfs-partition",
+                ("whole", Some("Apple_APFS_Container")) => "container",
+                _ => kind,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn inventory_order(
+    root: &Path,
+    image: &Path,
+    attached: &[String],
+    info: &[u8],
+) -> io::Result<String> {
+    let paths = image_paths(root, info)?;
+    let mut matches = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| Path::new(path) == image);
+    let Some((i, _)) = matches.next() else {
+        return Ok("missing-image".into());
+    };
+    if matches.next().is_some() {
+        return Ok("ambiguous-image".into());
+    }
+    let current = device_entries(&entities(
+        root,
+        info,
+        &format!("images.{i}.system-entities"),
+    )?)?;
+    let mut positions = std::collections::BTreeMap::new();
+    for (index, device) in attached.iter().enumerate() {
+        if positions.insert(device, index).is_some() {
+            return Ok("duplicate-attachment".into());
+        }
+    }
+    let mut order = Vec::new();
+    for device in &current {
+        let Some(index) = positions.remove(device) else {
+            return Ok("different-devices".into());
+        };
+        order.push(index.to_string());
+    }
+    if !positions.is_empty() {
+        return Ok("different-devices".into());
+    }
+    Ok(order.join(","))
+}
+
+fn claim(
+    root: &Path,
+    name: &str,
+    point: &str,
+    entries: &Value,
+    inspect: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let devices = devices(entries).map_err(|error| {
+        eprintln!("APFS entities=devices reason={error}");
+        let Ok(attached) = device_entries(entries) else {
+            return error;
+        };
+        let order = attachment_order(entries, &attached, point);
+        let image = root.join(format!("{name}.dmg"));
+        let inventory = inspect()
+            .and_then(|info| inventory_order(root, &image, &attached, &info))
+            .unwrap_or_else(|_| "unavailable".into());
+        io::Error::other(format!(
+            "{error} attach_order={order} info_attach_indices={inventory}"
+        ))
+    })?;
+    fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())
 }
 
 fn detach_owned(
@@ -326,9 +435,10 @@ fn attach(root: &Path, name: &str, dir: &str, readonly: bool) -> io::Result<Stri
     }
     args.push(&image);
     let attached = native(root, "/usr/bin/hdiutil", &args, &[])?;
-    let devices = entities(root, &attached, "system-entities")
+    let entries = entities(root, &attached, "system-entities")
         .inspect_err(|_| eprintln!("APFS attach={name} failed=inventory"))?;
-    fs::File::create_new(root.join(format!("{name}.device")))?.write_all(devices[0].as_bytes())?;
+    claim(root, name, point, &entries, || image_info(root))
+        .inspect_err(|e| eprintln!("APFS attach={name} failed=inventory reason={e}"))?;
     let info = native(root, "/usr/sbin/diskutil", &["info", "-plist", point], &[])?;
     let field = |key| extract(root, &info, key, "string");
     let uuid = field("VolumeUUID")?;
@@ -443,6 +553,64 @@ fn native_inventory_requires_whole_devices() -> io::Result<()> {
             reason
         );
     }
+    Ok(())
+}
+
+#[test]
+fn partition_first_reports_order_without_claiming_the_image() -> io::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let point = "private-mount";
+    let entries = json!([
+        {"dev-entry":"/dev/disk5s1","content-hint":"Apple_APFS"},
+        {"dev-entry":"/dev/disk6s1","mount-point":point},
+        {"dev-entry":"/dev/disk6","content-hint":"private-hint"},
+        {"dev-entry":"/dev/disk5","content-hint":"GUID_partition_scheme"}
+    ]);
+    let image = |list: &Value| json!({"image-path":root.join("other.dmg"), "system-entities":list});
+    let unrelated = json!({"image-path":"private-image","system-entities":entries});
+    let reordered = json!([entries[3], entries[0], entries[2], entries[1]]);
+    let changed = json!([entries[3], entries[0], entries[2], {"dev-entry":"private-device"}]);
+    let duplicate = json!([entries[3], entries[0], entries[2], entries[2]]);
+    let expected = "first-device-not-whole first=partition entries=4 whole=2 \
+                    attach_order=apfs-partition,mounted,whole,guid info_attach_indices=";
+    for (images, result) in [
+        (json!([unrelated, image(&reordered)]), "3,0,2,1"),
+        (json!([image(&entries)]), "0,1,2,3"),
+        (json!([image(&changed)]), "different-devices"),
+        (json!([image(&duplicate)]), "different-devices"),
+        (json!([unrelated]), "missing-image"),
+        (
+            json!([image(&entries), image(&reordered)]),
+            "ambiguous-image",
+        ),
+    ] {
+        let info = serde_json::to_vec(&json!({"images":images}))?;
+        let error = claim(root, "other", point, &entries, || Ok(info)).unwrap_err();
+        assert!(
+            error.to_string() == format!("{expected}{result}"),
+            "unexpected evidence for {result}"
+        );
+        assert!(!root.join("other.device").try_exists()?);
+    }
+    let error = claim(root, "other", point, &entries, || {
+        Err(io::Error::other("private-error"))
+    })
+    .unwrap_err();
+    assert!(error.to_string() == format!("{expected}unavailable"));
+    assert!(!root.join("other.device").try_exists()?);
+    let invalid = json!([entries[0], {"private":"invalid"}]);
+    let error = claim(root, "other", point, &invalid, || {
+        panic!("unexpected probe")
+    })
+    .unwrap_err();
+    assert!(error.to_string() == "missing-entry index=1");
+    assert!(!root.join("other.device").try_exists()?);
+    claim(root, "other", point, &reordered, || {
+        panic!("unexpected probe")
+    })?;
+    assert!(fs::read_to_string(root.join("other.device"))? == "/dev/disk5");
     Ok(())
 }
 
