@@ -12,6 +12,7 @@ use sync_core::profile::{Goal, Outcome, Profile, RemoteDecision, Source};
 use tokio::runtime::Handle;
 
 pub(in crate::service::auth) mod restart;
+mod retry;
 mod timeout;
 
 const DOWNLOAD: &str = "00000000000000000000000000000001";
@@ -94,7 +95,12 @@ fn journey_bytes<const N: usize>(
 
 fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> + '_ {
     let attempt = timed_attempts(root, server);
-    move |chunk| attempt(chunk, 100)
+    let now = std::cell::Cell::new(100);
+    move |chunk| {
+        let time = now.get();
+        now.set(time + 10);
+        attempt(chunk, time)
+    }
 }
 
 fn begin(
@@ -124,8 +130,17 @@ fn attempts_with_slot(
     server: Endpoint,
     slot: Location,
 ) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
+    let run = worker_attempts(root, server, slot);
+    move |chunk, now| run(chunk, now, false)
+}
+
+fn worker_attempts(
+    root: &Path,
+    server: Endpoint,
+    slot: Location,
+) -> impl Fn(u64, u64, bool) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
-    move |chunk, now| {
+    move |chunk, now, explicit| {
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;
         let transport = server.transport();
@@ -136,7 +151,13 @@ fn attempts_with_slot(
         assert_eq!(decision, RemoteDecision::Inspect);
         let session = slot.load().unwrap();
         assert!(session.location() == LOCATION);
-        profile.resume_upload(
+        let worker = profile.upload_worker(|| UNIX_EPOCH + Duration::from_secs(now));
+        let worker = if explicit {
+            worker.after_inspection()
+        } else {
+            worker
+        };
+        worker.step(
             &source,
             REQUEST,
             &session,
@@ -246,7 +267,6 @@ fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
     failure(attempt(4), ErrorKind::Transport);
     check_private(root)?;
     failure(attempt(9), ErrorKind::Api);
-    failure(attempt(9), ErrorKind::Contract);
     check_pending(root, Phase::Bound, (0, 4))?;
     assert_eq!(attempt(9)?, Phase::Confirmed(Completion::File(42)));
     Ok(())
@@ -263,10 +283,6 @@ fn lost_patch_resumes_after_profile_reopen_and_rebinds_only_verified_bytes() -> 
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Lost),
             ("HEAD", Reply::Headers("503 Unavailable")),
-            (
-                "HEAD",
-                Reply::Headers("200 OK\r\nUpload-Length: 8\r\nUpload-Offset: 4"),
-            ),
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Headers(FINISHED)),
         ],
@@ -412,6 +428,12 @@ fn partial_patches_resume_with_smaller_then_larger_chunks_after_reopen() -> io::
             failure(attempt(2), ErrorKind::Transport);
             check_pending(root, Phase::Bound, (3, 5))?;
             assert_eq!(attempt(4)?, Phase::Bound);
+            assert_eq!(
+                Profile::open(root)?
+                    .operation(7, REQUEST)?
+                    .upload_schedule(),
+                Some(sync_core::profile::upload::Schedule::Ready)
+            );
             check_pending(root, Phase::Bound, (8, 8))?;
             let confirmed = Phase::Confirmed(Completion::File(42));
             assert_eq!(attempt(7)?, confirmed);
@@ -545,14 +567,26 @@ fn rate_limited_patch_reopens_and_probes_before_retrying_the_suffix() -> io::Res
         ],
         |root, server| {
             let attempt = timed_attempts(root, server);
-            failure(attempt(4, 100), ErrorKind::Transport);
+            failure(attempt(4, 90), ErrorKind::Transport);
             failure(attempt(9, 100), ErrorKind::RateLimited);
+            assert_eq!(
+                Profile::open(root)?
+                    .operation(7, REQUEST)?
+                    .upload_schedule(),
+                Some(sync_core::profile::upload::Schedule::Waiting {
+                    failures: 2,
+                    after: UNIX_EPOCH + Duration::from_secs(115),
+                })
+            );
             check_pending(root, Phase::Bound, (4, 9))?;
             assert_eq!(
                 Profile::open(root)?.deadlines().api()?,
                 Some(UNIX_EPOCH + Duration::from_secs(115))
             );
-            failure(attempt(9, 114), ErrorKind::Transport);
+            assert_eq!(
+                attempt(9, 114).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
             check_pending(root, Phase::Bound, (4, 9))?;
             let confirmed = Phase::Confirmed(Completion::File(42));
             assert_eq!(attempt(9, 115)?, confirmed);

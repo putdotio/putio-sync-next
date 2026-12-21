@@ -1,0 +1,286 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use sync_core::profile::upload::Schedule;
+
+fn schedule(root: &Path) -> io::Result<Option<Schedule>> {
+    Ok(Profile::open(root)?
+        .operation(7, REQUEST)?
+        .upload_schedule())
+}
+
+#[test]
+fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [("POST", Reply::Headers(CREATED)), ("HEAD", Reply::Offset)],
+        |root, server| {
+            let source = listing(2, b"old")?;
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let mut sdk = client(server.transport());
+            let mut profile = Profile::open(root)?;
+            begin(&mut profile, &source, &mut sdk, &slot)?;
+            let session = slot.load().unwrap();
+            let cancel = AtomicBool::new(false);
+            let result = profile
+                .upload_worker(std::time::SystemTime::now)
+                .cancellable(&cancel)
+                .step(
+                    &source,
+                    REQUEST,
+                    &session,
+                    4,
+                    |upload| {
+                        let offset = Handle::current()
+                            .block_on(sdk.upload_offset(upload))
+                            .unwrap();
+                        assert_eq!(offset, UploadState::ResumeAt(0));
+                        cancel.store(true, Ordering::Release);
+                        Ok(0)
+                    },
+                    |_, _, _| panic!("PATCH after cancellation"),
+                );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            drop(profile);
+            assert!(matches!(schedule(root)?, Some(Schedule::Cancelled { .. })));
+            let attempt = attempts_with_slot(root, server, slot);
+            assert_eq!(
+                attempt(9, u32::MAX.into()).unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            Ok(())
+        },
+    );
+    assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_patch_preserves_the_acknowledgment() -> io::Result<()> {
+    for chunk in [4, 9] {
+        let scratch = tempfile::tempdir()?;
+        let (root, _) = seed(scratch.path())?;
+        let reply = if chunk == 4 {
+            Reply::Headers("204 No Content\r\nUpload-Offset: 4")
+        } else {
+            Reply::Complete
+        };
+        let stored = journey(
+            &root,
+            [
+                ("POST", Reply::Headers(CREATED)),
+                ("HEAD", Reply::Offset),
+                ("PATCH", reply),
+            ],
+            move |root, server| {
+                let source = listing(2, b"old")?;
+                let slot = Location::mock(root, 7, REQUEST, server.length);
+                let mut sdk = client(server.transport());
+                let mut writer = client(server.transport());
+                let mut profile = Profile::open(root)?;
+                begin(&mut profile, &source, &mut sdk, &slot)?;
+                let session = slot.load().unwrap();
+                let cancel = AtomicBool::new(false);
+                let result = profile
+                    .upload_worker(std::time::SystemTime::now)
+                    .cancellable(&cancel)
+                    .step(
+                        &source,
+                        REQUEST,
+                        &session,
+                        chunk,
+                        |upload| {
+                            assert_eq!(
+                                Handle::current()
+                                    .block_on(sdk.upload_offset(upload))
+                                    .unwrap(),
+                                UploadState::ResumeAt(0)
+                            );
+                            Ok(0)
+                        },
+                        |upload, offset, bytes| {
+                            let reply = Handle::current()
+                                .block_on(writer.append(upload, offset, bytes))
+                                .unwrap();
+                            cancel.store(true, Ordering::Release);
+                            let receipt = match reply {
+                                Append::Continue(4) => None,
+                                Append::File(id, _) => Some(Completion::File(id.get())),
+                                _ => panic!("unexpected reply"),
+                            };
+                            Ok(Acknowledgment {
+                                offset: chunk,
+                                receipt,
+                            })
+                        },
+                    );
+                drop(profile);
+                if chunk == 4 {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                    assert_eq!(schedule(root)?, Some(Schedule::Cancelled { after: None }));
+                    check_pending(root, Phase::Bound, (4, 4))
+                } else {
+                    assert_eq!(result?, Phase::Confirmed(Completion::File(42)));
+                    check_pending(root, Phase::Confirmed(Completion::File(42)), (9, 9))
+                }
+            },
+        );
+        assert_eq!(stored, DATA[..usize::try_from(chunk).unwrap()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_head_and_patch_failures_share_one_persistent_budget() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::LostAfterPrefix {
+                    sent: 0..6,
+                    accepted: 3,
+                },
+            ),
+            ("HEAD", Reply::Headers("503 Unavailable")),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("503 Unavailable\r\nContent-Length: 0"),
+            ),
+            ("HEAD", Reply::Headers("503 Unavailable")),
+            ("HEAD", Reply::Headers("503 Unavailable")),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("204 No Content\r\nUpload-Offset: 5"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Complete),
+        ],
+        |root, server| {
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let run = worker_attempts(root, server, slot);
+            let attempt = |chunk, now| run(chunk, now, false);
+            let mut now = 100;
+            for (failures, seconds, kind) in [
+                (1, 1, ErrorKind::Transport),
+                (2, 2, ErrorKind::Api),
+                (3, 4, ErrorKind::Api),
+            ] {
+                failure(attempt(6, now), kind);
+                let saved = schedule(root)?;
+                let Some(Schedule::Waiting {
+                    failures: count,
+                    after,
+                }) = saved
+                else {
+                    panic!("missing deadline")
+                };
+                assert_eq!(count, failures);
+                let deadline = after.duration_since(UNIX_EPOCH).unwrap();
+                let delay = deadline - Duration::from_secs(now);
+                assert!((seconds * 1000..seconds * 1500).contains(&delay.as_millis()));
+                now = deadline.as_secs() + u64::from(deadline.subsec_nanos() != 0);
+                assert_eq!(
+                    attempt(6, now - 1).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(schedule(root)?, saved);
+            }
+            failure(attempt(6, now), ErrorKind::Api);
+            assert_eq!(schedule(root)?, Some(Schedule::Exhausted));
+            assert_eq!(
+                attempt(6, now + 3600).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            check_pending(root, Phase::Bound, (3, 9))?;
+            failure(run(6, now + 3601, true), ErrorKind::Api);
+            assert_eq!(schedule(root)?, Some(Schedule::Exhausted));
+            assert_eq!(run(2, now + 3602, true)?, Phase::Bound);
+            assert_eq!(schedule(root)?, Some(Schedule::Ready));
+            assert_eq!(
+                attempt(4, now + 3603)?,
+                Phase::Confirmed(Completion::File(42))
+            );
+            check_pending(root, Phase::Confirmed(Completion::File(42)), (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
+    Ok(())
+}
+
+#[test]
+fn cancelled_wait_keeps_claim_and_never_replays() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Lost),
+        ],
+        |root, server| {
+            let attempt = timed_attempts(root, server);
+            failure(attempt(4, 100), ErrorKind::Transport);
+            for _ in 0..2 {
+                Profile::open(root)?.cancel(
+                    7,
+                    REQUEST,
+                    || panic!("unexpected read"),
+                    |_| Ok(()),
+                )?;
+                assert!(matches!(
+                    schedule(root)?,
+                    Some(Schedule::Cancelled { after: Some(_) })
+                ));
+                assert_eq!(
+                    attempt(9, 1000).unwrap_err().kind(),
+                    io::ErrorKind::Interrupted
+                );
+            }
+            check_pending(root, Phase::Bound, (0, 4))?;
+            let error = Profile::open(root)?
+                .remote_update(&listing(2, b"old")?, 2, "files", 2, OTHER)
+                .unwrap_err();
+            assert!(error.to_string().contains(REQUEST));
+            Ok(())
+        },
+    );
+    assert_eq!(stored, DATA[..4]);
+    Ok(())
+}
+
+#[test]
+fn invalid_head_stops_automatic_retry_without_losing_bounds() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Lost),
+            (
+                "HEAD",
+                Reply::Headers("200 OK\r\nUpload-Length: 8\r\nUpload-Offset: 4"),
+            ),
+        ],
+        |root, server| {
+            let attempt = attempts(root, server);
+            failure(attempt(4), ErrorKind::Transport);
+            failure(attempt(9), ErrorKind::Contract);
+            assert_eq!(schedule(root)?, Some(Schedule::Inspect));
+            assert_eq!(attempt(9).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            check_pending(root, Phase::Bound, (0, 4))
+        },
+    );
+    assert_eq!(stored, DATA[..4]);
+    Ok(())
+}

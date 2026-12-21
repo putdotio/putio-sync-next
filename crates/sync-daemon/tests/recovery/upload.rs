@@ -41,6 +41,59 @@ fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Re
 }
 
 #[test]
+fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN OLD.ambiguous=1
+         BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;",
+    )
+    .unwrap();
+    let failure = case.call(op(SECOND, Step::Retry)).unwrap_err();
+    assert!(
+        failure.to_string().contains("fixture interruption"),
+        "{failure}"
+    );
+    assert!(
+        case.call(op(SECOND, Step::Inspect))?
+            .operation
+            .unwrap()
+            .retry
+            .is_none()
+    );
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    drop(db);
+    fs::write(case.root.join("clock-ms"), "100000")?;
+    case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Ambiguous);
+    drop(owner);
+    let owner = case.start()?;
+    let inspected = case.call(op(SECOND, Step::Inspect))?;
+    assert!(inspected.warning.unwrap().contains("retries cancelled"));
+    assert!(inspected.operation.unwrap().retry.is_none());
+    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    assert!(case.call(prepare(THIRD, 2)).is_err());
+    claim(&case, SECOND, Phase::Bound, (0, 3))?;
+    fs::write(case.root.join("clock-ms"), "900000")?;
+    assert_eq!(case.status(op(SECOND, Step::Retry))?, Outcome::Ambiguous);
+    claim(&case, SECOND, Phase::ReceiptUnknown, (3, 3))?;
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(
+        record.requests,
+        [VALIDATE, CREATE, OFFSET, APPEND, VALIDATE, VALIDATE, OFFSET]
+    );
+    assert_eq!(record.uploaded, b"new");
+    Ok(())
+}
+
+#[test]
 fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;
@@ -50,9 +103,12 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     fs::write(case.root.join("expire-completed-upload"), b"")?;
     assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    fs::write(case.root.join("clock-ms"), "100000")?;
     case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     let restarted = case.start()?;
+    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    fs::write(case.root.join("clock-ms"), "102000")?;
     let retry = case.call(op(SECOND, Step::Retry))?;
     assert_eq!(retry.operation.unwrap().outcome, Outcome::Ambiguous);
     let warning = retry.warning.unwrap();
@@ -103,10 +159,27 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     };
     let reserved = format!("File already reserved. Inspect request {winner} before retrying.");
     assert_eq!(refusal.to_string(), reserved);
+    fs::write(case.root.join("clock-ms"), "100000")?;
     case.crash(owner, "UploadReplyLost", op(winner, Step::Retry))?;
     claim(&case, winner, Phase::Bound, (0, 3))?;
 
     let restarted = case.start()?;
+    let retry = case
+        .call(op(winner, Step::Inspect))?
+        .operation
+        .unwrap()
+        .retry
+        .unwrap();
+    assert_eq!(retry.attempts, 1);
+    let ms = retry
+        .after
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!((101000..101500).contains(&ms));
+    fs::write(case.root.join("clock-ms"), (ms - 1).to_string())?;
+    assert!(case.call(op(winner, Step::Retry)).is_err());
+    fs::write(case.root.join("clock-ms"), ms.to_string())?;
     assert_eq!(case.status(op(winner, Step::Inspect))?, Outcome::Ambiguous);
     assert_eq!(case.status(prepare(winner, 2))?, Outcome::Ambiguous);
     let [competing, resumed] = race(&case, [prepare(loser, 2), op(winner, Step::Retry)]);

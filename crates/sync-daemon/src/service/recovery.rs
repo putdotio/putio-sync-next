@@ -125,7 +125,14 @@ pub(super) fn dispatch(
                 Step::Verify => advance(Goal::Verify)?,
                 Step::Commit => advance(Goal::Commit)?,
                 Step::Retry => advance(Goal::Retry)?,
-                Step::Cancel => profile.cancel(account, &request, read, observe)?,
+                Step::Cancel => {
+                    let op = profile.cancel(account, &request, read, observe)?;
+                    if op.upload_schedule().is_some() {
+                        let (op, warning) = profile.inspect_operation(account, &request)?;
+                        return Ok((Some(view(op)), warning.map(str::to_owned)));
+                    }
+                    op
+                }
                 Step::Rollback => profile.rollback(account, &request, observe)?,
             }
         }
@@ -135,15 +142,27 @@ pub(super) fn dispatch(
 }
 
 pub(super) fn view(op: sync_core::profile::Operation) -> Operation {
+    let upload = match op.upload_schedule() {
+        Some(sync_core::profile::upload::Schedule::Waiting { failures, after }) => {
+            Some(sync_client::Retry {
+                attempts: failures,
+                after,
+                message: "Wait before checking the upload offset again.".into(),
+            })
+        }
+        _ => None,
+    };
     Operation {
         local: op.local_path().to_string_lossy().into_owned(),
         request: op.id,
         pair: op.directory.pair,
         remote: op.mapping.id,
-        retry: op.retry.map(|retry| sync_client::Retry {
-            attempts: retry.attempts,
-            after: retry.after,
-            message: retry.message(),
+        retry: upload.or_else(|| {
+            op.retry.map(|retry| sync_client::Retry {
+                attempts: retry.attempts,
+                after: retry.after,
+                message: retry.message(),
+            })
         }),
         outcome: match op.outcome {
             State::Intent => Outcome::Intent,

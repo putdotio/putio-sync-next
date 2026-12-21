@@ -77,7 +77,8 @@ pub(super) fn resume(
     length: u64,
 ) -> io::Result<()> {
     let client = client(root)?;
-    profile.resume_upload(
+    let now = sync_testkit::clock(root)?;
+    profile.upload_worker(|| now).after_inspection().step(
         &super::source(root)?,
         request,
         &session(length)?,
