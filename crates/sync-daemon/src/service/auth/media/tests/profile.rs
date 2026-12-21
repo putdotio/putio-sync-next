@@ -1,0 +1,310 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use sync_core::folders::{Catalog, Entry};
+use sync_core::planner::Action;
+use sync_core::profile::{Boundary, Goal, Operation, Outcome, Profile, Source};
+
+const REQUEST: &str = "0123456789abcdef0123456789abcdef";
+const DATA: &[u8] = b"abcdefgh";
+const NAME: &str = "fixture.bin";
+
+struct Pair {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    target: PathBuf,
+    catalog: Catalog,
+}
+
+impl Pair {
+    fn prepare() -> io::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("profile");
+        let local = base.join("Films");
+        fs::create_dir(&root)?;
+        fs::create_dir(&local)?;
+        let config = "download_limit_kib = 100\n";
+        fs::write(root.join("config.toml"), config)?;
+        let mut catalog = Catalog::new(
+            7,
+            [Entry {
+                id: FILE,
+                parent: FileId::ROOT,
+                name: NAME.into(),
+                directory: false,
+            }],
+        )?
+        .with_complete_trees(&[FileId::ROOT])?;
+        catalog.verify_bytes(FILE.get(), DATA)?;
+        let pair = Self {
+            _temp: temp,
+            root,
+            target: local.join(NAME),
+            catalog,
+        };
+        let mut profile = pair.open()?;
+        let config = format!(
+            "{config}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+        );
+        let token = profile.preview(&pair.catalog, 1, config)?.token.clone();
+        profile.apply(&pair.catalog, &token, |_| Ok(()))?;
+        let plan = profile.plan(&pair.catalog, "films")?;
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].action, Action::Download);
+        let op = profile.prepare_local(
+            &pair.read()?,
+            profile.current()?.0,
+            "films",
+            FILE.get(),
+            REQUEST,
+            |_| Ok(()),
+        )?;
+        assert_eq!(op.outcome, Outcome::Intent);
+        Ok(pair)
+    }
+
+    fn open(&self) -> io::Result<Profile> {
+        Profile::open(&self.root)
+    }
+
+    fn read(&self) -> io::Result<Source> {
+        Source::new(self.catalog.clone(), Default::default())
+    }
+
+    fn advance(&self, goal: Goal) -> io::Result<Outcome> {
+        Ok(self
+            .open()?
+            .advance(
+                7,
+                REQUEST,
+                goal,
+                SystemTime::now(),
+                || self.read(),
+                |_| Ok(()),
+            )?
+            .outcome)
+    }
+
+    fn outcome(&self) -> io::Result<Outcome> {
+        Ok(self.open()?.operation(7, REQUEST)?.outcome)
+    }
+
+    fn stage(
+        &self,
+        script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
+        file: Value,
+    ) -> io::Result<Outcome> {
+        serve(script, |runtime, media, account| {
+            let mut api = api([file.clone(), file.clone(), file]);
+            let source = runtime.block_on(source(DATA, &mut api));
+            let op = self.open()?.stage_with(
+                account.user_id,
+                REQUEST,
+                SystemTime::now(),
+                || self.read(),
+                |op, offset, stage| {
+                    source.check_operation(op)?;
+                    runtime.block_on(media.download(account, &mut api, &source, offset, stage))
+                },
+                |_| Ok(()),
+            )?;
+            Ok(op.outcome)
+        })
+    }
+
+    fn entry(&self, identity: u64) -> io::Result<fs::DirEntry> {
+        for entry in self.root.read_dir()? {
+            let entry = entry?;
+            if entry.metadata()?.ino() == identity {
+                return Ok(entry);
+            }
+        }
+        Err(ErrorKind::NotFound.into())
+    }
+
+    fn interrupt(&self) -> io::Result<fs::DirEntry> {
+        let response = reply(
+            206,
+            "Content-Range: bytes 0-7/8\r\nContent-Length: 8",
+            "abc",
+        );
+        let error = self
+            .stage([(Some(0), response)], metadata(DATA))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        let Outcome::Allocated(file) = self.outcome()? else {
+            panic!("lost allocation after disconnect");
+        };
+        let entry = self.entry(file.identity)?;
+        assert_eq!(fs::read(entry.path())?, b"abc");
+        assert!(!self.target.try_exists()?);
+        Ok(entry)
+    }
+}
+
+impl FixtureSource<'_> {
+    fn check_operation(&self, op: &Operation) -> io::Result<()> {
+        let expected = op.receipt().ok_or_else(invalid)?.content;
+        if self.file.id.get() != op.mapping.id
+            || self.file.parent != Some(FileId::new(op.directory.parent))
+            || self.file.name != op.mapping.remote
+            || self.file.size != expected.size
+            || <[u8; 32]>::from(Sha256::digest(self.bytes)) != expected.sha256
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn full(bytes: &[u8]) -> [(Option<u64>, Vec<u8>); 1] {
+    [(
+        Some(0),
+        reply(
+            206,
+            "Content-Range: bytes 0-7/8\r\nContent-Length: 8",
+            bytes,
+        ),
+    )]
+}
+
+#[test]
+fn resumes_allocated_media_then_verifies_and_explicitly_commits() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    assert!(pair.advance(Goal::Stage).is_err());
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    let prefix = pair.interrupt()?;
+    assert!(pair.advance(Goal::Verify).is_err());
+    assert!(pair.advance(Goal::Commit).is_err());
+    let suffix = reply(
+        206,
+        "Content-Range: bytes 3-7/8\r\nContent-Length: 5",
+        "defgh",
+    );
+    let Outcome::Staged(file) = pair.stage([(Some(3), suffix)], metadata(DATA))? else {
+        panic!("expected completed stage");
+    };
+    assert_eq!(file.identity, prefix.metadata()?.ino());
+    assert_eq!(fs::read(prefix.path())?, DATA);
+    assert!(!pair.target.try_exists()?);
+    assert!(pair.advance(Goal::Commit).is_err());
+    assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
+    assert!(!pair.target.try_exists()?);
+    assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
+    assert_eq!(pair.outcome()?, Outcome::Committed(file));
+    assert!(!prefix.path().try_exists()?);
+    assert_eq!(pair.target.metadata()?.ino(), file.identity);
+    assert_eq!(fs::read(&pair.target)?, DATA);
+    assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_prefix_and_wrong_source_before_requesting_media() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let prefix = pair.interrupt()?;
+    let mut wrong = metadata(DATA);
+    wrong["name"] = json!("other.bin");
+    assert_eq!(
+        pair.stage([], wrong).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(prefix.path())?, b"abc");
+    fs::write(prefix.path(), b"abx")?;
+    assert_eq!(
+        pair.stage([], metadata(DATA)).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(prefix.path())?, b"abx");
+    assert!(matches!(pair.outcome()?, Outcome::Allocated(_)));
+    assert!(pair.advance(Goal::Commit).is_err());
+    assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let corrupt = b"abcdefgX";
+    let error = pair.stage(full(corrupt), metadata(DATA)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    let Outcome::Allocated(file) = pair.outcome()? else {
+        panic!("unverified response advanced the journal");
+    };
+    assert_eq!(fs::read(pair.entry(file.identity)?.path())?, corrupt);
+    assert!(pair.advance(Goal::Stage).is_err());
+    assert!(pair.advance(Goal::Verify).is_err());
+    assert!(pair.advance(Goal::Commit).is_err());
+    assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn bounded_append_failure_keeps_the_partial_even_with_a_complete_replica() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let prefix = pair.interrupt()?;
+    let error = pair
+        .open()?
+        .stage_with(
+            7,
+            REQUEST,
+            SystemTime::now(),
+            || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
+            |_, offset, stage| {
+                assert_eq!(offset, 3);
+                stage.rewind()?;
+                stage.write_all(b"d")?;
+                stage.write_all(b"efghX")
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(fs::read(prefix.path())?, b"abcd");
+    assert!(matches!(pair.outcome()?, Outcome::Allocated(_)));
+    assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn commit_refuses_a_substituted_stage_or_late_occupant() -> io::Result<()> {
+    for substitute in [true, false] {
+        let pair = Pair::prepare()?;
+        let Outcome::Staged(file) = pair.stage(full(DATA), metadata(DATA))? else {
+            panic!("expected completed stage");
+        };
+        assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
+        let stage = pair.entry(file.identity)?.path();
+        if substitute {
+            fs::rename(&stage, pair.root.join("original"))?;
+            fs::write(&stage, DATA)?;
+            assert!(pair.advance(Goal::Commit).is_err());
+            assert_eq!(pair.outcome()?, Outcome::Verified(file));
+            assert!(!pair.target.try_exists()?);
+        } else {
+            let error = pair
+                .open()?
+                .advance(
+                    7,
+                    REQUEST,
+                    Goal::Commit,
+                    SystemTime::now(),
+                    || pair.read(),
+                    |phase| {
+                        if phase == Boundary::BeforeInstall {
+                            fs::write(&pair.target, b"local")?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&pair.target)?, b"local");
+            assert_eq!(pair.outcome()?, Outcome::Ambiguous(file));
+        }
+        assert_eq!(fs::read(stage)?, DATA);
+    }
+    Ok(())
+}
