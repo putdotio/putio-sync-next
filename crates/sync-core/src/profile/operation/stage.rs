@@ -4,10 +4,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub(super) type Stream<'a> = dyn FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()> + 'a;
 
-#[derive(Debug)]
 struct WriteAndSync {
     write: io::Error,
     sync: io::Error,
+}
+
+impl std::fmt::Debug for WriteAndSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl std::fmt::Display for WriteAndSync {
@@ -89,4 +94,5 @@ fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
     assert_eq!(cause.raw_os_error(), full().raw_os_error());
     assert!(error.to_string().contains("Could not sync"));
     assert!(!error.to_string().contains("private path"));
+    assert!(!format!("{error:?}").contains("private path"));
 }
