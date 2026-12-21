@@ -10,7 +10,10 @@ struct Daemon(Child);
 
 impl Daemon {
     fn wait_for_ipc(&mut self, path: &Path) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.wait_until(path, Instant::now() + Duration::from_secs(10))
+    }
+
+    fn wait_until(&mut self, path: &Path, deadline: Instant) -> io::Result<()> {
         loop {
             match sync_client::call(path, sync_client::Command::Snapshot) {
                 Ok(_) => return Ok(()),
@@ -18,9 +21,19 @@ impl Daemon {
                     if matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) && Instant::now() < deadline
-                        && self.0.try_wait()?.is_none() =>
+                    ) =>
                 {
+                    if let Some(status) = self.0.try_wait()? {
+                        return Err(io::Error::other(format!(
+                            "Owner exited before IPC: {status}"
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("Owner still running at IPC deadline: {:?}", error.kind()),
+                        ));
+                    }
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => return Err(error),
@@ -101,8 +114,14 @@ fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon>
 }
 
 fn spawn_at(path: &Path, api: &Server, input: &[u8], seconds: u64) -> io::Result<Daemon> {
+    let mut child = awaiting_input(path, api, seconds)?;
+    child.0.stdin.take().unwrap().write_all(input)?;
+    Ok(child)
+}
+
+fn awaiting_input(path: &Path, api: &Server, seconds: u64) -> io::Result<Daemon> {
     fs::write(path.join("../ca.der"), &api.certificate)?;
-    let mut child = Daemon(
+    Ok(Daemon(
         isolated(&std::env::current_exe()?, path)
             .args(["--exact", "service::auth::tests::terminal::isolated_owner"])
             .env("SYNC_TEST_TLS_SOCKET", api.addr.to_string())
@@ -112,9 +131,7 @@ fn spawn_at(path: &Path, api: &Server, input: &[u8], seconds: u64) -> io::Result
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?,
-    );
-    child.0.stdin.take().unwrap().write_all(input)?;
-    Ok(child)
+    ))
 }
 
 #[test]
@@ -445,13 +462,21 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
     let dir = tempfile::tempdir()?;
     let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
     let api = Server::new([]);
-    let mut bad = spawn_headless(&path, &api, b"two\nlines")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while bad.0.try_wait()?.is_none() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!bad.0.wait()?.success());
+    let mut bad = awaiting_input(&path, &api, 1_900_000_000)?;
+    let timeout = bad.wait_until(&path, Instant::now()).unwrap_err();
+    assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        timeout.to_string(),
+        "Owner still running at IPC deadline: NotFound"
+    );
+    bad.0.stdin.take().unwrap().write_all(b"two\nlines")?;
+    let error = bad.wait_for_ipc(&path).unwrap_err();
+    let status = bad.0.try_wait()?.expect("owner must have exited");
+    assert!(!status.success());
+    assert_eq!(
+        error.to_string(),
+        format!("Owner exited before IPC: {status}")
+    );
     assert!(!path.join(sync_client::SOCKET).exists());
     api.done();
     for response in [
