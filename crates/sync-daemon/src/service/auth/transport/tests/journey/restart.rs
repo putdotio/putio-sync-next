@@ -18,10 +18,10 @@ pub(in crate::service::auth) fn slot(profile: &Path) -> Location {
 
 pub(in crate::service::auth) fn interrupt(
     base: &Path,
-    open: fn(&Path) -> Location,
+    mock: Option<fn(&Path) -> Location>,
 ) -> io::Result<()> {
     let (root, _) = seed(base)?;
-    let location = open(&root);
+    let location = mock.unwrap_or(slot)(&root);
     assert!(matches!(location.load(), Err(Failure::Missing)));
     let stored = journey(
         &root,
@@ -42,7 +42,7 @@ pub(in crate::service::auth) fn interrupt(
             ),
         ],
         move |root, server| {
-            let runtime = Handle::current();
+            let runtime = owner_runtime()?;
             let mut profile = Profile::open(root)?;
             let transport = server.transport();
             transport.attach(profile.deadlines())?;
@@ -63,15 +63,19 @@ pub(in crate::service::auth) fn interrupt(
             );
             assert!(profile.operation(7, REQUEST).is_err());
             owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
-            let command = owner.prepare_with(
-                &mut profile,
-                prepare_upload(),
-                &runtime,
-                |path, account, request, length| {
-                    assert_eq!((path, account, request, length), (root, 7, REQUEST, 9));
-                    Ok(&location)
-                },
-            )?;
+            let command = if mock.is_some() {
+                owner.prepare_with(
+                    &mut profile,
+                    prepare_upload(),
+                    &runtime,
+                    |path, account, request, length| {
+                        assert_eq!((path, account, request, length), (root, 7, REQUEST, 9));
+                        Ok(&location)
+                    },
+                )?
+            } else {
+                owner.prepare_upload(&mut profile, prepare_upload(), &runtime)?
+            };
             assert!(matches!(command, sync_client::Command::Snapshot));
             let snapshot = runtime.block_on(owner.dispatch(&mut profile, root, command))?;
             assert_eq!(snapshot.account, Some(7));
@@ -197,7 +201,7 @@ fn owner_refuses_creation_after_listing_failure_or_without_isolation() -> io::Re
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
     let stored = journey(&root, [], |root, server| {
-        let runtime = Handle::current();
+        let runtime = owner_runtime()?;
         let mut profile = Profile::open(root)?;
         let before = profile.runtime()?;
         for (isolated, paused) in [(false, false), (true, true)] {
@@ -238,9 +242,10 @@ fn owner_refuses_creation_after_listing_failure_or_without_isolation() -> io::Re
 #[test]
 fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
-    interrupt(scratch.path(), |profile| {
-        Location::mock(profile, 7, REQUEST, 9)
-    })?;
+    interrupt(
+        scratch.path(),
+        Some(|profile| Location::mock(profile, 7, REQUEST, 9)),
+    )?;
     let mut profile = Profile::open(&scratch.path().join("profile"))?;
     let transport = Https::new()?;
     transport.set_time(102);
@@ -271,7 +276,7 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
     ] {
         let scratch = tempfile::tempdir()?;
         let base = scratch.path();
-        interrupt(base, |profile| Location::mock(profile, 7, REQUEST, 9))?;
+        interrupt(base, Some(|profile| Location::mock(profile, 7, REQUEST, 9)))?;
         let root = base.join("profile");
         let profile = root.clone();
         let lost = expected == Phase::ReceiptUnknown;
@@ -350,7 +355,7 @@ fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<(
 
     let scratch = tempfile::tempdir()?;
     let mock = |root: &Path| Location::mock(root, 7, REQUEST, 9);
-    interrupt(scratch.path(), mock)?;
+    interrupt(scratch.path(), Some(mock))?;
     let root = scratch.path().join("profile");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     let prefix = fs::read(scratch.path().join("server-prefix"))?;
@@ -441,7 +446,7 @@ fn fresh_server_requires_head_at_an_interior_offset() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let base = scratch.path();
     let mock = |profile: &Path| Location::mock(profile, 7, REQUEST, 9);
-    interrupt(base, mock)?;
+    interrupt(base, Some(mock))?;
     let location = mock(&base.join("profile"));
     location
         .save(&Upload::restore(LOCATION, 9).unwrap())
