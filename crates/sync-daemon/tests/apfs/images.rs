@@ -102,26 +102,38 @@ fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
         "/usr/bin/plutil",
         &["-extract", key, "xml1", "-expect", "array", "-o", "-", "-"],
         plist,
-    )?;
+    )
+    .inspect_err(|e| eprintln!("APFS entities=extract error={:?}", e.kind()))?;
     let json = native(
         root,
         "/usr/bin/plutil",
         &["-convert", "json", "-o", "-", "-"],
         &array,
-    )?;
-    devices(&serde_json::from_slice(&json)?)
+    )
+    .inspect_err(|e| eprintln!("APFS entities=convert error={:?}", e.kind()))?;
+    let entries = serde_json::from_slice(&json)
+        .inspect_err(|e| eprintln!("APFS entities=json error={:?}", e.classify()))?;
+    devices(&entries).inspect_err(|e| eprintln!("APFS entities=devices reason={e}"))
 }
 
 fn devices(entities: &Value) -> io::Result<Vec<String>> {
-    let invalid = || io::Error::other("Invalid image devices");
-    let entries = entities.as_array().ok_or_else(invalid)?;
+    let entries = entities
+        .as_array()
+        .ok_or_else(|| io::Error::other("not-array"))?;
+    if entries.is_empty() {
+        return Err(io::Error::other("empty-array"));
+    }
     let devices = entries
         .iter()
-        .map(|item| {
-            item["dev-entry"]
+        .enumerate()
+        .map(|(index, item)| {
+            let entry = item
+                .get("dev-entry")
+                .ok_or_else(|| io::Error::other(format!("missing-entry index={index}")))?;
+            entry
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(invalid)
+                .ok_or_else(|| io::Error::other(format!("non-string-entry index={index}")))
         })
         .collect::<io::Result<Vec<_>>>()?;
     if !devices
@@ -129,7 +141,7 @@ fn devices(entities: &Value) -> io::Result<Vec<String>> {
         .and_then(|s| s.strip_prefix("/dev/disk"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err(invalid());
+        return Err(io::Error::other("first-device-not-whole"));
     }
     Ok(devices)
 }
@@ -359,8 +371,26 @@ fn native_inventory_requires_whole_devices() -> io::Result<()> {
     ] {
         assert!(devices(&serde_json::json!([{"dev-entry": bad}])).is_err());
     }
-    for bad in ["null", "[]", "[{}]", "[{\"dev-entry\":5}]"] {
-        assert!(devices(&serde_json::from_str(bad)?).is_err());
+    for (bad, reason) in [
+        ("null", "not-array"),
+        ("[]", "empty-array"),
+        ("[{}]", "missing-entry index=0"),
+        (r#"[{"dev-entry":5}]"#, "non-string-entry index=0"),
+        (
+            r#"[{"dev-entry":"/dev/disk5"},{"name":"private"}]"#,
+            "missing-entry index=1",
+        ),
+        (
+            r#"[{"dev-entry":"/dev/disk5s1"},{"dev-entry":"/dev/disk5"}]"#,
+            "first-device-not-whole",
+        ),
+    ] {
+        assert_eq!(
+            devices(&serde_json::from_str(bad)?)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
     }
     Ok(())
 }
