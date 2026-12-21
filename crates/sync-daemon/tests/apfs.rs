@@ -10,6 +10,8 @@ use sync_testkit::api::{Fixture, VALIDATE};
 
 #[path = "apfs/busy.rs"]
 mod busy;
+#[path = "apfs/download.rs"]
+mod download;
 #[path = "apfs/driver.rs"]
 mod driver;
 #[path = "apfs/events.rs"]
@@ -203,7 +205,8 @@ fn manifest() -> io::Result<BTreeMap<PathBuf, Entry>> {
     tree(FILMS)
 }
 
-fn tree(root: &str) -> io::Result<BTreeMap<PathBuf, Entry>> {
+fn tree(root: impl AsRef<Path>) -> io::Result<BTreeMap<PathBuf, Entry>> {
+    let root = root.as_ref();
     let device = fs::metadata(root)?.dev();
     let mut paths = vec![PathBuf::from(root)];
     let mut entries = BTreeMap::new();
@@ -546,5 +549,5 @@ fn scenario(case: &str) -> io::Result<()> {
     reverify_legacy_pairs(profile)?;
     assert_eq!(fixture.finish()?.requests, [VALIDATE; 6]);
     eprintln!("APFS recovery=complete loopback_validations=6");
-    Ok(())
+    download::run(profile, &original, &other)
 }
