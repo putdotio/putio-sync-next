@@ -308,6 +308,50 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
 }
 
 #[test]
+fn deadline_during_storage_lookup_leaves_no_upload_claim() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [("POST", Reply::Headers(CREATED))],
+        |root, server| {
+            let mut profile = Profile::open(root)?;
+            let before = profile.runtime()?;
+            let limits = profile.deadlines();
+            let transport = server.transport();
+            transport.attach(profile.deadlines())?;
+            transport.set_time(100);
+            let mut auth = authenticated(transport.clone());
+            let source = listing(2, b"old")?;
+            let slot = Location::mock(root, 7, REQUEST, 9);
+            let error = auth
+                .begin_upload(
+                    &mut profile,
+                    &source.catalog,
+                    &prepare_upload(),
+                    &owner_runtime()?,
+                    |_, _, _, _| {
+                        limits.record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                        Ok(&slot)
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(profile.runtime()?, before);
+            assert!(profile.operation(7, REQUEST).is_err());
+            assert!(matches!(slot.load(), Err(Failure::Missing)));
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(error.to_string().contains("Unix time 120"));
+            transport.set_time(120);
+            begin(&mut profile, &source, &mut auth, &slot)?;
+            assert!(slot.load().unwrap().location() == LOCATION);
+            Ok(())
+        },
+    );
+    assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
 fn edit_while_opening_private_storage_blocks_creation() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, local) = seed(scratch.path())?;

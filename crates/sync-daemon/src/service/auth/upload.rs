@@ -51,6 +51,7 @@ impl super::Auth {
                     ));
                 }
             }
+            self.ready()?;
             Ok(move |target: sync_core::profile::upload::Creation<'_>| {
                 let session = runtime
                     .block_on(
