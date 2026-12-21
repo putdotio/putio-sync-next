@@ -1,6 +1,7 @@
 use super::super::journal::scope;
 use super::{
-    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Source, stale,
+    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
+    Stage, Stream, stale,
 };
 use crate::folders::{Bindings, Catalog, Mode, PlanItem, Settings, descendant, nonce};
 use crate::planner::{Action, Receipt, Side};
@@ -104,6 +105,44 @@ impl Profile {
         pair: &str,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Option<Operation>> {
+        self.rescan(
+            Rescan {
+                account,
+                revision,
+                pair,
+                now,
+            },
+            read,
+            None,
+            observe,
+        )
+    }
+
+    /// Stream eligible downloads from a verified synthetic catalog. The writer
+    /// must verify the existing prefix before requesting a suffix. The reader
+    /// must be local because it also runs inside the journal transaction.
+    pub fn rescan_with(
+        &mut self,
+        request: Rescan<'_>,
+        read: impl Fn() -> io::Result<Source>,
+        mut write: impl FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Option<Operation>> {
+        self.rescan(request, read, Some(&mut write), observe)
+    }
+
+    fn rescan(
+        &mut self,
+        Rescan {
+            account,
+            revision,
+            pair,
+            now,
+        }: Rescan<'_>,
+        read: impl Fn() -> io::Result<Source>,
+        mut write: Option<&mut Stream<'_>>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<Operation>> {
         self.running()?;
@@ -184,9 +223,16 @@ impl Profile {
                 }
                 _ => continue,
             };
-            for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-                last = Some(self.advance(account, &request, goal, now, &read, &mut observe)?);
-            }
+            self.advance_local(
+                self.operation(account, &request)?,
+                Goal::Stage,
+                now,
+                &read,
+                &mut observe,
+                write.as_deref_mut(),
+            )?;
+            self.advance(account, &request, Goal::Verify, now, &read, &mut observe)?;
+            last = Some(self.advance(account, &request, Goal::Commit, now, &read, &mut observe)?);
         }
         Ok(last)
     }

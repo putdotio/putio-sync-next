@@ -1,6 +1,7 @@
 mod exclusions;
 mod independent;
 mod locked;
+mod rescan;
 mod sizes;
 mod space;
 
@@ -55,6 +56,13 @@ impl Pair {
     }
 
     fn prepare_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let pair = Self::unprepared(bytes)?;
+        assert_eq!(pair.open()?.plan(&pair.catalog, "films")?.len(), 1);
+        pair.begin("films", FILE, REQUEST)?;
+        Ok(pair)
+    }
+
+    fn unprepared(bytes: &[u8]) -> io::Result<Self> {
         let mut catalog = Catalog::new(
             7,
             [Entry {
@@ -66,10 +74,7 @@ impl Pair {
         )?
         .with_complete_trees(&[FileId::ROOT])?;
         catalog.verify_bytes(FILE.get(), bytes)?;
-        let pair = Self::configured(catalog, &[("films", FileId::ROOT)])?;
-        assert_eq!(pair.open()?.plan(&pair.catalog, "films")?.len(), 1);
-        pair.begin("films", FILE, REQUEST)?;
-        Ok(pair)
+        Self::configured(catalog, &[("films", FileId::ROOT)])
     }
 
     fn begin(&self, pair: &str, id: FileId, request: &str) -> io::Result<()> {
