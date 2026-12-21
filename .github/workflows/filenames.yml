@@ -9,6 +9,9 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - crates/sync-client/**
+      - crates/putio-sync/Cargo.toml
+      - crates/putio-sync/examples/fixture-client.rs
+      - crates/putio-sync/src/settings.rs
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/main.rs
       - crates/sync-daemon/src/shared.rs
@@ -47,7 +50,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
           cargo test --frozen -p sync-client --features fixture-pipe --lib
-          cargo test --frozen -p sync-daemon --features fixture --bin sync-daemon --test named_pipe
+          $client = @(cargo build --frozen -p putio-sync --example fixture-client --message-format=json-render-diagnostics |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.target.name -eq 'fixture-client' -and $_.executable })
+          if ($client.Count -ne 1) { throw 'Expected one Windows fixture client' }
+          $env:SYNC_FIXTURE_CLIENT = $client[0].executable
+          cargo test --frozen -p sync-daemon --features fixture --bin sync-daemon --test named_pipe -- --include-ignored
       - name: Build offline and run the filename corpus, rename control and blocked runner on NTFS
         env:
           CARGO_NET_OFFLINE: 'true'

@@ -46,17 +46,64 @@ impl Owner {
         Ok(Self { fixture, ready: rx })
     }
 
-    fn call(&self, request: Request) -> io::Result<Snapshot> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+    fn ready(&self) -> io::Result<u32> {
         let ready = self
             .ready
             .recv_timeout(Duration::from_secs(10))
             .map_err(io::Error::other)??;
         assert_eq!(ready, "ready");
-        runtime.block_on(pipe::call(u128::from(self.fixture.0.id()), request))
+        Ok(self.fixture.0.id())
     }
+
+    fn call(&self, request: Request) -> io::Result<Snapshot> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(pipe::call(u128::from(self.ready()?), request))
+    }
+}
+
+#[test]
+#[ignore = "requires the built Windows fixture-client example"]
+fn separate_clients_observe_the_saved_limit() -> io::Result<()> {
+    let client = std::env::var_os("SYNC_FIXTURE_CLIENT").ok_or(io::ErrorKind::NotFound)?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    std::fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    std::fs::write(root.join("shared-state.fixture"), "sync-shared-state-v1")?;
+    let launch = || Owner::spawn(daemon("--fixture-shared").current_dir(root));
+    let invoke = |owner: &Owner, args: &[&str]| {
+        Command::new(&client)
+            .env_clear()
+            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+            .current_dir(root)
+            .arg(owner.ready()?.to_string())
+            .args(args)
+            .output()
+    };
+    let expect = |owner: &Owner, args: &[&str], expected: &str| -> io::Result<()> {
+        let output = invoke(owner, args)?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        assert!(output.stderr.is_empty());
+        Ok(())
+    };
+    let owner = launch()?;
+    expect(
+        &owner,
+        &["status"],
+        "Revision 1 | Download limit: 100 KiB/s",
+    )?;
+    let saved = "Revision 2 | Download limit: 250 KiB/s";
+    expect(&owner, &["set-limit", "250", "1"], saved)?;
+    expect(&owner, &["status"], saved)?;
+    let stale = invoke(&owner, &["set-limit", "333", "1"])?;
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains(sync_core::limit::STALE));
+    drop(owner);
+    expect(&launch()?, &["status"], saved)?;
+    scratch.close()
 }
 
 fn call(request: Request) -> io::Result<Snapshot> {
