@@ -108,6 +108,125 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
 }
 
 #[test]
+fn stop_and_cancel_disarm_waiting_downloads() -> io::Result<()> {
+    use sync_testkit::api::RangeLimit;
+    for cancel in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+            fs::write(case.root.join(marker), b"")?;
+        }
+        let clock = case.root.join("clock-ms");
+        fs::write(&clock, "159900")?;
+        case._fixture
+            .limit_next_range(RangeLimit::Last { reset: 160 });
+        assert!(
+            case.call(rescan(2))
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted range")
+        );
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        fs::remove_file(case.root.join("interrupt-range"))?;
+        let control = if cancel {
+            op(&request, Step::Cancel)
+        } else {
+            Command::Stop
+        };
+        let saved = case.call(control)?;
+        assert_eq!(saved.stopped, !cancel);
+        let next = case.root.join("next-clock");
+        fs::write(&next, "160000")?;
+        fs::rename(next, clock)?;
+        for _ in 0..2 {
+            let snapshot = case.call(Command::Snapshot)?;
+            assert_eq!(snapshot.cursor, saved.cursor);
+            assert_eq!(
+                snapshot.operation.unwrap().outcome,
+                if cancel {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Allocated
+                }
+            );
+        }
+        drop(owner);
+        let owner = case.start()?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, saved.cursor);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(
+            fs::read(case.root.join(format!("{request}.stage")))?,
+            &bytes[..3]
+        );
+        drop(owner);
+        let record = case._fixture.finish()?;
+        assert_eq!(record.range_starts, [0]);
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_download_wakes_at_the_saved_deadline_without_ipc() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+    use sync_testkit::api::RangeLimit;
+    for media in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+            fs::write(case.root.join(marker), b"")?;
+        }
+        let clock = case.root.join("clock-ms");
+        fs::write(&clock, "100000")?;
+        case._fixture
+            .limit_next_range(RangeLimit::Last { reset: 160 });
+        assert!(
+            case.call(rescan(2))
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted range")
+        );
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        let stage = case.root.join(format!("{request}.stage"));
+        let inode = stage.metadata()?.ino();
+        drop(owner);
+        fs::remove_file(case.root.join("interrupt-range"))?;
+        let due = if media {
+            Profile::open(&case.root)?
+                .deadlines()
+                .record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+            200000
+        } else {
+            160000
+        };
+        fs::write(&clock, (due - 100).to_string())?;
+        let owner = case.start()?;
+        let target = case.local.join(MOVIE);
+        assert!(!target.try_exists()?);
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        let next = case.root.join("next-clock");
+        fs::write(&next, due.to_string())?;
+        fs::rename(next, clock)?;
+        wait(|| target.try_exists())?;
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Committed
+        );
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(target)?, bytes);
+        drop(owner);
+        let record = case._fixture.finish()?;
+        assert_eq!(record.range_starts, [0, 3]);
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
     range_limit(false)?;
     range_limit(true)
@@ -168,10 +287,13 @@ fn range_limit(last_allowed: bool) -> io::Result<()> {
     assert_eq!(case.call(Command::Snapshot)?.cursor, started.cursor);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
     assert!(!case.local.join(MOVIE).try_exists()?);
-    fs::write(&clock, "160000")?;
     assert_eq!(case.call(Command::Start)?.cursor, started.cursor);
     assert_eq!(case.call(Command::Snapshot)?.cursor, started.cursor);
-    let operation = case.call(rescan(2))?.operation.unwrap();
+    let next = case.root.join("next-clock");
+    fs::write(&next, "160000")?;
+    fs::rename(next, clock)?;
+    wait(|| case.local.join(MOVIE).try_exists())?;
+    let operation = case.call(Command::Snapshot)?.operation.unwrap();
     assert_eq!(operation.request, request);
     assert_eq!(operation.outcome, Outcome::Committed);
     let target = case.local.join(MOVIE);

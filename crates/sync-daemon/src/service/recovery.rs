@@ -1,5 +1,6 @@
 use std::io;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 use sync_client::{Command, Operation, Outcome, Step};
 use sync_core::folders::{Catalog, Entry, FileId};
 use sync_core::profile::{Boundary, Goal, Outcome as State, Profile, Source};
@@ -161,21 +162,58 @@ fn range_source(root: &Path, expected: &RangeFiles) -> io::Result<Source> {
     Source::new(current, Default::default())
 }
 
-pub(super) fn resume_downloads(profile: &mut Profile, root: &Path, account: u64) -> io::Result<()> {
-    if !root.join("resume-downloads").try_exists()? || !root.join("range-download").try_exists()? {
-        return Ok(());
-    }
-    let mut result = Ok(());
-    for request in profile.interrupted_streams(account)? {
-        if let Err(error) = resume_stream(profile, root, account, &request) {
-            if result.is_ok() {
-                result = Err(error);
-            } else {
-                eprintln!("Cannot resume another fixture download: {}", error.kind());
+#[derive(Default)]
+pub(super) enum DownloadWakeups {
+    #[default]
+    Resume,
+    Waiting(SystemTime),
+    Idle,
+}
+
+impl DownloadWakeups {
+    pub(super) fn next(
+        &mut self,
+        profile: &mut Profile,
+        root: &Path,
+        account: u64,
+    ) -> io::Result<Option<Duration>> {
+        if !root.join("resume-downloads").try_exists()?
+            || !root.join("range-download").try_exists()?
+        {
+            *self = Self::Idle;
+            return Ok(None);
+        }
+        let pending = profile.interrupted_streams(account)?;
+        if pending.is_empty() {
+            *self = Self::Idle;
+            return Ok(None);
+        }
+        let now = sync_testkit::clock(root)?;
+        if matches!(self, Self::Resume) || matches!(self, Self::Waiting(at) if *at <= now) {
+            *self = Self::Idle;
+            for request in pending {
+                if let Err(error) = resume_stream(profile, root, account, &request) {
+                    eprintln!("Cannot resume fixture download: {}", error.kind());
+                }
+            }
+            if profile.interrupted_streams(account)?.is_empty() {
+                return Ok(None);
             }
         }
+        let limits = profile.deadlines();
+        let next = limits
+            .api()?
+            .filter(|at| *at > now)
+            .or(limits.media()?.filter(|at| *at > now));
+        *self = next.map_or(Self::Idle, Self::Waiting);
+        let Some(at) = next else {
+            return Ok(None);
+        };
+        let remaining = at
+            .duration_since(sync_testkit::clock(root)?)
+            .unwrap_or_default();
+        Ok(Some(remaining.max(Duration::from_millis(10))))
     }
-    result
 }
 
 fn resume_stream(
