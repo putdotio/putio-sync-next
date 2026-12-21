@@ -67,6 +67,32 @@ fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
 }
 
 #[test]
+fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    drop(owner);
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    let before = profile.runtime()?;
+    let deadline = std::time::SystemTime::now() + Duration::from_secs(600);
+    let limits = profile.deadlines();
+    let result = profile.begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
+        limits.record_api(deadline)?;
+        Ok(|_: sync_core::profile::upload::Creation<'_>| panic!("POST during a saved API limit"))
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(limits);
+    drop(profile);
+    let profile = Profile::open(&case.root)?;
+    assert_eq!(profile.deadlines().api()?, Some(deadline));
+    assert_eq!(profile.runtime()?, before);
+    assert!(profile.operation(7, SECOND).is_err());
+    Ok(())
+}
+
+#[test]
 fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;

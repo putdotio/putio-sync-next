@@ -643,16 +643,7 @@ impl Profile {
         prepare: impl FnOnce(Receipt) -> io::Result<T>,
     ) -> io::Result<RemoteDecision<T>> {
         self.running()?;
-        if self
-            .deadlines()
-            .api()?
-            .is_some_and(|at| at > SystemTime::now())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Rate limited. Wait before trying again.",
-            ));
-        }
+        self.deadlines().require_api()?;
         if revision != self.revision {
             return Err(stale());
         }

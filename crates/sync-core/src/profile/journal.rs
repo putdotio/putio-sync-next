@@ -733,6 +733,9 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        if insert && op.remote_update() {
+            Deadlines::check_api(&tx)?;
+        }
         if insert && matches!(op.outcome, Outcome::Intent) {
             Self::check_claims(&tx, op, &key, Reservation::Stage)?;
         } else if op.claimed() {
@@ -814,6 +817,20 @@ impl Journal {
 }
 
 impl Deadlines {
+    pub(super) fn require_api(&self) -> io::Result<()> {
+        Self::check_api(&*self.0.lock()?)
+    }
+
+    fn check_api(db: &Connection) -> io::Result<()> {
+        if Self::read(db, "api")?.is_some_and(|at| at > SystemTime::now()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rate limited. Wait before trying again.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
         self.record("api", deadline)
     }
@@ -838,31 +855,29 @@ impl Deadlines {
     }
 
     pub fn api(&self) -> io::Result<Option<SystemTime>> {
-        self.read("api")
+        Self::read(&*self.0.lock()?, "api")
     }
 
     pub fn media(&self) -> io::Result<Option<SystemTime>> {
-        self.read("media")
+        Self::read(&*self.0.lock()?, "media")
     }
 
-    fn read(&self, scope: &str) -> io::Result<Option<SystemTime>> {
-        self.0
-            .lock()?
-            .query_row(
-                "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
-                [scope],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u32>(1)?)),
-            )
-            .optional()
-            .map_err(sql)?
-            .map(|(s, n)| {
-                if n >= 1_000_000_000 {
-                    return Err(invalid());
-                }
-                UNIX_EPOCH
-                    .checked_add(Duration::new(s, n))
-                    .ok_or_else(invalid)
-            })
-            .transpose()
+    fn read(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
+        db.query_row(
+            "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
+            [scope],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u32>(1)?)),
+        )
+        .optional()
+        .map_err(sql)?
+        .map(|(s, n)| {
+            if n >= 1_000_000_000 {
+                return Err(invalid());
+            }
+            UNIX_EPOCH
+                .checked_add(Duration::new(s, n))
+                .ok_or_else(invalid)
+        })
+        .transpose()
     }
 }
