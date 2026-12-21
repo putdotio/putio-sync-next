@@ -727,26 +727,42 @@ impl Journal {
 
 impl Deadlines {
     pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
+        self.record("api", deadline)
+    }
+
+    pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
+        self.record("media", deadline)
+    }
+
+    fn record(&self, scope: &str, deadline: SystemTime) -> io::Result<()> {
         let delay = deadline
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         self.0
             .lock()?
             .execute(
-                "INSERT INTO deadlines VALUES ('api',?1,?2) ON CONFLICT(scope) DO UPDATE
+                "INSERT INTO deadlines VALUES (?3,?1,?2) ON CONFLICT(scope) DO UPDATE
              SET seconds=?1,nanos=?2 WHERE (seconds,nanos)<(?1,?2)",
-                params![delay.as_secs(), delay.subsec_nanos()],
+                params![delay.as_secs(), delay.subsec_nanos(), scope],
             )
             .map_err(sql)?;
         Ok(())
     }
 
     pub fn api(&self) -> io::Result<Option<SystemTime>> {
+        self.read("api")
+    }
+
+    pub fn media(&self) -> io::Result<Option<SystemTime>> {
+        self.read("media")
+    }
+
+    fn read(&self, scope: &str) -> io::Result<Option<SystemTime>> {
         self.0
             .lock()?
             .query_row(
-                "SELECT seconds,nanos FROM deadlines WHERE scope='api'",
-                [],
+                "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
+                [scope],
                 |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u32>(1)?)),
             )
             .optional()

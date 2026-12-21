@@ -1,4 +1,5 @@
 mod integrity;
+mod limits;
 mod profile;
 
 use super::*;
@@ -163,6 +164,15 @@ impl Stage {
     }
 }
 
+fn profile_root() -> io::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("config.toml"),
+        "download_limit_kib = 100\n",
+    )?;
+    Ok(root)
+}
+
 fn run(
     script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
     exercise: impl AsyncFnOnce(&mut Media, &Account, &mut Stage),
@@ -172,13 +182,25 @@ fn run(
         file: tempfile::tempfile_in(root.path()).unwrap(),
         corrupt_prefix_on_write: false,
     };
-    serve(script, |runtime, media, account| {
+    let journal = profile_root().unwrap();
+    let profile = sync_core::profile::Profile::open(journal.path()).unwrap();
+    serve(profile.deadlines(), script, |runtime, media, account| {
         runtime.block_on(exercise(media, account, &mut stage));
     });
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
 
 fn serve<T>(
+    deadlines: Deadlines,
+    script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
+    exercise: impl FnOnce(&tokio::runtime::Runtime, &mut Media, &Account) -> T,
+) -> T {
+    serve_at(deadlines, MEDIA, script, exercise)
+}
+
+fn serve_at<T>(
+    deadlines: Deadlines,
+    host: &str,
     script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
     exercise: impl FnOnce(&tokio::runtime::Runtime, &mut Media, &Account) -> T,
 ) -> T {
@@ -186,7 +208,7 @@ fn serve<T>(
     let addr = listener.local_addr().unwrap();
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec![ORIGIN.into(), MEDIA.into()]).unwrap();
-    let mut media = Media::loopback(addr, cert.der()).unwrap();
+    let mut media = Media::loopback(addr, cert.der(), deadlines).unwrap();
     #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
     let provider = rustls::crypto::ring::default_provider();
     let config = Arc::new(
@@ -207,6 +229,10 @@ fn serve<T>(
                 "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=fixture.test; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             for (offset, response) in script {
+                if host == ORIGIN {
+                    exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, &response);
+                    continue;
+                }
                 exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, redirect.as_bytes());
                 exchange(listener, &config, MEDIA, SIGNED, offset, &response);
             }
@@ -374,8 +400,10 @@ fn rate_limit_blocks_a_second_attempt_without_reading_the_body() {
 
 #[test]
 fn only_fixture_tls_destinations_are_allowed() {
+    let root = profile_root().unwrap();
+    let profile = sync_core::profile::Profile::open(root.path()).unwrap();
     assert!(matches!(
-        Media::loopback("192.0.2.1:443".parse().unwrap(), &[]),
+        Media::loopback("192.0.2.1:443".parse().unwrap(), &[], profile.deadlines()),
         Err(error) if error.kind() == ErrorKind::InvalidInput
     ));
     for location in [

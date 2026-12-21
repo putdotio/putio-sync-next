@@ -78,12 +78,11 @@ fn configure() -> io::Result<Pair> {
     Pair::configured(catalog, &roots)
 }
 
-fn serve_downloads(exercise: impl FnOnce(&mut Media) -> io::Result<()>) -> io::Result<()> {
+fn serve_downloads(exercise: impl FnOnce(SocketAddr, &[u8]) -> io::Result<()>) -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec![ORIGIN.into()]).unwrap();
-    let mut media = Media::loopback(addr, cert.der())?;
     #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
     let provider = rustls::crypto::ring::default_provider();
     let config = Arc::new(
@@ -125,7 +124,7 @@ fn serve_downloads(exercise: impl FnOnce(&mut Media) -> io::Result<()>) -> io::R
             assert_eq!(end.peek(&mut [0]).unwrap(), 0, "unexpected download");
         });
         let _wake = Wake(addr);
-        exercise(&mut media)
+        exercise(addr, cert.der())
     })
 }
 
@@ -212,14 +211,17 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
         .enable_all()
         .build()?;
     let account = runtime.block_on(api([]).account()).unwrap();
-    serve_downloads(|media| {
-        let mut stage = |file: Download| -> io::Result<Outcome> {
-            let op = pair.open()?.stage_with(
+    serve_downloads(|addr, der| {
+        let stage = |file: Download| -> io::Result<Outcome> {
+            let mut profile = pair.open()?;
+            let mut media = Media::loopback(addr, der, profile.deadlines())?;
+            let op = profile.stage_with(
                 account.user_id,
                 file.request,
                 SystemTime::now(),
                 || pair.read(),
                 |op, offset, stage| {
+                    media.stage_ready(offset, file.bytes.len() as u64)?;
                     let token = AccessToken::new("synthetic-api".into()).unwrap();
                     let mut api = putio_sdk::Client::new(file, Some(token));
                     let source = FixtureSource {

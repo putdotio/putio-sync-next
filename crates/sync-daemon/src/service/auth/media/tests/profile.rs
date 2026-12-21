@@ -147,14 +147,16 @@ impl Pair {
         write_budget: Option<usize>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Outcome> {
-        serve(script, |runtime, media, account| {
+        let mut profile = self.open()?;
+        serve(profile.deadlines(), script, |runtime, media, account| {
             let mut api = api([file.clone(), file.clone(), file]);
-            let op = self.open()?.stage_with(
+            let op = profile.stage_with(
                 account.user_id,
                 request,
                 SystemTime::now(),
                 || self.read(),
                 |op, offset, stage| {
+                    media.stage_ready(offset, bytes.len() as u64)?;
                     let source = runtime.block_on(source(bytes, &mut api));
                     source.check_operation(op)?;
                     let mut bounded = Bounded {
@@ -283,6 +285,24 @@ fn range(size: usize, start: usize, body: &[u8]) -> [(Option<u64>, Vec<u8>); 1] 
 }
 
 #[test]
+fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let prefix = pair.interrupt()?.path();
+    let allocated = pair.outcome()?;
+    let limited = reply(429, "Retry-After: 600\r\nContent-Length: 0", "");
+    let error = pair
+        .stage([(Some(3), limited)], metadata(DATA))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    let error = pair.stage([], metadata(DATA)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    assert_eq!(pair.outcome()?, allocated);
+    assert_eq!(fs::read(prefix)?, b"abc");
+    assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
     let pair = Pair::prepare()?;
     let interrupted = pair.stage_observed(
@@ -304,6 +324,9 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     };
     let path = pair.entry(file.identity)?.path();
     assert_eq!(fs::read(&path)?, DATA);
+    pair.open()?
+        .deadlines()
+        .record_media(SystemTime::now() + Duration::from_secs(600))?;
     let mut wrong = metadata(DATA);
     wrong["crc32"] = json!("00000000");
     assert_eq!(
