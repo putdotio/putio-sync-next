@@ -166,14 +166,24 @@ fn range_source(root: &Path, expected: &RangeFiles) -> io::Result<Source> {
 }
 
 #[derive(Default)]
-pub(super) enum DownloadWakeups {
+enum Schedule {
     #[default]
     Resume,
     Waiting(SystemTime),
     Idle,
 }
 
+#[derive(Default)]
+pub(super) struct DownloadWakeups {
+    schedule: Schedule,
+    retries: std::collections::BTreeSet<String>,
+}
+
 impl DownloadWakeups {
+    pub(super) fn retry(&mut self, request: String) {
+        self.retries.insert(request);
+    }
+
     pub(super) fn next(
         &mut self,
         profile: &mut Profile,
@@ -183,18 +193,26 @@ impl DownloadWakeups {
         if !root.join("resume-downloads").try_exists()?
             || !root.join("range-download").try_exists()?
         {
-            *self = Self::Idle;
+            self.schedule = Schedule::Idle;
+            self.retries.clear();
             return Ok(None);
         }
         let mut pending = profile.interrupted_streams(account)?;
         if pending.is_empty() {
-            *self = Self::Idle;
+            self.schedule = Schedule::Idle;
+            self.retries.clear();
             return Ok(None);
         }
         let now = sync_testkit::clock(root)?;
-        if matches!(self, Self::Resume) || matches!(self, Self::Waiting(at) if *at <= now) {
-            *self = Self::Idle;
+        let due = matches!(self.schedule, Schedule::Resume)
+            || matches!(self.schedule, Schedule::Waiting(at) if at <= now);
+        if due || !self.retries.is_empty() {
+            self.schedule = Schedule::Idle;
+            let retries = std::mem::take(&mut self.retries);
             for request in pending {
+                if !due && !retries.contains(&request) {
+                    continue;
+                }
                 if let Err(error) = resume_stream(profile, root, account, &request) {
                     eprintln!("Cannot resume fixture download: {}", error.kind());
                 }
@@ -220,7 +238,7 @@ impl DownloadWakeups {
                 next = Some(next.map_or(at, |other: SystemTime| other.min(at)));
             }
         }
-        *self = next.map_or(Self::Idle, Self::Waiting);
+        self.schedule = next.map_or(Schedule::Idle, Schedule::Waiting);
         let Some(at) = next else {
             return Ok(None);
         };
