@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
 #[cfg(unix)]

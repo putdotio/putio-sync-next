@@ -44,7 +44,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
-          cargo test --frozen -p sync-client --lib
+          cargo test --frozen -p sync-client --features fixture-pipe --lib
           cargo test --frozen -p sync-daemon --features fixture --test named_pipe
       - name: Build offline and run the filename corpus, rename control and blocked runner on NTFS
         env:
