@@ -1463,6 +1463,63 @@ fn last_range_response_defers_the_other_pair_until_reset() -> io::Result<()> {
 }
 
 #[test]
+fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
+    use sync_testkit::api::{MUSIC_RANGE, RANGE};
+    let case = interrupted_pairs()?;
+    let film = 42u64.to_be_bytes();
+    let track = 42u64.to_le_bytes();
+    let profile = Profile::open(&case.root)?;
+    let mut requests = profile.interrupted_streams(7)?;
+    assert_eq!(requests.len(), 2);
+    if profile.operation(7, &requests[0])?.mapping.id == 4 {
+        requests.reverse();
+    }
+    drop(profile);
+    let partial = case.root.join(format!("{}.stage", requests[0]));
+    let inode = partial.metadata()?.ino();
+    case.files(&[
+        (2, MOVIE, b"changed length"),
+        (4, "Music/track.flac", &track),
+    ])?;
+    let owner = case.start()?;
+    assert_eq!(
+        case.status(op(&requests[1], Step::Inspect))?,
+        Outcome::Committed
+    );
+    assert_eq!(
+        fs::read(case.local.with_file_name("music").join("track.flac"))?,
+        track
+    );
+    assert_eq!(
+        case.status(op(&requests[0], Step::Inspect))?,
+        Outcome::Allocated
+    );
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_eq!(fs::read(&partial)?, &film[..3]);
+    drop(owner);
+    case.files(&[(2, MOVIE, &film), (4, "Music/track.flac", &track)])?;
+    let owner = case.start()?;
+    assert_eq!(
+        case.status(op(&requests[0], Step::Inspect))?,
+        Outcome::Committed
+    );
+    assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, film);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 0, 3, 3]);
+    let routes: Vec<_> = record
+        .requests
+        .iter()
+        .map(String::as_str)
+        .filter(|r| [RANGE, MUSIC_RANGE].contains(r))
+        .collect();
+    assert_eq!(routes, [RANGE, MUSIC_RANGE, MUSIC_RANGE, RANGE]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Result<()> {
     use sync_testkit::api::{MUSIC_RANGE, RANGE};
     let case = interrupted_pairs()?;

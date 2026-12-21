@@ -134,9 +134,12 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
 
 type RangeFiles = std::collections::BTreeMap<u64, [u8; 8]>;
 
-fn range_bytes(root: &Path) -> io::Result<RangeFiles> {
-    let files = sync_testkit::replica(root)?;
-    if !matches!(files.as_slice(), [(2, _, _)] | [(2, _, _), (4, _, _)]) {
+fn range_bytes(root: &Path, resume: Option<u64>) -> io::Result<RangeFiles> {
+    let mut files = sync_testkit::replica(root)?;
+    if let Some(remote) = resume {
+        files.retain(|(id, _, _)| *id == remote);
+    }
+    if !matches!(files.as_slice(), [(2 | 4, _, _)] | [(2, _, _), (4, _, _)]) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     files
@@ -239,12 +242,13 @@ fn resume_stream(
     if limits.api()?.is_some_and(|after| now < after) {
         return Ok(());
     }
+    let remote = profile.operation(account, request)?.mapping.id;
     let expected = std::cell::OnceCell::new();
     let files = || -> io::Result<_> {
         if let Some(bytes) = expected.get() {
             return Ok(bytes);
         }
-        let bytes = range_bytes(root)?;
+        let bytes = range_bytes(root, Some(remote))?;
         Ok(expected.get_or_init(|| bytes))
     };
     let read = || range_source(root, files()?);
@@ -283,7 +287,7 @@ pub(super) fn dispatch(
                 if limits.api()?.is_some_and(|after| now < after) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                let expected = range_bytes(root)?;
+                let expected = range_bytes(root, None)?;
                 let scan = sync_core::profile::Rescan {
                     account,
                     revision,
