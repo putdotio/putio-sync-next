@@ -77,12 +77,24 @@ struct Binding {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Status {
+pub struct Status<E = String> {
     pub name: String,
     pub pair: Pair,
     pub remote_path: Option<PathBuf>,
     pub paused: bool,
-    pub unavailable: Option<String>,
+    pub unavailable: Option<E>,
+}
+
+impl Status<io::Error> {
+    pub(crate) fn display(self) -> Status {
+        Status {
+            name: self.name,
+            pair: self.pair,
+            remote_path: self.remote_path,
+            paused: self.paused,
+            unavailable: self.unavailable.map(|error| error.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -192,7 +204,7 @@ impl Bindings {
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
-    ) -> Vec<Status> {
+    ) -> Vec<Status<io::Error>> {
         let mut roots = BTreeMap::new();
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
@@ -212,12 +224,12 @@ impl Bindings {
                 pair: pair.clone(),
                 remote_path,
                 paused: binding.is_some_and(|b| b.paused),
-                unavailable: valid.err().map(|e| e.to_string()),
+                unavailable: valid.err(),
             });
         }
         for status in &mut statuses {
             if let Err(error) = check_overlap(&status.name, settings, &roots, catalog) {
-                status.unavailable = Some(error.to_string());
+                status.unavailable = Some(error);
             }
         }
         statuses
