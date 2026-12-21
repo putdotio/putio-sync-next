@@ -128,6 +128,7 @@ impl Response {
 #[derive(Default)]
 pub struct Record {
     pub requests: Vec<String>,
+    pub upload_metadata: Option<String>,
     pub uploaded: Vec<u8>,
 }
 
@@ -214,6 +215,7 @@ impl Api {
                             && number("Upload-Length").is_some_and(|n| n <= MAX_BODY) =>
                     {
                         self.length = number("Upload-Length");
+                        self.record.upload_metadata = value("Upload-Metadata").map(str::to_owned);
                         Response::new(201, &format!("{tus}Location: /tus/1\r\n"), &[])
                     }
                     OFFSET if let Some(length) = self.length => Response::new(

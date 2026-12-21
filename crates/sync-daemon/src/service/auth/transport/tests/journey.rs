@@ -109,9 +109,9 @@ fn begin(
     sdk: &mut Client<Https>,
     slot: &Location,
 ) -> io::Result<RemoteDecision> {
-    profile.begin_upload(source, 2, "files", 2, REQUEST, |file| {
+    profile.begin_upload(source, 2, "files", 2, REQUEST, |target| {
         let session = Handle::current()
-            .block_on(sdk.create_upload(NAME, FileId::ROOT, file.content.size))
+            .block_on(sdk.create_upload(target.name, target.parent, target.length))
             .map_err(io::Error::other)?;
         assert!(session.location() == LOCATION);
         slot.save(&session).map_err(storage)?;

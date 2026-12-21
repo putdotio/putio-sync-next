@@ -90,13 +90,35 @@ impl Owner {
     ) -> io::Result<Command> {
         use crate::service::{UploadIo, folders, recovery::upload};
         use sync_client::Step;
-        if self.auth.is_none()
-            && let Some(catalog) = self.listing.catalog()
-            && let Command::Operation {
-                account,
-                request,
-                step,
-            } = &mut command
+        let (None, Some(catalog)) = (&self.auth, self.listing.catalog()) else {
+            return Ok(command);
+        };
+        if let Command::PrepareLocal {
+            account,
+            revision,
+            name,
+            remote,
+            request,
+        } = &command
+            && upload::enabled(root, *remote)?
+            && !profile.runtime()?.1
+        {
+            folders::check_account(catalog, *account)?;
+            let source = crate::service::recovery::source(root)?;
+            profile.begin_upload(&source, *revision, name, *remote, request, |target| {
+                upload::create(root, runtime, target)
+            })?;
+            return Ok(Command::Operation {
+                account: *account,
+                request: request.clone(),
+                step: Step::Inspect,
+            });
+        }
+        if let Command::Operation {
+            account,
+            request,
+            step,
+        } = &mut command
             && *step == Step::Retry
         {
             folders::check_account(catalog, *account)?;

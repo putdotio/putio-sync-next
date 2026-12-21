@@ -290,7 +290,10 @@ impl Case {
         assert_eq!(serde_json::to_value(receipts)?, entries);
         if files.len() == 1 && files[0].0 == 2 {
             let file = &entries["2"];
-            assert_eq!(file["identity"], self.local.join(MOVIE).metadata()?.ino());
+            assert_eq!(
+                file["identity"],
+                self.local.join(files[0].2).metadata()?.ino()
+            );
             assert_eq!(file["content"]["size"], 3);
             let digest = file["content"]["sha256"]
                 .as_array()

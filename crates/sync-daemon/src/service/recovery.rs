@@ -93,14 +93,7 @@ pub(super) fn dispatch(
         } => {
             super::folders::check_account(catalog, account)?;
             let source = read()?;
-            if upload::enabled(root, remote)? {
-                profile.begin_upload(&source, revision, &name, remote, &request, |file| {
-                    upload::create(root, file.content.size)
-                })?;
-                profile.operation(account, &request)?
-            } else {
-                profile.prepare_local(&source, revision, &name, remote, &request, observe)?
-            }
+            profile.prepare_local(&source, revision, &name, remote, &request, observe)?
         }
         Command::Operation {
             account,
