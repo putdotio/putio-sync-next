@@ -76,6 +76,7 @@ fn ntfs_capabilities_do_not_enable_shared_state() -> io::Result<()> {
         "loopback",
         "disk",
         "file_symlink",
+        "directory_junction",
         "rename_sharing",
         "cleanup",
     ] {
