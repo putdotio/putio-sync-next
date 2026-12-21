@@ -38,6 +38,7 @@ pub(crate) struct Poll {
     pub mode: Mode,
     pub subfolder: Option<Subfolder>,
     pub observed: BTreeSet<u64>,
+    pub missing_parents: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -211,6 +212,7 @@ impl Settings {
         let mut items = Vec::new();
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
+        let mut missing_parents = BTreeSet::new();
         let mut budget = 128 * 1024;
         let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
         let epoch = getrandom::u64().map_err(|_| incomplete())?;
@@ -239,6 +241,9 @@ impl Settings {
                 let key = folder.key(&handle)?;
                 (Some(handle), key, Some(folder))
             } else {
+                if !local.contains_key(&prefix) {
+                    missing_parents.insert(prefix.clone());
+                }
                 (None, Vec::new(), None)
             };
             let saved = if handle.is_some() {
@@ -349,6 +354,7 @@ impl Settings {
             mode: pair.mode,
             subfolder,
             observed,
+            missing_parents,
         })
     }
 }

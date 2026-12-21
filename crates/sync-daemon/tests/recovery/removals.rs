@@ -98,6 +98,45 @@ fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<(
 }
 
 #[test]
+fn a_missing_download_parent_does_not_block_an_unrelated_removal() -> io::Result<()> {
+    let case = Case::new()?;
+    let _owner = case.pair()?;
+    let other = "b.mp4";
+    let moved = "Extras/movie.mp4";
+    case.files(&[(2, MOVIE, b"old"), (3, other, b"other")])?;
+    case.commit(FIRST, 2)?;
+    case.commit(SECOND, 3)?;
+    fs::remove_file(case.local.join(MOVIE))?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    case.files(&[(2, moved, b"new"), (3, other, b"other")])?;
+    fs::remove_file(case.local.join(other))?;
+    let download = sync_client::PlanItem {
+        path: moved.into(),
+        remote: Some(2),
+        action: Action::Download,
+    };
+    let plan = case.plan()?;
+    assert!(plan.contains(&download));
+    assert!(plan.contains(&sync_client::PlanItem {
+        path: other.into(),
+        remote: Some(3),
+        action: Action::ReviewMissingLocal,
+    }));
+    let result = case.call(rescan(2))?;
+    let removal = result.operation.unwrap();
+    assert_eq!(removal.outcome, Outcome::RemovedLocally);
+    assert_eq!(removal.local, other);
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    assert!(case.plan()?.contains(&download));
+    fs::create_dir(case.local.join("Extras"))?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(moved))?, b"new");
+    assert!(!case.local.join(other).try_exists()?);
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
