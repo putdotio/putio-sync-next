@@ -130,8 +130,17 @@ fn attempts_with_slot(
     server: Endpoint,
     slot: Location,
 ) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
+    let run = worker_attempts(root, server, slot);
+    move |chunk, now| run(chunk, now, false)
+}
+
+fn worker_attempts(
+    root: &Path,
+    server: Endpoint,
+    slot: Location,
+) -> impl Fn(u64, u64, bool) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
-    move |chunk, now| {
+    move |chunk, now, explicit| {
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;
         let transport = server.transport();
@@ -143,6 +152,11 @@ fn attempts_with_slot(
         let session = slot.load().unwrap();
         assert!(session.location() == LOCATION);
         let worker = profile.upload_worker(|| UNIX_EPOCH + Duration::from_secs(now));
+        let worker = if explicit {
+            worker.after_inspection()
+        } else {
+            worker
+        };
         worker.step(
             &source,
             REQUEST,

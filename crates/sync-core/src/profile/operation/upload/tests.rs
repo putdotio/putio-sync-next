@@ -355,7 +355,11 @@ fn decoding_rejects_corrupt_intervals_and_invalid_receipts() -> io::Result<()> {
             json!({"Waiting": {"failures": failures, "after": SystemTime::UNIX_EPOCH}});
         assert!(serde_json::from_value::<Progress>(bad).is_err());
     }
-    for schedule in [Schedule::Cancelled, Schedule::Exhausted, Schedule::Inspect] {
+    for schedule in [
+        Schedule::Cancelled { after: None },
+        Schedule::Exhausted,
+        Schedule::Inspect,
+    ] {
         let mut saved = record.clone();
         saved["schedule"] = json!(schedule);
         let held: Progress = serde_json::from_value(saved.clone())?;

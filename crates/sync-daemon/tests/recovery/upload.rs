@@ -73,7 +73,6 @@ fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> i
     let owner = case.start()?;
     assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Ambiguous);
     drop(owner);
-    fs::write(case.root.join("clock-ms"), "900000")?;
     let owner = case.start()?;
     let inspected = case.call(op(SECOND, Step::Inspect))?;
     assert!(inspected.warning.unwrap().contains("retries cancelled"));
@@ -81,11 +80,14 @@ fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> i
     assert!(case.call(op(SECOND, Step::Retry)).is_err());
     assert!(case.call(prepare(THIRD, 2)).is_err());
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
+    fs::write(case.root.join("clock-ms"), "900000")?;
+    assert_eq!(case.status(op(SECOND, Step::Retry))?, Outcome::Ambiguous);
+    claim(&case, SECOND, Phase::ReceiptUnknown, (3, 3))?;
     drop(owner);
     let record = case._fixture.finish()?;
     assert_eq!(
         record.requests,
-        [VALIDATE, CREATE, OFFSET, APPEND, VALIDATE, VALIDATE]
+        [VALIDATE, CREATE, OFFSET, APPEND, VALIDATE, VALIDATE, OFFSET]
     );
     assert_eq!(record.uploaded, b"new");
     Ok(())

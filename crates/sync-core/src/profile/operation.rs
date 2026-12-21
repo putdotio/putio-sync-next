@@ -794,14 +794,14 @@ impl Profile {
         let op = self.operation(account, id)?;
         if let Some(schedule) = op.upload_schedule() {
             let warning = match schedule {
-                upload::Schedule::Cancelled => Some(
-                    "Upload retries cancelled. The remote outcome is unknown. Do not resubmit.",
+                upload::Schedule::Cancelled { .. } => Some(
+                    "Upload retries cancelled. Use operation retry to check the same session. Do not resubmit.",
                 ),
                 upload::Schedule::Exhausted => Some(
-                    "Upload retry limit reached. Check the remote file before taking further action.",
+                    "Upload retry limit reached. Check the remote file, then use operation retry for one attempt.",
                 ),
                 upload::Schedule::Inspect => Some(
-                    "Upload retries stopped. Inspect the session and source before continuing.",
+                    "Upload retries stopped. Check the source, then use operation retry for one attempt.",
                 ),
                 _ => None,
             };

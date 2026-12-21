@@ -6,6 +6,50 @@ use std::time::Duration;
 
 const LIMIT: u8 = 3;
 
+struct RetryFailure {
+    request: io::Error,
+    journal: io::Error,
+}
+
+impl std::fmt::Display for RetryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Upload failed ({:?}). Could not record retry state ({:?}). Inspect the upload.",
+            self.request.kind(),
+            self.journal.kind()
+        )
+    }
+}
+
+impl std::fmt::Debug for RetryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for RetryFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.request)
+    }
+}
+
+fn record_failure(
+    error: io::Error,
+    record: impl FnOnce(&io::Error) -> io::Result<()>,
+) -> io::Error {
+    match record(&error) {
+        Ok(()) => error,
+        Err(journal) => io::Error::new(
+            error.kind(),
+            RetryFailure {
+                request: error,
+                journal,
+            },
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Schedule {
@@ -16,7 +60,9 @@ pub enum Schedule {
         after: SystemTime,
     },
     Exhausted,
-    Cancelled,
+    Cancelled {
+        after: Option<SystemTime>,
+    },
     Inspect,
 }
 
@@ -34,12 +80,25 @@ impl Schedule {
                 }
     }
 
-    fn due(self, now: SystemTime) -> io::Result<u8> {
+    fn cancelled(self) -> Self {
+        match self {
+            Self::Waiting { after, .. } => Self::Cancelled { after: Some(after) },
+            Self::Ready => Self::Cancelled { after: None },
+            other => other,
+        }
+    }
+
+    fn due(self, now: SystemTime, explicit: bool) -> io::Result<u8> {
         match self {
             Self::Ready => Ok(0),
             Self::Waiting { failures, after } if now >= after => Ok(failures),
             Self::Waiting { .. } => Err(io::ErrorKind::WouldBlock.into()),
-            Self::Cancelled => Err(io::ErrorKind::Interrupted.into()),
+            Self::Cancelled { .. } if !explicit => Err(io::ErrorKind::Interrupted.into()),
+            Self::Cancelled { after: Some(after) } if now < after => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Self::Cancelled { .. } => Ok(LIMIT),
+            Self::Exhausted | Self::Inspect if explicit => Ok(LIMIT),
             Self::Exhausted | Self::Inspect => Err(invalid()),
         }
     }
@@ -74,7 +133,8 @@ impl Schedule {
         let transient = match reply.kind {
             ErrorKind::Transport => matches!(&reply.cause, Some(Cause::Transport(e)) if matches!(
                 e.kind(), Io::ConnectionAborted | Io::ConnectionReset | Io::TimedOut
-                    | Io::NetworkUnreachable | Io::HostUnreachable
+                    | Io::NetworkUnreachable | Io::HostUnreachable | Io::UnexpectedEof
+                    | Io::BrokenPipe | Io::ConnectionRefused
             )),
             ErrorKind::Api => matches!(reply.status, Some(408 | 502 | 503 | 504)),
             ErrorKind::RateLimited => reply.rate_limit.is_some(),
@@ -106,7 +166,7 @@ impl Operation {
 
 impl Progress {
     pub(in crate::profile::operation) fn cancel_retries(&mut self) {
-        self.0.schedule = Schedule::Cancelled;
+        self.0.schedule = self.0.schedule.cancelled();
     }
 }
 
@@ -138,7 +198,8 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         self
     }
 
-    /// Allow one explicit probe after a non-transient failure.
+    /// Allow one explicit attempt on a held session. Only acknowledged
+    /// progress restores the automatic budget. Deadlines still apply.
     pub fn after_inspection(mut self) -> Self {
         self.inspected = true;
         self
@@ -171,13 +232,11 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             profile.journal.save(&op, |_| Ok(()))
         };
         if cancelled() && progress.phase() == Phase::Bound {
-            save(progress, Schedule::Cancelled)?;
+            let schedule = progress.0.schedule.cancelled();
+            save(progress, schedule)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let failures = match progress.0.schedule {
-            Schedule::Inspect if self.inspected => 0,
-            schedule => schedule.due((self.now)())?,
-        };
+        let failures = progress.0.schedule.due((self.now)(), self.inspected)?;
         progress.0.schedule = Schedule::Ready;
         let current = |receipt| -> io::Result<Current> {
             if profile
@@ -199,24 +258,26 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         let reserved = Schedule::reserve(failures, start)?;
         save(progress.clone(), reserved)?;
         let failed = |error: &io::Error| {
-            if cancelled() {
-                return Ok(Schedule::Cancelled);
+            if let Some(rate) = sdk_error(error).and_then(|e| e.rate_limit) {
+                profile.deadlines().record_api(rate.retry_at)?;
             }
-            reserved.failed(
+            let next = reserved.failed(
                 error,
                 (self.now)().duration_since(start).unwrap_or_default(),
                 profile.deadlines().api()?,
-            )
+            )?;
+            Ok::<_, io::Error>(if cancelled() { next.cancelled() } else { next })
         };
         progress.check(current(observed)?)?;
         if cancelled() {
-            save(progress, Schedule::Cancelled)?;
+            save(progress, reserved.cancelled())?;
             return Err(io::ErrorKind::Interrupted.into());
         }
         let offset = match session_reply(head(session)) {
             Err(error) => {
-                save(progress, failed(&error)?)?;
-                return Err(error);
+                return Err(record_failure(error, |error| {
+                    save(progress, failed(error)?)
+                }));
             }
             Ok(offset) => offset,
         };
@@ -234,29 +295,42 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             let observed = match profile.capture_upload(source, request, offset, &mut bytes) {
                 Ok(observed) => observed,
                 Err(error) => {
-                    save(patch.intent, Schedule::Inspect)?;
-                    return Err(error);
+                    return Err(record_failure(error, |_| {
+                        save(patch.intent, Schedule::Inspect)
+                    }));
                 }
             };
             let intent = patch.intent.clone();
             let checked = current(observed);
             if cancelled() {
-                save(intent, Schedule::Cancelled)?;
+                save(intent, reserved.cancelled())?;
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let result = patch.send(checked?, |_| send(session, offset, bytes));
             match result {
                 Ok(progress) if cancelled() && progress.phase() == Phase::Bound => {
-                    save(progress, Schedule::Cancelled)?;
+                    save(progress, Schedule::Ready.cancelled())?;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 Ok(progress) => save(progress, Schedule::Ready)?,
                 Err(error) => {
-                    save(intent, failed(&error)?)?;
-                    return Err(error);
+                    return Err(record_failure(error, |error| save(intent, failed(error)?)));
                 }
             }
         }
         Ok(op.upload.as_ref().ok_or_else(invalid)?.phase())
     }
+}
+
+#[test]
+fn retry_record_failure_retains_the_cause_without_printing_private_details() {
+    let error = record_failure(
+        io::Error::new(io::ErrorKind::TimedOut, "private session"),
+        |_| Err(io::Error::new(io::ErrorKind::StorageFull, "private path")),
+    );
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!format!("{error:?} {error}").contains("private"));
+    let failure = error.downcast::<RetryFailure>().unwrap();
+    assert_eq!(failure.request.to_string(), "private session");
+    assert_eq!(failure.journal.kind(), io::ErrorKind::StorageFull);
 }

@@ -43,7 +43,7 @@ fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
                 );
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
             drop(profile);
-            assert_eq!(schedule(root)?, Some(Schedule::Cancelled));
+            assert!(matches!(schedule(root)?, Some(Schedule::Cancelled { .. })));
             let attempt = attempts_with_slot(root, server, slot);
             assert_eq!(
                 attempt(9, u32::MAX.into()).unwrap_err().kind(),
@@ -53,6 +53,81 @@ fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
         },
     );
     assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_patch_preserves_the_acknowledgment() -> io::Result<()> {
+    for chunk in [4, 9] {
+        let scratch = tempfile::tempdir()?;
+        let (root, _) = seed(scratch.path())?;
+        let reply = if chunk == 4 {
+            Reply::Headers("204 No Content\r\nUpload-Offset: 4")
+        } else {
+            Reply::Complete
+        };
+        let stored = journey(
+            &root,
+            [
+                ("POST", Reply::Headers(CREATED)),
+                ("HEAD", Reply::Offset),
+                ("PATCH", reply),
+            ],
+            move |root, server| {
+                let source = listing(2, b"old")?;
+                let slot = Location::mock(root, 7, REQUEST, server.length);
+                let mut sdk = client(server.transport());
+                let mut writer = client(server.transport());
+                let mut profile = Profile::open(root)?;
+                begin(&mut profile, &source, &mut sdk, &slot)?;
+                let session = slot.load().unwrap();
+                let cancel = AtomicBool::new(false);
+                let result = profile
+                    .upload_worker(std::time::SystemTime::now)
+                    .cancellable(&cancel)
+                    .step(
+                        &source,
+                        REQUEST,
+                        &session,
+                        chunk,
+                        |upload| {
+                            assert_eq!(
+                                Handle::current()
+                                    .block_on(sdk.upload_offset(upload))
+                                    .unwrap(),
+                                UploadState::ResumeAt(0)
+                            );
+                            Ok(0)
+                        },
+                        |upload, offset, bytes| {
+                            let reply = Handle::current()
+                                .block_on(writer.append(upload, offset, bytes))
+                                .unwrap();
+                            cancel.store(true, Ordering::Release);
+                            let receipt = match reply {
+                                Append::Continue(4) => None,
+                                Append::File(id, _) => Some(Completion::File(id.get())),
+                                _ => panic!("unexpected reply"),
+                            };
+                            Ok(Acknowledgment {
+                                offset: chunk,
+                                receipt,
+                            })
+                        },
+                    );
+                drop(profile);
+                if chunk == 4 {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                    assert_eq!(schedule(root)?, Some(Schedule::Cancelled { after: None }));
+                    check_pending(root, Phase::Bound, (4, 4))
+                } else {
+                    assert_eq!(result?, Phase::Confirmed(Completion::File(42)));
+                    check_pending(root, Phase::Confirmed(Completion::File(42)), (9, 9))
+                }
+            },
+        );
+        assert_eq!(stored, DATA[..usize::try_from(chunk).unwrap()]);
+    }
     Ok(())
 }
 
@@ -79,9 +154,19 @@ fn repeated_head_and_patch_failures_share_one_persistent_budget() -> io::Result<
                 Reply::Headers("503 Unavailable\r\nContent-Length: 0"),
             ),
             ("HEAD", Reply::Headers("503 Unavailable")),
+            ("HEAD", Reply::Headers("503 Unavailable")),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("204 No Content\r\nUpload-Offset: 5"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Complete),
         ],
         |root, server| {
-            let attempt = timed_attempts(root, server);
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let run = worker_attempts(root, server, slot);
+            let attempt = |chunk, now| run(chunk, now, false);
             let mut now = 100;
             for (failures, seconds, kind) in [
                 (1, 1, ErrorKind::Transport),
@@ -114,10 +199,19 @@ fn repeated_head_and_patch_failures_share_one_persistent_budget() -> io::Result<
                 attempt(6, now + 3600).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-            check_pending(root, Phase::Bound, (3, 9))
+            check_pending(root, Phase::Bound, (3, 9))?;
+            failure(run(6, now + 3601, true), ErrorKind::Api);
+            assert_eq!(schedule(root)?, Some(Schedule::Exhausted));
+            assert_eq!(run(2, now + 3602, true)?, Phase::Bound);
+            assert_eq!(schedule(root)?, Some(Schedule::Ready));
+            assert_eq!(
+                attempt(4, now + 3603)?,
+                Phase::Confirmed(Completion::File(42))
+            );
+            check_pending(root, Phase::Confirmed(Completion::File(42)), (9, 9))
         },
     );
-    assert_eq!(stored, DATA[..3]);
+    assert_eq!(stored, DATA);
     Ok(())
 }
 
@@ -142,7 +236,10 @@ fn cancelled_wait_keeps_claim_and_never_replays() -> io::Result<()> {
                     || panic!("unexpected read"),
                     |_| Ok(()),
                 )?;
-                assert_eq!(schedule(root)?, Some(Schedule::Cancelled));
+                assert!(matches!(
+                    schedule(root)?,
+                    Some(Schedule::Cancelled { after: Some(_) })
+                ));
                 assert_eq!(
                     attempt(9, 1000).unwrap_err().kind(),
                     io::ErrorKind::Interrupted
