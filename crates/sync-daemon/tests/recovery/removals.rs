@@ -193,9 +193,12 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
         case.crash(owner, phase, rescan(2))?;
         let owner = case.start()?;
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        assert_ne!(request, FIRST);
         let (step, outcome) = if phase == "Verified" {
+            assert!(case.call(op(&request, Step::Rollback)).is_err());
             (Step::Cancel, Outcome::Cancelled)
         } else {
+            assert!(case.call(op(&request, Step::Cancel)).is_err());
             (Step::Rollback, Outcome::RolledBack)
         };
         let result = case.call(op(&request, step))?;
@@ -203,6 +206,13 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
         drop(owner);
         let _owner = case.start()?;
         assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+        let stage = case.root.join(format!("{request}.stage"));
+        if phase == "Verified" {
+            assert!(!stage.try_exists()?);
+        } else {
+            assert_eq!(fs::read(stage)?, b"new");
+        }
+        assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
         let path = case.local.join(MOVIE);
         assert_eq!(fs::read(&path)?, b"old");
         case.files(&[(2, MOVIE, b"xyz")])?;
