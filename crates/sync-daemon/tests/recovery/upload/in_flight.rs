@@ -266,34 +266,39 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
     Ok(())
 }
 
+fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)> {
+    let owner = case.pair()?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), [])?;
+    }
+    let error = case
+        .call(Command::RescanLocal {
+            account: 7,
+            revision: 2,
+            name: "films".into(),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted range"));
+    let id = case.call(Command::Snapshot)?.operation.unwrap().request;
+    let stage = case.root.join(format!("{id}.stage"));
+    let inode = stage.metadata()?.ino();
+    drop(owner);
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    case.hold(phase)?;
+    let owner = case.spawn()?;
+    case.paused(phase)?;
+    Ok((owner, id, inode))
+}
+
 #[test]
 fn download_controls_arriving_during_recovery_prevent_publication() -> io::Result<()> {
     for phase in ["Staged", "Verified"] {
         for cancel in [false, true] {
             let case = Case::new()?;
-            let owner = case.pair()?;
-            let bytes = 42u64.to_be_bytes();
-            case.files(&[(2, MOVIE, &bytes)])?;
-            for marker in ["range-download", "resume-downloads", "interrupt-range"] {
-                fs::write(case.root.join(marker), [])?;
-            }
-            let error = case
-                .call(Command::RescanLocal {
-                    account: 7,
-                    revision: 2,
-                    name: "films".into(),
-                })
-                .unwrap_err();
-            assert!(error.to_string().contains("interrupted range"));
-            let id = case.call(Command::Snapshot)?.operation.unwrap().request;
-            let stage = case.root.join(format!("{id}.stage"));
-            let inode = stage.metadata()?.ino();
+            let (owner, id, inode) = paused_download(&case, phase)?;
             let target = case.local.join(MOVIE);
-            drop(owner);
-            fs::remove_file(case.root.join("interrupt-range"))?;
-            case.hold(phase)?;
-            let owner = case.spawn()?;
-            case.paused(phase)?;
             let inspect = send(&case, op(&id, Step::Inspect))?;
             let control = send(
                 &case,
@@ -328,13 +333,42 @@ fn download_controls_arriving_during_recovery_prevent_publication() -> io::Resul
                 wait(|| target.try_exists())?;
                 assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
                 assert_eq!(target.metadata()?.ino(), inode);
-                assert_eq!(fs::read(target)?, bytes);
+                assert_eq!(fs::read(target)?, 42u64.to_be_bytes());
             }
             drop(owner);
             let record = case._fixture.finish()?;
             assert_eq!(record.range_starts, [0, 3]);
             assert!(record.uploaded.is_empty());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn disconnected_client_during_verification_keeps_recovery_scheduled() -> io::Result<()> {
+    for stop in [false, true] {
+        let case = Case::new()?;
+        let (owner, id, inode) = paused_download(&case, "Verified")?;
+        let target = case.local.join(MOVIE);
+        let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+        partial.write_all(b"[6,")?;
+        drop(partial);
+        let control = stop.then(|| send(&case, Command::Stop)).transpose()?;
+        case.release()?;
+        if let Some(control) = control {
+            assert!(reply(control)?.stopped);
+            assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Verified);
+            assert!(!target.try_exists()?);
+            case.call(Command::Start)?;
+        }
+        wait(|| target.try_exists())?;
+        assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(target)?, 42u64.to_be_bytes());
+        drop(owner);
+        let record = case._fixture.finish()?;
+        assert_eq!(record.range_starts, [0, 3]);
+        assert!(record.uploaded.is_empty());
     }
     Ok(())
 }
