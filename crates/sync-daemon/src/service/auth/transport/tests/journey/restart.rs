@@ -445,10 +445,47 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
         assert_eq!(stored, DATA);
         if !lost {
             check_pending(&root, expected, (9, 9))?;
+            transfer_limit(&root)?;
+            check_pending(&root, expected, (9, 9))?;
             resolve_transfer(&root)?;
         }
     }
     Ok(())
+}
+
+fn transfer_limit(root: &Path) -> io::Result<()> {
+    let runtime = owner_runtime()?;
+    let before = Profile::open(root)?.runtime()?;
+    let catalog = listing(42, DATA)?.catalog;
+    let reset = UNIX_EPOCH + Duration::from_secs(800);
+    crate::service::auth::tests::transfer_quota(|transport, now| {
+        let mut profile = Profile::open(root)?;
+        transport.attach(profile.deadlines())?;
+        let mut auth = authenticated(transport);
+        let result = auth.begin_upload(
+            &mut profile,
+            &catalog,
+            &prepare_upload(),
+            &runtime,
+            |_, _, _, _| -> io::Result<Location> { panic!("duplicate upload") },
+        );
+        assert_eq!(
+            profile.deadlines().api()?,
+            Some(reset),
+            "missing transfer deadline"
+        );
+        assert_eq!(profile.deadlines().media()?, None);
+        match now {
+            200 => assert!(result.unwrap_err().to_string().contains("Rate limited")),
+            799 => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock),
+            800 => assert_eq!(result?, RemoteDecision::Inspect),
+            _ => unreachable!(),
+        }
+        assert_eq!(profile.runtime()?, before);
+        assert!(!profile.operation(7, REQUEST)?.upload_cleanup_pending());
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        Ok(())
+    })
 }
 
 fn resolve_transfer(root: &Path) -> io::Result<()> {

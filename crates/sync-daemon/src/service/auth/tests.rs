@@ -29,6 +29,23 @@ pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<
     receipt_server(false, run)
 }
 
+pub(super) fn transfer_quota(mut run: impl FnMut(Https, u64) -> io::Result<()>) -> io::Result<()> {
+    let route = "GET /v2/transfers/55";
+    let pending = r#"{"status":"OK","transfer":{"id":55,"status":"DOWNLOADING","file_id":null}}"#;
+    for (now, script) in [
+        (200, vec![ok(VALIDATE, USER), limited(route, 429)]),
+        (799, vec![]),
+        (800, vec![ok(VALIDATE, USER), ok(route, pending)]),
+    ] {
+        let server = Server::scripted(script, None, "fixture-token");
+        server.transport.set_time(now);
+        let result = run(server.transport.clone(), now);
+        server.done();
+        result?;
+    }
+    Ok(())
+}
+
 pub(super) fn receipt_server(
     transfer: bool,
     run: impl FnOnce(Https) -> io::Result<()>,
