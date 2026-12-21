@@ -51,6 +51,15 @@ impl Listener {
     }
 
     pub async fn serve_once(mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        self.exchange(dispatch).await
+    }
+
+    pub async fn serve_next(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        self.exchange(dispatch).await?;
+        self.pipe.disconnect()
+    }
+
+    async fn exchange(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
         timeout(Duration::from_secs(10), self.pipe.connect()).await??;
         let bytes = timeout(Duration::from_secs(1), read(&mut self.pipe)).await??;
         identity::client(&self.pipe, &self.user)?;

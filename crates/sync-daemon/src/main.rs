@@ -1,8 +1,11 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
 
+#[cfg(all(feature = "fixture", any(windows, test)))]
+mod shared;
+
 #[cfg(all(windows, feature = "fixture"))]
-fn pipe_fixture() -> std::io::Result<()> {
+fn pipe_fixture(shared: bool) -> std::io::Result<()> {
     use std::io::Write;
     use sync_client::{Command, Snapshot, pipe::Listener};
     sync_testkit::api::reject_ambient_auth()?;
@@ -10,7 +13,16 @@ fn pipe_fixture() -> std::io::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let listener = Listener::bind(u128::from(std::process::id()))?;
+            let mut listener = Listener::bind(u128::from(std::process::id()))?;
+            if shared {
+                let mut state = shared::Settings::open(std::env::current_dir()?)?;
+                loop {
+                    writeln!(std::io::stdout(), "ready")?;
+                    listener
+                        .serve_next(|command| state.dispatch(command))
+                        .await?;
+                }
+            }
             writeln!(std::io::stdout(), "ready")?;
             listener
                 .serve_once(|command| match command {
@@ -34,7 +46,11 @@ fn pipe_fixture() -> std::io::Result<()> {
 fn main() -> std::io::Result<()> {
     #[cfg(all(windows, feature = "fixture"))]
     if std::env::args_os().skip(1).eq(["--fixture-pipe"]) {
-        return pipe_fixture();
+        return pipe_fixture(false);
+    }
+    #[cfg(all(windows, feature = "fixture"))]
+    if std::env::args_os().skip(1).eq(["--fixture-shared"]) {
+        return pipe_fixture(true);
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return service::run();

@@ -11,9 +11,11 @@ on:
       - crates/sync-client/**
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/main.rs
+      - crates/sync-daemon/src/shared.rs
       - crates/sync-daemon/tests/named_pipe.rs
       - crates/sync-core/Cargo.toml
       - crates/sync-core/src/lib.rs
+      - crates/sync-core/src/limit.rs
       - crates/sync-core/src/filenames*
       - crates/sync-core/src/filenames/**
       - crates/sync-core/tests/filenames.rs
@@ -45,7 +47,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
           cargo test --frozen -p sync-client --features fixture-pipe --lib
-          cargo test --frozen -p sync-daemon --features fixture --test named_pipe
+          cargo test --frozen -p sync-daemon --features fixture --bin sync-daemon --test named_pipe
       - name: Build offline and run the filename corpus, rename control and blocked runner on NTFS
         env:
           CARGO_NET_OFFLINE: 'true'

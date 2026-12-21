@@ -1,4 +1,5 @@
 use crate::folders::{self, Accounts, Bindings, Catalog, FileId, Preview, Settings, Status};
+use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -6,19 +7,14 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use toml_edit::Document;
 
 mod journal;
 mod operation;
 pub use journal::{Boundary, Deadlines};
 pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, upload};
 
-const LIMIT: &str = "download_limit_kib";
-const INVALID: &str = "Set download_limit_kib to an integer from 1 to 1048576.";
-const STALE: &str = "Config changed. Read status and retry.";
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
-const MAX_CONFIG: u64 = 64 * 1024;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
@@ -46,27 +42,8 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
-    if text.len() > MAX_CONFIG as usize {
-        return Err(io::Error::other("Reduce config.toml to 64 KiB."));
-    }
-    let doc =
-        Document::parse(text).map_err(|_| io::Error::other("Fix TOML syntax in config.toml."))?;
-    if doc.iter().any(|(key, _)| !matches!(key, LIMIT | "folders")) {
-        return Err(io::Error::other(
-            "Keep only download_limit_kib and folders in config.toml.",
-        ));
-    }
-    let invalid = || io::Error::other(INVALID);
-    let field = doc.get(LIMIT).ok_or_else(invalid)?;
-    let kib = field
-        .as_integer()
-        .filter(|n| (1..=1_048_576).contains(n))
-        .ok_or_else(invalid)?;
-    Ok((
-        u32::try_from(kib).map_err(|_| invalid())?,
-        field.span().ok_or_else(invalid)?,
-        folders::accounts(doc.as_table())?,
-    ))
+    let (kib, span, doc) = limit::parse(text)?;
+    Ok((kib, span, folders::accounts(doc.as_table())?))
 }
 
 pub struct Profile {
@@ -485,8 +462,7 @@ impl Profile {
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
-        let mut next = self.active.clone();
-        next.replace_range(parse(&self.active)?.1, &kib.to_string());
+        let next = limit::edit(&self.active, kib)?;
         if next == self.active {
             return Ok(());
         }
