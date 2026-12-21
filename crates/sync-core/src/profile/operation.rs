@@ -1054,6 +1054,7 @@ impl Profile {
                                 return Err(stale());
                             }
                             op.staged(&scratch, &poll)?;
+                            observe(Boundary::BeforeInstall)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
                         }
                     }

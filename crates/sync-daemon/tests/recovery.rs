@@ -417,6 +417,7 @@ fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()>
         ("Verified", 2, Outcome::Verified),
         ("Ambiguous", 3, Outcome::Ambiguous),
         ("Backup", 3, Outcome::Ambiguous),
+        ("BeforeInstall", 3, Outcome::Ambiguous),
         ("Installed", 3, Outcome::Ambiguous),
         ("Recording", 3, Outcome::Ambiguous),
         ("Committed", 3, Outcome::Committed),
@@ -442,9 +443,10 @@ fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()>
         if matches!(phase, "Installed" | "Recording" | "Committed") {
             assert_eq!(fs::read(&target)?, b"new");
             assert_eq!(fs::read(&backup)?, b"old");
-        } else if phase == "Backup" {
+        } else if matches!(phase, "Backup" | "BeforeInstall") {
             assert!(!target.try_exists()?);
             assert_eq!(fs::read(&backup)?, b"old");
+            assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
         } else {
             assert_eq!(fs::read(&target)?, b"old");
         }
