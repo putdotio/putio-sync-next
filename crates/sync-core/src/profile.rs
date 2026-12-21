@@ -11,7 +11,7 @@ use toml_edit::Document;
 mod journal;
 mod operation;
 pub use journal::{Boundary, Deadlines};
-pub use operation::{Goal, Operation, Outcome, RemoteDecision, Retry, Source};
+pub use operation::{Goal, Operation, Outcome, RemoteDecision, Retry, Source, upload};
 
 const LIMIT: &str = "download_limit_kib";
 const INVALID: &str = "Set download_limit_kib to an integer from 1 to 1048576.";
