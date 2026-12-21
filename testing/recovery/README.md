@@ -16,6 +16,8 @@ cargo test --frozen -p sync-daemon --features fixture --test recovery trace::rep
 grep '^{' "$scratch/replay.log" > "$scratch/trace.jsonl"
 cargo test --frozen -p sync-daemon --features fixture --test recovery trace::replay_stranded_backup -- --exact --nocapture > "$scratch/rollback.log"
 grep '^{' "$scratch/rollback.log" > "$scratch/rollback.jsonl"
+cargo test --frozen -p sync-daemon --features fixture --test recovery reconcile::rollback_never_reports_success_with_an_editor_save_hidden_in_staging -- --exact --nocapture > "$scratch/retract.log"
+grep '^{' "$scratch/retract.log" > "$scratch/retract.jsonl"
 cd "$scratch"
 check() {
   env -i HOME="$PWD" TMPDIR="$PWD" PATH=/usr/bin:/bin /usr/bin/sandbox-exec \
@@ -51,21 +53,26 @@ check -workers 1 -Xmx256m -config Clobber.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config IgnoreRevision.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config RequireOldInode.cfg Reconcile.tla
 check -workers 1 -Xmx256m -config RequireLocal.cfg Remote.tla
+check -workers 1 -Xmx256m -config UncheckedRetract.cfg Retract.tla
 ```
 
 `RequireLocal` must violate `ReleasesClaim` when local edits follow submission.
-All three searches must exit `0` with empty queues. The broken trace checks
-must exit `20` at `Die` (receipt survived) and `Rollback` (phase changed to
-`RollingBack`). Require exit `0` and no ignored observations on each real config.
+`UncheckedRetract` must violate `Visible` after `Inspect → Save → Move → Resume`.
+All four searches must exit `0` with empty queues. The broken trace checks
+must exit `20` at `Die`, `Rollback` and the first `Resume`, respectively.
+Require exit `0` and no ignored observations on each real config.
 
 ```sh
 check -workers 1 -Xmx256m -json -config Recovery.cfg Recovery.tla
 check -workers 1 -Xmx256m -json -config Remote.cfg Remote.tla
 check -workers 1 -Xmx256m -json -config Reconcile.cfg Reconcile.tla
+check -workers 1 -Xmx256m -json -config Retract.cfg Retract.tla
 check conform -json -config VolatileReceipt.cfg -trace trace.jsonl Recovery.tla
 check conform -json -config Recovery.cfg -trace trace.jsonl Recovery.tla
 check conform -json -config Stranded.cfg -trace rollback.jsonl Reconcile.tla
 check conform -json -config Reconcile.cfg -trace rollback.jsonl Reconcile.tla
+check conform -json -config UncheckedRetract.cfg -trace retract.jsonl Retract.tla
+check conform -json -config Retract.cfg -trace retract.jsonl Retract.tla
 ```
 
 [Recovery](Recovery.tla) starts with two verified replacements for one generation.
@@ -84,6 +91,12 @@ journal phase, configuration revision and both copies. `RollbackProgress`
 checks that each attempted rollback advances when the original pair is available
 and the path is clear. It assumes intact private files. No model guarantees
 eventual execution, power-loss durability or live server behavior.
+
+[Retract](Retract.tla) follows an editor save from the destination into staging.
+The [test](../../crates/sync-daemon/tests/recovery/reconcile.rs) checks the claim across restart.
+The trace observes the target, stage, backup and recovered copy. `Resume` combines
+verification and restoration. An open descriptor can still change retained bytes
+after the last check, including after rollback returns. Never discard unverified staging files.
 
 The fixture runs explicit operations on files at the root of a folder pair.
 It stages files on the same volume in the private profile. A replacement leaves

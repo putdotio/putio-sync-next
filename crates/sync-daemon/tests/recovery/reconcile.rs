@@ -203,18 +203,28 @@ fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io:
     let target = case.local.join(MOVIE);
     let stage = case.root.join(format!("{SECOND}.stage"));
     let undo = || op(SECOND, Step::Rollback);
-    case.hold("BeforeRetract")?;
+    case.hold("RollingBack")?;
     let result = thread::scope(|scope| -> io::Result<_> {
         let reply = scope.spawn(|| case.status(undo()));
+        case.paused("RollingBack")?;
+        trace::retract(&case, "")?;
+        case.hold("BeforeRetract")?;
         case.paused("BeforeRetract")?;
+        trace::retract(&case, "Inspect")?;
         let edited = case.local.join("editor.tmp");
         fs::write(&edited, b"editor save")?;
         fs::rename(edited, &target)?;
+        trace::retract(&case, "Save")?;
+        case.hold("Retracted")?;
+        case.paused("Retracted")?;
+        trace::retract(&case, "Move")?;
         case.release()?;
         Ok(reply.join().unwrap())
     })?;
+    trace::retract(&case, "Resume")?;
     drop(owner);
     let _next = case.start()?;
+    trace::retract(&case, "Restart")?;
     let state = case.status(op(SECOND, Step::Inspect))?;
     let message = result.unwrap_err().to_string();
     assert!(message.contains(&format!("{SECOND}.stage")), "{message}");
@@ -226,8 +236,11 @@ fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io:
     );
     assert_eq!(fs::read(&stage)?, b"editor save");
     assert!(case.call(undo()).is_err());
+    trace::retract(&case, "Resume")?;
     fs::rename(&stage, case.local.join("recovered"))?;
+    trace::retract(&case, "Recover")?;
     assert_eq!(case.status(undo())?, Outcome::RolledBack);
+    trace::retract(&case, "Resume")?;
     assert_eq!(fs::read(&target)?, b"old");
     assert_eq!(fs::read(case.local.join("recovered"))?, b"editor save");
     Ok(())
