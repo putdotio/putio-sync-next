@@ -184,8 +184,10 @@ impl Media {
         if offset != 0 {
             source.recheck(api).await?;
         }
-        self.stream(account, file.id, offset, file.size, stage)
-            .await?;
+        if offset == 0 || offset < file.size {
+            self.stream(account, file.id, offset, file.size, stage)
+                .await?;
+        }
         if verify_stage(stage, source.bytes)? != checksum {
             return Err(invalid());
         }
