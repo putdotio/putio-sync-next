@@ -1,18 +1,21 @@
 ---
 name: verify-native-vault
-description: Verify session restore, lock handling and logout when profile keys, OsVault, Auth or native Keychain and Secret Service fixtures change.
+description: Verify restore, lock handling, logout and private upload cleanup after changes to Auth, vault keys, upload wakeups, receipts, Keychain or Secret Service.
 ---
 
-# Verify native session restore and logout
+# Verify native sessions and upload cleanup
 
 Restore only the saved identity. A locked store must keep the profile signed out.
 After successful logout, only the selected profile loses its saved credential.
 
-synced-at: `a5a36684a22289fff81ad519c2271f42e9b27c41`
+Remove a managed upload location only after saving a file receipt and checking the session binding.
 
-[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50718342036):
+synced-at: `41680ebbe1def4b93680740def12fb792a780271`
+
+[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50795951247):
 both platforms refused locked restore, restored both profiles after unlock and caught changed token identity and skipped logout.
 Linux restarted GNOME Keyring. macOS distinguished an unlocked item denial from a locked Keychain.
+Both workers resumed at byte four and removed the confirmed session.
 
 ## Run
 
@@ -42,9 +45,11 @@ everystate -json Vault.tla
 Require exit 0, `status: ok` and an empty queue. Local macOS ARM64: 36 distinct states.
 Exit 13 indicates a liveness violation. Any unexpected exit or property fails verification.
 
+Run the [upload cleanup model and HTTPS journey](features/upload.md) before the hosted checks.
+
 ## Hosted macOS and Linux
 
-Use the [restore and logout journey](features/logout.md) on a clean, reviewed main revision.
+Follow the [restore and logout journey](features/logout.md) and the [upload phases](features/upload.md#hosted-phases) in the same run on a clean, reviewed main revision.
 Confirm `git merge-base --is-ancestor HEAD origin/main`. Record `git rev-parse HEAD`.
 Launch the [workflow](../../../.github/workflows/native-vault.yml) from the checkout root:
 
