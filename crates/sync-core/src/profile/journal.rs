@@ -1,6 +1,6 @@
 use super::operation::{Operation, Outcome};
-use crate::filenames::Directory;
-use crate::planner::{Baseline, Verified};
+use crate::filenames::{Directory, Mapping};
+use crate::planner::{Baseline, Receipt, Verified};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -68,13 +68,16 @@ struct Downloads {
 
 impl Downloads {
     fn record(&mut self, op: &Operation) {
-        let id = op.mapping.id;
+        let id = op.original_id();
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
                 if op.download_only() {
                     self.files.insert(id, op.clone());
                 } else {
                     self.files.remove(&id);
+                    if op.mapping.id != id {
+                        self.files.remove(&op.mapping.id);
+                    }
                 }
             }
             Outcome::Cancelled | Outcome::RolledBack => (),
@@ -150,6 +153,24 @@ fn decode(id: &str, data: &[u8], key: &[u8], ambiguous: bool) -> io::Result<Oper
     Ok(op)
 }
 
+fn check_replacement(
+    op: &Operation,
+    names: &BTreeMap<u64, Mapping>,
+    files: &BTreeMap<u64, Receipt>,
+) -> io::Result<Option<u64>> {
+    let Some((original, previous)) = op.replacement() else {
+        return Ok(None);
+    };
+    if names.get(&original.id) != Some(&original)
+        || files.get(&original.id) != Some(&previous)
+        || names.contains_key(&op.mapping.id)
+        || files.contains_key(&op.mapping.id)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(original.id))
+}
+
 fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads>> {
     let mut expected = BTreeMap::new();
     let mut downloads = BTreeMap::<_, Downloads>::new();
@@ -197,6 +218,10 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
                     return Err(invalid());
                 }
             } else {
+                if let Some(original) = check_replacement(&op, names, files)? {
+                    names.remove(&original);
+                    files.remove(&original);
+                }
                 files.insert(op.mapping.id, file);
                 names.insert(op.mapping.id, op.mapping.clone());
             }
@@ -449,6 +474,47 @@ impl Journal {
         decode(id, &data, &key, ambiguous).map(Some)
     }
 
+    pub(super) fn can_reconcile_upload(&self, op: &Operation, target: u64) -> io::Result<bool> {
+        for downloads in self.downloads.values() {
+            for request in downloads.pending.values().flatten() {
+                if request == &op.id {
+                    continue;
+                }
+                let other = self.get(request)?.ok_or_else(invalid)?;
+                if other.directory.account != op.directory.account {
+                    continue;
+                }
+                if (target != op.mapping.id && other.mapping.id == target)
+                    || (other.claimed() && other.mapping.id == op.mapping.id)
+                    || other
+                        .confirmed_file()
+                        .is_some_and(|id| id == target || id == op.mapping.id)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if target != op.mapping.id {
+            let db = self.db.lock()?;
+            let mut directories = db
+                .prepare("SELECT scope,files FROM directories")
+                .map_err(sql)?;
+            let mut rows = directories.query([]).map_err(sql)?;
+            while let Some(row) = rows.next().map_err(sql)? {
+                let (directory, _): (Directory, Vec<u8>) =
+                    serde_json::from_slice(&row.get::<_, Vec<u8>>(0).map_err(sql)?)?;
+                if directory.account == op.directory.account {
+                    let files: BTreeMap<u64, Receipt> =
+                        serde_json::from_slice(&row.get::<_, Vec<u8>>(1).map_err(sql)?)?;
+                    if files.contains_key(&target) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn latest(&self, account: u64) -> io::Result<Option<String>> {
         self.db
             .lock()?
@@ -543,6 +609,8 @@ impl Journal {
             .map_err(sql)?;
         if op.claimed() {
             let resources = op.resources();
+            let claiming =
+                insert || (!op.remote_update() && matches!(op.outcome, Outcome::Ambiguous(_)));
             let mut claims = tx
                 .prepare("SELECT id,data FROM operations WHERE scope=?1 AND ambiguous=1 AND id<>?2")
                 .map_err(sql)?;
@@ -550,10 +618,11 @@ impl Journal {
             while let Some(row) = rows.next().map_err(sql)? {
                 let id: String = row.get(0).map_err(sql)?;
                 let pending = decode(&id, &row.get::<_, Vec<u8>>(1).map_err(sql)?, &key, true)?;
-                if pending
-                    .resources()
-                    .iter()
-                    .any(|resource| resources.contains(resource))
+                if (claiming && pending.confirmed_file() == Some(op.mapping.id))
+                    || pending
+                        .resources()
+                        .iter()
+                        .any(|resource| resources.contains(resource))
                 {
                     return Err(io::Error::other(format!(
                         "File already reserved. Inspect request {id} before retrying."
@@ -575,6 +644,12 @@ impl Journal {
                 baseline.names.forget(op.mapping.id);
                 baseline.names.checkpoint()?
             } else {
+                if let Some(original) =
+                    check_replacement(op, baseline.names.entries(), &baseline.files)?
+                {
+                    baseline.names.forget(original);
+                    baseline.files.remove(&original);
+                }
                 baseline.files.insert(op.mapping.id, receipt);
                 baseline.names.promote(op.mapping.clone())?.checkpoint()?
             };

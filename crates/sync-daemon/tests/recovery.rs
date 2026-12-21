@@ -1,5 +1,7 @@
 #![cfg(all(feature = "fixture", any(target_os = "macos", target_os = "linux")))]
 
+#[path = "recovery/receipts.rs"]
+mod receipts;
 #[path = "recovery/reconcile.rs"]
 mod reconcile;
 #[path = "recovery/removal_trace.rs"]
@@ -265,7 +267,7 @@ impl Case {
             assert!(NameMap::reopen(changed, &names).is_err());
         }
         let mut query = db
-            .prepare("SELECT data FROM operations ORDER BY rowid")
+            .prepare("SELECT data FROM operations ORDER BY updated")
             .unwrap();
         let mut receipts = std::collections::BTreeMap::new();
         let mut count = 0;
@@ -275,6 +277,9 @@ impl Case {
                 let value = &record["outcome"][outcome];
                 if !value.is_null() {
                     count += 1;
+                    if let Some(from) = record["change"]["Rebind"]["from"].as_u64() {
+                        assert!(receipts.remove(&from.to_string()).is_some());
+                    }
                     receipts.insert(record["mapping"]["id"].to_string(), value.clone());
                 }
             }
