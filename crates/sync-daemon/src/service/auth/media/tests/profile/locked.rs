@@ -38,12 +38,12 @@ fn rename_denied_after_backup_keeps_both_files_for_recovery() -> io::Result<()> 
     let directory = File::open(pair.target.parent().unwrap())?;
     let permissions = directory.metadata()?.permissions();
     let mut denied = false;
-    let result = {
+    {
         let _restore = RestorePermissions {
             directory: &directory,
             original: &permissions,
         };
-        pair.open()?.advance(
+        let result = pair.open()?.advance(
             7,
             REPLACEMENT,
             Goal::Commit,
@@ -59,10 +59,16 @@ fn rename_denied_after_backup_keeps_both_files_for_recovery() -> io::Result<()> 
                 }
                 Ok(())
             },
-        )
-    };
-    assert!(denied);
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        );
+        assert!(denied);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            pair.advance_request(REPLACEMENT, Goal::Commit)
+                .unwrap_err()
+                .to_string(),
+            "Restore write access to the folder."
+        );
+    }
     assert_eq!(directory.metadata()?.permissions(), permissions);
     assert_eq!(
         pair.open()?.operation(7, REPLACEMENT)?.outcome,
