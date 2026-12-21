@@ -53,12 +53,20 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
     case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     let restarted = case.start()?;
-    assert_eq!(case.status(op(SECOND, Step::Retry))?, Outcome::Ambiguous);
+    let retry = case.call(op(SECOND, Step::Retry))?;
+    assert_eq!(retry.operation.unwrap().outcome, Outcome::Ambiguous);
+    let warning = retry.warning.unwrap();
+    assert!(warning.contains("Do not resubmit"));
+    assert!(!warning.contains("fixture-1"));
+    assert!(!warning.contains(SECOND));
     claim(&case, SECOND, Phase::Review, (0, 3))?;
     drop(restarted);
     let last = case.start()?;
-    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
-    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    let inspected = case.call(op(SECOND, Step::Inspect))?;
+    assert_eq!(inspected.operation.unwrap().outcome, Outcome::Ambiguous);
+    assert_eq!(inspected.warning, Some(warning));
+    let refusal = case.call(op(SECOND, Step::Retry)).unwrap_err();
+    assert!(refusal.to_string().contains("Inspect the upload"));
     case.files(&[(2, MOVIE, b"new")])?;
     assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
     assert!(case.call(prepare(THIRD, 2)).is_err());
@@ -106,6 +114,7 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     assert_eq!(resumed?, Outcome::Ambiguous);
     assert!(case.call(op(loser, Step::Inspect)).is_err());
     claim(&case, winner, Phase::ReceiptUnknown, (3, 3))?;
+    assert_eq!(case.call(op(winner, Step::Inspect))?.warning, None);
 
     fs::write(&local, b"later")?;
     case.files(&[(2, MOVIE, b"bad")])?;

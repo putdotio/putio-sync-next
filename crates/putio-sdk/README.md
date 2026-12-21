@@ -26,8 +26,9 @@ The server caps `transfers` at 10,000 results. Check a missing transfer directly
 After a rate limit, wait until `RateLimit::retry_at` before retrying a safe read.
 If an upload reply is lost, call `upload_offset`. Only `ResumeAt` permits sending more bytes.
 The server returns the receipt on the final PATCH and can then remove the session.
-For `ReceiptUnknown` or `UploadMissing`, check remote identity against the saved operation.
-Keep the operation unresolved if identity is uncertain. Never replay a final write to recover a receipt.
+For `ReceiptUnknown`, check the original remote file ID and verified content against the saved operation.
+For `UploadMissing`, retain the attempted range for review. Matching bytes alone cannot confirm completion.
+Never replay a final write to recover a receipt.
 Keep upload locations, raw requests, responses and underlying error details private.
 
 ## Development

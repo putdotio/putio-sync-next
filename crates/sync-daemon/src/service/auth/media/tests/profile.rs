@@ -375,6 +375,9 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
         .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
     assert_eq!(pair.outcome()?, Outcome::Cancelled);
     assert_eq!(fs::read(&stage)?, corrupt);
+    let (operation, warning) = pair.open()?.inspect_operation(7, REQUEST)?;
+    assert_eq!(operation.outcome, Outcome::Cancelled);
+    assert!(warning.unwrap().contains("may still use disk space"));
     let mut owner = pair.open()?;
     let next = owner.prepare_local(
         &pair.read()?,
@@ -387,6 +390,61 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
     assert_eq!(next.outcome, Outcome::Intent);
     assert_eq!(fs::read(stage)?, corrupt);
     assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn inspection_keeps_the_journal_visible_when_the_profile_path_changes() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let profile = pair.open()?;
+    let moved = pair.root.with_file_name("moved");
+    fs::rename(&pair.root, &moved)?;
+    let missing = profile.inspect_operation(7, REQUEST);
+    fs::create_dir(&pair.root)?;
+    let replaced = profile.inspect_operation(7, REQUEST);
+    let wrong_account = profile.inspect_operation(8, REQUEST);
+    fs::remove_dir(&pair.root)?;
+    fs::rename(&moved, &pair.root)?;
+    for result in [missing, replaced] {
+        let (operation, warning) = result?;
+        assert_eq!(operation.outcome, Outcome::Intent);
+        assert!(warning.unwrap().contains("Could not check"));
+    }
+    assert!(wrong_account.is_err());
+    assert_eq!(profile.inspect_operation(7, REQUEST)?.1, None);
+    Ok(())
+}
+
+#[test]
+fn interrupted_creation_preserves_unclaimed_bytes_and_allows_a_new_request() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let interrupted = pair.stage_observed(REQUEST, DATA, [], metadata(DATA), None, |boundary| {
+        if boundary == Boundary::Created {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    let stage = pair.root.join(format!("{REQUEST}.stage"));
+    assert_eq!(stage.metadata()?.len(), 0);
+    fs::write(&stage, b"unexpected")?;
+    let error = pair.stage([], metadata(DATA)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        error.to_string(),
+        "Cannot verify the existing staging file. Cancel this request and retry with a new request ID."
+    );
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    pair.open()?
+        .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
+    assert_eq!(pair.outcome()?, Outcome::Cancelled);
+    assert!(!pair.target.try_exists()?);
+    let next = "1123456789abcdef0123456789abcdef";
+    pair.begin("films", FILE, next)?;
+    let staged = pair.download(next, DATA, full(DATA))?;
+    pair.commit_download(next, DATA, staged, None)?;
+    assert_eq!(fs::read(stage)?, b"unexpected");
     Ok(())
 }
 
