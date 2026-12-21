@@ -1,3 +1,4 @@
+use super::client;
 use crate::service::UploadIo;
 use putio_sdk::{AccessToken, Request, Response, Transport, Upload};
 use std::path::{Path, PathBuf};
@@ -94,13 +95,6 @@ impl Loopback {
 pub(in crate::service) fn enabled(root: &Path, remote: u64) -> io::Result<bool> {
     root.join(format!("drop-upload-reply-{remote}"))
         .try_exists()
-}
-
-fn client(root: &Path) -> io::Result<Client> {
-    Client::new(
-        &fs::read_to_string(root.join("endpoint"))?,
-        fs::read_to_string(root.join("credential"))?,
-    )
 }
 
 fn session(length: u64) -> io::Result<Upload> {

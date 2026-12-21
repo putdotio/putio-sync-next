@@ -6,6 +6,58 @@ use sync_core::profile::{Boundary, Goal, Outcome as State, Profile, Source};
 
 pub(super) mod upload;
 
+fn client(root: &Path) -> io::Result<sync_testkit::api::Client> {
+    sync_testkit::api::Client::new(
+        &std::fs::read_to_string(root.join("endpoint"))?,
+        std::fs::read_to_string(root.join("credential"))?,
+    )
+}
+
+fn range_download(
+    root: &Path,
+    expected: &[u8; 8],
+    offset: u64,
+    stage: &mut (impl io::Read + io::Write),
+) -> io::Result<()> {
+    use sync_testkit::api::RANGE;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if offset > 8 {
+        return Err(invalid());
+    }
+    let mut prefix = [0; 8];
+    let start = usize::try_from(offset).map_err(|_| invalid())?;
+    stage.read_exact(&mut prefix[..start])?;
+    if prefix[..start] != expected[..start] || stage.read(&mut [0])? != 0 {
+        return Err(invalid());
+    }
+    if start == expected.len() {
+        return Ok(());
+    }
+    let reply = client(root)?.request(RANGE, &format!("Range: bytes={offset}-\r\n"), &[])?;
+    let head = putio_sdk::Response {
+        status: reply.status,
+        headers: reply
+            .headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
+            .collect(),
+        body: Vec::new(),
+    };
+    let mut body = head.download_body(offset, 8).map_err(|_| invalid())?;
+    let suffix = body.chunk(&reply.body).map_err(|_| invalid())?;
+    body.finish().map_err(|_| invalid())?;
+    if suffix != &expected[start..] {
+        return Err(invalid());
+    }
+    if start == 0 && root.join("interrupt-range").try_exists()? {
+        stage.write_all(&suffix[..3])?;
+        return Err(io::Error::other("Fixture interrupted range"));
+    }
+    stage.write_all(suffix)
+}
+
 pub(super) fn barrier(root: &Path, phase: Boundary) -> io::Result<()> {
     sync_testkit::save_barrier(root, &format!("{phase:?}"))
 }
@@ -72,6 +124,42 @@ pub(super) fn dispatch(
             name,
         } => {
             super::folders::check_account(catalog, account)?;
+            if root.join("range-download").try_exists()? {
+                let files = sync_testkit::replica(root)?;
+                let [(2, _, bytes)] = files.as_slice() else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                let expected: &[u8; 8] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let scan = sync_core::profile::Rescan {
+                    account,
+                    revision,
+                    pair: &name,
+                    now: sync_testkit::clock(root)?,
+                };
+                let op = profile.rescan_with(
+                    scan,
+                    || {
+                        let current = read()?.catalog;
+                        let mut verified = current.clone();
+                        verified.verify_bytes(2, expected)?;
+                        if current != verified {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        Source::new(current, Default::default())
+                    },
+                    |op, offset, stage| {
+                        if op.mapping.id != 2 {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        range_download(root, expected, offset, stage)
+                    },
+                    observe,
+                )?;
+                return Ok((op.map(view), None));
+            }
             let operation = profile
                 .rescan_local(
                     account,

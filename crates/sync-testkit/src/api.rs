@@ -128,6 +128,7 @@ impl Response {
 #[derive(Default)]
 pub struct Record {
     pub requests: Vec<String>,
+    pub range_starts: Vec<usize>,
     pub upload_metadata: Option<String>,
     pub uploaded: Vec<u8>,
 }
@@ -196,6 +197,7 @@ impl Api {
                         .parse::<usize>()
                         .ok()
                 });
+                self.record.range_starts.extend(start);
                 match start {
                     Some(n) if n < size => Response::new(
                         206,

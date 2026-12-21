@@ -11,6 +11,59 @@ fn rescan(revision: u64) -> Command {
 }
 
 #[test]
+fn streamed_rescan_reopens_the_same_file_and_requests_only_the_suffix() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use sync_testkit::api::{RANGE, VALIDATE};
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    fs::write(case.root.join("range-download"), b"")?;
+    let fault = case.root.join("interrupt-range");
+    fs::write(&fault, b"")?;
+    assert!(
+        case.call(rescan(2))
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted range")
+    );
+    let snapshot = case.call(Command::Snapshot)?;
+    let request = snapshot.operation.unwrap().request;
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = stage.metadata()?.ino();
+    assert_eq!(fs::read(&stage)?, &bytes[..3]);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    drop(owner);
+    fs::remove_file(fault)?;
+    let owner = case.start()?;
+    fs::write(&stage, b"bad")?;
+    assert!(case.call(rescan(2)).is_err());
+    assert_eq!(fs::read(&stage)?, b"bad");
+    assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+    fs::write(&stage, &bytes[..3])?;
+    let result = case.call(rescan(2))?;
+    let committed = result.operation.unwrap();
+    assert_eq!(committed.request, request);
+    assert_eq!(committed.outcome, Outcome::Committed);
+    drop(owner);
+    let owner = case.start()?;
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, bytes);
+    assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
+    assert!(case.plan()?.is_empty());
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(
+        record.requests,
+        [VALIDATE, RANGE, VALIDATE, RANGE, VALIDATE]
+    );
+    assert_eq!(record.range_starts, [0, 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
