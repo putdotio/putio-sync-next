@@ -817,6 +817,19 @@ impl Profile {
         };
         op.validate(request)?;
         op.original(&poll)?;
+        if op.download == Some(Download::Explicit) {
+            for id in self.journal.pending_in(&op.pair_key()?) {
+                let pending = self.journal.get(id)?.ok_or_else(stale)?;
+                if pending.download == Some(Download::Rescan) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "Automatic download {id} is pending. Rescan the folder or inspect that request before starting another download."
+                        ),
+                    ));
+                }
+            }
+        }
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.journal.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;

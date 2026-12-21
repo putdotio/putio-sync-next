@@ -449,10 +449,15 @@ impl Journal {
         Ok(removed)
     }
 
-    pub(super) fn has_pending(&self, key: &[u8]) -> bool {
+    pub(super) fn pending_in(&self, key: &[u8]) -> impl Iterator<Item = &String> {
         self.downloads
             .get(key)
-            .is_some_and(|pair| !pair.pending.is_empty())
+            .into_iter()
+            .flat_map(|pair| pair.pending.values().flatten())
+    }
+
+    pub(super) fn can_resume(&self, key: &[u8], request: &str) -> bool {
+        self.pending_in(key).all(|id| id == request)
     }
 
     pub(super) fn can_download(

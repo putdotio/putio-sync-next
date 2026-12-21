@@ -109,6 +109,7 @@ impl Profile {
                 && op.streamed
                 && op.resumable_download()
                 && matches!(op.outcome, Outcome::Allocated(_))
+                && self.journal.can_resume(&op.pair_key()?, request)
             {
                 requests.push(op.id);
             }
@@ -186,8 +187,10 @@ impl Profile {
             };
             let op = self.journal.download(&key, id)?;
             let request = match op {
-                Some(op) if op.resumable_download() => op.id,
-                _ if self.journal.has_pending(&key) => continue,
+                Some(op) if op.resumable_download() && self.journal.can_resume(&key, &op.id) => {
+                    op.id
+                }
+                _ if self.journal.pending_in(&key).next().is_some() => continue,
                 Some(op)
                     if item.action == Action::ReviewMissing(Side::Local)
                         && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
