@@ -20,6 +20,7 @@ pub const APPEND: &str = "PATCH /tus/1";
 pub const TRANSFERS: &str = "GET /v2/transfers/list";
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_REPLY: usize = 8192;
 const MAX_BODY: usize = 4096;
 
 pub fn reject_ambient_auth() -> io::Result<()> {
@@ -51,6 +52,45 @@ pub struct Client {
     token: String,
 }
 
+fn read_range(
+    elapsed: impl Fn() -> Duration,
+    mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
+    mut interrupted: impl FnMut() -> bool,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; MAX_REPLY];
+    let mut used = 0;
+    while used < MAX_REPLY {
+        let remaining = TIMEOUT.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let wait = if used == 0 {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining
+        };
+        match read(&mut bytes[used..], wait) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if used == 0
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if interrupted() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(used);
+    Ok(bytes)
+}
+
 impl Client {
     pub fn new(address: &str, token: String) -> io::Result<Self> {
         let addr = endpoint(address)?;
@@ -61,40 +101,32 @@ impl Client {
     }
 
     pub fn request(&self, route: &str, headers: &str, body: &[u8]) -> io::Result<Response> {
-        self.exchange(route, headers, body, |_| Ok(()))
+        self.exchange(route, headers, body, |stream| {
+            let mut bytes = Vec::new();
+            stream.take(MAX_REPLY as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
     }
 
     pub fn range(
         &self,
         route: &str,
         headers: &str,
-        mut interrupted: impl FnMut() -> bool,
+        interrupted: impl FnMut() -> bool,
     ) -> io::Result<Response> {
         if !matches!(route, RANGE | MUSIC_RANGE) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.exchange(route, headers, &[], |stream| {
-            let deadline = Instant::now() + TIMEOUT;
-            stream.set_read_timeout(Some(Duration::from_millis(25)))?;
-            loop {
-                match stream.peek(&mut [0]) {
-                    Ok(_) => return stream.set_read_timeout(Some(TIMEOUT)),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        if interrupted() {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(error);
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            let start = Instant::now();
+            read_range(
+                || start.elapsed(),
+                |buf, wait| {
+                    stream.set_read_timeout(Some(wait))?;
+                    stream.read(buf)
+                },
+                interrupted,
+            )
         })
     }
 
@@ -103,7 +135,7 @@ impl Client {
         route: &str,
         headers: &str,
         body: &[u8],
-        before_read: impl FnOnce(&TcpStream) -> io::Result<()>,
+        receive: impl FnOnce(&mut TcpStream) -> io::Result<Vec<u8>>,
     ) -> io::Result<Response> {
         let mut stream = TcpStream::connect_timeout(&self.addr.into(), TIMEOUT)?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -120,9 +152,7 @@ impl Client {
             body.len()
         )?;
         stream.write_all(body)?;
-        before_read(&stream)?;
-        let mut bytes = Vec::new();
-        stream.take(8192).read_to_end(&mut bytes)?;
+        let bytes = receive(&mut stream)?;
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut response = httparse::Response::new(&mut headers);
         let httparse::Status::Complete(offset) =
@@ -459,6 +489,28 @@ impl Drop for Fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_fragments_and_signals_share_one_deadline() {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut waits = Vec::new();
+        let result = read_range(
+            || clock.get(),
+            |buf, wait| {
+                waits.push(wait.as_millis());
+                let elapsed = [10, 20, 1000, 970][waits.len() - 1];
+                clock.set(clock.get() + Duration::from_millis(elapsed));
+                if waits.len() == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = b'H';
+                Ok(1)
+            },
+            || panic!("signal mistaken for a control"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(waits, [25, 25, 1970, 970]);
+    }
 
     #[test]
     fn accept_headers_across_reads() -> io::Result<()> {
