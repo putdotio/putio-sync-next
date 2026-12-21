@@ -1,8 +1,8 @@
 use super::{CREATED, DATA, Endpoint, FINISHED, LOCATION, Reply, client, exercise};
 use crate::service::auth::vault::{Failure, upload::Location};
 use putio_sdk::{Append, ErrorKind, FileId, UploadState};
-use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 use std::{fs, io};
 use sync_core::folders::{Catalog, Entry, PlanItem};
 use sync_core::planner::Action;
@@ -25,15 +25,18 @@ fn listing(id: u64, bytes: &[u8]) -> io::Result<Source> {
     Source::new(catalog, [(id, bytes.to_vec())].into())
 }
 
-fn seed(root: &Path, local: &Path) -> io::Result<()> {
-    fs::create_dir(root)?;
-    fs::create_dir(local)?;
+fn seed(scratch: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let base = scratch.canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("files");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
     let initial = "download_limit_kib = 100\n";
     fs::write(root.join("config.toml"), initial)?;
     let config = format!(
         "{initial}[folders.7.pairs.files]\nlocal = {local:?}\nremote = 0\nmode = 'two-way'\n"
     );
-    let mut profile = Profile::open(root)?;
+    let mut profile = Profile::open(&root)?;
     let source = listing(2, b"old")?;
     let token = profile.preview(&source.catalog, 1, config)?.token.clone();
     profile.apply(&source.catalog, &token, |_| Ok(()))?;
@@ -49,17 +52,38 @@ fn seed(root: &Path, local: &Path) -> io::Result<()> {
         )?;
     }
     assert_eq!(fs::read(local.join(NAME))?, b"old");
-    fs::write(local.join(NAME), DATA)
+    fs::write(local.join(NAME), DATA)?;
+    Ok((root, local))
+}
+
+fn journey<const N: usize>(
+    root: &Path,
+    script: [(&'static str, Reply); N],
+    run: impl FnOnce(&Path, Endpoint) -> io::Result<()> + Send + 'static,
+) -> Vec<u8> {
+    let owner = root.to_owned();
+    exercise(script, async move |server| {
+        tokio::task::spawn_blocking(move || run(&owner, server))
+            .await
+            .unwrap()
+            .unwrap();
+    })
 }
 
 fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> + '_ {
+    let attempt = timed_attempts(root, server);
+    move |chunk| attempt(chunk, 100)
+}
+
+fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
     let slot = Location::mock(root, 7, REQUEST, 9);
     assert!(matches!(slot.load(), Err(Failure::Missing)));
-    move |chunk| {
+    move |chunk, now| {
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;
         let transport = server.transport();
+        transport.set_time(now);
         transport.attach(profile.deadlines())?;
         let mut sdk = client(transport.clone());
         let decision = profile.begin_upload(&source, 2, "files", 2, REQUEST, |file| {
@@ -124,12 +148,9 @@ fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
 #[test]
 fn lost_patch_resumes_after_profile_reopen_and_rebinds_only_verified_bytes() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
-    let base = scratch.path().canonicalize()?;
-    let root = base.join("profile");
-    let local = base.join("files");
-    seed(&root, &local)?;
-    let owner = root.clone();
-    let stored = exercise(
+    let (root, local) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
         [
             ("POST", Reply::Headers(CREATED)),
             ("HEAD", Reply::Offset),
@@ -142,12 +163,7 @@ fn lost_patch_resumes_after_profile_reopen_and_rebinds_only_verified_bytes() -> 
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Headers(FINISHED)),
         ],
-        async move |server| {
-            tokio::task::spawn_blocking(move || upload(&owner, server))
-                .await
-                .unwrap()
-                .unwrap();
-        },
+        upload,
     );
     assert_eq!(stored, DATA);
     let file = local.join(NAME);
@@ -204,11 +220,9 @@ fn missing_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
         (9, Reply::Offset, Phase::ReceiptUnknown),
     ] {
         let scratch = tempfile::tempdir()?;
-        let base = scratch.path().canonicalize()?;
-        let root = base.join("profile");
-        seed(&root, &base.join("files"))?;
-        let owner = root.clone();
-        let stored = exercise(
+        let (root, _) = seed(scratch.path())?;
+        let stored = journey(
+            &root,
             [
                 ("POST", Reply::Headers(CREATED)),
                 ("HEAD", Reply::Offset),
@@ -217,19 +231,14 @@ fn missing_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
                 ("PATCH", Reply::Lost),
                 ("HEAD", probe),
             ],
-            async move |server| {
-                tokio::task::spawn_blocking(move || -> io::Result<()> {
-                    let attempt = attempts(&owner, server);
-                    failure(attempt(4), ErrorKind::Transport);
-                    failure(attempt(end - 4), ErrorKind::Transport);
-                    check_pending(&owner, Phase::Bound, (4, end))?;
-                    assert_eq!(attempt(9)?, phase);
-                    assert_eq!(attempt(9).unwrap_err().kind(), io::ErrorKind::InvalidData);
-                    Ok(())
-                })
-                .await
-                .unwrap()
-                .unwrap();
+            move |root, server| {
+                let attempt = attempts(root, server);
+                failure(attempt(4), ErrorKind::Transport);
+                failure(attempt(end - 4), ErrorKind::Transport);
+                check_pending(root, Phase::Bound, (4, end))?;
+                assert_eq!(attempt(9)?, phase);
+                assert_eq!(attempt(9).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                Ok(())
             },
         );
         assert_eq!(stored, DATA[..usize::try_from(end).unwrap()]);
@@ -256,5 +265,76 @@ fn missing_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn missing_patch_preserves_the_attempt_for_review_after_reopen() -> io::Result<()> {
+    for status in [
+        "404 Missing\r\nContent-Length: 0",
+        "410 Gone\r\nContent-Length: 0",
+    ] {
+        for end in [6, 9] {
+            let scratch = tempfile::tempdir()?;
+            let (root, _) = seed(scratch.path())?;
+            let stored = journey(
+                &root,
+                [
+                    ("POST", Reply::Headers(CREATED)),
+                    ("HEAD", Reply::Offset),
+                    ("PATCH", Reply::Lost),
+                    ("HEAD", Reply::Offset),
+                    ("PATCH", Reply::Headers(status)),
+                ],
+                move |root, server| {
+                    let attempt = attempts(root, server);
+                    failure(attempt(4), ErrorKind::Transport);
+                    assert_eq!(attempt(end - 4)?, Phase::Review);
+                    check_pending(root, Phase::Review, (4, end))?;
+                    assert_eq!(attempt(9).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    check_pending(root, Phase::Review, (4, end))
+                },
+            );
+            assert_eq!(stored, DATA[..4]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rate_limited_patch_reopens_and_probes_before_retrying_the_suffix() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Lost),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("429 Busy\r\nRetry-After: 15\r\nContent-Length: 0"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Headers(FINISHED)),
+        ],
+        |root, server| {
+            let attempt = timed_attempts(root, server);
+            failure(attempt(4, 100), ErrorKind::Transport);
+            failure(attempt(9, 100), ErrorKind::RateLimited);
+            check_pending(root, Phase::Bound, (4, 9))?;
+            assert_eq!(
+                Profile::open(root)?.deadlines().api()?,
+                Some(UNIX_EPOCH + Duration::from_secs(115))
+            );
+            failure(attempt(9, 114), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (4, 9))?;
+            let confirmed = Phase::Confirmed(Completion::File(42));
+            assert_eq!(attempt(9, 115)?, confirmed);
+            check_pending(root, confirmed, (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
     Ok(())
 }

@@ -88,7 +88,7 @@ fn client(transport: Https) -> Client<Https> {
     )
 }
 
-fn receive(stream: &mut impl BufRead, method: &str, stored: &mut Vec<u8>) {
+fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut Vec<u8>) {
     let path = if method == "POST" {
         "/files/"
     } else {
@@ -132,9 +132,17 @@ fn receive(stream: &mut impl BufRead, method: &str, stored: &mut Vec<u8>) {
         assert_eq!(headers["upload-offset"], stored.len().to_string());
         let start = stored.len();
         assert!((1..=DATA.len() - start).contains(&length));
-        stored.resize(start + length, 0);
-        stream.read_exact(&mut stored[start..]).unwrap();
-        assert_eq!(stored, &DATA[..start + length]);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(body, &DATA[start..start + length]);
+        let accepted = match reply {
+            Reply::Headers(raw) => raw.starts_with("204 "),
+            Reply::Lost | Reply::Stall(_) => true,
+            Reply::Offset => panic!("expected HEAD"),
+        };
+        if accepted {
+            stored.extend_from_slice(&body);
+        }
     } else {
         assert_eq!(length, 0);
         assert!(!headers.contains_key("upload-offset"));
@@ -184,7 +192,7 @@ fn exercise<const N: usize>(
                 let (method, reply) = steps.next().expect("unexpected request");
                 let tls = ServerConnection::new(config.clone()).unwrap();
                 let mut stream = BufReader::new(StreamOwned::new(tls, tcp));
-                receive(&mut stream, method, &mut stored);
+                receive(&mut stream, method, &reply, &mut stored);
                 let headers = match reply {
                     Reply::Headers(raw) => raw.to_owned(),
                     Reply::Offset => format!(
@@ -421,7 +429,7 @@ fn truncated_rate_limit_blocks_a_reopened_profile_until_the_deadline() {
             transport.advance(Duration::from_secs(1));
             assert_eq!(
                 sdk.upload_offset(&upload).await.unwrap(),
-                UploadState::ResumeAt(2)
+                UploadState::ResumeAt(0)
             );
         },
     );
