@@ -29,7 +29,7 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    Legacy pairs without saved volume UUIDs must stay unavailable until confirmed removal and addition.
    Require `APFS verified=legacy-bindings removal-and-addition=confirmed`.
 7. Require both controls to exit 101 with `oracle=passed`. The overwrite control must report `no-clobber: replacement bytes changed`.
-   Require `APFS recovery=complete loopback_validations=6`, the [download checks](#interrupted-download) and candidate exit 0.
+   Require `APFS recovery=complete loopback_validations=6`, [Range recovery](#interrupted-download), the [first download](#first-download) and candidate exit 0.
    Require `APFS holder-control open=detected closed=released` for the harness's own file.
    Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
    Require the job's final `apfs-complete` file check to pass.
