@@ -7,6 +7,12 @@ use sync_testkit::fixture_file;
 
 const MAX_REVISION: u64 = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SavePhase {
+    Staged,
+    Published,
+}
+
 pub(super) struct Settings {
     _owner: File,
     root: PathBuf,
@@ -60,7 +66,12 @@ impl Settings {
         })
     }
 
-    fn save(&mut self, revision: u64, kib: u32) -> io::Result<()> {
+    fn save(
+        &mut self,
+        revision: u64,
+        kib: u32,
+        mut observe: impl FnMut(SavePhase),
+    ) -> io::Result<()> {
         if revision != self.revision {
             return Err(io::Error::other(limit::STALE));
         }
@@ -75,9 +86,11 @@ impl Settings {
         let mut pending = tempfile::NamedTempFile::new_in(&self.root)?;
         pending.write_all(next.as_bytes())?;
         pending.as_file().sync_all()?;
+        observe(SavePhase::Staged);
         pending
             .persist_noclobber(self.root.join(format!("limit-{revision}.toml")))
             .map_err(|error| error.error)?;
+        observe(SavePhase::Published);
         self.text = next;
         self.revision = revision;
         Ok(())
@@ -85,9 +98,9 @@ impl Settings {
 
     pub(super) fn dispatch(&mut self, command: Command) -> Reply {
         match command {
-            Command::SetLimit { revision, kib } => {
-                self.save(revision, kib).map_err(|e| e.to_string())?
-            }
+            Command::SetLimit { revision, kib } => self
+                .save(revision, kib, |_| {})
+                .map_err(|e| e.to_string())?,
             Command::Snapshot => (),
             _ => return Err("Only status and set-limit are available in this fixture.".into()),
         }
@@ -102,6 +115,94 @@ impl Settings {
             warning: None,
             folders: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod interruption {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command as Process, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const PHASE: &str = "SYNC_TEST_SAVE_PHASE";
+
+    #[test]
+    fn writer() -> io::Result<()> {
+        let Some(expected) = std::env::var_os(PHASE) else {
+            return Ok(());
+        };
+        let mut state = Settings::open(std::env::current_dir()?)?;
+        state.save(2, 333, |phase| {
+            if expected == std::ffi::OsStr::new(&format!("{phase:?}")) {
+                println!("\npaused:{phase:?}");
+                io::stdout().flush().unwrap();
+                let _ = io::stdin().read(&mut [0]);
+                panic!("parent did not terminate the writer");
+            }
+        })?;
+        panic!("save returned before interruption");
+    }
+
+    #[test]
+    fn kill_during_save_recovers_only_published_revisions() -> io::Result<()> {
+        for (phase, revision, kib) in [(SavePhase::Staged, 2, 250), (SavePhase::Published, 3, 333)]
+        {
+            let scratch = tempfile::tempdir()?;
+            let root = scratch.path();
+            std::fs::write(root.join("shared-state.fixture"), "sync-shared-state-v1")?;
+            std::fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+            let open = || Settings::open(root.to_owned());
+            open()?
+                .dispatch(Command::SetLimit {
+                    revision: 1,
+                    kib: 250,
+                })
+                .unwrap();
+            let mut child = Process::new(std::env::current_exe()?);
+            child.env_clear();
+            #[cfg(windows)]
+            child.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+            let mut process = child
+                .args(["--exact", "shared::interruption::writer", "--nocapture"])
+                .current_dir(root)
+                .env(PHASE, format!("{phase:?}"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stdout = process.stdout.take().unwrap();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line == format!("paused:{phase:?}") {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            });
+            let paused = rx.recv_timeout(Duration::from_secs(10));
+            let killed = process.kill();
+            let status = process.wait()?;
+            reader.join().unwrap();
+            paused.map_err(io::Error::other)?;
+            killed?;
+            assert!(!status.success());
+            let mut restored = open()?;
+            let snapshot = restored.dispatch(Command::Snapshot).unwrap();
+            assert_eq!(
+                (snapshot.revision, snapshot.download_limit_kib),
+                (revision, kib),
+                "{phase:?}"
+            );
+            let next = restored
+                .dispatch(Command::SetLimit { revision, kib: 444 })
+                .unwrap();
+            drop(restored);
+            assert_eq!(open()?.dispatch(Command::Snapshot).unwrap(), next);
+            scratch.close()?;
+        }
+        Ok(())
     }
 }
 
