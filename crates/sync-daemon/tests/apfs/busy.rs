@@ -100,17 +100,26 @@ pub(super) fn observe(root: &Path) -> Observation {
         File::open(root.join("profile/owner.lock")).is_ok_and(|lock| lock.try_lock().is_ok());
     eprintln!("APFS overwrite before-detach profile_released={released}");
     if device.is_some() {
-        report(root, "before-detach");
+        report(root, "overwrite", "before-detach");
     } else {
         eprintln!("APFS overwrite before-detach holder_probe=unverified-volume");
     }
     Observation(device)
 }
 
-fn report(root: &Path, phase: &str) {
+fn report(root: &Path, case: &str, phase: &str) {
     match holders(&root.join("drive")) {
-        Ok(visible) => eprintln!("APFS overwrite {phase} visible_holders={visible:?}"),
-        Err(e) => eprintln!("APFS overwrite {phase} holder_probe={:?}", e.kind()),
+        Ok(visible) => eprintln!("APFS {case} {phase} visible_holders={visible:?}"),
+        Err(e) => eprintln!("APFS {case} {phase} holder_probe={:?}", e.kind()),
+    }
+}
+
+pub(super) fn restart(root: &Path, expected: u64, phase: &str) {
+    match mounted(root) {
+        Ok(Some(device)) if device == expected => report(root, "restart", phase),
+        Ok(Some(_)) => eprintln!("APFS restart {phase} volume=changed"),
+        Ok(None) => eprintln!("APFS restart {phase} volume=unmounted"),
+        Err(error) => eprintln!("APFS restart {phase} holder_probe={:?}", error.kind()),
     }
 }
 
@@ -119,7 +128,7 @@ impl Observation {
         let volume = match mounted(root) {
             Ok(None) => "unmounted",
             Ok(Some(id)) if self.0 == Some(id) => {
-                report(root, "after-failure");
+                report(root, "overwrite", "after-failure");
                 "mounted"
             }
             Ok(Some(_)) => "changed",
