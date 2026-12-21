@@ -223,6 +223,50 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
 }
 
 #[test]
+fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()> {
+    let (case, owner, server) = begin(b"new")?;
+    let first = send(&case, op(SECOND, Step::Retry))?;
+    answer(receive(&server, OFFSET, &[])?, 503, 3, "")?;
+    assert!(reply(first).is_err());
+    for now in [110000, 120000, 130000] {
+        set_clock(&case, now)?;
+        let snapshot = send(&case, Command::Snapshot)?;
+        answer(receive(&server, OFFSET, &[])?, 503, 3, "")?;
+        reply(snapshot)?;
+        case.call(Command::Folders)?;
+    }
+    let check = || -> io::Result<()> {
+        let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+        assert!(warning.contains("retry limit reached"), "{warning}");
+        Ok(())
+    };
+    check()?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    interrupt_request(&case, &head, false)?;
+    check()?;
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    assert!(reply(retry).is_err());
+    check()?;
+    drop(owner);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    fs::write(case.root.join("endpoint"), &case._fixture.address)?;
+    set_clock(&case, 900000)?;
+    let owner = case.start()?;
+    check()?;
+    claim(&case, SECOND, Phase::Bound, (0, 0))?;
+    drop(owner);
+    assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE, CREATE, VALIDATE]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn queued_download_cancel_runs_before_start_recovery() -> io::Result<()> {
     let case = Case::new()?;
     let music = case.local.with_file_name("music");
