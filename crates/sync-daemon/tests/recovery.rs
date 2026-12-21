@@ -2,6 +2,8 @@
 
 #[path = "recovery/reconcile.rs"]
 mod reconcile;
+#[path = "recovery/removal_trace.rs"]
+mod removal_trace;
 #[path = "recovery/removals.rs"]
 mod removals;
 #[path = "recovery/trace.rs"]

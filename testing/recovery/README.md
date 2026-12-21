@@ -18,6 +18,8 @@ cargo test --frozen -p sync-daemon --features fixture --test recovery trace::rep
 grep '^{' "$scratch/rollback.log" > "$scratch/rollback.jsonl"
 cargo test --frozen -p sync-daemon --features fixture --test recovery reconcile::rollback_never_reports_success_with_an_editor_save_hidden_in_staging -- --exact --nocapture > "$scratch/retract.log"
 grep '^{' "$scratch/retract.log" > "$scratch/retract.jsonl"
+cargo test --frozen -p sync-daemon --features fixture --test recovery removal_trace::replay_removal -- --exact --nocapture > "$scratch/removal.log"
+grep '^{' "$scratch/removal.log" > "$scratch/removal.jsonl"
 cd "$scratch"
 check() {
   env -i HOME="$PWD" TMPDIR="$PWD" PATH=/usr/bin:/bin /usr/bin/sandbox-exec \
@@ -98,10 +100,34 @@ The trace observes the target, stage, backup and recovered copy. `Resume` combin
 verification and restoration. An open descriptor can still change retained bytes
 after the last check, including after rollback returns. Never discard unverified staging files.
 
-The fixture runs explicit operations on files at the root of a folder pair.
+The fixture runs explicit operations at the pair root or in an existing `Extras/` directory.
 It stages files on the same volume in the private profile. A replacement leaves
 the old file at `REQUEST.previous`. After an interrupted commit, inspect the
 request and repeat `commit` with the same ID. If the plan is stale, run
 `putio-sync --profile DIR operation rollback ACCOUNT REQUEST` to undo an
 interrupted local commit. Keep both copies if verification fails.
 An unclaimed `REQUEST.stage` stays in place after cancellation. Use a fresh ID.
+
+## Replay a download-only removal
+
+[Removal](Removal.tla) follows one file ID through a move and a same-size content change.
+The [replay](../../crates/sync-daemon/tests/recovery/removal_trace.rs) reads the owner lock,
+journal, replica and local files across restarts. `requests` counts distinct rescan download
+IDs. `writes` counts distinct file identities observed at the moved destination.
+The model combines eligibility checks in `gate`; the trace leaves `gate` and `error` unobserved.
+
+Use `check` and `removal.jsonl` from the setup above. Expect exit `12` for `Confirmed`,
+`Durable`, `Suppressed`, `Changed` and `Once`, in order. Require an empty queue for
+`Removal.cfg`. The duplicate request must fail at the `Scan` that resumes the interrupted
+download (line 13, exit `20`). Require all 20 observations to match with none ignored.
+
+```sh
+check -workers 1 -Xmx256m -config UnconfirmedRemoval.cfg Removal.tla
+check -workers 1 -Xmx256m -config VolatileRemoval.cfg Removal.tla
+check -workers 1 -Xmx256m -config PathOnlyRemoval.cfg Removal.tla
+check -workers 1 -Xmx256m -config SizeOnlyRemoval.cfg Removal.tla
+check -workers 1 -Xmx256m -config DuplicateRemovalFetch.cfg Removal.tla
+check -workers 1 -Xmx256m -json -config Removal.cfg Removal.tla
+check conform -json -config DuplicateRemovalFetch.cfg -trace removal.jsonl Removal.tla
+check conform -json -config Removal.cfg -trace removal.jsonl Removal.tla
+```
