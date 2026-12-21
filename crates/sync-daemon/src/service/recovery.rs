@@ -96,22 +96,6 @@ pub(super) fn dispatch(
             step,
         } => {
             super::folders::check_account(catalog, account)?;
-            if step == Step::Retry {
-                let pending = profile.operation(account, &request)?;
-                if let State::Ambiguous(file) = pending.outcome
-                    && upload::enabled(root, pending.mapping.id)?
-                {
-                    upload::resume(
-                        profile,
-                        root,
-                        &request,
-                        file.content.size,
-                        upload::Trigger::Manual,
-                    )?;
-                    let (op, warning) = profile.inspect_operation(account, &request)?;
-                    return Ok((Some(view(op)), warning.map(str::to_owned)));
-                }
-            }
             let mut advance = |goal| {
                 profile.advance(
                     account,

@@ -1,10 +1,15 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::{env, fs};
-use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request, respond};
+#[cfg(test)]
+use sync_client::respond;
+use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request};
 use sync_core::folders::Catalog;
+use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
 
 mod auth;
@@ -87,33 +92,38 @@ fn serve(
         let _guard = runtime.enter();
         tokio::net::UnixListener::from_std(listener)?
     };
-    let mut wakeups = auth::Wakeups::default();
+    let inbox = Inbox::new(listener);
+    let mut wakeups = auth::Wakeups::new(&inbox);
     loop {
-        let stream = {
-            let delay = owner
+        let delay = if inbox.deferred.borrow().is_empty() {
+            owner
                 .next_upload(&mut profile, root, &runtime, &mut wakeups)
                 .unwrap_or_else(|error| {
                     eprintln!("Cannot schedule uploads: {}", error.kind());
                     Some(std::time::Duration::from_secs(30))
-                });
+                })
+        } else {
+            None
+        };
+        let incoming = if let Some(pair) = inbox.pop() {
+            Ok(pair)
+        } else {
             let accepted = if let Some(delay) = delay {
                 #[cfg(feature = "fixture")]
                 sync_testkit::save_barrier(root, "UploadTimer")?;
                 let delay = delay.min(std::time::Duration::from_secs(60));
                 let Ok(result) = runtime
-                    .block_on(async { tokio::time::timeout(delay, listener.accept()).await })
+                    .block_on(async { tokio::time::timeout(delay, inbox.listener.accept()).await })
                 else {
                     continue;
                 };
                 result?
             } else {
-                runtime.block_on(listener.accept())?
+                runtime.block_on(inbox.listener.accept())?
             };
-            let stream = accepted.0.into_std()?;
-            stream.set_nonblocking(false)?;
-            stream
+            read_request(accepted.0)
         };
-        let result = respond(stream, |command| {
+        let mut dispatch = |command| {
             #[cfg(all(feature = "fixture", drop_persistence))]
             {
                 if let Command::SetLimit { revision, kib } = command {
@@ -133,13 +143,191 @@ fn serve(
                     return Ok(snapshot.clone());
                 }
             }
+            #[cfg(feature = "fixture")]
+            let command = owner
+                .manual_upload(&mut profile, root, command, &runtime, &inbox)
+                .map_err(|error| error.to_string())?;
             runtime
                 .block_on(owner.dispatch(&mut profile, root, command))
                 .map_err(|error| error.to_string())
-        });
+        };
+        let result = incoming.and_then(|(command, response)| response.reply(dispatch(command)));
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
+    }
+}
+
+fn read_request(stream: tokio::net::UnixStream) -> io::Result<(Command, Responder)> {
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    request(stream)
+}
+
+struct Inbox {
+    listener: tokio::net::UnixListener,
+    deferred: RefCell<VecDeque<(Command, Responder)>>,
+}
+
+impl Inbox {
+    fn new(listener: tokio::net::UnixListener) -> Self {
+        Self {
+            listener,
+            deferred: RefCell::default(),
+        }
+    }
+
+    fn pop(&self) -> Option<(Command, Responder)> {
+        self.deferred.borrow_mut().pop_front()
+    }
+
+    fn defer(&self, command: Command, response: Responder) -> io::Result<()> {
+        let mut queue = self.deferred.borrow_mut();
+        if queue.len() >= 16 {
+            return response.reply(Err("Service queue full. Try again shortly.".into()));
+        }
+        queue.push_back((command, response));
+        Ok(())
+    }
+
+    fn supersede(&self, matches: impl Fn(&Command) -> bool, reason: &str) {
+        let mut queue = self.deferred.borrow_mut();
+        while let Some(index) = queue.iter().position(|(command, _)| matches(command))
+            && let Some((_, response)) = queue.remove(index)
+        {
+            if let Err(error) = response.reply(Err(reason.into())) {
+                eprintln!("Service connection closed: {}", error.kind());
+            }
+        }
+    }
+}
+
+struct UploadIo<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    inbox: Option<&'a Inbox>,
+    catalog: &'a Catalog,
+    session: Option<&'a dyn Fn(&mut Snapshot)>,
+}
+
+impl UploadIo<'_> {
+    fn wait<T>(
+        &self,
+        active: &str,
+        mut control: InFlight<'_>,
+        pending: impl Future<Output = T>,
+    ) -> T {
+        use std::future::poll_fn;
+        use std::ops::ControlFlow;
+        use std::task::Poll;
+
+        self.runtime.block_on(async {
+            let Some(inbox) = self.inbox else {
+                return pending.await;
+            };
+            let mut pending = std::pin::pin!(pending);
+            loop {
+                let accepted = poll_fn(|cx| {
+                    if let Poll::Ready(result) = pending.as_mut().poll(cx) {
+                        return Poll::Ready(ControlFlow::Break(result));
+                    }
+                    inbox.listener.poll_accept(cx).map(ControlFlow::Continue)
+                })
+                .await;
+                let accepted = match accepted {
+                    ControlFlow::Break(result) => return result,
+                    ControlFlow::Continue(Ok((stream, _))) => stream,
+                    ControlFlow::Continue(Err(error)) => {
+                        eprintln!("Cannot accept upload controls: {}", error.kind());
+                        return pending.await;
+                    }
+                };
+                let result = read_request(accepted).and_then(|(command, response)| {
+                    match self.control(inbox, active, &mut control, &command) {
+                        Ok(None) => inbox.defer(command, response),
+                        Ok(Some(snapshot)) => response.reply(Ok(snapshot)),
+                        Err(error) => response.reply(Err(error.to_string())),
+                    }
+                });
+                if let Err(error) = result {
+                    eprintln!("Service connection closed: {}", error.kind());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    }
+
+    fn control(
+        &self,
+        inbox: &Inbox,
+        active: &str,
+        control: &mut InFlight<'_>,
+        command: &Command,
+    ) -> io::Result<Option<Snapshot>> {
+        #[cfg(feature = "fixture")]
+        use sync_client::Step;
+        let (operation, warning) = match command {
+            #[cfg(feature = "fixture")]
+            Command::Operation {
+                account,
+                request,
+                step: step @ (Step::Cancel | Step::Inspect),
+            } if request == active => {
+                folders::check_account(self.catalog, *account)?;
+                if *step == Step::Cancel {
+                    control.cancel(*account, request)?;
+                    inbox.supersede(
+                        |command| {
+                            matches!(
+                                command,
+                                Command::Operation { account: user, request: id, step: Step::Retry }
+                                    if user == account && id == request
+                            )
+                        },
+                        "Retry superseded by Cancel.",
+                    );
+                }
+                let (op, warning) = control.profile().inspect_operation(*account, request)?;
+                (Some(recovery::view(op)), warning.map(str::to_owned))
+            }
+            Command::Stop => {
+                control.stop()?;
+                inbox.supersede(
+                    |command| matches!(command, Command::Start),
+                    "Start superseded by Stop.",
+                );
+                let profile = control.profile();
+                let account = self.catalog.account();
+                let warning = profile
+                    .operation(account, active)
+                    .and_then(|op| profile.plan_root(account, &op.directory.pair))
+                    .err()
+                    .map(|err| err.to_string());
+                #[cfg(feature = "fixture")]
+                let operation = profile.latest(account)?.map(recovery::view);
+                #[cfg(not(feature = "fixture"))]
+                let operation = None;
+                (operation, warning)
+            }
+            _ => return Ok(None),
+        };
+        let profile = control.profile();
+        let (revision, download_limit_kib) = profile.current()?;
+        let (cursor, stopped) = profile.runtime()?;
+        let mut snapshot = Snapshot {
+            cursor,
+            stopped,
+            revision,
+            download_limit_kib,
+            warning,
+            operation,
+            account: None,
+            link: None,
+            folders: Some(folders::view(profile, self.catalog, None, None, None)?),
+        };
+        if let Some(session) = self.session {
+            session(&mut snapshot);
+        }
+        Ok(Some(snapshot))
     }
 }
 

@@ -14,6 +14,17 @@ pub(in crate::service) struct Owner {
     deferred: Option<putio_sdk::AccessToken>,
 }
 
+pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
+    if let Err(error) = ready {
+        let message = error.to_string();
+        let warning = snapshot.warning.get_or_insert_with(|| message.clone());
+        if !warning.contains(&message) {
+            warning.push('\n');
+            warning.push_str(&message);
+        }
+    }
+}
+
 enum Listing {
     Unverified,
     Verified(Catalog),
@@ -42,17 +53,74 @@ impl Owner {
         };
         #[cfg(feature = "fixture")]
         if self.auth.is_none() {
+            let inbox = wakeups.inbox;
             return wakeups.next(
                 profile,
                 catalog.account(),
                 || sync_testkit::clock(_root),
-                |profile, op| crate::service::recovery::upload::dispatch(profile, _root, op),
+                |profile, op| {
+                    crate::service::recovery::upload::dispatch(
+                        profile,
+                        _root,
+                        op,
+                        crate::service::UploadIo {
+                            runtime,
+                            inbox,
+                            catalog,
+                            session: None,
+                        },
+                    )
+                },
             );
         }
         let Some(auth) = self.auth.as_mut() else {
             return Ok(None);
         };
         wakeups.drive(profile, catalog, auth, runtime, super::upload::native)
+    }
+
+    #[cfg(feature = "fixture")]
+    pub(in crate::service) fn manual_upload(
+        &self,
+        profile: &mut Profile,
+        root: &Path,
+        mut command: Command,
+        runtime: &tokio::runtime::Runtime,
+        inbox: &crate::service::Inbox,
+    ) -> io::Result<Command> {
+        use crate::service::{UploadIo, folders, recovery::upload};
+        use sync_client::Step;
+        if self.auth.is_none()
+            && let Some(catalog) = self.listing.catalog()
+            && let Command::Operation {
+                account,
+                request,
+                step,
+            } = &mut command
+            && *step == Step::Retry
+        {
+            folders::check_account(catalog, *account)?;
+            let pending = profile.operation(*account, request)?;
+            if let sync_core::profile::Outcome::Ambiguous(file) = pending.outcome
+                && upload::enabled(root, pending.mapping.id)?
+            {
+                let io = UploadIo {
+                    runtime,
+                    inbox: Some(inbox),
+                    catalog,
+                    session: None,
+                };
+                upload::resume(
+                    profile,
+                    root,
+                    request,
+                    file.content.size,
+                    upload::Trigger::Client(io),
+                )?;
+                *step = Step::Inspect;
+            }
+        }
+        Ok(command)
     }
 
     pub(super) fn new(auth: Auth) -> Self {
@@ -322,16 +390,8 @@ impl Owner {
                 None => reason.clone(),
             });
         }
-        if status
-            && let Some(auth) = &self.auth
-            && let Err(error) = auth.ready()
-        {
-            let message = error.to_string();
-            let warning = snapshot.warning.get_or_insert_with(|| message.clone());
-            if !warning.contains(&message) {
-                warning.push('\n');
-                warning.push_str(&message);
-            }
+        if status && let Some(auth) = &self.auth {
+            warn_if_limited(&mut snapshot, auth.ready());
         }
         snapshot.link = link;
         snapshot.account = self.account();

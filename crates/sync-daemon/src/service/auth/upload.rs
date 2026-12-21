@@ -1,21 +1,30 @@
 use super::vault::{Failure, upload::Location};
 use super::{Client, Https};
-use putio_sdk::{Append, Transport, UploadState};
+use crate::service::{Inbox, UploadIo};
+use putio_sdk::{Append, Transport, Upload, UploadState};
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant, SystemTime};
-use sync_core::profile::upload::{Acknowledgment, Completion, MAX_CHUNK};
+use sync_core::profile::upload::{Acknowledgment, Completion, MAX_CHUNK, Worker};
 use sync_core::profile::{Operation, Outcome, Profile, Source};
 use tokio::runtime::Runtime;
 
 #[derive(Default)]
-pub(in crate::service) struct Wakeups {
+pub(in crate::service) struct Wakeups<'a> {
     blocked: HashMap<String, (SystemTime, Instant)>,
+    pub(super) inbox: Option<&'a Inbox>,
 }
 
-impl Wakeups {
+impl<'a> Wakeups<'a> {
+    pub(in crate::service) fn new(inbox: &'a Inbox) -> Self {
+        Self {
+            inbox: Some(inbox),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn drive<L: Borrow<Location>>(
         &mut self,
         profile: &mut Profile,
@@ -29,6 +38,7 @@ impl Wakeups {
             return Ok(None);
         }
         let clock = || auth.transport.now();
+        let inbox = self.inbox;
         self.next(
             profile,
             account,
@@ -41,7 +51,15 @@ impl Wakeups {
                     op,
                     &source,
                     &mut auth.client,
-                    runtime,
+                    UploadIo {
+                        runtime,
+                        inbox,
+                        catalog,
+                        session: Some(&|snapshot| {
+                            snapshot.account = Some(account);
+                            super::dispatch::warn_if_limited(snapshot, auth.transport.ready(None));
+                        }),
+                    },
                     clock,
                     location.borrow(),
                 )
@@ -97,7 +115,7 @@ fn dispatch(
     op: Operation,
     source: &Source,
     client: &mut Client<Https>,
-    runtime: &Runtime,
+    io: UploadIo<'_>,
     clock: impl Fn() -> SystemTime,
     location: &Location,
 ) -> io::Result<()> {
@@ -113,34 +131,59 @@ fn dispatch(
         });
     }
     let session = location.load().map_err(storage)?;
-    let client = RefCell::new(client);
-    profile.upload_worker(clock).with_location_cleanup().step(
+    io.step(
+        profile.upload_worker(clock).with_location_cleanup(),
         source,
         &op.id,
         &session,
         MAX_CHUNK,
-        |session| {
-            let state = runtime
-                .block_on(client.borrow_mut().upload_offset(session))
-                .map_err(io::Error::other)?;
-            Ok(match state {
-                UploadState::ResumeAt(offset) => offset,
-                UploadState::ReceiptUnknown => session.length(),
-            })
-        },
-        |session, offset, bytes| {
-            let reply = runtime
-                .block_on(client.borrow_mut().append(session, offset, bytes))
-                .map_err(io::Error::other)?;
-            let (offset, receipt) = match reply {
-                Append::Continue(offset) => (offset, None),
-                Append::File(id, _) => (session.length(), Some(Completion::File(id.get()))),
-                Append::Transfer(id) => (session.length(), Some(Completion::Transfer(id))),
-            };
-            Ok(Acknowledgment { offset, receipt })
-        },
-    )?;
-    Ok(())
+        client,
+    )
+}
+
+impl UploadIo<'_> {
+    pub(in crate::service) fn step(
+        &self,
+        worker: Worker<'_, impl Fn() -> SystemTime>,
+        source: &Source,
+        request: &str,
+        session: &Upload,
+        chunk: u64,
+        client: &mut Client<impl Transport>,
+    ) -> io::Result<()> {
+        let client = RefCell::new(client);
+        worker.step_with_control(
+            source,
+            request,
+            session,
+            chunk,
+            |control, session| {
+                let state = self
+                    .wait(request, control, client.borrow_mut().upload_offset(session))
+                    .map_err(io::Error::other)?;
+                Ok(match state {
+                    UploadState::ResumeAt(offset) => offset,
+                    UploadState::ReceiptUnknown => session.length(),
+                })
+            },
+            |control, session, offset, bytes| {
+                let reply = self
+                    .wait(
+                        request,
+                        control,
+                        client.borrow_mut().append(session, offset, bytes),
+                    )
+                    .map_err(io::Error::other)?;
+                let (offset, receipt) = match reply {
+                    Append::Continue(offset) => (offset, None),
+                    Append::File(id, _) => (session.length(), Some(Completion::File(id.get()))),
+                    Append::Transfer(id) => (session.length(), Some(Completion::Transfer(id))),
+                };
+                Ok(Acknowledgment { offset, receipt })
+            },
+        )?;
+        Ok(())
+    }
 }
 
 pub(super) fn native(profile: &Profile, op: &Operation) -> io::Result<Location> {

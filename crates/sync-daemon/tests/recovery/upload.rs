@@ -5,6 +5,9 @@ use sync_core::profile::Profile;
 use sync_core::profile::upload::{Phase, Progress};
 use sync_testkit::api::{APPEND, CREATE, OFFSET, VALIDATE};
 
+#[path = "upload/in_flight.rs"]
+mod in_flight;
+
 fn race(case: &Case, commands: [Command; 2]) -> [io::Result<Outcome>; 2] {
     let start = Barrier::new(2);
     thread::scope(|scope| {

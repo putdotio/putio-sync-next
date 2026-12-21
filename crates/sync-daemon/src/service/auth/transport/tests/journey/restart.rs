@@ -259,6 +259,103 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
 }
 
 #[test]
+fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<()> {
+    use super::super::TIMEOUT;
+    use crate::service::{Inbox, auth::Owner};
+    use std::io::Write;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    use std::sync::mpsc;
+    use sync_client::{Command, SOCKET, call};
+
+    let scratch = tempfile::tempdir()?;
+    let mock = |root: &Path| Location::mock(root, 7, REQUEST, 9);
+    interrupt(scratch.path(), mock)?;
+    let root = scratch.path().join("profile");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    let prefix = fs::read(scratch.path().join("server-prefix"))?;
+    let (notify, held) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let stored = exercise_from(
+        DATA,
+        prefix,
+        [
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Delay(notify, wait)),
+        ],
+        async move |server| {
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let inbox = {
+                    let _guard = runtime.enter();
+                    Inbox::new(tokio::net::UnixListener::bind(root.join(SOCKET))?)
+                };
+                let mut profile = Profile::open(&root)?;
+                let deadlines = profile.deadlines();
+                let transport = server.transport();
+                transport.attach(profile.deadlines())?;
+                transport.set_time(102);
+                let mut auth = authenticated(transport);
+                let location = mock(&root);
+                location
+                    .save(&Upload::restore(LOCATION, 9).unwrap())
+                    .unwrap();
+                std::thread::scope(|scope| -> io::Result<()> {
+                    let path = &root;
+                    let client = scope.spawn(move || -> io::Result<()> {
+                        held.recv_timeout(TIMEOUT).unwrap();
+                        deadlines.record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                        let send = |command| -> io::Result<_> {
+                            let mut stream = UnixStream::connect(path.join(SOCKET))?;
+                            stream.set_read_timeout(Some(TIMEOUT))?;
+                            writeln!(stream, "{}", serde_json::to_string(&(6, command))?)?;
+                            Ok(stream)
+                        };
+                        let status = send(Command::Snapshot)?;
+                        let logout = send(Command::Logout)?;
+                        let stop = call(path, Command::Stop)?;
+                        assert!(stop.stopped);
+                        assert_eq!(stop.account, Some(7));
+                        release.send(()).unwrap();
+                        assert!(stop.warning.as_deref().unwrap().contains("Rate limited"));
+                        for (stream, account) in [(status, Some(7)), (logout, None)] {
+                            let (_, reply): (u16, sync_client::Reply) =
+                                serde_json::from_reader(stream)?;
+                            let snapshot = reply.unwrap();
+                            assert!(snapshot.stopped);
+                            assert_eq!(snapshot.account, account);
+                            assert_eq!(snapshot.warning, stop.warning);
+                        }
+                        Ok(())
+                    });
+                    Wakeups::new(&inbox).drive(
+                        &mut profile,
+                        &listing(2, b"old")?.catalog,
+                        &mut auth,
+                        &runtime,
+                        |_, _| Ok(&location),
+                    )?;
+                    let mut owner = Owner::new(auth);
+                    while let Some((command, response)) = inbox.pop() {
+                        let result = runtime.block_on(owner.dispatch(&mut profile, &root, command));
+                        response.reply(result.map_err(|error| error.to_string()))?;
+                    }
+                    client.join().unwrap()?;
+                    assert_eq!(owner.account(), None);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        },
+    );
+    assert_eq!(stored, DATA);
+    Ok(())
+}
+
+#[test]
 fn fresh_server_requires_head_at_an_interior_offset() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let base = scratch.path();
