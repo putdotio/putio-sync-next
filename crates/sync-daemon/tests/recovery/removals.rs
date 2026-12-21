@@ -153,6 +153,81 @@ fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
 }
 
 #[test]
+fn rollback_of_stale_refresh_releases_the_pair_without_overwriting_edits() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    case.crash(owner, "BeforeBackup", rescan(2))?;
+    let path = case.local.join(MOVIE);
+    fs::write(&path, b"own")?;
+    let owner = case.start()?;
+    let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+    assert!(case.call(rescan(2)).is_err());
+    assert_eq!(
+        case.status(op(&request, Step::Rollback))?,
+        Outcome::RolledBack
+    );
+    drop(owner);
+    let _owner = case.start()?;
+    case.files(&[(2, MOVIE, b"new"), (4, "other", b"next")])?;
+    let result = case.call(rescan(2))?;
+    assert_eq!(result.operation.unwrap().remote, 4);
+    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert_eq!(fs::read(&path)?, b"own");
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    Ok(())
+}
+
+#[test]
+fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::Result<()> {
+    for phase in ["Verified", "Backup", "Installed"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.crash(owner, phase, rescan(2))?;
+        let owner = case.start()?;
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        assert_ne!(request, FIRST);
+        let (step, outcome) = if phase == "Verified" {
+            assert!(case.call(op(&request, Step::Rollback)).is_err());
+            (Step::Cancel, Outcome::Cancelled)
+        } else {
+            assert!(case.call(op(&request, Step::Cancel)).is_err());
+            (Step::Rollback, Outcome::RolledBack)
+        };
+        let result = case.call(op(&request, step))?;
+        assert_eq!(result.operation.unwrap().outcome, outcome);
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+        let stage = case.root.join(format!("{request}.stage"));
+        if phase == "Verified" {
+            assert!(!stage.try_exists()?);
+        } else {
+            assert_eq!(fs::read(stage)?, b"new");
+        }
+        assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+        let path = case.local.join(MOVIE);
+        assert_eq!(fs::read(&path)?, b"old");
+        case.files(&[(2, MOVIE, b"xyz")])?;
+        assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+        assert_eq!(fs::read(&path)?, b"xyz");
+        fs::remove_file(&path)?;
+        assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+        let cursor = case.call(Command::Snapshot)?.cursor;
+        assert_eq!(case.call(rescan(2))?.cursor, cursor);
+        assert!(!path.try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
