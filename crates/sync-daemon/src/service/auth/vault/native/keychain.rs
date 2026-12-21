@@ -1,4 +1,6 @@
 use super::driver::{Check, UNLOCK, command, finish, phase, reload_and_logout, run};
+use super::{Failure, OsVault, SignIn, macos, sign_in};
+use security_framework::os::macos::keychain::SecKeychain;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -33,6 +35,34 @@ pub(super) fn preferences(root: &Path, expected: &str) -> Check {
     Ok(())
 }
 
+fn restricted_item(root: &Path, path: &str) -> Check {
+    let denied = root.join("denied");
+    std::fs::create_dir(&denied).map_err(|_| "create restricted profile")?;
+    let account = denied.to_str().ok_or("invalid restricted profile path")?;
+    security(
+        root,
+        "add-generic-password",
+        &[
+            "-a",
+            account,
+            "-s",
+            "io.put.sync",
+            "-T",
+            "/usr/bin/security",
+            "-w",
+            "9:53:dummy-vault-restricted",
+            path,
+        ],
+    )?;
+    phase(root, "denied")?;
+    security(
+        root,
+        "delete-generic-password",
+        &["-a", account, "-s", "io.put.sync", path],
+    )?;
+    Ok(())
+}
+
 fn roundtrip(root: &Path, path: &str) -> Check<String> {
     security(root, "create-keychain", &["-p", UNLOCK, path])?;
     for name in ["list-keychains", "default-keychain"] {
@@ -41,18 +71,18 @@ fn roundtrip(root: &Path, path: &str) -> Check<String> {
     security(root, "unlock-keychain", &["-p", UNLOCK, path])?;
     preferences(root, &format!("\"{path}\""))?;
     phase(root, "save")?;
+    restricted_item(root, path)?;
     security(root, "lock-keychain", &[path])?;
     let locked = phase(root, "locked");
     let unlock = security(root, "unlock-keychain", &["-p", UNLOCK, path]).map(drop);
-    let text = finish(locked, unlock)?;
-    let reason = ["Locked", "Unavailable"]
-        .into_iter()
-        .find(|reason| text.contains(&format!("locked read denied: {reason}")))
-        .ok_or("missing locked read result")?;
+    finish(locked, unlock)?;
     reload_and_logout(root)?;
-    Ok(format!(
-        "scratch keychain: two items verified, locked read denied without UI ({reason}), unlocked, both items removed; scratch preferences restored"
-    ))
+    Ok(
+        "scratch keychain: unlocked item denial (Unavailable) and locked restore (Locked) \
+        without UI or validation requests; restored both after unlock, removed both; \
+        scratch preferences restored"
+            .into(),
+    )
 }
 
 pub(super) fn exercise(root: &Path) -> Check<String> {
@@ -85,7 +115,6 @@ type Keychain = *const c_void;
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
-    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
     fn SecKeychainCopyDomainDefault(domain: i32, keychain: *mut Keychain) -> i32;
     fn SecKeychainGetPath(keychain: Keychain, length: *mut u32, path: *mut u8) -> i32;
     fn SecKeychainGetStatus(keychain: Keychain, status: *mut u32) -> i32;
@@ -111,15 +140,13 @@ pub(super) struct Scratch(Keychain);
 impl Scratch {
     pub(super) fn open(root: &Path, locked: bool) -> Self {
         const USER_DOMAIN: i32 = 0;
-        let mut allowed = 1;
         let mut handle = std::ptr::null();
         let mut path = [0; 1024];
         let mut length = u32::try_from(path.len()).unwrap();
         // SAFETY: The outputs point to live storage and the buffer length is its capacity.
         unsafe {
             assert_eq!(SecKeychainSetUserInteractionAllowed(0), 0);
-            assert_eq!(SecKeychainGetUserInteractionAllowed(&mut allowed), 0);
-            assert_eq!(allowed, 0);
+            assert!(!SecKeychain::user_interaction_allowed().unwrap());
             assert_eq!(SecKeychainCopyDomainDefault(USER_DOMAIN, &mut handle), 0);
             assert!(!handle.is_null());
             let store = Self(handle);
@@ -139,12 +166,19 @@ impl Scratch {
         }
     }
 
-    pub(super) fn expect_locked(&self, locked: bool) {
+    fn expect_locked(&self, locked: bool) {
         const UNLOCKED: u32 = 1;
         let mut status = 0;
         // SAFETY: The retained keychain outlives this call and status is writable.
         assert_eq!(unsafe { SecKeychainGetStatus(self.0, &mut status) }, 0);
         assert_eq!(status & UNLOCKED == 0, locked);
+    }
+
+    pub(super) fn expect_denial(&self, vault: OsVault, failure: Failure) {
+        assert!(matches!(vault.0.get_password(), Err(error) if macos::denied(&error)));
+        sign_in(vault, SignIn::FailedRestore(failure));
+        assert!(!SecKeychain::user_interaction_allowed().unwrap());
+        self.expect_locked(failure == Failure::Locked);
     }
 
     pub(super) fn expect_item(&self, profile: &Path, present: bool) {

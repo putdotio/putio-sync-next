@@ -1,6 +1,9 @@
 use putio_sdk::{AccessToken, Session};
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
     Missing,
@@ -13,8 +16,11 @@ impl From<keyring::Error> for Failure {
     fn from(error: keyring::Error) -> Self {
         match error {
             keyring::Error::NoEntry => Self::Missing,
-            keyring::Error::NoStorageAccess(_) => Self::Locked,
             keyring::Error::BadEncoding(_) => Self::Invalid,
+            #[cfg(target_os = "macos")]
+            error if macos::locked(&error, macos::user_status) => Self::Locked,
+            #[cfg(not(target_os = "macos"))]
+            keyring::Error::NoStorageAccess(_) => Self::Locked,
             _ => Self::Unavailable,
         }
     }

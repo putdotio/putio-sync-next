@@ -127,13 +127,13 @@ fn verify(vault: &OsVault, expected: &Session, value: &str) {
 enum SignIn {
     Save(&'static str, &'static Session),
     Restore(&'static str, &'static Session),
-    Missing,
+    FailedRestore(Failure),
 }
 
 fn sign_in(vault: OsVault, attempt: SignIn) -> Auth {
     let expected = match attempt {
         SignIn::Save(token, session) | SignIn::Restore(token, session) => Some((token, session)),
-        SignIn::Missing => None,
+        SignIn::FailedRestore(_) => None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -148,13 +148,15 @@ fn sign_in(vault: OsVault, attempt: SignIn) -> Auth {
                     auth.authenticate(AccessToken::new(token.into()).unwrap(), None)
                         .await
                 }
-                SignIn::Restore(..) | SignIn::Missing => auth.restore(Instant::now()).await,
+                SignIn::Restore(..) | SignIn::FailedRestore(_) => {
+                    auth.restore(Instant::now()).await
+                }
             }
         });
         (auth, result)
     });
-    match expected {
-        Some((_, session)) => {
+    match attempt {
+        SignIn::Save(_, session) | SignIn::Restore(_, session) => {
             if let Err(error) = result {
                 assert_eq!(auth.account(), None);
                 assert!(error.to_string() == changed().to_string());
@@ -162,8 +164,8 @@ fn sign_in(vault: OsVault, attempt: SignIn) -> Auth {
             }
             assert_eq!(auth.account(), Some(session.user_id));
         }
-        None => {
-            assert!(result.unwrap_err().to_string() == storage(Failure::Missing).to_string());
+        SignIn::FailedRestore(failure) => {
+            assert!(result.unwrap_err().to_string() == storage(failure).to_string());
             assert_eq!(auth.account(), None);
         }
     }
@@ -207,7 +209,20 @@ fn loopback_restore_and_logout_with_mock_entry() {
     let vault = mock_vault();
     vault.save(&session, &token).unwrap();
     logout(sign_in(vault, SignIn::Restore(ONE, &ALICE)));
-    sign_in(mock_vault(), SignIn::Missing);
+    sign_in(mock_vault(), SignIn::FailedRestore(Failure::Missing));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn no_storage_access_is_not_lock_evidence_with_mock_entry() {
+    let vault = mock_vault();
+    vault
+        .0
+        .get_credential()
+        .downcast_ref::<keyring::mock::MockCredential>()
+        .unwrap()
+        .set_error(keyring::Error::NoStorageAccess("read only".into()));
+    sign_in(vault, SignIn::FailedRestore(Failure::Unavailable));
 }
 
 #[test]
@@ -261,15 +276,13 @@ fn profiles() {
             }
         }
         #[cfg(target_os = "macos")]
-        "locked" => {
-            let error = match a.load() {
-                Err(error @ (Failure::Locked | Failure::Unavailable)) => error,
-                Err(error) => panic!("unexpected lock result: {error:?}"),
-                Ok(_) => panic!("read succeeded while locked"),
-            };
-            store.expect_locked(true);
-            println!("locked read denied: {error:?}");
+        "denied" => {
+            let profile = root.join("denied");
+            store.expect_item(&profile, true);
+            store.expect_denial(open(&profile), Failure::Unavailable);
         }
+        #[cfg(target_os = "macos")]
+        "locked" => store.expect_denial(a, Failure::Locked),
         "reload" => {
             verify(&a, &ALICE, ONE);
             verify(&b, &BOB, TWO);
@@ -284,7 +297,7 @@ fn profiles() {
         }
         "check-first" => {
             absent(&a);
-            sign_in(a, SignIn::Missing);
+            sign_in(a, SignIn::FailedRestore(Failure::Missing));
             verify(&b, &BOB, TWO);
             sign_in(b, SignIn::Restore(TWO, &BOB));
         }
@@ -296,8 +309,8 @@ fn profiles() {
         "empty" => {
             absent(&a);
             absent(&b);
-            sign_in(a, SignIn::Missing);
-            sign_in(b, SignIn::Missing);
+            sign_in(a, SignIn::FailedRestore(Failure::Missing));
+            sign_in(b, SignIn::FailedRestore(Failure::Missing));
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, false);
