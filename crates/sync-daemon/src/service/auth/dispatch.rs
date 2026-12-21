@@ -30,6 +30,11 @@ impl Listing {
 }
 
 impl Owner {
+    #[cfg(feature = "fixture")]
+    pub(in crate::service) fn verified_account(&self) -> Option<u64> {
+        self.listing.catalog().map(Catalog::account)
+    }
+
     pub(super) fn new(auth: Auth) -> Self {
         Self {
             auth: Some(auth),

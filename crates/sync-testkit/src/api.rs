@@ -82,7 +82,10 @@ impl Client {
         let httparse::Status::Complete(offset) =
             response.parse(&bytes).map_err(io::Error::other)?
         else {
-            return Err(io::Error::other("Incomplete fixture response."));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Incomplete fixture response.",
+            ));
         };
         Ok(Response {
             status: response

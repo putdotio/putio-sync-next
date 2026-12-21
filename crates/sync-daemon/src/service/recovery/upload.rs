@@ -1,21 +1,47 @@
 use putio_sdk::{AccessToken, Request, Response, Transport, Upload, UploadState};
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
-use sync_core::profile::Profile;
+use sync_core::profile::{Outcome, Profile};
 use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
 
 const TUS: &str = "Tus-Resumable: 1.0.0\r\n";
 const LOCATION: &str = "https://upload.put.io/files/fixture-1";
 
-struct Probe<'a>(&'a Client);
+struct Loopback<'a> {
+    client: &'a Client,
+    root: &'a Path,
+}
 
-impl Transport for Probe<'_> {
+impl Transport for Loopback<'_> {
     async fn send(&mut self, request: Request) -> io::Result<Response> {
-        if request.method != "HEAD" || request.url != LOCATION || !request.body.is_empty() {
+        if request.url != LOCATION {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let reply = self.0.request(OFFSET, TUS, &[])?;
+        let reply = match request.method {
+            "HEAD" if request.body.is_empty() => self.client.request(OFFSET, TUS, &[])?,
+            "PATCH" => {
+                let offset = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| *name == "Upload-Offset")
+                    .and_then(|(_, value)| value.parse::<u64>().ok())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                let mut headers = format!(
+                    "{TUS}Upload-Offset: {offset}\r\nContent-Type: application/offset+octet-stream\r\nX-Fixture-Drop-Reply: 1\r\n"
+                );
+                if self.root.join("expire-completed-upload").try_exists()? {
+                    headers.push_str("X-Fixture-Expire: 1\r\n");
+                }
+                let result = self.client.request(APPEND, &headers, &request.body);
+                if result.is_err() {
+                    sync_testkit::save_barrier(self.root, "UploadReplyLost")?;
+                }
+                result?
+            }
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
         Ok(Response {
             status: reply.status,
             headers: reply
@@ -30,19 +56,17 @@ impl Transport for Probe<'_> {
     }
 }
 
-fn probe(client: &Client, upload: &Upload) -> io::Result<u64> {
-    let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
-    let mut sdk = putio_sdk::Client::new(Probe(client), Some(token));
-    let mut head = std::pin::pin!(sdk.upload_offset(upload));
-    let Poll::Ready(reply) = head.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+fn ready<T>(future: impl Future<Output = Result<T, putio_sdk::Error>>) -> io::Result<T> {
+    let mut future = std::pin::pin!(future);
+    let Poll::Ready(reply) = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
         return Err(io::Error::other(
-            "Fixture probe did not complete synchronously.",
+            "Fixture request did not complete synchronously.",
         ));
     };
-    match reply.map_err(io::Error::other)? {
-        UploadState::ResumeAt(offset) => Ok(offset),
-        UploadState::ReceiptUnknown => Ok(upload.length()),
-    }
+    reply.map_err(io::Error::other)
 }
 
 pub(super) fn enabled(root: &Path, remote: u64) -> io::Result<bool> {
@@ -70,35 +94,100 @@ pub(super) fn create(root: &Path, length: u64) -> io::Result<Upload> {
     session(length)
 }
 
+pub(super) enum Trigger {
+    Manual,
+    Deadline,
+}
+
 pub(super) fn resume(
     profile: &mut Profile,
     root: &Path,
     request: &str,
     length: u64,
+    trigger: Trigger,
 ) -> io::Result<()> {
     let client = client(root)?;
-    let now = sync_testkit::clock(root)?;
-    profile.upload_worker(|| now).after_inspection().step(
+    let sdk = || {
+        let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
+        Ok::<_, io::Error>(putio_sdk::Client::new(
+            Loopback {
+                client: &client,
+                root,
+            },
+            Some(token),
+        ))
+    };
+    let frozen = root
+        .join("clock-ms")
+        .try_exists()?
+        .then(|| sync_testkit::clock(root))
+        .transpose()?;
+    let worker = profile.upload_worker(|| frozen.unwrap_or_else(SystemTime::now));
+    let worker = match trigger {
+        Trigger::Manual => worker.after_inspection(),
+        Trigger::Deadline => worker,
+    };
+    worker.step(
         &super::source(root)?,
         request,
         &session(length)?,
         length,
-        |upload| probe(&client, upload),
-        |_, offset, bytes| {
-            let mut headers = format!(
-                "{TUS}Upload-Offset: {offset}\r\nContent-Type: application/offset+octet-stream\r\nX-Fixture-Drop-Reply: 1\r\n"
-            );
-            if root.join("expire-completed-upload").try_exists()? {
-                headers.push_str("X-Fixture-Expire: 1\r\n");
-            }
-            match client.request(APPEND, &headers, &bytes) {
-                Err(error) => {
-                    sync_testkit::save_barrier(root, "UploadReplyLost")?;
-                    Err(error)
-                }
-                Ok(_) => Err(io::Error::other("Expected a lost upload reply.")),
-            }
+        |upload| match ready(sdk()?.upload_offset(upload))? {
+            UploadState::ResumeAt(offset) => Ok(offset),
+            UploadState::ReceiptUnknown => Ok(upload.length()),
+        },
+        |upload, offset, bytes| {
+            ready(sdk()?.append(upload, offset, bytes))?;
+            Err(io::Error::other("Expected a lost upload reply."))
         },
     )?;
     Ok(())
+}
+
+#[derive(Default)]
+pub(in crate::service) struct Wakeups {
+    blocked: std::collections::HashMap<String, (SystemTime, Instant)>,
+}
+
+impl Wakeups {
+    pub(in crate::service) fn next(
+        &mut self,
+        profile: &mut Profile,
+        root: &Path,
+        account: u64,
+    ) -> io::Result<Option<Duration>> {
+        let waiting = profile.upload_wakeups(account)?;
+        let now = Instant::now();
+        self.blocked.retain(|_, (_, until)| *until > now);
+        let mut delay = None;
+        for (id, after) in waiting {
+            let wait = if let Some((previous, until)) = self.blocked.get(&id)
+                && *previous == after
+            {
+                until.saturating_duration_since(now)
+            } else {
+                after
+                    .duration_since(sync_testkit::clock(root)?)
+                    .unwrap_or_default()
+            };
+            if !wait.is_zero() {
+                delay = Some(wait.min(delay.unwrap_or(wait)));
+                continue;
+            }
+            let op = profile.operation(account, &id)?;
+            let Outcome::Ambiguous(file) = op.outcome else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            if enabled(root, op.mapping.id)? {
+                match resume(profile, root, &id, file.content.size, Trigger::Deadline) {
+                    Ok(()) => return Ok(Some(Duration::ZERO)),
+                    Err(error) => eprintln!("Upload retry paused: {}", error.kind()),
+                }
+            }
+            self.blocked
+                .insert(id, (after, Instant::now() + Duration::from_secs(30)));
+            return Ok(Some(Duration::ZERO));
+        }
+        Ok(delay)
+    }
 }
