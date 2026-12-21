@@ -76,9 +76,9 @@ fn stopped_head_keeps_the_reserved_attempt_and_cannot_restart_itself() -> io::Re
         |root, server| {
             let source = listing(2, b"old")?;
             let slot = Location::mock(root, 7, REQUEST, server.length);
-            let mut sdk = client(server.transport());
+            let mut auth = authenticated(server.transport());
             let mut profile = Profile::open(root)?;
-            begin(&mut profile, &source, &mut sdk, &slot)?;
+            begin(&mut profile, &source, &mut auth, &slot)?;
             let session = slot.load().unwrap();
             let result = profile
                 .upload_worker(|| UNIX_EPOCH + Duration::from_secs(100))
@@ -90,7 +90,7 @@ fn stopped_head_keeps_the_reserved_attempt_and_cannot_restart_itself() -> io::Re
                     |mut control, upload| {
                         assert_eq!(
                             Handle::current()
-                                .block_on(sdk.upload_offset(upload))
+                                .block_on(auth.client.upload_offset(upload))
                                 .unwrap(),
                             UploadState::ResumeAt(0)
                         );
@@ -137,9 +137,9 @@ fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
         |root, server| {
             let source = listing(2, b"old")?;
             let slot = Location::mock(root, 7, REQUEST, server.length);
-            let mut sdk = client(server.transport());
+            let mut auth = authenticated(server.transport());
             let mut profile = Profile::open(root)?;
-            begin(&mut profile, &source, &mut sdk, &slot)?;
+            begin(&mut profile, &source, &mut auth, &slot)?;
             let session = slot.load().unwrap();
             let cancel = AtomicBool::new(false);
             let result = profile
@@ -152,7 +152,7 @@ fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
                     4,
                     |upload| {
                         let offset = Handle::current()
-                            .block_on(sdk.upload_offset(upload))
+                            .block_on(auth.client.upload_offset(upload))
                             .unwrap();
                         assert_eq!(offset, UploadState::ResumeAt(0));
                         cancel.store(true, Ordering::Release);
@@ -195,10 +195,10 @@ fn cancellation_during_patch_preserves_the_acknowledgment() -> io::Result<()> {
             move |root, server| {
                 let source = listing(2, b"old")?;
                 let slot = Location::mock(root, 7, REQUEST, server.length);
-                let mut sdk = client(server.transport());
+                let mut auth = authenticated(server.transport());
                 let mut writer = client(server.transport());
                 let mut profile = Profile::open(root)?;
-                begin(&mut profile, &source, &mut sdk, &slot)?;
+                begin(&mut profile, &source, &mut auth, &slot)?;
                 let session = slot.load().unwrap();
                 let cancel = AtomicBool::new(false);
                 let result = profile
@@ -212,7 +212,7 @@ fn cancellation_during_patch_preserves_the_acknowledgment() -> io::Result<()> {
                         |upload| {
                             assert_eq!(
                                 Handle::current()
-                                    .block_on(sdk.upload_offset(upload))
+                                    .block_on(auth.client.upload_offset(upload))
                                     .unwrap(),
                                 UploadState::ResumeAt(0)
                             );

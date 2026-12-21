@@ -11,6 +11,12 @@ use sync_core::profile::upload::{Acknowledgment, Completion, MAX_CHUNK, Worker};
 use sync_core::profile::{Operation, Outcome, Profile, Source};
 use tokio::runtime::Runtime;
 
+impl super::Auth {
+    pub(super) fn allows_upload(&self, account: u64) -> bool {
+        self.account() == Some(account) && self.transport.uploads_allowed()
+    }
+}
+
 #[derive(Default)]
 pub(in crate::service) struct Wakeups<'a> {
     blocked: HashMap<String, (SystemTime, Instant)>,
@@ -34,7 +40,7 @@ impl<'a> Wakeups<'a> {
         open: impl FnOnce(&Profile, &Operation) -> io::Result<L>,
     ) -> io::Result<Option<Duration>> {
         let account = catalog.account();
-        if auth.account() != Some(account) || !auth.transport.uploads_allowed() {
+        if !auth.allows_upload(account) {
             return Ok(None);
         }
         let clock = || auth.transport.now();
