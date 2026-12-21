@@ -110,6 +110,15 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
 
 #[test]
 fn dropped_range_replies_share_the_source_budget_and_resume_the_same_prefix() -> io::Result<()> {
+    interrupted_replies("drop-range-reply")
+}
+
+#[test]
+fn truncated_range_bodies_never_append_unverified_bytes() -> io::Result<()> {
+    interrupted_replies("truncate-range")
+}
+
+fn interrupted_replies(marker: &str) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     let bytes = 42u64.to_be_bytes();
@@ -131,7 +140,7 @@ fn dropped_range_replies_share_the_source_budget_and_resume_the_same_prefix() ->
     let target = case.local.join(MOVIE);
     drop(owner);
     fs::remove_file(case.root.join("interrupt-range"))?;
-    let lost = case.root.join("drop-range-reply");
+    let lost = case.root.join(marker);
     let timeout = case.root.join("source-timeout");
     let inspect = || -> io::Result<_> {
         Ok(case

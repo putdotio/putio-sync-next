@@ -1978,6 +1978,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "crc32fast",
  "getrandom 0.4.3",
+ "hyper",
  "keyring",
  "nix 0.31.4",
  "putio-sdk",

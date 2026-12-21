@@ -268,7 +268,7 @@ impl Api {
         let mut bytes = [0; 8192];
         let mut used = 0;
         let deadline = Instant::now() + TIMEOUT;
-        let response = loop {
+        let (response, truncate) = loop {
             let count = stream.read(&mut bytes[used..])?;
             if count == 0 || Instant::now() >= deadline {
                 return Err(io::Error::other("Incomplete or oversized fixture request."));
@@ -300,7 +300,12 @@ impl Api {
                     {
                         return Ok(());
                     }
-                    break response;
+                    let truncate = response.status == 206
+                        && req.headers.iter().any(|header| {
+                            header.name.eq_ignore_ascii_case("X-Fixture-Truncate-Range")
+                                && header.value == b"1"
+                        });
+                    break (response, truncate);
                 }
             }
         };
@@ -311,7 +316,12 @@ impl Api {
             response.headers,
             response.body.len()
         )?;
-        stream.write_all(&response.body)
+        let body = &response.body;
+        stream.write_all(if truncate {
+            &body[..body.len() / 2]
+        } else {
+            body
+        })
     }
 }
 

@@ -18,6 +18,7 @@ const DATA: &[u8] = b"abcdefgh";
 const NAME: &str = "fixture.bin";
 
 struct Pair {
+    now: std::cell::Cell<SystemTime>,
     _temp: tempfile::TempDir,
     root: PathBuf,
     target: PathBuf,
@@ -44,6 +45,7 @@ impl Pair {
         let token = profile.preview(&catalog, 1, config)?.token.clone();
         profile.apply(&catalog, &token, |_| Ok(()))?;
         Ok(Self {
+            now: std::cell::Cell::new(SystemTime::now()),
             _temp: temp,
             root,
             target: base.join("films").join(NAME),
@@ -111,14 +113,7 @@ impl Pair {
     fn advance_request(&self, request: &str, goal: Goal) -> io::Result<Outcome> {
         Ok(self
             .open()?
-            .advance(
-                7,
-                request,
-                goal,
-                SystemTime::now(),
-                || self.read(),
-                |_| Ok(()),
-            )?
+            .advance(7, request, goal, self.now.get(), || self.read(), |_| Ok(()))?
             .outcome)
     }
 
@@ -158,7 +153,7 @@ impl Pair {
             let op = profile.stage_with(
                 account.user_id,
                 request,
-                SystemTime::now(),
+                self.now.get(),
                 || self.read(),
                 |op, offset, stage| {
                     media.stage_ready(offset, bytes.len() as u64)?;
@@ -207,9 +202,13 @@ impl Pair {
             .download(request, bytes, range(bytes.len(), 0, prefix))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-        let Outcome::Allocated(file) = self.open()?.operation(7, request)?.outcome else {
+        let op = self.open()?.operation(7, request)?;
+        let Outcome::Allocated(file) = op.outcome else {
             panic!("lost allocation after disconnect");
         };
+        let retry = op.retry.expect("HTTPS disconnect must schedule a retry");
+        assert_eq!(retry.attempts, 1);
+        self.now.set(retry.after);
         assert!(fs::read(self.entry(file.identity)?.path())? == prefix);
         assert!(self.advance_request(request, Goal::Verify).is_err());
         assert!(self.advance_request(request, Goal::Commit).is_err());
@@ -302,6 +301,8 @@ fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
     let error = pair.stage([], metadata(DATA)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
     assert_eq!(pair.outcome()?, allocated);
+    let saved = pair.open()?.operation(7, REQUEST)?.retry.unwrap();
+    assert_eq!((saved.attempts, saved.after), (1, pair.now.get()));
     assert_eq!(fs::read(prefix)?, b"abc");
     assert!(!pair.target.try_exists()?);
     Ok(())
@@ -486,7 +487,7 @@ fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Res
                 7,
                 REQUEST,
                 Goal::Stage,
-                SystemTime::now(),
+                pair.now.get(),
                 || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
                 |_| Ok(()),
             )
@@ -520,7 +521,7 @@ fn bounded_append_failure_keeps_the_partial_even_with_a_complete_replica() -> io
         .stage_with(
             7,
             REQUEST,
-            SystemTime::now(),
+            pair.now.get(),
             || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
             |_, offset, stage| {
                 assert_eq!(offset, 3);

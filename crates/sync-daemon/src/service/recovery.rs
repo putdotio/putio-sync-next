@@ -53,6 +53,8 @@ fn range_download(
     let mut headers = format!("Range: bytes={offset}-\r\n");
     if root.join("drop-range-reply").try_exists()? {
         headers.push_str("X-Fixture-Drop-Reply: 1\r\n");
+    } else if root.join("truncate-range").try_exists()? {
+        headers.push_str("X-Fixture-Truncate-Range: 1\r\n");
     }
     let reply = client(root)?
         .request(route, &headers, &[])
@@ -76,6 +78,16 @@ fn range_download(
     }
     let mut body = head.download_body(offset, 8).map_err(|_| invalid())?;
     let suffix = body.chunk(&reply.body).map_err(|_| invalid())?;
+    if suffix.len() < expected.len() - start
+        && head
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+    {
+        return Err(sync_core::profile::Retry::stream_error(
+            io::ErrorKind::UnexpectedEof.into(),
+        ));
+    }
     body.finish().map_err(|_| invalid())?;
     if suffix != &expected[start..] {
         return Err(invalid());
