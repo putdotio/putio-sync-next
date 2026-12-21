@@ -2,6 +2,45 @@ use super::*;
 
 const BINARY: &[u8] = b"\x00\xff\r\n\x80\x00\xfe";
 
+#[test]
+fn unexpected_tail_survives_cancel_and_a_fresh_replacement() -> io::Result<()> {
+    for tail in [&b"X"[..], b"XXXXX", b"XXXXXX"] {
+        let mut pair = Pair::prepare()?;
+        let staged = pair.download(REQUEST, DATA, full(DATA))?;
+        let original = pair.commit_download(REQUEST, DATA, staged, None)?;
+        let replacement = b"ABCDEFGH";
+        pair.catalog.verify_bytes(FILE.get(), replacement)?;
+        let request = "1123456789abcdef0123456789abcdef";
+        pair.begin("films", FILE, request)?;
+        let partial = pair.interrupt_at(request, replacement, 3)?;
+        let path = pair.entry(partial.identity)?.path();
+        let mut writer = File::options().append(true).open(&path)?;
+        writer.write_all(tail)?;
+        writer.sync_all()?;
+        drop(writer);
+        let unexpected = [&replacement[..3], tail].concat();
+        assert!(pair.download(request, replacement, []).is_err());
+        assert_eq!(
+            pair.open()?.operation(7, request)?.outcome,
+            Outcome::Allocated(partial)
+        );
+        assert!(pair.advance_request(request, Goal::Commit).is_err());
+        pair.assert_target(Some((original, DATA)))?;
+        assert_eq!(fs::read(&path)?, unexpected);
+        let cancelled = pair
+            .open()?
+            .cancel(7, request, || pair.read(), |_| Ok(()))?;
+        assert_eq!(cancelled.outcome, Outcome::Cancelled);
+        let next = "2123456789abcdef0123456789abcdef";
+        pair.begin("films", FILE, next)?;
+        let staged = pair.download(next, replacement, full(replacement))?;
+        pair.commit_download(next, replacement, staged, Some((original, DATA)))?;
+        assert_eq!(path.metadata()?.ino(), partial.identity);
+        assert_eq!(fs::read(path)?, unexpected);
+    }
+    Ok(())
+}
+
 impl Pair {
     pub(super) fn assert_target(&self, expected: Option<(Receipt, &[u8])>) -> io::Result<()> {
         if let Some((file, bytes)) = expected {
