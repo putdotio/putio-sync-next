@@ -289,6 +289,53 @@ fn range(size: usize, start: usize, body: &[u8]) -> [(Option<u64>, Vec<u8>); 1] 
 }
 
 #[test]
+fn abrupt_origin_eof_preserves_the_verified_prefix_and_retry_deadline() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let prefix = pair.interrupt()?;
+    let inode = prefix.metadata()?.ino();
+    let mut profile = pair.open()?;
+    let error = serve_at(
+        profile.deadlines(),
+        ORIGIN,
+        [(Some(3), Vec::new())],
+        |runtime, media, account| {
+            let mut api = api([metadata(DATA), metadata(DATA)]);
+            profile.stage_with(
+                7,
+                REQUEST,
+                pair.now.get(),
+                || pair.read(),
+                |op, offset, stage| {
+                    let source = runtime.block_on(source(DATA, &mut api));
+                    source.check_operation(op)?;
+                    runtime.block_on(media.download(account, &mut api, &source, offset, stage))
+                },
+                |_| Ok(()),
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+    drop(profile);
+    let saved = pair.open()?.operation(7, REQUEST)?.retry.unwrap();
+    assert_eq!(saved.attempts, 2, "abrupt TLS close lost the retry");
+    assert_eq!(saved.automatic_after(), Some(saved.after));
+    assert_eq!(fs::read(prefix.path())?, b"abc");
+    assert!(!pair.target.try_exists()?);
+    pair.now.set(saved.after - Duration::from_millis(1));
+    assert_eq!(
+        pair.download(REQUEST, DATA, []).unwrap_err().to_string(),
+        saved.message()
+    );
+    pair.now.set(saved.after);
+    let staged = pair.download(REQUEST, DATA, range(DATA.len(), 3, &DATA[3..]))?;
+    let committed = pair.commit_download(REQUEST, DATA, staged, None)?;
+    assert_eq!(committed.identity, inode);
+    assert!(pair.open()?.operation(7, REQUEST)?.retry.is_none());
+    Ok(())
+}
+
+#[test]
 fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
     let pair = Pair::prepare()?;
     let prefix = pair.interrupt()?.path();

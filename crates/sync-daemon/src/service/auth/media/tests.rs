@@ -102,7 +102,7 @@ fn exchange(
     }
     assert!(expected.is_empty(), "missing request header");
     stream.get_mut().write_all(response).unwrap();
-    if response.is_empty() {
+    if response.is_empty() && host == MEDIA {
         stream.get_mut().conn.send_close_notify();
     }
     stream.get_mut().flush().unwrap();
