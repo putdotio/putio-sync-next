@@ -148,6 +148,8 @@ pub struct Operation {
     download: Option<Download>,
     #[serde(default)]
     subfolder: Option<Subfolder>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    streamed: bool,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -246,6 +248,7 @@ impl Operation {
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
         if self.id != id
+            || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
                 != matches!(self.outcome, Outcome::Removed(_)))
             || (matches!(self.change, Change::Remove) && !self.download_only())
@@ -516,6 +519,7 @@ impl Profile {
             identity: poll.identity,
             download: None,
             subfolder: None,
+            streamed: false,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -585,6 +589,7 @@ impl Profile {
             identity: poll.identity.clone(),
             download: (poll.mode == crate::folders::Mode::Download).then_some(download),
             subfolder: poll.subfolder.clone(),
+            streamed: false,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -626,6 +631,8 @@ impl Profile {
             .transpose()
     }
 
+    /// An unverified stream can contain unexpected bytes. Leave it in the
+    /// private request slot while releasing the destination for a new request.
     pub fn cancel(
         &mut self,
         account: u64,
@@ -665,18 +672,20 @@ impl Profile {
                 }
                 let scratch = self.journal.scratch(&self.root)?;
                 if let Some(found) = receipt(&scratch, &op.stage())? {
-                    if found != file {
-                        if !partial || found.identity != file.identity {
-                            return Err(stale());
-                        }
-                        op.suffix(found, &read()?)?;
-                        if receipt(&scratch, &op.stage())? != Some(found) {
-                            return Err(stale());
-                        }
+                    if found.identity != file.identity || (!partial && found != file) {
+                        return Err(stale());
                     }
-                    unlinkat(&scratch, op.stage(), AtFlags::empty())?;
-                    scratch.sync_all()?;
-                    observe(Boundary::Cleaned)?;
+                    if found == file || !op.streamed {
+                        if found != file {
+                            op.suffix(found, &read()?)?;
+                            if receipt(&scratch, &op.stage())? != Some(found) {
+                                return Err(stale());
+                            }
+                        }
+                        unlinkat(&scratch, op.stage(), AtFlags::empty())?;
+                        scratch.sync_all()?;
+                        observe(Boundary::Cleaned)?;
+                    }
                 }
             }
             _ => (),
@@ -919,6 +928,9 @@ impl Profile {
         write: Option<&mut Stream<'_>>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
+        if op.outcome != Outcome::Intent && op.streamed != write.is_some() {
+            return Err(stale());
+        }
         let mode = match write {
             Some(_) => OFlags::RDWR | OFlags::APPEND,
             None if source.bytes.contains_key(&op.mapping.id) => OFlags::WRONLY,
@@ -941,6 +953,7 @@ impl Profile {
         if op.outcome == Outcome::Intent {
             scratch.sync_all()?;
             observe(Boundary::Created)?;
+            op.streamed = write.is_some();
             op.outcome = Outcome::Allocated(Receipt {
                 identity,
                 content: op.content,
