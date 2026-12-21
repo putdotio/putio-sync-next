@@ -47,24 +47,10 @@ fn set_clock(case: &Case, ms: u128) -> io::Result<()> {
     fs::rename(next, case.root.join("clock-ms"))
 }
 
-fn wait_for_phase(case: &Case, request: &str, expected: Phase) -> io::Result<()> {
-    let db = Connection::open_with_flags(
-        case.root.join("runtime.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(io::Error::other)?;
-    wait(|| {
-        let data: Vec<u8> = db
-            .query_row(
-                "SELECT data FROM operations WHERE id=?1",
-                [request],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        let mut record: serde_json::Value = serde_json::from_slice(&data)?;
-        let progress: Progress = serde_json::from_value(record["upload"].take())?;
-        Ok(progress.phase() == expected)
-    })
+fn wait_for_upload(case: &Case, request: &str) -> io::Result<()> {
+    let signal = case.root.join(format!("upload-advanced-{request}"));
+    wait(|| signal.try_exists())?;
+    fs::remove_file(signal)
 }
 
 #[test]
@@ -83,7 +69,8 @@ fn dropped_reply_arms_an_idle_timer_without_an_owner_restart() -> io::Result<()>
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     set_clock(&case, 102000)?;
     case.release()?;
-    wait_for_phase(&case, SECOND, Phase::ReceiptUnknown)?;
+    wait_for_upload(&case, SECOND)?;
+    claim(&case, SECOND, Phase::ReceiptUnknown, (3, 3))?;
     drop(owner);
     let record = case._fixture.finish()?;
     assert_eq!(record.requests, [VALIDATE, CREATE, OFFSET, APPEND, OFFSET]);
@@ -122,7 +109,7 @@ fn idle_owner_wakes_after_restart_and_honors_cancellation() -> io::Result<()> {
             drop(owner);
         } else {
             set_clock(&case, 102000)?;
-            wait_for_phase(&case, SECOND, Phase::ReceiptUnknown)?;
+            wait_for_upload(&case, SECOND)?;
             claim(&case, SECOND, Phase::ReceiptUnknown, (3, 3))?;
             drop(owner);
         }
@@ -211,7 +198,7 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
     assert!(case.call(Command::Snapshot)?.stopped);
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     assert!(!case.call(Command::Start)?.stopped);
-    wait_for_phase(&case, SECOND, Phase::Review)?;
+    wait_for_upload(&case, SECOND)?;
     let retry = case.call(op(SECOND, Step::Inspect))?;
     assert_eq!(retry.operation.unwrap().outcome, Outcome::Ambiguous);
     let warning = retry.warning.unwrap();
@@ -283,7 +270,7 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     set_clock(&case, ms - 1)?;
     assert!(case.call(op(winner, Step::Retry)).is_err());
     set_clock(&case, ms)?;
-    wait_for_phase(&case, winner, Phase::ReceiptUnknown)?;
+    wait_for_upload(&case, winner)?;
     assert_eq!(case.status(op(winner, Step::Inspect))?, Outcome::Ambiguous);
     assert_eq!(case.status(prepare(winner, 2))?, Outcome::Ambiguous);
     let [competing, resumed] = race(&case, [prepare(loser, 2), op(winner, Step::Retry)]);

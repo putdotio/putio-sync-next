@@ -155,5 +155,7 @@ pub(in crate::service) fn dispatch(
     if !enabled(root, op.mapping.id)? || op.upload_cleanup_pending() {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    resume(profile, root, &op.id, file.content.size, Trigger::Deadline)
+    resume(profile, root, &op.id, file.content.size, Trigger::Deadline)?;
+    fs::File::create_new(root.join(format!("upload-advanced-{}", op.id)))?;
+    Ok(())
 }

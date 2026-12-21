@@ -798,7 +798,9 @@ impl Profile {
         if op.upload_cleanup_pending() {
             return Ok((
                 op,
-                Some("Upload receipt saved. Unlock secure storage to finish session cleanup."),
+                Some(
+                    "Upload receipt saved. Check secure storage and the saved session before reconciliation.",
+                ),
             ));
         }
         if let Some(schedule) = op.upload_schedule() {
