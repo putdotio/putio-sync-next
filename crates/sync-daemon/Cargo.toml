@@ -32,6 +32,7 @@ core-foundation = "0.10"
 security-framework = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+sync-testkit = { path = "../sync-testkit" }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"
