@@ -11,6 +11,7 @@ use sync_core::profile::upload::{Acknowledgment, Completion, Phase, Progress};
 use sync_core::profile::{Goal, Outcome, Profile, RemoteDecision, Source};
 use tokio::runtime::Handle;
 
+pub(in crate::service::auth) mod restart;
 mod timeout;
 
 const DOWNLOAD: &str = "00000000000000000000000000000001";
