@@ -1,6 +1,6 @@
 ---
 name: verify-native-vault
-description: Verify restore, lock handling, logout and private upload cleanup after changes to Auth, vault keys, upload wakeups, receipts, Keychain or Secret Service.
+description: Verify restore, lock handling, logout and private upload cleanup after changes to Auth, vault keys, upload controls, wakeups, receipts, Keychain or Secret Service.
 ---
 
 # Verify native sessions and upload cleanup
@@ -10,9 +10,9 @@ After successful logout, only the selected profile loses its saved credential.
 
 Remove a managed upload location only after saving a file receipt and checking the session binding.
 
-synced-at: `41680ebbe1def4b93680740def12fb792a780271`
+synced-at: `f085e1aefa73c65a636002ffce5e74d4be0c1bae`
 
-[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50795951247):
+[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50807717966):
 both platforms refused locked restore, restored both profiles after unlock and caught changed token identity and skipped logout.
 Linux restarted GNOME Keyring. macOS distinguished an unlocked item denial from a locked Keychain.
 Both workers resumed at byte four and removed the confirmed session.
