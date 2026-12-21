@@ -73,6 +73,7 @@ impl Profile {
         op.revision = self.revision;
         op.baseline = poll.baseline.revision;
         op.change = Change::Remove;
+        op.streamed = false;
         op.outcome = Outcome::Removed(file);
         op.remote = poll.remote;
         op.local = super::generation(&poll.local, &op.mapping.local, &op.change)?;

@@ -13,7 +13,10 @@ use std::time::{Duration, SystemTime};
 
 mod removals;
 mod rollback;
+mod stage;
 pub mod upload;
+
+use stage::{Stage, Stream};
 
 pub struct Source {
     pub catalog: Catalog,
@@ -148,6 +151,8 @@ pub struct Operation {
     download: Option<Download>,
     #[serde(default)]
     subfolder: Option<Subfolder>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    streamed: bool,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -251,6 +256,7 @@ impl Operation {
             return Err(stale());
         }
         if self.id != id
+            || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
                 != matches!(self.outcome, Outcome::Removed(_)))
             || (matches!(self.change, Change::Remove) && !self.download_only())
@@ -312,18 +318,27 @@ impl Operation {
         format!("{}.previous", self.id)
     }
 
-    fn offset(&self, prefix: Receipt, source: &Source) -> io::Result<usize> {
-        let data = source.bytes.get(&self.mapping.id).ok_or_else(stale)?;
-        let offset = usize::try_from(prefix.content.size).map_err(|_| stale())?;
+    fn check_prefix(&self, prefix: Receipt, source: &Source) -> io::Result<()> {
         if source.catalog.account() != self.directory.account
             || source.catalog.verified(self.mapping.id) != Some(self.content)
             || self.receipt().is_none_or(|r| r.identity != prefix.identity)
-            || offset > data.len()
+            || prefix.content.size > self.content.size
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    fn suffix<'a>(&self, prefix: Receipt, source: &'a Source) -> io::Result<&'a [u8]> {
+        self.check_prefix(prefix, source)?;
+        let data = source.bytes.get(&self.mapping.id).ok_or_else(stale)?;
+        let offset = usize::try_from(prefix.content.size).map_err(|_| stale())?;
+        if offset > data.len()
             || prefix.content.sha256 != <[u8; 32]>::from(Sha256::digest(&data[..offset]))
         {
             return Err(stale());
         }
-        Ok(offset)
+        Ok(&data[offset..])
     }
 
     fn check_baseline(&self, saved: &Baseline) -> io::Result<()> {
@@ -564,6 +579,7 @@ impl Profile {
             identity: poll.identity,
             download: None,
             subfolder: None,
+            streamed: false,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -634,6 +650,7 @@ impl Profile {
             identity: poll.identity.clone(),
             download: (poll.mode == crate::folders::Mode::Download).then_some(download),
             subfolder: poll.subfolder.clone(),
+            streamed: false,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -676,6 +693,8 @@ impl Profile {
             .transpose()
     }
 
+    /// An unverified stream can contain unexpected bytes. Leave it in the
+    /// private request slot while releasing the destination for a new request.
     pub fn cancel(
         &mut self,
         account: u64,
@@ -715,18 +734,20 @@ impl Profile {
                 }
                 let scratch = self.journal.scratch(&self.root)?;
                 if let Some(found) = receipt(&scratch, &op.stage())? {
-                    if found != file {
-                        if !partial || found.identity != file.identity {
-                            return Err(stale());
-                        }
-                        op.offset(found, &read()?)?;
-                        if receipt(&scratch, &op.stage())? != Some(found) {
-                            return Err(stale());
-                        }
+                    if found.identity != file.identity || (!partial && found != file) {
+                        return Err(stale());
                     }
-                    unlinkat(&scratch, op.stage(), AtFlags::empty())?;
-                    scratch.sync_all()?;
-                    observe(Boundary::Cleaned)?;
+                    if found == file || !op.streamed {
+                        if found != file {
+                            op.suffix(found, &read()?)?;
+                            if receipt(&scratch, &op.stage())? != Some(found) {
+                                return Err(stale());
+                            }
+                        }
+                        unlinkat(&scratch, op.stage(), AtFlags::empty())?;
+                        scratch.sync_all()?;
+                        observe(Boundary::Cleaned)?;
+                    }
                 }
             }
             _ => (),
@@ -744,9 +765,41 @@ impl Profile {
         goal: Goal,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
-        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        let mut op = self.operation(account, id)?;
+        self.advance_local(self.operation(account, id)?, goal, now, read, observe, None)
+    }
+
+    /// Append to an allocated download. The adapter must verify the existing
+    /// prefix before requesting a suffix. Verification and commit remain separate.
+    pub fn stage_with(
+        &mut self,
+        account: u64,
+        id: &str,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        mut write: impl FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        self.advance_local(
+            self.operation(account, id)?,
+            Goal::Stage,
+            now,
+            read,
+            observe,
+            Some(&mut write),
+        )
+    }
+
+    fn advance_local(
+        &mut self,
+        mut op: Operation,
+        goal: Goal,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        write: Option<&mut Stream<'_>>,
+    ) -> io::Result<Operation> {
         if op.remote_update() {
             return Err(io::Error::other(
                 "Reconcile the remote update before retrying.",
@@ -794,7 +847,7 @@ impl Profile {
             Outcome::Intent | Outcome::Allocated(_) => {
                 op.original(&poll)?;
                 if !matches!(op.change, Change::Rename { .. }) {
-                    self.write_stage(&mut op, &scratch, &source, &mut observe)?;
+                    self.write_stage(&mut op, &scratch, &source, write, &mut observe)?;
                 }
                 op.outcome = Outcome::Staged(op.staged(&scratch, &poll)?);
                 Boundary::Staged
@@ -934,9 +987,17 @@ impl Profile {
         op: &mut Operation,
         scratch: &File,
         source: &Source,
+        write: Option<&mut Stream<'_>>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let data = source.bytes.get(&op.mapping.id).ok_or_else(stale)?;
+        if op.outcome != Outcome::Intent && op.streamed != write.is_some() {
+            return Err(stale());
+        }
+        let mode = match write {
+            Some(_) => OFlags::RDWR | OFlags::APPEND,
+            None if source.bytes.contains_key(&op.mapping.id) => OFlags::WRONLY,
+            None => return Err(stale()),
+        };
         let access = match op.outcome {
             Outcome::Intent => {
                 self.journal.check_space(op, scratch, 0)?;
@@ -947,13 +1008,14 @@ impl Profile {
         let mut stage = File::from(openat(
             scratch,
             op.stage(),
-            OFlags::WRONLY | access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            mode | access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?);
         let identity = stage.metadata()?.ino();
         if op.outcome == Outcome::Intent {
             scratch.sync_all()?;
             observe(Boundary::Created)?;
+            op.streamed = write.is_some();
             op.outcome = Outcome::Allocated(Receipt {
                 identity,
                 content: op.content,
@@ -965,9 +1027,20 @@ impl Profile {
         if prefix.identity != identity {
             return Err(stale());
         }
-        let offset = op.offset(prefix, source)?;
-        self.journal.check_space(op, scratch, prefix.content.size)?;
-        stage.write_all(&data[offset..])?;
+        let size = prefix.content.size;
+        if let Some(write) = write {
+            op.check_prefix(prefix, source)?;
+            self.journal.check_space(op, scratch, size)?;
+            let mut stream = Stage::new(&mut stage, op.content.size - size);
+            if let Err(error) = write(op, size, &mut stream) {
+                stage.sync_all()?;
+                return Err(error);
+            }
+        } else {
+            let suffix = op.suffix(prefix, source)?;
+            self.journal.check_space(op, scratch, size)?;
+            stage.write_all(suffix)?;
+        }
         stage.sync_all()?;
         scratch.sync_all()?;
         observe(Boundary::StageWritten)
