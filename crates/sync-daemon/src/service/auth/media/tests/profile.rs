@@ -118,6 +118,15 @@ impl Pair {
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
     ) -> io::Result<Outcome> {
+        self.stage_observed(script, file, |_| Ok(()))
+    }
+
+    fn stage_observed(
+        &self,
+        script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
+        file: Value,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Outcome> {
         serve(script, |runtime, media, account| {
             let mut api = api([file.clone(), file.clone(), file]);
             let source = runtime.block_on(source(DATA, &mut api));
@@ -130,7 +139,7 @@ impl Pair {
                     source.check_operation(op)?;
                     runtime.block_on(media.download(account, &mut api, &source, offset, stage))
                 },
-                |_| Ok(()),
+                observe,
             )?;
             Ok(op.outcome)
         })
@@ -190,6 +199,38 @@ fn full(bytes: &[u8]) -> [(Option<u64>, Vec<u8>); 1] {
             bytes,
         ),
     )]
+}
+
+#[test]
+fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let interrupted = pair.stage_observed(full(DATA), metadata(DATA), |boundary| {
+        if boundary == Boundary::StageWritten {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
+    let Outcome::Allocated(file) = pair.outcome()? else {
+        panic!("expected an interrupted stage");
+    };
+    let path = pair.entry(file.identity)?.path();
+    assert_eq!(fs::read(&path)?, DATA);
+    let mut wrong = metadata(DATA);
+    wrong["crc32"] = json!("00000000");
+    assert_eq!(
+        pair.stage([], wrong).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(pair.outcome()?, Outcome::Allocated(file));
+    assert!(!pair.target.try_exists()?);
+    assert_eq!(pair.stage([], metadata(DATA))?, Outcome::Staged(file));
+    assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
+    assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
+    assert_eq!(fs::read(&pair.target)?, DATA);
+    assert_eq!(pair.target.metadata()?.ino(), file.identity);
+    assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
+    Ok(())
 }
 
 #[test]
