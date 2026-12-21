@@ -125,6 +125,14 @@ fn entities(root: &Path, plist: &[u8], key: &str) -> io::Result<Vec<String>> {
     devices(&entries).inspect_err(|e| eprintln!("APFS entities=devices reason={e}"))
 }
 
+fn disk_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn whole_device(value: &str) -> bool {
+    value.strip_prefix("/dev/disk").is_some_and(disk_number)
+}
+
 fn devices(entities: &Value) -> io::Result<Vec<String>> {
     let entries = entities
         .as_array()
@@ -145,12 +153,19 @@ fn devices(entities: &Value) -> io::Result<Vec<String>> {
                 .ok_or_else(|| io::Error::other(format!("non-string-entry index={index}")))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if !devices
-        .first()
-        .and_then(|s| s.strip_prefix("/dev/disk"))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(io::Error::other("first-device-not-whole"));
+    if !whole_device(&devices[0]) {
+        let first = match devices[0]
+            .strip_prefix("/dev/disk")
+            .and_then(|s| s.split_once('s'))
+        {
+            Some((disk, part)) if disk_number(disk) && disk_number(part) => "partition",
+            _ => "unknown",
+        };
+        let whole = devices.iter().filter(|device| whole_device(device)).count();
+        return Err(io::Error::other(format!(
+            "first-device-not-whole first={first} entries={} whole={whole}",
+            devices.len()
+        )));
     }
     Ok(devices)
 }
@@ -410,7 +425,15 @@ fn native_inventory_requires_whole_devices() -> io::Result<()> {
         ),
         (
             r#"[{"dev-entry":"/dev/disk5s1"},{"dev-entry":"/dev/disk5"}]"#,
-            "first-device-not-whole",
+            "first-device-not-whole first=partition entries=2 whole=1",
+        ),
+        (
+            r#"[{"dev-entry":"/dev/disk5s1"}]"#,
+            "first-device-not-whole first=partition entries=1 whole=0",
+        ),
+        (
+            r#"[{"dev-entry":"private"},{"dev-entry":"/dev/disk5"},{"dev-entry":"/dev/disk6"}]"#,
+            "first-device-not-whole first=unknown entries=3 whole=2",
         ),
     ] {
         assert_eq!(
