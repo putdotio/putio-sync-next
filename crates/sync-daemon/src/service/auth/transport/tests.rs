@@ -11,8 +11,14 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 use sync_core::profile::Profile;
 
+mod journey;
+
 const CREATE: &str = "https://upload.put.io/files/";
 const LOCATION: &str = "https://upload.put.io/files/fixture-private";
+const CREATED: &str =
+    "201 Created\r\nLocation: https://upload.put.io/files/fixture-private\r\nContent-Length: 0";
+const FINISHED: &str =
+    "204 No Content\r\nUpload-Offset: 9\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: cbf43926";
 const DATA: &[u8] = b"123456789";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -224,20 +230,10 @@ fn exercise<const N: usize>(
 fn lost_patch_probes_the_accepted_bytes_and_finishes_once() {
     let stored = exercise(
         [
-            (
-                "POST",
-                Reply::Headers(
-                    "201 Created\r\nLocation: https://upload.put.io/files/fixture-private\r\nContent-Length: 0",
-                ),
-            ),
+            ("POST", Reply::Headers(CREATED)),
             ("PATCH", Reply::Lost),
             ("HEAD", Reply::Offset),
-            (
-                "PATCH",
-                Reply::Headers(
-                    "204 No Content\r\nUpload-Offset: 9\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: cbf43926",
-                ),
-            ),
+            ("PATCH", Reply::Headers(FINISHED)),
         ],
         async |server| {
             let mut sdk = client(server.transport());

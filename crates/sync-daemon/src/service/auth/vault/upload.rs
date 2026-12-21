@@ -10,6 +10,15 @@ pub struct Location {
 }
 
 impl Location {
+    #[cfg(test)]
+    pub fn mock(profile: &Path, account: u64, request: &str, length: u64) -> Self {
+        use keyring::mock::MockCredential;
+        Self::with_entry(profile, account, request, length, |_, _| {
+            Ok(Entry::new_with_credential(Box::<MockCredential>::default()))
+        })
+        .unwrap()
+    }
+
     pub fn open(profile: &Path, account: u64, request: &str, length: u64) -> Result<Self, Failure> {
         Self::with_entry(profile, account, request, length, Entry::new)
     }
