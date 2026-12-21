@@ -54,16 +54,22 @@ Verify, commit, restart inspection, planning and final rescan use daemon IPC.
 
 ## First download
 
-After the Range recovery line, require `APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty`.
+After the Range recovery line, require `APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored`.
 Check [first_download](../../../../crates/sync-daemon/tests/apfs/download.rs) against these conditions:
 
-1. `RescanLocal` must refuse the missing folder and the copied-marker replacement with the same folder inode.
-   Both refusals must preserve the cursor, running state and settings revision. Compare the entire replacement tree.
-2. Reconnect the original. Require one new path, `Southbound.mkv`, with `new film` as its contents.
-   Verify the prior download's bytes and inode and the original marker.
-3. Restart and rescan. Require no operation, an unchanged cursor and tree, an empty plan and an unchanged replica.
+1. Interrupt the refresh of ID 2 at `Installed`. Require `replaced` on disk and an ambiguous journal entry.
+   Before unplugging, try a manual download of ID 4. Require the pending request ID in the error.
+   Reject a new journal entry or cursor change.
+2. Try rollback with the drive missing and again on the copied-marker replacement with the same folder inode.
+   Both attempts must fail before any rollback transition. Require the same operation outcome and cursor.
+   `RescanLocal` must refuse both drives and preserve the cursor, running state and settings revision.
+   Compare the entire replacement tree.
+3. Reconnect the original. Require `replaced` before rollback and the prior download's bytes and inode afterward.
+   Rescan and require one new path, `Southbound.mkv`, containing `new film`. Check the original marker.
+4. Restart and rescan. Require no operation, an unchanged cursor and tree, an empty plan and an unchanged replica.
    The four daemon starts must produce four validations and no uploads.
 
-The daemon reads ID 4 from `replica.json`. Only the earlier download uses loopback Range requests.
+The refresh, competing request and rollback use `Profile` directly. The daemon reads ID 4 from `replica.json`.
+Only the earlier download uses loopback Range requests.
 The one-volume replay substitutes directory renames and profile staging. It cannot establish cross-volume recovery.
-Competing claims and rollback during a drive swap remain untested.
+The replay does not try a competing request on the replacement or interrupt rollback itself.
