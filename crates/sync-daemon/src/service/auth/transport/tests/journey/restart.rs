@@ -193,6 +193,49 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
 }
 
 #[test]
+fn owner_refuses_creation_after_listing_failure_or_without_isolation() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(&root, [], |root, server| {
+        let runtime = Handle::current();
+        let mut profile = Profile::open(root)?;
+        let before = profile.runtime()?;
+        for (isolated, paused) in [(false, false), (true, true)] {
+            let mut transport = server.transport();
+            transport.isolated = isolated;
+            let mut owner = crate::service::auth::Owner::new(authenticated(transport));
+            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            if paused {
+                assert!(
+                    owner
+                        .install(&mut profile, Err(io::Error::other("listing interrupted")))
+                        .is_err()
+                );
+            }
+            let command = owner.prepare_with(
+                &mut profile,
+                prepare_upload(),
+                &runtime,
+                |_, _, _, _| -> io::Result<Location> {
+                    panic!("unexpected private storage access")
+                },
+            )?;
+            assert!(matches!(command, sync_client::Command::PrepareLocal { .. }));
+            assert!(
+                runtime
+                    .block_on(owner.dispatch(&mut profile, root, command))
+                    .is_err()
+            );
+            assert_eq!(profile.runtime()?, before);
+            assert!(profile.operation(7, REQUEST).is_err());
+        }
+        Ok(())
+    });
+    assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
 fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     interrupt(scratch.path(), |profile| {
