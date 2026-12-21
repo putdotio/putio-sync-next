@@ -263,6 +263,13 @@ impl Operation {
         }
     }
 
+    pub(super) fn confirmed_transfer(&self) -> Option<u64> {
+        match self.upload.as_ref()?.phase() {
+            upload::Phase::Confirmed(upload::Completion::Transfer(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(super) fn confirmed_file(&self) -> Option<u64> {
         match self.upload.as_ref()?.phase() {
             upload::Phase::Confirmed(upload::Completion::File(id)) => Some(id),

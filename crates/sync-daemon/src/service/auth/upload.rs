@@ -73,8 +73,6 @@ impl super::Auth {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.ready()?;
-        self.verify().await?;
         Ok(bytes)
     }
 
@@ -106,11 +104,34 @@ impl super::Auth {
         self.ready()?;
         let root = profile.upload_location_root().to_owned();
         let mut bytes = std::collections::BTreeMap::new();
-        if let Some(target) = profile.upload_readback(catalog, *revision, name, *remote, request)? {
+        let target = profile.upload_readback(catalog, *revision, name, *remote, request, |id| {
+            runtime.block_on(self.verify())?;
+            self.ready()?;
+            runtime
+                .block_on(self.client.transfer(id))
+                .map_err(|e| self.failure(e))
+        })?;
+        if let Some(target) = target {
             bytes.insert(
                 target.id.get(),
                 runtime.block_on(self.readback(*account, &target, &profile.deadlines()))?,
             );
+            self.ready()?;
+            let after = target
+                .transfer_id()
+                .map(|id| {
+                    runtime
+                        .block_on(self.client.transfer(id))
+                        .map_err(|e| self.failure(e))
+                })
+                .transpose()?;
+            self.ready()?;
+            runtime.block_on(self.verify())?;
+            if let Some(after) = after {
+                let source = Source::new(catalog.clone(), bytes)?;
+                profile.confirm_transfer(request, target, after, &source)?;
+                return Ok(sync_core::profile::RemoteDecision::Inspect);
+            }
         }
         let source = Source::new(catalog.clone(), bytes)?;
         profile.begin_upload_with(&source, *revision, name, *remote, request, |length| {

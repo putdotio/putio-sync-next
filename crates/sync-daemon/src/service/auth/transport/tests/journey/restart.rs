@@ -445,9 +445,76 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
         assert_eq!(stored, DATA);
         if !lost {
             check_pending(&root, expected, (9, 9))?;
+            resolve_transfer(&root)?;
         }
     }
     Ok(())
+}
+
+fn resolve_transfer(root: &Path) -> io::Result<()> {
+    use sync_client::Command;
+    crate::service::auth::tests::receipt_server(true, |transport| {
+        let runtime = owner_runtime()?;
+        let mut profile = Profile::open(root)?;
+        let mut service = crate::service::auth::Owner::new(authenticated(transport));
+        runtime.block_on(service.dispatch(
+            &mut profile,
+            root,
+            Command::Plan {
+                account: 7,
+                name: "files".into(),
+            },
+        ))?;
+        let mut replay = |profile: &mut Profile| -> io::Result<()> {
+            let command = service.prepare_with(
+                profile,
+                prepare_upload(),
+                &runtime,
+                |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
+            )?;
+            assert!(matches!(command, Command::Snapshot));
+            Ok(())
+        };
+        let before = profile.runtime()?;
+        assert!(replay(&mut profile).is_err(), "wrong transfer ID accepted");
+        for _ in 0..7 {
+            replay(&mut profile)?;
+            assert_eq!(profile.runtime()?, before);
+            assert!(profile.upload_wakeups(7)?.is_empty());
+            assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 2);
+        }
+        replay(&mut profile)?;
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        let op = profile.operation(7, REQUEST)?;
+        assert!(
+            op.upload_cleanup_pending(),
+            "missing verified transfer receipt"
+        );
+        assert_eq!(op.mapping.id, 2);
+        let location = Location::mock(root, 7, REQUEST, 9);
+        location
+            .save(&Upload::restore(LOCATION, 9).unwrap())
+            .unwrap();
+        profile.retire_upload_location(7, REQUEST, |progress| {
+            assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(42)));
+            location
+                .remove_if(|session| progress.matches_session(session))
+                .map_err(storage)
+        })?;
+        assert!(matches!(location.load(), Err(Failure::Missing)));
+        replay(&mut profile)?;
+        assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 42);
+        assert!(
+            profile
+                .plan(&listing(42, DATA)?.catalog, "files")?
+                .is_empty()
+        );
+        let saved = profile.runtime()?;
+        replay(&mut profile)?;
+        assert_eq!(profile.runtime()?, saved);
+        Ok(())
+    })
 }
 
 #[test]
