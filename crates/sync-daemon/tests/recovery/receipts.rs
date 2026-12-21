@@ -320,6 +320,90 @@ fn replacement_cannot_take_another_files_binding_or_request() -> io::Result<()> 
 }
 
 #[test]
+fn stop_during_failed_transfer_lookup_preserves_the_claim() -> io::Result<()> {
+    let case = pending(Some(Completion::Transfer(55)))?;
+    case.files(&[(9, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let profile = Profile::open(&case.root)?;
+    let before = profile.runtime()?;
+    let result = profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+        profile.stop(true)?;
+        Ok(putio_sdk::Transfer {
+            id,
+            file: None,
+            status: putio_sdk::TransferStatus::Failed,
+        })
+    });
+    assert!(matches!(result, Err(error) if error.to_string().contains("Sync stopped")));
+    drop(profile);
+    let profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (before.0 + 1, true));
+    let (op, warning) = profile.inspect_operation(7, SECOND)?;
+    assert!(warning.unwrap().contains("received a transfer ID"));
+    assert!(!op.upload_cleanup_pending());
+    assert_eq!(op.mapping.id, 2);
+    Ok(())
+}
+
+#[test]
+fn failed_transfer_survives_restart_until_fresh_confirmation() -> io::Result<()> {
+    use putio_sdk::{FileId, Transfer, TransferStatus};
+    for after_media in [false, true] {
+        let case = pending(Some(Completion::Transfer(55)))?;
+        case.files(&[(9, MOVIE, b"new")])?;
+        let source = upload_listing(&case, true)?;
+        let completed = || Transfer {
+            id: 55,
+            file: Some(FileId::new(9)),
+            status: TransferStatus::Completed,
+        };
+        let failed = |id| Transfer {
+            id,
+            file: None,
+            status: TransferStatus::Failed,
+        };
+        let lookup = |profile: &Profile, result| {
+            profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+                assert_eq!(id, 55);
+                Ok(result)
+            })
+        };
+        let mut profile = Profile::open(&case.root)?;
+        let before = profile.runtime()?;
+        assert!(lookup(&profile, failed(56))?.is_none());
+        assert_eq!(profile.runtime()?, before);
+        if after_media {
+            let target = lookup(&profile, completed())?.unwrap();
+            profile.confirm_transfer(SECOND, target, failed(55), &source)?;
+        } else {
+            assert!(lookup(&profile, failed(55))?.is_none());
+        }
+        drop(profile);
+        assert_eq!(retry(&case, &source)?, RemoteDecision::Inspect);
+        let mut profile = Profile::open(&case.root)?;
+        let (op, warning) = profile.inspect_operation(7, SECOND)?;
+        let warning = warning.unwrap();
+        assert!(warning.contains("reported a failed transfer"), "{warning}");
+        assert!(warning.contains("Do not resubmit"));
+        assert_eq!(op.mapping.id, 2);
+        assert!(!op.upload_cleanup_pending());
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        let saved = profile.runtime()?;
+        assert_eq!(saved.0, before.0 + 1);
+        assert!(lookup(&profile, failed(55))?.is_none());
+        assert_eq!(profile.runtime()?, saved);
+        let target = lookup(&profile, completed())?.unwrap();
+        profile.confirm_transfer(SECOND, target, completed(), &source)?;
+        assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
+        profile.retire_upload_location(7, SECOND, |_| Ok(()))?;
+        drop(profile);
+        assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+        case.checkpoint(2, &[(9, MOVIE, MOVIE)])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn transfer_confirmation_rechecks_ownership_after_readback() -> io::Result<()> {
     let case = pending(Some(Completion::Transfer(55)))?;
     let completed = || putio_sdk::Transfer {
