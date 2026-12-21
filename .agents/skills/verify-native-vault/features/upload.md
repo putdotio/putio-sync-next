@@ -33,7 +33,7 @@ cargo test --frozen -p sync-daemon --bin sync-daemon transport::tests::journey::
 
 Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey.rs) and [journal recovery](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/retry.rs):
 
-- Reject the wrong account, a future API deadline, unavailable storage and an occupied entry before reserving a request.
+- Reject the wrong account, a future API deadline, locked storage and an occupied entry before reserving a request.
 - Reopen with an [occupied entry](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921889365). Keep its address private. Require guidance to check the destination and avoid resubmission.
 - Change the local source while opening storage. Require an unchanged cursor and no claim.
 - Lose the creation reply or fail the private save. Reopen without a second POST.
@@ -88,7 +88,7 @@ In each isolated [native run](../SKILL.md#hosted-macos-and-linux):
 
 1. In `save`, require [owner creation](../../../../crates/sync-daemon/src/service/auth/dispatch.rs) on the [single-threaded runtime](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921538300).
    A separate native handle must read the saved location. Reopen the profile and require `Bound` at `0..0` before sending bytes.
-   Check that the locked store refuses read, overwrite and removal of the [scoped entries](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
+   In `locked`, check that the store refuses read, overwrite and removal of the [scoped entries](../../../../crates/sync-daemon/src/service/auth/vault/native/uploads.rs).
 2. Require the [driver](../../../../crates/sync-daemon/src/service/auth/vault/native/driver.rs) to catch both controls with exit 101:
    `wrong-profile` → `missing saved upload location`; `unlocked-upload` → `upload location readable while expecting a lock`.
 3. Require `reload` to restore the interrupted session in a fresh process.
