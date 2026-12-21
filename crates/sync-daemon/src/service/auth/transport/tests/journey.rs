@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 use std::{fs, io};
 use sync_core::folders::{Catalog, Entry, PlanItem};
 use sync_core::planner::Action;
-use sync_core::profile::upload::{Acknowledgment, Completion, Phase};
+use sync_core::profile::upload::{Acknowledgment, Completion, Phase, Progress};
 use sync_core::profile::{Goal, Outcome, Profile, RemoteDecision, Source};
 use tokio::runtime::Handle;
 
@@ -52,11 +52,11 @@ fn seed(root: &Path, local: &Path) -> io::Result<()> {
     fs::write(local.join(NAME), DATA)
 }
 
-fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
+fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
     let slot = Location::mock(root, 7, REQUEST, 9);
     assert!(matches!(slot.load(), Err(Failure::Missing)));
-    let attempt = |expected_offset, chunk| {
+    move |chunk| {
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;
         let transport = server.transport();
@@ -81,14 +81,12 @@ fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
                 let state = runtime
                     .block_on(sdk.upload_offset(session))
                     .map_err(io::Error::other)?;
-                let UploadState::ResumeAt(offset) = state else {
-                    panic!("expected an incomplete upload");
-                };
-                assert_eq!(offset, expected_offset);
-                Ok(offset)
+                Ok(match state {
+                    UploadState::ResumeAt(offset) => offset,
+                    UploadState::ReceiptUnknown => session.length(),
+                })
             },
             |session, offset, bytes| {
-                assert_eq!(offset, expected_offset);
                 let reply = runtime
                     .block_on(client(transport).append(session, offset, bytes))
                     .map_err(io::Error::other)?;
@@ -102,21 +100,29 @@ fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
                 })
             },
         )
-    };
-    let lost = attempt(0, 4).unwrap_err();
-    assert_eq!(
-        lost.downcast::<putio_sdk::Error>().unwrap().kind,
-        ErrorKind::Transport
-    );
+    }
+}
+
+fn failure(result: io::Result<Phase>, expected: ErrorKind) {
+    let error = result.unwrap_err().downcast::<putio_sdk::Error>().unwrap();
+    assert_eq!(error.kind, expected);
+}
+
+fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
+    let attempt = attempts(root, server);
+    failure(attempt(4), ErrorKind::Transport);
     let db = fs::read(root.join("runtime.sqlite"))?;
     let marker = b"fixture-private";
     assert!(!db.windows(marker.len()).any(|part| part == marker));
-    assert_eq!(attempt(4, 9)?, Phase::Confirmed(Completion::File(42)));
+    failure(attempt(9), ErrorKind::Api);
+    failure(attempt(9), ErrorKind::Contract);
+    check_pending(root, Phase::Bound, (0, 4))?;
+    assert_eq!(attempt(9)?, Phase::Confirmed(Completion::File(42)));
     Ok(())
 }
 
 #[test]
-fn lost_patch_restarts_from_the_vault_and_rebinds_only_verified_bytes() -> io::Result<()> {
+fn lost_patch_resumes_after_profile_reopen_and_rebinds_only_verified_bytes() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let base = scratch.path().canonicalize()?;
     let root = base.join("profile");
@@ -128,6 +134,11 @@ fn lost_patch_restarts_from_the_vault_and_rebinds_only_verified_bytes() -> io::R
             ("POST", Reply::Headers(CREATED)),
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Lost),
+            ("HEAD", Reply::Headers("503 Unavailable")),
+            (
+                "HEAD",
+                Reply::Headers("200 OK\r\nUpload-Length: 8\r\nUpload-Offset: 4"),
+            ),
             ("HEAD", Reply::Offset),
             ("PATCH", Reply::Headers(FINISHED)),
         ],
@@ -168,5 +179,82 @@ fn lost_patch_restarts_from_the_vault_and_rebinds_only_verified_bytes() -> io::R
             action: Action::Upload,
         }]
     );
+    Ok(())
+}
+
+fn check_pending(root: &Path, phase: Phase, bounds: (u64, u64)) -> io::Result<()> {
+    let op = Profile::open(root)?.operation(7, REQUEST)?;
+    assert_eq!(op.mapping.id, 2);
+    let progress: Progress = serde_json::from_value(serde_json::to_value(&op)?["upload"].take())?;
+    assert_eq!(op.outcome, Outcome::Ambiguous(progress.source()));
+    assert_eq!(progress.phase(), phase);
+    assert_eq!(progress.bounds(), bounds);
+    Ok(())
+}
+
+#[test]
+fn missing_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
+    let full = "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: 9";
+    for (end, probe, phase) in [
+        (6, Reply::Headers("404 Missing"), Phase::Review),
+        (6, Reply::Headers("410 Gone"), Phase::Review),
+        (9, Reply::Headers("404 Missing"), Phase::Review),
+        (9, Reply::Headers("410 Gone"), Phase::Review),
+        (6, Reply::Headers(full), Phase::Review),
+        (9, Reply::Offset, Phase::ReceiptUnknown),
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let base = scratch.path().canonicalize()?;
+        let root = base.join("profile");
+        seed(&root, &base.join("files"))?;
+        let owner = root.clone();
+        let stored = exercise(
+            [
+                ("POST", Reply::Headers(CREATED)),
+                ("HEAD", Reply::Offset),
+                ("PATCH", Reply::Lost),
+                ("HEAD", Reply::Offset),
+                ("PATCH", Reply::Lost),
+                ("HEAD", probe),
+            ],
+            async move |server| {
+                tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    let attempt = attempts(&owner, server);
+                    failure(attempt(4), ErrorKind::Transport);
+                    failure(attempt(end - 4), ErrorKind::Transport);
+                    check_pending(&owner, Phase::Bound, (4, end))?;
+                    assert_eq!(attempt(9)?, phase);
+                    assert_eq!(attempt(9).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    Ok(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            },
+        );
+        assert_eq!(stored, DATA[..usize::try_from(end).unwrap()]);
+        let bounds = if phase == Phase::ReceiptUnknown {
+            (9, 9)
+        } else {
+            (4, end)
+        };
+        check_pending(&root, phase, bounds)?;
+        for id in [42, 2] {
+            let decision = Profile::open(&root)?.begin_upload(
+                &listing(id, DATA)?,
+                2,
+                "files",
+                2,
+                REQUEST,
+                |_| panic!("duplicate POST"),
+            )?;
+            if id == 2 && phase == Phase::ReceiptUnknown {
+                assert_eq!(decision, RemoteDecision::Recovered);
+            } else {
+                assert_eq!(decision, RemoteDecision::Inspect);
+                check_pending(&root, phase, bounds)?;
+            }
+        }
+    }
     Ok(())
 }

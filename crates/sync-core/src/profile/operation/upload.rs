@@ -1,5 +1,5 @@
 use super::{Digest, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
-use putio_sdk::Upload;
+use putio_sdk::{ApiCode, ErrorKind, Upload};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -53,6 +53,21 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "Inspect the upload. Its source, session or progress could not be verified.",
     )
+}
+
+fn session_reply<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(reply) => Ok(Some(reply)),
+        Err(error) => match error.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(putio_sdk::Error {
+                kind: ErrorKind::Api,
+                code: Some(ApiCode::UploadMissing),
+                status: Some(404 | 410),
+                ..
+            }) => Ok(None),
+            _ => Err(error),
+        },
+    }
 }
 
 impl Current {
@@ -149,16 +164,17 @@ impl Progress {
         if !(1..=MAX_CHUNK).contains(&chunk) {
             return Err(invalid());
         }
-        let offset = head()?;
-        let size = self.source().content.size;
-        if !(self.0.lower..=self.0.upper).contains(&offset) {
-            self.0.phase = Phase::Review;
-        } else {
+        if let Some(offset) = session_reply(head())?
+            && (self.0.lower..=self.0.upper).contains(&offset)
+        {
+            let size = self.source().content.size;
             self.0.lower = offset;
             self.0.upper = offset + chunk.min(size - offset);
             if offset == size {
                 self.0.phase = Phase::ReceiptUnknown;
             }
+        } else {
+            self.0.phase = Phase::Review;
         }
         persist(Self(self.0))?;
         Ok((self.phase() == Phase::Bound).then_some(Patch { intent: self }))
@@ -175,17 +191,19 @@ impl Patch {
     ) -> io::Result<Progress> {
         self.intent.check(current)?;
         let mut record = self.intent.0;
-        let reply = send(record.lower..record.upper)?;
         let full = record.upper == record.source.content.size;
-        if reply.offset != record.upper || (!full && reply.receipt.is_some()) {
-            record.phase = Phase::Review;
-        } else {
+        if let Some(reply) = session_reply(send(record.lower..record.upper))?
+            && reply.offset == record.upper
+            && (full || reply.receipt.is_none())
+        {
             record.lower = record.upper;
             if full {
                 record.phase = reply
                     .receipt
                     .map_or(Phase::ReceiptUnknown, Phase::Confirmed);
             }
+        } else {
+            record.phase = Phase::Review;
         }
         record.try_into()
     }
@@ -221,8 +239,9 @@ impl Profile {
         Ok(decision)
     }
 
-    /// Probe one bound session and send at most one verified chunk. An error
-    /// after dispatch leaves the attempted interval durable for the next probe.
+    /// Probe one bound session and send at most one verified chunk. Wrap SDK errors
+    /// directly with `io::Error::other` so a missing session stops for review
+    /// without acknowledging any bytes. A lost reply requires another probe.
     pub fn resume_upload(
         &mut self,
         source: &Source,
