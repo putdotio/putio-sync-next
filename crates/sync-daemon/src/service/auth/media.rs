@@ -1,21 +1,33 @@
+#[cfg(test)]
 mod tests;
 
 use putio_sdk::{Account, FileId, RateLimit, Response};
+#[cfg(test)]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, LOCATION, RANGE};
-use reqwest::{Certificate, Client, Url, redirect, retry};
+#[cfg(test)]
+use reqwest::{Certificate, redirect, retry};
+use reqwest::{Client, Url};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Write};
+#[cfg(test)]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(test)]
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::SystemTime;
 use sync_core::profile::Deadlines;
 
-const ORIGIN: &str = "download.fixture.test";
-const MEDIA: &str = "media.fixture.test";
+pub(super) const ORIGIN: &str = "download.fixture.test";
+pub(super) const MEDIA: &str = "media.fixture.test";
 const BLOCK: usize = 8192;
 
+#[cfg(test)]
 struct Loopback(SocketAddr);
 
+#[cfg(test)]
 impl Resolve for Loopback {
     fn resolve(&self, name: Name) -> Resolving {
         let addr = matches!(name.as_str(), ORIGIN | MEDIA).then_some(self.0);
@@ -24,19 +36,21 @@ impl Resolve for Loopback {
     }
 }
 
-struct Media {
+pub(super) struct Media<C = fn() -> SystemTime> {
     client: Client,
     limit: Option<RateLimit>,
     origin_limit: Option<SystemTime>,
     deadlines: Deadlines,
-    clock: fn() -> SystemTime,
+    clock: C,
 }
 
+#[cfg(test)]
 struct FixtureSource<'a> {
     file: putio_sdk::File,
     bytes: &'a [u8],
 }
 
+#[cfg(test)]
 impl FixtureSource<'_> {
     async fn recheck(
         &self,
@@ -50,6 +64,7 @@ impl FixtureSource<'_> {
     }
 }
 
+#[cfg(test)]
 fn verify_stage(stage: &mut (impl Read + Seek + Write), expected: &[u8]) -> io::Result<u32> {
     stage.flush()?;
     if stage.seek(SeekFrom::End(0))? != expected.len() as u64 {
@@ -97,6 +112,7 @@ fn check_destination(url: &Url, host: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 impl Media {
     fn loopback(addr: SocketAddr, der: &[u8], deadlines: Deadlines) -> io::Result<Self> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -126,6 +142,18 @@ impl Media {
             clock: SystemTime::now,
         })
     }
+}
+
+impl<C: Fn() -> SystemTime> Media<C> {
+    pub(super) fn new(client: Client, deadlines: Deadlines, clock: C) -> Self {
+        Self {
+            client,
+            deadlines,
+            clock,
+            limit: None,
+            origin_limit: None,
+        }
+    }
 
     fn metadata_ready(&self) -> io::Result<()> {
         if self
@@ -151,6 +179,7 @@ impl Media {
         Ok(())
     }
 
+    #[cfg(test)]
     fn stage_ready(&self, offset: u64, size: u64) -> io::Result<()> {
         if offset > 0 && offset == size {
             self.metadata_ready()
@@ -216,6 +245,7 @@ impl Media {
         Ok((head, reply))
     }
 
+    #[cfg(test)]
     async fn download(
         &mut self,
         account: &Account,
@@ -246,7 +276,7 @@ impl Media {
         source.recheck(api).await
     }
 
-    async fn stream(
+    pub(super) async fn stream(
         &mut self,
         account: &Account,
         file: FileId,

@@ -182,7 +182,87 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                 );
                 assert!(!owner.operation(7, REQUEST)?.upload_cleanup_pending());
                 assert_eq!(tick(&mut wakeups, &mut owner, &mut auth)?, None);
-                assert_eq!(reconcile(&mut owner)?, RemoteDecision::Recovered);
+                crate::service::auth::tests::readback(|transport| {
+                    use sync_client::Command;
+                    transport.set_time(200);
+                    transport.attach(owner.deadlines())?;
+                    let connect = |owner: &mut Profile| -> io::Result<_> {
+                        let mut service =
+                            crate::service::auth::Owner::new(authenticated(transport.clone()));
+                        runtime.block_on(service.dispatch(
+                            owner,
+                            &profile,
+                            Command::Plan {
+                                account: 7,
+                                name: "files".into(),
+                            },
+                        ))?;
+                        Ok(service)
+                    };
+                    let before = owner.runtime()?;
+                    let mut service = connect(&mut owner)?;
+                    assert!(
+                        service
+                            .prepare_with(
+                                &mut owner,
+                                prepare_upload(),
+                                &runtime,
+                                |_, _, _, _| -> io::Result<Location> {
+                                    panic!("duplicate creation")
+                                },
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(service.account(), None);
+                    assert_eq!(owner.runtime()?, before);
+                    let mut service = connect(&mut owner)?;
+                    let mut replay = |owner: &mut Profile| -> io::Result<()> {
+                        let command = service.prepare_with(
+                            owner,
+                            prepare_upload(),
+                            &runtime,
+                            |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
+                        )?;
+                        assert!(matches!(command, Command::Snapshot));
+                        let snapshot =
+                            runtime.block_on(service.dispatch(owner, &profile, command))?;
+                        assert_eq!(snapshot.account, Some(7));
+                        assert_eq!(snapshot.cursor, owner.runtime()?.0);
+                        Ok(())
+                    };
+                    for now in [200, 799] {
+                        transport.set_time(now);
+                        assert_eq!(
+                            replay(&mut owner).unwrap_err().kind(),
+                            io::ErrorKind::WouldBlock
+                        );
+                        assert_eq!(
+                            owner.deadlines().media()?,
+                            Some(UNIX_EPOCH + Duration::from_secs(800))
+                        );
+                        assert_eq!(owner.deadlines().api()?, None);
+                        assert_eq!(owner.runtime()?, before);
+                    }
+                    transport.set_time(800);
+                    for _ in 0..2 {
+                        assert_eq!(
+                            replay(&mut owner).unwrap_err().kind(),
+                            io::ErrorKind::InvalidData
+                        );
+                        assert_eq!(owner.runtime()?, before);
+                    }
+                    assert_eq!(owner.runtime()?, before);
+                    replay(&mut owner)?;
+                    assert_eq!(owner.runtime()?, before);
+                    assert_eq!(owner.operation(7, REQUEST)?.mapping.id, 2);
+                    replay(&mut owner)?;
+                    assert_eq!(owner.operation(7, REQUEST)?.mapping.id, 42);
+                    assert!(owner.plan(&listing(42, DATA)?.catalog, "files")?.is_empty());
+                    let recovered = owner.runtime()?;
+                    replay(&mut owner)?;
+                    assert_eq!(owner.runtime()?, recovered);
+                    Ok(())
+                })?;
                 Ok(())
             })
             .await

@@ -12,6 +12,72 @@ use sync_core::profile::{Operation, Outcome, Profile, Source};
 use tokio::runtime::Runtime;
 
 impl super::Auth {
+    async fn readback(
+        &mut self,
+        account: u64,
+        target: &sync_core::profile::upload::Readback,
+        limits: &sync_core::profile::Deadlines,
+    ) -> io::Result<Vec<u8>> {
+        if !self.allows_upload(account) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let ready = |auth: &Self| -> io::Result<()> {
+            auth.ready()?;
+            if limits
+                .api()?
+                .max(limits.media()?)
+                .is_some_and(|at| at > auth.transport.now())
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        };
+        ready(self)?;
+        let before = self
+            .client
+            .file(target.id)
+            .await
+            .map_err(|e| self.failure(e))?;
+        if before.folder
+            || before.name != target.name
+            || before.parent != Some(target.parent)
+            || before.size != target.length
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        ready(self)?;
+        let identity = self.client.account().await.map_err(|e| self.failure(e))?;
+        if identity.user_id != account {
+            self.reset();
+            return Err(super::changed());
+        }
+        ready(self)?;
+        let mut bytes = Vec::new();
+        self.transport
+            .media(limits.clone())?
+            .stream(&identity, target.id, 0, target.length, &mut bytes)
+            .await?;
+        if before
+            .crc32
+            .is_some_and(|crc| crc32fast::hash(&bytes) != crc)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.ready()?;
+        if self
+            .client
+            .file(target.id)
+            .await
+            .map_err(|e| self.failure(e))?
+            != before
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.ready()?;
+        self.verify().await?;
+        Ok(bytes)
+    }
+
     pub(super) fn allows_upload(&self, account: u64) -> bool {
         self.account() == Some(account) && self.transport.uploads_allowed()
     }
@@ -39,7 +105,14 @@ impl super::Auth {
         }
         self.ready()?;
         let root = profile.upload_location_root().to_owned();
-        let source = Source::new(catalog.clone(), Default::default())?;
+        let mut bytes = std::collections::BTreeMap::new();
+        if let Some(target) = profile.upload_readback(catalog, *revision, name, *remote, request)? {
+            bytes.insert(
+                target.id.get(),
+                runtime.block_on(self.readback(*account, &target, &profile.deadlines()))?,
+            );
+        }
+        let source = Source::new(catalog.clone(), bytes)?;
         profile.begin_upload_with(&source, *revision, name, *remote, request, |length| {
             let slot = open(&root, *account, request, length)?;
             match slot.borrow().load() {

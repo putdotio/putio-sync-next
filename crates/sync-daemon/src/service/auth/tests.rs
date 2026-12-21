@@ -22,6 +22,97 @@ const CODE: &str = r#"{"status":"OK","code":"ABCDEF","qr_code_url":"ignored"}"#;
 const GRANT: &str = r#"{"status":"OK","oauth_token":"synthetic-credential"}"#;
 const USER: &str = r#"{"result":true,"user_id":7,"token_id":42,"token_scope":"default"}"#;
 const OTHER: &str = r#"{"result":true,"user_id":8,"token_id":52,"token_scope":"default"}"#;
+const READBACK: &str = "GET /v2/files/42/download";
+const REDIRECTED: &str = "GET /content/42";
+
+pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<()> {
+    let mut item = file(42, 0, "test", false);
+    item["size"] = json!(9);
+    let metadata = || {
+        ok(
+            "GET /v2/files/42",
+            &json!({"status":"OK","file":item}).to_string(),
+        )
+    };
+    let identity = |id| {
+        ok(
+            "GET /v2/account/info?download_token=1",
+            &json!({"status":"OK","info":{"user_id":id,"download_token":"fixture-media"}})
+                .to_string(),
+        )
+    };
+    let redirect = || Reply {
+        route: READBACK.into(),
+        raw: format!(
+            "HTTP/1.1 302 Found\r\nLocation: https://{}/content/42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            media::MEDIA
+        ),
+    };
+    let media = |bytes: &str| Reply {
+        route: REDIRECTED.into(),
+        raw: format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-8/9\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bytes}"
+        ),
+    };
+    let listing = || {
+        ok(
+            ROOT,
+            &json!({"status":"OK","parent":null,"cursor":null,"files":[item]}).to_string(),
+        )
+    };
+    let mut changed = item.clone();
+    changed["name"] = json!("renamed");
+    let mut bad_crc = item.clone();
+    bad_crc["crc32"] = json!("00000000");
+    let server = Server::scripted(
+        [
+            ok(VALIDATE, USER),
+            listing(),
+            ok(VALIDATE, USER),
+            metadata(),
+            identity(8),
+            ok(VALIDATE, USER),
+            listing(),
+            ok(VALIDATE, USER),
+            metadata(),
+            identity(7),
+            redirect(),
+            limited(REDIRECTED, 429),
+            ok(
+                "GET /v2/files/42",
+                &json!({"status":"OK","file":bad_crc}).to_string(),
+            ),
+            identity(7),
+            redirect(),
+            media("123456789"),
+            metadata(),
+            identity(7),
+            redirect(),
+            media("123456789"),
+            ok(
+                "GET /v2/files/42",
+                &json!({"status":"OK","file":changed}).to_string(),
+            ),
+            metadata(),
+            identity(7),
+            redirect(),
+            media("123456780"),
+            metadata(),
+            ok(VALIDATE, USER),
+            metadata(),
+            identity(7),
+            redirect(),
+            media("123456789"),
+            metadata(),
+            ok(VALIDATE, USER),
+        ],
+        None,
+        "fixture-token",
+    );
+    let result = run(server.transport.clone());
+    server.done();
+    result
+}
 
 #[derive(Clone, Default)]
 struct Memory {
@@ -109,8 +200,12 @@ impl Server {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(vec!["api.put.io".into()]).unwrap();
+        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![
+            "api.put.io".into(),
+            media::ORIGIN.into(),
+            media::MEDIA.into(),
+        ])
+        .unwrap();
         let transport = Https::loopback(addr, cert.der());
         #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
         let provider = rustls::crypto::ring::default_provider();
@@ -144,6 +239,7 @@ impl Server {
                 stream.read_line(&mut line).unwrap();
                 assert!(line == format!("{} HTTP/1.1\r\n", expected.route));
                 let mut auth = 0;
+                let mut ranges = 0;
                 let mut length = 0;
                 loop {
                     line.clear();
@@ -153,8 +249,17 @@ impl Server {
                     }
                     let (key, value) = line.split_once(':').unwrap();
                     if key.eq_ignore_ascii_case("authorization") {
+                        let token = if expected.route == READBACK {
+                            "fixture-media"
+                        } else {
+                            token
+                        };
                         assert!(value.trim() == format!("Token {token}"));
                         auth += 1;
+                    }
+                    if key.eq_ignore_ascii_case("range") {
+                        assert_eq!(value.trim(), "bytes=0-");
+                        ranges += 1;
                     }
                     if key.eq_ignore_ascii_case("content-length") {
                         length = value.trim().parse().unwrap();
@@ -162,7 +267,14 @@ impl Server {
                 }
                 assert_eq!(
                     auth,
-                    usize::from(!matches!(expected.route.as_str(), START | CHECK))
+                    usize::from(!matches!(
+                        expected.route.as_str(),
+                        START | CHECK | REDIRECTED
+                    ))
+                );
+                assert_eq!(
+                    ranges,
+                    usize::from(matches!(expected.route.as_str(), READBACK | REDIRECTED))
                 );
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();

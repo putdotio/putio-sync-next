@@ -9,6 +9,13 @@ pub use retry::{InFlight, Schedule, Worker};
 
 pub const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 
+pub struct Readback {
+    pub id: putio_sdk::FileId,
+    pub parent: putio_sdk::FileId,
+    pub name: String,
+    pub length: u64,
+}
+
 pub struct Creation<'a> {
     pub name: &'a str,
     pub parent: putio_sdk::FileId,
@@ -264,6 +271,53 @@ impl Patch {
 }
 
 impl Profile {
+    /// Identify a confirmed upload eligible for a bounded read from the original account.
+    pub fn upload_readback(
+        &self,
+        catalog: &crate::folders::Catalog,
+        revision: u64,
+        pair: &str,
+        remote: u64,
+        request: &str,
+    ) -> io::Result<Option<Readback>> {
+        let Some(op) = self.journal.get(request)? else {
+            return Ok(None);
+        };
+        let Some(id) = op.confirmed_file() else {
+            return Ok(None);
+        };
+        if !matches!(op.outcome, Outcome::Ambiguous(_))
+            || op.upload_cleanup_pending()
+            || op.directory.account != catalog.account()
+            || op.directory.pair != pair
+            || op.original_id() != remote
+            || revision != self.revision
+            || op.revision != revision
+            || op.content.size > MAX_CHUNK
+            || !catalog.unique_file(id, op.directory.parent, &op.mapping.remote, remote)
+            || catalog
+                .verified(id)
+                .is_some_and(|content| content != op.content)
+        {
+            return Ok(None);
+        }
+        self.running()?;
+        let poll = self.poll(catalog, pair)?;
+        op.check(&poll)?;
+        if poll.mode != crate::folders::Mode::TwoWay
+            || poll.baseline.names.get(remote) != Some(&op.mapping)
+            || !self.can_reconcile_upload(&op, id)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Readback {
+            id: putio_sdk::FileId::new(id),
+            parent: putio_sdk::FileId::new(op.directory.parent),
+            name: op.mapping.remote,
+            length: op.content.size,
+        }))
+    }
+
     /// Retire only a durably confirmed file session. The callback must verify
     /// the binding and tolerate absence after an interrupted cleanup.
     pub fn retire_upload_location(

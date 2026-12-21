@@ -4,7 +4,6 @@ mod transport;
 mod upload;
 mod vault;
 
-#[cfg(test)]
 mod media;
 #[cfg(test)]
 mod tests;
