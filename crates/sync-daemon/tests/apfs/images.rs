@@ -49,7 +49,7 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
         errors.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
         output.rewind()?;
         output.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
-        let reason = diagnostic(status.code(), &bytes);
+        let reason = diagnostic(&operation, status.code(), &bytes);
         eprintln!("APFS native={operation} status={status} reason={reason}");
         return Err(io::Error::other(format!(
             "{operation}: {status} ({reason})"
@@ -60,8 +60,17 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
     Ok(bytes)
 }
 
-fn diagnostic(code: Option<i32>, stderr: &[u8]) -> &'static str {
+fn diagnostic(operation: &str, code: Option<i32>, stderr: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(stderr);
+    if operation == "unmountDisk" {
+        return if text.contains("dissented") || text.contains("dissenter") {
+            "unmount refused"
+        } else if text.contains("Resource busy") {
+            "Resource busy stage=unmount"
+        } else {
+            "unmount failed"
+        };
+    }
     if code == Some(16) && text.contains("Resource busy") {
         if text.contains("couldn't eject") {
             "Resource busy stage=eject"
@@ -176,7 +185,8 @@ fn parse_inventory(root: &Path, info: &[u8]) -> io::Result<Inventory> {
 fn detach_owned(
     root: &Path,
     name: &str,
-    inspect: impl FnOnce(&Path) -> io::Result<Inventory>,
+    mut inspect: impl FnMut(&Path) -> io::Result<Inventory>,
+    unmount: impl FnOnce(&str) -> io::Result<()>,
     eject: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
     let claim = root.join(format!("{name}.device"));
@@ -186,14 +196,24 @@ fn detach_owned(
     let expected = fs::read_to_string(&claim)?;
     fs::remove_file(claim)?;
     let image = root.join(format!("{name}.dmg"));
-    let images = inspect(root)?;
+    verify_device(&image, &expected, inspect(root)?)?;
+    unmount(&expected)?;
+    verify_device(&image, &expected, inspect(root)?)?;
+    eject(&expected)
+}
+
+fn verify_device(image: &Path, expected: &str, images: Inventory) -> io::Result<()> {
     let mut matches = images.iter().filter(|(path, _)| Path::new(path) == image);
-    if matches.next().and_then(|(_, devices)| devices.first()) != Some(&expected)
+    if matches
+        .next()
+        .and_then(|(_, devices)| devices.first())
+        .map(String::as_str)
+        != Some(expected)
         || matches.next().is_some()
         || images
             .iter()
             .flat_map(|(_, devices)| devices)
-            .filter(|d| *d == &expected)
+            .filter(|d| d.as_str() == expected)
             .count()
             != 1
     {
@@ -201,15 +221,23 @@ fn detach_owned(
             "Changed or ambiguous APFS device ownership",
         ));
     }
-    eject(&expected)
+    Ok(())
 }
 
 pub(super) fn detach(root: &Path) -> io::Result<()> {
     let mut failure = None;
     for name in IMAGES {
-        if let Err(error) = detach_owned(root, name, inventory, |disk| {
-            native(root, "/usr/bin/hdiutil", &["detach", disk], &[]).map(drop)
-        }) {
+        if let Err(error) = detach_owned(
+            root,
+            name,
+            inventory,
+            |disk| {
+                native(root, "/usr/sbin/diskutil", &["unmountDisk", disk], &[])?;
+                eprintln!("APFS unmount={name} status=complete");
+                Ok(())
+            },
+            |disk| native(root, "/usr/bin/hdiutil", &["detach", disk], &[]).map(drop),
+        ) {
             eprintln!("APFS detach={name} failed: {error}");
             failure.get_or_insert(error);
         }
@@ -411,7 +439,65 @@ fn changed_missing_or_ambiguous_mapping_never_ejects() -> io::Result<()> {
         vec![owned.clone(), owned],
     ] {
         fs::write(root.join("other.device"), "/dev/disk5")?;
-        assert!(detach_owned(root, "other", |_| Ok(images), |_| panic!("unsafe eject")).is_err());
+        assert!(
+            detach_owned(
+                root,
+                "other",
+                |_| Ok(images.clone()),
+                |_| panic!("unsafe unmount"),
+                |_| panic!("unsafe eject")
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn eject_requires_fresh_ownership_after_unmount() -> io::Result<()> {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let claim = root.join("other.device");
+    let image = root.join("other.dmg").display().to_string();
+    for (busy, changed) in [(true, false), (false, true), (false, false)] {
+        fs::write(&claim, "/dev/disk5")?;
+        let reads = Cell::new(0);
+        let unmounted = Cell::new(false);
+        let ejected = Cell::new(false);
+        let result = detach_owned(
+            root,
+            "other",
+            |_| {
+                assert_eq!(reads.get(), usize::from(unmounted.get()));
+                reads.set(reads.get() + 1);
+                let disk = if changed && unmounted.get() {
+                    "/dev/disk6"
+                } else {
+                    "/dev/disk5"
+                };
+                Ok(vec![(image.clone(), vec![disk.into()])])
+            },
+            |disk| {
+                assert_eq!(disk, "/dev/disk5");
+                assert_eq!(reads.get(), 1);
+                if busy {
+                    return Err(io::Error::from_raw_os_error(16));
+                }
+                unmounted.set(true);
+                Ok(())
+            },
+            |disk| {
+                assert_eq!(disk, "/dev/disk5");
+                assert_eq!(reads.get(), 2);
+                ejected.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), !busy && !changed);
+        assert_eq!(ejected.get(), result.is_ok());
+        assert_eq!(reads.get(), if busy { 1 } else { 2 });
+        assert!(!claim.try_exists()?);
     }
     Ok(())
 }
@@ -419,9 +505,29 @@ fn changed_missing_or_ambiguous_mapping_never_ejects() -> io::Result<()> {
 #[test]
 fn busy_diagnostic_distinguishes_eject_without_exposing_the_device() {
     let eject = b"hdiutil: couldn't eject \"disk5\" - Resource busy\n";
-    assert_eq!(diagnostic(Some(16), eject), "Resource busy stage=eject");
-    assert_eq!(diagnostic(Some(16), b"Resource busy"), "Resource busy");
-    assert_eq!(diagnostic(Some(1), eject), "command failed");
+    assert_eq!(
+        diagnostic("detach", Some(16), eject),
+        "Resource busy stage=eject"
+    );
+    assert_eq!(
+        diagnostic("detach", Some(16), b"Resource busy"),
+        "Resource busy"
+    );
+    assert_eq!(diagnostic("detach", Some(1), eject), "command failed");
+    for (message, reason) in [
+        (
+            "Unmount was dissented by PID 123 (private)",
+            "unmount refused",
+        ),
+        ("dissenter: private", "unmount refused"),
+        ("Resource busy: private", "Resource busy stage=unmount"),
+        ("private could not be unmounted", "unmount failed"),
+    ] {
+        assert_eq!(
+            diagnostic("unmountDisk", Some(1), message.as_bytes()),
+            reason
+        );
+    }
 }
 
 #[test]
@@ -442,17 +548,33 @@ fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
                 ),
             ])
         };
-        let error = detach_owned(root, "other", inventory, |disk| {
-            assert_eq!(disk, "/dev/disk5");
-            Err(io::Error::from_raw_os_error(code))
-        })
+        let error = detach_owned(
+            root,
+            "other",
+            inventory,
+            |_| Ok(()),
+            |disk| {
+                assert_eq!(disk, "/dev/disk5");
+                Err(io::Error::from_raw_os_error(code))
+            },
+        )
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(code));
-        detach_owned(root, "other", inventory, |_| panic!("repeated detach"))?;
+        detach_owned(
+            root,
+            "other",
+            inventory,
+            |_| panic!("repeated unmount"),
+            |_| panic!("repeated detach"),
+        )?;
     }
-    assert_eq!(diagnostic(Some(16), b"private detail"), "command failed");
+    assert_eq!(
+        diagnostic("detach", Some(16), b"private detail"),
+        "command failed"
+    );
     assert_eq!(
         diagnostic(
+            "convert:json",
             Some(1),
             b"private detail: Invalid object in plist for JSON format"
         ),
