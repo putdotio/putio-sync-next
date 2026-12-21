@@ -234,7 +234,10 @@ fn first_download(
     let refuse = |problem: &str| -> io::Result<()> {
         let _daemon = start(profile)?;
         assert!(scan().unwrap_err().to_string().contains(problem));
-        assert_eq!(call(profile, Command::Snapshot)?.cursor, cursor);
+        let snapshot = call(profile, Command::Snapshot)?;
+        assert_eq!(snapshot.cursor, cursor);
+        assert!(!snapshot.stopped);
+        assert_eq!(snapshot.revision, revision);
         Ok(())
     };
     unplug()?;
@@ -247,6 +250,7 @@ fn first_download(
     assert!(tree(films)? == replacement);
     reconnect()?;
     assert!(!target.try_exists()?);
+    let before = tree(films)?;
     let daemon = start(profile)?;
     let result = scan()?;
     let op = result.operation.expect("missing first download");
@@ -259,6 +263,9 @@ fn first_download(
     assert_eq!(films.join(NAME).metadata()?.ino(), previous);
     assert_eq!(fs::read(films.join(".putio-sync-root"))?, marker);
     let published = tree(films)?;
+    assert_eq!(published.len(), before.len() + 1);
+    assert!(before.keys().all(|path| published.contains_key(path)));
+    assert!(published.contains_key(&target));
     let daemon = start(profile)?;
     let repeated = scan()?;
     assert!(repeated.operation.is_none());
