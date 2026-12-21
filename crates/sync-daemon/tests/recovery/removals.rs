@@ -11,6 +11,94 @@ fn rescan(revision: u64) -> Command {
 }
 
 #[test]
+fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[
+        (2, MOVIE, b"old"),
+        (3, "other", b"new"),
+        (4, "Extras/file", b"skip"),
+    ])?;
+    case.verify(FIRST, 2)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    drop(owner);
+    let owner = case.start()?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert!(!case.local.join("other").try_exists()?);
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    let result = case.call(rescan(2))?;
+    assert_eq!(
+        result.operation.expect("first download").outcome,
+        Outcome::Committed
+    );
+    let other = case.local.join("other");
+    assert_eq!(fs::read(&other)?, b"new");
+    let inode = other.metadata()?.ino();
+    assert!(!case.local.join("Extras").try_exists()?);
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    drop(owner);
+    let owner = case.start()?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(other.metadata()?.ino(), inode);
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert!(!case.local.join("Extras").try_exists()?);
+    drop(owner);
+    case.checkpoint(1, &[(3, "other", "other")])?;
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [sync_testkit::api::VALIDATE; 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.verify(FIRST, 2)?;
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    drop(owner);
+    let _owner = case.start()?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    let path = case.local.join(MOVIE);
+    assert_eq!(fs::read(&path)?, b"new");
+    fs::remove_file(&path)?;
+    assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+    case.files(&[(3, MOVIE, b"abc")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(&path)?, b"abc");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> {
+    for phase in ["Intent", "StageWritten", "Installed"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.crash(owner, phase, rescan(2))?;
+        let owner = case.start()?;
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        let result = case.call(rescan(2))?;
+        assert_eq!(result.operation.unwrap().request, request);
+        assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+        assert!(case.plan()?.is_empty());
+        drop(owner);
+        let owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+        assert!(case.plan()?.is_empty());
+        drop(owner);
+        case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+        assert_eq!(
+            case._fixture.finish()?.requests,
+            [sync_testkit::api::VALIDATE; 3]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> io::Result<()> {
     let case = Case::new()?;
     let music = case.local.with_file_name("music");
@@ -270,6 +358,9 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     case.files(&[])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     case.files(&[(3, MOVIE, b"old")])?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert!(!case.local.join("movie-3.mp4").try_exists()?);
+    case.files(&[(3, "MOVIE.MP4", b"old")])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     case.files(&[(2, MOVIE, b"old")])?;
     let deep = case.local.join("too-deep");

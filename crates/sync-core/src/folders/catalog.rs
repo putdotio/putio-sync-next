@@ -98,6 +98,17 @@ impl Catalog {
         self.verified.get(&id).copied()
     }
 
+    pub(crate) fn occupies_name(&self, id: u64, parent: u64, name: &str) -> bool {
+        self.entries.get(&id).is_some_and(|node| {
+            node.ancestors.last() == Some(&parent)
+                && node
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|leaf| crate::filenames::key(leaf) == crate::filenames::key(name))
+        })
+    }
+
     pub(crate) fn matches_file(&self, id: u64, parent: u64, name: &str) -> bool {
         self.entries.get(&id).is_some_and(|node| {
             !node.directory

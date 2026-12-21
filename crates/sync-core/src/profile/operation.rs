@@ -160,7 +160,7 @@ pub struct Operation {
     pub(super) baseline: u64,
     local: [u8; 32],
     remote: [u8; 32],
-    content: Verified,
+    pub(super) content: Verified,
     change: Change,
 }
 

@@ -63,6 +63,8 @@ impl Drop for Ownership {
 
 #[derive(Default)]
 struct Downloads {
+    settled: BTreeSet<u64>,
+    cancelled: BTreeMap<u64, Verified>,
     files: BTreeMap<u64, Operation>,
     pending: BTreeMap<u64, BTreeSet<String>>,
 }
@@ -72,6 +74,8 @@ impl Downloads {
         let id = op.original_id();
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
+                self.settled.insert(id);
+                self.settled.insert(op.mapping.id);
                 if op.download_only() {
                     self.files.insert(id, op.clone());
                 } else {
@@ -81,7 +85,9 @@ impl Downloads {
                     }
                 }
             }
-            Outcome::Cancelled | Outcome::RolledBack => (),
+            Outcome::Cancelled | Outcome::RolledBack => {
+                self.cancelled.insert(id, op.content);
+            }
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
                 return;
@@ -443,17 +449,36 @@ impl Journal {
         Ok(removed)
     }
 
+    pub(super) fn first_download(
+        &self,
+        key: &[u8],
+        id: u64,
+        version: Verified,
+        catalog: &crate::folders::Catalog,
+    ) -> bool {
+        self.downloads.get(key).is_none_or(|pair| {
+            pair.pending.is_empty()
+                && !pair.settled.contains(&id)
+                && pair.cancelled.get(&id) != Some(&version)
+                && !pair.files.values().any(|op| {
+                    catalog.verified(op.mapping.id).is_none()
+                        && !matches!(op.outcome, Outcome::Removed(file) if version != file.content)
+                        && catalog.occupies_name(id, op.directory.parent, &op.mapping.remote)
+                })
+        })
+    }
+
     pub(super) fn download(&self, key: &[u8], id: u64) -> io::Result<Option<Operation>> {
         let Some(downloads) = self.downloads.get(key) else {
             return Ok(None);
         };
-        let Some(previous) = downloads.files.get(&id) else {
-            return Ok(None);
-        };
+        let previous = downloads.files.get(&id);
         let Some(pending) = downloads.pending.get(&id) else {
-            return Ok(Some(previous.clone()));
+            return Ok(previous.cloned());
         };
-        if pending.len() != 1 || !matches!(previous.outcome, Outcome::Removed(_)) {
+        if pending.len() != 1
+            || previous.is_some_and(|op| !matches!(op.outcome, Outcome::Removed(_)))
+        {
             return Ok(None);
         }
         let request = pending.first().ok_or_else(invalid)?;
