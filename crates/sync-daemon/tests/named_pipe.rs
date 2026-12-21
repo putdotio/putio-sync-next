@@ -1,7 +1,9 @@
 #![cfg(all(windows, feature = "fixture"))]
 
 use std::io::{self, BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 use sync_client::{Command as Request, Snapshot, pipe};
 
 fn daemon() -> Command {
@@ -15,16 +17,31 @@ fn daemon() -> Command {
     command
 }
 
+struct Fixture(Child);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn call(request: Request) -> io::Result<Snapshot> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut child = daemon().spawn()?;
-    let mut ready = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready)?;
-    assert_eq!(ready.trim(), "ready");
-    let result = runtime.block_on(pipe::call(u128::from(child.id()), request));
-    assert!(child.wait()?.success(), "{result:?}");
+    let mut fixture = Fixture(daemon().spawn()?);
+    let stdout = fixture.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next().transpose());
+    });
+    let ready = rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(io::Error::other)??;
+    assert_eq!(ready.as_deref(), Some("ready"));
+    let result = runtime.block_on(pipe::call(u128::from(fixture.0.id()), request));
+    assert!(fixture.0.wait()?.success(), "{result:?}");
     result
 }
 

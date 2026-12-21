@@ -83,6 +83,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_request_and_missing_acknowledgment_expire() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                for complete_request in [false, true] {
+                    let id = (u128::from(std::process::id()) << 64) + u128::from(complete_request);
+                    let listener = Listener::bind(id)?;
+                    let mut client = ClientOptions::new()
+                        .security_qos_flags(SECURITY_IDENTIFICATION)
+                        .open(name(id))?;
+                    let server = tokio::spawn(listener.serve_once(move |command| {
+                        assert!(complete_request && matches!(command, Command::Snapshot));
+                        Err("response".into())
+                    }));
+                    if complete_request {
+                        send(&mut client, Command::Snapshot).await?;
+                        let bytes = timeout(Duration::from_secs(4), read(&mut client)).await??;
+                        assert_eq!(wire::receive::<Reply>(&bytes[..])?.unwrap_err(), "response");
+                    } else {
+                        client.write_all(b"[6,").await?;
+                    }
+                    let result = timeout(Duration::from_secs(5), server).await??;
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    drop(client);
+                }
+                Ok(())
+            })
+    }
+
+    #[test]
     fn named_pipe_verifies_each_peer_and_refuses_a_second_owner() -> io::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
