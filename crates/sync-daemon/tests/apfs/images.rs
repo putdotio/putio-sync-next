@@ -49,7 +49,7 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
         errors.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
         output.rewind()?;
         output.take(DIAGNOSTIC_LIMIT).read_to_end(&mut bytes)?;
-        let reason = diagnostic(status.code(), &bytes);
+        let reason = diagnostic(&operation, status.code(), &bytes);
         eprintln!("APFS native={operation} status={status} reason={reason}");
         return Err(io::Error::other(format!(
             "{operation}: {status} ({reason})"
@@ -60,8 +60,17 @@ fn native(root: &Path, program: &str, args: &[&str], input: &[u8]) -> io::Result
     Ok(bytes)
 }
 
-fn diagnostic(code: Option<i32>, stderr: &[u8]) -> &'static str {
+fn diagnostic(operation: &str, code: Option<i32>, stderr: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(stderr);
+    if operation == "unmountDisk" {
+        return if text.contains("dissented") || text.contains("dissenter") {
+            "unmount refused"
+        } else if text.contains("Resource busy") {
+            "Resource busy stage=unmount"
+        } else {
+            "unmount failed"
+        };
+    }
     if code == Some(16) && text.contains("Resource busy") {
         if text.contains("couldn't eject") {
             "Resource busy stage=eject"
@@ -496,9 +505,29 @@ fn eject_requires_fresh_ownership_after_unmount() -> io::Result<()> {
 #[test]
 fn busy_diagnostic_distinguishes_eject_without_exposing_the_device() {
     let eject = b"hdiutil: couldn't eject \"disk5\" - Resource busy\n";
-    assert_eq!(diagnostic(Some(16), eject), "Resource busy stage=eject");
-    assert_eq!(diagnostic(Some(16), b"Resource busy"), "Resource busy");
-    assert_eq!(diagnostic(Some(1), eject), "command failed");
+    assert_eq!(
+        diagnostic("detach", Some(16), eject),
+        "Resource busy stage=eject"
+    );
+    assert_eq!(
+        diagnostic("detach", Some(16), b"Resource busy"),
+        "Resource busy"
+    );
+    assert_eq!(diagnostic("detach", Some(1), eject), "command failed");
+    for (message, reason) in [
+        (
+            "Unmount was dissented by PID 123 (private)",
+            "unmount refused",
+        ),
+        ("dissenter: private", "unmount refused"),
+        ("Resource busy: private", "Resource busy stage=unmount"),
+        ("private could not be unmounted", "unmount failed"),
+    ] {
+        assert_eq!(
+            diagnostic("unmountDisk", Some(1), message.as_bytes()),
+            reason
+        );
+    }
 }
 
 #[test]
@@ -539,9 +568,13 @@ fn cleanup_never_repeats_a_failed_detach() -> io::Result<()> {
             |_| panic!("repeated detach"),
         )?;
     }
-    assert_eq!(diagnostic(Some(16), b"private detail"), "command failed");
+    assert_eq!(
+        diagnostic("detach", Some(16), b"private detail"),
+        "command failed"
+    );
     assert_eq!(
         diagnostic(
+            "convert:json",
             Some(1),
             b"private detail: Invalid object in plist for JSON format"
         ),
