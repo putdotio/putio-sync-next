@@ -943,12 +943,20 @@ impl Profile {
             }
             _ => OFlags::APPEND,
         };
-        let mut stage = File::from(openat(
+        let mut stage = match openat(
             scratch,
             op.stage(),
             mode | access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
-        )?);
+        ) {
+            Err(rustix::io::Errno::EXIST) if op.outcome == Outcome::Intent => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Cannot verify the existing staging file. Cancel this request and retry with a new request ID.",
+                ));
+            }
+            result => File::from(result?),
+        };
         let identity = stage.metadata()?.ino();
         if op.outcome == Outcome::Intent {
             scratch.sync_all()?;

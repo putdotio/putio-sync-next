@@ -889,7 +889,9 @@ fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<(
     let _next = case.start()?;
     let stage = case.root.join(format!("{FIRST}.stage"));
     assert_eq!(fs::read(&stage)?, b"");
-    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    let message = case.call(op(FIRST, Step::Stage)).unwrap_err().to_string();
+    assert!(message.contains("Cancel this request and retry with a new request ID."));
+    assert!(!message.contains(&format!("{FIRST}.stage")));
     fs::write(&stage, b"preserve")?;
     assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
     case.commit(SECOND, 2)?;

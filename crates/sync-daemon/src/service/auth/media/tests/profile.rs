@@ -391,6 +391,39 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
 }
 
 #[test]
+fn interrupted_creation_preserves_unclaimed_bytes_and_allows_a_new_request() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let interrupted = pair.stage_observed(REQUEST, DATA, [], metadata(DATA), None, |boundary| {
+        if boundary == Boundary::Created {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    let stage = pair.root.join(format!("{REQUEST}.stage"));
+    assert_eq!(stage.metadata()?.len(), 0);
+    fs::write(&stage, b"unexpected")?;
+    let error = pair.stage([], metadata(DATA)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        error.to_string(),
+        "Cannot verify the existing staging file. Cancel this request and retry with a new request ID."
+    );
+    assert_eq!(pair.outcome()?, Outcome::Intent);
+    pair.open()?
+        .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
+    assert_eq!(pair.outcome()?, Outcome::Cancelled);
+    assert!(!pair.target.try_exists()?);
+    let next = "1123456789abcdef0123456789abcdef";
+    pair.begin("films", FILE, next)?;
+    let staged = pair.download(next, DATA, full(DATA))?;
+    pair.commit_download(next, DATA, staged, None)?;
+    assert_eq!(fs::read(stage)?, b"unexpected");
+    Ok(())
+}
+
+#[test]
 fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Result<()> {
     let pair = Pair::prepare()?;
     let stage = pair.interrupt()?.path();
