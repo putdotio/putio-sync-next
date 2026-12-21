@@ -40,6 +40,15 @@ pub(crate) fn directory_key(file: &File) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
+    capture(dir, name, 0, &mut [])
+}
+
+pub(crate) fn capture(
+    dir: &File,
+    name: &str,
+    offset: u64,
+    bytes: &mut [u8],
+) -> io::Result<Option<crate::planner::Receipt>> {
     use crate::planner::{Receipt, Verified};
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -55,7 +64,15 @@ pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planne
         return Err(changed());
     }
     let mut hash = Sha256::new();
-    let size = io::copy(&mut file, &mut hash)?;
+    if offset > before.len() || bytes.len() as u64 > before.len() - offset {
+        return Err(changed());
+    }
+    if offset != 0 && io::copy(&mut Read::by_ref(&mut file).take(offset), &mut hash)? != offset {
+        return Err(changed());
+    }
+    file.read_exact(bytes)?;
+    hash.update(&*bytes);
+    let size = offset + bytes.len() as u64 + io::copy(&mut file, &mut hash)?;
     let after = file.metadata()?;
     let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if size != before.len()

@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 mod removals;
 mod rollback;
+pub mod upload;
 
 pub struct Source {
     pub catalog: Catalog,
@@ -140,6 +141,8 @@ pub struct Operation {
     pub mapping: Mapping,
     pub outcome: Outcome,
     pub retry: Option<Retry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<upload::Progress>,
     pub(super) identity: Vec<u8>,
     #[serde(default)]
     download: Option<Download>,
@@ -242,6 +245,11 @@ impl Operation {
     }
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
+        if let Some(progress) = &self.upload
+            && (!self.remote_update() || self.outcome != Outcome::Ambiguous(progress.source()))
+        {
+            return Err(stale());
+        }
         if self.id != id
             || (matches!(self.change, Change::Remove)
                 != matches!(self.outcome, Outcome::Removed(_)))
@@ -422,6 +430,57 @@ impl Profile {
         Ok(())
     }
 
+    /// Read a bounded part of a pending upload from the same stream used to
+    /// verify its submitted receipt. Reading does not authorize transmission.
+    pub fn upload_bytes(
+        &self,
+        source: &Source,
+        request: &str,
+        range: std::ops::Range<u64>,
+    ) -> io::Result<Vec<u8>> {
+        if range.is_empty() || range.end - range.start > upload::MAX_CHUNK {
+            return Err(stale());
+        }
+        let mut bytes = vec![0; usize::try_from(range.end - range.start).map_err(|_| stale())?];
+        self.capture_upload(source, request, range.start, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn capture_upload(
+        &self,
+        source: &Source,
+        request: &str,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> io::Result<Receipt> {
+        self.running()?;
+        let op = self.operation(source.catalog.account(), request)?;
+        let (Change::RemoteUpdate(old), Outcome::Ambiguous(submitted)) = (&op.change, op.outcome)
+        else {
+            return Err(stale());
+        };
+        if op.revision != self.revision {
+            return Err(stale());
+        }
+        let poll = self.poll(&source.catalog, &op.directory.pair)?;
+        op.check(&poll)?;
+        let id = op.mapping.id;
+        if source.catalog.verified(id) != Some(old.content)
+            || poll.plan.proposed.get(id) != Some(&op.mapping)
+            || !poll
+                .items
+                .iter()
+                .any(|item| item.remote == Some(id) && item.action == Action::Upload)
+        {
+            return Err(stale());
+        }
+        if crate::folders::capture(&poll.dir, &op.mapping.local, offset, bytes)? != Some(submitted)
+        {
+            return Err(stale());
+        }
+        Ok(submitted)
+    }
+
     /// Only the first call can authorize one remote effect. A lost reply needs
     /// a complete observation matching the submitted receipt. Later local
     /// edits remain separate from the recovered baseline.
@@ -482,6 +541,7 @@ impl Profile {
             }
             op.baseline = poll.baseline.revision;
             op.outcome = Outcome::Recovered(file);
+            op.upload = None;
             self.journal.finish(&op, Some(poll.baseline), |_| Ok(()))?;
             return Ok(RemoteDecision::Recovered);
         }
@@ -512,6 +572,7 @@ impl Profile {
             content: file.content,
             change,
             outcome: Outcome::Ambiguous(file),
+            upload: None,
             retry: None,
         };
         self.journal.insert(&op)?;
@@ -581,6 +642,7 @@ impl Profile {
             content,
             change,
             outcome: Outcome::Intent,
+            upload: None,
             retry: None,
         };
         op.validate(request)?;
