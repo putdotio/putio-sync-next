@@ -187,6 +187,7 @@ impl Profile {
             let op = self.journal.download(&key, id)?;
             let request = match op {
                 Some(op) if op.resumable_download() => op.id,
+                _ if self.journal.has_pending(&key) => continue,
                 Some(op)
                     if item.action == Action::ReviewMissing(Side::Local)
                         && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome

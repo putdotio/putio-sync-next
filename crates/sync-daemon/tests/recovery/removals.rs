@@ -595,6 +595,41 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
 }
 
 #[test]
+fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result<()> {
+    for remembered in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        let target = case.local.join(MOVIE);
+        fs::remove_file(&target)?;
+        let version = if remembered {
+            assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+            b"new"
+        } else {
+            b"old"
+        };
+        case.files(&[(2, MOVIE, version), (4, "other", b"next")])?;
+        case.verify(SECOND, 4)?;
+        let cursor = case.call(Command::Snapshot)?.cursor;
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, cursor);
+        assert!(!target.try_exists()?);
+        assert_eq!(case.status(commit(SECOND))?, Outcome::Committed);
+        if remembered {
+            assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+            assert_eq!(fs::read(target)?, b"new");
+        } else {
+            assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+            assert!(!target.try_exists()?);
+        }
+        assert_eq!(fs::read(case.local.join("other"))?, b"next");
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn rescan_does_not_stale_an_unrelated_verified_request() -> io::Result<()> {
     let case = Case::new()?;
     let _owner = case.pair()?;

@@ -449,6 +449,12 @@ impl Journal {
         Ok(removed)
     }
 
+    pub(super) fn has_pending(&self, key: &[u8]) -> bool {
+        self.downloads
+            .get(key)
+            .is_some_and(|pair| !pair.pending.is_empty())
+    }
+
     pub(super) fn can_download(
         &self,
         key: &[u8],
@@ -457,8 +463,7 @@ impl Journal {
         catalog: &crate::folders::Catalog,
     ) -> bool {
         self.downloads.get(key).is_none_or(|pair| {
-            pair.pending.is_empty()
-                && pair.cancelled.get(&id) != Some(&version)
+            pair.cancelled.get(&id) != Some(&version)
                 && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
                 && !pair.files.values().any(|op| {
                     catalog.verified(op.mapping.id).is_none()
