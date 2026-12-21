@@ -94,22 +94,26 @@ fn serve(
     };
     let inbox = Inbox::new(listener);
     #[cfg(feature = "fixture")]
-    let mut resume_downloads = true;
+    let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
     loop {
         let delay = if inbox.deferred.borrow().is_empty() {
             #[cfg(feature = "fixture")]
-            if std::mem::take(&mut resume_downloads)
-                && let Err(error) = owner.resume_downloads(&mut profile, root)
-            {
-                eprintln!("Cannot resume fixture downloads: {}", error.kind());
-            }
-            owner
+            let download = owner
+                .next_download(&mut profile, root, &mut downloads)
+                .unwrap_or_else(|error| {
+                    eprintln!("Cannot schedule fixture downloads: {}", error.kind());
+                    Some(std::time::Duration::from_secs(30))
+                });
+            let delay = owner
                 .next_upload(&mut profile, root, &runtime, &mut wakeups)
                 .unwrap_or_else(|error| {
                     eprintln!("Cannot schedule uploads: {}", error.kind());
                     Some(std::time::Duration::from_secs(30))
-                })
+                });
+            #[cfg(feature = "fixture")]
+            let delay = delay.into_iter().chain(download).min();
+            delay
         } else {
             None
         };
@@ -166,7 +170,7 @@ fn serve(
                 .map_err(|error| error.to_string());
             #[cfg(feature = "fixture")]
             if starting && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
-                resume_downloads = true;
+                downloads = recovery::DownloadWakeups::default();
             }
             result
         };
