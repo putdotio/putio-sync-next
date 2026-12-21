@@ -198,7 +198,9 @@ fn listed_listener(pid: i32, fds: &[libc::proc_fdinfo]) -> io::Result<bool> {
         match accepting(pid, entry.proc_fd) {
             Ok(true) => return Ok(true),
             Ok(false) => (),
-            Err(error) if error.raw_os_error() == Some(libc::EBADF) => continue,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) => {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -253,17 +255,11 @@ fn bound_socket_is_not_ready_until_listening() -> io::Result<()> {
     )?;
     bind(fd.as_raw_fd(), &UnixAddr::new(&path)?)?;
     let pid = nix::unistd::getpid().as_raw();
-    let stale = socket(
-        AddressFamily::Unix,
-        SockType::Stream,
-        SockFlag::empty(),
-        None,
-    )?;
-    let listed = [stale.as_raw_fd(), fd.as_raw_fd()].map(|proc_fd| libc::proc_fdinfo {
+    let reused = File::open(dir.path())?;
+    let listed = [i32::MAX, reused.as_raw_fd(), fd.as_raw_fd()].map(|proc_fd| libc::proc_fdinfo {
         proc_fd,
         proc_fdtype: libc::PROX_FDTYPE_SOCKET as u32,
     });
-    drop(stale);
     assert!(path.exists());
     assert!(!accepting(pid, fd.as_raw_fd())?);
     assert!(!listed_listener(pid, &listed)?);
