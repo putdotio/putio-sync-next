@@ -223,6 +223,43 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
 }
 
 #[test]
+fn edit_beyond_the_chunk_while_head_is_pending_blocks_patch_across_restart() -> io::Result<()> {
+    let (case, owner, server) = begin(b"abcdef")?;
+    let local = case.local.join(MOVIE);
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    fs::write(&local, b"abcdXY")?;
+    answer(head, 200, 6, "Upload-Offset: 0\r\n")?;
+    let error = reply(retry).unwrap_err();
+    assert!(error.to_string().contains("Operation changed"), "{error}");
+    drop(owner);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    fs::write(case.root.join("endpoint"), &case._fixture.address)?;
+    set_clock(&case, 900000)?;
+    let owner = case.start()?;
+    let snapshot = case.call(op(SECOND, Step::Inspect))?;
+    assert_eq!(snapshot.operation.unwrap().outcome, Outcome::Ambiguous);
+    assert!(snapshot.warning.unwrap().contains("Check the source"));
+    assert_eq!(
+        case.call(prepare(THIRD, 2)).unwrap_err().to_string(),
+        format!("File already reserved. Inspect request {SECOND} before retrying.")
+    );
+    let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
+    assert!(error.to_string().contains("Operation changed"), "{error}");
+    drop(owner);
+    claim(&case, SECOND, Phase::Bound, (0, 4))?;
+    assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
+    assert_eq!(fs::read(local)?, b"abcdXY");
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE, CREATE, VALIDATE]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn cancel_while_request_is_held() -> io::Result<()> {
     for held in [Held::Head, Held::Partial, Held::Final, Held::Lost] {
         interrupt(held, false)?;
