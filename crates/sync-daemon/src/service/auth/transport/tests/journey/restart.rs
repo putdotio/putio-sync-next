@@ -447,10 +447,36 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
             check_pending(&root, expected, (9, 9))?;
             transfer_limit(&root)?;
             check_pending(&root, expected, (9, 9))?;
+            stop_at_redirect(&root)?;
+            check_pending(&root, expected, (9, 9))?;
             resolve_transfer(&root)?;
         }
     }
     Ok(())
+}
+
+fn stop_at_redirect(root: &Path) -> io::Result<()> {
+    use crate::service::auth::tests::{ReceiptCase, receipt_server};
+    let before = Profile::open(root)?.runtime()?;
+    receipt_server(ReceiptCase::StopAtRedirect(root.to_owned()), |transport| {
+        let mut profile = Profile::open(root)?;
+        transport.attach(profile.deadlines())?;
+        let error = authenticated(transport)
+            .begin_upload(
+                &mut profile,
+                &listing(42, DATA)?.catalog,
+                &prepare_upload(),
+                &owner_runtime()?,
+                |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Sync stopped"), "{error}");
+        Ok(())
+    })?;
+    let profile = Profile::open(root)?;
+    assert_eq!(profile.runtime()?, (before.0 + 1, true));
+    assert!(!profile.operation(7, REQUEST)?.upload_cleanup_pending());
+    profile.stop(false)
 }
 
 fn transfer_limit(root: &Path) -> io::Result<()> {

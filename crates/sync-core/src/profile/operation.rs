@@ -607,12 +607,7 @@ impl Operation {
 
 impl Profile {
     fn running(&self) -> io::Result<()> {
-        if self.runtime()?.1 {
-            return Err(io::Error::other(
-                "Sync stopped. Start explicitly to continue.",
-            ));
-        }
-        Ok(())
+        self.deadlines().require_running()
     }
 
     /// Read a bounded part of a pending upload from the same stream used to

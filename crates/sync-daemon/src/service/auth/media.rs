@@ -179,6 +179,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
     }
 
     fn metadata_ready(&self) -> io::Result<()> {
+        self.deadlines.require_running()?;
         if self
             .deadlines
             .api()?

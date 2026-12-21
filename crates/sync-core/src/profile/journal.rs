@@ -138,6 +138,14 @@ fn inherited_descriptors_do_not_extend_database_ownership() -> io::Result<()> {
 }
 
 impl Database {
+    fn runtime(&self) -> io::Result<(u64, bool)> {
+        self.lock()?
+            .query_row("SELECT cursor,stopped FROM runtime", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(sql)
+    }
+
     fn lock(&self) -> io::Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
@@ -394,12 +402,7 @@ impl Journal {
     }
 
     pub(super) fn runtime(&self) -> io::Result<(u64, bool)> {
-        self.db
-            .lock()?
-            .query_row("SELECT cursor,stopped FROM runtime", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(sql)
+        self.db.runtime()
     }
 
     pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {
@@ -820,6 +823,15 @@ impl Journal {
 }
 
 impl Deadlines {
+    pub fn require_running(&self) -> io::Result<()> {
+        if self.0.runtime()?.1 {
+            return Err(io::Error::other(
+                "Sync stopped. Start explicitly to continue.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn require_api(&self) -> io::Result<()> {
         Self::check_api(&*self.0.lock()?)
     }

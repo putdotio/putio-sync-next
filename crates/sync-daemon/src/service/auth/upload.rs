@@ -22,6 +22,7 @@ impl super::Auth {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let ready = |auth: &Self| -> io::Result<()> {
+            limits.require_running()?;
             auth.ready()?;
             if limits
                 .api()?
@@ -63,6 +64,7 @@ impl super::Auth {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        limits.require_running()?;
         self.ready()?;
         if self
             .client
@@ -106,6 +108,7 @@ impl super::Auth {
         let mut bytes = std::collections::BTreeMap::new();
         let target = profile.upload_readback(catalog, *revision, name, *remote, request, |id| {
             runtime.block_on(self.verify())?;
+            profile.deadlines().require_running()?;
             self.ready()?;
             runtime
                 .block_on(self.client.transfer(id))
@@ -116,6 +119,7 @@ impl super::Auth {
                 target.id.get(),
                 runtime.block_on(self.readback(*account, &target, &profile.deadlines()))?,
             );
+            profile.deadlines().require_running()?;
             self.ready()?;
             let after = target
                 .transfer_id()
@@ -125,6 +129,7 @@ impl super::Auth {
                         .map_err(|e| self.failure(e))
                 })
                 .transpose()?;
+            profile.deadlines().require_running()?;
             self.ready()?;
             runtime.block_on(self.verify())?;
             if let Some(after) = after {

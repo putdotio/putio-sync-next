@@ -33,6 +33,7 @@ pub(super) enum ReceiptCase {
     File,
     Transfer,
     LimitedRecheck,
+    StopAtRedirect(std::path::PathBuf),
 }
 
 pub(super) fn transfer_quota(mut run: impl FnMut(Https, u64) -> io::Result<()>) -> io::Result<()> {
@@ -112,6 +113,41 @@ pub(super) fn receipt_server(
             )
         };
         let complete = || status(55, "COMPLETED", Some(42));
+        if let ReceiptCase::StopAtRedirect(root) = case {
+            let mut server = Server::scripted(
+                [
+                    ok(VALIDATE, USER),
+                    complete(),
+                    metadata(),
+                    identity(7),
+                    redirect(),
+                ],
+                Some(READBACK),
+                "fixture-token",
+            );
+            let result = thread::scope(|scope| {
+                let stalled = &mut server.stalled;
+                let release = &server.release;
+                let request = scope.spawn(move || {
+                    stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let db = rusqlite::Connection::open(root.join("runtime.sqlite")).unwrap();
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                            []
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    release.send(()).unwrap();
+                });
+                let result = run(server.transport.clone());
+                request.join().unwrap();
+                result
+            });
+            server.done();
+            return result;
+        }
         if matches!(case, ReceiptCase::LimitedRecheck) {
             let server = Server::scripted(
                 [
