@@ -1073,6 +1073,23 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
                 .any(|item| item.remote == Some(2) && item.action == Action::Download),
             "{plan:?}"
         );
+        case.call(Command::PrepareLocal {
+            account: 7,
+            revision: case.call(Command::Snapshot)?.revision,
+            name: "films".into(),
+            remote: 2,
+            request: FOURTH.into(),
+        })?;
+        assert_eq!(case.status(op(FOURTH, Step::Stage))?, Outcome::Staged);
+        assert_eq!(case.status(op(FOURTH, Step::Verify))?, Outcome::Verified);
+        let refusal = case.call(commit(FOURTH)).unwrap_err().to_string();
+        assert!(
+            refusal.contains("File already reserved") && refusal.contains(SECOND),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&local)?, original);
+        assert_eq!(local.metadata()?.ino(), inode);
+        assert_eq!(case.status(op(FOURTH, Step::Cancel))?, Outcome::Cancelled);
     }
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
     assert_eq!(update(SECOND)?, RemoteDecision::Recovered);
