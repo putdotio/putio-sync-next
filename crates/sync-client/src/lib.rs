@@ -1,18 +1,11 @@
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::unistd::geteuid;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fs;
-use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::{fs::MetadataExt, net::UnixStream};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
-pub const SOCKET: &str = "owner.sock";
-const VERSION: u16 = 6;
-const MAX_FRAME: u64 = 2 * 1024 * 1024;
+pub mod wire;
+#[cfg(unix)]
+pub use unix::{Responder, SOCKET, call, check_profile, request, respond};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
@@ -215,133 +208,135 @@ pub struct Observation {
 
 pub type Reply = Result<Snapshot, String>;
 
-pub fn check_profile(profile: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(profile)?;
-    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("Use a private profile directory (0700)."));
-    }
-    Ok(())
-}
+#[cfg(unix)]
+mod unix {
+    use super::{Command, Reply, Snapshot, wire};
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::unistd::geteuid;
+    use serde::de::DeserializeOwned;
+    use std::fs;
+    use std::io::{self, Read};
+    use std::os::fd::AsFd;
+    use std::os::unix::{fs::MetadataExt, net::UnixStream};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use wire::send;
 
-fn check_peer(stream: &UnixStream) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let uid = nix::unistd::getpeereid(stream)?.0.as_raw();
-    #[cfg(target_os = "linux")]
-    let uid =
-        nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)?.uid();
-    if uid != geteuid().as_raw() {
-        return Err(io::Error::other("Unexpected service user."));
-    }
-    let timeout = Some(Duration::from_secs(3));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)
-}
+    pub const SOCKET: &str = "owner.sock";
 
-fn send(stream: &mut UnixStream, message: impl Serialize) -> io::Result<()> {
-    let mut frame = serde_json::to_vec(&(VERSION, message))?;
-    frame.push(b'\n');
-    if frame.len() as u64 > MAX_FRAME {
-        return Err(io::Error::other("Service message exceeds the size limit."));
-    }
-    stream.write_all(&frame)
-}
-
-fn receive<T: DeserializeOwned>(mut stream: &UnixStream, timeout: Duration) -> io::Result<T> {
-    let mut bytes = Vec::new();
-    let deadline = Instant::now() + timeout;
-    let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-    let mut buf = [0; 8192];
-    while (bytes.len() as u64) < MAX_FRAME {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let remaining = PollTimeout::try_from(left).map_err(io::Error::other)?;
-        if left.is_zero() || poll(&mut fds, remaining)? == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
+    pub fn check_profile(profile: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(profile)?;
+        if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("Use a private profile directory (0700)."));
         }
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::Error::other("Incomplete service message."));
-        }
-        if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
-            bytes.extend_from_slice(&buf[..=end]);
-            break;
-        }
-        bytes.extend_from_slice(&buf[..n]);
-    }
-    if bytes.last() != Some(&b'\n') || bytes.len() as u64 > MAX_FRAME {
-        return Err(io::Error::other("Service message exceeds the size limit."));
-    }
-    let (version, message): (u16, T) = serde_json::from_slice(&bytes)?;
-    if version != VERSION {
-        return Err(io::Error::other("Incompatible service version."));
-    }
-    Ok(message)
-}
-
-pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
-    check_profile(profile)?;
-    let mut stream = UnixStream::connect(profile.join(SOCKET))?;
-    check_peer(&stream)?;
-    send(&mut stream, command)?;
-    receive::<Reply>(&stream, Duration::from_secs(60))?.map_err(io::Error::other)
-}
-
-pub struct Responder(UnixStream);
-
-impl Responder {
-    pub fn reply(mut self, reply: Reply) -> io::Result<()> {
-        send(&mut self.0, reply)
-    }
-}
-
-pub fn request(stream: UnixStream) -> io::Result<(Command, Responder)> {
-    check_peer(&stream)?;
-    let command = receive(&stream, Duration::from_secs(1))?;
-    Ok((command, Responder(stream)))
-}
-
-pub fn respond(stream: UnixStream, handle: impl FnOnce(Command) -> Reply) -> io::Result<()> {
-    let (command, response) = request(stream)?;
-    response.reply(handle(command))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refuse_version_mismatch_before_dispatch() -> io::Result<()> {
-        let (mut caller, server) = UnixStream::pair()?;
-        caller.write_all(b"[1,\"Snapshot\"]\n")?;
-        assert!(respond(server, |_| panic!("dispatched")).is_err());
         Ok(())
     }
 
-    #[test]
-    fn folder_commands_cross_the_old_frame_boundary_but_stay_bounded() -> io::Result<()> {
-        let (mut caller, server) = UnixStream::pair()?;
-        check_peer(&caller)?;
-        check_peer(&server)?;
-        let text = "#".repeat(8192);
-        let reader =
-            std::thread::spawn(move || receive::<Command>(&server, Duration::from_secs(3)));
-        send(
-            &mut caller,
-            Command::Preview {
-                account: 7,
-                revision: 1,
-                config: text.clone(),
-            },
-        )?;
-        let Command::Preview { config, .. } = reader.join().expect("reader")? else {
-            panic!("expected preview");
-        };
-        assert_eq!(text, config);
-        assert!(
-            send(&mut caller, "x".repeat(MAX_FRAME as usize))
-                .unwrap_err()
-                .to_string()
-                .contains("size limit")
-        );
-        Ok(())
+    fn check_peer(stream: &UnixStream) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let uid = nix::unistd::getpeereid(stream)?.0.as_raw();
+        #[cfg(target_os = "linux")]
+        let uid =
+            nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)?.uid();
+        if uid != geteuid().as_raw() {
+            return Err(io::Error::other("Unexpected service user."));
+        }
+        let timeout = Some(Duration::from_secs(3));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)
+    }
+
+    struct TimedStream<'a> {
+        stream: &'a UnixStream,
+        deadline: Instant,
+    }
+
+    impl Read for TimedStream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut fds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLIN)];
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = PollTimeout::try_from(left).map_err(io::Error::other)?;
+            if left.is_zero() || poll(&mut fds, remaining)? == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.read(buf)
+        }
+    }
+
+    fn receive<T: DeserializeOwned>(stream: &UnixStream, timeout: Duration) -> io::Result<T> {
+        wire::receive(TimedStream {
+            stream,
+            deadline: Instant::now() + timeout,
+        })
+    }
+
+    pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
+        check_profile(profile)?;
+        let mut stream = UnixStream::connect(profile.join(SOCKET))?;
+        check_peer(&stream)?;
+        send(&mut stream, command)?;
+        receive::<Reply>(&stream, Duration::from_secs(60))?.map_err(io::Error::other)
+    }
+
+    pub struct Responder(UnixStream);
+
+    impl Responder {
+        pub fn reply(mut self, reply: Reply) -> io::Result<()> {
+            send(&mut self.0, reply)
+        }
+    }
+
+    pub fn request(stream: UnixStream) -> io::Result<(Command, Responder)> {
+        check_peer(&stream)?;
+        let command = receive(&stream, Duration::from_secs(1))?;
+        Ok((command, Responder(stream)))
+    }
+
+    pub fn respond(stream: UnixStream, handle: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        let (command, response) = request(stream)?;
+        response.reply(handle(command))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn refuse_version_mismatch_before_dispatch() -> io::Result<()> {
+            let (mut caller, server) = UnixStream::pair()?;
+            caller.write_all(b"[1,\"Snapshot\"]\n")?;
+            assert!(respond(server, |_| panic!("dispatched")).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn folder_commands_cross_the_old_frame_boundary_but_stay_bounded() -> io::Result<()> {
+            let (mut caller, server) = UnixStream::pair()?;
+            check_peer(&caller)?;
+            check_peer(&server)?;
+            let text = "#".repeat(8192);
+            let reader =
+                std::thread::spawn(move || receive::<Command>(&server, Duration::from_secs(3)));
+            send(
+                &mut caller,
+                Command::Preview {
+                    account: 7,
+                    revision: 1,
+                    config: text.clone(),
+                },
+            )?;
+            let Command::Preview { config, .. } = reader.join().expect("reader")? else {
+                panic!("expected preview");
+            };
+            assert_eq!(text, config);
+            assert!(
+                send(&mut caller, "x".repeat(wire::MAX_FRAME))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("size limit")
+            );
+            Ok(())
+        }
     }
 }
