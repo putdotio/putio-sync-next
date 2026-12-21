@@ -250,7 +250,11 @@ fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
         },
     ];
     assert_eq!(pair_plan(profile, "music")?.items, expected);
+    fs::rename(MARKER, "drive/saved")?;
     assert_eq!(mount("nested")?, original);
+    assert!(!Path::new("Music/nested/Films/.putio-sync-root").try_exists()?);
+    assert!(Path::new("Music/nested/saved").is_file());
+    eprintln!("APFS nested marker=parked");
     let before = tree("Music")?;
     let mounted = tree("Music/nested/Films")?;
     eprintln!("APFS probe=nested-volume");
@@ -467,11 +471,14 @@ fn scenario(case: &str) -> io::Result<()> {
     call(profile, pause(6, false))?;
     check(profile, 7, 45, false, None)?;
     check_original_plan(profile)?;
-    check_nested_volume(profile, &original)?;
     assert_eq!(mount("readonly")?, original);
     check(profile, 7, 45, false, Some("Restore write access"))?;
     edit(profile, 7, 46)?;
     assert_eq!(mount("original")?, original);
+    check_nested_volume(profile, &original)?;
+    assert_eq!(mount("original")?, original);
+    fs::rename("drive/saved", MARKER)?;
+    assert_eq!(fs::read(MARKER)?, marker);
     let restart_device = fs::metadata(FILMS)?.dev();
     check(profile, 8, 46, false, None)?;
     fs::rename(MARKER, "drive/saved")?;
