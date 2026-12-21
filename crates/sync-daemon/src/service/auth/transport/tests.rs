@@ -73,7 +73,7 @@ enum Reply {
     LostAfterPrefix { sent: Range<usize>, accepted: usize },
     DisconnectAfterRead { declared: Range<usize>, read: usize },
     Stall(mpsc::Sender<()>),
-    Delay(mpsc::Sender<()>, mpsc::Receiver<()>),
+    Delay(mpsc::Sender<()>, mpsc::Receiver<()>, Option<&'static str>),
 }
 
 struct Endpoint {
@@ -254,10 +254,10 @@ fn exercise_from<const N: usize>(
                     Reply::Lost
                     | Reply::LostAfterPrefix { .. }
                     | Reply::DisconnectAfterRead { .. } => continue,
-                    Reply::Delay(notify, release) => {
+                    Reply::Delay(notify, release, headers) => {
                         notify.send(()).unwrap();
                         release.recv_timeout(TIMEOUT).unwrap();
-                        format!("204 No Content\r\nUpload-Offset: {}", stored.len())
+                        headers.map(str::to_owned).unwrap_or_else(|| format!("204 No Content\r\nUpload-Offset: {}", stored.len()))
                     }
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();

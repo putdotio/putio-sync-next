@@ -346,6 +346,11 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
 
 #[test]
 fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<()> {
+    deferred_logout(None, Phase::Bound)?;
+    deferred_logout(Some(FINISHED), Phase::Confirmed(Completion::File(42)))
+}
+
+fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result<()> {
     use super::super::TIMEOUT;
     use crate::service::{Inbox, auth::Owner};
     use std::io::Write;
@@ -366,7 +371,7 @@ fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<(
         prefix,
         [
             ("HEAD", Reply::Offset),
-            ("PATCH", Reply::Delay(notify, wait)),
+            ("PATCH", Reply::Delay(notify, wait, headers)),
         ],
         async move |server| {
             tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -429,6 +434,7 @@ fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<(
                     }
                     client.join().unwrap()?;
                     assert_eq!(owner.account(), None);
+                    assert!(location.load().unwrap().location() == LOCATION);
                     Ok(())
                 })
             })
@@ -438,6 +444,32 @@ fn authenticated_patch_keeps_the_account_until_deferred_logout() -> io::Result<(
         },
     );
     assert_eq!(stored, DATA);
+    let root = scratch.path().join("profile");
+    let confirmed = matches!(expected, Phase::Confirmed(Completion::File(_)));
+    check_pending(&root, expected, if confirmed { (9, 9) } else { (4, 9) })?;
+    let profile = Profile::open(&root)?;
+    assert!(profile.runtime()?.1);
+    assert_eq!(
+        profile.deadlines().api()?,
+        Some(UNIX_EPOCH + Duration::from_secs(120))
+    );
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    assert_eq!(
+        profile.operation(7, REQUEST)?.upload_schedule(),
+        (!confirmed).then_some(sync_core::profile::upload::Schedule::Inspect)
+    );
+    assert_eq!(
+        profile.operation(7, REQUEST)?.upload_cleanup_pending(),
+        confirmed
+    );
+    profile.stop(false)?;
+    assert!(profile.upload_wakeups(8)?.is_empty());
+    let wakeups = profile.upload_wakeups(7)?;
+    if confirmed {
+        assert_eq!(wakeups, [(REQUEST.to_owned(), UNIX_EPOCH)]);
+    } else {
+        assert!(wakeups.is_empty());
+    }
     Ok(())
 }
 
