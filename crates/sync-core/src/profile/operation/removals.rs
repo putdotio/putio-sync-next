@@ -95,8 +95,8 @@ impl Profile {
         Ok(op)
     }
 
-    /// Return allocated automatic streams for this account and settings revision.
-    /// The caller must revalidate the source and destination through stage_with.
+    /// Return interrupted automatic streams with a saved allocation for this account and settings revision.
+    /// Revalidate through stage_with, then advance through verification and commit.
     pub fn interrupted_streams(&self, account: u64) -> io::Result<Vec<String>> {
         let mut requests = Vec::new();
         if self.runtime()?.1 {
@@ -108,7 +108,7 @@ impl Profile {
                 && op.revision == self.revision
                 && op.streamed
                 && op.resumable_download()
-                && matches!(op.outcome, Outcome::Allocated(_))
+                && op.outcome != Outcome::Intent
                 && self.journal.can_resume(&op.pair_key()?, request)
             {
                 requests.push(op.id);
