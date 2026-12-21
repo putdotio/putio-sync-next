@@ -26,11 +26,43 @@ const READBACK: &str = "GET /v2/files/42/download";
 const REDIRECTED: &str = "GET /content/42";
 
 pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<()> {
-    receipt_server(false, run)
+    receipt_server(ReceiptCase::File, run)
+}
+
+pub(super) enum ReceiptCase {
+    File,
+    Transfer,
+    LimitedRecheck,
+}
+
+pub(super) fn transfer_quota(mut run: impl FnMut(Https, u64) -> io::Result<()>) -> io::Result<()> {
+    let route = "GET /v2/transfers/55";
+    let pending = r#"{"status":"OK","transfer":{"id":55,"status":"DOWNLOADING","file_id":null}}"#;
+    for (now, script) in [
+        (200, Some(vec![ok(VALIDATE, USER), limited(route, 429)])),
+        (799, Some(vec![])),
+        (800, None),
+        (1399, Some(vec![])),
+        (1400, Some(vec![ok(VALIDATE, USER), ok(route, pending)])),
+    ] {
+        let Some(script) = script else {
+            receipt_server(ReceiptCase::LimitedRecheck, |transport| {
+                transport.set_time(now);
+                run(transport, now)
+            })?;
+            continue;
+        };
+        let server = Server::scripted(script, None, "fixture-token");
+        server.transport.set_time(now);
+        let result = run(server.transport.clone(), now);
+        server.done();
+        result?;
+    }
+    Ok(())
 }
 
 pub(super) fn receipt_server(
-    transfer: bool,
+    case: ReceiptCase,
     run: impl FnOnce(Https) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut item = file(42, 0, "test", false);
@@ -71,7 +103,7 @@ pub(super) fn receipt_server(
     changed["name"] = json!("renamed");
     let mut bad_crc = item.clone();
     bad_crc["crc32"] = json!("00000000");
-    if transfer {
+    if !matches!(case, ReceiptCase::File) {
         let status = |id: u64, state: &str, file: Option<u64>| {
             ok(
                 "GET /v2/transfers/55",
@@ -80,6 +112,25 @@ pub(super) fn receipt_server(
             )
         };
         let complete = || status(55, "COMPLETED", Some(42));
+        if matches!(case, ReceiptCase::LimitedRecheck) {
+            let server = Server::scripted(
+                [
+                    ok(VALIDATE, USER),
+                    complete(),
+                    metadata(),
+                    identity(7),
+                    redirect(),
+                    media("123456789"),
+                    metadata(),
+                    limited("GET /v2/transfers/55", 429),
+                ],
+                None,
+                "fixture-token",
+            );
+            let result = run(server.transport.clone());
+            server.done();
+            return result;
+        }
         let mut script = vec![ok(VALIDATE, USER), listing(), ok(VALIDATE, USER)];
         for reply in [
             status(56, "COMPLETED", Some(42)),
