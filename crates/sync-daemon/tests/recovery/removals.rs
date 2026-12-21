@@ -1162,13 +1162,21 @@ fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Resul
 
 #[test]
 fn rollback_wakes_a_stream_only_after_the_last_competitor_leaves() -> io::Result<()> {
-    release_stream(Release::Rollback)
+    release_stream(Release::Rollback(None))
+}
+
+#[test]
+fn interrupted_rollback_keeps_the_waiting_stream_blocked_until_completion() -> io::Result<()> {
+    for phase in ["RollingBack", "BeforeRetract", "Retracted"] {
+        release_stream(Release::Rollback(Some(phase)))?;
+    }
+    Ok(())
 }
 
 enum Release {
     Disabled,
     Cancel,
-    Rollback,
+    Rollback(Option<&'static str>),
 }
 
 fn release_stream(release: Release) -> io::Result<()> {
@@ -1184,9 +1192,14 @@ fn release_stream(release: Release) -> io::Result<()> {
     ])?;
     assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
     case.verify(SECOND, 4)?;
-    if matches!(release, Release::Rollback) {
+    if let Release::Rollback(interrupt) = release {
         case.verify(THIRD, 6)?;
-        case.crash(owner, "Ambiguous", commit(SECOND))?;
+        let phase = if interrupt.is_some() {
+            "Installed"
+        } else {
+            "Ambiguous"
+        };
+        case.crash(owner, phase, commit(SECOND))?;
     } else {
         drop(owner);
     }
@@ -1214,11 +1227,34 @@ fn release_stream(release: Release) -> io::Result<()> {
     if resume {
         fs::write(case.root.join("resume-downloads"), [])?;
     }
-    let owner = case.start()?;
+    let mut owner = case.start()?;
     assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
-    if matches!(release, Release::Rollback) {
+    if let Release::Rollback(interrupt) = release {
         assert_eq!(case.status(op(THIRD, Step::Cancel))?, Outcome::Cancelled);
+        if let Some(phase) = interrupt {
+            case.crash(owner, phase, op(SECOND, Step::Rollback))?;
+            assert!(
+                Profile::open(&case.root)?
+                    .interrupted_streams(7)?
+                    .is_empty()
+            );
+            owner = case.start()?;
+            assert_eq!(
+                case.status(op(SECOND, Step::Inspect))?,
+                Outcome::RollingBack
+            );
+            let target = case.local.join("other");
+            let retained = case.root.join(format!("{SECOND}.stage"));
+            let (present, absent) = if phase == "Retracted" {
+                (retained, target)
+            } else {
+                (target, retained)
+            };
+            assert_eq!(fs::read(present)?, b"next");
+            assert!(!absent.try_exists()?);
+            assert_eq!(stage.metadata()?.ino(), inode);
+        }
         assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
         assert_eq!(fs::read(&stage)?, &bytes[..3]);
         assert!(!case.local.join(MOVIE).try_exists()?);
