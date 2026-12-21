@@ -19,6 +19,37 @@ impl Location {
         .unwrap()
     }
 
+    #[cfg(test)]
+    pub fn mock_read_only(profile: &Path, account: u64, request: &str, length: u64) -> Self {
+        #[derive(Default)]
+        struct ReadOnly(keyring::mock::MockCredential);
+
+        impl keyring::credential::CredentialApi for ReadOnly {
+            fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+                self.0.get_secret()
+            }
+
+            fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+                self.0
+                    .set_error(keyring::Error::PlatformFailure("write failed".into()));
+                self.0.set_secret(secret)
+            }
+
+            fn delete_credential(&self) -> keyring::Result<()> {
+                panic!("unexpected delete")
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        Self::with_entry(profile, account, request, length, |_, _| {
+            Ok(Entry::new_with_credential(Box::<ReadOnly>::default()))
+        })
+        .unwrap()
+    }
+
     pub fn open(profile: &Path, account: u64, request: &str, length: u64) -> Result<Self, Failure> {
         Self::with_entry(profile, account, request, length, Entry::new)
     }

@@ -1,6 +1,7 @@
-use super::{CREATED, DATA, Endpoint, FINISHED, LOCATION, Reply, client, exercise};
+use super::{CREATED, DATA, Endpoint, FINISHED, Https, LOCATION, Reply, client, exercise};
+use crate::service::auth::storage;
 use crate::service::auth::vault::{Failure, upload::Location};
-use putio_sdk::{Append, ErrorKind, FileId, UploadState};
+use putio_sdk::{Append, Client, ErrorKind, FileId, Upload, UploadState};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use std::{fs, io};
@@ -12,17 +13,36 @@ use tokio::runtime::Handle;
 
 const DOWNLOAD: &str = "00000000000000000000000000000001";
 const REQUEST: &str = "00000000000000000000000000000002";
+const OTHER: &str = "00000000000000000000000000000003";
 const NAME: &str = "test";
 
 fn listing(id: u64, bytes: &[u8]) -> io::Result<Source> {
-    let file = Entry {
+    files([(id, NAME, bytes)])
+}
+
+fn files<const N: usize>(items: [(u64, &str, &[u8]); N]) -> io::Result<Source> {
+    let entries = items.map(|(id, name, _)| Entry {
         id: FileId::new(id),
         parent: FileId::ROOT,
-        name: NAME.into(),
+        name: name.into(),
         directory: false,
-    };
-    let catalog = Catalog::new(7, [file])?.with_complete_trees(&[FileId::ROOT])?;
-    Source::new(catalog, [(id, bytes.to_vec())].into())
+    });
+    let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    let bytes = items.map(|(id, _, bytes)| (id, bytes.to_vec()));
+    Source::new(catalog, bytes.into())
+}
+
+fn download(
+    profile: &mut Profile,
+    id: u64,
+    request: &str,
+    read: impl Fn() -> io::Result<Source>,
+) -> io::Result<()> {
+    profile.prepare_local(&read()?, 2, "files", id, request, |_| Ok(()))?;
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        profile.advance(7, request, goal, UNIX_EPOCH, &read, |_| Ok(()))?;
+    }
+    Ok(())
 }
 
 fn seed(scratch: &Path) -> io::Result<(PathBuf, PathBuf)> {
@@ -40,17 +60,7 @@ fn seed(scratch: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let source = listing(2, b"old")?;
     let token = profile.preview(&source.catalog, 1, config)?.token.clone();
     profile.apply(&source.catalog, &token, |_| Ok(()))?;
-    profile.prepare_local(&source, 2, "files", 2, DOWNLOAD, |_| Ok(()))?;
-    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        profile.advance(
-            7,
-            DOWNLOAD,
-            goal,
-            UNIX_EPOCH,
-            || listing(2, b"old"),
-            |_| Ok(()),
-        )?;
-    }
+    download(&mut profile, 2, DOWNLOAD, || listing(2, b"old"))?;
     assert_eq!(fs::read(local.join(NAME))?, b"old");
     fs::write(local.join(NAME), DATA)?;
     Ok((root, local))
@@ -75,6 +85,22 @@ fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> 
     move |chunk| attempt(chunk, 100)
 }
 
+fn begin(
+    profile: &mut Profile,
+    source: &Source,
+    sdk: &mut Client<Https>,
+    slot: &Location,
+) -> io::Result<RemoteDecision> {
+    profile.begin_upload(source, 2, "files", 2, REQUEST, |file| {
+        let session = Handle::current()
+            .block_on(sdk.create_upload(NAME, FileId::ROOT, file.content.size))
+            .map_err(io::Error::other)?;
+        assert!(session.location() == LOCATION);
+        slot.save(&session).map_err(storage)?;
+        Ok(session)
+    })
+}
+
 fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
     let slot = Location::mock(root, 7, REQUEST, 9);
@@ -86,13 +112,7 @@ fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Res
         transport.set_time(now);
         transport.attach(profile.deadlines())?;
         let mut sdk = client(transport.clone());
-        let decision = profile.begin_upload(&source, 2, "files", 2, REQUEST, |file| {
-            let session = runtime
-                .block_on(sdk.create_upload(NAME, FileId::ROOT, file.content.size))
-                .map_err(io::Error::other)?;
-            slot.save(&session).unwrap();
-            Ok(session)
-        })?;
+        let decision = begin(&mut profile, &source, &mut sdk, &slot)?;
         assert_eq!(decision, RemoteDecision::Inspect);
         let session = slot.load().unwrap();
         assert!(session.location() == LOCATION);
@@ -127,17 +147,83 @@ fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Res
     }
 }
 
-fn failure(result: io::Result<Phase>, expected: ErrorKind) {
+fn failure(result: io::Result<impl std::fmt::Debug>, expected: ErrorKind) {
     let error = result.unwrap_err().downcast::<putio_sdk::Error>().unwrap();
     assert_eq!(error.kind, expected);
+}
+
+fn check_private(root: &Path) -> io::Result<()> {
+    let db = fs::read(root.join("runtime.sqlite"))?;
+    let marker = b"fixture-private";
+    assert!(!db.windows(marker.len()).any(|part| part == marker));
+    Ok(())
+}
+
+fn interrupted_creation(reply: Reply) -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, local) = seed(scratch.path())?;
+    let lost = matches!(reply, Reply::Lost);
+    let stored = journey(&root, [("POST", reply)], move |root, server| {
+        let slot = if lost {
+            Location::mock(root, 7, REQUEST, 9)
+        } else {
+            Location::mock_read_only(root, 7, REQUEST, 9)
+        };
+        let attempt = |profile: &mut Profile| {
+            let transport = server.transport();
+            transport.attach(profile.deadlines())?;
+            begin(profile, &listing(2, b"old")?, &mut client(transport), &slot)
+        };
+        let result = attempt(&mut Profile::open(root)?);
+        if lost {
+            failure(result, ErrorKind::Transport);
+        } else {
+            let expected = storage(Failure::Unavailable);
+            assert_eq!(result.unwrap_err().to_string(), expected.to_string());
+        }
+        check_private(root)?;
+        let mut profile = Profile::open(root)?;
+        assert!(matches!(slot.load(), Err(Failure::Missing)));
+        assert_eq!(attempt(&mut profile)?, RemoteDecision::Inspect);
+        let error = profile
+            .resume_upload(
+                &listing(2, b"old")?,
+                REQUEST,
+                &Upload::restore(LOCATION, 9).unwrap(),
+                9,
+                |_| panic!("unbound HEAD"),
+                |_, _, _| panic!("unbound PATCH"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        download(&mut profile, 3, OTHER, || {
+            files([(2, NAME, b"old"), (3, "other", b"independent")])
+        })
+    });
+    assert!(stored.is_empty());
+    let pending = Profile::open(&root)?.operation(7, REQUEST)?;
+    assert_eq!(pending.mapping.id, 2);
+    assert!(matches!(pending.outcome, Outcome::Ambiguous(_)));
+    assert!(serde_json::to_value(&pending)?.get("upload").is_none());
+    assert_eq!(fs::read(local.join(NAME))?, DATA);
+    assert_eq!(fs::read(local.join("other"))?, b"independent");
+    check_private(&root)
+}
+
+#[test]
+fn lost_post_requires_inspection_after_reopen() -> io::Result<()> {
+    interrupted_creation(Reply::Lost)
+}
+
+#[test]
+fn vault_write_failure_after_post_requires_inspection_after_reopen() -> io::Result<()> {
+    interrupted_creation(Reply::Headers(CREATED))
 }
 
 fn upload(root: &Path, server: Endpoint) -> io::Result<()> {
     let attempt = attempts(root, server);
     failure(attempt(4), ErrorKind::Transport);
-    let db = fs::read(root.join("runtime.sqlite"))?;
-    let marker = b"fixture-private";
-    assert!(!db.windows(marker.len()).any(|part| part == marker));
+    check_private(root)?;
     failure(attempt(9), ErrorKind::Api);
     failure(attempt(9), ErrorKind::Contract);
     check_pending(root, Phase::Bound, (0, 4))?;
