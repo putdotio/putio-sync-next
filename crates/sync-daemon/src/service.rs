@@ -97,13 +97,13 @@ fn serve(
     let mut resume_downloads = true;
     let mut wakeups = auth::Wakeups::new(&inbox);
     loop {
-        #[cfg(feature = "fixture")]
-        if std::mem::take(&mut resume_downloads)
-            && let Err(error) = owner.resume_downloads(&mut profile, root)
-        {
-            eprintln!("Cannot resume fixture downloads: {}", error.kind());
-        }
         let delay = if inbox.deferred.borrow().is_empty() {
+            #[cfg(feature = "fixture")]
+            if std::mem::take(&mut resume_downloads)
+                && let Err(error) = owner.resume_downloads(&mut profile, root)
+            {
+                eprintln!("Cannot resume fixture downloads: {}", error.kind());
+            }
             owner
                 .next_upload(&mut profile, root, &runtime, &mut wakeups)
                 .unwrap_or_else(|error| {
