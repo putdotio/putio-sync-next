@@ -308,7 +308,9 @@ fn profiles() {
         }
         "unlocked-upload" => uploads::locked(&first, &second),
         "wrong-profile" => {
-            restart::resume(&root, restart::slot(&second)).unwrap();
+            if matches!(restart::slot(&second).load(), Err(Failure::Missing)) {
+                panic!("missing saved upload location");
+            }
         }
         "reload" => {
             verify(&a, &ALICE, ONE);
@@ -316,8 +318,8 @@ fn profiles() {
             sign_in(a, SignIn::Restore(ONE, &ALICE));
             sign_in(b, SignIn::Restore(TWO, &BOB));
             uploads::reload_and_remove_first(&first, &second);
-            restart::resume(&root, upload_slot()).unwrap();
-            upload_slot().remove().unwrap();
+            restart::resume(&root, None).unwrap();
+            assert!(matches!(upload_slot().load(), Err(Failure::Missing)));
         }
         "changed-token" => {
             sign_in(a, SignIn::Restore(ONE, &CHANGED));

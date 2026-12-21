@@ -156,6 +156,26 @@ impl Schedule {
 }
 
 impl Operation {
+    pub fn upload_cleanup_pending(&self) -> bool {
+        self.upload.as_ref().is_some_and(Progress::needs_cleanup)
+    }
+
+    pub(in crate::profile) fn upload_deadline(
+        &self,
+        api: Option<SystemTime>,
+    ) -> Option<SystemTime> {
+        let progress = self.upload.as_ref()?;
+        if progress.needs_cleanup() {
+            return Some(SystemTime::UNIX_EPOCH);
+        }
+        let after = match self.upload_schedule()? {
+            Schedule::Waiting { after, .. } => after,
+            Schedule::Ready if progress.bounds().0 > 0 => SystemTime::UNIX_EPOCH,
+            _ => return None,
+        };
+        Some(after.max(api.unwrap_or(after)))
+    }
+
     pub fn upload_schedule(&self) -> Option<Schedule> {
         self.upload
             .as_ref()
@@ -174,21 +194,19 @@ pub struct Worker<'a, Clock> {
     profile: &'a mut Profile,
     now: Clock,
     inspected: bool,
+    managed_location: bool,
     cancel: Option<&'a AtomicBool>,
 }
 
 impl Profile {
-    /// Return pending automatic retries in deadline order for the active account.
+    /// Return continuations, retries and local cleanup in deadline order.
     pub fn upload_wakeups(&self, account: u64) -> io::Result<Vec<(String, SystemTime)>> {
         if self.runtime()?.1 {
             return Ok(Vec::new());
         }
-        let mut waiting = self.journal.waiting_uploads(account)?;
-        if let Some(limit) = self.deadlines().api()? {
-            for (_, after) in &mut waiting {
-                *after = limit.max(*after);
-            }
-        }
+        let mut waiting = self
+            .journal
+            .waiting_uploads(account, self.deadlines().api()?)?;
         waiting.sort_by_key(|(_, after)| *after);
         Ok(waiting)
     }
@@ -201,12 +219,19 @@ impl Profile {
             profile: self,
             now,
             inspected: false,
+            managed_location: false,
             cancel: None,
         }
     }
 }
 
 impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
+    /// Persist the obligation to remove the private location with a file receipt.
+    pub fn with_location_cleanup(mut self) -> Self {
+        self.managed_location = true;
+        self
+    }
+
     /// Stop future requests at the next effect boundary. Never discard a reply.
     pub fn cancellable(mut self, flag: &'a AtomicBool) -> Self {
         self.cancel = Some(flag);
@@ -327,7 +352,11 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
                     save(progress, Schedule::Ready.cancelled())?;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                Ok(progress) => save(progress, Schedule::Ready)?,
+                Ok(mut progress) => {
+                    progress.0.cleanup_pending = self.managed_location
+                        && matches!(progress.phase(), Phase::Confirmed(Completion::File(_)));
+                    save(progress, Schedule::Ready)?;
+                }
                 Err(error) => {
                     return Err(record_failure(error, |error| save(intent, failed(error)?)));
                 }

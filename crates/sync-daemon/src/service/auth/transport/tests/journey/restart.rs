@@ -1,5 +1,16 @@
 use super::super::exercise_from;
 use super::*;
+use crate::service::auth::{Auth, State, Wakeups, upload};
+
+fn authenticated(transport: Https) -> Auth {
+    let mut auth = Auth::new(transport.clone(), None);
+    auth.client = client(transport);
+    auth.state = State::Active(putio_sdk::Session {
+        user_id: 7,
+        token_id: 42,
+    });
+    auth
+}
 
 pub(in crate::service::auth) fn slot(profile: &Path) -> Location {
     Location::open(profile, 7, REQUEST, 9).unwrap()
@@ -42,14 +53,9 @@ pub(in crate::service::auth) fn interrupt(
     fs::write(base.join("server-prefix"), stored)
 }
 
-pub(in crate::service::auth) fn resume(base: &Path, location: Location) -> io::Result<()> {
+pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> io::Result<()> {
     let root = base.join("profile");
     check_pending(&root, Phase::Bound, (2, 6))?;
-    match location.load() {
-        Err(Failure::Missing) => panic!("missing saved upload location"),
-        Err(error) => return Err(storage(error)),
-        Ok(session) => assert!(session.location() == LOCATION),
-    }
     let prefix = fs::read(base.join("server-prefix"))?;
     assert_eq!(prefix, DATA[..4]);
     let profile = root.clone();
@@ -58,25 +64,198 @@ pub(in crate::service::auth) fn resume(base: &Path, location: Location) -> io::R
         prefix,
         [("HEAD", Reply::Offset), ("PATCH", Reply::Complete)],
         async move |server| {
-            tokio::task::spawn_blocking(move || {
-                let attempt = attempts_with_slot(&profile, server, location);
-                assert_eq!(
-                    attempt(9, 100).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let mut owner = Profile::open(&profile)?;
+                let transport = server.transport();
+                transport.attach(owner.deadlines())?;
+                transport.set_time(100);
+                let mut auth = authenticated(transport.clone());
+                let catalog = listing(2, b"old")?.catalog;
+                let mut wakeups = Wakeups::default();
+                let tick = |wakeups: &mut Wakeups, owner: &mut Profile, auth: &mut Auth| match &mock
+                {
+                    Some(slot) => wakeups.drive(owner, &catalog, auth, &runtime, |_, _| Ok(slot)),
+                    None => wakeups.drive(owner, &catalog, auth, &runtime, upload::native),
+                };
+                assert!(
+                    tick(&mut wakeups, &mut owner, &mut auth)?.unwrap() >= Duration::from_secs(1)
                 );
+                transport.set_time(102);
                 assert_eq!(
-                    attempt(9, 102).unwrap(),
-                    Phase::Confirmed(Completion::File(42))
+                    tick(&mut wakeups, &mut owner, &mut auth)?,
+                    Some(Duration::ZERO)
                 );
+                assert!(owner.operation(7, REQUEST)?.upload_cleanup_pending());
+                drop(auth);
+                drop(transport);
+                drop(owner);
+                check_pending(&profile, Phase::Confirmed(Completion::File(42)), (9, 9))?;
+                let mut owner = Profile::open(&profile)?;
+                let mut auth = authenticated(server.transport());
+                let mut wakeups = Wakeups::default();
+                let reconcile = |owner: &mut Profile| {
+                    owner.begin_upload(&listing(42, DATA)?, 2, "files", 2, REQUEST, |_| {
+                        panic!("duplicate POST")
+                    })
+                };
+                assert_eq!(reconcile(&mut owner)?, RemoteDecision::Inspect);
+                if let Some(slot) = &mock {
+                    assert!(slot.load().is_ok());
+                    let wrong = Location::mock(&profile, 7, REQUEST, 9);
+                    wrong
+                        .save(&Upload::restore("https://upload.put.io/files/other", 9).unwrap())
+                        .unwrap();
+                    Wakeups::default().drive(
+                        &mut owner,
+                        &catalog,
+                        &mut auth,
+                        &runtime,
+                        |_, _| Ok(&wrong),
+                    )?;
+                    assert!(wrong.load().is_ok());
+                    assert!(owner.operation(7, REQUEST)?.upload_cleanup_pending());
+                    let db = rusqlite::Connection::open(profile.join("runtime.sqlite")).unwrap();
+                    db.execute_batch(
+                        "CREATE TRIGGER interrupt BEFORE UPDATE ON operations
+                        BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
+                    )
+                    .unwrap();
+                    tick(&mut wakeups, &mut owner, &mut auth)?;
+                    assert!(matches!(slot.load(), Err(Failure::Missing)));
+                    assert!(owner.operation(7, REQUEST)?.upload_cleanup_pending());
+                    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+                    drop(db);
+                    drop(owner);
+                    owner = Profile::open(&profile)?;
+                    wakeups = Wakeups::default();
+                }
+                assert_eq!(
+                    tick(&mut wakeups, &mut owner, &mut auth)?,
+                    Some(Duration::ZERO)
+                );
+                assert!(!owner.operation(7, REQUEST)?.upload_cleanup_pending());
+                assert_eq!(tick(&mut wakeups, &mut owner, &mut auth)?, None);
+                assert_eq!(reconcile(&mut owner)?, RemoteDecision::Recovered);
+                Ok(())
             })
             .await
+            .unwrap()
             .unwrap();
         },
     );
     assert_eq!(stored, DATA);
     assert_eq!(fs::read(base.join("files").join(NAME))?, DATA);
-    check_pending(&root, Phase::Confirmed(Completion::File(42)), (9, 9))?;
+    let op = Profile::open(&root)?.operation(7, REQUEST)?;
+    assert_eq!(op.mapping.id, 42);
+    assert!(matches!(op.outcome, Outcome::Recovered(_)));
     check_private(&root)
+}
+
+#[test]
+fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    interrupt(scratch.path(), |profile| {
+        Location::mock(profile, 7, REQUEST, 9)
+    })?;
+    let mut profile = Profile::open(&scratch.path().join("profile"))?;
+    let transport = Https::new()?;
+    transport.set_time(102);
+    let mut auth = authenticated(transport);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    assert_eq!(profile.upload_wakeups(7)?.len(), 1);
+    let delay = Wakeups::default().drive(
+        &mut profile,
+        &listing(2, b"old")?.catalog,
+        &mut auth,
+        &runtime,
+        |_, _| -> io::Result<Location> { panic!("live vault access") },
+    )?;
+    assert_eq!(delay, None);
+    Ok(())
+}
+
+#[test]
+fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()> {
+    for (reply, expected) in [
+        (Reply::Lost, Phase::ReceiptUnknown),
+        (
+            Reply::Headers("204 No Content\r\nUpload-Offset: 9\r\nPutio-Transfer-Id: 55"),
+            Phase::Confirmed(Completion::Transfer(55)),
+        ),
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let base = scratch.path();
+        interrupt(base, |profile| Location::mock(profile, 7, REQUEST, 9))?;
+        let root = base.join("profile");
+        let profile = root.clone();
+        let lost = expected == Phase::ReceiptUnknown;
+        let run = async move |server: Endpoint| {
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let mut owner = Profile::open(&profile)?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let transport = server.transport();
+                transport.set_time(102);
+                let mut auth = authenticated(transport.clone());
+                let catalog = listing(2, b"old")?.catalog;
+                let location = Location::mock(&profile, 7, REQUEST, 9);
+                location
+                    .save(&Upload::restore(LOCATION, 9).unwrap())
+                    .unwrap();
+                let mut wakeups = Wakeups::default();
+                let mut tick = || {
+                    wakeups.drive(&mut owner, &catalog, &mut auth, &runtime, |_, _| {
+                        Ok(&location)
+                    })
+                };
+                assert_eq!(tick()?, Some(Duration::ZERO));
+                if lost {
+                    transport.set_time(110);
+                    assert_eq!(tick()?, Some(Duration::ZERO));
+                }
+                assert_eq!(tick()?, None);
+                assert!(location.load().is_ok());
+                assert!(
+                    owner
+                        .retire_upload_location(7, REQUEST, |_| panic!("unexpected cleanup"))
+                        .is_err()
+                );
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let prefix = fs::read(base.join("server-prefix"))?;
+        let stored = if lost {
+            exercise_from(
+                DATA,
+                prefix,
+                [
+                    ("HEAD", Reply::Offset),
+                    ("PATCH", reply),
+                    ("HEAD", Reply::Offset),
+                ],
+                run,
+            )
+        } else {
+            exercise_from(
+                DATA,
+                prefix,
+                [("HEAD", Reply::Offset), ("PATCH", reply)],
+                run,
+            )
+        };
+        assert_eq!(stored, DATA);
+        check_pending(&root, expected, (9, 9))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -89,5 +268,5 @@ fn fresh_server_requires_head_at_an_interior_offset() -> io::Result<()> {
     location
         .save(&Upload::restore(LOCATION, 9).unwrap())
         .unwrap();
-    resume(base, location)
+    resume(base, Some(location))
 }

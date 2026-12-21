@@ -1,0 +1,157 @@
+use super::vault::{Failure, upload::Location};
+use super::{Client, Https};
+use putio_sdk::{Append, Transport, UploadState};
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::time::{Duration, Instant, SystemTime};
+use sync_core::profile::upload::{Acknowledgment, Completion, MAX_CHUNK};
+use sync_core::profile::{Operation, Outcome, Profile, Source};
+use tokio::runtime::Runtime;
+
+#[derive(Default)]
+pub(in crate::service) struct Wakeups {
+    blocked: HashMap<String, (SystemTime, Instant)>,
+}
+
+impl Wakeups {
+    pub(super) fn drive<L: Borrow<Location>>(
+        &mut self,
+        profile: &mut Profile,
+        catalog: &sync_core::folders::Catalog,
+        auth: &mut super::Auth,
+        runtime: &Runtime,
+        open: impl FnOnce(&Profile, &Operation) -> io::Result<L>,
+    ) -> io::Result<Option<Duration>> {
+        let account = catalog.account();
+        if auth.account() != Some(account) || !auth.transport.uploads_allowed() {
+            return Ok(None);
+        }
+        let clock = || auth.transport.now();
+        self.next(
+            profile,
+            account,
+            || Ok(clock()),
+            |profile, op| {
+                let source = Source::new(catalog.clone(), Default::default())?;
+                let location = open(profile, &op)?;
+                dispatch(
+                    profile,
+                    op,
+                    &source,
+                    &mut auth.client,
+                    runtime,
+                    clock,
+                    location.borrow(),
+                )
+            },
+        )
+    }
+
+    pub(super) fn next(
+        &mut self,
+        profile: &mut Profile,
+        account: u64,
+        clock: impl Fn() -> io::Result<SystemTime>,
+        dispatch: impl FnOnce(&mut Profile, Operation) -> io::Result<()>,
+    ) -> io::Result<Option<Duration>> {
+        let waiting = profile.upload_wakeups(account)?;
+        let now = Instant::now();
+        self.blocked.retain(|_, (_, until)| *until > now);
+        let mut delay = None;
+        for (id, after) in waiting {
+            let wait = if let Some((previous, until)) = self.blocked.get(&id)
+                && *previous == after
+            {
+                until.saturating_duration_since(now)
+            } else {
+                after.duration_since(clock()?).unwrap_or_default()
+            };
+            if !wait.is_zero() {
+                delay = Some(wait.min(delay.unwrap_or(wait)));
+                continue;
+            }
+            let op = profile.operation(account, &id)?;
+            if let Err(error) = dispatch(profile, op) {
+                eprintln!("Upload retry paused: {}", error.kind());
+                self.blocked
+                    .insert(id, (after, Instant::now() + Duration::from_secs(30)));
+            }
+            return Ok(Some(Duration::ZERO));
+        }
+        Ok(delay)
+    }
+}
+
+fn storage(error: Failure) -> io::Error {
+    match error {
+        Failure::Missing => io::Error::other("Missing saved upload location."),
+        Failure::Invalid => io::Error::other("Upload location does not match the saved session."),
+        _ => super::storage(error),
+    }
+}
+
+fn dispatch(
+    profile: &mut Profile,
+    op: Operation,
+    source: &Source,
+    client: &mut Client<Https>,
+    runtime: &Runtime,
+    clock: impl Fn() -> SystemTime,
+    location: &Location,
+) -> io::Result<()> {
+    let account = source.catalog.account();
+    if account != op.directory.account {
+        return Err(super::changed());
+    }
+    if op.upload_cleanup_pending() {
+        return profile.retire_upload_location(account, &op.id, |progress| {
+            location
+                .remove_if(|session| progress.matches_session(session))
+                .map_err(storage)
+        });
+    }
+    let session = location.load().map_err(storage)?;
+    let client = RefCell::new(client);
+    profile.upload_worker(clock).with_location_cleanup().step(
+        source,
+        &op.id,
+        &session,
+        MAX_CHUNK,
+        |session| {
+            let state = runtime
+                .block_on(client.borrow_mut().upload_offset(session))
+                .map_err(io::Error::other)?;
+            Ok(match state {
+                UploadState::ResumeAt(offset) => offset,
+                UploadState::ReceiptUnknown => session.length(),
+            })
+        },
+        |session, offset, bytes| {
+            let reply = runtime
+                .block_on(client.borrow_mut().append(session, offset, bytes))
+                .map_err(io::Error::other)?;
+            let (offset, receipt) = match reply {
+                Append::Continue(offset) => (offset, None),
+                Append::File(id, _) => (session.length(), Some(Completion::File(id.get()))),
+                Append::Transfer(id) => (session.length(), Some(Completion::Transfer(id))),
+            };
+            Ok(Acknowledgment { offset, receipt })
+        },
+    )?;
+    Ok(())
+}
+
+pub(super) fn native(profile: &Profile, op: &Operation) -> io::Result<Location> {
+    let Outcome::Ambiguous(file) = op.outcome else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    Location::open(
+        profile.upload_location_root(),
+        op.directory.account,
+        &op.id,
+        file.content.size,
+    )
+    .map_err(storage)
+}

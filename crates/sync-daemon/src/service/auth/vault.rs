@@ -90,7 +90,6 @@ impl Vault for OsVault {
 #[cfg(test)]
 mod native;
 
-#[cfg(test)]
 pub(super) mod upload;
 
 #[cfg(test)]

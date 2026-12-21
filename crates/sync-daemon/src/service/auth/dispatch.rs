@@ -30,9 +30,29 @@ impl Listing {
 }
 
 impl Owner {
-    #[cfg(feature = "fixture")]
-    pub(in crate::service) fn verified_account(&self) -> Option<u64> {
-        self.listing.catalog().map(Catalog::account)
+    pub(in crate::service) fn next_upload(
+        &mut self,
+        profile: &mut Profile,
+        _root: &Path,
+        runtime: &tokio::runtime::Runtime,
+        wakeups: &mut super::Wakeups,
+    ) -> io::Result<Option<std::time::Duration>> {
+        let Some(catalog) = self.listing.catalog() else {
+            return Ok(None);
+        };
+        #[cfg(feature = "fixture")]
+        if self.auth.is_none() {
+            return wakeups.next(
+                profile,
+                catalog.account(),
+                || sync_testkit::clock(_root),
+                |profile, op| crate::service::recovery::upload::dispatch(profile, _root, op),
+            );
+        }
+        let Some(auth) = self.auth.as_mut() else {
+            return Ok(None);
+        };
+        wakeups.drive(profile, catalog, auth, runtime, super::upload::native)
     }
 
     pub(super) fn new(auth: Auth) -> Self {
