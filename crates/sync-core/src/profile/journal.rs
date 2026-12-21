@@ -449,7 +449,7 @@ impl Journal {
         Ok(removed)
     }
 
-    pub(super) fn first_download(
+    pub(super) fn can_download(
         &self,
         key: &[u8],
         id: u64,
@@ -458,8 +458,8 @@ impl Journal {
     ) -> bool {
         self.downloads.get(key).is_none_or(|pair| {
             pair.pending.is_empty()
-                && !pair.settled.contains(&id)
                 && pair.cancelled.get(&id) != Some(&version)
+                && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
                 && !pair.files.values().any(|op| {
                     catalog.verified(op.mapping.id).is_none()
                         && !matches!(op.outcome, Outcome::Removed(file) if version != file.content)
@@ -476,9 +476,7 @@ impl Journal {
         let Some(pending) = downloads.pending.get(&id) else {
             return Ok(previous.cloned());
         };
-        if pending.len() != 1
-            || previous.is_some_and(|op| !matches!(op.outcome, Outcome::Removed(_)))
-        {
+        if pending.len() != 1 {
             return Ok(None);
         }
         let request = pending.first().ok_or_else(invalid)?;

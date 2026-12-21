@@ -146,13 +146,27 @@ impl Profile {
                     let Some(version) = source.catalog.verified(id) else {
                         continue;
                     };
+                    let allowed = || {
+                        self.journal
+                            .can_download(&key, id, version, &source.catalog)
+                    };
                     let eligible = match previous {
-                        Some(op) => {
-                            matches!(op.outcome, Outcome::Removed(file) if version != file.content)
-                        }
-                        None => self
-                            .journal
-                            .first_download(&key, id, version, &source.catalog),
+                        None => allowed(),
+                        Some(op) => match op.outcome {
+                            Outcome::Removed(file) => version != file.content,
+                            Outcome::Committed(file) | Outcome::Recovered(file) => {
+                                version != file.content
+                                    && item.path == op.local_path()
+                                    && scan.observed.contains(&file.identity)
+                                    && source.catalog.matches_file(
+                                        id,
+                                        op.directory.parent,
+                                        &op.mapping.remote,
+                                    )
+                                    && allowed()
+                            }
+                            _ => false,
+                        },
                     };
                     if !eligible {
                         continue;

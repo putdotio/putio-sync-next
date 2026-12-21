@@ -73,6 +73,124 @@ fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
 }
 
 #[test]
+fn rescan_refreshes_only_unchanged_local_copies() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let path = case.local.join(MOVIE);
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(&path)?, b"new");
+    assert!(case.plan()?.is_empty());
+    drop(owner);
+    let _owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    fs::write(&path, b"mine")?;
+    case.files(&[(2, MOVIE, b"xyz")])?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(fs::read(&path)?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn rescan_refresh_recovers_the_same_replacement() -> io::Result<()> {
+    for phase in ["Intent", "StageWritten", "Backup", "Installed"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.crash(owner, phase, rescan(2))?;
+        let _owner = case.start()?;
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        assert_ne!(request, FIRST);
+        let result = case.call(rescan(2))?;
+        let op = result.operation.unwrap();
+        assert_eq!(op.request, request);
+        let expected = match phase {
+            "Backup" | "Installed" => Outcome::Recovered,
+            _ => Outcome::Committed,
+        };
+        assert_eq!(op.outcome, expected);
+        assert_eq!(
+            fs::read(case.root.join(format!("{request}.previous")))?,
+            b"old"
+        );
+        assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+        assert!(case.plan()?.is_empty());
+        assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    }
+    Ok(())
+}
+
+#[test]
+fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
+    for local_edit in [true, false] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.crash(owner, "BeforeBackup", rescan(2))?;
+        let path = case.local.join(MOVIE);
+        if local_edit {
+            fs::write(&path, b"own")?;
+        } else {
+            case.files(&[(2, MOVIE, b"xyz")])?;
+        }
+        let _owner = case.start()?;
+        let snapshot = case.call(Command::Snapshot)?;
+        let request = snapshot.operation.unwrap().request;
+        assert!(case.call(rescan(2)).is_err());
+        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        assert_eq!(fs::read(&path)?, if local_edit { b"own" } else { b"old" });
+        assert_eq!(
+            fs::read(case.root.join(format!("{request}.stage")))?,
+            b"new"
+        );
+        assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    case.verify(SECOND, 2)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    drop(owner);
+    let _owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    case.files(&[(2, MOVIE, b"xyz")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"xyz");
+    Ok(())
+}
+
+#[test]
+fn rescan_does_not_stale_an_unrelated_verified_request() -> io::Result<()> {
+    let case = Case::new()?;
+    let _owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    case.files(&[(2, MOVIE, b"new"), (4, "other", b"next")])?;
+    case.verify(SECOND, 4)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert_eq!(case.status(commit(SECOND))?, Outcome::Committed);
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    Ok(())
+}
+
+#[test]
 fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> {
     for phase in ["Intent", "StageWritten", "Installed"] {
         let case = Case::new()?;
