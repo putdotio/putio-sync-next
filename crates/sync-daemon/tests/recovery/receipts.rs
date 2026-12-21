@@ -320,6 +320,71 @@ fn replacement_cannot_take_another_files_binding_or_request() -> io::Result<()> 
 }
 
 #[test]
+fn transfer_confirmation_rechecks_ownership_after_readback() -> io::Result<()> {
+    let case = pending(Some(Completion::Transfer(55)))?;
+    let completed = || putio_sdk::Transfer {
+        id: 55,
+        file: Some(putio_sdk::FileId::new(9)),
+        status: putio_sdk::TransferStatus::Completed,
+    };
+    case.files(&[(9, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let readback = |profile: &Profile, source: &Source| {
+        profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+            assert_eq!(id, 55);
+            Ok(completed())
+        })
+    };
+    let mut profile = Profile::open(&case.root)?;
+    let target =
+        readback(&profile, &source)?.expect("transfer should qualify before the competing claim");
+    assert_eq!(target.id.get(), 9);
+    case.files(&[(2, MOVIE, b"old"), (9, "other", b"other")])?;
+    let other = upload_listing(&case, true)?;
+    profile.prepare_local(&other, 2, "films", 9, THIRD, |_| Ok(()))?;
+    let before = profile.runtime()?;
+    profile.confirm_transfer(SECOND, target, completed(), &source)?;
+    assert_eq!(
+        profile.runtime()?,
+        before,
+        "competing claim allowed cleanup"
+    );
+    drop(profile);
+    let mut profile = Profile::open(&case.root)?;
+    assert!(!profile.operation(7, SECOND)?.upload_cleanup_pending());
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    assert!(readback(&profile, &source)?.is_none());
+    assert!(
+        profile
+            .retire_upload_location(7, SECOND, |_| panic!("premature cleanup"))
+            .is_err()
+    );
+    profile.cancel(7, THIRD, || Ok(other), |_| Ok(()))?;
+    case.files(&[(9, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let target = readback(&profile, &source)?.expect("cancel should release the competing claim");
+    profile.confirm_transfer(SECOND, target, completed(), &source)?;
+    drop(profile);
+    let mut profile = Profile::open(&case.root)?;
+    let op = profile.operation(7, SECOND)?;
+    assert!(op.upload_cleanup_pending());
+    assert_eq!(op.mapping.id, 2);
+    assert_eq!(
+        profile.upload_wakeups(7)?,
+        [(SECOND.to_owned(), std::time::UNIX_EPOCH)]
+    );
+    profile.retire_upload_location(7, SECOND, |progress| {
+        assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(9)));
+        Ok(())
+    })?;
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    drop(profile);
+    assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+    case.checkpoint(2, &[(9, MOVIE, MOVIE)])?;
+    Ok(())
+}
+
+#[test]
 fn shared_transfer_receipt_blocks_both_lookups_after_restart() -> io::Result<()> {
     let case = Case::new()?;
     case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;
