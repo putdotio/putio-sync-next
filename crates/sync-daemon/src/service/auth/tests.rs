@@ -23,6 +23,7 @@ const GRANT: &str = r#"{"status":"OK","oauth_token":"synthetic-credential"}"#;
 const USER: &str = r#"{"result":true,"user_id":7,"token_id":42,"token_scope":"default"}"#;
 const OTHER: &str = r#"{"result":true,"user_id":8,"token_id":52,"token_scope":"default"}"#;
 const READBACK: &str = "GET /v2/files/42/download";
+const ORIGINAL: &str = "GET /v2/files/2/download";
 const REDIRECTED: &str = "GET /content/42";
 
 pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<()> {
@@ -31,6 +32,7 @@ pub(super) fn readback(run: impl FnOnce(Https) -> io::Result<()>) -> io::Result<
 
 pub(super) enum ReceiptCase {
     File,
+    Original,
     Transfer,
     LimitedRecheck,
     StopDuringReadback {
@@ -69,11 +71,16 @@ pub(super) fn receipt_server(
     case: ReceiptCase,
     run: impl FnOnce(Https) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut item = file(42, 0, "test", false);
+    let original = matches!(case, ReceiptCase::Original);
+    let mut item = file(if original { 2 } else { 42 }, 0, "test", false);
     item["size"] = json!(9);
     let metadata = || {
         ok(
-            "GET /v2/files/42",
+            if original {
+                "GET /v2/files/2"
+            } else {
+                "GET /v2/files/42"
+            },
             &json!({"status":"OK","file":item}).to_string(),
         )
     };
@@ -85,7 +92,7 @@ pub(super) fn receipt_server(
         )
     };
     let redirect = || Reply {
-        route: READBACK.into(),
+        route: if original { ORIGINAL } else { READBACK }.into(),
         raw: format!(
             "HTTP/1.1 302 Found\r\nLocation: https://{}/content/42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             media::MEDIA
@@ -97,6 +104,27 @@ pub(super) fn receipt_server(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-8/9\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bytes}"
         ),
     };
+    if original {
+        let server = Server::scripted(
+            ["123456780", "123456789", "123456789"]
+                .into_iter()
+                .flat_map(|bytes| {
+                    [
+                        metadata(),
+                        identity(7),
+                        redirect(),
+                        media(bytes),
+                        metadata(),
+                        ok(VALIDATE, USER),
+                    ]
+                }),
+            None,
+            "fixture-token",
+        );
+        let result = run(server.transport.clone());
+        server.done();
+        return result;
+    }
     let listing = || {
         ok(
             ROOT,
@@ -388,7 +416,7 @@ impl Server {
                     }
                     let (key, value) = line.split_once(':').unwrap();
                     if key.eq_ignore_ascii_case("authorization") {
-                        let token = if expected.route == READBACK {
+                        let token = if matches!(expected.route.as_str(), READBACK | ORIGINAL) {
                             "fixture-media"
                         } else {
                             token
@@ -413,7 +441,10 @@ impl Server {
                 );
                 assert_eq!(
                     ranges,
-                    usize::from(matches!(expected.route.as_str(), READBACK | REDIRECTED))
+                    usize::from(matches!(
+                        expected.route.as_str(),
+                        READBACK | ORIGINAL | REDIRECTED
+                    ))
                 );
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
