@@ -68,7 +68,7 @@ fn hosted() -> Result<(), String> {
         "native-vault: skipped logout rejected; first logout and repeat preserved second; both absent after final logout"
     );
     println!(
-        "native-vault: fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed"
+        "native-vault: locked upload locations refused read, overwrite and removal; fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed"
     );
     println!("native-vault: cleanup complete; diagnostics clean");
     Ok(())
@@ -292,12 +292,14 @@ fn profiles() {
             store.expect_item(&profile, true);
             store.expect_denial(open(&profile), Failure::Unavailable);
         }
-        #[cfg(target_os = "macos")]
-        "locked" => store.expect_denial(a, Failure::Locked),
-        #[cfg(target_os = "linux")]
         "locked" => {
+            uploads::locked(&first, &second);
+            #[cfg(target_os = "macos")]
+            store.expect_denial(a, Failure::Locked);
+            #[cfg(target_os = "linux")]
             sign_in(a, SignIn::FailedRestore(Failure::Locked));
         }
+        "unlocked-upload" => uploads::locked(&first, &second),
         "reload" => {
             verify(&a, &ALICE, ONE);
             verify(&b, &BOB, TWO);

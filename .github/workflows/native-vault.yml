@@ -86,5 +86,6 @@ jobs:
             "$test_bin" --ignored --exact service::auth::vault::native::hosted --nocapture \
             | tee "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: fresh daemon test processes restored both profiles via Auth::restore and loopback TLS; changed token identity rejected' "$RUNNER_TEMP/vault-proof.log"
+          grep -Fxq 'native-vault: locked upload locations refused read, overwrite and removal; fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed' "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: cleanup complete; diagnostics clean' "$RUNNER_TEMP/vault-proof.log"
           echo "Native vault passed: $REVISION"
