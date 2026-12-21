@@ -1,4 +1,5 @@
 mod integrity;
+mod profile;
 
 use super::*;
 use putio_sdk::{AccessToken, Request, Transport};
@@ -166,6 +167,21 @@ fn run(
     script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
     exercise: impl AsyncFnOnce(&mut Media, &Account, &mut Stage),
 ) {
+    let root = tempfile::tempdir().unwrap();
+    let mut stage = Stage {
+        file: tempfile::tempfile_in(root.path()).unwrap(),
+        corrupt_prefix_on_write: false,
+    };
+    serve(script, |runtime, media, account| {
+        runtime.block_on(exercise(media, account, &mut stage));
+    });
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+fn serve<T>(
+    script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
+    exercise: impl FnOnce(&tokio::runtime::Runtime, &mut Media, &Account) -> T,
+) -> T {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let CertifiedKey { cert, signing_key } =
@@ -184,11 +200,6 @@ fn run(
             )
             .unwrap(),
     );
-    let root = tempfile::tempdir().unwrap();
-    let mut stage = Stage {
-        file: tempfile::tempfile_in(root.path()).unwrap(),
-        corrupt_prefix_on_write: false,
-    };
     thread::scope(|scope| {
         let listener = &listener;
         scope.spawn(move || {
@@ -204,16 +215,13 @@ fn run(
             assert_eq!(end.peek(&mut [0]).unwrap(), 0, "unexpected request");
         });
         let _wake = Wake(addr);
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
-            .block_on(async {
-                let account = api([]).account().await.unwrap();
-                exercise(&mut media, &account, &mut stage).await;
-            });
-    });
-    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+            .unwrap();
+        let account = runtime.block_on(api([]).account()).unwrap();
+        exercise(&runtime, &mut media, &account)
+    })
 }
 
 fn reply(status: u16, headers: &str, body: impl AsRef<[u8]>) -> Vec<u8> {

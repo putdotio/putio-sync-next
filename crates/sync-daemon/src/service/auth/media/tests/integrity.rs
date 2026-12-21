@@ -144,6 +144,23 @@ fn refuses_changed_version_before_resuming() {
 }
 
 #[test]
+fn refuses_a_version_change_during_complete_stage_recovery() {
+    run([], async |media, account, stage| {
+        let mut changed = metadata(DATA);
+        changed["updated_at"] = json!("fixture-v2");
+        let mut api = api([metadata(DATA), metadata(DATA), changed]);
+        let source = source(DATA, &mut api).await;
+        stage.write_all(DATA).unwrap();
+        let error = media
+            .download(account, &mut api, &source, source.file.size, stage)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        stage.verify(DATA).unwrap();
+    });
+}
+
+#[test]
 fn refuses_missing_checksum_or_wrong_source_before_download() {
     for (field, value) in [
         ("crc32", Value::Null),
