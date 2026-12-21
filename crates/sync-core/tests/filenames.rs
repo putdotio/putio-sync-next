@@ -228,18 +228,39 @@ fn links_and_late_arrivals_are_never_adopted() {
     fs::create_dir(&root).unwrap();
     let outside = scratch.path().join("outside");
     fs::write(&outside, "original").unwrap();
-    symlink(&outside, root.join("link")).unwrap();
+    let link = |path: &Path| {
+        symlink(&outside, path).unwrap_or_else(|error| {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                panic!(
+                    "File links require Windows Developer Mode or a runner with symlink privileges."
+                );
+            }
+            panic!("Cannot create fixture link: {error}");
+        });
+    };
+    let links = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_symlink());
+                entry.file_name().into_string().unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    link(&root.join("link"));
     let input = [(1, "LINK"), (2, "late")];
-    let plan = empty().plan(input, ["link"], 255);
+    let plan = empty().plan(input, links().iter().map(String::as_str), 255);
     assert_eq!(plan.proposed.get(1).unwrap().local, "LINK-1");
     let destination = root.join(&plan.proposed.get(2).unwrap().local);
-    symlink(&outside, &destination).unwrap();
+    link(&destination);
     assert!(destination.is_symlink());
     assert_eq!(
         File::create_new(&destination).unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists
     );
-    let retry = reopen(&plan.proposed).plan(input, ["link", "late"], 255);
+    let retry = reopen(&plan.proposed).plan(input, links().iter().map(String::as_str), 255);
     assert_eq!(retry.blocked[&2], Blocked::Occupied);
     assert_eq!(retry.proposed.get(1), plan.proposed.get(1));
     assert!(destination.is_symlink());
