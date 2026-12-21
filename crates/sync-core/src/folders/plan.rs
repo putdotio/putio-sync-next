@@ -134,7 +134,7 @@ impl Bindings {
         if !catalog.complete.contains(&pair.remote) {
             return Err(incomplete());
         }
-        let inspect = || Root::inspect(&pair.local, profile, Some(&binding.root));
+        let inspect = || binding.inspect(&pair.local, profile);
         settings.poll(catalog, request, inspect, load, removals)
     }
 }

@@ -18,8 +18,12 @@ impl Operation {
         let staged = if matches!(self.change, Change::Create | Change::Replace(_)) {
             let stage = self.stage();
             let inspect = |reason| {
+                let location = self.staging.as_ref().map_or_else(
+                    || "the profile directory".to_owned(),
+                    |staging| format!("{} in the paired folder", staging.name()),
+                );
                 io::Error::other(format!(
-                    "Inspect {stage} in the profile directory: {reason}. Move it to a safe, unused name before retrying operation rollback. Keep {}.",
+                    "Inspect {stage} in {location}: {reason}. Move it to a safe, unused name before retrying operation rollback. Keep {}.",
                     self.backup()
                 ))
             };
@@ -99,6 +103,7 @@ impl Profile {
             ));
         }
         let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        self.check_scratch(op)?;
         if dir.metadata()?.dev() != scratch.metadata()?.dev() {
             return Err(stale());
         }
@@ -128,7 +133,7 @@ impl Profile {
                 ));
             }
         };
-        let scratch = self.journal.scratch(&self.root)?;
+        let scratch = self.scratch(&op)?;
         if matches!(op.outcome, Outcome::Ambiguous(_)) {
             op.undo(&scratch, &self.rollback_root(&op, &scratch)?, file)?;
             op.outcome = Outcome::RollingBack(file);
@@ -141,15 +146,25 @@ impl Profile {
         loop {
             let dir = self.rollback_root(&op, &scratch)?;
             let action = op.undo(&scratch, &dir, file)?;
+            let mut before = |boundary| {
+                observe(boundary)?;
+                if op.staging.is_some() {
+                    self.check_scratch(&op)?;
+                    if op.undo(&scratch, &dir, file)? != action {
+                        return Err(stale());
+                    }
+                }
+                Ok(())
+            };
             match (previous, action) {
                 (_, Undo::Finish) => break,
                 (None, Undo::Retract) => {
-                    observe(Boundary::BeforeRetract)?;
+                    before(Boundary::BeforeRetract)?;
                     move_exclusive(&dir, target, &scratch, &op.stage())?;
                     observe(Boundary::Retracted)?;
                 }
                 (None | Some(Undo::Retract), Undo::Restore) => {
-                    observe(Boundary::BeforeRestore)?;
+                    before(Boundary::BeforeRestore)?;
                     move_exclusive(&scratch, &op.backup(), &dir, target)?;
                     observe(Boundary::Restored)?;
                 }

@@ -7,11 +7,12 @@ pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
-pub(crate) use local::{capture, descendant, directory_key, receipt};
+pub(crate) use local::{Staging, capture, descendant, directory_key, receipt};
 pub use plan::PlanItem;
 pub(crate) use plan::{Poll, Request, Subfolder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,18 @@ pub(crate) struct Bindings(BTreeMap<u64, BTreeMap<String, Binding>>);
 struct Binding {
     root: Root,
     paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging: Option<Staging>,
+}
+
+impl Binding {
+    fn inspect(&self, local: &Path, profile: &Path) -> io::Result<(Root, File)> {
+        let (root, dir) = Root::inspect(local, profile, Some(&self.root))?;
+        if let Some(staging) = &self.staging {
+            staging.open(&dir, &File::open(profile)?)?;
+        }
+        Ok((root, dir))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,13 +109,32 @@ fn overlap(name: &str, other: &str, side: &str) -> io::Error {
 }
 
 impl Bindings {
+    pub(crate) fn staging(
+        &mut self,
+        directory: &crate::filenames::Directory,
+        root: &File,
+        owner: &File,
+    ) -> io::Result<Staging> {
+        let binding = self
+            .0
+            .get_mut(&directory.account)
+            .and_then(|pairs| pairs.get_mut(&directory.pair))
+            .ok_or_else(|| io::Error::other("Verify this folder first."))?;
+        if let Some(saved) = &binding.staging {
+            return Ok(saved.clone());
+        }
+        let staging = Staging::create(root, owner)?;
+        binding.staging = Some(staging.clone());
+        Ok(staging)
+    }
+
     pub(crate) fn recovery_root(
         &self,
         profile: &Path,
         settings: &Settings,
         directory: &crate::filenames::Directory,
         identity: &[u8],
-    ) -> io::Result<std::fs::File> {
+    ) -> io::Result<File> {
         let changed = || io::Error::other("Reconnect the original folder pair before continuing.");
         let pair = settings.pairs.get(&directory.pair).ok_or_else(changed)?;
         let binding = self
@@ -157,7 +189,7 @@ impl Bindings {
                 remote?;
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
-                let (root, _) = Root::inspect(&pair.local, profile, Some(&expected.root))?;
+                let (root, _) = expected.inspect(&pair.local, profile)?;
                 roots.insert(name.clone(), root);
                 Ok(())
             })();
@@ -273,8 +305,11 @@ impl Preview {
                 .find(|(_, spec)| spec.local == pair.local)
                 .map(|(key, _)| saved_pair(key))
                 .transpose()?;
-            let (root, dir) = Root::inspect(&pair.local, profile, existing.map(|b| &b.root))
-                .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+            let (root, dir) = match existing {
+                Some(binding) => binding.inspect(&pair.local, profile),
+                None => Root::inspect(&pair.local, profile, None),
+            }
+            .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
                     let saved = bindings.0.get(other).and_then(|m| m.get(key));
@@ -305,6 +340,7 @@ impl Preview {
                 name.clone(),
                 Binding {
                     paused: old.and_then(|m| m.get(name)).is_some_and(|b| b.paused),
+                    staging: existing.and_then(|b| b.staging.clone()),
                     root: root.clone(),
                 },
             );
