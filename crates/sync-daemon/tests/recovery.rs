@@ -984,6 +984,14 @@ fn remote_receipt_preserves_later_local_changes() -> io::Result<()> {
 }
 
 fn upload_listing(case: &Case, complete: bool) -> io::Result<sync_core::profile::Source> {
+    upload_listing_for(case, complete, 7)
+}
+
+fn upload_listing_for(
+    case: &Case,
+    complete: bool,
+    account: u64,
+) -> io::Result<sync_core::profile::Source> {
     use sync_core::folders::{Catalog, Entry, FileId};
     use sync_core::profile::Source;
     let files = sync_testkit::replica(&case.root)?;
@@ -999,7 +1007,7 @@ fn upload_listing(case: &Case, complete: bool) -> io::Result<sync_core::profile:
         name: name.clone(),
         directory: false,
     }));
-    let mut catalog = Catalog::new(7, entries)?;
+    let mut catalog = Catalog::new(account, entries)?;
     if complete {
         catalog = catalog.with_complete_trees(&[FileId::new(1)])?;
     }

@@ -190,7 +190,6 @@ fn inspection_explains_missing_file_receipts_without_resubmitting() -> io::Resul
 
 #[test]
 fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Result<()> {
-    use sync_core::folders::{Catalog, Entry, FileId};
     let case = pending(None)?;
     case.files(&[(2, MOVIE, b"new")])?;
     let source = upload_listing(&case, true)?;
@@ -211,18 +210,12 @@ fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Resul
     assert_eq!(profile.runtime()?, (before.0 + 1, true));
     assert!(!profile.operation(7, SECOND)?.upload_cleanup_pending());
     profile.stop(false)?;
-    let other = Catalog::new(
-        8,
-        [Entry {
-            id: FileId::new(2),
-            parent: FileId::ROOT,
-            name: MOVIE.into(),
-            directory: false,
-        }],
-    )?
-    .with_complete_trees(&[FileId::ROOT])?;
-    let other = Source::new(other, [(2, b"new".to_vec())].into())?;
-    assert!(profile.confirm_original(SECOND, &other).is_err());
+    let other = upload_listing_for(&case, true, 8)?;
+    let error = profile.confirm_original(SECOND, &other).unwrap_err();
+    assert!(
+        error.to_string().starts_with("Operation changed"),
+        "{error}"
+    );
     assert_eq!(profile.runtime()?, (before.0 + 2, false));
     assert!(profile.upload_wakeups(7)?.is_empty());
     assert!(profile.upload_wakeups(8)?.is_empty());
