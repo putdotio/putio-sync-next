@@ -222,6 +222,16 @@ impl Case {
     }
 
     fn checkpoint(&self, revision: u64, files: &[(u64, &str, &str)]) -> io::Result<()> {
+        self.checkpoint_with_bytes(revision, files, if revision == 1 { b"old" } else { b"new" })
+    }
+
+    fn checkpoint_with_bytes(
+        &self,
+        revision: u64,
+        files: &[(u64, &str, &str)],
+        expected: &[u8],
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
         let db = Connection::open_with_flags(
             self.root.join("runtime.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -294,20 +304,10 @@ impl Case {
                 file["identity"],
                 self.local.join(files[0].2).metadata()?.ino()
             );
-            assert_eq!(file["content"]["size"], 3);
-            let digest = file["content"]["sha256"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| format!("{:02x}", x.as_u64().unwrap()))
-                .collect::<String>();
+            assert_eq!(file["content"]["size"], expected.len());
             assert_eq!(
-                digest,
-                if revision == 1 {
-                    "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4"
-                } else {
-                    "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
-                }
+                file["content"]["sha256"],
+                serde_json::to_value(Sha256::digest(expected).as_slice())?
             );
         }
         Ok(())

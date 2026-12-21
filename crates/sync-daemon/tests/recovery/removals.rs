@@ -245,6 +245,65 @@ fn rescan_waits_for_interrupted_rollback_to_finish() -> io::Result<()> {
 }
 
 #[test]
+fn streamed_refresh_reuses_complete_bytes_after_owner_death() -> io::Result<()> {
+    use sync_testkit::api::{RANGE, VALIDATE};
+    for phase in ["StageWritten", "Backup", "Installed"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        fs::write(case.root.join("range-download"), b"")?;
+        case.crash(owner, phase, rescan(2))?;
+        let target = case.local.join(MOVIE);
+        let request = Profile::open(&case.root)?.latest(7)?.unwrap().id;
+        assert_ne!(request, FIRST);
+        let stage = case.root.join(format!("{request}.stage"));
+        let backup = case.root.join(format!("{request}.previous"));
+        let payload = if phase == "Installed" {
+            &target
+        } else {
+            &stage
+        };
+        let inode = payload.metadata()?.ino();
+        assert_eq!(fs::read(payload)?, bytes);
+        if phase == "StageWritten" {
+            assert_eq!(fs::read(&target)?, b"old");
+            assert!(!backup.try_exists()?);
+        } else {
+            assert_eq!(fs::read(&backup)?, b"old");
+        }
+        let owner = case.start()?;
+        let result = case.call(rescan(2))?;
+        let op = result.operation.unwrap();
+        assert_eq!(op.request, request);
+        assert_eq!(
+            op.outcome,
+            if phase == "StageWritten" {
+                Outcome::Committed
+            } else {
+                Outcome::Recovered
+            }
+        );
+        drop(owner);
+        let owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+        assert_eq!(fs::read(&backup)?, b"old");
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&target)?, bytes);
+        assert!(!stage.try_exists()?);
+        assert!(case.plan()?.is_empty());
+        drop(owner);
+        case.checkpoint_with_bytes(2, &[(2, MOVIE, MOVIE)], &bytes)?;
+        let record = case._fixture.finish()?;
+        assert_eq!(record.requests, [VALIDATE, RANGE, VALIDATE, VALIDATE]);
+        assert_eq!(record.range_starts, [0]);
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn rescan_refresh_recovers_the_same_replacement() -> io::Result<()> {
     for phase in ["Intent", "StageWritten", "Backup", "Installed"] {
         let case = Case::new()?;
