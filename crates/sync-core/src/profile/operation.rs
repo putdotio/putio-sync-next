@@ -832,10 +832,16 @@ impl Profile {
             };
             return Ok((op, warning));
         }
-        if matches!(op.outcome, Outcome::Ambiguous(_))
-            && let Some(progress) = &op.upload
-        {
+        if matches!(op.outcome, Outcome::Ambiguous(_)) && op.remote_update() {
             use upload::{Completion, Phase};
+            let Some(progress) = &op.upload else {
+                return Ok((
+                    op,
+                    Some(
+                        "Sync cannot confirm the upload session. Check the destination folder. Do not resubmit the upload.",
+                    ),
+                ));
+            };
             let warning = match progress.phase() {
                 Phase::Review => Some(
                     "Sync could not verify the upload session. Check the remote file before taking further action. Do not resubmit the upload.",

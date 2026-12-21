@@ -227,6 +227,13 @@ fn interrupted_creation(reply: Reply) -> io::Result<()> {
         let mut profile = Profile::open(root)?;
         assert!(matches!(slot.load(), Err(Failure::Missing)));
         assert_eq!(attempt(&mut profile)?, RemoteDecision::Inspect);
+        let (op, warning) = profile.inspect_operation(7, REQUEST)?;
+        assert!(matches!(op.outcome, Outcome::Ambiguous(_)));
+        let warning = warning.expect("missing session guidance");
+        assert!(warning.contains("cannot confirm the upload session"));
+        assert!(warning.contains("Do not resubmit"));
+        assert!(!warning.contains("https:"));
+        assert!(profile.upload_wakeups(7)?.is_empty());
         let error = profile
             .resume_upload(
                 &listing(2, b"old")?,
