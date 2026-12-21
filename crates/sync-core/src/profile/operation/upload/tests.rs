@@ -147,6 +147,7 @@ fn unrelated_head_errors_leave_the_attempt_resumable() -> io::Result<()> {
         sdk_error(ErrorKind::Api, 404, ApiCode::FileLost),
         sdk_error(ErrorKind::Api, 503, ApiCode::UploadMissing),
         sdk_error(ErrorKind::Transport, 410, ApiCode::UploadMissing),
+        io::Error::other(sdk_error(ErrorKind::Api, 404, ApiCode::FileLost)),
     ] {
         let kind = error.kind();
         let result = journal
@@ -155,6 +156,34 @@ fn unrelated_head_errors_leave_the_attempt_resumable() -> io::Result<()> {
         assert!(matches!(result, Err(e) if e.kind() == kind));
     }
     assert!(journal.head(0)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn wrapped_missing_sessions_stop_before_another_probe() -> io::Result<()> {
+    for status in [404, 410] {
+        let missing =
+            || io::Error::other(sdk_error(ErrorKind::Api, status, ApiCode::UploadMissing));
+        for on_patch in [false, true] {
+            let mut journal = Journal::bind()?;
+            let patch = journal.head(0)?.unwrap();
+            if on_patch {
+                journal.save(patch.send(current(), |_| Err(missing()))?)?;
+            } else {
+                let retry = journal.load()?.resume(
+                    current(),
+                    2,
+                    || Err(missing()),
+                    |review| journal.save(review),
+                )?;
+                assert!(retry.is_none());
+            }
+            let saved = journal.load()?;
+            assert_eq!(saved.phase(), Phase::Review);
+            assert_eq!(saved.bounds(), (0, 2));
+            assert!(journal.head(0).is_err());
+        }
+    }
     Ok(())
 }
 

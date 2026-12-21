@@ -55,10 +55,20 @@ fn invalid() -> io::Error {
     )
 }
 
+fn sdk_error(mut error: &io::Error) -> Option<&putio_sdk::Error> {
+    loop {
+        let inner = error.get_ref()?;
+        if let Some(reply) = inner.downcast_ref::<putio_sdk::Error>() {
+            return Some(reply);
+        }
+        error = inner.downcast_ref::<io::Error>()?;
+    }
+}
+
 fn session_reply<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(reply) => Ok(Some(reply)),
-        Err(error) => match error.get_ref().and_then(|e| e.downcast_ref()) {
+        Err(error) => match sdk_error(&error) {
             Some(putio_sdk::Error {
                 kind: ErrorKind::Api,
                 code: Some(ApiCode::UploadMissing),
@@ -239,8 +249,8 @@ impl Profile {
         Ok(decision)
     }
 
-    /// Probe one bound session and send at most one verified chunk. Wrap SDK errors
-    /// directly with `io::Error::other` so a missing session stops for review
+    /// Probe one bound session and send at most one verified chunk. Preserve the
+    /// typed SDK error inside `io::Error` so a missing session stops for review
     /// without acknowledging any bytes. A lost reply requires another probe.
     pub fn resume_upload(
         &mut self,
