@@ -77,8 +77,41 @@ enum ReadFailure {
     Busy,
 }
 
+#[derive(Debug)]
+struct StreamFailure(io::Error);
+
+impl std::fmt::Display for StreamFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Download interrupted: {}", self.0.kind())
+    }
+}
+
+impl std::error::Error for StreamFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl Retry {
     const LIMIT: u8 = 3;
+
+    /// Mark a transient media read failure. Never mark local writes, quota waits or integrity errors.
+    pub fn stream_error(error: io::Error) -> io::Error {
+        use io::ErrorKind;
+        let kind = match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionRefused => ErrorKind::ConnectionAborted,
+            _ => return error,
+        };
+        io::Error::new(kind, StreamFailure(error))
+    }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {
         (self.attempts < Self::LIMIT).then_some(self.after)
@@ -1141,8 +1174,17 @@ impl Profile {
         let phase = match op.outcome {
             Outcome::Intent | Outcome::Allocated(_) => {
                 op.original(&poll)?;
-                if !matches!(op.change, Change::Rename { .. }) {
-                    self.write_stage(&mut op, &scratch, &source, write, &mut observe)?;
+                if !matches!(op.change, Change::Rename { .. })
+                    && let Err(error) =
+                        self.write_stage(&mut op, &scratch, &source, write, &mut observe)
+                {
+                    if error
+                        .get_ref()
+                        .is_some_and(|inner| inner.is::<StreamFailure>())
+                    {
+                        return self.defer_read(&mut op, now, error, &mut observe);
+                    }
+                    return Err(error);
                 }
                 op.outcome = Outcome::Staged(op.staged(&scratch, &poll)?);
                 Boundary::Staged
@@ -1247,6 +1289,21 @@ impl Profile {
         Ok(op)
     }
 
+    fn defer_read<T>(
+        &self,
+        op: &mut Operation,
+        now: SystemTime,
+        error: io::Error,
+        observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<T> {
+        let kind = error.kind();
+        let retry = Retry::next(op.retry, now, error)?;
+        op.retry = Some(retry);
+        self.journal.save(op, |_| Ok(()))?;
+        observe(Boundary::Deferred)?;
+        Err(io::Error::new(kind, retry.message()))
+    }
+
     fn inspect_local(
         &self,
         op: &mut Operation,
@@ -1260,14 +1317,7 @@ impl Profile {
         }
         let source = match read() {
             Ok(source) => source,
-            Err(error) => {
-                let kind = error.kind();
-                let retry = Retry::next(op.retry, now, error)?;
-                op.retry = Some(retry);
-                self.journal.save(op, |_| Ok(()))?;
-                observe(Boundary::Deferred)?;
-                return Err(io::Error::new(kind, retry.message()));
-            }
+            Err(error) => return self.defer_read(op, now, error, observe),
         };
         if source.catalog.account() != op.directory.account
             || source.catalog.verified(op.mapping.id) != Some(op.content)
