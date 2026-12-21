@@ -14,6 +14,17 @@ pub(in crate::service) struct Owner {
     deferred: Option<putio_sdk::AccessToken>,
 }
 
+pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
+    if let Err(error) = ready {
+        let message = error.to_string();
+        let warning = snapshot.warning.get_or_insert_with(|| message.clone());
+        if !warning.contains(&message) {
+            warning.push('\n');
+            warning.push_str(&message);
+        }
+    }
+}
+
 enum Listing {
     Unverified,
     Verified(Catalog),
@@ -42,7 +53,7 @@ impl Owner {
         };
         #[cfg(feature = "fixture")]
         if self.auth.is_none() {
-            let listener = wakeups.listener;
+            let inbox = wakeups.inbox;
             return wakeups.next(
                 profile,
                 catalog.account(),
@@ -54,8 +65,9 @@ impl Owner {
                         op,
                         crate::service::UploadIo {
                             runtime,
-                            listener,
+                            inbox,
                             catalog,
+                            session: None,
                         },
                     )
                 },
@@ -74,7 +86,7 @@ impl Owner {
         root: &Path,
         mut command: Command,
         runtime: &tokio::runtime::Runtime,
-        listener: &tokio::net::UnixListener,
+        inbox: &crate::service::Inbox,
     ) -> io::Result<Command> {
         use crate::service::{UploadIo, folders, recovery::upload};
         use sync_client::Step;
@@ -94,8 +106,9 @@ impl Owner {
             {
                 let io = UploadIo {
                     runtime,
-                    listener: Some(listener),
+                    inbox: Some(inbox),
                     catalog,
+                    session: None,
                 };
                 upload::resume(
                     profile,
@@ -377,16 +390,8 @@ impl Owner {
                 None => reason.clone(),
             });
         }
-        if status
-            && let Some(auth) = &self.auth
-            && let Err(error) = auth.ready()
-        {
-            let message = error.to_string();
-            let warning = snapshot.warning.get_or_insert_with(|| message.clone());
-            if !warning.contains(&message) {
-                warning.push('\n');
-                warning.push_str(&message);
-            }
+        if status && let Some(auth) = &self.auth {
+            warn_if_limited(&mut snapshot, auth.ready());
         }
         snapshot.link = link;
         snapshot.account = self.account();

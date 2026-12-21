@@ -1,6 +1,6 @@
 use super::vault::{Failure, upload::Location};
 use super::{Client, Https};
-use crate::service::UploadIo;
+use crate::service::{Inbox, UploadIo};
 use putio_sdk::{Append, Transport, Upload, UploadState};
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -14,13 +14,13 @@ use tokio::runtime::Runtime;
 #[derive(Default)]
 pub(in crate::service) struct Wakeups<'a> {
     blocked: HashMap<String, (SystemTime, Instant)>,
-    pub(super) listener: Option<&'a tokio::net::UnixListener>,
+    pub(super) inbox: Option<&'a Inbox>,
 }
 
 impl<'a> Wakeups<'a> {
-    pub(in crate::service) fn new(listener: &'a tokio::net::UnixListener) -> Self {
+    pub(in crate::service) fn new(inbox: &'a Inbox) -> Self {
         Self {
-            listener: Some(listener),
+            inbox: Some(inbox),
             ..Default::default()
         }
     }
@@ -38,7 +38,7 @@ impl<'a> Wakeups<'a> {
             return Ok(None);
         }
         let clock = || auth.transport.now();
-        let listener = self.listener;
+        let inbox = self.inbox;
         self.next(
             profile,
             account,
@@ -53,8 +53,12 @@ impl<'a> Wakeups<'a> {
                     &mut auth.client,
                     UploadIo {
                         runtime,
-                        listener,
+                        inbox,
                         catalog,
+                        session: Some(&|snapshot| {
+                            snapshot.account = Some(account);
+                            super::dispatch::warn_if_limited(snapshot, auth.transport.ready(None));
+                        }),
                     },
                     clock,
                     location.borrow(),
@@ -155,7 +159,7 @@ impl UploadIo<'_> {
             chunk,
             |control, session| {
                 let state = self
-                    .wait(control, client.borrow_mut().upload_offset(session))
+                    .wait(request, control, client.borrow_mut().upload_offset(session))
                     .map_err(io::Error::other)?;
                 Ok(match state {
                     UploadState::ResumeAt(offset) => offset,
@@ -164,7 +168,11 @@ impl UploadIo<'_> {
             },
             |control, session, offset, bytes| {
                 let reply = self
-                    .wait(control, client.borrow_mut().append(session, offset, bytes))
+                    .wait(
+                        request,
+                        control,
+                        client.borrow_mut().append(session, offset, bytes),
+                    )
                     .map_err(io::Error::other)?;
                 let (offset, receipt) = match reply {
                     Append::Continue(offset) => (offset, None),

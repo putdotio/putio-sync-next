@@ -1,7 +1,37 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use sync_core::profile::upload::Completion;
+
+fn send(case: &Case, command: Command) -> io::Result<UnixStream> {
+    send_with_reply(case, command, true)
+}
+
+fn send_with_reply(case: &Case, command: Command, read_reply: bool) -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    if !read_reply {
+        stream.shutdown(std::net::Shutdown::Read)?;
+    }
+    writeln!(stream, "{}", serde_json::to_string(&(6, command))?)?;
+    Ok(stream)
+}
+
+fn pending(mut stream: &UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    assert_eq!(
+        stream.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    stream.set_nonblocking(false)
+}
+
+fn reply(stream: UnixStream) -> io::Result<Snapshot> {
+    let (version, result): (u16, sync_client::Reply) = serde_json::from_reader(stream)?;
+    assert_eq!(version, 6);
+    result.map_err(io::Error::other)
+}
 
 fn receive(server: &TcpListener, route: &str, body: &[u8]) -> io::Result<TcpStream> {
     let mut stream = None;
@@ -135,7 +165,7 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
                 receive(&server, APPEND, &data[..data.len().min(4)])?
             }
         };
-        assert!(case.call(op(THIRD, Step::Cancel)).is_err());
+        let inactive = send(&case, op(THIRD, Step::Cancel))?;
         assert!(
             case.call(Command::Operation {
                 account: 8,
@@ -152,6 +182,7 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
                 .is_some()
         );
         interrupt_request(&case, &socket, stop)?;
+        pending(&inactive)?;
         assert!(!retry.is_finished());
         match held {
             Held::Head => answer(socket, 200, 3, "Upload-Offset: 0\r\n")?,
@@ -160,6 +191,12 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
             Held::Lost => drop(socket),
         }
         let result = retry.join().unwrap();
+        assert!(
+            reply(inactive)
+                .unwrap_err()
+                .to_string()
+                .contains("Unknown operation")
+        );
         match held {
             Held::Final => assert_eq!(result?.operation.unwrap().outcome, Outcome::Ambiguous),
             Held::Partial if stop => assert!(result?.stopped),
@@ -188,19 +225,125 @@ fn stop_while_request_is_held() -> io::Result<()> {
 }
 
 #[test]
+fn deferred_commands_keep_order_across_head_and_patch() -> io::Result<()> {
+    let (case, _owner, server) = begin(b"new")?;
+    let logout = case.call(Command::Logout).unwrap_err().to_string();
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    let before = send(&case, Command::Snapshot)?;
+    let edit = send(
+        &case,
+        Command::SetLimit {
+            revision: 2,
+            kib: 512,
+        },
+    )?;
+    let sign_out = send(&case, Command::Logout)?;
+    case.call(op(SECOND, Step::Inspect))?;
+    for stream in [&before, &edit, &sign_out] {
+        pending(stream)?;
+    }
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    let patch = receive(&server, APPEND, b"new")?;
+    let folders = send(&case, Command::Folders)?;
+    let after = send(&case, Command::Snapshot)?;
+    let competing = send(&case, op(SECOND, Step::Retry))?;
+    let _lost = send_with_reply(&case, op(SECOND, Step::Cancel), false)?;
+    assert!(
+        case.call(op(SECOND, Step::Inspect))?
+            .warning
+            .unwrap()
+            .contains("retries cancelled")
+    );
+    interrupt_request(&case, &patch, false)?;
+    for stream in [&before, &edit, &sign_out, &folders, &after] {
+        pending(stream)?;
+    }
+    answer(patch, 204, 3, "Upload-Offset: 3\r\nPutio-File-Id: 42\r\n")?;
+    assert!(reply(retry)?.operation.unwrap().retry.is_none());
+    let before = reply(before)?;
+    assert_eq!((before.revision, before.download_limit_kib), (2, 100));
+    assert!(before.operation.unwrap().retry.is_none());
+    assert_eq!(reply(edit)?.revision, 3);
+    assert_eq!(reply(sign_out).unwrap_err().to_string(), logout);
+    let listing = reply(folders)?;
+    assert_eq!(listing.download_limit_kib, 512);
+    assert!(!listing.folders.unwrap().choices.is_empty());
+    assert_eq!(reply(after)?, case.call(Command::Snapshot)?);
+    assert!(reply(competing).unwrap_err().to_string().contains("Cancel"));
+    claim(
+        &case,
+        SECOND,
+        Phase::Confirmed(Completion::File(42)),
+        (3, 3),
+    )
+}
+
+#[test]
+fn stop_supersedes_earlier_start_and_preserves_configuration_warnings() -> io::Result<()> {
+    let (case, _owner, server) = begin(b"new")?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    fs::write(case.root.join("config.toml"), "download_limit_kib = 0\n")?;
+    let start = send(&case, Command::Start)?;
+    let status = send(&case, Command::Snapshot)?;
+    let _lost = send_with_reply(&case, Command::Stop, false)?;
+    assert!(case.call(op(SECOND, Step::Inspect))?.stopped);
+    let stopped = case.call(Command::Stop)?;
+    assert!(stopped.stopped);
+    assert!(stopped.warning.unwrap().contains("Config changed"));
+    pending(&status)?;
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    assert!(reply(retry).is_err());
+    assert!(reply(start).unwrap_err().to_string().contains("Stop"));
+    let status = reply(status)?;
+    assert!(status.stopped);
+    assert_eq!(status, case.call(Command::Snapshot)?);
+    assert!(status.warning.unwrap().contains("download_limit_kib"));
+    assert!(!case.call(Command::Start)?.stopped);
+    Ok(())
+}
+
+fn automatic_head(case: &Case, server: &TcpListener) -> io::Result<TcpStream> {
+    case.hold("UploadTimer")?;
+    let retry = send(case, op(SECOND, Step::Retry))?;
+    drop(receive(server, OFFSET, &[])?);
+    assert!(reply(retry).is_err());
+    case.paused("UploadTimer")?;
+    set_clock(case, 102000)?;
+    case.release()?;
+    case.call(Command::Snapshot)?;
+    receive(server, OFFSET, &[])
+}
+
+#[test]
+fn full_queue_still_accepts_controls_and_drains_after_automatic_retry() -> io::Result<()> {
+    let (case, _owner, server) = begin(b"new")?;
+    let head = automatic_head(&case, &server)?;
+    let mut waiting = Vec::new();
+    for _ in 0..16 {
+        waiting.push(send(&case, Command::Snapshot)?);
+    }
+    let overflow = send(&case, Command::Folders)?;
+    assert!(reply(overflow).unwrap_err().to_string().contains("queue"));
+    interrupt_request(&case, &head, true)?;
+    for stream in &waiting {
+        pending(stream)?;
+    }
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    for stream in waiting {
+        assert!(reply(stream)?.stopped);
+    }
+    assert!(case.call(Command::Snapshot)?.stopped);
+    Ok(())
+}
+
+#[test]
 fn automatic_patch_preserves_control_before_owner_death() -> io::Result<()> {
     for stop in [false, true] {
         let (case, owner, server) = begin(b"new")?;
-        thread::scope(|scope| -> io::Result<()> {
-            let retry = scope.spawn(|| case.call(op(SECOND, Step::Retry)));
-            drop(receive(&server, OFFSET, &[])?);
-            assert!(retry.join().unwrap().is_err());
-            Ok(())
-        })?;
-        set_clock(&case, 102000)?;
-        case.call(Command::Snapshot)?;
         answer(
-            receive(&server, OFFSET, &[])?,
+            automatic_head(&case, &server)?,
             200,
             3,
             "Upload-Offset: 0\r\n",
