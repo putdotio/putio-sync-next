@@ -143,6 +143,9 @@ fn serve(
                     return Ok(snapshot.clone());
                 }
             }
+            let command = owner
+                .prepare_upload(&mut profile, command, &runtime)
+                .map_err(|error| error.to_string())?;
             #[cfg(feature = "fixture")]
             let command = owner
                 .manual_upload(&mut profile, root, command, &runtime, &inbox)

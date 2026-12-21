@@ -131,8 +131,8 @@ enum Download {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum RemoteDecision {
-    SubmitOnce(Receipt),
+pub enum RemoteDecision<T = Receipt> {
+    SubmitOnce(T),
     Inspect,
     Recovered,
 }
@@ -623,13 +623,28 @@ impl Profile {
         remote: u64,
         request: &str,
     ) -> io::Result<RemoteDecision> {
+        self.reserve_remote(source, revision, pair, remote, request, Ok)
+    }
+
+    fn reserve_remote<T>(
+        &mut self,
+        source: &Source,
+        revision: u64,
+        pair: &str,
+        remote: u64,
+        request: &str,
+        prepare: impl FnOnce(Receipt) -> io::Result<T>,
+    ) -> io::Result<RemoteDecision<T>> {
         self.running()?;
         if self
             .deadlines()
             .api()?
             .is_some_and(|at| at > SystemTime::now())
         {
-            return Err(io::Error::other("Rate limited. Wait before trying again."));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rate limited. Wait before trying again.",
+            ));
         }
         if revision != self.revision {
             return Err(stale());
@@ -714,8 +729,14 @@ impl Profile {
             upload: None,
             retry: None,
         };
+        let prepared = prepare(file)?;
+        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        if receipt(&dir, &op.mapping.local)? != Some(file) {
+            return Err(stale());
+        }
         self.journal.insert(&op)?;
-        Ok(RemoteDecision::SubmitOnce(file))
+        Ok(RemoteDecision::SubmitOnce(prepared))
     }
 
     pub fn prepare_local(

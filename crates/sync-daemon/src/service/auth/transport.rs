@@ -109,9 +109,12 @@ impl Https {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_err(io::Error::other)?;
             let seconds = deadline.as_secs() + u64::from(deadline.subsec_nanos() != 0);
-            return Err(io::Error::other(format!(
-                "Rate limited. This profile must wait until Unix time {seconds}. If that looks wrong, check the system clock and confirm the reset with support."
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "Rate limited. This profile must wait until Unix time {seconds}. If that looks wrong, check the system clock and confirm the reset with support."
+                ),
+            ));
         }
         Ok(())
     }

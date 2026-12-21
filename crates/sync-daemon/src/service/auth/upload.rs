@@ -11,6 +11,69 @@ use sync_core::profile::upload::{Acknowledgment, Completion, MAX_CHUNK, Worker};
 use sync_core::profile::{Operation, Outcome, Profile, Source};
 use tokio::runtime::Runtime;
 
+impl super::Auth {
+    pub(super) fn allows_upload(&self, account: u64) -> bool {
+        self.account() == Some(account) && self.transport.uploads_allowed()
+    }
+
+    pub(super) fn begin_upload<L: Borrow<Location>>(
+        &mut self,
+        profile: &mut Profile,
+        catalog: &sync_core::folders::Catalog,
+        command: &sync_client::Command,
+        runtime: &tokio::runtime::Handle,
+        open: impl FnOnce(&std::path::Path, u64, &str, u64) -> io::Result<L>,
+    ) -> io::Result<sync_core::profile::RemoteDecision> {
+        let sync_client::Command::PrepareLocal {
+            account,
+            revision,
+            name,
+            remote,
+            request,
+        } = command
+        else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if *account != catalog.account() || !self.allows_upload(*account) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.ready()?;
+        let root = profile.upload_location_root().to_owned();
+        let source = Source::new(catalog.clone(), Default::default())?;
+        profile.begin_upload_with(&source, *revision, name, *remote, request, |length| {
+            let slot = open(&root, *account, request, length)?;
+            match slot.borrow().load() {
+                Err(Failure::Missing) => (),
+                Err(error) => return Err(storage(error)),
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "An upload location is already saved. Inspect the upload.",
+                    ));
+                }
+            }
+            Ok(move |target: sync_core::profile::upload::Creation<'_>| {
+                let session = runtime
+                    .block_on(
+                        self.client
+                            .create_upload(target.name, target.parent, target.length),
+                    )
+                    .map_err(io::Error::other)?;
+                slot.borrow().save(&session).map_err(storage)?;
+                Ok(session)
+            })
+        })
+    }
+}
+
+pub(super) fn open_location(
+    root: &std::path::Path,
+    account: u64,
+    request: &str,
+    length: u64,
+) -> io::Result<Location> {
+    Location::open(root, account, request, length).map_err(storage)
+}
+
 #[derive(Default)]
 pub(in crate::service) struct Wakeups<'a> {
     blocked: HashMap<String, (SystemTime, Instant)>,
@@ -34,7 +97,7 @@ impl<'a> Wakeups<'a> {
         open: impl FnOnce(&Profile, &Operation) -> io::Result<L>,
     ) -> io::Result<Option<Duration>> {
         let account = catalog.account();
-        if auth.account() != Some(account) || !auth.transport.uploads_allowed() {
+        if !auth.allows_upload(account) {
             return Ok(None);
         }
         let clock = || auth.transport.now();
@@ -190,11 +253,10 @@ pub(super) fn native(profile: &Profile, op: &Operation) -> io::Result<Location> 
     let Outcome::Ambiguous(file) = op.outcome else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    Location::open(
+    open_location(
         profile.upload_location_root(),
         op.directory.account,
         &op.id,
         file.content.size,
     )
-    .map_err(storage)
 }
