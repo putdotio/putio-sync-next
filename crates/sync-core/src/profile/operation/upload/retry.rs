@@ -84,7 +84,7 @@ impl Schedule {
     fn cancelled(self) -> Self {
         match self {
             Self::Waiting { after, .. } => Self::Cancelled { after: Some(after) },
-            Self::Ready | Self::Exhausted => Self::Cancelled { after: None },
+            Self::Ready => Self::Cancelled { after: None },
             other => other,
         }
     }
@@ -187,9 +187,7 @@ impl Operation {
 
 impl Progress {
     pub(in crate::profile::operation) fn cancel_retries(&mut self) {
-        if self.0.schedule != Schedule::Exhausted {
-            self.0.schedule = self.0.schedule.cancelled();
-        }
+        self.0.schedule = self.0.schedule.cancelled();
     }
 }
 
@@ -228,7 +226,7 @@ impl InFlight<'_> {
             .as_mut()
             .filter(|p| p.phase() == Phase::Bound)
             .ok_or_else(invalid)?;
-        progress.0.schedule = progress.0.schedule.cancelled();
+        progress.cancel_retries();
         self.profile.journal.save(&op, |_| Ok(()))?;
         self.cancelled.set(true);
         Ok(())
