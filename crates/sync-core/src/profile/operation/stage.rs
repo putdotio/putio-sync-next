@@ -4,6 +4,36 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub(super) type Stream<'a> = dyn FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()> + 'a;
 
+#[derive(Debug)]
+struct WriteAndSync {
+    write: io::Error,
+    sync: io::Error,
+}
+
+impl std::fmt::Display for WriteAndSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Download failed ({}). Could not sync the partial file ({}). Recheck it before resuming.",
+            self.write.kind(),
+            self.sync.kind()
+        )
+    }
+}
+
+impl std::error::Error for WriteAndSync {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.write)
+    }
+}
+
+pub(super) fn failed_write(write: io::Error, sync: io::Result<()>) -> io::Error {
+    match sync {
+        Ok(()) => write,
+        Err(sync) => io::Error::new(write.kind(), WriteAndSync { write, sync }),
+    }
+}
+
 pub struct Stage<'a> {
     file: &'a mut File,
     remaining: u64,
@@ -40,4 +70,23 @@ impl Write for Stage<'_> {
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
+}
+
+#[test]
+fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
+    let full = || io::Error::from(rustix::io::Errno::NOSPC);
+    assert_eq!(
+        failed_write(full(), Ok(())).raw_os_error(),
+        full().raw_os_error()
+    );
+    let sync = io::Error::new(io::ErrorKind::PermissionDenied, "private path");
+    let error = failed_write(full(), Err(sync));
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    let cause = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<io::Error>()
+        .unwrap();
+    assert_eq!(cause.raw_os_error(), full().raw_os_error());
+    assert!(error.to_string().contains("Could not sync"));
+    assert!(!error.to_string().contains("private path"));
 }

@@ -1132,8 +1132,7 @@ impl Profile {
             self.journal.check_space(op, scratch, size)?;
             let mut stream = Stage::new(&mut stage, op.content.size - size);
             if let Err(error) = write(op, size, &mut stream) {
-                stage.sync_all()?;
-                return Err(error);
+                return Err(stage::failed_write(error, stage.sync_all()));
             }
         } else {
             let suffix = op.suffix(prefix, source)?;
