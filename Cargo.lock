@@ -2666,8 +2666,10 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "sync-core",
  "sync-testkit",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
