@@ -104,23 +104,26 @@ fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> 
     }
 }
 
+fn prepare_upload() -> sync_client::Command {
+    sync_client::Command::PrepareLocal {
+        account: 7,
+        revision: 2,
+        name: "files".into(),
+        remote: 2,
+        request: REQUEST.into(),
+    }
+}
+
 fn begin(
     profile: &mut Profile,
     source: &Source,
     auth: &mut Auth,
     slot: &Location,
 ) -> io::Result<RemoteDecision> {
-    let command = sync_client::Command::PrepareLocal {
-        account: 7,
-        revision: 2,
-        name: "files".into(),
-        remote: 2,
-        request: REQUEST.into(),
-    };
     auth.begin_upload(
         profile,
         &source.catalog,
-        &command,
+        &prepare_upload(),
         &Handle::current(),
         |_, account, request, _| {
             assert_eq!((account, request), (7, REQUEST));
@@ -248,6 +251,89 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
 }
 
 #[test]
+fn edit_while_opening_private_storage_blocks_creation() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, local) = seed(scratch.path())?;
+    let stored = journey(&root, [], move |root, server| {
+        let mut profile = Profile::open(root)?;
+        let before = profile.runtime()?;
+        let mut auth = authenticated(server.transport());
+        let error = auth
+            .begin_upload(
+                &mut profile,
+                &listing(2, b"old")?.catalog,
+                &prepare_upload(),
+                &Handle::current(),
+                |path, account, request, length| {
+                    fs::write(local.join(NAME), b"new bytes")?;
+                    Ok(Location::mock(path, account, request, length))
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Operation changed"), "{error}");
+        assert_eq!(profile.runtime()?, before);
+        assert!(profile.operation(7, REQUEST).is_err());
+        Ok(())
+    });
+    assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
+fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [("POST", Reply::Headers(CREATED))],
+        |root, server| {
+            let mut profile = Profile::open(root)?;
+            let before = profile.runtime()?;
+            let source = listing(2, b"old")?;
+            let mut auth = authenticated(server.transport());
+            let error = auth
+                .begin_upload(
+                    &mut profile,
+                    &source.catalog,
+                    &prepare_upload(),
+                    &Handle::current(),
+                    |path, account, request, length| -> io::Result<Location> {
+                        assert_eq!(path, root);
+                        assert_eq!((account, request, length), (7, REQUEST, 9));
+                        Err(storage(Failure::Locked))
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("Unlock secure storage"));
+            assert_eq!(profile.runtime()?, before);
+            assert!(profile.operation(7, REQUEST).is_err());
+            drop(profile);
+            let mut profile = Profile::open(root)?;
+            let slot = Location::mock(root, 7, REQUEST, 9);
+            assert_eq!(
+                begin(&mut profile, &source, &mut auth, &slot)?,
+                RemoteDecision::Inspect
+            );
+            assert!(slot.load().unwrap().location() == LOCATION);
+            assert_eq!(
+                auth.begin_upload(
+                    &mut profile,
+                    &source.catalog,
+                    &prepare_upload(),
+                    &Handle::current(),
+                    |_, _, _, _| -> io::Result<Location> { panic!("reopened a bound slot") },
+                )?,
+                RemoteDecision::Inspect
+            );
+            drop(profile);
+            check_pending(root, Phase::Bound, (0, 0))
+        },
+    );
+    assert!(stored.is_empty());
+    check_private(&root)
+}
+
+#[test]
 fn occupied_private_slot_prevents_creation() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
@@ -255,20 +341,17 @@ fn occupied_private_slot_prevents_creation() -> io::Result<()> {
         let slot = Location::mock(root, 7, REQUEST, 9);
         slot.save(&Upload::restore(LOCATION, 9).unwrap()).unwrap();
         let mut profile = Profile::open(root)?;
+        let before = profile.runtime()?;
         let mut auth = authenticated(server.transport());
         let result = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot);
         assert!(result.unwrap_err().to_string().contains("already saved"));
-        let pending = profile.runtime()?;
-        let (operation, warning) = profile.inspect_operation(7, REQUEST)?;
-        assert!(matches!(operation.outcome, Outcome::Ambiguous(_)));
-        assert!(warning.unwrap().contains("Do not resubmit"));
+        assert_eq!(profile.runtime()?, before);
+        assert!(profile.operation(7, REQUEST).is_err());
         drop(profile);
         let mut profile = Profile::open(root)?;
-        assert_eq!(
-            begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot)?,
-            RemoteDecision::Inspect
-        );
-        assert_eq!(profile.runtime()?, pending);
+        let error = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot).unwrap_err();
+        assert!(error.to_string().contains("already saved"));
+        assert_eq!(profile.runtime()?, before);
         assert!(slot.load().unwrap().location() == LOCATION);
         assert!(profile.upload_wakeups(7)?.is_empty());
         check_private(root)

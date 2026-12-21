@@ -299,26 +299,50 @@ impl Profile {
         request: &str,
         create_and_store: impl FnOnce(Creation<'_>) -> io::Result<Upload>,
     ) -> io::Result<RemoteDecision> {
-        let decision = self.remote_update(source, revision, pair, remote, request)?;
-        if let RemoteDecision::SubmitOnce(file) = decision {
-            let mut op = self.operation(source.catalog.account(), request)?;
-            let session = create_and_store(Creation {
-                name: &op.mapping.remote,
-                parent: putio_sdk::FileId::new(op.directory.parent),
-                length: file.content.size,
-            })?;
-            if session.length() != file.content.size {
-                return Err(invalid());
+        self.begin_upload_with(source, revision, pair, remote, request, |_| {
+            Ok(create_and_store)
+        })
+    }
+
+    /// Check private storage before reserving a new request. Only the returned
+    /// callback may submit an upload, after the journal has saved the claim.
+    pub fn begin_upload_with<F>(
+        &mut self,
+        source: &Source,
+        revision: u64,
+        pair: &str,
+        remote: u64,
+        request: &str,
+        prepare: impl FnOnce(u64) -> io::Result<F>,
+    ) -> io::Result<RemoteDecision>
+    where
+        F: FnOnce(Creation<'_>) -> io::Result<Upload>,
+    {
+        let decision = self.reserve_remote(source, revision, pair, remote, request, |file| {
+            Ok((file, prepare(file.content.size)?))
+        })?;
+        match decision {
+            RemoteDecision::Inspect => Ok(RemoteDecision::Inspect),
+            RemoteDecision::Recovered => Ok(RemoteDecision::Recovered),
+            RemoteDecision::SubmitOnce((file, create_and_store)) => {
+                let mut op = self.operation(source.catalog.account(), request)?;
+                let session = create_and_store(Creation {
+                    name: &op.mapping.remote,
+                    parent: putio_sdk::FileId::new(op.directory.parent),
+                    length: file.content.size,
+                })?;
+                if session.length() != file.content.size {
+                    return Err(invalid());
+                }
+                op.upload = Some(Progress::bind(Current::new(
+                    file,
+                    Some(session.location()),
+                    self.runtime()?.1,
+                ))?);
+                self.journal.save(&op, |_| Ok(()))?;
+                Ok(RemoteDecision::Inspect)
             }
-            op.upload = Some(Progress::bind(Current::new(
-                file,
-                Some(session.location()),
-                self.runtime()?.1,
-            ))?);
-            self.journal.save(&op, |_| Ok(()))?;
-            return Ok(RemoteDecision::Inspect);
         }
-        Ok(decision)
     }
 
     /// Probe one bound session and send at most one verified chunk. Preserve the

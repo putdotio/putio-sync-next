@@ -40,10 +40,9 @@ impl super::Auth {
         self.ready()?;
         let root = profile.upload_location_root().to_owned();
         let source = Source::new(catalog.clone(), Default::default())?;
-        profile.begin_upload(&source, *revision, name, *remote, request, |target| {
-            let slot = open(&root, *account, request, target.length)?;
-            let slot = slot.borrow();
-            match slot.load() {
+        profile.begin_upload_with(&source, *revision, name, *remote, request, |length| {
+            let slot = open(&root, *account, request, length)?;
+            match slot.borrow().load() {
                 Err(Failure::Missing) => (),
                 Err(error) => return Err(storage(error)),
                 Ok(_) => {
@@ -52,14 +51,16 @@ impl super::Auth {
                     ));
                 }
             }
-            let session = runtime
-                .block_on(
-                    self.client
-                        .create_upload(target.name, target.parent, target.length),
-                )
-                .map_err(io::Error::other)?;
-            slot.save(&session).map_err(storage)?;
-            Ok(session)
+            Ok(move |target: sync_core::profile::upload::Creation<'_>| {
+                let session = runtime
+                    .block_on(
+                        self.client
+                            .create_upload(target.name, target.parent, target.length),
+                    )
+                    .map_err(io::Error::other)?;
+                slot.borrow().save(&session).map_err(storage)?;
+                Ok(session)
+            })
         })
     }
 }
