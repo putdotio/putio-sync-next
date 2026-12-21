@@ -767,6 +767,74 @@ fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Resul
 }
 
 #[test]
+fn overlapping_interrupted_commits_can_recover_by_rollback() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    case.verify(FIRST, 2)?;
+    case.verify(SECOND, 4)?;
+    case.crash(owner, "Ambiguous", commit(FIRST))?;
+    case.crash(case.start()?, "Ambiguous", commit(SECOND))?;
+    mark_first_as_automatic(&case)?;
+    let owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    for request in [FIRST, SECOND] {
+        let error = case.call(commit(request)).unwrap_err();
+        assert!(error.to_string().contains("rollback"), "{error}");
+        assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    }
+    assert_eq!(
+        case.status(op(SECOND, Step::Rollback))?,
+        Outcome::RolledBack
+    );
+    drop(owner);
+    let _owner = case.start()?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Recovered);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert!(!case.local.join("other").try_exists()?);
+    assert_eq!(
+        fs::read(case.root.join(format!("{SECOND}.stage")))?,
+        b"next"
+    );
+    Ok(())
+}
+
+#[test]
+fn existing_overlap_requires_resolution_before_direct_commit() -> io::Result<()> {
+    for (winner, cancelled, remote) in [(FIRST, SECOND, 2), (SECOND, FIRST, 4)] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+        case.verify(FIRST, 2)?;
+        case.verify(SECOND, 4)?;
+        let cursor = case.call(Command::Snapshot)?.cursor;
+        drop(owner);
+        mark_first_as_automatic(&case)?;
+        let owner = case.start()?;
+        let error = case.call(commit(winner)).unwrap_err();
+        assert!(error.to_string().contains(cancelled), "{error}");
+        assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert!(!case.local.join("other").try_exists()?);
+        assert_eq!(
+            case.status(op(cancelled, Step::Cancel))?,
+            Outcome::Cancelled
+        );
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(case.status(prepare(winner, remote))?, Outcome::Verified);
+        assert_eq!(case.status(commit(winner))?, Outcome::Committed);
+        let (name, bytes): (_, &[u8]) = if winner == FIRST {
+            (MOVIE, b"old")
+        } else {
+            ("other", b"next")
+        };
+        assert_eq!(fs::read(case.local.join(name))?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn existing_overlap_waits_for_manual_cancellation_before_resuming() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
