@@ -109,7 +109,13 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
 
 #[test]
 fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
+    range_limit(false)?;
+    range_limit(true)
+}
+
+fn range_limit(last_allowed: bool) -> io::Result<()> {
     use std::time::UNIX_EPOCH;
+    use sync_testkit::api::RangeLimit;
     let case = Case::new()?;
     let owner = case.pair()?;
     let bytes = 42u64.to_be_bytes();
@@ -119,6 +125,10 @@ fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
     }
     let clock = case.root.join("clock-ms");
     fs::write(&clock, "100000")?;
+    if last_allowed {
+        case._fixture
+            .limit_next_range(RangeLimit::Last { reset: 160 });
+    }
     assert!(
         case.call(rescan(2))
             .unwrap_err()
@@ -131,7 +141,9 @@ fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
     let inode = stage.metadata()?.ino();
     drop(owner);
     fs::remove_file(case.root.join("interrupt-range"))?;
-    case._fixture.limit_next_range();
+    if !last_allowed {
+        case._fixture.limit_next_range(RangeLimit::Reject);
+    }
     let owner = case.start()?;
     assert_eq!(case.call(Command::Snapshot)?.cursor, interrupted.cursor);
     drop(owner);
@@ -142,7 +154,13 @@ fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
     }
     fs::write(&clock, "159999")?;
     let owner = case.start()?;
-    assert!(case.call(rescan(2)).is_err());
+    let error = case.call(rescan(2)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&io::Error::from(io::ErrorKind::WouldBlock).to_string()),
+        "{error}"
+    );
     assert_eq!(case.call(Command::Snapshot)?.cursor, interrupted.cursor);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
     assert!(!case.local.join(MOVIE).try_exists()?);
@@ -156,7 +174,8 @@ fn range_limit_survives_startup_and_blocks_manual_rescan() -> io::Result<()> {
     assert!(case.plan()?.is_empty());
     drop(owner);
     let record = case._fixture.finish()?;
-    assert_eq!(record.range_starts, [0, 3, 3]);
+    let expected: &[usize] = if last_allowed { &[0, 3] } else { &[0, 3, 3] };
+    assert_eq!(record.range_starts, expected);
     assert!(record.uploaded.is_empty());
     Ok(())
 }

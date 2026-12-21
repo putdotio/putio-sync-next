@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -134,7 +134,7 @@ pub struct Record {
 }
 
 struct Api {
-    limit_range: Arc<AtomicBool>,
+    limit_range: Arc<Mutex<Option<RangeLimit>>>,
     token: String,
     grant: Option<String>,
     bytes: Vec<u8>,
@@ -199,15 +199,19 @@ impl Api {
                         .ok()
                 });
                 self.record.range_starts.extend(start);
-                match start {
-                    Some(_) if self.limit_range.swap(false, Ordering::AcqRel) => {
-                        Response::new(429, "Retry-After: 60\r\n", &[])
+                let limit = start.and_then(|_| self.limit_range.lock().unwrap().take());
+                match (start, limit) {
+                    (_, Some(RangeLimit::Reject)) => Response::new(429, "Retry-After: 60\r\n", &[]),
+                    (Some(n), limit) if n < size => {
+                        let mut headers =
+                            format!("Content-Range: bytes {n}-{}/{size}\r\n", size - 1);
+                        if let Some(RangeLimit::Last { reset }) = limit {
+                            headers.push_str(&format!(
+                                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"
+                            ));
+                        }
+                        Response::new(206, &headers, &self.bytes[n..])
                     }
-                    Some(n) if n < size => Response::new(
-                        206,
-                        &format!("Content-Range: bytes {n}-{}/{size}\r\n", size - 1),
-                        &self.bytes[n..],
-                    ),
                     _ => Response::new(416, &format!("Content-Range: bytes */{size}\r\n"), &[]),
                 }
             }
@@ -306,8 +310,13 @@ impl Api {
     }
 }
 
+pub enum RangeLimit {
+    Reject,
+    Last { reset: u64 },
+}
+
 pub struct Fixture {
-    limit_range: Arc<AtomicBool>,
+    limit_range: Arc<Mutex<Option<RangeLimit>>>,
     pub address: String,
     pub token: String,
     pub grant: String,
@@ -316,8 +325,8 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn limit_next_range(&self) {
-        self.limit_range.store(true, Ordering::Release);
+    pub fn limit_next_range(&self, limit: RangeLimit) {
+        *self.limit_range.lock().unwrap() = Some(limit);
     }
 
     pub fn start(seed: u64) -> io::Result<Self> {
@@ -333,7 +342,7 @@ impl Fixture {
         };
         let token = nonce()?;
         let grant = format!("grant_type=authorization_code&code={}", nonce()?);
-        let limit_range = Arc::new(AtomicBool::new(false));
+        let limit_range = Arc::new(Mutex::new(None));
         let mut api = Api {
             limit_range: limit_range.clone(),
             token: token.clone(),
