@@ -300,9 +300,25 @@ fn attach(root: &Path, name: &str, dir: &str, readonly: bool) -> io::Result<Stri
 }
 
 pub(super) fn mount(action: &str) -> io::Result<String> {
+    transition(action, None)
+}
+
+pub(super) fn replace_after_restart(device: u64) -> io::Result<String> {
+    transition("other", Some(device))
+}
+
+fn transition(action: &str, restarted: Option<u64>) -> io::Result<String> {
     let root = std::env::current_dir()?;
     eprintln!("APFS phase={action}");
-    detach(&root).inspect_err(|_| eprintln!("APFS phase={action} failed=detach"))?;
+    if let Some(device) = restarted {
+        super::busy::restart(&root, device, "before-detach");
+    }
+    detach(&root).inspect_err(|_| {
+        eprintln!("APFS phase={action} failed=detach");
+        if let Some(device) = restarted {
+            super::busy::restart(&root, device, "after-failure");
+        }
+    })?;
     match action {
         "unplug" => Ok(String::new()),
         "nested" => attach(&root, "original", "Music/nested", true),
