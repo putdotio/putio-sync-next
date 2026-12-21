@@ -61,6 +61,50 @@ impl Client {
     }
 
     pub fn request(&self, route: &str, headers: &str, body: &[u8]) -> io::Result<Response> {
+        self.exchange(route, headers, body, |_| Ok(()))
+    }
+
+    pub fn range(
+        &self,
+        route: &str,
+        headers: &str,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> io::Result<Response> {
+        if !matches!(route, RANGE | MUSIC_RANGE) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.exchange(route, headers, &[], |stream| {
+            let deadline = Instant::now() + TIMEOUT;
+            stream.set_read_timeout(Some(Duration::from_millis(25)))?;
+            loop {
+                match stream.peek(&mut [0]) {
+                    Ok(_) => return stream.set_read_timeout(Some(TIMEOUT)),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        if interrupted() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+    }
+
+    fn exchange(
+        &self,
+        route: &str,
+        headers: &str,
+        body: &[u8],
+        before_read: impl FnOnce(&TcpStream) -> io::Result<()>,
+    ) -> io::Result<Response> {
         let mut stream = TcpStream::connect_timeout(&self.addr.into(), TIMEOUT)?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         stream.set_read_timeout(Some(TIMEOUT))?;
@@ -76,6 +120,7 @@ impl Client {
             body.len()
         )?;
         stream.write_all(body)?;
+        before_read(&stream)?;
         let mut bytes = Vec::new();
         stream.take(8192).read_to_end(&mut bytes)?;
         let mut headers = [httparse::EMPTY_HEADER; 16];

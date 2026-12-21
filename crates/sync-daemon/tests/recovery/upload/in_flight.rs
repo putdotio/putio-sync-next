@@ -266,7 +266,7 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
     Ok(())
 }
 
-fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)> {
+fn partial_download(case: &Case) -> io::Result<(Owner, String, u64)> {
     let owner = case.pair()?;
     let bytes = 42u64.to_be_bytes();
     case.files(&[(2, MOVIE, &bytes)])?;
@@ -284,12 +284,78 @@ fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)>
     let id = case.call(Command::Snapshot)?.operation.unwrap().request;
     let stage = case.root.join(format!("{id}.stage"));
     let inode = stage.metadata()?.ino();
-    drop(owner);
     fs::remove_file(case.root.join("interrupt-range"))?;
+    Ok((owner, id, inode))
+}
+
+fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)> {
+    let (owner, id, inode) = partial_download(case)?;
+    drop(owner);
     case.hold(phase)?;
     let owner = case.spawn()?;
     case.paused(phase)?;
     Ok((owner, id, inode))
+}
+
+#[test]
+fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Result<()> {
+    for cancel in [false, true] {
+        let case = Case::new()?;
+        let (owner, id, inode) = partial_download(&case)?;
+        let stage = case.root.join(format!("{id}.stage"));
+        let target = case.local.join(MOVIE);
+        let bytes = 42u64.to_be_bytes();
+        assert!(case.call(Command::Stop)?.stopped);
+        let server = TcpListener::bind(("127.0.0.1", 0))?;
+        server.set_nonblocking(true)?;
+        fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
+        assert!(!case.call(Command::Start)?.stopped);
+        let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
+        let inspect = send(&case, op(&id, Step::Inspect))?;
+        let command = if cancel {
+            op(&id, Step::Cancel)
+        } else {
+            Command::Stop
+        };
+        let control = send(&case, command)?;
+        inspect.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let observed = reply(inspect)?.operation.unwrap();
+        assert_eq!(observed.outcome, Outcome::Allocated);
+        assert!(observed.retry.is_none());
+        let result = reply(control)?;
+        assert_eq!(held.read(&mut [0])?, 0);
+        assert!(!target.try_exists()?);
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        fs::write(case.root.join("endpoint"), &case._fixture.address)?;
+        let owner = case.start()?;
+        if cancel {
+            assert_eq!(result.operation.unwrap().outcome, Outcome::Cancelled);
+            assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Cancelled);
+            assert!(!target.try_exists()?);
+        } else {
+            assert!(result.stopped);
+            assert!(case.call(Command::Snapshot)?.stopped);
+            assert_eq!(fs::read(&stage)?, &bytes[..3]);
+            assert_eq!(stage.metadata()?.ino(), inode);
+            case.call(Command::Start)?;
+            wait(|| target.try_exists())?;
+            assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
+            assert_eq!(target.metadata()?.ino(), inode);
+            assert_eq!(fs::read(target)?, bytes);
+        }
+        drop(owner);
+        let record = case._fixture.finish()?;
+        assert_eq!(
+            record.range_starts,
+            if cancel { vec![0] } else { vec![0, 3] }
+        );
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
