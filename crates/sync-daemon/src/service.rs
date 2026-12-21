@@ -87,6 +87,8 @@ fn serve(
     }
     #[cfg(all(feature = "fixture", drop_persistence))]
     let mut volatile = None;
+    #[cfg(feature = "fixture")]
+    let controls = listener.try_clone()?;
     let listener = {
         listener.set_nonblocking(true)?;
         let _guard = runtime.enter();
@@ -100,17 +102,26 @@ fn serve(
         let delay = if inbox.deferred.borrow().is_empty() {
             #[cfg(feature = "fixture")]
             let download = owner
-                .next_download(&mut profile, root, &mut downloads)
+                .next_download(&mut profile, root, &mut downloads, || {
+                    inbox.download_control(&controls).unwrap_or_else(|error| {
+                        eprintln!("Cannot read download control: {}", error.kind());
+                        true
+                    })
+                })
                 .unwrap_or_else(|error| {
                     eprintln!("Cannot schedule fixture downloads: {}", error.kind());
                     Some(std::time::Duration::from_secs(30))
                 });
-            let delay = owner
-                .next_upload(&mut profile, root, &runtime, &mut wakeups)
-                .unwrap_or_else(|error| {
-                    eprintln!("Cannot schedule uploads: {}", error.kind());
-                    Some(std::time::Duration::from_secs(30))
-                });
+            let delay = if inbox.deferred.borrow().is_empty() {
+                owner
+                    .next_upload(&mut profile, root, &runtime, &mut wakeups)
+                    .unwrap_or_else(|error| {
+                        eprintln!("Cannot schedule uploads: {}", error.kind());
+                        Some(std::time::Duration::from_secs(30))
+                    })
+            } else {
+                None
+            };
             #[cfg(feature = "fixture")]
             let delay = delay.into_iter().chain(download).min();
             delay
@@ -211,6 +222,33 @@ struct Inbox {
 }
 
 impl Inbox {
+    #[cfg(feature = "fixture")]
+    fn download_control(&self, listener: &UnixListener) -> io::Result<bool> {
+        while self.deferred.borrow().len() < 16 {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            stream.set_nonblocking(false)?;
+            let (command, response) = request(stream)?;
+            let control = matches!(
+                command,
+                Command::Stop
+                    | Command::Logout
+                    | Command::Operation {
+                        step: sync_client::Step::Cancel,
+                        ..
+                    }
+            );
+            self.defer(command, response)?;
+            if control {
+                return Ok(true);
+            }
+        }
+        Ok(true)
+    }
+
     fn new(listener: tokio::net::UnixListener) -> Self {
         Self {
             listener,
