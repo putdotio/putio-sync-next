@@ -13,8 +13,15 @@ fn run(args: &[&str], code: i32) -> io::Result<Vec<Value>> {
         .env("TEMP", scratch.path())
         .args(args)
         .arg("--json")
-        .stderr(Stdio::inherit())
+        .stderr(if args.first() == Some(&"replay") {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .output()?;
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("private-input"));
+    }
     assert_eq!(output.status.code(), Some(code));
     assert_eq!(scratch.path().read_dir()?.count(), 0, "scratch leaked");
     scratch.close()?;
@@ -30,6 +37,7 @@ fn usage_precedes_the_windows_blocker() -> io::Result<()> {
     for args in [
         &["doctor", "--invalid"][..],
         &["scenario", "shared-state", "--seed", "invalid"],
+        &["replay", "private-input", "--seed", "42"],
     ] {
         let reports = run(args, 2)?;
         assert_eq!(reports.len(), 1);
@@ -45,6 +53,31 @@ fn usage_precedes_the_windows_blocker() -> io::Result<()> {
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(blocked["message"], WINDOWS_REMEDY);
     Ok(())
+}
+
+#[test]
+fn replay_reports_missing_clients_before_opening_bundles() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("private-input");
+    let output = dir.path().join("result.json");
+    let reports = run(
+        &[
+            "replay",
+            input.to_str().unwrap(),
+            "--bundle",
+            output.to_str().unwrap(),
+        ],
+        3,
+    )?;
+    assert_eq!(
+        reports,
+        [serde_json::json!({
+            "version": 2, "check": "runner", "action": "replay",
+            "status": "blocked", "message": WINDOWS_REMEDY
+        })]
+    );
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+    dir.close()
 }
 
 #[test]
