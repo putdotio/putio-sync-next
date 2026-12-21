@@ -315,6 +315,14 @@ fn partial_patches_resume_with_smaller_then_larger_chunks_after_reopen() -> io::
             (
                 "PATCH",
                 Reply::LostAfterPrefix {
+                    sent: 3..8,
+                    accepted: 0,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::LostAfterPrefix {
                     sent: 3..5,
                     accepted: 1,
                 },
@@ -331,6 +339,8 @@ fn partial_patches_resume_with_smaller_then_larger_chunks_after_reopen() -> io::
             let attempt = attempts(root, server);
             failure(attempt(6), ErrorKind::Transport);
             check_pending(root, Phase::Bound, (0, 6))?;
+            failure(attempt(5), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (3, 8))?;
             failure(attempt(2), ErrorKind::Transport);
             check_pending(root, Phase::Bound, (3, 5))?;
             assert_eq!(attempt(4)?, Phase::Bound);

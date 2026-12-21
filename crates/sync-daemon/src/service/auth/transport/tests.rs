@@ -142,7 +142,7 @@ fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut 
             Reply::Headers(_) | Reply::Lost | Reply::Stall(_) => length,
             Reply::LostAfterPrefix { sent, accepted } => {
                 assert_eq!(start..start + length, *sent);
-                assert!((1..length).contains(accepted));
+                assert!(*accepted < length);
                 *accepted
             }
             Reply::Offset => panic!("expected HEAD"),
