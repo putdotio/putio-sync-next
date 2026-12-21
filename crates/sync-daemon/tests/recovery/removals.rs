@@ -162,9 +162,15 @@ fn range_limit(last_allowed: bool) -> io::Result<()> {
         "{error}"
     );
     assert_eq!(case.call(Command::Snapshot)?.cursor, interrupted.cursor);
+    assert!(case.call(Command::Stop)?.stopped);
+    let started = case.call(Command::Start)?;
+    assert!(!started.stopped);
+    assert_eq!(case.call(Command::Snapshot)?.cursor, started.cursor);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
     assert!(!case.local.join(MOVIE).try_exists()?);
     fs::write(&clock, "160000")?;
+    assert_eq!(case.call(Command::Start)?.cursor, started.cursor);
+    assert_eq!(case.call(Command::Snapshot)?.cursor, started.cursor);
     let operation = case.call(rescan(2))?.operation.unwrap();
     assert_eq!(operation.request, request);
     assert_eq!(operation.outcome, Outcome::Committed);
@@ -248,7 +254,7 @@ fn startup_rechecks_stream_version_and_durable_deadlines() -> io::Result<()> {
 }
 
 #[test]
-fn startup_resumes_only_a_running_automatic_stream() -> io::Result<()> {
+fn start_resumes_only_an_uncancelled_automatic_stream_after_restart() -> io::Result<()> {
     use sync_testkit::api::{RANGE, VALIDATE};
     for cancel in [false, true] {
         let case = Case::new()?;
@@ -280,9 +286,7 @@ fn startup_resumes_only_a_running_automatic_stream() -> io::Result<()> {
         assert!(case.call(Command::Snapshot)?.stopped);
         assert!(!target.try_exists()?);
         assert_eq!(fs::read(&stage)?, &bytes[..3]);
-        case.call(Command::Start)?;
-        drop(owner);
-        let owner = case.start()?;
+        assert!(!case.call(Command::Start)?.stopped);
         let snapshot = case.call(Command::Snapshot)?;
         let operation = snapshot.operation.unwrap();
         assert_eq!(operation.request, request);
@@ -301,7 +305,7 @@ fn startup_resumes_only_a_running_automatic_stream() -> io::Result<()> {
         assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
         drop(owner);
         let record = case._fixture.finish()?;
-        let mut expected = vec![VALIDATE, VALIDATE, RANGE, VALIDATE, VALIDATE];
+        let mut expected = vec![VALIDATE, VALIDATE, RANGE, VALIDATE];
         if !cancel {
             expected.push(RANGE);
         }

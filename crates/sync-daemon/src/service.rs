@@ -94,12 +94,16 @@ fn serve(
     };
     let inbox = Inbox::new(listener);
     #[cfg(feature = "fixture")]
-    if let Err(error) = owner.resume_downloads(&mut profile, root) {
-        eprintln!("Cannot resume fixture downloads: {}", error.kind());
-    }
+    let mut resume_downloads = true;
     let mut wakeups = auth::Wakeups::new(&inbox);
     loop {
         let delay = if inbox.deferred.borrow().is_empty() {
+            #[cfg(feature = "fixture")]
+            if std::mem::take(&mut resume_downloads)
+                && let Err(error) = owner.resume_downloads(&mut profile, root)
+            {
+                eprintln!("Cannot resume fixture downloads: {}", error.kind());
+            }
             owner
                 .next_upload(&mut profile, root, &runtime, &mut wakeups)
                 .unwrap_or_else(|error| {
@@ -154,9 +158,17 @@ fn serve(
             let command = owner
                 .manual_upload(&mut profile, root, command, &runtime, &inbox)
                 .map_err(|error| error.to_string())?;
-            runtime
+            #[cfg(feature = "fixture")]
+            let starting = matches!(command, Command::Start)
+                && profile.runtime().map_err(|error| error.to_string())?.1;
+            let result = runtime
                 .block_on(owner.dispatch(&mut profile, root, command))
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string());
+            #[cfg(feature = "fixture")]
+            if starting && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
+                resume_downloads = true;
+            }
+            result
         };
         let result = incoming.and_then(|(command, response)| response.reply(dispatch(command)));
         if let Err(error) = result {
