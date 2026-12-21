@@ -124,14 +124,14 @@ impl Profile {
             let Some(id) = item.remote else {
                 continue;
             };
-            let Some(op) = self.journal.download(&key, id)? else {
-                continue;
-            };
-            let request = match (op.outcome, item.action) {
-                (
-                    Outcome::Committed(file) | Outcome::Recovered(file),
-                    Action::ReviewMissing(Side::Local),
-                ) if !scan.observed.contains(&file.identity) => {
+            let op = self.journal.download(&key, id)?;
+            let request = match op {
+                Some(op) if op.resumable_download() => op.id,
+                Some(op)
+                    if item.action == Action::ReviewMissing(Side::Local)
+                        && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
+                        && !scan.observed.contains(&file.identity) =>
+                {
                     last = Some(self.confirm_removal(
                         op,
                         file,
@@ -142,12 +142,21 @@ impl Profile {
                     )?);
                     continue;
                 }
-                (Outcome::Removed(file), Action::Download)
-                    if source
-                        .catalog
-                        .verified(id)
-                        .is_some_and(|version| version != file.content) =>
-                {
+                previous if item.action == Action::Download => {
+                    let Some(version) = source.catalog.verified(id) else {
+                        continue;
+                    };
+                    let eligible = match previous {
+                        Some(op) => {
+                            matches!(op.outcome, Outcome::Removed(file) if version != file.content)
+                        }
+                        None => self
+                            .journal
+                            .first_download(&key, id, version, &source.catalog),
+                    };
+                    if !eligible {
+                        continue;
+                    }
                     if item
                         .path
                         .parent()
@@ -159,7 +168,6 @@ impl Profile {
                     self.prepare(&source, pair, id, &request, Download::Rescan, &mut observe)?;
                     request
                 }
-                _ if op.resumable_download() => op.id,
                 _ => continue,
             };
             for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
