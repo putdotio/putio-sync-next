@@ -108,7 +108,7 @@ fn failures_keep_causes_without_echoing_private_data() {
     assert_eq!(invalid.kind, ErrorKind::Contract);
     assert!(invalid.source().is_some());
     redacted(invalid);
-    net.0.lock().unwrap().replies.push_back(Err(io::Error::new(
+    net.enqueue(Reply::Lost(io::Error::new(
         io::ErrorKind::Interrupted,
         "fixture-api",
     )));
@@ -349,34 +349,13 @@ fn virtual_folders_do_not_hide_owned_items_or_truncated_scans() {
     assert_eq!(net.take().len(), 1);
 }
 
+const TUS: (&str, &str) = ("Tus-Resumable", "1.0.0");
+
 #[test]
-fn cancelled_append_can_be_reconciled_without_resending() {
-    struct LostReply(Vec<&'static str>);
-    impl Transport for LostReply {
-        async fn send(&mut self, request: Request) -> io::Result<Response> {
-            self.0.push(request.method);
-            if request.method == "PATCH" {
-                return std::future::pending().await;
-            }
-            assert_eq!(self.0, ["PATCH", "HEAD"]);
-            Ok(Response {
-                status: 200,
-                headers: vec![
-                    ("Tus-Resumable".into(), "1.0.0".into()),
-                    ("Upload-Offset".into(), "2".into()),
-                    ("Upload-Length".into(), "3".into()),
-                ],
-                body: vec![],
-            })
-        }
-    }
-    let mut client = Client::new(
-        LostReply(vec![]),
-        Some(AccessToken::new(API.into()).unwrap()),
-    );
-    let upload = Upload::restore(LOCATION, 3).unwrap();
-    {
-        let mut pending = std::pin::pin!(client.append(&upload, 0, vec![1, 2]));
+fn cancelled_tus_requests_do_not_trigger_retries_or_cleanup() {
+    use putio_sdk::FileId;
+    fn cancel(operation: impl Future + Send) {
+        let mut pending = std::pin::pin!(operation);
         assert!(
             pending
                 .as_mut()
@@ -384,10 +363,107 @@ fn cancelled_append_can_be_reconciled_without_resending() {
                 .is_pending()
         );
     }
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 3).unwrap();
+    drop(client.create_upload("test", FileId::ROOT, 3));
+    assert!(net.take().is_empty());
+    net.enqueue(Reply::Pending);
+    cancel(client.create_upload("test", FileId::ROOT, 3));
+    net.enqueue(Reply::Pending);
+    cancel(client.append(&upload, 0, vec![1, 2]));
+    net.enqueue(Reply::Pending);
+    cancel(client.upload_offset(&upload));
+    net.reply(
+        200,
+        &[TUS, ("Upload-Offset", "2"), ("Upload-Length", "3")],
+        "",
+    );
     assert_eq!(
         ready(client.upload_offset(&upload)).unwrap(),
         UploadState::ResumeAt(2)
     );
+    net.enqueue(Reply::Pending);
+    cancel(client.terminate(&upload));
+    assert_eq!(net.methods(), ["POST", "PATCH", "HEAD", "HEAD", "DELETE"]);
+}
+
+#[test]
+fn lost_creation_and_termination_replies_leave_the_outcome_unknown() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 3).unwrap();
+    net.lose_reply();
+    let creation = ready(client.create_upload("test", FileId::ROOT, 3)).unwrap_err();
+    net.lose_reply();
+    let termination = ready(client.terminate(&upload)).unwrap_err();
+    for error in [creation, termination] {
+        assert_eq!(error.kind, ErrorKind::Transport);
+        redacted(&error);
+        redacted(error.source().unwrap());
+        assert!(!error.to_string().contains(LOCATION));
+    }
+    assert_eq!(net.methods(), ["POST", "DELETE"]);
+}
+
+#[test]
+fn lost_chunk_reply_requires_a_probe_before_sending_the_remaining_bytes() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    net.reply(201, &[TUS, ("Location", LOCATION)], "");
+    let upload = ready(client.create_upload("test", FileId::ROOT, 4)).unwrap();
+    net.lose_reply();
+    assert_eq!(
+        ready(client.append(&upload, 0, vec![1, 2, 3]))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Transport
+    );
+    let upload = Upload::restore(upload.location(), 4).unwrap();
+    let mut client = net.client();
+    net.reply(429, &[("Retry-After", "15")], "");
+    let limited = ready(client.upload_offset(&upload)).unwrap_err();
+    assert_eq!(limited.kind, ErrorKind::RateLimited);
+    assert_eq!(
+        limited.rate_limit.unwrap().retry_at,
+        UNIX_EPOCH + Duration::from_secs(15)
+    );
+    net.0.lock().unwrap().seconds = 14;
+    assert_eq!(
+        ready(client.terminate(&upload)).unwrap_err().kind,
+        ErrorKind::RateLimited
+    );
+    net.0.lock().unwrap().seconds = 15;
+    net.reply(
+        200,
+        &[TUS, ("Upload-Length", "4"), ("Upload-Offset", "2")],
+        "",
+    );
+    let UploadState::ResumeAt(offset) = ready(client.upload_offset(&upload)).unwrap() else {
+        panic!("partial chunk must be resumable");
+    };
+    assert_eq!(offset, 2);
+    net.reply(
+        204,
+        &[TUS, ("Upload-Offset", "4"), ("Putio-File-ID", "4294967297")],
+        "",
+    );
+    let suffix = [1, 2, 3, 4][offset as usize..].to_vec();
+    assert_eq!(
+        ready(client.append(&upload, offset, suffix)).unwrap(),
+        Append::File(FileId::new(4_294_967_297), None)
+    );
+    let sent = net.take();
+    assert_eq!(
+        sent.iter().map(|r| r.method).collect::<Vec<_>>(),
+        ["POST", "PATCH", "HEAD", "HEAD", "PATCH"]
+    );
+    assert!(sent[1..].iter().all(|r| r.url == LOCATION));
+    assert_eq!(sent[1].body, [1, 2, 3]);
+    assert_eq!(header(&sent[4], "Upload-Offset"), Some("2"));
+    assert_eq!(sent[4].body, [3, 4]);
 }
 
 #[test]
@@ -396,11 +472,7 @@ fn lost_final_reply_cannot_authorize_another_write() {
         let net = Network::default();
         let mut client = net.client();
         let upload = Upload::restore(LOCATION, 2).unwrap();
-        net.0
-            .lock()
-            .unwrap()
-            .replies
-            .push_back(Err(io::ErrorKind::UnexpectedEof.into()));
+        net.lose_reply();
         assert_eq!(
             ready(client.append(&upload, 0, vec![1, 2]))
                 .unwrap_err()
@@ -426,9 +498,36 @@ fn lost_final_reply_cannot_authorize_another_write() {
             ready(client.append(&upload, 2, vec![])).unwrap_err().kind,
             ErrorKind::Validation
         );
-        let methods: Vec<_> = net.take().into_iter().map(|r| r.method).collect();
-        assert_eq!(methods, ["PATCH", "HEAD"]);
+        assert_eq!(net.methods(), ["PATCH", "HEAD"]);
     }
+}
+
+#[test]
+fn zero_length_upload_has_no_resumable_offset_after_a_lost_reply() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    net.reply(
+        201,
+        &[TUS, ("Location", LOCATION), ("Upload-Offset", "0")],
+        "",
+    );
+    let upload = ready(client.create_upload("empty", FileId::ROOT, 0)).unwrap();
+    net.lose_reply();
+    assert_eq!(
+        ready(client.append(&upload, 0, vec![])).unwrap_err().kind,
+        ErrorKind::Transport
+    );
+    net.reply(
+        200,
+        &[TUS, ("Upload-Offset", "0"), ("Upload-Length", "0")],
+        "",
+    );
+    assert_eq!(
+        ready(client.upload_offset(&upload)).unwrap(),
+        UploadState::ReceiptUnknown
+    );
+    assert_eq!(net.methods(), ["POST", "PATCH", "HEAD"]);
 }
 
 #[test]
@@ -513,6 +612,8 @@ fn tus_reconciles_offsets_and_returns_the_remote_receipt() {
         Append::File(FileId::new(2), Some(0xcbf43926))
     );
     let sent = net.take();
+    assert_eq!(sent[0].method, "POST");
+    assert!(sent[0].body.is_empty());
     assert_eq!(sent[0].url, "https://upload.put.io/files/");
     assert_eq!(header(&sent[0], "Upload-Length"), Some("3"));
     assert_eq!(
@@ -521,6 +622,10 @@ fn tus_reconciles_offsets_and_returns_the_remote_receipt() {
     );
     assert_eq!(sent[3].method, "HEAD");
     assert_eq!(sent[4].method, "PATCH");
+    assert_eq!(
+        header(&sent[4], "Content-Type"),
+        Some("application/offset+octet-stream")
+    );
     assert_eq!(sent[4].body, [8, 9]);
     assert_eq!(header(&sent[4], "Upload-Offset"), Some("1"));
     assert!(
@@ -541,7 +646,18 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
         "https://upload.put.io/files/../evil",
         "http://upload.put.io/files/1",
         "https://upload.put.io/files/1?secret",
+        "https://upload.put.io@evil.invalid/files/1",
+        "https://upload.put.io:443/files/1",
+        "https://upload.put.io/files/%2e%2e",
+        "https://upload.put.io/files/1#fragment",
+        "https://upload.put.io/files/",
+        "https://upload.put.io/files/1\r\n",
+        "//evil.invalid/files/1",
     ] {
+        assert_eq!(
+            Upload::restore(location, 1).unwrap_err().kind,
+            ErrorKind::Validation
+        );
         net.reply(201, &[tus, ("Location", location)], "");
         assert_eq!(
             ready(client.create_upload("test", FileId::ROOT, 1))
@@ -581,7 +697,167 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
     );
     net.reply(204, &[tus], "");
     ready(client.terminate(&upload)).unwrap();
-    assert_eq!(net.take().last().unwrap().method, "DELETE");
+    let delete = net.take().pop().unwrap();
+    assert_eq!(delete.method, "DELETE");
+    assert_eq!(delete.url, LOCATION);
+    assert!(delete.body.is_empty());
+    redacted(delete);
+}
+
+#[test]
+fn tus_rejects_invalid_input_before_sending() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 2).unwrap();
+    for (offset, bytes) in [(0, vec![]), (1, vec![1, 2]), (u64::MAX, vec![1])] {
+        assert_eq!(
+            ready(client.append(&upload, offset, bytes))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Validation
+        );
+    }
+    for (name, parent, length) in [("", 0, 1), ("a", 0, u64::MAX), ("a", u64::MAX, 1)] {
+        assert_eq!(
+            ready(client.create_upload(name, FileId::new(parent), length))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Validation
+        );
+    }
+    assert!(net.take().is_empty());
+}
+
+#[test]
+fn tus_creation_requires_a_unique_location_and_an_empty_session() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    for extra in [
+        ("location", LOCATION),
+        ("Upload-Offset", "1"),
+        ("Upload-Offset", "invalid"),
+        ("Upload-Length", "4"),
+        ("Upload-Defer-Length", "1"),
+        ("Putio-Transfer-Id", "5"),
+    ] {
+        net.reply(201, &[TUS, ("Location", LOCATION), extra], "");
+        assert_eq!(
+            ready(client.create_upload("test", FileId::ROOT, 3))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Contract
+        );
+        assert_eq!(net.methods(), ["POST"]);
+    }
+}
+
+#[test]
+fn tus_creation_errors_do_not_describe_an_existing_session() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    for status in [307, 404, 409, 410] {
+        net.reply(status, &[("Location", "https://evil.invalid/files/1")], "");
+        let error = ready(client.create_upload("test", FileId::ROOT, 3)).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (Some(status), Some(ApiCode::Other))
+        );
+        assert_eq!(net.methods(), ["POST"]);
+    }
+}
+
+#[test]
+fn tus_head_requires_unambiguous_fixed_length_and_progress() {
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 3).unwrap();
+    let length = ("Upload-Length", "3");
+    let offset = ("Upload-Offset", "2");
+    for headers in [
+        vec![TUS, length],
+        vec![TUS, offset],
+        vec![TUS, offset, ("Upload-Length", "4")],
+        vec![TUS, length, ("Upload-Offset", "4")],
+        vec![TUS, length, ("Upload-Offset", "+1")],
+        vec![TUS, length, ("Upload-Offset", "18446744073709551616")],
+        vec![TUS, length, offset, ("upload-offset", "1")],
+        vec![TUS, length, offset, ("upload-defer-length", "1")],
+        vec![TUS, length, offset, ("Putio-File-ID", "2")],
+    ] {
+        net.reply(200, &headers, "");
+        assert_eq!(
+            ready(client.upload_offset(&upload)).unwrap_err().kind,
+            ErrorKind::Contract
+        );
+        assert_eq!(net.methods(), ["HEAD"]);
+    }
+}
+
+#[test]
+fn tus_patch_rejects_contradictory_offsets_and_receipts() {
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 3).unwrap();
+    let file = ("Putio-File-ID", "5");
+    let crc = ("Putio-File-Crc32", "cbf43926");
+    let transfer = ("Putio-Transfer-ID", "7");
+    for (end, extra) in [
+        ("1", vec![file]),
+        ("1", vec![transfer]),
+        ("1", vec![crc]),
+        ("1", vec![("Upload-Length", "4")]),
+        ("3", vec![file, transfer]),
+        ("3", vec![transfer, crc]),
+        ("3", vec![file, ("putio-file-id", "5")]),
+        ("3", vec![file, crc, ("putio-file-crc32", "00000000")]),
+        ("3", vec![file, ("putio-file-crc32", "0000")]),
+        ("3", vec![("Putio-File-ID", "0")]),
+        ("3", vec![("Putio-File-ID", "9223372036854775808")]),
+        ("3", vec![("Putio-Transfer-ID", "18446744073709551615")]),
+        ("3", vec![file, ("upload-offset", "3")]),
+    ] {
+        let mut headers = vec![TUS, ("Upload-Offset", end)];
+        headers.extend(extra);
+        net.reply(204, &headers, "");
+        let offset = if end == "1" { 0 } else { 2 };
+        assert_eq!(
+            ready(client.append(&upload, offset, vec![1]))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Contract
+        );
+        assert_eq!(net.methods(), ["PATCH"]);
+    }
+}
+
+#[test]
+fn tus_delete_requires_an_unambiguous_acknowledgement() {
+    let net = Network::default();
+    let mut client = net.client();
+    let upload = Upload::restore(LOCATION, 3).unwrap();
+    for (status, headers) in [
+        (200, vec![TUS]),
+        (204, vec![]),
+        (204, vec![TUS, ("tus-resumable", "1.0.0")]),
+        (204, vec![TUS, ("Putio-File-ID", "1")]),
+        (204, vec![TUS, ("Upload-Offset", "4")]),
+    ] {
+        net.reply(status, &headers, "");
+        assert_eq!(
+            ready(client.terminate(&upload)).unwrap_err().kind,
+            ErrorKind::Contract
+        );
+        assert_eq!(net.methods(), ["DELETE"]);
+    }
+    net.reply(410, &[], "");
+    assert_eq!(
+        ready(client.terminate(&upload)).unwrap_err().code,
+        Some(ApiCode::UploadMissing)
+    );
+    assert_eq!(net.methods(), ["DELETE"]);
 }
 use putio_sdk::{
     AccessToken, ApiCode, Append, Cause, Client, ErrorKind, Request, Response, TransferStatus,
@@ -599,9 +875,15 @@ const MEDIA: &str = "fixture-media";
 const LOCATION: &str = "https://upload.put.io/files/fixture-private";
 const FILE: &str = r#"{"id":2,"parent_id":0,"file_type":"VIDEO","name":"Northbound (2019).mkv","size":12,"crc32":"cbf43926","updated_at":"2026-01-01T12:00:00"}"#;
 
+enum Reply {
+    Received(Response),
+    Lost(io::Error),
+    Pending,
+}
+
 #[derive(Default)]
 struct Script {
-    replies: VecDeque<io::Result<Response>>,
+    replies: VecDeque<Reply>,
     requests: Vec<Request>,
     seconds: u64,
 }
@@ -615,7 +897,7 @@ impl Network {
     }
 
     fn reply(&self, status: u16, headers: &[(&str, &str)], body: &str) {
-        self.0.lock().unwrap().replies.push_back(Ok(Response {
+        self.enqueue(Reply::Received(Response {
             status,
             headers: headers
                 .iter()
@@ -629,6 +911,21 @@ impl Network {
         self.reply(200, &[], body);
     }
 
+    fn enqueue(&self, reply: Reply) {
+        self.0.lock().unwrap().replies.push_back(reply);
+    }
+
+    fn lose_reply(&self) {
+        self.enqueue(Reply::Lost(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            LOCATION,
+        )));
+    }
+
+    fn methods(&self) -> Vec<&'static str> {
+        self.take().into_iter().map(|r| r.method).collect()
+    }
+
     fn take(&self) -> Vec<Request> {
         std::mem::take(&mut self.0.lock().unwrap().requests)
     }
@@ -636,9 +933,16 @@ impl Network {
 
 impl Transport for Network {
     async fn send(&mut self, request: Request) -> io::Result<Response> {
-        let mut script = self.0.lock().unwrap();
-        script.requests.push(request);
-        script.replies.pop_front().expect("unexpected request")
+        let reply = {
+            let mut script = self.0.lock().unwrap();
+            script.requests.push(request);
+            script.replies.pop_front().expect("unexpected request")
+        };
+        match reply {
+            Reply::Received(response) => Ok(response),
+            Reply::Lost(error) => Err(error),
+            Reply::Pending => std::future::pending().await,
+        }
     }
 
     fn now(&self) -> SystemTime {

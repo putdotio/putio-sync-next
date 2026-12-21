@@ -57,39 +57,44 @@ pub struct Response {
 }
 
 impl Response {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Result<Option<&str>> {
         let mut values = self
             .headers
             .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-        let first = values.next()?.1.trim();
-        values.next().is_none().then_some(first)
+        let first = values
+            .next()
+            .map(|(_, value)| value.trim_matches([' ', '\t']));
+        if values.next().is_some() {
+            return Err(Error::contract());
+        }
+        Ok(first)
     }
 
-    pub(crate) fn number(&self, name: &str) -> Option<u64> {
-        let value = self.header(name)?;
-        value
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| value.parse().ok())
-            .flatten()
+    pub(crate) fn number(&self, name: &str) -> Result<Option<u64>> {
+        self.header(name)?
+            .map(|value| {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::contract());
+                }
+                value.parse().map_err(|_| Error::contract())
+            })
+            .transpose()
     }
 
     /// Derive the retry deadline from status and headers, even before reading the body.
     pub fn rate_limit(&self, now: SystemTime) -> Option<RateLimit> {
-        let remaining = self.number("x-ratelimit-remaining");
-        let reset = self
-            .number("x-ratelimit-reset")
+        let number = |name| self.number(name).ok().flatten();
+        let remaining = number("x-ratelimit-remaining");
+        let reset = number("x-ratelimit-reset")
             .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
-        let retry_after = self
-            .number("retry-after")
-            .map(Duration::from_secs)
-            .or_else(|| {
-                httpdate::parse_http_date(self.header("retry-after")?)
-                    .ok()?
-                    .duration_since(now)
-                    .ok()
-            });
+        let retry_after = number("retry-after").map(Duration::from_secs).or_else(|| {
+            let date = self.header("retry-after").ok().flatten()?;
+            httpdate::parse_http_date(date)
+                .ok()?
+                .duration_since(now)
+                .ok()
+        });
         let retry = retry_after.and_then(|wait| now.checked_add(wait));
         let deadline = if self.status == 429 || remaining == Some(0) {
             reset
@@ -106,7 +111,7 @@ impl Response {
             reset,
             retry_after,
             remaining,
-            limit: self.number("x-ratelimit-limit"),
+            limit: number("x-ratelimit-limit"),
         })
     }
 }
@@ -165,7 +170,6 @@ impl<T: Transport> Client<T> {
                 .headers
                 .push(("Authorization", format!("Token {}", token.0)));
         }
-        let tus = request.url.starts_with("https://upload.put.io/");
         let response = self.transport.send(request).await.map_err(|cause| Error {
             cause: Some(Cause::Transport(cause)),
             ..Error::new(ErrorKind::Transport)
@@ -190,8 +194,6 @@ impl<T: Transport> Client<T> {
             Some("invalid_scope") => ApiCode::InvalidScope,
             Some("FILE_LOST") => ApiCode::FileLost,
             Some("FILE_NOT_READY") => ApiCode::FileNotReady,
-            _ if tus && status == 409 => ApiCode::OffsetMismatch,
-            _ if tus && matches!(status, 404 | 410) => ApiCode::UploadMissing,
             _ => ApiCode::Other,
         };
         Err(Error {
