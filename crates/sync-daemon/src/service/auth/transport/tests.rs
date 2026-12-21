@@ -67,14 +67,18 @@ fn methods_are_scoped_to_the_original_target_before_url_normalization() {
 enum Reply {
     Headers(&'static str),
     Offset,
+    Complete,
     Lost,
     LostAfterPrefix { sent: Range<usize>, accepted: usize },
+    DisconnectAfterRead { declared: Range<usize>, read: usize },
     Stall(mpsc::Sender<()>),
 }
 
 struct Endpoint {
     addr: SocketAddr,
     certificate: Vec<u8>,
+    length: u64,
+    crc: u32,
 }
 
 impl Endpoint {
@@ -90,7 +94,13 @@ fn client(transport: Https) -> Client<Https> {
     )
 }
 
-fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut Vec<u8>) {
+fn receive(
+    stream: &mut impl BufRead,
+    method: &str,
+    reply: &Reply,
+    stored: &mut Vec<u8>,
+    data: &[u8],
+) {
     let path = if method == "POST" {
         "/files/"
     } else {
@@ -121,7 +131,7 @@ fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut 
         .get("content-length")
         .map_or(0, |v| v.parse::<usize>().unwrap());
     if method == "POST" {
-        assert_eq!(headers["upload-length"], "9");
+        assert_eq!(headers["upload-length"], data.len().to_string());
         assert_eq!(
             headers["upload-metadata"],
             "name dGVzdA==,parent_id MA==,no-torrent dHJ1ZQ==,overwrite ZmFsc2U="
@@ -133,13 +143,22 @@ fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut 
         assert_eq!(headers["content-type"], "application/offset+octet-stream");
         assert_eq!(headers["upload-offset"], stored.len().to_string());
         let start = stored.len();
-        assert!((1..=DATA.len() - start).contains(&length));
-        let mut body = vec![0; length];
+        assert!((1..=data.len() - start).contains(&length));
+        let read = match reply {
+            Reply::DisconnectAfterRead { declared, read } => {
+                assert_eq!(start..start + length, *declared);
+                assert!((1..length).contains(read));
+                *read
+            }
+            _ => length,
+        };
+        let mut body = vec![0; read];
         stream.read_exact(&mut body).unwrap();
-        assert_eq!(body, &DATA[start..start + length]);
+        assert!(body == data[start..start + read]);
         let accepted = match reply {
             Reply::Headers(raw) if !raw.starts_with("204 ") => 0,
-            Reply::Headers(_) | Reply::Lost | Reply::Stall(_) => length,
+            Reply::Headers(_) | Reply::Lost | Reply::Stall(_) | Reply::Complete => length,
+            Reply::DisconnectAfterRead { .. } => read,
             Reply::LostAfterPrefix { sent, accepted } => {
                 assert_eq!(start..start + length, *sent);
                 assert!(*accepted < length);
@@ -163,6 +182,14 @@ impl Drop for Stop {
 }
 
 fn exercise<const N: usize>(
+    script: [(&'static str, Reply); N],
+    run: impl AsyncFnOnce(Endpoint),
+) -> Vec<u8> {
+    exercise_bytes(DATA, script, run)
+}
+
+fn exercise_bytes<const N: usize>(
+    data: &[u8],
     script: [(&'static str, Reply); N],
     run: impl AsyncFnOnce(Endpoint),
 ) -> Vec<u8> {
@@ -197,14 +224,21 @@ fn exercise<const N: usize>(
                 let (method, reply) = steps.next().expect("unexpected request");
                 let tls = ServerConnection::new(config.clone()).unwrap();
                 let mut stream = BufReader::new(StreamOwned::new(tls, tcp));
-                receive(&mut stream, method, &reply, &mut stored);
+                receive(&mut stream, method, &reply, &mut stored, data);
                 let headers = match reply {
                     Reply::Headers(raw) => raw.to_owned(),
                     Reply::Offset => format!(
-                        "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: {}",
+                        "200 OK\r\nUpload-Length: {}\r\nUpload-Offset: {}",
+                        data.len(),
                         stored.len()
                     ),
-                    Reply::Lost | Reply::LostAfterPrefix { .. } => continue,
+                    Reply::Complete => {
+                        assert!(stored == data);
+                        format!("204 No Content\r\nUpload-Offset: {}\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: {:08x}", stored.len(), crc32fast::hash(&stored))
+                    }
+                    Reply::Lost
+                    | Reply::LostAfterPrefix { .. }
+                    | Reply::DisconnectAfterRead { .. } => continue,
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();
                         let closed = stream.read(&mut [0]).map_err(|e| e.kind());
@@ -233,6 +267,8 @@ fn exercise<const N: usize>(
             .block_on(run(Endpoint {
                 addr,
                 certificate: cert.der().to_vec(),
+                length: u64::try_from(data.len()).unwrap(),
+                crc: crc32fast::hash(data),
             }));
         drop(stop);
         worker.join().unwrap()

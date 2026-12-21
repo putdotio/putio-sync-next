@@ -1,4 +1,4 @@
-use super::{CREATED, DATA, Endpoint, FINISHED, Https, LOCATION, Reply, client, exercise};
+use super::{CREATED, DATA, Endpoint, FINISHED, Https, LOCATION, Reply, client, exercise_bytes};
 use crate::service::auth::storage;
 use crate::service::auth::vault::{Failure, upload::Location};
 use putio_sdk::{Append, Client, ErrorKind, FileId, Upload, UploadState};
@@ -71,8 +71,17 @@ fn journey<const N: usize>(
     script: [(&'static str, Reply); N],
     run: impl FnOnce(&Path, Endpoint) -> io::Result<()> + Send + 'static,
 ) -> Vec<u8> {
+    journey_bytes(root, DATA, script, run)
+}
+
+fn journey_bytes<const N: usize>(
+    root: &Path,
+    data: &[u8],
+    script: [(&'static str, Reply); N],
+    run: impl FnOnce(&Path, Endpoint) -> io::Result<()> + Send + 'static,
+) -> Vec<u8> {
     let owner = root.to_owned();
-    exercise(script, async move |server| {
+    exercise_bytes(data, script, async move |server| {
         tokio::task::spawn_blocking(move || run(&owner, server))
             .await
             .unwrap()
@@ -103,7 +112,7 @@ fn begin(
 
 fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Result<Phase> + '_ {
     let runtime = Handle::current();
-    let slot = Location::mock(root, 7, REQUEST, 9);
+    let slot = Location::mock(root, 7, REQUEST, server.length);
     assert!(matches!(slot.load(), Err(Failure::Missing)));
     move |chunk, now| {
         let mut profile = Profile::open(root)?;
@@ -137,7 +146,7 @@ fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Res
                 let (offset, receipt) = match reply {
                     Append::Continue(offset) => (offset, None),
                     Append::File(id, crc) => {
-                        assert_eq!(crc, Some(0xcbf43926));
+                        assert_eq!(crc, Some(server.crc));
                         (session.length(), Some(Completion::File(id.get())))
                     }
                     Append::Transfer(_) => panic!("expected a file receipt"),
@@ -293,6 +302,54 @@ fn check_pending(root: &Path, phase: Phase, bounds: (u64, u64)) -> io::Result<()
     assert_eq!(progress.phase(), phase);
     assert_eq!(progress.bounds(), bounds);
     Ok(())
+}
+
+#[test]
+fn disconnected_patch_reopens_at_the_prefix_read_by_the_server() -> io::Result<()> {
+    use sync_core::profile::upload::MAX_CHUNK;
+    let scratch = tempfile::tempdir()?;
+    let (root, local) = seed(scratch.path())?;
+    let size = usize::try_from(MAX_CHUNK).unwrap();
+    let data: Vec<_> = (0u64..).flat_map(u64::to_le_bytes).take(size).collect();
+    fs::write(local.join(NAME), &data)?;
+    let stored = journey_bytes(
+        &root,
+        &data,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::DisconnectAfterRead {
+                    declared: 0..size,
+                    read: 4097,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::DisconnectAfterRead {
+                    declared: 4097..4097 + size / 2,
+                    read: 8193,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Complete),
+        ],
+        |root, server| {
+            let attempt = attempts(root, server);
+            failure(attempt(MAX_CHUNK), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (0, MAX_CHUNK))?;
+            failure(attempt(MAX_CHUNK / 2), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (4097, 4097 + MAX_CHUNK / 2))?;
+            let confirmed = Phase::Confirmed(Completion::File(42));
+            assert_eq!(attempt(MAX_CHUNK)?, confirmed);
+            check_pending(root, confirmed, (MAX_CHUNK, MAX_CHUNK))
+        },
+    );
+    assert!(stored == data);
+    assert!(fs::read(local.join(NAME))? == data);
+    check_private(&root)
 }
 
 #[test]
