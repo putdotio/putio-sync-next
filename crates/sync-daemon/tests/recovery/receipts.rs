@@ -67,6 +67,56 @@ fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
 }
 
 #[test]
+fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    drop(owner);
+    let source = upload_listing(&case, true)?;
+    let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
+    let mut profile = Profile::open(&case.root)?;
+    profile.begin_upload(&source, 2, "films", 2, SECOND, |_| Ok(session()))?;
+    let deadlines = profile.deadlines();
+    let deadline = std::time::SystemTime::now() + Duration::from_secs(600);
+    let send = |_: &Upload, _: u64, _: Vec<u8>| panic!("PATCH during rate limit");
+    let error = profile
+        .resume_upload(
+            &source,
+            SECOND,
+            &session(),
+            3,
+            |_| {
+                deadlines.record_api(deadline)?;
+                Ok(0)
+            },
+            send,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(deadlines);
+    drop(profile);
+    let mut reopened = Profile::open(&case.root)?;
+    assert_eq!(reopened.deadlines().api()?, Some(deadline));
+    let error = reopened
+        .resume_upload(
+            &source,
+            SECOND,
+            &session(),
+            3,
+            |_| panic!("HEAD during rate limit"),
+            send,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(matches!(
+        reopened.operation(7, SECOND)?.outcome,
+        sync_core::profile::Outcome::Ambiguous(_)
+    ));
+    Ok(())
+}
+
+#[test]
 fn confirmed_file_cannot_be_recovered_from_identical_bytes_at_original_id() -> io::Result<()> {
     let case = pending(Some(Completion::File(9)))?;
     case.files(&[(2, MOVIE, b"new")])?;

@@ -107,7 +107,7 @@ fn lost_partial_reply() -> io::Result<()> {
 }
 
 #[test]
-fn no_dispatch_on_failed_write_or_missing_head() -> io::Result<()> {
+fn no_dispatch_on_failed_write() -> io::Result<()> {
     let mut journal = Journal::bind()?;
     for committed in [false, true] {
         let result = journal.load()?.resume(
@@ -127,18 +127,105 @@ fn no_dispatch_on_failed_write_or_missing_head() -> io::Result<()> {
             if committed { (0, 2) } else { (0, 0) }
         );
     }
-    assert!(
-        journal
+    Ok(())
+}
+
+fn sdk_error(kind: ErrorKind, status: u16, code: ApiCode) -> io::Error {
+    io::Error::other(putio_sdk::Error {
+        kind,
+        status: Some(status),
+        code: Some(code),
+        rate_limit: None,
+        cause: None,
+    })
+}
+
+#[test]
+fn unrelated_head_errors_leave_the_attempt_resumable() -> io::Result<()> {
+    let mut journal = Journal::bind()?;
+    journal.head(0)?;
+    for error in [
+        io::ErrorKind::NotFound.into(),
+        io::Error::other("404 UploadMissing"),
+        sdk_error(ErrorKind::Api, 404, ApiCode::FileLost),
+        sdk_error(ErrorKind::Api, 503, ApiCode::UploadMissing),
+        sdk_error(ErrorKind::Transport, 410, ApiCode::UploadMissing),
+        io::Error::other(sdk_error(ErrorKind::Api, 404, ApiCode::FileLost)),
+    ] {
+        let kind = error.kind();
+        let result = journal
             .load()?
-            .resume(
-                current(),
-                2,
-                || Err(io::ErrorKind::NotFound.into()),
-                |_| panic!()
-            )
-            .is_err()
-    );
+            .resume(current(), 2, || Err(error), |_| panic!());
+        assert!(matches!(result, Err(e) if e.kind() == kind));
+    }
     assert!(journal.head(0)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn wrapped_missing_sessions_stop_before_another_probe() -> io::Result<()> {
+    for status in [404, 410] {
+        let missing =
+            || io::Error::other(sdk_error(ErrorKind::Api, status, ApiCode::UploadMissing));
+        for on_patch in [false, true] {
+            let mut journal = Journal::bind()?;
+            let patch = journal.head(0)?.unwrap();
+            if on_patch {
+                journal.save(patch.send(current(), |_| Err(missing()))?)?;
+            } else {
+                let retry = journal.load()?.resume(
+                    current(),
+                    2,
+                    || Err(missing()),
+                    |review| journal.save(review),
+                )?;
+                assert!(retry.is_none());
+            }
+            let saved = journal.load()?;
+            assert_eq!(saved.phase(), Phase::Review);
+            assert_eq!(saved.bounds(), (0, 2));
+            assert!(journal.head(0).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_session_propagates_uncertain_review_writes() -> io::Result<()> {
+    for (committed, expected) in [(false, Phase::Bound), (true, Phase::Review)] {
+        let mut journal = Journal::bind()?;
+        journal.head(0)?;
+        let result = journal.load()?.resume(
+            current(),
+            2,
+            || Err(sdk_error(ErrorKind::Api, 410, ApiCode::UploadMissing)),
+            |review| {
+                assert_eq!(review.phase(), Phase::Review);
+                if committed {
+                    journal.save(review)?;
+                }
+                Err(io::ErrorKind::StorageFull.into())
+            },
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+        let saved = journal.load()?;
+        assert_eq!(saved.bounds(), (0, 2));
+        assert_eq!(saved.phase(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_session_on_patch_does_not_acknowledge_the_attempt() -> io::Result<()> {
+    let mut journal = Journal::bind()?;
+    let patch = journal.head(0)?.unwrap();
+    journal.save(patch.send(current(), |_| {
+        Err(sdk_error(ErrorKind::Api, 404, ApiCode::UploadMissing))
+    })?)?;
+    let saved = journal.load()?;
+    assert_eq!(saved.phase(), Phase::Review);
+    assert_eq!(saved.bounds(), (0, 2));
+    assert!(journal.head(0).is_err());
     Ok(())
 }
 
