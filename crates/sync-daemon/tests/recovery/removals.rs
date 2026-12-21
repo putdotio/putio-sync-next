@@ -1156,19 +1156,40 @@ fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
 
 #[test]
 fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Result<()> {
-    release_stream(false)?;
-    release_stream(true)
+    release_stream(Release::Disabled)?;
+    release_stream(Release::Cancel)
 }
 
-fn release_stream(resume: bool) -> io::Result<()> {
+#[test]
+fn rollback_wakes_a_stream_only_after_the_last_competitor_leaves() -> io::Result<()> {
+    release_stream(Release::Rollback)
+}
+
+enum Release {
+    Disabled,
+    Cancel,
+    Rollback,
+}
+
+fn release_stream(release: Release) -> io::Result<()> {
     use std::io::Write;
+    let resume = !matches!(release, Release::Disabled);
     let case = Case::new()?;
     let owner = case.pair()?;
     let bytes = 42u64.to_be_bytes();
-    case.files(&[(2, MOVIE, &bytes), (4, "other", b"next")])?;
+    case.files(&[
+        (2, MOVIE, &bytes),
+        (4, "other", b"next"),
+        (6, "third", b"last"),
+    ])?;
     assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
     case.verify(SECOND, 4)?;
-    drop(owner);
+    if matches!(release, Release::Rollback) {
+        case.verify(THIRD, 6)?;
+        case.crash(owner, "Ambiguous", commit(SECOND))?;
+    } else {
+        drop(owner);
+    }
     let result = Profile::open(&case.root)?.stage_with(
         7,
         FIRST,
@@ -1196,7 +1217,23 @@ fn release_stream(resume: bool) -> io::Result<()> {
     let owner = case.start()?;
     assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
-    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    if matches!(release, Release::Rollback) {
+        assert_eq!(case.status(op(THIRD, Step::Cancel))?, Outcome::Cancelled);
+        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(
+            case.status(op(SECOND, Step::Rollback))?,
+            Outcome::RolledBack
+        );
+        assert_eq!(
+            fs::read(case.root.join(format!("{SECOND}.stage")))?,
+            b"next"
+        );
+        assert!(!case.local.join("third").try_exists()?);
+    } else {
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    }
     if resume {
         let path = case.local.join(MOVIE);
         wait(|| path.try_exists())?;
