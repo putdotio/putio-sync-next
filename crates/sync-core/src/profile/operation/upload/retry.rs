@@ -388,7 +388,7 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             Ok(offset) => offset,
         };
         let paused = cancelled() || profile.runtime()?.1;
-        let patch = progress.probed(if paused { 0 } else { chunk }, offset, |intent| {
+        let patch = progress.probed((!paused).then_some(chunk), offset, |intent| {
             let schedule = if intent.phase() == Phase::Bound {
                 if cancelled() {
                     reserved.cancelled()
@@ -401,9 +401,6 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             save(profile, intent, schedule)
         })?;
         if let Some(patch) = patch {
-            if paused {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
             let (offset, end) = patch.intent.bounds();
             let mut bytes = vec![0; usize::try_from(end - offset).map_err(|_| invalid())?];
             let observed = match profile.capture_upload(source, request, offset, &mut bytes) {

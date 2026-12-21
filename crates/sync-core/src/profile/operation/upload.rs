@@ -198,12 +198,12 @@ impl Progress {
         if !(1..=MAX_CHUNK).contains(&chunk) {
             return Err(invalid());
         }
-        self.probed(chunk, session_reply(head())?, persist)
+        self.probed(Some(chunk), session_reply(head())?, persist)
     }
 
     fn probed(
         mut self,
-        chunk: u64,
+        chunk: Option<u64>,
         offset: Option<u64>,
         persist: impl FnOnce(Progress) -> io::Result<()>,
     ) -> io::Result<Option<Patch>> {
@@ -212,7 +212,9 @@ impl Progress {
         {
             let size = self.source().content.size;
             self.0.lower = offset;
-            self.0.upper = offset + chunk.min(size - offset);
+            if let Some(chunk) = chunk {
+                self.0.upper = offset + chunk.min(size - offset);
+            }
             if offset == size {
                 self.0.phase = Phase::ReceiptUnknown;
             }
@@ -220,6 +222,9 @@ impl Progress {
             self.0.phase = Phase::Review;
         }
         persist(Self(self.0))?;
+        if chunk.is_none() && self.phase() == Phase::Bound {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         Ok((self.phase() == Phase::Bound).then_some(Patch { intent: self }))
     }
 }

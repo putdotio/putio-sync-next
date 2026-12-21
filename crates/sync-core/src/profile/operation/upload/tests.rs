@@ -42,6 +42,27 @@ impl Journal {
 }
 
 #[test]
+fn held_probe_keeps_the_window_for_a_late_commit_without_authorizing_a_patch() -> io::Result<()> {
+    for (seen, delayed) in [(0, 1), (0, 2), (1, 2)] {
+        let mut journal = Journal::bind()?;
+        let first = journal.head(0)?.unwrap();
+        let lost = first.send(current(), |range| {
+            assert_eq!(range, 0..2);
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let result = journal
+            .load()?
+            .probed(None, Some(seen), |p| journal.save(p));
+        assert_eq!(journal.load()?.bounds(), (seen, 2));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        let resumed = journal.head(delayed)?.unwrap();
+        assert_eq!(resumed.intent.bounds(), (delayed, delayed + 2));
+    }
+    Ok(())
+}
+
+#[test]
 fn lost_partial_reply() -> io::Result<()> {
     let stopped = Current::new(source(), Some(LOCATION), true);
     let progress = Progress::bind(stopped)?;
