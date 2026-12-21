@@ -108,6 +108,106 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
 }
 
 #[test]
+fn timed_out_stream_retries_the_source_after_restart() -> io::Result<()> {
+    retry_stream(1, None)?;
+    retry_stream(1, Some(120))?;
+    retry_stream(3, None)
+}
+
+fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), [])?;
+    }
+    let clock = case.root.join("clock-ms");
+    fs::write(&clock, "100000")?;
+    assert!(
+        case.call(rescan(2))
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted range")
+    );
+    let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = stage.metadata()?.ino();
+    drop(owner);
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    let fault = case.root.join("source-timeout");
+    fs::write(&fault, [])?;
+    let owner = case.start()?;
+    let inspect = || -> io::Result<_> {
+        Ok(case
+            .call(op(&request, Step::Inspect))?
+            .operation
+            .unwrap()
+            .retry)
+    };
+    let mut saved = inspect()?.expect("source timeout must schedule a retry");
+    assert_eq!(saved.attempts, 1);
+    let mut due = saved
+        .after
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!((101000..101500).contains(&due));
+    drop(owner);
+    for attempt in 2..=attempts {
+        let backoff = 1000_u128 << (attempt - 1);
+        fs::write(&clock, due.to_string())?;
+        let owner = case.start()?;
+        saved = inspect()?.unwrap();
+        assert_eq!(saved.attempts, attempt);
+        let previous = due;
+        due = saved
+            .after
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert!((backoff..backoff + backoff / 2).contains(&(due - previous)));
+        drop(owner);
+    }
+    if let Some(reset) = api_reset {
+        Profile::open(&case.root)?
+            .deadlines()
+            .record_api(std::time::UNIX_EPOCH + Duration::from_secs(reset))?;
+        due = u128::from(reset) * 1000;
+    }
+    fs::remove_file(fault)?;
+    fs::write(&clock, (due - 50).to_string())?;
+    let owner = case.start()?;
+    assert_eq!(inspect()?.as_ref(), Some(&saved));
+    let target = case.local.join(MOVIE);
+    assert!(!target.try_exists()?);
+    assert_eq!(fs::read(stage)?, &bytes[..3]);
+    let next = case.root.join("next-clock");
+    fs::write(&next, due.to_string())?;
+    fs::rename(next, &clock)?;
+    if attempts == 3 {
+        assert_eq!(inspect()?, Some(saved));
+        assert!(!target.try_exists()?);
+        assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);
+        assert!(inspect()?.is_none());
+        case.call(rescan(2))?;
+    }
+    wait(|| target.try_exists())?;
+    assert_eq!(
+        case.status(op(&request, Step::Inspect))?,
+        Outcome::Committed
+    );
+    assert!(inspect()?.is_none());
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(target)?, bytes);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stop_and_cancel_disarm_waiting_downloads() -> io::Result<()> {
     use sync_testkit::api::RangeLimit;
     for cancel in [false, true] {
