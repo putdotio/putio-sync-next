@@ -10,17 +10,31 @@ pub(super) fn barrier(root: &Path, phase: Boundary) -> io::Result<()> {
 
 pub(super) fn source(root: &Path) -> io::Result<Source> {
     let files = sync_testkit::replica(root)?;
-    let entries = std::iter::once(Entry {
+    let mut entries = vec![Entry {
         id: FileId::new(1),
         parent: FileId::ROOT,
         name: "Films".into(),
         directory: true,
-    })
-    .chain(files.iter().map(|(id, name, _)| Entry {
-        id: FileId::new(*id),
-        parent: FileId::new(1),
-        name: name.clone(),
-        directory: false,
+    }];
+    if files.iter().any(|(_, name, _)| name.starts_with("Extras/")) {
+        entries.push(Entry {
+            id: FileId::new(5),
+            parent: FileId::new(1),
+            name: "Extras".into(),
+            directory: true,
+        });
+    }
+    entries.extend(files.iter().map(|(id, path, _)| {
+        let (parent, name) = match path.strip_prefix("Extras/") {
+            Some(leaf) => (5, leaf),
+            None => (1, path.as_str()),
+        };
+        Entry {
+            id: FileId::new(*id),
+            parent: FileId::new(parent),
+            name: name.into(),
+            directory: false,
+        }
     }));
     let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(1)])?;
     Source::new(
@@ -34,9 +48,27 @@ pub(super) fn dispatch(
     root: &Path,
     catalog: &Catalog,
     command: Command,
-) -> io::Result<Operation> {
+) -> io::Result<Option<Operation>> {
     let observe = |phase| barrier(root, phase);
+    let read = || source(root);
     let op = match command {
+        Command::RescanLocal {
+            account,
+            revision,
+            name,
+        } => {
+            super::folders::check_account(catalog, account)?;
+            return Ok(profile
+                .rescan_local(
+                    account,
+                    revision,
+                    &name,
+                    sync_testkit::clock(root)?,
+                    read,
+                    observe,
+                )?
+                .map(view));
+        }
         Command::PrepareLocal {
             account,
             revision,
@@ -45,7 +77,7 @@ pub(super) fn dispatch(
             request,
         } => {
             super::folders::check_account(catalog, account)?;
-            profile.prepare_local(&source(root)?, revision, &name, remote, &request, observe)?
+            profile.prepare_local(&read()?, revision, &name, remote, &request, observe)?
         }
         Command::Operation {
             account,
@@ -53,7 +85,6 @@ pub(super) fn dispatch(
             step,
         } => {
             super::folders::check_account(catalog, account)?;
-            let read = || source(root);
             let mut advance = |goal| {
                 profile.advance(
                     account,
@@ -76,15 +107,15 @@ pub(super) fn dispatch(
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    Ok(view(op))
+    Ok(Some(view(op)))
 }
 
 pub(super) fn view(op: sync_core::profile::Operation) -> Operation {
     Operation {
+        local: op.local_path().to_string_lossy().into_owned(),
         request: op.id,
         pair: op.directory.pair,
         remote: op.mapping.id,
-        local: op.mapping.local,
         retry: op.retry.map(|retry| sync_client::Retry {
             attempts: retry.attempts,
             after: retry.after,
@@ -100,6 +131,7 @@ pub(super) fn view(op: sync_core::profile::Operation) -> Operation {
             State::RolledBack => Outcome::RolledBack,
             State::Committed(_) => Outcome::Committed,
             State::Recovered(_) => Outcome::Recovered,
+            State::Removed(_) => Outcome::RemovedLocally,
             State::Cancelled => Outcome::Cancelled,
             State::CleanupPending { .. } => Outcome::CleanupPending,
         },

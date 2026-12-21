@@ -297,7 +297,7 @@ fn login(profile: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<()> {
     let usage = || {
         io::Error::other(
-            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
+            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation rescan ACCOUNT REVISION NAME | operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
         )
     };
     let args: Vec<_> = env::args().skip(1).collect();
@@ -320,6 +320,13 @@ pub fn run() -> io::Result<()> {
         [cmd] if cmd == "status" => Command::Snapshot,
         [cmd] if cmd == "stop" => Command::Stop,
         [cmd] if cmd == "start" => Command::Start,
+        [cmd, action, account, revision, name] if cmd == "operation" && action == "rescan" => {
+            Command::RescanLocal {
+                account: account.parse().map_err(|_| usage())?,
+                revision: revision.parse().map_err(|_| usage())?,
+                name: name.clone(),
+            }
+        }
         [cmd, action, account, revision, name, remote, request]
             if cmd == "operation" && action == "prepare" =>
         {

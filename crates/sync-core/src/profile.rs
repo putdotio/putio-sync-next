@@ -315,14 +315,19 @@ impl Profile {
         Ok((settings, statuses))
     }
 
-    pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
-        if self.root.join("config.pending").try_exists()? || self.config()? != self.active {
+    fn checked_settings(root: &Path, active: &str, account: u64) -> io::Result<Settings> {
+        if root.join("config.pending").try_exists()?
+            || read(&root.join("config.toml"), MAX_CONFIG)? != active
+        {
             return Err(io::Error::other(STALE));
         }
-        parse(&self.active)?
-            .2
-            .get(&account)
-            .and_then(|settings| settings.pairs.get(name))
+        Ok(parse(active)?.2.remove(&account).unwrap_or_default())
+    }
+
+    pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
+        Self::checked_settings(&self.root, &self.active, account)?
+            .pairs
+            .get(name)
             .map(|pair| FileId::new(pair.remote))
             .ok_or_else(|| io::Error::other("Choose a configured folder pair."))
     }
@@ -332,6 +337,15 @@ impl Profile {
     }
 
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
+        self.poll_file(catalog, name, None)
+    }
+
+    fn poll_file(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        file: Option<u64>,
+    ) -> io::Result<folders::Poll> {
         self.plan_root(catalog.account(), name)?;
         let (settings, statuses) = self.folders(catalog)?;
         let status = statuses
@@ -345,9 +359,13 @@ impl Profile {
             &self.root,
             catalog,
             &settings,
-            name,
-            self.revision,
+            folders::Request {
+                name,
+                revision: self.revision,
+                file,
+            },
             |directory, identity| self.journal.baseline(directory, identity),
+            |root, identity| self.journal.removals(root, identity),
         )?;
         self.plan_root(catalog.account(), name)?;
         Ok(items)

@@ -1,6 +1,6 @@
 use super::operation::{Operation, Outcome};
 use crate::filenames::Directory;
-use crate::planner::Baseline;
+use crate::planner::{Baseline, Verified};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -30,6 +30,8 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    ConfirmingRemoval,
+    Removed,
     RollingBack,
     BeforeRetract,
     Retracted,
@@ -58,7 +60,42 @@ impl Drop for Ownership {
     }
 }
 
-pub(super) struct Journal(Arc<Database>);
+#[derive(Default)]
+struct Downloads {
+    files: BTreeMap<u64, Operation>,
+    pending: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl Downloads {
+    fn record(&mut self, op: &Operation) {
+        let id = op.mapping.id;
+        match op.outcome {
+            Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
+                if op.download_only() {
+                    self.files.insert(id, op.clone());
+                } else {
+                    self.files.remove(&id);
+                }
+            }
+            Outcome::Cancelled | Outcome::RolledBack => (),
+            _ => {
+                self.pending.entry(id).or_default().insert(op.id.clone());
+                return;
+            }
+        }
+        if let Some(requests) = self.pending.get_mut(&id) {
+            requests.remove(&op.id);
+            if requests.is_empty() {
+                self.pending.remove(&id);
+            }
+        }
+    }
+}
+
+pub(super) struct Journal {
+    db: Arc<Database>,
+    downloads: BTreeMap<Vec<u8>, Downloads>,
+}
 
 #[derive(Clone)]
 pub struct Deadlines(Arc<Database>);
@@ -113,8 +150,9 @@ fn decode(id: &str, data: &[u8], key: &[u8], ambiguous: bool) -> io::Result<Oper
     Ok(op)
 }
 
-fn verify_checkpoints(db: &Connection) -> io::Result<()> {
+fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads>> {
     let mut expected = BTreeMap::new();
+    let mut downloads = BTreeMap::<_, Downloads>::new();
     let mut claims = BTreeSet::new();
     let mut operations = db
         .prepare("SELECT id,data,scope,ambiguous FROM operations ORDER BY updated")
@@ -136,17 +174,34 @@ fn verify_checkpoints(db: &Connection) -> io::Result<()> {
         {
             return Err(invalid());
         }
-        if let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome {
+        let pair = downloads.entry(op.pair_key()?).or_default();
+        if let Outcome::Committed(file) | Outcome::Recovered(file) | Outcome::Removed(file) =
+            op.outcome
+        {
             let (revision, _, names, files) = expected
                 .entry(key)
-                .or_insert_with(|| (0, op.directory, BTreeMap::new(), BTreeMap::new()));
+                .or_insert_with(|| (0, op.directory.clone(), BTreeMap::new(), BTreeMap::new()));
             if op.baseline != *revision {
                 return Err(invalid());
             }
             *revision += 1;
-            files.insert(op.mapping.id, file);
-            names.insert(op.mapping.id, op.mapping);
+            if matches!(op.outcome, Outcome::Removed(_)) {
+                let previous = pair.files.get(&op.mapping.id).ok_or_else(invalid)?;
+                if previous.directory != op.directory
+                    || previous.identity != op.identity
+                    || previous.receipt() != Some(file)
+                    || previous.mapping != op.mapping
+                    || files.remove(&op.mapping.id) != Some(file)
+                    || names.remove(&op.mapping.id).as_ref() != Some(&op.mapping)
+                {
+                    return Err(invalid());
+                }
+            } else {
+                files.insert(op.mapping.id, file);
+                names.insert(op.mapping.id, op.mapping.clone());
+            }
         }
+        pair.record(&op);
     }
     let mut directories = db
         .prepare("SELECT scope,revision,names,files FROM directories")
@@ -168,7 +223,7 @@ fn verify_checkpoints(db: &Connection) -> io::Result<()> {
     if !expected.is_empty() {
         return Err(invalid());
     }
-    Ok(())
+    Ok(downloads)
 }
 
 impl Journal {
@@ -268,7 +323,7 @@ impl Journal {
         if id.len() != 32 || (!expected.is_empty() && expected != id) {
             return Err(invalid());
         }
-        verify_checkpoints(&tx)?;
+        let downloads = verify_checkpoints(&tx)?;
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
@@ -277,14 +332,17 @@ impl Journal {
             directory.sync_all()?;
             observe(Boundary::Migrated)?;
         }
-        Ok(Self(Arc::new(Database {
-            connection: Mutex::new(db),
-            ownership: Ownership { owner, directory },
-        })))
+        Ok(Self {
+            db: Arc::new(Database {
+                connection: Mutex::new(db),
+                ownership: Ownership { owner, directory },
+            }),
+            downloads,
+        })
     }
 
     pub(super) fn scratch(&self, root: &Path) -> io::Result<File> {
-        let directory = &self.0.ownership.directory;
+        let directory = &self.db.ownership.directory;
         if crate::folders::directory_key(&File::open(root)?)?
             != crate::folders::directory_key(directory)?
         {
@@ -294,11 +352,11 @@ impl Journal {
     }
 
     pub(super) fn deadlines(&self) -> Deadlines {
-        Deadlines(self.0.clone())
+        Deadlines(self.db.clone())
     }
 
     pub(super) fn runtime(&self) -> io::Result<(u64, bool)> {
-        self.0
+        self.db
             .lock()?
             .query_row("SELECT cursor,stopped FROM runtime", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -307,7 +365,7 @@ impl Journal {
     }
 
     pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {
-        self.0
+        self.db
             .lock()?
             .execute(
                 "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
@@ -320,7 +378,7 @@ impl Journal {
     pub(super) fn baseline(&self, directory: Directory, identity: &[u8]) -> io::Result<Baseline> {
         let key = scope(&directory, identity)?;
         let saved = self
-            .0
+            .db
             .lock()?
             .query_row(
                 "SELECT revision,names,files FROM directories WHERE scope=?1",
@@ -337,9 +395,46 @@ impl Journal {
         }
     }
 
+    pub(super) fn removals(
+        &self,
+        root: &Directory,
+        identity: &[u8],
+    ) -> io::Result<BTreeMap<u64, Verified>> {
+        let mut removed = BTreeMap::new();
+        if let Some(downloads) = self.downloads.get(&scope(root, identity)?) {
+            for (&id, op) in &downloads.files {
+                if let Outcome::Removed(file) = op.outcome {
+                    removed.insert(id, file.content);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(super) fn download(&self, key: &[u8], id: u64) -> io::Result<Option<Operation>> {
+        let Some(downloads) = self.downloads.get(key) else {
+            return Ok(None);
+        };
+        let Some(previous) = downloads.files.get(&id) else {
+            return Ok(None);
+        };
+        let Some(pending) = downloads.pending.get(&id) else {
+            return Ok(Some(previous.clone()));
+        };
+        if pending.len() != 1 || !matches!(previous.outcome, Outcome::Removed(_)) {
+            return Ok(None);
+        }
+        let request = pending.first().ok_or_else(invalid)?;
+        let op = self.get(request)?.ok_or_else(invalid)?;
+        if op.pair_key()? != key || op.mapping.id != id {
+            return Err(invalid());
+        }
+        Ok(Some(op))
+    }
+
     pub(super) fn get(&self, id: &str) -> io::Result<Option<Operation>> {
         let saved: Option<(Vec<u8>, Vec<u8>, bool)> = self
-            .0
+            .db
             .lock()?
             .query_row(
                 "SELECT data,scope,ambiguous FROM operations WHERE id=?1",
@@ -355,7 +450,7 @@ impl Journal {
     }
 
     pub(super) fn latest(&self, account: u64) -> io::Result<Option<String>> {
-        self.0
+        self.db
             .lock()?
             .query_row(
                 "SELECT id FROM operations WHERE account=?1 ORDER BY updated DESC LIMIT 1",
@@ -373,7 +468,7 @@ impl Journal {
         prefix: u64,
     ) -> io::Result<()> {
         let others: u64 = self
-            .0
+            .db
             .lock()?
             .query_row(
                 "SELECT coalesce(sum(reserved),0) FROM operations WHERE id<>?1 AND reserved>0",
@@ -393,17 +488,36 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn insert(&self, op: &Operation) -> io::Result<()> {
-        self.write(op, true, None, |_| Ok(()))
+    pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
+        let key = op.pair_key()?;
+        self.write(op, true, None, |_| Ok(()))?;
+        self.downloads.entry(key).or_default().record(op);
+        Ok(())
     }
 
     pub(super) fn save(
         &self,
         op: &Operation,
-        commit: Option<Baseline>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.write(op, false, commit, observe)
+        self.write(op, false, None, observe)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        op: &Operation,
+        baseline: Option<Baseline>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let key = op.pair_key()?;
+        self.write(
+            op,
+            matches!(op.outcome, Outcome::Removed(_)),
+            baseline,
+            observe,
+        )?;
+        self.downloads.entry(key).or_default().record(op);
+        Ok(())
     }
 
     fn write(
@@ -414,11 +528,16 @@ impl Journal {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         op.validate(&op.id)?;
-        if commit.is_some() != matches!(op.outcome, Outcome::Committed(_) | Outcome::Recovered(_)) {
+        if commit.is_some()
+            != matches!(
+                op.outcome,
+                Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)
+            )
+        {
             return Err(invalid());
         }
         let key = scope(&op.directory, &op.identity)?;
-        let mut db = self.0.lock()?;
+        let mut db = self.db.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
@@ -447,8 +566,18 @@ impl Journal {
                 return Err(invalid());
             }
             let receipt = op.receipt().ok_or_else(invalid)?;
-            baseline.files.insert(op.mapping.id, receipt);
-            let names = baseline.names.promote(op.mapping.clone())?.checkpoint()?;
+            let names = if matches!(op.outcome, Outcome::Removed(_)) {
+                if baseline.files.remove(&op.mapping.id) != Some(receipt)
+                    || baseline.names.get(op.mapping.id) != Some(&op.mapping)
+                {
+                    return Err(invalid());
+                }
+                baseline.names.forget(op.mapping.id);
+                baseline.names.checkpoint()?
+            } else {
+                baseline.files.insert(op.mapping.id, receipt);
+                baseline.names.promote(op.mapping.clone())?.checkpoint()?
+            };
             let files = serde_json::to_vec(&baseline.files)?;
             Baseline::reopen(
                 op.directory.clone(),
