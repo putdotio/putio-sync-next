@@ -64,6 +64,17 @@ impl Lease<'_> {
     }
 
     fn step(&self, command: &mut Command, seconds: u64, cleanup: bool) -> io::Result<()> {
+        let check_owner = || {
+            if cleanup || matches!(self.owner.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Ubuntu owner disconnected.",
+                ))
+            }
+        };
+        check_owner()?;
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut child = command.process_group(0).spawn()?;
         loop {
@@ -81,12 +92,9 @@ impl Lease<'_> {
                     "Ubuntu step deadline exceeded.",
                 ));
             }
-            if !cleanup && !matches!(self.owner.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            if let Err(error) = check_owner() {
                 crate::scratch::stop_group(&mut child)?;
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Ubuntu owner disconnected.",
-                ));
+                return Err(error);
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -165,6 +173,30 @@ mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn owner_loss_between_steps_allows_only_cleanup() -> io::Result<()> {
+        for notify in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (tx, owner) = mpsc::channel();
+            let lease = Lease {
+                root: root.path(),
+                owner,
+            };
+            let marker = root.path().join("lease");
+            lease.step(Command::new("/bin/mkdir").arg(&marker), 3, false)?;
+            if notify {
+                tx.send(()).map_err(io::Error::other)?;
+            }
+            drop(tx);
+            let mut next = Command::new(root.path().join("missing"));
+            let error = lease.step(&mut next, 3, false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            lease.step(Command::new("/bin/rmdir").arg(&marker), 3, true)?;
+            assert!(!marker.try_exists()?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn interruption_and_deadline_close_the_grandchild_pipe() -> io::Result<()> {
