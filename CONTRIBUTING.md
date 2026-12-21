@@ -136,6 +136,7 @@ The [Windows probe](crates/sync-testkit/src/runner/windows.rs) checks the tempor
 The [hosted job](.github/workflows/filenames.yml) opts into [stricter checks](xtask/tests/windows.rs) on NTFS with at least 2 GiB free:
 
 - `file_symlink`: create and read a file link. This needs Developer Mode or symlink privileges.
+- `directory_junction`: read through a junction, remove it and verify that the target file survives.
 - `rename_sharing`: confirm a reader can block a rename, then allow it with delete sharing. Check the bytes both times.
 - `cleanup`: remove the probe directory and confirm it is gone.
 

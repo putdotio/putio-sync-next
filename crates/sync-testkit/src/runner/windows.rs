@@ -12,10 +12,14 @@ use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_READ, GetDiskFreeSpaceExW, GetVolumeInformationByHandleW,
+use windows_sys::Win32::Foundation::{
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FindClose,
+    FindFirstFileW, GetDiskFreeSpaceExW, GetVolumeInformationByHandleW, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 
 fn filesystem(root: &Path) -> io::Result<String> {
     let file = File::create_new(root.join("volume"))?;
@@ -73,6 +77,41 @@ fn file_symlink(root: &Path) -> io::Result<bool> {
     Ok(link.is_symlink() && fs::read(link)? == b"sample")
 }
 
+fn is_junction(path: &Path) -> io::Result<bool> {
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut entry = WIN32_FIND_DATAW::default();
+    // SAFETY: name is NUL-terminated and entry is writable for this call.
+    let handle = unsafe { FindFirstFileW(name.as_ptr(), &mut entry) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: FindFirstFileW returned a valid search handle owned by this call.
+    if unsafe { FindClose(handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let required = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    Ok(entry.dwFileAttributes & required == required
+        && entry.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)
+}
+
+fn directory_junction(root: &Path) -> io::Result<bool> {
+    let target = root.join("directory");
+    let link = root.join("junction");
+    fs::create_dir(&target)?;
+    fs::write(target.join("sample"), b"keep")?;
+    let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    let result = Command::new(Path::new(&windows).join("System32/cmd.exe"))
+        .current_dir(root)
+        .args(["/d", "/c", "mklink", "/J", "junction", "directory"])
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other("Cannot create a directory junction."));
+    }
+    let linked = is_junction(&link)? && fs::read(link.join("sample"))? == b"keep";
+    fs::remove_dir(&link)?;
+    Ok(linked && fs::read(target.join("sample"))? == b"keep")
+}
+
 fn rename_sharing(root: &Path, share: u32) -> io::Result<bool> {
     let from = root.join("from");
     let to = root.join("to");
@@ -121,12 +160,14 @@ pub(crate) fn probe() -> io::Result<Value> {
     let filesystem = observed("filesystem", filesystem(&root));
     let disk = observed("disk", disk(&root));
     let symlink = observed("file_symlink", file_symlink(&root)).unwrap_or(false);
+    let junction = observed("directory_junction", directory_junction(&root)).unwrap_or(false);
     let sharing =
         observed("rename_sharing", rename_sharing(&root, FILE_SHARE_READ)).unwrap_or(false);
     let cleanup = observed("cleanup", dir.close().and_then(|()| root.try_exists())) == Some(false);
     Ok(json!({
         "os":OS, "arch":ARCH, "filesystem":filesystem, "disk":disk,
-        "file_symlink":symlink, "rename_sharing":sharing, "cleanup":cleanup,
+        "file_symlink":symlink, "directory_junction":junction,
+        "rename_sharing":sharing, "cleanup":cleanup,
         "loopback":loopback().is_ok(), "interactive_terminal":io::stdin().is_terminal(),
         "pty":null, "unix_socket":null, "private_profile":null, "executable":null,
         "desktop_session_detected":null, "interactive_desktop":false,
@@ -134,6 +175,19 @@ pub(crate) fn probe() -> io::Result<Value> {
         "rustc":output(Command::new("rustc").arg("--version"))?,
         "cargo":output(Command::new("cargo").arg("--version"))?,
     }))
+}
+
+#[test]
+#[ignore = "requires the hosted NTFS fixture and directory symlink privileges"]
+fn ordinary_directories_and_directory_symlinks_are_not_junctions() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("directory");
+    fs::create_dir(&target)?;
+    let link = dir.path().join("symlink");
+    std::os::windows::fs::symlink_dir(&target, &link)?;
+    assert!(!is_junction(&target)?);
+    assert!(!is_junction(&link)?);
+    dir.close()
 }
 
 #[test]
