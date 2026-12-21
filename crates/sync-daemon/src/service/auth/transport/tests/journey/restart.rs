@@ -314,6 +314,28 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
                         .retire_upload_location(7, REQUEST, |_| panic!("unexpected cleanup"))
                         .is_err()
                 );
+                if lost {
+                    let fresh = listing(2, DATA)?;
+                    let recover = |owner: &mut Profile| {
+                        owner.begin_upload(&fresh, 2, "files", 2, REQUEST, |_| {
+                            panic!("duplicate POST")
+                        })
+                    };
+                    assert_eq!(recover(&mut owner)?, RemoteDecision::Recovered);
+                    let saved = owner.runtime()?;
+                    drop(owner);
+                    let mut reopened = Profile::open(&profile)?;
+                    let op = reopened.operation(7, REQUEST)?;
+                    let binding = serde_json::to_value(&op)?["upload"].take();
+                    assert!(!binding.is_null(), "lost the private session binding");
+                    let progress: Progress = serde_json::from_value(binding)?;
+                    assert_eq!(op.outcome, Outcome::Recovered(progress.source()));
+                    assert_eq!(progress.phase(), Phase::ReceiptUnknown);
+                    assert!(progress.matches_session(&location.load().unwrap()));
+                    assert!(reopened.upload_wakeups(7)?.is_empty());
+                    assert_eq!(recover(&mut reopened)?, RemoteDecision::Recovered);
+                    assert_eq!(reopened.runtime()?, saved);
+                }
                 Ok(())
             })
             .await
@@ -341,7 +363,9 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
             )
         };
         assert_eq!(stored, DATA);
-        check_pending(&root, expected, (9, 9))?;
+        if !lost {
+            check_pending(&root, expected, (9, 9))?;
+        }
     }
     Ok(())
 }
