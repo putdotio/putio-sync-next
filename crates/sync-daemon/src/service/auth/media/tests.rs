@@ -1,28 +1,57 @@
+mod integrity;
+
 use super::*;
 use putio_sdk::{AccessToken, Request, Transport};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::thread;
 
 const SIGNED: &str = "/object/42?ticket=a%2Fb%3D&part=one+two&part=%26";
 const FILE: FileId = FileId::new(42);
 
-struct Api;
+struct Api(VecDeque<Value>);
 
 impl Transport for Api {
     async fn send(&mut self, request: Request) -> io::Result<Response> {
-        assert!(request.url.ends_with("/account/info?download_token=1"));
         assert!(request.headers == [("Authorization", "Token synthetic-api".into())]);
+        let body = if request.url.ends_with("/account/info?download_token=1") {
+            json!({"status":"OK","info":{"user_id":7,"download_token":"synthetic-media"}})
+        } else {
+            assert!(request.url.ends_with("/files/42"));
+            json!({"status":"OK","file":self.0.pop_front().expect("unexpected metadata request")})
+        };
         Ok(Response {
             status: 200,
             headers: vec![],
-            body: br#"{"status":"OK","info":{"user_id":7,"download_token":"synthetic-media"}}"#
-                .to_vec(),
+            body: serde_json::to_vec(&body)?,
         })
+    }
+}
+
+fn api(files: impl Into<VecDeque<Value>>) -> putio_sdk::Client<Api> {
+    let token = AccessToken::new("synthetic-api".into()).unwrap();
+    putio_sdk::Client::new(Api(files.into()), Some(token))
+}
+
+fn metadata(bytes: &[u8]) -> Value {
+    json!({
+        "id": FILE.get(), "parent_id": 0, "file_type": "FILE", "name": "fixture.bin",
+        "size": bytes.len(), "updated_at": "fixture-v1",
+        "crc32": format!("{:08x}", crc32fast::hash(bytes)),
+    })
+}
+
+async fn source<'a>(bytes: &'a [u8], api: &mut putio_sdk::Client<Api>) -> FixtureSource<'a> {
+    FixtureSource {
+        file: api.file(FILE).await.unwrap(),
+        bytes,
     }
 }
 
@@ -32,7 +61,7 @@ fn exchange(
     host: &str,
     path: &str,
     offset: Option<u64>,
-    response: &str,
+    response: &[u8],
 ) {
     let (tcp, _) = listener.accept().unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -70,7 +99,7 @@ fn exchange(
         expected.swap_remove(index);
     }
     assert!(expected.is_empty(), "missing request header");
-    stream.get_mut().write_all(response.as_bytes()).unwrap();
+    stream.get_mut().write_all(response).unwrap();
     stream.get_mut().flush().unwrap();
 }
 
@@ -82,30 +111,49 @@ impl Drop for Wake {
     }
 }
 
-struct Stage(File);
+struct Stage {
+    file: File,
+    corrupt_prefix_on_write: bool,
+}
+
+impl Read for Stage {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        assert!(bytes.len() <= BLOCK);
+        self.file.read(bytes)
+    }
+}
+
+impl Seek for Stage {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
 
 impl Write for Stage {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         assert!(bytes.len() <= BLOCK);
-        self.0.write(bytes)
+        if self.corrupt_prefix_on_write {
+            self.file.write_all_at(b"x", 0)?;
+        }
+        self.file.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.file.flush()
     }
 }
 
 impl Stage {
     fn verify(&mut self, expected: &[u8]) -> io::Result<u64> {
-        let size = self.0.metadata()?.len();
+        let size = self.file.metadata()?.len();
         if size != expected.len() as u64 {
             return Err(invalid());
         }
-        self.0.rewind()?;
+        self.file.rewind()?;
         let mut buffer = [0; BLOCK];
         for chunk in expected.chunks(BLOCK) {
             let actual = &mut buffer[..chunk.len()];
-            self.0.read_exact(actual)?;
+            self.file.read_exact(actual)?;
             if actual != chunk {
                 return Err(invalid());
             }
@@ -115,7 +163,7 @@ impl Stage {
 }
 
 fn run(
-    script: impl IntoIterator<Item = (Option<u64>, String)> + Send,
+    script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
     exercise: impl AsyncFnOnce(&mut Media, &Account, &mut Stage),
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -137,7 +185,10 @@ fn run(
             .unwrap(),
     );
     let root = tempfile::tempdir().unwrap();
-    let mut stage = Stage(tempfile::tempfile_in(root.path()).unwrap());
+    let mut stage = Stage {
+        file: tempfile::tempfile_in(root.path()).unwrap(),
+        corrupt_prefix_on_write: false,
+    };
     thread::scope(|scope| {
         let listener = &listener;
         scope.spawn(move || {
@@ -145,7 +196,7 @@ fn run(
                 "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=fixture.test; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             for (offset, response) in script {
-                exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, &redirect);
+                exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, redirect.as_bytes());
                 exchange(listener, &config, MEDIA, SIGNED, offset, &response);
             }
             let (end, _) = listener.accept().unwrap();
@@ -158,24 +209,23 @@ fn run(
             .build()
             .unwrap()
             .block_on(async {
-                let token = AccessToken::new("synthetic-api".into()).unwrap();
-                let account = putio_sdk::Client::new(Api, Some(token))
-                    .account()
-                    .await
-                    .unwrap();
+                let account = api([]).account().await.unwrap();
                 exercise(&mut media, &account, &mut stage).await;
             });
     });
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
 
-fn reply(status: u16, headers: &str, body: &str) -> String {
-    format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\n{headers}\r\n\r\n{body}")
+fn reply(status: u16, headers: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut response =
+        format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\n{headers}\r\n\r\n").into_bytes();
+    response.extend_from_slice(body.as_ref());
+    response
 }
 
 #[test]
 fn streams_a_signed_redirect_without_forwarding_authorization() {
-    let data = "0123456789abcdef".repeat(4097);
+    let data = b"\x00\xff\r\n0123456789abcdef".repeat(4097);
     let size = data.len() as u64;
     let headers = format!(
         "Content-Range: bytes 0-{}/{size}\r\nContent-Length: {size}",
@@ -184,8 +234,13 @@ fn streams_a_signed_redirect_without_forwarding_authorization() {
     run(
         [(Some(0), reply(206, &headers, &data))],
         async |media, account, stage| {
-            media.download(account, FILE, 0, size, stage).await.unwrap();
-            stage.verify(data.as_bytes()).unwrap();
+            let mut api = api([metadata(&data), metadata(&data)]);
+            let source = source(&data, &mut api).await;
+            media
+                .download(account, &mut api, &source, 0, stage)
+                .await
+                .unwrap();
+            stage.verify(&data).unwrap();
         },
     );
 }
@@ -205,14 +260,18 @@ fn resumes_only_the_missing_suffix_after_disconnect() {
     run(
         [(Some(0), interrupted), (Some(3), suffix)],
         async |media, account, stage| {
+            let file = metadata(b"abcdefgh");
+            let mut api = api([file.clone(), file.clone(), file]);
+            let source = source(b"abcdefgh", &mut api).await;
             let error = media
-                .download(account, FILE, 0, 8, stage)
+                .download(account, &mut api, &source, 0, stage)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
             let offset = stage.verify(b"abc").unwrap();
+            stage.rewind().unwrap();
             media
-                .download(account, FILE, offset, 8, stage)
+                .download(account, &mut api, &source, offset, stage)
                 .await
                 .unwrap();
             stage.verify(b"abcdefgh").unwrap();
@@ -238,10 +297,7 @@ fn rejects_ignored_or_wrong_ranges_before_appending_and_short_clean_eof() {
         async |media, account, stage| {
             stage.write_all(b"abc").unwrap();
             for expected in [b"abc".as_slice(), b"abc", b"abcde"] {
-                let error = media
-                    .download(account, FILE, 3, 8, stage)
-                    .await
-                    .unwrap_err();
+                let error = media.stream(account, FILE, 3, 8, stage).await.unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::InvalidData);
                 stage.verify(expected).unwrap();
             }
@@ -257,11 +313,15 @@ fn matching_range_and_length_do_not_verify_corrupt_bytes() {
         "abxd",
     );
     run([(Some(0), corrupt)], async |media, account, stage| {
-        media.download(account, FILE, 0, 4, stage).await.unwrap();
-        assert_eq!(
-            stage.verify(b"abcd").unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
+        let file = metadata(b"abxd");
+        let mut api = api([file.clone(), file]);
+        let source = source(b"abcd", &mut api).await;
+        let error = media
+            .download(account, &mut api, &source, 0, stage)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        stage.verify(b"abxd").unwrap();
     });
 }
 
@@ -272,12 +332,17 @@ fn empty_files_require_an_unranged_200() {
     run(
         [(None, rejected), (None, empty)],
         async |media, account, stage| {
+            let mut api = api([metadata(b""), metadata(b"")]);
+            let source = source(b"", &mut api).await;
             let error = media
-                .download(account, FILE, 0, 0, stage)
+                .download(account, &mut api, &source, 0, stage)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
-            media.download(account, FILE, 0, 0, stage).await.unwrap();
+            media
+                .download(account, &mut api, &source, 0, stage)
+                .await
+                .unwrap();
             stage.verify(b"").unwrap();
         },
     );
@@ -288,10 +353,7 @@ fn rate_limit_blocks_a_second_attempt_without_reading_the_body() {
     let limited = reply(429, "Retry-After: 600\r\nContent-Length: 100", "");
     run([(Some(0), limited)], async |media, account, stage| {
         for _ in 0..2 {
-            let error = media
-                .download(account, FILE, 0, 8, stage)
-                .await
-                .unwrap_err();
+            let error = media.stream(account, FILE, 0, 8, stage).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
         }
         assert_eq!(
