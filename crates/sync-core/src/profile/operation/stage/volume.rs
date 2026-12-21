@@ -503,6 +503,101 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
 }
 
 #[test]
+fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
+    let pair = Pair::new(false)?;
+    pair.prepare(FIRST, b"abc")?;
+    pair.prepare(SECOND, b"abc")?;
+    pair.step(FIRST, b"abc", Goal::Stage)?;
+    pair.step(FIRST, b"abc", Goal::Verify)?;
+    let interrupted = Profile::open(&pair.root)?.advance(
+        7,
+        FIRST,
+        Goal::Commit,
+        SystemTime::now(),
+        || pair.source(b"abc"),
+        |at| {
+            if at == Boundary::BeforeInstall {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(interrupted.unwrap_err().to_string(), "interrupted");
+    let mut profile = Profile::open(&pair.root)?;
+    let result = profile.stage_with(
+        7,
+        SECOND,
+        SystemTime::now(),
+        || pair.source(b"abc"),
+        |_, _, _| panic!("requested a second stream"),
+        |_| Ok(()),
+    );
+    assert!(result.unwrap_err().to_string().contains(FIRST));
+    assert_eq!(profile.operation(7, SECOND)?.outcome, Outcome::Intent);
+    drop(profile);
+    pair.step(FIRST, b"abc", Goal::Commit)?;
+    assert_eq!(fs::read(pair.target)?, b"abc");
+    Ok(())
+}
+
+#[test]
+fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()> {
+    for replace in [false, true] {
+        for boundary in [Boundary::BeforeInstall, Boundary::Installed] {
+            let pair = Pair::new(false)?;
+            let prepare = |id: &str, data: &[u8]| {
+                let mut profile = Profile::open(&pair.root)?;
+                let revision = profile.current()?.0;
+                profile.prepare_local(&pair.source(data)?, revision, "films", 42, id, |_| Ok(()))
+            };
+            if replace {
+                prepare(FIRST, b"old")?;
+                for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+                    pair.step(FIRST, b"old", goal)?;
+                }
+            }
+            assert!(prepare(SECOND, b"new")?.staging.is_none());
+            pair.step(SECOND, b"new", Goal::Stage)?;
+            pair.step(SECOND, b"new", Goal::Verify)?;
+            let stage = pair.root.join(format!("{SECOND}.stage"));
+            let changed = if boundary == Boundary::BeforeInstall {
+                &stage
+            } else {
+                &pair.target
+            };
+            let result = Profile::open(&pair.root)?.advance(
+                7,
+                SECOND,
+                Goal::Commit,
+                SystemTime::now(),
+                || pair.source(b"new"),
+                |at| {
+                    if at == boundary {
+                        assert_eq!(fs::read(changed)?, b"new");
+                        fs::write(changed, b"bad")?;
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(pair.target.try_exists()?, boundary == Boundary::Installed);
+            assert_eq!(fs::read(changed)?, b"bad");
+            if replace {
+                assert_eq!(
+                    fs::read(pair.root.join(format!("{SECOND}.previous")))?,
+                    b"old"
+                );
+            }
+            let op = Profile::open(&pair.root)?.operation(7, SECOND)?;
+            assert!(matches!(op.outcome, Outcome::Ambiguous(_)));
+            assert!(op.claimed());
+            assert!(prepare(THIRD, b"new").is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn late_changes_never_publish_a_substitute_or_overwrite_an_occupant() -> io::Result<()> {
     for swap in [false, true] {
         let pair = Pair::new(false)?;

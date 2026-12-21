@@ -84,16 +84,13 @@ impl Profile {
         scratch: &File,
         poll: &Poll,
     ) -> io::Result<()> {
-        if op.staging.is_some() {
-            self.check_scratch(op)?;
-            op.staged(scratch, poll)?;
-            if let super::Change::Replace(old) = op.change
-                && super::receipt(scratch, &op.backup())? != Some(old)
-            {
-                return Err(stale());
-            }
+        self.check_scratch(op)?;
+        if let super::Change::Replace(old) = op.change
+            && super::receipt(scratch, &op.backup())? != Some(old)
+        {
+            return Err(stale());
         }
-        Ok(())
+        op.staged(scratch, poll).map(|_| ())
     }
 }
 
