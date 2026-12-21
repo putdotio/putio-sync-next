@@ -1,3 +1,5 @@
+use crate::capabilities::{REQUIRED, output, require_capabilities};
+pub use crate::capabilities::{ROOT_REMEDY, checkout_root, doctor};
 use crate::scratch::{BUILD_SECONDS, DISK_MIB, RUN_SECONDS, Scratch, WORKERS};
 use nix::sys::statfs::statfs;
 use serde_json::{Value, json};
@@ -12,15 +14,6 @@ use std::process::Command;
 
 const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
 const MAX_BUNDLE: u64 = 65536;
-pub const ROOT_REMEDY: &str =
-    "Run cargo xtask from the checkout root containing Cargo.toml and xtask/.";
-const IPC_REMEDY: &str = "Use a TMPDIR on a filesystem that supports Unix socket bind and connect.";
-
-pub fn checkout_root() -> bool {
-    Path::new("Cargo.toml").is_file()
-        && Path::new("xtask/Cargo.toml").is_file()
-        && (Path::new(".git").exists() || Path::new(".archive-revision").is_file())
-}
 
 pub fn probe_ipc() -> io::Result<()> {
     let socket = Path::new("./owner.sock");
@@ -37,17 +30,6 @@ fn supports_ipc(dir: &Path) -> io::Result<bool> {
         .arg("__probe_ipc")
         .status()?
         .success())
-}
-
-fn output(command: &mut Command) -> io::Result<String> {
-    let result = command.output()?;
-    if !result.status.success() {
-        return Err(io::Error::other("Runner prerequisite unavailable."));
-    }
-    Ok(String::from_utf8(result.stdout)
-        .map_err(io::Error::other)?
-        .trim()
-        .to_owned())
 }
 
 fn hex(value: &str, size: usize) -> bool {
@@ -92,7 +74,7 @@ fn digest(path: &Path) -> io::Result<String> {
     Ok(hash.to_owned())
 }
 
-fn probe() -> io::Result<Value> {
+pub(crate) fn probe() -> io::Result<Value> {
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
@@ -136,48 +118,6 @@ fn probe() -> io::Result<Value> {
     });
     dir.close()?;
     Ok(capabilities)
-}
-
-pub fn doctor(json: bool) -> io::Result<bool> {
-    let capabilities = probe()?;
-    let ready = crate::api::reject_ambient_auth().is_ok()
-        && require_capabilities(&capabilities, None).is_ok();
-    let status = if ready { "passed" } else { "blocked" };
-    let message = if capabilities["unix_socket"] == true {
-        ""
-    } else {
-        IPC_REMEDY
-    };
-    if json {
-        println!(
-            "{}",
-            json!({"check":"runner","version":2,"status":status,"capabilities":capabilities,"message":message})
-        );
-    } else {
-        println!("{status}: runner {capabilities} {message}");
-    }
-    Ok(ready)
-}
-
-const REQUIRED: [&str; 6] = [
-    "pty",
-    "loopback",
-    "unix_socket",
-    "executable",
-    "disk",
-    "private_profile",
-];
-
-fn require_capabilities(platform: &Value, required: Option<&str>) -> io::Result<()> {
-    if platform["unix_socket"] != true {
-        return Err(io::Error::other(IPC_REMEDY));
-    }
-    if !REQUIRED.iter().all(|key| platform[key] == true)
-        || required.is_some_and(|key| !REQUIRED.contains(&key))
-    {
-        return Err(io::Error::other("Missing required runner capability."));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,21 +423,5 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&stdout)?, report);
         assert_eq!(fs::read_dir(dir)?.count(), 0);
         root.close()
-    }
-
-    #[test]
-    fn missing_socket_blocks_even_when_every_other_capability_is_available() {
-        let mut platform = json!({});
-        for key in REQUIRED {
-            platform[key] = json!(true);
-        }
-        assert!(require_capabilities(&platform, None).is_ok());
-        platform["unix_socket"] = json!(false);
-        assert_eq!(
-            require_capabilities(&platform, None)
-                .unwrap_err()
-                .to_string(),
-            IPC_REMEDY
-        );
     }
 }

@@ -12,7 +12,7 @@ use std::{fs, thread};
 
 pub const BUILD_SECONDS: u64 = 300;
 pub const RUN_SECONDS: u64 = 60;
-pub const DISK_MIB: u64 = 2048;
+pub use crate::capabilities::DISK_MIB;
 pub const WORKERS: usize = 2;
 
 pub fn reexec() -> io::Result<Command> {

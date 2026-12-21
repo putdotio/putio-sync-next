@@ -118,11 +118,26 @@ Replay rebuilds local executables. Compare each run's SHA-256 values separately 
 Review the allowlisted observations before sharing. Keep raw diagnostics private.
 
 Use `cargo xtask doctor --json` from the checkout root to check the runner.
-If `unix_socket` is false, set `TMPDIR` to a filesystem that permits Unix sockets.
+On Linux or macOS, if `unix_socket` is false, set `TMPDIR` to a filesystem that permits Unix sockets.
 The probe binds and connects to `./owner.sock` inside a private directory.
 A detected desktop session cannot establish isolated input coverage.
 `cargo xtask scenario shared-state --require interactive_desktop --json` must report `blocked`.
 The same applies to `volume_mount` and `installed_client`.
+
+### Windows runner
+
+On Windows, `cargo xtask doctor --json` reports the runner as `blocked` and exits `1`.
+`cargo xtask scenario shared-state --seed 42 --json` exits `3` with the same blocker.
+Run shared-state on Linux or macOS until Windows clients and IPC are available.
+With the workspace prerequisites installed, `verify` runs the other gates and fails at `sync-scenario`.
+
+The [Windows probe](crates/sync-testkit/src/runner/windows.rs) checks the temporary volume and loopback.
+`null` means unknown or untested. `false` means a check failed or the runner lacks that capability.
+The [hosted job](.github/workflows/filenames.yml) opts into [stricter checks](xtask/tests/windows.rs) on NTFS with at least 2 GiB free:
+
+- `file_symlink`: create and read a file link. This needs Developer Mode or symlink privileges.
+- `rename_sharing`: confirm a reader can block a rename, then allow it with delete sharing. Check the bytes both times.
+- `cleanup`: remove the probe directory and confirm it is gone.
 
 ### Disposable Ubuntu
 
