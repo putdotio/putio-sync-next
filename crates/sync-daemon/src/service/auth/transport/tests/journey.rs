@@ -228,9 +228,46 @@ fn failure(result: io::Result<impl std::fmt::Debug>, expected: ErrorKind) {
 }
 
 fn check_private(root: &Path) -> io::Result<()> {
-    let db = fs::read(root.join("runtime.sqlite"))?;
     let marker = b"fixture-private";
-    assert!(!db.windows(marker.len()).any(|part| part == marker));
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = root.join(format!("runtime.sqlite{suffix}"));
+        let bytes = match fs::read(path) {
+            Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if bytes.windows(marker.len()).any(|part| part == marker) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Private upload location in SQLite storage.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn privacy_check_catches_an_uncheckpointed_location() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let db = rusqlite::Connection::open(root.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE probe(value TEXT);",
+    )
+    .map_err(io::Error::other)?;
+    check_private(root)?;
+    db.execute("INSERT INTO probe VALUES (?1)", [LOCATION])
+        .map_err(io::Error::other)?;
+    let contains = |bytes: Vec<u8>| {
+        bytes
+            .windows(LOCATION.len())
+            .any(|part| part == LOCATION.as_bytes())
+    };
+    assert!(!contains(fs::read(root.join("runtime.sqlite"))?));
+    assert!(contains(fs::read(root.join("runtime.sqlite-wal"))?));
+    assert_eq!(
+        check_private(root).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     Ok(())
 }
 

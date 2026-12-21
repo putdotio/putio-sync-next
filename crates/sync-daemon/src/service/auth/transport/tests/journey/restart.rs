@@ -81,6 +81,7 @@ pub(in crate::service::auth) fn interrupt(
             assert_eq!(snapshot.account, Some(7));
             assert_eq!(snapshot.cursor, profile.runtime()?.0);
             assert!(location.load().unwrap().location() == LOCATION);
+            check_private(root)?;
             drop(owner);
             drop(profile);
             check_pending(root, Phase::Bound, (0, 0))?;
@@ -131,6 +132,7 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                     Some(Duration::ZERO)
                 );
                 assert!(owner.operation(7, REQUEST)?.upload_cleanup_pending());
+                check_private(&profile)?;
                 drop(auth);
                 drop(transport);
                 drop(owner);
