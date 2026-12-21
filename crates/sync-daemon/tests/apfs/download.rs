@@ -7,25 +7,26 @@ use std::time::SystemTime;
 use sync_client::{Command, Outcome, Step, call};
 use sync_core::folders::{Catalog, Entry, FileId};
 use sync_core::planner::Receipt;
-use sync_core::profile::{Outcome as State, Profile, Source};
+use sync_core::profile::{Boundary, Outcome as State, Profile, Source};
 use sync_testkit::api::{Client, Fixture, NAME, RANGE, VALIDATE};
 
 pub(super) const COMPLETE: &str =
     "APFS download=published ranges=0,3 replacement=unchanged restart=committed next_plan=empty";
-pub(super) const FIRST: &str =
-    "APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty";
+pub(super) const FIRST: &str = "APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored";
 const REQUEST: &str = "00000000000000000000000000000001";
 const DATA: &[u8; 8] = b"abcdefgh";
 const PREFIX: &[u8] = b"abc";
 
-fn source() -> io::Result<Source> {
-    let mut catalog = Catalog::new(
+fn catalog(extra: Option<&str>) -> io::Result<Catalog> {
+    Catalog::new(
         7,
         [
             (1, 0, "Films", true),
             (2, 1, NAME, false),
             (3, 0, "Music", true),
         ]
+        .into_iter()
+        .chain(extra.map(|name| (4, 1, name, false)))
         .map(|(id, parent, name, directory)| Entry {
             id: FileId::new(id),
             parent: FileId::new(parent),
@@ -33,7 +34,11 @@ fn source() -> io::Result<Source> {
             directory,
         }),
     )?
-    .with_complete_trees(&[FileId::new(1), FileId::new(3)])?;
+    .with_complete_trees(&[FileId::new(1), FileId::new(3)])
+}
+
+fn source() -> io::Result<Source> {
+    let mut catalog = catalog(None)?;
     catalog.verify_bytes(2, DATA)?;
     Source::new(catalog, Default::default())
 }
@@ -201,6 +206,39 @@ impl<'a> Partial<'a> {
     }
 }
 
+fn interrupted_refresh(profile: &Path, films: &Path, name: &str) -> io::Result<String> {
+    let mut owner = Profile::open(profile)?;
+    let revision = owner.current()?.0;
+    let refresh = || Source::new(catalog(None)?, [(2, b"replaced".to_vec())].into());
+    let error = owner
+        .rescan_local(7, revision, "films", SystemTime::now(), refresh, |at| {
+            if at == Boundary::Installed {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let pending = owner.latest(7)?.unwrap();
+    assert!(matches!(pending.outcome, State::Ambiguous(_)));
+    assert_eq!(fs::read(films.join(NAME))?, b"replaced");
+    let competing = Source::new(
+        catalog(Some(name))?,
+        [(2, DATA.to_vec()), (4, b"new film".to_vec())].into(),
+    )?;
+    let before = owner.runtime()?;
+    let request = "00000000000000000000000000000002";
+    let error = owner
+        .prepare_local(&competing, revision, "films", 4, request, |_| {
+            panic!("competing claim")
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains(&pending.id), "{error}");
+    assert!(owner.operation(7, request).is_err());
+    assert_eq!(owner.runtime()?, before);
+    Ok(pending.id)
+}
+
 fn first_download(
     profile: &Path,
     films: &Path,
@@ -215,6 +253,7 @@ fn first_download(
     let target = films.join(name);
     let marker = fs::read(films.join(".putio-sync-root"))?;
     let previous = films.join(NAME).metadata()?.ino();
+    let pending = interrupted_refresh(profile, films, name)?;
     let replica = serde_json::to_vec(&[(2, NAME, DATA), (4, name, b"new film")])?;
     fs::write(profile.join("replica.json"), &replica)?;
     let (cursor, revision) = {
@@ -232,6 +271,17 @@ fn first_download(
         )
     };
     let refuse = |problem: &str| -> io::Result<()> {
+        {
+            let mut owner = Profile::open(profile)?;
+            let before = owner.operation(7, &pending)?.outcome;
+            assert!(
+                owner
+                    .rollback(7, &pending, |_| panic!("rollback on unverified volume"))
+                    .is_err()
+            );
+            assert_eq!(owner.operation(7, &pending)?.outcome, before);
+            assert_eq!(owner.runtime()?.0, cursor);
+        }
         let _daemon = start(profile)?;
         assert!(scan().unwrap_err().to_string().contains(problem));
         let snapshot = call(profile, Command::Snapshot)?;
@@ -249,6 +299,17 @@ fn first_download(
     refuse("Restore the original drive")?;
     assert!(tree(films)? == replacement);
     reconnect()?;
+    assert_eq!(fs::read(films.join(NAME))?, b"replaced");
+    let cursor = {
+        let mut owner = Profile::open(profile)?;
+        assert_eq!(
+            owner.rollback(7, &pending, |_| Ok(()))?.outcome,
+            State::RolledBack
+        );
+        assert_eq!(films.join(NAME).metadata()?.ino(), previous);
+        assert_eq!(fs::read(films.join(NAME))?, DATA);
+        owner.runtime()?.0
+    };
     assert!(!target.try_exists()?);
     let before = tree(films)?;
     let daemon = start(profile)?;
