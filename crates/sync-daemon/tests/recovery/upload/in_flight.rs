@@ -267,6 +267,79 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
 }
 
 #[test]
+fn download_controls_arriving_during_recovery_prevent_publication() -> io::Result<()> {
+    for phase in ["Staged", "Verified"] {
+        for cancel in [false, true] {
+            let case = Case::new()?;
+            let owner = case.pair()?;
+            let bytes = 42u64.to_be_bytes();
+            case.files(&[(2, MOVIE, &bytes)])?;
+            for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+                fs::write(case.root.join(marker), [])?;
+            }
+            let error = case
+                .call(Command::RescanLocal {
+                    account: 7,
+                    revision: 2,
+                    name: "films".into(),
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("interrupted range"));
+            let id = case.call(Command::Snapshot)?.operation.unwrap().request;
+            let stage = case.root.join(format!("{id}.stage"));
+            let inode = stage.metadata()?.ino();
+            let target = case.local.join(MOVIE);
+            drop(owner);
+            fs::remove_file(case.root.join("interrupt-range"))?;
+            case.hold(phase)?;
+            let owner = case.spawn()?;
+            case.paused(phase)?;
+            let inspect = send(&case, op(&id, Step::Inspect))?;
+            let control = send(
+                &case,
+                if cancel {
+                    op(&id, Step::Cancel)
+                } else {
+                    Command::Stop
+                },
+            )?;
+            case.release()?;
+            let observed = reply(inspect)?.operation.unwrap().outcome;
+            let expected = if phase == "Staged" {
+                Outcome::Staged
+            } else {
+                Outcome::Verified
+            };
+            assert_eq!(observed, expected, "published before queued control");
+            let result = reply(control)?;
+            assert!(!target.try_exists()?);
+            drop(owner);
+            let owner = case.start()?;
+            if cancel {
+                assert_eq!(result.operation.unwrap().outcome, Outcome::Cancelled);
+                assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Cancelled);
+                assert!(!target.try_exists()?);
+            } else {
+                assert!(result.stopped);
+                assert!(case.call(Command::Snapshot)?.stopped);
+                assert_eq!(case.status(op(&id, Step::Inspect))?, expected);
+                assert!(!target.try_exists()?);
+                case.call(Command::Start)?;
+                wait(|| target.try_exists())?;
+                assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
+                assert_eq!(target.metadata()?.ino(), inode);
+                assert_eq!(fs::read(target)?, bytes);
+            }
+            drop(owner);
+            let record = case._fixture.finish()?;
+            assert_eq!(record.range_starts, [0, 3]);
+            assert!(record.uploaded.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_download_cancel_runs_before_start_recovery() -> io::Result<()> {
     let case = Case::new()?;
     let music = case.local.with_file_name("music");

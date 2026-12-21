@@ -47,9 +47,10 @@ impl Owner {
         profile: &mut Profile,
         root: &Path,
         wakeups: &mut crate::service::recovery::DownloadWakeups,
+        control: impl Fn() -> bool,
     ) -> io::Result<Option<std::time::Duration>> {
         if let (None, Some(catalog)) = (&self.auth, self.listing.catalog()) {
-            return wakeups.next(profile, root, catalog.account());
+            return wakeups.next(profile, root, catalog.account(), control);
         }
         Ok(None)
     }

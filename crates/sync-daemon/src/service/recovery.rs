@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use sync_client::{Command, Operation, Outcome, Step};
@@ -207,6 +208,7 @@ impl DownloadWakeups {
         profile: &mut Profile,
         root: &Path,
         account: u64,
+        control: impl Fn() -> bool,
     ) -> io::Result<Option<Duration>> {
         if !root.join("resume-downloads").try_exists()?
             || !root.join("range-download").try_exists()?
@@ -225,14 +227,19 @@ impl DownloadWakeups {
         let due = matches!(self.schedule, Schedule::Resume)
             || matches!(self.schedule, Schedule::Waiting(at) if at <= now);
         if due || !self.retries.is_empty() {
+            pending.retain(|request| due || self.retries.contains(request));
+            self.retries.clear();
             self.schedule = Schedule::Idle;
-            let retries = std::mem::take(&mut self.retries);
-            for request in pending {
-                if !due && !retries.contains(&request) {
-                    continue;
-                }
-                if let Err(error) = resume_stream(profile, root, account, &request) {
-                    eprintln!("Cannot resume fixture download: {}", error.kind());
+            let mut selected = pending.into_iter();
+            while let Some(request) = selected.next() {
+                match resume_stream(profile, root, account, &request, &control) {
+                    Ok(ControlFlow::Break(())) => {
+                        self.retries.insert(request);
+                        self.retries.extend(selected);
+                        return Ok(Some(Duration::from_millis(10)));
+                    }
+                    Ok(ControlFlow::Continue(())) => {}
+                    Err(error) => eprintln!("Cannot resume fixture download: {}", error.kind()),
                 }
             }
             pending = profile.interrupted_streams(account)?;
@@ -300,14 +307,18 @@ fn resume_stream(
     root: &Path,
     account: u64,
     request: &str,
-) -> io::Result<()> {
+    control: impl Fn() -> bool,
+) -> io::Result<ControlFlow<()>> {
+    if control() {
+        return Ok(ControlFlow::Break(()));
+    }
     let now = sync_testkit::clock(root)?;
     let limits = profile.deadlines();
     if limits.api()?.is_some_and(|after| now < after)
         || (limits.media()?.is_some_and(|after| now < after)
             && profile.stream_needs_media(account, request)?)
     {
-        return Ok(());
+        return Ok(ControlFlow::Continue(()));
     }
     let remote = profile.operation(account, request)?.mapping.id;
     let expected = std::cell::OnceCell::new();
@@ -328,9 +339,15 @@ fn resume_stream(
         |op, offset, stage| range_download(root, &limits, op.mapping.id, files()?, offset, stage),
         observe,
     )?;
+    if control() {
+        return Ok(ControlFlow::Break(()));
+    }
     profile.advance(account, request, Goal::Verify, now, read, observe)?;
+    if control() {
+        return Ok(ControlFlow::Break(()));
+    }
     profile.advance(account, request, Goal::Commit, now, read, observe)?;
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 pub(super) fn dispatch(
