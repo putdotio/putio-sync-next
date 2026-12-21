@@ -692,6 +692,115 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     Ok(())
 }
 
+fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let record: Vec<u8> = db
+        .query_row("SELECT data FROM operations WHERE id=?1", [FIRST], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&record)?;
+    assert_eq!(record["download"], "Explicit");
+    record["download"] = "Rescan".into();
+    assert_eq!(
+        db.execute(
+            "UPDATE operations SET data=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_vec(&record)?, FIRST]
+        )
+        .unwrap(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_skips_an_allocated_stream_with_another_pending_request() -> io::Result<()> {
+    use std::io::Write;
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
+    case.verify(SECOND, 4)?;
+    drop(owner);
+    let result = Profile::open(&case.root)?.stage_with(
+        7,
+        FIRST,
+        std::time::SystemTime::now(),
+        || upload_listing(&case, true),
+        |_, _, stage| {
+            stage.write_all(b"o")?;
+            Err(io::ErrorKind::Interrupted.into())
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    mark_first_as_automatic(&case)?;
+    assert!(
+        Profile::open(&case.root)?
+            .interrupted_streams(7)?
+            .is_empty()
+    );
+    let owner = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    drop(owner);
+    assert_eq!(Profile::open(&case.root)?.interrupted_streams(7)?, [FIRST]);
+    Ok(())
+}
+
+#[test]
+fn existing_overlap_waits_for_manual_cancellation_before_resuming() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    case.verify(FIRST, 2)?;
+    case.verify(SECOND, 4)?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    drop(owner);
+    mark_first_as_automatic(&case)?;
+    let owner = case.start()?;
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    drop(owner);
+    let _owner = case.start()?;
+    let finished = case.call(rescan(2))?.operation.unwrap();
+    assert_eq!(finished.request, FIRST);
+    assert_eq!(finished.outcome, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert!(!case.local.join("other").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_rescan_cannot_invalidate_a_later_manual_download() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+    case.crash(owner, "Verified", rescan(2))?;
+    let _owner = case.start()?;
+    let snapshot = case.call(Command::Snapshot)?;
+    let pending = snapshot.operation.unwrap();
+    assert_eq!(pending.outcome, Outcome::Verified);
+    assert_eq!(
+        case.status(prepare(&pending.request, 2))?,
+        Outcome::Verified
+    );
+    let error = case.call(prepare(SECOND, 4)).unwrap_err();
+    assert!(error.to_string().contains(&pending.request), "{error}");
+    assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+    assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
+    assert_eq!(
+        case.status(op(&pending.request, Step::Cancel))?,
+        Outcome::Cancelled
+    );
+    case.verify(SECOND, 4)?;
+    case.call(rescan(2))?;
+    assert_eq!(case.status(commit(SECOND))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    Ok(())
+}
+
 #[test]
 fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result<()> {
     for remembered in [false, true] {
