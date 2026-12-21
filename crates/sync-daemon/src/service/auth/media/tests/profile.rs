@@ -156,7 +156,7 @@ impl Pair {
                 SystemTime::now(),
                 || self.read(),
                 |op, offset, stage| {
-                    media.ready()?;
+                    media.stage_ready(offset, bytes.len() as u64)?;
                     let source = runtime.block_on(source(bytes, &mut api));
                     source.check_operation(op)?;
                     let mut bounded = Bounded {
@@ -324,6 +324,9 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     };
     let path = pair.entry(file.identity)?.path();
     assert_eq!(fs::read(&path)?, DATA);
+    pair.open()?
+        .deadlines()
+        .record_media(SystemTime::now() + Duration::from_secs(600))?;
     let mut wrong = metadata(DATA);
     wrong["crc32"] = json!("00000000");
     assert_eq!(

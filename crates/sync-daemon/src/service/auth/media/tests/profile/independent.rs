@@ -221,7 +221,7 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
                 SystemTime::now(),
                 || pair.read(),
                 |op, offset, stage| {
-                    media.ready()?;
+                    media.stage_ready(offset, file.bytes.len() as u64)?;
                     let token = AccessToken::new("synthetic-api".into()).unwrap();
                     let mut api = putio_sdk::Client::new(file, Some(token));
                     let source = FixtureSource {

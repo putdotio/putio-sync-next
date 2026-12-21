@@ -27,6 +27,7 @@ impl Resolve for Loopback {
 struct Media {
     client: Client,
     limit: Option<RateLimit>,
+    origin_limit: Option<SystemTime>,
     deadlines: Deadlines,
     clock: fn() -> SystemTime,
 }
@@ -120,21 +121,42 @@ impl Media {
         Ok(Self {
             client,
             limit: None,
+            origin_limit: None,
             deadlines,
             clock: SystemTime::now,
         })
     }
 
+    fn metadata_ready(&self) -> io::Result<()> {
+        if self
+            .deadlines
+            .api()?
+            .max(self.origin_limit)
+            .is_some_and(|after| after > (self.clock)())
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
     fn ready(&self) -> io::Result<()> {
+        self.metadata_ready()?;
         let after = self
             .deadlines
             .media()?
-            .max(self.deadlines.api()?)
             .max(self.limit.map(|limit| limit.retry_at));
         if after.is_some_and(|deadline| deadline > (self.clock)()) {
             return Err(ErrorKind::WouldBlock.into());
         }
         Ok(())
+    }
+
+    fn stage_ready(&self, offset: u64, size: u64) -> io::Result<()> {
+        if offset > 0 && offset == size {
+            self.metadata_ready()
+        } else {
+            self.ready()
+        }
     }
 
     async fn send(
@@ -179,6 +201,7 @@ impl Media {
         self.limit = head.rate_limit((self.clock)());
         if let Some(limit) = self.limit {
             if authorization.is_some() {
+                self.origin_limit = Some(limit.retry_at);
                 self.deadlines.record_api(limit.retry_at)?;
             } else {
                 self.deadlines.record_media(limit.retry_at)?;
@@ -209,7 +232,7 @@ impl Media {
         let start = usize::try_from(offset).map_err(|_| invalid())?;
         verify_stage(stage, source.bytes.get(..start).ok_or_else(invalid)?)?;
         if offset != 0 {
-            self.ready()?;
+            self.stage_ready(offset, file.size)?;
             source.recheck(api).await?;
         }
         if offset == 0 || offset < file.size {
@@ -219,13 +242,7 @@ impl Media {
         if verify_stage(stage, source.bytes)? != checksum {
             return Err(invalid());
         }
-        if self
-            .deadlines
-            .api()?
-            .is_some_and(|after| after > (self.clock)())
-        {
-            return Err(ErrorKind::WouldBlock.into());
-        }
+        self.metadata_ready()?;
         source.recheck(api).await
     }
 

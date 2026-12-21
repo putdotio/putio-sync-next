@@ -35,7 +35,7 @@ fn download(pair: &Pair, bytes: &[u8]) -> io::Result<Receipt> {
                 SystemTime::now(),
                 || pair.read(),
                 |op, offset, stage| {
-                    media.ready()?;
+                    media.stage_ready(offset, bytes.len() as u64)?;
                     let source = FixtureSource {
                         file: runtime.block_on(api.file(FILE)).unwrap(),
                         bytes,
