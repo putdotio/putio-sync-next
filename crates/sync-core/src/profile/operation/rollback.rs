@@ -40,7 +40,7 @@ impl Operation {
             ))
         };
         match &self.change {
-            Change::RemoteUpdate(_) | Change::Remove => Err(stale()),
+            Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => Err(stale()),
             Change::Rename { from, receipt: old } => {
                 let original = receipt(dir, from)?;
                 if original.is_some_and(|found| found.identity == old.identity)

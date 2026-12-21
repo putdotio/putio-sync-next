@@ -121,6 +121,7 @@ enum Change {
     Rename { from: String, receipt: Receipt },
     Replace(Receipt),
     RemoteUpdate(Receipt),
+    Rebind { from: u64, previous: Receipt },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -235,8 +236,31 @@ impl Operation {
         keys
     }
 
-    fn remote_update(&self) -> bool {
-        matches!(self.change, Change::RemoteUpdate(_))
+    pub(super) fn remote_update(&self) -> bool {
+        matches!(self.change, Change::RemoteUpdate(_) | Change::Rebind { .. })
+    }
+
+    pub(super) fn original_id(&self) -> u64 {
+        match self.change {
+            Change::Rebind { from, .. } => from,
+            _ => self.mapping.id,
+        }
+    }
+
+    pub(super) fn confirmed_file(&self) -> Option<u64> {
+        match self.upload.as_ref()?.phase() {
+            upload::Phase::Confirmed(upload::Completion::File(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn replacement(&self) -> Option<(Mapping, Receipt)> {
+        let Change::Rebind { from, previous } = self.change else {
+            return None;
+        };
+        let mut original = self.mapping.clone();
+        original.id = from;
+        Some((original, previous))
     }
 
     pub(super) fn reserved(&self) -> u64 {
@@ -250,7 +274,17 @@ impl Operation {
     }
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
-        if let Some(progress) = &self.upload
+        if let Change::Rebind { from, previous } = self.change {
+            let progress = self.upload.as_ref().ok_or_else(stale)?;
+            if self.outcome != Outcome::Recovered(progress.source())
+                || self.confirmed_file() != Some(self.mapping.id)
+                || previous.identity != progress.source().identity
+                || from == self.mapping.id
+                || self.subfolder.is_some()
+            {
+                return Err(stale());
+            }
+        } else if let Some(progress) = &self.upload
             && (!self.remote_update() || self.outcome != Outcome::Ambiguous(progress.source()))
         {
             return Err(stale());
@@ -345,7 +379,7 @@ impl Operation {
         let old = saved.files.get(&self.mapping.id).copied();
         let name = saved.names.get(self.mapping.id).map(|m| &m.local);
         let same = match &self.change {
-            Change::Remove => false,
+            Change::Remove | Change::Rebind { .. } => false,
             Change::Create => old.is_none() && name.is_none(),
             Change::Replace(file) | Change::RemoteUpdate(file) => {
                 old == Some(*file) && name == Some(&self.mapping.local)
@@ -374,11 +408,67 @@ impl Operation {
         Ok(())
     }
 
+    fn upload_target(&self, source: &Source, poll: &Poll) -> Option<u64> {
+        use upload::{Completion, Phase};
+        let original = self.mapping.id;
+        let target = match self.upload.as_ref().map(upload::Progress::phase) {
+            None | Some(Phase::ReceiptUnknown) => original,
+            Some(Phase::Confirmed(Completion::File(id))) => {
+                let bytes = source.bytes.get(&id)?;
+                if self.content.size != bytes.len() as u64
+                    || self.content.sha256 != <[u8; 32]>::from(Sha256::digest(bytes))
+                {
+                    return None;
+                }
+                id
+            }
+            Some(Phase::Confirmed(Completion::Transfer(_)) | Phase::Review | Phase::Bound) => {
+                return None;
+            }
+        };
+        if poll.mode != crate::folders::Mode::TwoWay
+            || !source.catalog.unique_file(
+                target,
+                self.directory.parent,
+                &self.mapping.remote,
+                original,
+            )
+            || source.catalog.verified(target) != Some(self.content)
+        {
+            return None;
+        }
+        let change = poll
+            .plan
+            .changes
+            .iter()
+            .find(|change| change.remote == Some(target))?;
+        if target == original {
+            return (poll.plan.proposed.get(target) == Some(&self.mapping)
+                && matches!(
+                    change.action,
+                    Action::Matched
+                        | Action::Conflict
+                        | Action::Download
+                        | Action::Blocked(crate::filenames::Blocked::Occupied)
+                ))
+            .then_some(target);
+        }
+        let key = crate::filenames::key(&self.mapping.local);
+        (change.action == Action::Download
+            && poll.baseline.names.get(target).is_none()
+            && !poll.local.iter().any(|entry| {
+                crate::filenames::key(&entry.name) == key
+                    && (entry.name != self.mapping.local
+                        || !matches!(entry.kind, crate::planner::Kind::File(_)))
+            }))
+        .then_some(target)
+    }
+
     fn original(&self, poll: &Poll) -> io::Result<()> {
         let action = match self.change {
             Change::Rename { .. } => Action::RenameLocal,
             Change::Replace(_) | Change::Create => Action::Download,
-            Change::RemoteUpdate(_) | Change::Remove => return Err(stale()),
+            Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => return Err(stale()),
         };
         if !poll.items.iter().any(|item| {
             item.remote == Some(self.mapping.id)
@@ -390,7 +480,7 @@ impl Operation {
         }
         let target = receipt(&poll.dir, &self.mapping.local)?;
         let valid = match &self.change {
-            Change::RemoteUpdate(_) | Change::Remove => false,
+            Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => false,
             Change::Create => target.is_none(),
             Change::Replace(old) => target == Some(*old),
             Change::Rename { from, receipt: old } => {
@@ -420,7 +510,7 @@ impl Operation {
             return Ok(false);
         }
         let done = match &self.change {
-            Change::RemoteUpdate(_) | Change::Remove => false,
+            Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => false,
             Change::Create => receipt(scratch, &self.stage())?.is_none(),
             Change::Rename { from, .. } => receipt(&poll.dir, from)?.is_none(),
             Change::Replace(old) => {
@@ -496,9 +586,9 @@ impl Profile {
         Ok(submitted)
     }
 
-    /// Only the first call can authorize one remote effect. A lost reply needs
-    /// a complete observation matching the submitted receipt. Later local
-    /// edits remain separate from the recovered baseline.
+    /// Only the first call can authorize one remote effect. Supply a fresh,
+    /// complete listing with verified bytes on each retry. A lost reply can
+    /// only recover the original ID. Later edits stay outside the baseline.
     pub fn remote_update(
         &mut self,
         source: &Source,
@@ -520,12 +610,11 @@ impl Profile {
         }
         let poll = self.poll(&source.catalog, pair)?;
         let saved = &poll.baseline;
-        let mapping = saved.names.get(remote).ok_or_else(stale)?;
         if let Some(mut op) = self.journal.get(request)? {
             if !op.remote_update()
                 || op.directory != saved.directory
                 || op.identity != poll.identity
-                || op.mapping != *mapping
+                || op.original_id() != remote
             {
                 return Err(stale());
             }
@@ -533,33 +622,40 @@ impl Profile {
                 return Ok(RemoteDecision::Recovered);
             }
             op.check(&poll)?;
-            let Outcome::Ambiguous(file) = op.outcome else {
+            let (Change::RemoteUpdate(previous), Outcome::Ambiguous(file)) =
+                (&op.change, op.outcome)
+            else {
                 return Err(stale());
             };
-            if source.catalog.verified(remote) != Some(file.content)
-                || !source
-                    .catalog
-                    .matches_file(remote, op.directory.parent, &op.mapping.remote)
-                || poll.plan.proposed.get(remote) != Some(mapping)
-                || !poll.plan.changes.iter().any(|change| {
-                    change.remote == Some(remote)
-                        && matches!(
-                            change.action,
-                            Action::Matched
-                                | Action::Conflict
-                                | Action::Download
-                                | Action::Blocked(crate::filenames::Blocked::Occupied)
-                        )
-                })
+            if saved.names.get(remote) != Some(&op.mapping) {
+                return Err(stale());
+            }
+            let Some(target) = op.upload_target(source, &poll) else {
+                return Ok(RemoteDecision::Inspect);
+            };
+            let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+            let pair = settings.pairs.get(pair).ok_or_else(stale)?;
+            let filters = crate::folders::Filters::new(&settings.exclude, &pair.exclude)?;
+            if filters.excluded(op.mapping.local.as_ref())
+                || !self.journal.can_reconcile_upload(&op, target)?
             {
                 return Ok(RemoteDecision::Inspect);
             }
+            if target == remote {
+                op.upload = None;
+            } else {
+                op.change = Change::Rebind {
+                    from: remote,
+                    previous: *previous,
+                };
+                op.mapping.id = target;
+            }
             op.baseline = poll.baseline.revision;
             op.outcome = Outcome::Recovered(file);
-            op.upload = None;
             self.journal.finish(&op, Some(poll.baseline), |_| Ok(()))?;
             return Ok(RemoteDecision::Recovered);
         }
+        let mapping = saved.names.get(remote).ok_or_else(stale)?;
         let old = *saved.files.get(&remote).ok_or_else(stale)?;
         let file = receipt(&poll.dir, &mapping.local)?.ok_or_else(stale)?;
         if old.identity != file.identity
@@ -605,7 +701,8 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         if let Some(op) = self.journal.get(request)? {
-            if matches!(op.change, Change::Remove | Change::RemoteUpdate(_))
+            if matches!(op.change, Change::Remove)
+                || op.remote_update()
                 || op.directory.account != source.catalog.account()
                 || op.directory.pair != pair
                 || op.revision != revision
@@ -871,7 +968,9 @@ impl Profile {
                     op.staged(&scratch, &poll)?;
                     let target = op.mapping.local.clone();
                     match &op.change {
-                        Change::RemoteUpdate(_) | Change::Remove => return Err(stale()),
+                        Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => {
+                            return Err(stale());
+                        }
                         Change::Rename { from, .. } => {
                             op.original(&poll)?;
                             move_exclusive(&poll.dir, from, &poll.dir, &target)?;
