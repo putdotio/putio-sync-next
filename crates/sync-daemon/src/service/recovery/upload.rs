@@ -91,7 +91,6 @@ pub(super) fn create(root: &Path, length: u64) -> io::Result<Upload> {
 }
 
 pub(in crate::service) enum Trigger<'a> {
-    Manual,
     Client(UploadIo<'a>),
     Deadline(UploadIo<'a>),
 }
@@ -116,7 +115,6 @@ pub(in crate::service) fn resume(
         .transpose()?;
     let worker = profile.upload_worker(|| frozen.unwrap_or_else(SystemTime::now));
     let (worker, io) = match trigger {
-        Trigger::Manual => return Err(io::Error::other("Retry through the daemon listener.")),
         Trigger::Client(io) => (worker.after_inspection(), io),
         Trigger::Deadline(io) => (worker, io),
     };
