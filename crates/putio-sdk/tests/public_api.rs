@@ -578,6 +578,7 @@ fn tus_reconciles_offsets_and_returns_the_remote_receipt() {
     let upload = ready(client.create_upload("test", FileId::ROOT, 3)).unwrap();
     redacted(&upload);
     assert_eq!(upload.location(), LOCATION);
+    assert_eq!(upload.length(), 3);
     net.reply(204, &[tus, ("upload-offset", "1")], "");
     assert_eq!(
         ready(client.append(&upload, 0, vec![7])).unwrap(),

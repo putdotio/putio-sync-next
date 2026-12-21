@@ -9,6 +9,7 @@ mod driver;
 mod keychain;
 #[cfg(target_os = "linux")]
 mod secret_service;
+mod uploads;
 
 fn hosted_only() {
     assert_eq!(
@@ -65,6 +66,9 @@ fn hosted() -> Result<(), String> {
     );
     println!(
         "native-vault: skipped logout rejected; first logout and repeat preserved second; both absent after final logout"
+    );
+    println!(
+        "native-vault: fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed"
     );
     println!("native-vault: cleanup complete; diagnostics clean");
     Ok(())
@@ -275,6 +279,7 @@ fn profiles() {
             sign_in(a, SignIn::Save(ONE, &ALICE));
             absent(&b);
             sign_in(b, SignIn::Save(TWO, &BOB));
+            uploads::save(&first, &second);
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, true);
@@ -298,6 +303,7 @@ fn profiles() {
             verify(&b, &BOB, TWO);
             sign_in(a, SignIn::Restore(ONE, &ALICE));
             sign_in(b, SignIn::Restore(TWO, &BOB));
+            uploads::reload_and_remove_first(&first, &second);
         }
         "changed-token" => {
             sign_in(a, SignIn::Restore(ONE, &CHANGED));
@@ -310,6 +316,7 @@ fn profiles() {
             sign_in(a, SignIn::FailedRestore(Failure::Missing));
             verify(&b, &BOB, TWO);
             sign_in(b, SignIn::Restore(TWO, &BOB));
+            uploads::cleanup(&first, &second);
         }
         "logout-second" => {
             Auth::desktop(&first).unwrap().logout().unwrap();
@@ -319,6 +326,7 @@ fn profiles() {
         "empty" => {
             absent(&a);
             absent(&b);
+            uploads::empty(&first, &second);
             sign_in(a, SignIn::FailedRestore(Failure::Missing));
             sign_in(b, SignIn::FailedRestore(Failure::Missing));
             #[cfg(target_os = "macos")]
