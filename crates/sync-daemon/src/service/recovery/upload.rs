@@ -37,8 +37,11 @@ impl Loopback {
             ("POST", "https://upload.put.io/files/") if request.body.is_empty() => {
                 let length = header("Upload-Length")?;
                 let metadata = header("Upload-Metadata")?;
-                let headers =
+                let mut headers =
                     format!("{TUS}Upload-Length: {length}\r\nUpload-Metadata: {metadata}\r\n");
+                if self.root.join("drop-create-reply").try_exists()? {
+                    headers.push_str("X-Fixture-Drop-Reply: 1\r\n");
+                }
                 let reply = self.client.request(CREATE, &headers, &[])?;
                 if reply.status == 201
                     && !reply.headers.lines().any(|line| line == "Location: /tus/1")

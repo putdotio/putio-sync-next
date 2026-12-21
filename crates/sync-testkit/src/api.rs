@@ -277,7 +277,7 @@ impl Api {
                 }
                 if used == start + len {
                     let response = self.route(&req, &bytes[start..used])?;
-                    if response.status == 204
+                    if matches!(response.status, 201 | 204)
                         && req.headers.iter().any(|header| {
                             header.name.eq_ignore_ascii_case("X-Fixture-Drop-Reply")
                                 && header.value == b"1"
