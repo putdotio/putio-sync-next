@@ -28,6 +28,11 @@ impl Upload {
         })
     }
 
+    /// Expected total byte count supplied at creation or restore.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     /// Borrow the secret location for private persistence.
     pub fn location(&self) -> &str {
         &self.url
