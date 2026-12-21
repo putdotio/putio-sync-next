@@ -35,7 +35,7 @@ fn unexpected_tail_survives_cancel_and_a_fresh_replacement() -> io::Result<()> {
                 7,
                 request,
                 goal,
-                SystemTime::now(),
+                pair.now.get(),
                 || {
                     Source::new(
                         pair.catalog.clone(),

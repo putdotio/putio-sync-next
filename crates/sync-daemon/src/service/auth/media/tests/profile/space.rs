@@ -27,6 +27,8 @@ fn enospc_during_append_keeps_the_prefix_and_original_until_verified_commit() ->
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::StorageFull);
     assert_eq!(error.raw_os_error(), Some(nix::libc::ENOSPC));
+    let saved = pair.open()?.operation(7, request)?.retry.unwrap();
+    assert_eq!((saved.attempts, saved.after), (1, pair.now.get()));
     let end = start + budget;
     assert_eq!(path.metadata()?.len(), end as u64);
     assert!(fs::read(&path)? == bytes[..end]);

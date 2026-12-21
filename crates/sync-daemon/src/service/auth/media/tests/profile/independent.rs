@@ -174,7 +174,7 @@ fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
             7,
             profile.current()?.0,
             "films",
-            SystemTime::now(),
+            pair.now.get(),
             || pair.read(),
             |phase| panic!("unexpected change: {phase:?}"),
         )
@@ -184,7 +184,7 @@ fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
         .stage_with(
             7,
             REQUEST,
-            SystemTime::now(),
+            pair.now.get(),
             || pair.read(),
             |_, _, _| panic!("download for unavailable root"),
             |phase| panic!("unexpected change: {phase:?}"),
@@ -218,7 +218,7 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
             let op = profile.stage_with(
                 account.user_id,
                 file.request,
-                SystemTime::now(),
+                pair.now.get(),
                 || pair.read(),
                 |op, offset, stage| {
                     media.stage_ready(offset, file.bytes.len() as u64)?;
@@ -243,7 +243,9 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
             stage(FILM).unwrap_err().kind(),
             ErrorKind::ConnectionAborted
         );
-        let Outcome::Allocated(allocated) = pair.outcome()? else {
+        let op = pair.open()?.operation(7, REQUEST)?;
+        pair.now.set(op.retry.expect("missing film retry").after);
+        let Outcome::Allocated(allocated) = op.outcome else {
             panic!("lost allocation");
         };
         let prefix = pair.entry(allocated.identity)?.path();

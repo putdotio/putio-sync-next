@@ -99,6 +99,29 @@ fn interrupted(error: reqwest::Error) -> io::Error {
     }
 }
 
+fn request_failure(error: reqwest::Error) -> io::Error {
+    use std::error::Error;
+    use sync_core::profile::Retry;
+
+    if error.is_timeout() {
+        return Retry::stream_error(ErrorKind::TimedOut.into());
+    }
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        if inner
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return Retry::stream_error(ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(io) = inner.downcast_ref::<io::Error>() {
+            return Retry::stream_error(io.kind().into());
+        }
+        cause = inner.source();
+    }
+    interrupted(error)
+}
+
 fn check_destination(url: &Url, host: &str) -> io::Result<()> {
     if url.scheme() != "https"
         || url.host_str() != Some(host)
@@ -210,7 +233,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
-        let reply = request.send().await.map_err(interrupted)?;
+        let reply = request.send().await.map_err(request_failure)?;
         let mut invalid_header = false;
         let head = Response {
             status: reply.status().as_u16(),
@@ -309,7 +332,12 @@ impl<C: Fn() -> SystemTime> Media<C> {
             (head, reply) = self.send(url, None, range).await?;
         }
         let mut body = head.download_body(offset, size).map_err(|_| invalid())?;
-        while let Some(chunk) = reply.chunk().await.map_err(interrupted)? {
+        while let Some(chunk) = reply
+            .chunk()
+            .await
+            .map_err(interrupted)
+            .map_err(sync_core::profile::Retry::stream_error)?
+        {
             for bytes in body.chunk(&chunk).map_err(|_| invalid())?.chunks(BLOCK) {
                 stage.write_all(bytes)?;
             }
