@@ -93,6 +93,10 @@ fn serve(
         tokio::net::UnixListener::from_std(listener)?
     };
     let inbox = Inbox::new(listener);
+    #[cfg(feature = "fixture")]
+    if let Err(error) = owner.resume_downloads(&mut profile, root) {
+        eprintln!("Cannot resume fixture downloads: {}", error.kind());
+    }
     let mut wakeups = auth::Wakeups::new(&inbox);
     loop {
         let delay = if inbox.deferred.borrow().is_empty() {

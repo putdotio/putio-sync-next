@@ -41,6 +41,18 @@ impl Listing {
 }
 
 impl Owner {
+    #[cfg(feature = "fixture")]
+    pub(in crate::service) fn resume_downloads(
+        &self,
+        profile: &mut Profile,
+        root: &Path,
+    ) -> io::Result<()> {
+        if let (None, Some(catalog)) = (&self.auth, self.listing.catalog()) {
+            crate::service::recovery::resume_downloads(profile, root, catalog.account())?;
+        }
+        Ok(())
+    }
+
     pub(in crate::service) fn next_upload(
         &mut self,
         profile: &mut Profile,

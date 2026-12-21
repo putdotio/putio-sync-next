@@ -64,6 +64,142 @@ fn streamed_rescan_reopens_the_same_file_and_requests_only_the_suffix() -> io::R
 }
 
 #[test]
+fn startup_rechecks_stream_version_and_durable_deadlines() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+    use sync_testkit::api::{RANGE, VALIDATE};
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    let bytes = 42u64.to_be_bytes();
+    case.files(&[(2, MOVIE, &bytes)])?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), b"")?;
+    }
+    let error = case.call(rescan(2)).unwrap_err();
+    assert!(error.to_string().contains("interrupted range"), "{error}");
+    let interrupted = case.call(Command::Snapshot)?;
+    let request = interrupted.operation.unwrap().request;
+    drop(owner);
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    let stage = case.root.join(format!("{request}.stage"));
+    let target = case.local.join(MOVIE);
+    {
+        let profile = Profile::open(&case.root)?;
+        assert!(profile.interrupted_streams(8)?.is_empty());
+        assert_eq!(
+            profile.interrupted_streams(7)?,
+            std::slice::from_ref(&request)
+        );
+        profile
+            .deadlines()
+            .record_api(UNIX_EPOCH + Duration::from_secs(100))?;
+    }
+    for now in [99_000, 100_000, 200_000] {
+        fs::write(case.root.join("clock-ms"), now.to_string())?;
+        if now == 100_000 {
+            Profile::open(&case.root)?
+                .deadlines()
+                .record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+        } else if now == 200_000 {
+            case.files(&[(2, MOVIE, &41u64.to_be_bytes())])?;
+        }
+        let owner = case.start()?;
+        let snapshot = case.call(Command::Snapshot)?;
+        assert_eq!(snapshot.cursor, interrupted.cursor);
+        assert_eq!(snapshot.operation.unwrap().outcome, Outcome::Allocated);
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        assert_eq!(fs::read(&target)?, b"old");
+        drop(owner);
+    }
+    case.files(&[(2, MOVIE, &bytes)])?;
+    let owner = case.start()?;
+    let operation = case.call(Command::Snapshot)?.operation.unwrap();
+    assert_eq!(operation.request, request);
+    assert_eq!(operation.outcome, Outcome::Committed);
+    assert_eq!(fs::read(&target)?, bytes);
+    assert!(case.plan()?.is_empty());
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(
+        record.requests,
+        [
+            VALIDATE, RANGE, VALIDATE, VALIDATE, VALIDATE, VALIDATE, RANGE
+        ]
+    );
+    assert_eq!(record.range_starts, [0, 3]);
+    Ok(())
+}
+
+#[test]
+fn startup_resumes_only_a_running_automatic_stream() -> io::Result<()> {
+    use sync_testkit::api::{RANGE, VALIDATE};
+    for cancel in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        fs::write(case.root.join("range-download"), b"")?;
+        fs::write(case.root.join("resume-downloads"), b"")?;
+        drop(owner);
+        let owner = case.start()?;
+        let target = case.local.join(MOVIE);
+        assert!(!target.try_exists()?);
+        assert!(case.call(Command::Snapshot)?.operation.is_none());
+        let fault = case.root.join("interrupt-range");
+        fs::write(&fault, b"")?;
+        let error = case.call(rescan(2)).unwrap_err();
+        assert!(error.to_string().contains("interrupted range"), "{error}");
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        let stage = case.root.join(format!("{request}.stage"));
+        let inode = stage.metadata()?.ino();
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        fs::remove_file(fault)?;
+        if cancel {
+            assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
+        }
+        case.call(Command::Stop)?;
+        drop(owner);
+        let owner = case.start()?;
+        assert!(case.call(Command::Snapshot)?.stopped);
+        assert!(!target.try_exists()?);
+        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        case.call(Command::Start)?;
+        drop(owner);
+        let owner = case.start()?;
+        let snapshot = case.call(Command::Snapshot)?;
+        let operation = snapshot.operation.unwrap();
+        assert_eq!(operation.request, request);
+        if cancel {
+            assert_eq!(operation.outcome, Outcome::Cancelled);
+            assert!(!target.try_exists()?);
+            assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        } else {
+            assert_eq!(operation.outcome, Outcome::Committed);
+            assert_eq!(fs::read(&target)?, bytes);
+            assert_eq!(target.metadata()?.ino(), inode);
+            assert!(case.plan()?.is_empty());
+        }
+        drop(owner);
+        let owner = case.start()?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        drop(owner);
+        let record = case._fixture.finish()?;
+        let mut expected = vec![VALIDATE, VALIDATE, RANGE, VALIDATE, VALIDATE];
+        if !cancel {
+            expected.push(RANGE);
+        }
+        expected.push(VALIDATE);
+        assert_eq!(record.requests, expected);
+        assert_eq!(
+            record.range_starts,
+            if cancel { vec![0] } else { vec![0, 3] }
+        );
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
