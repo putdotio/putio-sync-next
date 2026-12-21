@@ -360,20 +360,21 @@ fn occupied_private_slot_prevents_creation() -> io::Result<()> {
     let stored = journey(&root, [], |root, server| {
         let slot = Location::mock(root, 7, REQUEST, 9);
         slot.save(&Upload::restore(LOCATION, 9).unwrap()).unwrap();
-        let mut profile = Profile::open(root)?;
-        let before = profile.runtime()?;
+        let before = Profile::open(root)?.runtime()?;
         let mut auth = authenticated(server.transport());
-        let result = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot);
-        assert!(result.unwrap_err().to_string().contains("already saved"));
-        assert_eq!(profile.runtime()?, before);
-        assert!(profile.operation(7, REQUEST).is_err());
-        drop(profile);
-        let mut profile = Profile::open(root)?;
-        let error = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot).unwrap_err();
-        assert!(error.to_string().contains("already saved"));
-        assert_eq!(profile.runtime()?, before);
-        assert!(slot.load().unwrap().location() == LOCATION);
-        assert!(profile.upload_wakeups(7)?.is_empty());
+        for _ in 0..2 {
+            let mut profile = Profile::open(root)?;
+            let error = begin(&mut profile, &listing(2, b"old")?, &mut auth, &slot).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("already saved"));
+            assert!(message.contains("Check the destination folder"));
+            assert!(message.contains("Do not resubmit"));
+            assert!(!message.contains(LOCATION));
+            assert_eq!(profile.runtime()?, before);
+            assert!(profile.operation(7, REQUEST).is_err());
+            assert!(slot.load().unwrap().location() == LOCATION);
+            assert!(profile.upload_wakeups(7)?.is_empty());
+        }
         check_private(root)
     });
     assert!(stored.is_empty());

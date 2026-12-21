@@ -47,7 +47,7 @@ impl super::Auth {
                 Err(error) => return Err(storage(error)),
                 Ok(_) => {
                     return Err(io::Error::other(
-                        "An upload location is already saved. Inspect the upload.",
+                        "An upload session is already saved. Check the destination folder. Do not resubmit the upload.",
                     ));
                 }
             }
