@@ -817,19 +817,7 @@ impl Profile {
         };
         op.validate(request)?;
         op.original(&poll)?;
-        if op.download == Some(Download::Explicit) {
-            for id in self.journal.pending_in(&op.pair_key()?) {
-                let pending = self.journal.get(id)?.ok_or_else(stale)?;
-                if pending.download == Some(Download::Rescan) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "Automatic download {id} is pending. Rescan the folder or inspect that request before starting another download."
-                        ),
-                    ));
-                }
-            }
-        }
+        self.check_download_overlap(&op)?;
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.journal.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
@@ -1044,6 +1032,33 @@ impl Profile {
         )
     }
 
+    fn check_download_overlap(&self, op: &Operation) -> io::Result<()> {
+        let Some(download) = op.download else {
+            return Ok(());
+        };
+        for id in self.journal.pending_in(&op.pair_key()?) {
+            if id == &op.id {
+                continue;
+            }
+            let other = self.journal.get(id)?.ok_or_else(stale)?;
+            if download == Download::Rescan || other.download == Some(Download::Rescan) {
+                let action = match other.outcome {
+                    Outcome::Ambiguous(_) | Outcome::RollingBack(_) if !other.remote_update() => {
+                        "Inspect the interrupted commit and use operation rollback to undo it."
+                    }
+                    _ => {
+                        "Inspect the request before continuing. Cancel it if you no longer need it."
+                    }
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("Request {id} is pending in this folder pair. {action}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn advance_local(
         &mut self,
         mut op: Operation,
@@ -1091,6 +1106,9 @@ impl Profile {
             _ => return Ok(op),
         }
         self.running()?;
+        if goal == Goal::Commit {
+            self.check_download_overlap(&op)?;
+        }
         if matches!(op.outcome, Outcome::Intent | Outcome::Allocated(_)) {
             self.journal.check_stage_claims(&op)?;
         }
