@@ -34,6 +34,8 @@ cargo test --frozen -p sync-daemon --bin sync-daemon transport::tests::journey::
 Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey.rs) and [journal recovery](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/retry.rs):
 
 - Reject the wrong account, a future API deadline, locked storage and an occupied entry before reserving a request.
+- [Set the API deadline during storage lookup](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7924373593). Require `WouldBlock`, reset time 120, an unchanged cursor, no claim and an empty slot.
+  At second 120, retry the same request. Require one POST and a saved location.
 - Reopen with an [occupied entry](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921889365). Keep its address private. Require guidance to check the destination and avoid resubmission.
 - Change the local source while opening storage. Require an unchanged cursor and no claim.
 - Lose the creation reply or fail the private save. Reopen without a second POST.
@@ -72,11 +74,17 @@ and [reversed cleanup order](https://github.com/putdotio/putio-sync-next/issues/
 cargo test --frozen -p sync-daemon --features fixture --test recovery upload::in_flight
 ```
 
-Require eleven [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
+Require all 13 [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
 Check the [queue and offset controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7913489388) when changing request ordering.
 Stop and Cancel must respond during the request. Reject the wrong account.
 Queue up to 16 ordinary commands in arrival order. Reject overflow and superseded Start or Retry.
 Check that restart respects the saved control after a lost reply or owner exit.
+
+- [Exhaust retries](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7924083934) with four 503 responses. Cancel during an explicit HEAD.
+  Require the limit warning before and after the reply and after restart. Keep `Bound` at `0..0`, with no PATCH or wakeup.
+- [Hold HEAD and stop syncing](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7924258775). Queue Start, then Cancel for a partial download.
+  Release HEAD. Require `Cancelled`, no destination file, only the initial range at zero and no uploaded bytes.
+
 Edit bytes beyond the next chunk during HEAD. Require no PATCH and no automatic retry after restoring the source.
 Explicit retry sends four bytes. Automatic continuation sends the last two. Reconcile only file 42 after restart.
 
