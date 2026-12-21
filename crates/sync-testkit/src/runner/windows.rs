@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows_sys::Win32::Foundation::{ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, GetDiskFreeSpaceExW, GetVolumeInformationByHandleW,
 };
@@ -48,19 +48,28 @@ fn filesystem(root: &Path) -> io::Result<String> {
     })
 }
 
-fn disk(root: &Path) -> bool {
+fn disk(root: &Path) -> io::Result<bool> {
     let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut available = 0;
     // SAFETY: path is NUL-terminated and available is writable for this call.
     let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) };
-    ok != 0 && available >= DISK_MIB * 1024 * 1024
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available >= DISK_MIB * 1024 * 1024)
 }
 
 fn file_symlink(root: &Path) -> io::Result<bool> {
     let target = root.join("target");
     let link = root.join("link");
     fs::write(&target, b"sample")?;
-    symlink_file(&target, &link)?;
+    symlink_file(&target, &link).inspect_err(|error| {
+        if error.raw_os_error().and_then(|n| u32::try_from(n).ok())
+            == Some(ERROR_PRIVILEGE_NOT_HELD)
+        {
+            eprintln!("Use Windows Developer Mode or a runner with file symlink privileges.");
+        }
+    })?;
     Ok(link.is_symlink() && fs::read(link)? == b"sample")
 }
 
@@ -72,10 +81,13 @@ fn rename_sharing(root: &Path, share: u32) -> io::Result<bool> {
         .read(true)
         .share_mode(share)
         .open(&from)?;
-    let denied = fs::rename(&from, &to).is_err_and(|e| {
-        e.raw_os_error().and_then(|n| u32::try_from(n).ok()) == Some(ERROR_SHARING_VIOLATION)
-    });
-    if !denied || to.try_exists()? || fs::read(&from)? != b"keep" {
+    let Err(error) = fs::rename(&from, &to) else {
+        return Ok(false);
+    };
+    if error.raw_os_error().and_then(|n| u32::try_from(n).ok()) != Some(ERROR_SHARING_VIOLATION) {
+        return Err(error);
+    }
+    if to.try_exists()? || fs::read(&from)? != b"keep" {
         return Ok(false);
     }
     drop(reader);
@@ -90,19 +102,33 @@ fn loopback() -> io::Result<()> {
     Ok(())
 }
 
+fn observed<T>(name: &str, result: io::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            eprintln!(
+                "{name}: {:?} (Windows error {:?})",
+                error.kind(),
+                error.raw_os_error()
+            );
+        })
+        .ok()
+}
+
 pub(crate) fn probe() -> io::Result<Value> {
-    let dir = tempfile::tempdir()?;
+    let dir = observed("scratch", tempfile::tempdir())
+        .ok_or_else(|| io::Error::other("Use a writable temporary directory."))?;
     let root = dir.path().to_owned();
-    let filesystem = filesystem(&root).ok();
-    let disk = disk(&root);
-    let symlink = file_symlink(&root).unwrap_or(false);
-    let sharing = rename_sharing(&root, FILE_SHARE_READ).unwrap_or(false);
-    let cleanup = dir.close().is_ok() && matches!(root.try_exists(), Ok(false));
+    let filesystem = observed("filesystem", filesystem(&root));
+    let disk = observed("disk", disk(&root));
+    let symlink = observed("file_symlink", file_symlink(&root)).unwrap_or(false);
+    let sharing =
+        observed("rename_sharing", rename_sharing(&root, FILE_SHARE_READ)).unwrap_or(false);
+    let cleanup = observed("cleanup", dir.close().and_then(|()| root.try_exists())) == Some(false);
     Ok(json!({
         "os":OS, "arch":ARCH, "filesystem":filesystem, "disk":disk,
         "file_symlink":symlink, "rename_sharing":sharing, "cleanup":cleanup,
         "loopback":loopback().is_ok(), "interactive_terminal":io::stdin().is_terminal(),
-        "pty":false, "unix_socket":false, "private_profile":false, "executable":null,
+        "pty":null, "unix_socket":null, "private_profile":null, "executable":null,
         "desktop_session_detected":null, "interactive_desktop":false,
         "volume_mount":false, "installed_client":false,
         "rustc":output(Command::new("rustc").arg("--version"))?,
@@ -111,6 +137,7 @@ pub(crate) fn probe() -> io::Result<Value> {
 }
 
 #[test]
+#[ignore = "requires the hosted NTFS fixture"]
 fn delete_sharing_does_not_count_as_a_blocked_rename() -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
     let dir = tempfile::tempdir()?;

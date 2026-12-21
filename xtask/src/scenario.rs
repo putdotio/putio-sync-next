@@ -245,7 +245,11 @@ pub fn run(args: &[String]) -> ExitCode {
     let result: io::Result<bool> = {
         #[cfg(windows)]
         if !request.legacy && request.replay.is_none() {
-            let message = sync_testkit::runner::WINDOWS_REMEDY;
+            let message = if sync_testkit::runner::checkout_root() {
+                sync_testkit::runner::WINDOWS_REMEDY
+            } else {
+                sync_testkit::runner::ROOT_REMEDY
+            };
             if json {
                 println!(
                     r#"{{"version":2,"check":"runner","scenario":"shared-state","status":"blocked","message":"{message}"}}"#

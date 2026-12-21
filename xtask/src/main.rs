@@ -88,6 +88,11 @@ fn run(args: &[&str]) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn runner_required(verify: bool, windows: bool) -> bool {
+    !verify || !windows
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -188,7 +193,7 @@ fn main() -> ExitCode {
             .is_ok_and(|out| out.status.success()),
         "Install tar with gzip support and add it to PATH.",
     );
-    let fetch: &[&str] = if cfg!(windows) {
+    let fetch: &[&str] = if cfg!(windows) && !verify {
         &["fetch", "--frozen", "--target", "host-tuple"]
     } else {
         &["fetch", "--frozen"]
@@ -199,7 +204,7 @@ fn main() -> ExitCode {
         "Run cargo fetch --locked with network access.",
     );
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
+    if runner_required(verify, cfg!(windows)) {
         passed &= sync_testkit::runner::doctor(json).unwrap_or_else(|error| {
             eprintln!("{error}");
             report(
@@ -263,11 +268,11 @@ fn main() -> ExitCode {
             sdk_package::verify(),
             "Check the SDK archive, standalone dependencies and external public API test.",
         );
-        passed &= check(
-            "sync-scenario",
-            scenario::verify(),
-            "Run cargo xtask scenario shared-state --seed 42 on Linux or macOS with a PTY and loopback.",
-        );
+        #[cfg(windows)]
+        let remedy = sync_testkit::runner::WINDOWS_REMEDY;
+        #[cfg(not(windows))]
+        let remedy = "Run cargo xtask scenario shared-state --seed 42 on Linux or macOS with a PTY and loopback.";
+        passed &= check("sync-scenario", scenario::verify(), remedy);
     } else if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         report(
             "sync-scenario",
@@ -286,6 +291,14 @@ fn main() -> ExitCode {
 mod tests {
     use super::{cargo, cli_only};
     use std::{env, fs, io, process};
+
+    #[test]
+    fn windows_defers_runner_failure_to_the_scenario_gate_only_for_verify() {
+        assert!(!super::runner_required(true, true));
+        assert!(super::runner_required(false, true));
+        assert!(super::runner_required(true, false));
+        assert!(super::runner_required(false, false));
+    }
 
     #[test]
     fn cargo_rejects_unused_dependencies() -> io::Result<()> {

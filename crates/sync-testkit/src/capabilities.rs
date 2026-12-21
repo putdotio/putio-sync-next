@@ -53,7 +53,7 @@ pub(crate) fn require_capabilities(platform: &Value, required: Option<&str>) -> 
 pub fn doctor(json: bool) -> io::Result<bool> {
     let capabilities = crate::runner::probe()?;
     let result =
-        crate::api::reject_ambient_auth().and_then(|()| require_capabilities(&capabilities, None));
+        require_capabilities(&capabilities, None).and_then(|()| crate::api::reject_ambient_auth());
     let ready = result.is_ok();
     let status = if ready { "passed" } else { "blocked" };
     let message = result.err().map(|e| e.to_string()).unwrap_or_default();
