@@ -315,7 +315,10 @@ impl Operation {
                 return Err(stale());
             }
         } else if let Some(progress) = &self.upload
-            && (!self.remote_update() || self.outcome != Outcome::Ambiguous(progress.source()))
+            && (!self.remote_update()
+                || !(self.outcome == Outcome::Ambiguous(progress.source())
+                    || (self.outcome == Outcome::Recovered(progress.source())
+                        && progress.phase() == upload::Phase::ReceiptUnknown)))
         {
             return Err(stale());
         }
@@ -684,9 +687,9 @@ impl Profile {
             {
                 return Ok(RemoteDecision::Inspect);
             }
-            if target == remote {
+            if target == remote && op.confirmed_file().is_some() {
                 op.upload = None;
-            } else {
+            } else if target != remote {
                 op.change = Change::Rebind {
                     from: remote,
                     previous: *previous,
