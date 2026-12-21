@@ -8,6 +8,9 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    Require the terminal authentication, recovery and core checks to pass.
    Require a fresh scratch profile, two distinct image UUIDs, account 7, `films` and `music`.
    Each run owns its images, local socket and loopback fixture. Never share a profile or mount.
+   After `APFS case=candidate start`, require `attach_order=` for both `APFS attach=original` and `APFS attach=other`.
+   Each [claim](../../../../crates/sync-daemon/tests/apfs/images.rs) must start with a whole disk (`whole`, `guid` or `container`).
+   The fixture requests `-layout NONE`. APFS can add entries. Record their order without assuming a fixed count.
 2. `start` waits for `Command::Snapshot`. [Socket readiness](../../../../crates/sync-daemon/tests/apfs/events.rs) must skip closed or reused descriptors and reject a bound socket until it listens.
    Check that the original `films` plan repeats.
    Compare the tree, marker, `config.toml` and `sync.db` around each plan.
@@ -16,7 +19,8 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    On the read-only mount, require `Restore write access`. Check status, plan, resume and preview.
 4. Require `APFS nested marker=parked` in both `nested` and `candidate`.
    Removing only the device guard must fail with `Music plan crossed a nested volume`.
-   The candidate must report `Select nested volumes separately.` Restore the marker and compare its bytes.
+   The candidate asserts `Select nested volumes separately.` internally. Require `APFS verified=nested-volume plan=rejected writes=none rescan=passed`.
+   Here `rescan` repeats `Plan` after detach. Check the restored marker bytes.
 5. Reject missing and symlink markers. Require `APFS verified=lost-marker replacement=rejected marker=absent`.
    Record `APFS restart before-detach visible_holders=` even when empty.
    Reject the replacement with matching device number, inode and copied marker before and after restart.
@@ -47,4 +51,5 @@ In the candidate section of the log, check [download::run](../../../../crates/sy
 
 Preparation, refusal and resume use `Profile` directly. The fixture injects a reset after receiving the loopback response.
 Verify, commit, restart inspection, planning and final rescan use daemon IPC.
+This journey starts with an explicit download. It excludes automatic first downloads, competing claims and rollback during a swap.
 The one-volume replay substitutes directory renames and profile staging. Its log cannot establish cross-volume recovery.
