@@ -133,6 +133,7 @@ struct Api {
     grant: Option<String>,
     bytes: Vec<u8>,
     length: Option<usize>,
+    expired: bool,
     record: Record,
 }
 
@@ -204,6 +205,7 @@ impl Api {
                 let tus = "Tus-Resumable: 1.0.0\r\n";
                 let offset = self.record.uploaded.len();
                 match route.as_str() {
+                    OFFSET | APPEND if self.expired => Response::new(410, tus, &[]),
                     CREATE
                         if self.length.is_none()
                             && number("Upload-Length").is_some_and(|n| n <= MAX_BODY) =>
@@ -222,6 +224,8 @@ impl Api {
                             && self.length.is_some_and(|n| offset + body.len() <= n) =>
                     {
                         self.record.uploaded.extend(body);
+                        self.expired = value("X-Fixture-Expire") == Some("1")
+                            && self.length == Some(self.record.uploaded.len());
                         Response::new(
                             204,
                             &format!("{tus}Upload-Offset: {}\r\n", offset + body.len()),
@@ -318,6 +322,7 @@ impl Fixture {
             grant: Some(grant.clone()),
             bytes: seed.to_be_bytes().into(),
             length: None,
+            expired: false,
             record: Record::default(),
         };
         let stop = Arc::new(AtomicBool::new(false));

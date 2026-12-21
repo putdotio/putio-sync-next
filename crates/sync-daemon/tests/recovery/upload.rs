@@ -41,6 +41,40 @@ fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Re
 }
 
 #[test]
+fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    let local = case.local.join(MOVIE);
+    fs::write(&local, b"new")?;
+    fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+    fs::write(case.root.join("expire-completed-upload"), b"")?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
+    claim(&case, SECOND, Phase::Bound, (0, 3))?;
+    let restarted = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Retry))?, Outcome::Ambiguous);
+    claim(&case, SECOND, Phase::Review, (0, 3))?;
+    drop(restarted);
+    let last = case.start()?;
+    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert!(case.call(prepare(THIRD, 2)).is_err());
+    claim(&case, SECOND, Phase::Review, (0, 3))?;
+    assert_eq!(fs::read(local)?, b"new");
+    drop(last);
+    let record = case._fixture.finish()?;
+    assert_eq!(
+        record.requests,
+        [VALIDATE, CREATE, OFFSET, APPEND, VALIDATE, OFFSET, VALIDATE]
+    );
+    assert_eq!(record.uploaded, b"new");
+    Ok(())
+}
+
+#[test]
 fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;
