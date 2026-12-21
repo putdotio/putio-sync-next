@@ -12,6 +12,8 @@ use sync_testkit::api::{Client, Fixture, NAME, RANGE, VALIDATE};
 
 pub(super) const COMPLETE: &str =
     "APFS download=published ranges=0,3 replacement=unchanged restart=committed next_plan=empty";
+pub(super) const FIRST: &str =
+    "APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty";
 const REQUEST: &str = "00000000000000000000000000000001";
 const DATA: &[u8; 8] = b"abcdefgh";
 const PREFIX: &[u8] = b"abc";
@@ -199,6 +201,78 @@ impl<'a> Partial<'a> {
     }
 }
 
+fn first_download(
+    profile: &Path,
+    films: &Path,
+    unplug: impl FnOnce() -> io::Result<()>,
+    replace: impl FnOnce() -> io::Result<()>,
+    reconnect: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let fixture = Fixture::start(42)?;
+    fs::write(profile.join("endpoint"), &fixture.address)?;
+    fs::write(profile.join("credential"), &fixture.token)?;
+    let name = "Southbound.mkv";
+    let target = films.join(name);
+    let marker = fs::read(films.join(".putio-sync-root"))?;
+    let previous = films.join(NAME).metadata()?.ino();
+    let replica = serde_json::to_vec(&[(2, NAME, DATA), (4, name, b"new film")])?;
+    fs::write(profile.join("replica.json"), &replica)?;
+    let (cursor, revision) = {
+        let owner = Profile::open(profile)?;
+        (owner.runtime()?.0, owner.current()?.0)
+    };
+    let scan = || {
+        call(
+            profile,
+            Command::RescanLocal {
+                account: 7,
+                revision,
+                name: "films".into(),
+            },
+        )
+    };
+    let refuse = |problem: &str| -> io::Result<()> {
+        let _daemon = start(profile)?;
+        assert!(scan().unwrap_err().to_string().contains(problem));
+        assert_eq!(call(profile, Command::Snapshot)?.cursor, cursor);
+        Ok(())
+    };
+    unplug()?;
+    refuse("Reconnect the original folder")?;
+    assert!(!films.try_exists()?);
+    replace()?;
+    assert_eq!(fs::read(films.join(".putio-sync-root"))?, marker);
+    let replacement = tree(films)?;
+    refuse("Restore the original drive")?;
+    assert!(tree(films)? == replacement);
+    reconnect()?;
+    assert!(!target.try_exists()?);
+    let daemon = start(profile)?;
+    let result = scan()?;
+    let op = result.operation.expect("missing first download");
+    assert_eq!(op.remote, 4);
+    assert_eq!(op.outcome, Outcome::Committed);
+    assert!(result.cursor > cursor);
+    drop(daemon);
+    assert_eq!(fs::read(&target)?, b"new film");
+    assert_eq!(fs::read(films.join(NAME))?, DATA);
+    assert_eq!(films.join(NAME).metadata()?.ino(), previous);
+    assert_eq!(fs::read(films.join(".putio-sync-root"))?, marker);
+    let published = tree(films)?;
+    let daemon = start(profile)?;
+    let repeated = scan()?;
+    assert!(repeated.operation.is_none());
+    assert_eq!(repeated.cursor, result.cursor);
+    assert!(pair_plan(profile, "films")?.items.is_empty());
+    drop(daemon);
+    assert!(tree(films)? == published);
+    assert_eq!(fs::read(profile.join("replica.json"))?, replica);
+    let record = fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE; 4]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
 pub(super) fn run(profile: &Path, original: &str, other: &str) -> io::Result<()> {
     let films = Path::new(FILMS);
     let folder = films.metadata()?;
@@ -240,6 +314,21 @@ pub(super) fn run(profile: &Path, original: &str, other: &str) -> io::Result<()>
     assert_eq!(fs::read(MARKER)?, marker);
     assert_eq!(fs::read(FILE)?, b"original");
     eprintln!("{COMPLETE}");
+    first_download(
+        profile,
+        films,
+        || mount("unplug").map(drop),
+        || {
+            assert_eq!(mount("other")?, other);
+            assert_eq!(films.metadata()?.ino(), folder.ino());
+            Ok(())
+        },
+        || {
+            assert_eq!(mount("original")?, original);
+            Ok(())
+        },
+    )?;
+    eprintln!("{FIRST}");
     Ok(())
 }
 
@@ -281,6 +370,16 @@ fn replay_stream_and_restart_with_directories_on_one_volume() -> io::Result<()> 
     partial.refuse("Restore the original drive")?;
     assert!(tree(&films)? == replacement);
     fs::rename(&films, base.join("replacement"))?;
-    fs::rename(away, &films)?;
-    partial.publish(&films, &stage)
+    fs::rename(&away, &films)?;
+    partial.publish(&films, &stage)?;
+    first_download(
+        &profile,
+        &films,
+        || fs::rename(&films, &away),
+        || fs::rename(base.join("replacement"), &films),
+        || {
+            fs::rename(&films, base.join("replacement"))?;
+            fs::rename(&away, &films)
+        },
+    )
 }
