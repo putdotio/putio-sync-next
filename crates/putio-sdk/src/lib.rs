@@ -4,12 +4,14 @@
 
 mod auth;
 mod client;
+mod download;
 mod error;
 mod files;
 mod tus;
 
 pub use auth::{AccessToken, Account, DeviceCode, Session};
 pub use client::{Client, Request, Response, Transport};
+pub use download::DownloadBody;
 pub use error::{ApiCode, Cause, Error, ErrorKind, RateLimit, Result};
 pub use files::{File, Transfer, TransferStatus};
 pub use tus::{Append, Upload, UploadState};
