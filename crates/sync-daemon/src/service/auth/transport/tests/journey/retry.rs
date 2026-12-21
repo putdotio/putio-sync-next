@@ -9,6 +9,64 @@ fn schedule(root: &Path) -> io::Result<Option<Schedule>> {
 }
 
 #[test]
+fn interrupted_intent_and_acknowledgment_require_new_probes() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("204 No Content\r\nUpload-Offset: 4"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Complete),
+            ("HEAD", Reply::Offset),
+        ],
+        |root, server| {
+            let attempt = timed_attempts(root, server);
+            for (failures, now, field, value, bounds) in [
+                (1, 100, "upper", 4, (0, 0)),
+                (2, 110, "lower", 4, (0, 4)),
+                (3, 120, "lower", 9, (4, 9)),
+            ] {
+                let db = rusqlite::Connection::open(root.join("runtime.sqlite"))
+                    .map_err(io::Error::other)?;
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER interrupt BEFORE UPDATE ON operations
+                     WHEN json_extract(CAST(NEW.data AS TEXT), '$.upload.{field}') = {value}
+                     BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;"
+                ))
+                .map_err(io::Error::other)?;
+                let error = attempt(if failures == 3 { 5 } else { 4 }, now).unwrap_err();
+                assert!(
+                    error.to_string().contains("fixture interruption"),
+                    "{error}"
+                );
+                db.execute_batch("DROP TRIGGER interrupt")
+                    .map_err(io::Error::other)?;
+                drop(db);
+                check_pending(root, Phase::Bound, bounds)?;
+                assert!(
+                    matches!(schedule(root)?, Some(Schedule::Waiting { failures: n, .. }) if n == failures)
+                );
+                assert_eq!(
+                    attempt(5, now).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            assert_eq!(attempt(5, 130)?, Phase::ReceiptUnknown);
+            check_pending(root, Phase::ReceiptUnknown, (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
+    Ok(())
+}
+
+#[test]
 fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
