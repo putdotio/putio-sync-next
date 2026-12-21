@@ -8,12 +8,12 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `f2afaefd24d50de8bc25be7fa4b2a1cf27ecd397`
+synced-at: `6f7b964df17ee6248d696bb13a223fa976627d04`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50810821026):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50825006482):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
-The nested volume blocked planning without writes. Rescanning succeeded after detach.
-The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7913902401) resumed at byte three and kept the staged inode.
+Both images reported attachment order. The nested volume blocked planning without writes. Planning succeeded after detach.
+The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7916007675) resumed at byte three and kept the staged inode.
 The probe detected its open file and confirmed release. All three cases released the profile, detached the images and removed scratch.
 
 ## Run
