@@ -205,7 +205,7 @@ impl Operation {
 
     fn resumable_download(&self) -> bool {
         self.download == Some(Download::Rescan)
-            && matches!(self.change, Change::Create)
+            && matches!(self.change, Change::Create | Change::Replace(_))
             && matches!(
                 self.outcome,
                 Outcome::Intent
@@ -316,7 +316,10 @@ impl Operation {
             || (matches!(self.change, Change::Remove) && !self.download_only())
             || (self.download_only() && self.remote_update())
             || (self.download == Some(Download::Rescan)
-                && !matches!(self.change, Change::Create | Change::Remove))
+                && !matches!(
+                    self.change,
+                    Change::Create | Change::Replace(_) | Change::Remove
+                ))
             || self
                 .retry
                 .is_some_and(|r| !(1..=Retry::LIMIT).contains(&r.attempts))
