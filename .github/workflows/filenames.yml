@@ -8,6 +8,10 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - crates/sync-client/**
+      - crates/sync-daemon/Cargo.toml
+      - crates/sync-daemon/src/main.rs
+      - crates/sync-daemon/tests/named_pipe.rs
       - crates/sync-core/Cargo.toml
       - crates/sync-core/src/lib.rs
       - crates/sync-core/src/filenames*
@@ -36,6 +40,12 @@ jobs:
           Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
           rustup toolchain install --no-self-update
           cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Check client framing over native Windows pipes
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          cargo test --frozen -p sync-client --features fixture-pipe --lib
+          cargo test --frozen -p sync-daemon --features fixture --test named_pipe
       - name: Build offline and run the filename corpus, rename control and blocked runner on NTFS
         env:
           CARGO_NET_OFFLINE: 'true'

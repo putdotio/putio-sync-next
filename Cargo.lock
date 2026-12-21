@@ -1950,6 +1950,8 @@ dependencies = [
  "nix 0.31.4",
  "serde",
  "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
