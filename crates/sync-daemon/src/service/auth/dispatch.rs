@@ -85,19 +85,14 @@ impl Owner {
         command: Command,
         runtime: &tokio::runtime::Runtime,
     ) -> io::Result<Command> {
-        self.prepare_with(
-            profile,
-            command,
-            runtime.handle(),
-            super::upload::open_location,
-        )
+        self.prepare_with(profile, command, runtime, super::upload::open_location)
     }
 
     pub(super) fn prepare_with<L: std::borrow::Borrow<super::vault::upload::Location>>(
         &mut self,
         profile: &mut Profile,
         command: Command,
-        runtime: &tokio::runtime::Handle,
+        runtime: &tokio::runtime::Runtime,
         open: impl FnOnce(&Path, u64, &str, u64) -> io::Result<L>,
     ) -> io::Result<Command> {
         if let Command::PrepareLocal { .. } = &command

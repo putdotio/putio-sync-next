@@ -285,7 +285,7 @@ fn profiles() {
             absent(&b);
             sign_in(b, SignIn::Save(TWO, &BOB));
             uploads::save(&first, &second);
-            restart::interrupt(&root, restart::slot).unwrap();
+            restart::interrupt(&root, None).unwrap();
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, true);

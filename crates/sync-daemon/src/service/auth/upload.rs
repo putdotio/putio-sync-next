@@ -21,7 +21,7 @@ impl super::Auth {
         profile: &mut Profile,
         catalog: &sync_core::folders::Catalog,
         command: &sync_client::Command,
-        runtime: &tokio::runtime::Handle,
+        runtime: &Runtime,
         open: impl FnOnce(&std::path::Path, u64, &str, u64) -> io::Result<L>,
     ) -> io::Result<sync_core::profile::RemoteDecision> {
         let sync_client::Command::PrepareLocal {

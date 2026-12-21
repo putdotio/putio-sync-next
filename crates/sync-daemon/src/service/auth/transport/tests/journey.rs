@@ -10,7 +10,6 @@ use sync_core::folders::{Catalog, Entry, PlanItem};
 use sync_core::planner::Action;
 use sync_core::profile::upload::{Acknowledgment, Completion, Phase, Progress};
 use sync_core::profile::{Goal, Outcome, Profile, RemoteDecision, Source};
-use tokio::runtime::Handle;
 
 pub(in crate::service::auth) mod restart;
 mod retry;
@@ -104,6 +103,12 @@ fn attempts(root: &Path, server: Endpoint) -> impl Fn(u64) -> io::Result<Phase> 
     }
 }
 
+fn owner_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 fn prepare_upload() -> sync_client::Command {
     sync_client::Command::PrepareLocal {
         account: 7,
@@ -120,11 +125,21 @@ fn begin(
     auth: &mut Auth,
     slot: &Location,
 ) -> io::Result<RemoteDecision> {
+    begin_on(&owner_runtime()?, profile, source, auth, slot)
+}
+
+fn begin_on(
+    runtime: &tokio::runtime::Runtime,
+    profile: &mut Profile,
+    source: &Source,
+    auth: &mut Auth,
+    slot: &Location,
+) -> io::Result<RemoteDecision> {
     auth.begin_upload(
         profile,
         &source.catalog,
         &prepare_upload(),
-        &Handle::current(),
+        runtime,
         |_, account, request, _| {
             assert_eq!((account, request), (7, REQUEST));
             Ok(slot)
@@ -152,16 +167,21 @@ fn worker_attempts(
     server: Endpoint,
     slot: Location,
 ) -> impl Fn(u64, u64, bool) -> io::Result<Phase> + '_ {
-    let runtime = Handle::current();
     move |chunk, now, explicit| {
+        let runtime = tokio::runtime::Handle::current();
         let mut profile = Profile::open(root)?;
         let source = listing(2, b"old")?;
-        let transport = server.transport();
-        transport.set_time(now);
-        transport.attach(profile.deadlines())?;
-        let mut auth = authenticated(transport.clone());
-        let decision = begin(&mut profile, &source, &mut auth, &slot)?;
+        let connect = || -> io::Result<Https> {
+            let transport = server.transport();
+            transport.set_time(now);
+            transport.attach(profile.deadlines())?;
+            Ok(transport)
+        };
+        let mut creator = authenticated(connect()?);
+        let transport = connect()?;
+        let decision = begin(&mut profile, &source, &mut creator, &slot)?;
         assert_eq!(decision, RemoteDecision::Inspect);
+        let mut auth = authenticated(transport.clone());
         let session = slot.load().unwrap();
         assert!(session.location() == LOCATION);
         let worker = profile.upload_worker(|| UNIX_EPOCH + Duration::from_secs(now));
@@ -263,7 +283,7 @@ fn edit_while_opening_private_storage_blocks_creation() -> io::Result<()> {
                 &mut profile,
                 &listing(2, b"old")?.catalog,
                 &prepare_upload(),
-                &Handle::current(),
+                &owner_runtime()?,
                 |path, account, request, length| {
                     fs::write(local.join(NAME), b"new bytes")?;
                     Ok(Location::mock(path, account, request, length))
@@ -296,7 +316,7 @@ fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
                     &mut profile,
                     &source.catalog,
                     &prepare_upload(),
-                    &Handle::current(),
+                    &owner_runtime()?,
                     |path, account, request, length| -> io::Result<Location> {
                         assert_eq!(path, root);
                         assert_eq!((account, request, length), (7, REQUEST, 9));
@@ -320,7 +340,7 @@ fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
                     &mut profile,
                     &source.catalog,
                     &prepare_upload(),
-                    &Handle::current(),
+                    &owner_runtime()?,
                     |_, _, _, _| -> io::Result<Location> { panic!("reopened a bound slot") },
                 )?,
                 RemoteDecision::Inspect
