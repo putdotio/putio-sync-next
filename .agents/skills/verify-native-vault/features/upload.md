@@ -39,9 +39,10 @@ Require all four [restart tests](../../../../crates/sync-daemon/src/service/auth
 - A lost final reply followed by a full offset and a transfer-only receipt each retain the location.
 - Hold PATCH at offset four. Queue Snapshot and Logout. Stop must reply before release with account 7 and the rate-limit warning.
   After release, Snapshot retains account 7. Logout clears it. Both replies retain Stop and the warning.
-  The server has nine bytes. Its offset alone cannot confirm a file.
+  Require nine bytes on the server. This case checks command ordering and leaves receipt state untested.
 
-These tests use mock vault entries. See the [binding controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911003552)
+These tests use mock upload locations. Logout clears the session without a credential vault.
+See the [binding controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911003552)
 and [reversed cleanup order](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911201070).
 
 ## Stop or cancel during a request
