@@ -11,22 +11,40 @@ It substitutes a loopback catalog for the live account and bypasses argument par
 2. `start` waits for `Command::Snapshot`. [Socket readiness](../../../../crates/sync-daemon/tests/apfs/events.rs) must skip closed or reused descriptors and reject a bound socket until it listens.
    Check that the original `films` plan repeats.
    Compare the tree, marker, `config.toml` and `sync.db` around each plan.
-3. In `drive_replacement_boundary` → [driver::run](../../../../crates/sync-daemon/tests/apfs/driver.rs) → `scenario`, disconnect the original. Mount the replacement at the same path.
-   Require rejection despite matching device number, inode and copied marker.
-   Restart the daemon and repeat. Reject preview, resume and planning; preserve the replacement tree.
-   Require `APFS restart before-detach visible_holders=`. Record the set even when empty.
-4. Return the original under a different device number. Resume and require the same plan.
-5. `check_nested_volume` mounts an image under `Music`. Require `Select nested volumes separately.`
-   No partial plan may escape. After detach, require the original plan and unchanged trees.
+3. In `drive_replacement_boundary` → [driver::run](../../../../crates/sync-daemon/tests/apfs/driver.rs) → `scenario`, disconnect the original.
+   Reject a stale apply and a replacement with a different inode. Return the renumbered original.
+   On the read-only mount, require `Restore write access`. Check status, plan, resume and preview.
+4. Require `APFS nested marker=parked` in both `nested` and `candidate`.
    Removing only the device guard must fail with `Music plan crossed a nested volume`.
-6. Require `APFS verified=lost-marker replacement=rejected marker=absent`.
+   The candidate must report `Select nested volumes separately.` Restore the marker and compare its bytes.
+5. Reject missing and symlink markers. Require `APFS verified=lost-marker replacement=rejected marker=absent`.
+   Record `APFS restart before-detach visible_holders=` even when empty.
+   Reject the replacement with matching device number, inode and copied marker before and after restart.
+   Reject preview, resume and planning; preserve the replacement tree.
+6. Return the original under a different device number. Resume and require the same plan.
    Legacy pairs without saved volume UUIDs must stay unavailable until confirmed removal and addition.
    Require `APFS verified=legacy-bindings removal-and-addition=confirmed`.
 7. Require both controls to exit 101 with `oracle=passed`. The overwrite control must report `no-clobber: replacement bytes changed`.
-   Require `APFS recovery=complete loopback_validations=6` and exit 0 for the candidate.
+   Require `APFS recovery=complete loopback_validations=6`, the [download checks](#interrupted-download) and candidate exit 0.
    Require `APFS holder-control open=detected closed=released` for the harness's own file.
    Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
    Require the job's final `apfs-complete` file check to pass.
 
 Retain the hosted logs. A missing control, busy volume, unmatched revision or absent cleanup evidence blocks the claim.
 The nested control tests traversal. The [original collision](https://github.com/putdotio/putio-sync-next/actions/runs/50655650503) separately demonstrates the harm of losing volume identity.
+
+## Interrupted download
+
+In the candidate section of the log, check [download::run](../../../../crates/sync-daemon/tests/apfs/download.rs) in order:
+
+1. Require `profile_volume=separate` and `staged=3 volume=destination`.
+   The only stage must be in a private `0700` directory on the destination. The target must be absent.
+2. Require `absent=unchanged replacement=unchanged`. Neither refusal may request media or change the receipt, runtime or replacement.
+3. Require `prefix=verified offset=3` and `bytes=verified inode=preserved`.
+   Verify leaves the target absent. Commit installs all eight bytes.
+4. Require `APFS download=published ranges=0,3 replacement=unchanged restart=committed next_plan=empty`.
+   Rescan must leave the cursor and replica unchanged. Require two ranges, two validations and no uploads.
+
+Preparation, refusal and resume use `Profile` directly. The fixture injects a reset after receiving the loopback response.
+Verify, commit, restart inspection, planning and final rescan use daemon IPC.
+The one-volume replay substitutes directory renames and profile staging. Its log cannot establish cross-volume recovery.

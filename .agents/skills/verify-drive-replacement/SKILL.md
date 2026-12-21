@@ -1,6 +1,6 @@
 ---
 name: verify-drive-replacement
-description: Verify the APFS drive swap journey and model after changes to folder binding, volume identity, planner scans, daemon restart or the hosted APFS fixture.
+description: Verify the APFS drive swap journey and model after changes to folder binding, volume identity, planner scans, destination staging, daemon restart or the hosted APFS fixture.
 ---
 
 # Verify drive replacement
@@ -8,11 +8,12 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `6520c5b9fb3fab3c65a4cc1024630c661fcb422c`
+synced-at: `f2afaefd24d50de8bc25be7fa4b2a1cf27ecd397`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50800566721):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50810821026):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 The nested volume blocked planning without writes. Rescanning succeeded after detach.
+The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7913902401) resumed at byte three and kept the staged inode.
 The probe detected its open file and confirmed release. All three cases released the profile, detached the images and removed scratch.
 
 ## Run
@@ -59,7 +60,8 @@ Never attach images on a developer machine.
 `Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
 The invariant covers accepted handles. It assumes durable bindings and excludes descendant traversal, baselines and publication.
 A later path change still requires validation before a write.
-Exact clones, physical unplug, transfers and power loss remain untested.
+The hosted [download journey](features/drive.md#interrupted-download) uses loopback media.
+Exact clones, physical unplug, live transfers and power loss remain untested.
 Installed and live checks require a disposable machine, approved test account and deployed candidate.
 
 ## On red
