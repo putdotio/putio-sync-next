@@ -50,7 +50,13 @@ fn range_download(
     {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    let reply = client(root)?.request(route, &format!("Range: bytes={offset}-\r\n"), &[])?;
+    let mut headers = format!("Range: bytes={offset}-\r\n");
+    if root.join("drop-range-reply").try_exists()? {
+        headers.push_str("X-Fixture-Drop-Reply: 1\r\n");
+    }
+    let reply = client(root)?
+        .request(route, &headers, &[])
+        .map_err(sync_core::profile::Retry::stream_error)?;
     let head = putio_sdk::Response {
         status: reply.status,
         headers: reply
