@@ -34,6 +34,7 @@ pub enum Boundary {
     Removed,
     RollingBack,
     BeforeRetract,
+    RetractChecked,
     Retracted,
     BeforeRestore,
     Restored,

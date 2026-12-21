@@ -148,11 +148,9 @@ impl Profile {
             let action = op.undo(&scratch, &dir, file)?;
             let mut before = |boundary| {
                 observe(boundary)?;
-                if op.staging.is_some() {
-                    self.check_scratch(&op)?;
-                    if op.undo(&scratch, &dir, file)? != action {
-                        return Err(stale());
-                    }
+                self.check_scratch(&op)?;
+                if op.undo(&scratch, &dir, file)? != action {
+                    return Err(stale());
                 }
                 Ok(())
             };
@@ -160,6 +158,7 @@ impl Profile {
                 (_, Undo::Finish) => break,
                 (None, Undo::Retract) => {
                     before(Boundary::BeforeRetract)?;
+                    observe(Boundary::RetractChecked)?;
                     move_exclusive(&dir, target, &scratch, &op.stage())?;
                     observe(Boundary::Retracted)?;
                 }
