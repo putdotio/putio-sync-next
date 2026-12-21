@@ -63,7 +63,7 @@ fn without_write_access(pair: &Pair, check: impl FnOnce() -> io::Result<()>) -> 
 }
 
 #[test]
-fn denied_resume_keeps_the_pair_paused_and_preserves_the_prefix() -> io::Result<()> {
+fn denied_pair_resume_keeps_the_pause_and_stale_allocation() -> io::Result<()> {
     let pair = Pair::prepare()?;
     let allocated = pair.interrupt_at(REQUEST, DATA, 3)?;
     let stage = pair.entry(allocated.identity)?.path();
@@ -77,7 +77,6 @@ fn denied_resume_keeps_the_pair_paused_and_preserves_the_prefix() -> io::Result<
                 .pause(&pair.catalog, revision, "films", false)
                 .unwrap_err(),
         );
-        assert!(pair.download(REQUEST, DATA, []).is_err());
         Ok(())
     })?;
     let mut profile = pair.open()?;
@@ -92,17 +91,22 @@ fn denied_resume_keeps_the_pair_paused_and_preserves_the_prefix() -> io::Result<
     profile.pause(&pair.catalog, revision, "films", false)?;
     drop(profile);
     assert!(!pair.open()?.folders(&pair.catalog)?.1[0].paused);
+    let error = pair.download(REQUEST, DATA, []).unwrap_err();
+    assert!(error.to_string().contains("Operation changed"), "{error}");
+    assert_eq!(fs::read(&stage)?, &DATA[..3]);
     Ok(())
 }
 
 #[test]
 fn restoring_access_without_a_settings_change_resumes_only_the_suffix() -> io::Result<()> {
     let pair = Pair::prepare()?;
+    let revision = pair.open()?.current()?.0;
     let allocated = pair.interrupt_at(REQUEST, DATA, 3)?;
     without_write_access(&pair, || {
         assert_denied(pair.download(REQUEST, DATA, []).unwrap_err());
         Ok(())
     })?;
+    assert_eq!(pair.open()?.current()?.0, revision);
     assert_eq!(
         fs::read(pair.entry(allocated.identity)?.path())?,
         &DATA[..3]
