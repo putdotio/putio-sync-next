@@ -13,6 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use sync_core::profile::Profile;
 
 mod journey;
+pub(in crate::service::auth) use journey::restart;
 
 const CREATE: &str = "https://upload.put.io/files/";
 const LOCATION: &str = "https://upload.put.io/files/fixture-private";
@@ -198,6 +199,16 @@ fn exercise_bytes<const N: usize>(
     script: [(&'static str, Reply); N],
     run: impl AsyncFnOnce(Endpoint),
 ) -> Vec<u8> {
+    exercise_from(data, Vec::new(), script, run)
+}
+
+fn exercise_from<const N: usize>(
+    data: &[u8],
+    mut stored: Vec<u8>,
+    script: [(&'static str, Reply); N],
+    run: impl AsyncFnOnce(Endpoint),
+) -> Vec<u8> {
+    assert!(data.starts_with(&stored));
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let CertifiedKey { cert, signing_key } =
@@ -218,7 +229,6 @@ fn exercise_bytes<const N: usize>(
     let mut steps = script.into_iter();
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
-            let mut stored = Vec::new();
             for incoming in socket.incoming() {
                 let tcp = incoming.unwrap();
                 tcp.set_read_timeout(Some(TIMEOUT)).unwrap();

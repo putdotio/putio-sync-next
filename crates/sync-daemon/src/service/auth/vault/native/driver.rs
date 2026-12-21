@@ -69,7 +69,10 @@ pub(super) fn wait(child: &mut Child) -> Check<ExitStatus> {
 }
 
 fn clean(text: &str) -> Check {
-    if text.contains("dummy-vault-") {
+    if ["dummy-vault-", "fixture-private", "fixture-token"]
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
         return Err("synthetic credential in diagnostics".into());
     }
     Ok(())
@@ -148,6 +151,7 @@ pub(super) fn phase(root: &Path, name: &str) -> Check<String> {
 }
 
 pub(super) fn reload_and_logout(root: &Path) -> Check {
+    test(root, "wrong-profile", Some("missing saved upload location"))?;
     test(
         root,
         "unlocked-upload",
@@ -170,6 +174,7 @@ pub(super) fn reload_and_logout(root: &Path) -> Check {
 fn reject_missing_evidence_and_keep_cleanup_failures_redacted() {
     assert!(check_phase("reload", None, Some(0), "running 0 tests").is_err());
     for (name, reason) in [
+        ("wrong-profile", "missing saved upload location"),
         (
             "unlocked-upload",
             "upload location readable while expecting a lock",

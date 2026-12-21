@@ -1,5 +1,6 @@
 use super::super::{Auth, changed, storage, tests::validation};
 use super::*;
+use crate::service::auth::transport::restart;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 use std::{env, fs};
@@ -69,6 +70,9 @@ fn hosted() -> Result<(), String> {
     );
     println!(
         "native-vault: locked upload locations refused read, overwrite and removal; fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed"
+    );
+    println!(
+        "native-vault: fresh process restored upload from native storage; bounds 2..6; HEAD offset 4; five remaining bytes confirmed; location removed"
     );
     println!("native-vault: cleanup complete; diagnostics clean");
     Ok(())
@@ -270,6 +274,7 @@ fn profiles() {
     let store = keychain::Scratch::open(&root, phase == "locked");
     let first = root.join("first");
     let second = root.join("second");
+    let upload_slot = || restart::slot(&root.join("profile"));
     let a = open(&first);
     let b = open(&second);
     match phase.as_str() {
@@ -280,6 +285,7 @@ fn profiles() {
             absent(&b);
             sign_in(b, SignIn::Save(TWO, &BOB));
             uploads::save(&first, &second);
+            restart::interrupt(&root, restart::slot).unwrap();
             #[cfg(target_os = "macos")]
             {
                 store.expect_item(&first, true);
@@ -294,18 +300,24 @@ fn profiles() {
         }
         "locked" => {
             uploads::locked(&first, &second);
+            assert!(matches!(upload_slot().load(), Err(Failure::Locked)));
             #[cfg(target_os = "macos")]
             store.expect_denial(a, Failure::Locked);
             #[cfg(target_os = "linux")]
             sign_in(a, SignIn::FailedRestore(Failure::Locked));
         }
         "unlocked-upload" => uploads::locked(&first, &second),
+        "wrong-profile" => {
+            restart::resume(&root, restart::slot(&second)).unwrap();
+        }
         "reload" => {
             verify(&a, &ALICE, ONE);
             verify(&b, &BOB, TWO);
             sign_in(a, SignIn::Restore(ONE, &ALICE));
             sign_in(b, SignIn::Restore(TWO, &BOB));
             uploads::reload_and_remove_first(&first, &second);
+            restart::resume(&root, upload_slot()).unwrap();
+            upload_slot().remove().unwrap();
         }
         "changed-token" => {
             sign_in(a, SignIn::Restore(ONE, &CHANGED));
@@ -329,6 +341,7 @@ fn profiles() {
             absent(&a);
             absent(&b);
             uploads::empty(&first, &second);
+            assert!(matches!(upload_slot().load(), Err(Failure::Missing)));
             sign_in(a, SignIn::FailedRestore(Failure::Missing));
             sign_in(b, SignIn::FailedRestore(Failure::Missing));
             #[cfg(target_os = "macos")]

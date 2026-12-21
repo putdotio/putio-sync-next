@@ -7,6 +7,8 @@ use sync_core::profile::Deadlines;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::restart;
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 const UPLOADS: &str = "https://upload.put.io/files/";

@@ -12,6 +12,8 @@ on:
       - .github/workflows/native-vault.yml
       - .agents/skills/verify-native-vault/**
       - crates/sync-daemon/src/service/auth/**
+      - crates/sync-core/src/profile/operation/upload.rs
+      - crates/putio-sdk/src/tus.rs
       - crates/sync-daemon/Cargo.toml
       - crates/putio-sdk/src/auth.rs
       - Cargo.lock
@@ -87,5 +89,6 @@ jobs:
             | tee "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: fresh daemon test processes restored both profiles via Auth::restore and loopback TLS; changed token identity rejected' "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: locked upload locations refused read, overwrite and removal; fresh processes restored upload locations; scoped removal preserved other profiles, accounts and requests; all locations removed' "$RUNNER_TEMP/vault-proof.log"
+          grep -Fxq 'native-vault: fresh process restored upload from native storage; bounds 2..6; HEAD offset 4; five remaining bytes confirmed; location removed' "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: cleanup complete; diagnostics clean' "$RUNNER_TEMP/vault-proof.log"
           echo "Native vault passed: $REVISION"
