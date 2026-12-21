@@ -45,7 +45,8 @@ Restart ==
     /\ UNCHANGED <<phase, source, identity, vault, lower, stopped, posts, remote, receipt, error>>
 
 Stop ==
-    /\ ~stopped /\ stopped' = TRUE /\ permit' = "none"
+    /\ ~stopped /\ stopped' = TRUE
+    /\ permit' = IF permit \in {"location", "bind"} THEN permit ELSE "none"
     /\ UNCHANGED <<phase, source, identity, vault, lower, upper, posts, remote, receipt, error>>
 
 Start ==

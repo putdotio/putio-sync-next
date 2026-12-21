@@ -67,11 +67,6 @@ impl Current {
     }
 
     fn location(&self) -> io::Result<[u8; 32]> {
-        if self.stopped {
-            return Err(io::Error::other(
-                "Sync stopped. Start explicitly to continue.",
-            ));
-        }
         self.location.ok_or_else(invalid)
     }
 }
@@ -127,6 +122,11 @@ impl Progress {
     }
 
     fn check(&self, current: Current) -> io::Result<()> {
+        if current.stopped {
+            return Err(io::Error::other(
+                "Sync stopped. Start explicitly to continue.",
+            ));
+        }
         if self.phase() != Phase::Bound
             || self.source() != current.source
             || self.0.location_sha256 != current.location()?

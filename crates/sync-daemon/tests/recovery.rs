@@ -1054,10 +1054,37 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
                     .status,
                 201
             );
+            let runtime = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                runtime
+                    .execute(
+                        "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                        [],
+                    )
+                    .unwrap(),
+                1
+            );
             Ok(session())
         })?,
         RemoteDecision::Inspect
     );
+    {
+        let mut stopped = open()?;
+        assert!(stopped.runtime()?.1);
+        assert!(
+            stopped
+                .resume_upload(
+                    &source,
+                    SECOND,
+                    &session(),
+                    2,
+                    |_| panic!("HEAD while stopped"),
+                    |_, _, _| panic!("PATCH while stopped"),
+                )
+                .is_err()
+        );
+        stopped.stop(false)?;
+    }
     let head = |_: &Upload| {
         let response = client.request(OFFSET, tus, &[])?;
         assert_eq!(response.status, 200);

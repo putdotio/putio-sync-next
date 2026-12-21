@@ -43,7 +43,9 @@ impl Journal {
 
 #[test]
 fn lost_partial_reply() -> io::Result<()> {
-    let mut journal = Journal::bind()?;
+    let stopped = Current::new(source(), Some(LOCATION), true);
+    let progress = Progress::bind(stopped)?;
+    let mut journal = Journal(serde_json::to_vec(&progress)?);
     let mut remote = Vec::new();
     let trace = |action, params: Value, journal: &Journal, remote: &[u8]| -> io::Result<()> {
         let progress = journal.load()?;
@@ -54,7 +56,8 @@ fn lost_partial_reply() -> io::Result<()> {
             other => panic!("Unexpected phase: {other:?}"),
         };
         let mut event = json!({"action": action, "state": {
-            "lower": lower, "upper": upper, "remote": remote.len(), "phase": phase
+            "lower": lower, "upper": upper, "remote": remote.len(), "phase": phase,
+            "stopped": action == "Bind"
         }});
         if !params.is_null() {
             event["params"] = params;

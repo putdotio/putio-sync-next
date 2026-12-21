@@ -44,12 +44,12 @@ cargo test --frozen -p sync-core --lib profile::operation::upload::tests::lost_p
 grep '^{' "$scratch/upload.log" > "$scratch/upload.jsonl"
 cargo test --frozen -p sync-daemon --features fixture --test recovery upload_resume_after_a_lost_patch_uses_the_persisted_interval -- --exact
 cd "$scratch"
-check conform -hidden 3 -json -config Tus.cfg -trace upload.jsonl Tus.tla
-check conform -hidden 3 -json -config TusLateIntent.cfg -trace upload.jsonl Tus.tla
+check conform -hidden 4 -json -config Tus.cfg -trace upload.jsonl Tus.tla
+check conform -hidden 4 -json -config TusLateIntent.cfg -trace upload.jsonl Tus.tla
 ```
 
-The trace starts at `Bind`. Allow up to three unobserved steps between
-observations to account for `Reserve`, `Post` and `Save` before binding.
+The trace starts at `Bind` while stopped. Allow four unobserved steps for
+`Reserve`, `Post`, `Save` and `Stop`. Only `Start` permits the next `Head`.
 Require all eight observations to match, then exit `20` at the first `Head` for the late intent.
 The trace uses serialized progress in memory. The separate recovery test reopens
 SQLite between requests and uses an isolated HTTP fixture with a synthetic
