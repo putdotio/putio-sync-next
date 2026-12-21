@@ -4,6 +4,8 @@ use sync_client::{Command, Operation, Outcome, Step};
 use sync_core::folders::{Catalog, Entry, FileId};
 use sync_core::profile::{Boundary, Goal, Outcome as State, Profile, Source};
 
+mod upload;
+
 pub(super) fn barrier(root: &Path, phase: Boundary) -> io::Result<()> {
     sync_testkit::save_barrier(root, &format!("{phase:?}"))
 }
@@ -77,7 +79,15 @@ pub(super) fn dispatch(
             request,
         } => {
             super::folders::check_account(catalog, account)?;
-            profile.prepare_local(&read()?, revision, &name, remote, &request, observe)?
+            let source = read()?;
+            if upload::enabled(root, remote)? {
+                profile.begin_upload(&source, revision, &name, remote, &request, |file| {
+                    upload::create(root, file.content.size)
+                })?;
+                profile.operation(account, &request)?
+            } else {
+                profile.prepare_local(&source, revision, &name, remote, &request, observe)?
+            }
         }
         Command::Operation {
             account,
@@ -85,6 +95,15 @@ pub(super) fn dispatch(
             step,
         } => {
             super::folders::check_account(catalog, account)?;
+            if step == Step::Retry {
+                let pending = profile.operation(account, &request)?;
+                if let State::Ambiguous(file) = pending.outcome
+                    && upload::enabled(root, pending.mapping.id)?
+                {
+                    upload::resume(profile, root, &request, file.content.size)?;
+                    return Ok(Some(view(profile.operation(account, &request)?)));
+                }
+            }
             let mut advance = |goal| {
                 profile.advance(
                     account,
