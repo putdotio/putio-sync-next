@@ -4,7 +4,8 @@ use putio_sdk::{Account, FileId, RateLimit, Response};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, LOCATION, RANGE};
 use reqwest::{Certificate, Client, Url, redirect, retry};
-use std::io::{self, ErrorKind, Write};
+use sha2::{Digest, Sha256};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
@@ -25,6 +26,46 @@ impl Resolve for Loopback {
 struct Media {
     client: Client,
     limit: Option<RateLimit>,
+}
+
+struct FixtureSource<'a> {
+    file: putio_sdk::File,
+    bytes: &'a [u8],
+}
+
+impl FixtureSource<'_> {
+    async fn recheck(
+        &self,
+        api: &mut putio_sdk::Client<impl putio_sdk::Transport>,
+    ) -> io::Result<()> {
+        let fresh = api.file(self.file.id).await.map_err(super::remote)?;
+        if fresh != self.file {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn verify_stage(stage: &mut (impl Read + Seek + Write), expected: &[u8]) -> io::Result<u32> {
+    stage.flush()?;
+    if stage.seek(SeekFrom::End(0))? != expected.len() as u64 {
+        return Err(invalid());
+    }
+    stage.rewind()?;
+    let expected_sha256 = Sha256::digest(expected);
+    let mut sha256 = Sha256::new();
+    let mut crc32 = crc32fast::Hasher::new();
+    let mut buffer = [0; BLOCK];
+    for chunk in expected.chunks(BLOCK) {
+        let bytes = &mut buffer[..chunk.len()];
+        stage.read_exact(bytes)?;
+        sha256.update(&*bytes);
+        crc32.update(bytes);
+    }
+    if stage.read(&mut [0])? != 0 || sha256.finalize() != expected_sha256 {
+        return Err(invalid());
+    }
+    Ok(crc32.finalize())
 }
 
 fn invalid() -> io::Error {
@@ -126,6 +167,32 @@ impl Media {
     }
 
     async fn download(
+        &mut self,
+        account: &Account,
+        api: &mut putio_sdk::Client<impl putio_sdk::Transport>,
+        source: &FixtureSource<'_>,
+        offset: u64,
+        stage: &mut (impl Write + Read + Seek),
+    ) -> io::Result<()> {
+        let file = &source.file;
+        let checksum = file.crc32.ok_or_else(invalid)?;
+        if file.folder || file.updated_at.is_none() || file.size != source.bytes.len() as u64 {
+            return Err(invalid());
+        }
+        let start = usize::try_from(offset).map_err(|_| invalid())?;
+        verify_stage(stage, source.bytes.get(..start).ok_or_else(invalid)?)?;
+        if offset != 0 {
+            source.recheck(api).await?;
+        }
+        self.stream(account, file.id, offset, file.size, stage)
+            .await?;
+        if verify_stage(stage, source.bytes)? != checksum {
+            return Err(invalid());
+        }
+        source.recheck(api).await
+    }
+
+    async fn stream(
         &mut self,
         account: &Account,
         file: FileId,

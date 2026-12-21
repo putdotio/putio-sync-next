@@ -1976,6 +1976,7 @@ name = "sync-daemon"
 version = "0.0.0"
 dependencies = [
  "core-foundation 0.10.1",
+ "crc32fast",
  "getrandom 0.4.3",
  "keyring",
  "nix 0.31.4",
@@ -1986,6 +1987,7 @@ dependencies = [
  "rustls",
  "security-framework 3.7.0",
  "serde_json",
+ "sha2",
  "sync-client",
  "sync-core",
  "sync-testkit",
