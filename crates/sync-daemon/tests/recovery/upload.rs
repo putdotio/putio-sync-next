@@ -26,7 +26,7 @@ fn claim(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Re
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])
 }
 
-fn check_progress(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Result<()> {
+fn ambiguous_record(case: &Case, request: &str) -> io::Result<serde_json::Value> {
     let db = Connection::open_with_flags(
         case.root.join("runtime.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -38,7 +38,11 @@ fn check_progress(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) 
         .query_one([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap();
     assert_eq!(id, request);
-    let mut record: serde_json::Value = serde_json::from_slice(&data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn check_progress(case: &Case, request: &str, phase: Phase, bounds: (u64, u64)) -> io::Result<()> {
+    let mut record = ambiguous_record(case, request)?;
     let progress: Progress = serde_json::from_value(record["upload"].take())?;
     assert_eq!(progress.phase(), phase);
     assert_eq!(progress.bounds(), bounds);
@@ -102,6 +106,51 @@ fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<
         record.upload_metadata.as_deref(),
         Some("name bW92aWU/Lm1wNA==,parent_id MQ==,no-torrent dHJ1ZQ==,overwrite ZmFsc2U=")
     );
+    Ok(())
+}
+
+#[test]
+fn losing_creation_reply_keeps_the_claim_without_a_session() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    let local = case.local.join(MOVIE);
+    fs::write(&local, b"new")?;
+    let before = fs::read(case.root.join("replica.json"))?;
+    fs::write(case.root.join("drop-upload-reply-2"), b"")?;
+    let fault = case.root.join("drop-create-reply");
+    fs::write(&fault, b"")?;
+    let error = case.call(prepare(SECOND, 2)).unwrap_err();
+    assert!(error.to_string().contains("Transport"), "{error}");
+    drop(owner);
+    fs::remove_file(fault)?;
+    for _ in 0..2 {
+        let owner = case.start()?;
+        let snapshot = case.call(op(SECOND, Step::Inspect))?;
+        let pending = snapshot.operation.unwrap();
+        assert_eq!(pending.outcome, Outcome::Ambiguous);
+        assert!(pending.retry.is_none());
+        assert!(snapshot.warning.unwrap().contains("Do not resubmit"));
+        let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
+        assert!(error.to_string().contains("Inspect the upload"), "{error}");
+        let replay = case.call(prepare(SECOND, 2))?;
+        assert_eq!(replay.operation.unwrap().outcome, Outcome::Ambiguous);
+        assert!(replay.warning.unwrap().contains("Do not resubmit"));
+        assert!(case.call(prepare(THIRD, 2)).is_err());
+        drop(owner);
+        let profile = Profile::open(&case.root)?;
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        assert!(ambiguous_record(&case, SECOND)?["upload"].is_null());
+        assert!(profile.operation(7, SECOND)?.upload_schedule().is_none());
+        assert!(profile.operation(7, THIRD).is_err());
+        assert_eq!(fs::read(&local)?, b"new");
+        assert_eq!(fs::read(case.root.join("replica.json"))?, before);
+    }
+    case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE, CREATE, VALIDATE, VALIDATE]);
+    assert!(record.upload_metadata.is_some());
+    assert!(record.uploaded.is_empty());
     Ok(())
 }
 
