@@ -238,6 +238,70 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
     assert!(pair.advance(Goal::Verify).is_err());
     assert!(pair.advance(Goal::Commit).is_err());
     assert!(!pair.target.try_exists()?);
+    let stage = pair.entry(file.identity)?.path();
+    let interrupted = pair.open()?.cancel(
+        7,
+        REQUEST,
+        || pair.read(),
+        |boundary| {
+            if boundary == Boundary::CleanupPending {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
+    pair.open()?
+        .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
+    assert_eq!(pair.outcome()?, Outcome::Cancelled);
+    assert_eq!(fs::read(&stage)?, corrupt);
+    let mut owner = pair.open()?;
+    let next = owner.prepare_local(
+        &pair.read()?,
+        owner.current()?.0,
+        "films",
+        FILE.get(),
+        "1123456789abcdef0123456789abcdef",
+        |_| Ok(()),
+    )?;
+    assert_eq!(next.outcome, Outcome::Intent);
+    assert_eq!(fs::read(stage)?, corrupt);
+    assert!(!pair.target.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    let stage = pair.interrupt()?.path();
+    assert!(
+        pair.open()?
+            .advance(
+                7,
+                REQUEST,
+                Goal::Stage,
+                SystemTime::now(),
+                || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
+                |_| Ok(()),
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&stage)?, b"abc");
+    let original = pair.root.join("original");
+    fs::rename(&stage, &original)?;
+    fs::write(&stage, b"abc")?;
+    assert!(
+        pair.open()?
+            .cancel(7, REQUEST, || pair.read(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(matches!(
+        pair.outcome()?,
+        Outcome::CleanupPending { partial: true, .. }
+    ));
+    assert_eq!(fs::read(stage)?, b"abc");
+    assert_eq!(fs::read(original)?, b"abc");
+    assert!(!pair.target.try_exists()?);
     Ok(())
 }
 
