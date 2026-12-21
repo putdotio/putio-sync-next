@@ -31,15 +31,44 @@ From the checkout root run:
 cargo test --frozen -p sync-daemon --bin sync-daemon journey::restart
 ```
 
-Require all three [restart tests](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/restart.rs) to run and pass:
+Require all four [restart tests](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/restart.rs) to run and pass:
 
 - The live transport refuses dispatch before vault access.
 - A different location of equal length survives cleanup. A failed SQLite save after removal leaves cleanup pending.
   Reopen the profile. Missing storage entries complete cleanup without another HTTP request. Reconciliation then binds file 42.
 - A lost final reply followed by a full offset and a transfer-only receipt each retain the location.
+- Hold PATCH at offset four. Queue Snapshot and Logout. Stop must reply before release with account 7 and the rate-limit warning.
+  After release, Snapshot retains account 7. Logout clears it. Both replies retain Stop and the warning.
+  Require nine bytes on the server. This case checks command ordering and leaves receipt state untested.
 
-These tests use mock vault entries. See the [binding controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911003552)
+These tests use mock upload locations. Logout clears the session without a credential vault.
+See the [binding controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911003552)
 and [reversed cleanup order](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7911201070).
+
+## Stop or cancel during a request
+
+```sh
+cargo test --frozen -p sync-daemon --features fixture --test recovery upload::in_flight
+```
+
+Require ten [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
+Check the [queue and offset controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7913489388) when changing request ordering.
+Stop and Cancel must respond during the request. Reject the wrong account.
+Queue up to 16 ordinary commands in arrival order. Reject overflow and superseded Start or Retry.
+Check that restart respects the saved control after a lost reply or owner exit.
+
+| Outstanding request | Required recovery state |
+|---|---|
+| Initial HEAD | Bound at `0..0` |
+| Partial PATCH | Bound at `4..4` |
+| Final PATCH with receipt | File 42 at `3..3` |
+| Lost PATCH reply | Bound at `0..3` |
+
+For a [late PATCH](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7912730080), a paused HEAD at zero must preserve `0..4`.
+Resume with another HEAD. Send only missing bytes. A full offset without a receipt stays `ReceiptUnknown`.
+
+The IPC fixture uses loopback HTTP and bypasses native cleanup. The HTTPS test dispatches queued commands manually.
+Vault starts at logout execution. Retire starts from a saved operation. Neither model checks queue order or delayed server writes.
 
 ## Hosted phases
 
