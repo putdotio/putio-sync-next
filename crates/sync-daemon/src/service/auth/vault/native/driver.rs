@@ -150,6 +150,11 @@ pub(super) fn phase(root: &Path, name: &str) -> Check<String> {
 pub(super) fn reload_and_logout(root: &Path) -> Check {
     test(
         root,
+        "unlocked-upload",
+        Some("upload location readable while expecting a lock"),
+    )?;
+    test(
+        root,
         "changed-token",
         Some("restore rejected changed identity"),
     )?;
@@ -165,6 +170,10 @@ pub(super) fn reload_and_logout(root: &Path) -> Check {
 fn reject_missing_evidence_and_keep_cleanup_failures_redacted() {
     assert!(check_phase("reload", None, Some(0), "running 0 tests").is_err());
     for (name, reason) in [
+        (
+            "unlocked-upload",
+            "upload location readable while expecting a lock",
+        ),
         ("check-first", "credential survived logout"),
         ("changed-token", "restore rejected changed identity"),
     ] {

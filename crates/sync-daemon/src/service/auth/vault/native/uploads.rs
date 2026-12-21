@@ -27,6 +27,18 @@ pub(super) fn save(first: &Path, second: &Path) {
     }
 }
 
+pub(super) fn locked(first: &Path, second: &Path) {
+    let [(slot, _), ..] = slots(first, second);
+    let replacement =
+        Upload::restore("https://upload.put.io/files/dummy-vault-replacement", 3).unwrap();
+    match slot.load() {
+        Ok(_) => panic!("upload location readable while expecting a lock"),
+        Err(error) => assert_eq!(error, Failure::Locked),
+    }
+    assert_eq!(slot.save(&replacement), Err(Failure::Locked));
+    assert_eq!(slot.remove(), Err(Failure::Locked));
+}
+
 pub(super) fn reload_and_remove_first(first: &Path, second: &Path) {
     let entries = slots(first, second);
     for (slot, upload) in &entries {
