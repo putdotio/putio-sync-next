@@ -197,6 +197,60 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
 }
 
 #[test]
+fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
+    for (stop, boundary) in [("Installed", "BeforeRetract"), ("Backup", "BeforeRestore")] {
+        let case = Case::new()?;
+        let owner = interrupted(&case, stop)?;
+        let target = case.local.join(MOVIE);
+        let stage = case.root.join(format!("{SECOND}.stage"));
+        let backup = case.root.join(format!("{SECOND}.previous"));
+        let saved = case.root.join("saved");
+        let source = if stop == "Installed" {
+            &target
+        } else {
+            &backup
+        };
+        let undo = || op(SECOND, Step::Rollback);
+        case.hold(boundary)?;
+        let reply = thread::scope(|scope| -> io::Result<_> {
+            let reply = scope.spawn(|| case.call(undo()));
+            case.paused(boundary)?;
+            fs::rename(source, &saved)?;
+            fs::write(source, b"bad")?;
+            case.release()?;
+            Ok(reply.join().unwrap())
+        })?;
+        assert!(
+            source.try_exists()?,
+            "{boundary}: moved the substituted file"
+        );
+        assert!(reply.is_err(), "{boundary}");
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(
+            case.status(op(SECOND, Step::Inspect))?,
+            Outcome::RollingBack
+        );
+        assert!(case.call(undo()).is_err());
+        assert_eq!(fs::read(source)?, b"bad");
+        if stop == "Installed" {
+            assert!(!stage.try_exists()?);
+            assert_eq!(fs::read(&backup)?, b"old");
+        } else {
+            assert!(!target.try_exists()?);
+            assert_eq!(fs::read(&stage)?, b"new");
+        }
+        fs::rename(source, case.root.join("editor"))?;
+        fs::rename(saved, source)?;
+        assert_eq!(case.status(undo())?, Outcome::RolledBack);
+        assert_eq!(fs::read(target)?, b"old");
+        assert_eq!(fs::read(stage)?, b"new");
+        assert_eq!(fs::read(case.root.join("editor"))?, b"bad");
+    }
+    Ok(())
+}
+
+#[test]
 fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io::Result<()> {
     let case = Case::new()?;
     let owner = interrupted(&case, "Installed")?;
@@ -208,8 +262,8 @@ fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io:
         let reply = scope.spawn(|| case.status(undo()));
         case.paused("RollingBack")?;
         trace::retract(&case, "")?;
-        case.hold("BeforeRetract")?;
-        case.paused("BeforeRetract")?;
+        case.hold("RetractChecked")?;
+        case.paused("RetractChecked")?;
         trace::retract(&case, "Inspect")?;
         let edited = case.local.join("editor.tmp");
         fs::write(&edited, b"editor save")?;
