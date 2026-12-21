@@ -1,3 +1,5 @@
+mod independent;
+
 use super::*;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -18,15 +20,33 @@ struct Pair {
 }
 
 impl Pair {
-    fn prepare() -> io::Result<Self> {
+    fn configured(catalog: Catalog, roots: &[(&str, FileId)]) -> io::Result<Self> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
         let root = base.join("profile");
-        let local = base.join("Films");
         fs::create_dir(&root)?;
-        fs::create_dir(&local)?;
-        let config = "download_limit_kib = 100\n";
-        fs::write(root.join("config.toml"), config)?;
+        let mut config = String::from("download_limit_kib = 100\n");
+        fs::write(root.join("config.toml"), &config)?;
+        for (name, remote) in roots {
+            let local = base.join(name);
+            fs::create_dir(&local)?;
+            config.push_str(&format!(
+                "[folders.7.pairs.{name}]\nlocal = {local:?}\nremote = {}\nmode = 'download'\n",
+                remote.get()
+            ));
+        }
+        let mut profile = Profile::open(&root)?;
+        let token = profile.preview(&catalog, 1, config)?.token.clone();
+        profile.apply(&catalog, &token, |_| Ok(()))?;
+        Ok(Self {
+            _temp: temp,
+            root,
+            target: base.join("films").join(NAME),
+            catalog,
+        })
+    }
+
+    fn prepare() -> io::Result<Self> {
         let mut catalog = Catalog::new(
             7,
             [Entry {
@@ -38,31 +58,29 @@ impl Pair {
         )?
         .with_complete_trees(&[FileId::ROOT])?;
         catalog.verify_bytes(FILE.get(), DATA)?;
-        let pair = Self {
-            _temp: temp,
-            root,
-            target: local.join(NAME),
-            catalog,
-        };
-        let mut profile = pair.open()?;
-        let config = format!(
-            "{config}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+        let pair = Self::configured(catalog, &[("films", FileId::ROOT)])?;
+        assert_eq!(pair.open()?.plan(&pair.catalog, "films")?.len(), 1);
+        pair.begin("films", FILE, REQUEST)?;
+        Ok(pair)
+    }
+
+    fn begin(&self, pair: &str, id: FileId, request: &str) -> io::Result<()> {
+        let mut profile = self.open()?;
+        let plan = profile.plan(&self.catalog, pair)?;
+        assert!(
+            plan.iter()
+                .any(|item| { item.remote == Some(id.get()) && item.action == Action::Download })
         );
-        let token = profile.preview(&pair.catalog, 1, config)?.token.clone();
-        profile.apply(&pair.catalog, &token, |_| Ok(()))?;
-        let plan = profile.plan(&pair.catalog, "films")?;
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].action, Action::Download);
         let op = profile.prepare_local(
-            &pair.read()?,
+            &self.read()?,
             profile.current()?.0,
-            "films",
-            FILE.get(),
-            REQUEST,
+            pair,
+            id.get(),
+            request,
             |_| Ok(()),
         )?;
         assert_eq!(op.outcome, Outcome::Intent);
-        Ok(pair)
+        Ok(())
     }
 
     fn open(&self) -> io::Result<Profile> {
@@ -74,11 +92,15 @@ impl Pair {
     }
 
     fn advance(&self, goal: Goal) -> io::Result<Outcome> {
+        self.advance_request(REQUEST, goal)
+    }
+
+    fn advance_request(&self, request: &str, goal: Goal) -> io::Result<Outcome> {
         Ok(self
             .open()?
             .advance(
                 7,
-                REQUEST,
+                request,
                 goal,
                 SystemTime::now(),
                 || self.read(),
