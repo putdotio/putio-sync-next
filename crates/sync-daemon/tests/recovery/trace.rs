@@ -122,6 +122,32 @@ fn replay_volatile_receipt() -> io::Result<()> {
     case.checkpoint(2, &[(2, MOVIE, MOVIE)])
 }
 
+pub(super) fn retract(case: &Case, action: &str) -> io::Result<()> {
+    let file = |path: PathBuf| -> io::Result<&'static str> {
+        Ok(match bytes(&path)?.as_str() {
+            "missing" => "empty",
+            "new" => "installed",
+            "old" => "original",
+            "editor save" => "editor",
+            _ => panic!("unexpected retraction contents"),
+        })
+    };
+    let target = file(case.local.join(MOVIE))?;
+    let stage = file(case.root.join(format!("{SECOND}.stage")))?;
+    let backup = file(case.root.join(format!("{SECOND}.previous")))?;
+    let saved = file(case.local.join("recovered"))?;
+    assert!(matches!(backup, "empty" | "original"));
+    assert!(matches!(saved, "empty" | "editor"));
+    let mut event = json!({"state":{
+        "target":target, "stage":stage, "backup":backup=="original", "saved":saved=="editor"
+    }});
+    if !action.is_empty() {
+        event["action"] = json!(action);
+    }
+    println!("{event}");
+    Ok(())
+}
+
 fn observe_rollback(case: &Case, action: &str) -> io::Result<()> {
     let db = Connection::open_with_flags(
         case.root.join("runtime.sqlite"),

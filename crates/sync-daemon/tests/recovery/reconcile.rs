@@ -197,6 +197,96 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
 }
 
 #[test]
+fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = interrupted(&case, "Installed")?;
+    let target = case.local.join(MOVIE);
+    let stage = case.root.join(format!("{SECOND}.stage"));
+    let undo = || op(SECOND, Step::Rollback);
+    case.hold("RollingBack")?;
+    let result = thread::scope(|scope| -> io::Result<_> {
+        let reply = scope.spawn(|| case.status(undo()));
+        case.paused("RollingBack")?;
+        trace::retract(&case, "")?;
+        case.hold("BeforeRetract")?;
+        case.paused("BeforeRetract")?;
+        trace::retract(&case, "Inspect")?;
+        let edited = case.local.join("editor.tmp");
+        fs::write(&edited, b"editor save")?;
+        fs::rename(edited, &target)?;
+        trace::retract(&case, "Save")?;
+        case.hold("Retracted")?;
+        case.paused("Retracted")?;
+        trace::retract(&case, "Move")?;
+        case.release()?;
+        Ok(reply.join().unwrap())
+    })?;
+    trace::retract(&case, "Resume")?;
+    drop(owner);
+    let _next = case.start()?;
+    trace::retract(&case, "Restart")?;
+    let state = case.status(op(SECOND, Step::Inspect))?;
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains(&format!("{SECOND}.stage")), "{message}");
+    assert_eq!(state, Outcome::RollingBack);
+    assert!(!target.try_exists()?);
+    assert_eq!(
+        fs::read(case.root.join(format!("{SECOND}.previous")))?,
+        b"old"
+    );
+    assert_eq!(fs::read(&stage)?, b"editor save");
+    assert!(case.call(undo()).is_err());
+    trace::retract(&case, "Resume")?;
+    fs::rename(&stage, case.local.join("recovered"))?;
+    trace::retract(&case, "Recover")?;
+    assert_eq!(case.status(undo())?, Outcome::RolledBack);
+    trace::retract(&case, "Resume")?;
+    assert_eq!(fs::read(&target)?, b"old");
+    assert_eq!(fs::read(case.local.join("recovered"))?, b"editor save");
+    Ok(())
+}
+
+#[test]
+fn rollback_rechecks_retracted_bytes_after_a_crash() -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    for replace in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        if replace {
+            case.commit(FIRST, 2)?;
+        }
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.verify(SECOND, 2)?;
+        case.crash(owner, "Installed", commit(SECOND))?;
+        let target = case.local.join(MOVIE);
+        let editor = fs::OpenOptions::new().write(true).open(&target)?;
+        let undo = || op(SECOND, Step::Rollback);
+        case.crash(case.start()?, "Retracted", undo())?;
+        editor.write_all_at(b"usr", 0)?;
+        drop(editor);
+        let _next = case.start()?;
+        let message = case.call(undo()).unwrap_err().to_string();
+        assert!(message.contains(&format!("{SECOND}.stage")), "{message}");
+        assert_eq!(
+            case.status(op(SECOND, Step::Inspect))?,
+            Outcome::RollingBack
+        );
+        assert!(!target.try_exists()?);
+        let saved = case.local.join("saved");
+        fs::rename(case.root.join(format!("{SECOND}.stage")), &saved)?;
+        assert_eq!(case.status(undo())?, Outcome::RolledBack);
+        assert_eq!(fs::read(saved)?, b"usr");
+        if replace {
+            assert_eq!(fs::read(target)?, b"old");
+        } else {
+            assert!(!target.try_exists()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rollback_is_durable_at_every_reverse_move() -> io::Result<()> {
     for phase in ["RollingBack", "Retracted", "Restored", "RolledBack"] {
         let case = Case::new()?;
