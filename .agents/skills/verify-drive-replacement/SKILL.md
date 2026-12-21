@@ -8,9 +8,9 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `283a3569ba313b87fbf070fb8cedffe967702d12`
+synced-at: `6520c5b9fb3fab3c65a4cc1024630c661fcb422c`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50667959531):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50800566721):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 The nested volume blocked planning without writes. Rescanning succeeded after detach.
 The probe detected its open file and confirmed release. All three cases released the profile, detached the images and removed scratch.
@@ -57,7 +57,8 @@ Never attach images on a developer machine.
 `CheckIdentity` compares the saved identity, including the volume UUID. `CheckMarker` assumes both markers match.
 `InspectAgain` follows the three inspections in [Settings::poll](../../../crates/sync-core/src/folders/plan.rs).
 `Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
-The invariant covers accepted handles. A later path change still requires validation before a write.
+The invariant covers accepted handles. It assumes durable bindings and excludes descendant traversal, baselines and publication.
+A later path change still requires validation before a write.
 Exact clones, physical unplug, transfers and power loss remain untested.
 Installed and live checks require a disposable machine, approved test account and deployed candidate.
 
@@ -66,7 +67,14 @@ Installed and live checks require a disposable machine, approved test account an
 Keep the base branch's check. Report the first wrong transition, error, revision and affected files.
 Preserve logs. Never retry a busy detach or force an eject to get green.
 The [recurring busy detach](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7892602496) has no confirmed cause.
-Record `profile_released`, `visible_holders`, the native failure stage, mount and image state when available.
+For [image cleanup](../../../crates/sync-daemon/tests/apfs/images.rs), distinguish `stage=unmount` from `stage=eject`.
+The fixture consumes the claim once. Require unique ownership before unmount and again before eject.
+On `first-device-not-whole`, keep `attach_order` and `info_attach_indices` when available.
+The indices are zero-based attachment positions in inventory order. Never select a different device from that order.
+Leave unclaimed images to the disposable runner. Keep device names and raw property lists out of reports.
+
+Record the native failure, `visible_holders` or probe error, and any mount or image state.
+The overwrite case also reports `profile_released`. Restart probes run before detach and again on failure.
 The [probe](../../../crates/sync-daemon/tests/apfs/busy.rs) can miss other users' processes, event-only handles and short-lived holders.
 An empty set cannot rule them out. A released profile lock says nothing about other processes.
 
