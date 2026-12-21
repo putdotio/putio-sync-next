@@ -179,6 +179,10 @@ fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
     fs::write(&clock, (due - 50).to_string())?;
     let owner = case.start()?;
     assert_eq!(inspect()?.as_ref(), Some(&saved));
+    if attempts == 3 {
+        assert!(case.call(op(&request, Step::Retry)).is_err());
+        assert_eq!(inspect()?.as_ref(), Some(&saved));
+    }
     let target = case.local.join(MOVIE);
     assert!(!target.try_exists()?);
     assert_eq!(fs::read(stage)?, &bytes[..3]);
@@ -189,8 +193,6 @@ fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
         assert_eq!(inspect()?, Some(saved));
         assert!(!target.try_exists()?);
         assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);
-        assert!(inspect()?.is_none());
-        case.call(rescan(2))?;
     }
     wait(|| target.try_exists())?;
     assert_eq!(
@@ -1395,6 +1397,50 @@ fn interrupted_pairs() -> io::Result<Case> {
     drop(owner);
     fs::remove_file(case.root.join("interrupt-range"))?;
     Ok(case)
+}
+
+#[test]
+fn explicit_retry_wakes_only_the_exhausted_stream() -> io::Result<()> {
+    let case = interrupted_pairs()?;
+    let profile = Profile::open(&case.root)?;
+    let mut requests = profile.interrupted_streams(7)?;
+    assert_eq!(requests.len(), 2);
+    if profile.operation(7, &requests[0])?.mapping.id == 4 {
+        requests.reverse();
+    }
+    drop(profile);
+    let film = &requests[0];
+    let track = &requests[1];
+    let clock = case.root.join("clock-ms");
+    let fault = case.root.join("source-timeout");
+    fs::write(&fault, [])?;
+    for (attempt, time) in [(1, "10000"), (2, "20000"), (3, "30000")] {
+        fs::write(&clock, time)?;
+        let _owner = case.start()?;
+        for id in &requests {
+            let op = case.call(op(id, Step::Inspect))?.operation.unwrap();
+            assert_eq!(op.retry.unwrap().attempts, attempt);
+        }
+    }
+    fs::remove_file(fault)?;
+    fs::write(&clock, "40000")?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(film, Step::Retry))?, Outcome::Allocated);
+    wait(|| case.local.join(MOVIE).try_exists())?;
+    assert_eq!(case.status(op(film, Step::Inspect))?, Outcome::Committed);
+    let music = case.local.with_file_name("music").join("track.flac");
+    assert_eq!(case.status(op(track, Step::Inspect))?, Outcome::Allocated);
+    assert!(!music.try_exists()?);
+    assert_eq!(case.status(op(track, Step::Retry))?, Outcome::Allocated);
+    wait(|| music.try_exists())?;
+    assert_eq!(case.status(op(track, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, 42u64.to_be_bytes());
+    assert_eq!(fs::read(music)?, 42u64.to_le_bytes());
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 0, 3, 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
 }
 
 #[test]

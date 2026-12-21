@@ -165,12 +165,30 @@ fn serve(
             #[cfg(feature = "fixture")]
             let starting = matches!(command, Command::Start)
                 && profile.runtime().map_err(|error| error.to_string())?.1;
+            #[cfg(feature = "fixture")]
+            let retry = match &command {
+                Command::Operation {
+                    account,
+                    request,
+                    step: sync_client::Step::Retry,
+                } if profile
+                    .operation(*account, request)
+                    .is_ok_and(|op| op.retry.is_some_and(|r| r.automatic_after().is_none())) =>
+                {
+                    Some(request.clone())
+                }
+                _ => None,
+            };
             let result = runtime
                 .block_on(owner.dispatch(&mut profile, root, command))
                 .map_err(|error| error.to_string());
             #[cfg(feature = "fixture")]
-            if starting && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
-                downloads = recovery::DownloadWakeups::default();
+            if result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
+                if starting {
+                    downloads = recovery::DownloadWakeups::default();
+                } else if let Some(request) = retry {
+                    downloads.retry(request);
+                }
             }
             result
         };
