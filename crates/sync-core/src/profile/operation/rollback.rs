@@ -15,6 +15,21 @@ enum Undo {
 
 impl Operation {
     fn undo(&self, scratch: &File, dir: &File, file: Receipt) -> io::Result<Undo> {
+        let staged = if matches!(self.change, Change::Create | Change::Replace(_)) {
+            let stage = self.stage();
+            let inspect = |reason| {
+                io::Error::other(format!(
+                    "Inspect {stage} in the profile directory: {reason}. Move it to a safe, unused name before retrying operation rollback. Keep {}.",
+                    self.backup()
+                ))
+            };
+            match receipt(scratch, &stage).map_err(|error| inspect(error.to_string()))? {
+                Some(found) if found != file => return Err(inspect("unexpected file".into())),
+                entry => entry,
+            }
+        } else {
+            None
+        };
         let target = receipt(dir, &self.mapping.local)?;
         let blocked = || {
             io::Error::other(format!(
@@ -38,9 +53,9 @@ impl Operation {
                     Err(blocked())
                 }
             }
-            Change::Create => match (receipt(scratch, &self.stage())?, target) {
+            Change::Create => match (staged, target) {
                 (None, None) => Ok(Undo::Finish),
-                (Some(stage), _) if stage.identity == file.identity => Ok(Undo::Finish),
+                (Some(_), _) => Ok(Undo::Finish),
                 (None, Some(installed)) if installed == file => Ok(Undo::Retract),
                 _ => Err(blocked()),
             },
@@ -48,14 +63,14 @@ impl Operation {
                 let backup = receipt(scratch, &self.backup())?;
                 if backup.is_none()
                     && (target.is_some_and(|found| found.identity == old.identity)
-                        || receipt(scratch, &self.stage())? == Some(file))
+                        || staged.is_some())
                 {
                     Ok(Undo::Finish)
                 } else if backup != Some(*old) {
                     Err(blocked())
                 } else if target.is_none() {
                     Ok(Undo::Restore)
-                } else if target == Some(file) && receipt(scratch, &self.stage())?.is_none() {
+                } else if target == Some(file) && staged.is_none() {
                     Ok(Undo::Retract)
                 } else {
                     Err(blocked())
@@ -131,6 +146,7 @@ impl Profile {
             match (previous, action) {
                 (_, Undo::Finish) => break,
                 (None, Undo::Retract) => {
+                    observe(Boundary::BeforeRetract)?;
                     move_exclusive(&dir, target, &scratch, &op.stage())?;
                     observe(Boundary::Retracted)?;
                 }

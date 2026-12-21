@@ -31,6 +31,7 @@ pub enum Boundary {
     Recording,
     Committed,
     RollingBack,
+    BeforeRetract,
     Retracted,
     BeforeRestore,
     Restored,
