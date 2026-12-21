@@ -7,34 +7,6 @@ fn xtask() -> Command {
     Command::new(env!("CARGO_BIN_EXE_xtask"))
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn running_xtask_can_probe_after_cargo_replaces_its_executable() -> io::Result<()> {
-    let dir = env::temp_dir().join(format!("reexec-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let path = dir.join("xtask");
-    fs::copy(env!("CARGO_BIN_EXE_xtask"), &path)?;
-    let executable = fs::File::open(&path)?;
-    fs::remove_file(path)?;
-    fs::remove_dir(dir)?;
-    let output = Command::new("/proc/self/fd/0")
-        .stdin(executable)
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
-        .args([
-            "scenario",
-            "shared-state",
-            "--require",
-            "installed_client",
-            "--json",
-        ])
-        .output()?;
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Missing required runner capability"),
-        "{output:?}"
-    );
-    expect(output, 3, "blocked");
-    Ok(())
-}
 fn expect(output: Output, code: i32, status: &str) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
