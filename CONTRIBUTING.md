@@ -128,6 +128,7 @@ The same applies to `volume_mount` and `installed_client`.
 
 On Windows, `cargo xtask doctor --json` reports the runner as `blocked` and exits `1`.
 `cargo xtask scenario shared-state --seed 42 --json` exits `3` with the same blocker.
+`cargo xtask replay FILE --json` exits `3` before reading or writing a bundle.
 Run shared-state on Linux or macOS until Windows clients and IPC are available.
 With the workspace prerequisites installed, `verify` runs the other gates and fails at `sync-scenario`.
 
