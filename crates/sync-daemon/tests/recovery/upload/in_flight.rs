@@ -252,9 +252,68 @@ fn edit_beyond_the_chunk_while_head_is_pending_blocks_patch_across_restart() -> 
     drop(owner);
     claim(&case, SECOND, Phase::Bound, (0, 4))?;
     assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
-    assert_eq!(fs::read(local)?, b"abcdXY");
+    assert_eq!(fs::read(&local)?, b"abcdXY");
+    fs::write(&local, b"abcdef")?;
+    assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
+    let owner = case.start()?;
+    let endpoint = case.root.join("endpoint");
+    fs::write(&endpoint, server.local_addr()?.to_string())?;
+    let inspected = case.call(op(SECOND, Step::Inspect))?;
+    assert!(inspected.warning.unwrap().contains("Check the source"));
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    answer(
+        receive(&server, OFFSET, &[])?,
+        200,
+        6,
+        "Upload-Offset: 0\r\n",
+    )?;
+    answer(
+        receive(&server, APPEND, b"abcd")?,
+        204,
+        6,
+        "Upload-Offset: 4\r\n",
+    )?;
+    reply(retry)?;
+    answer(
+        receive(&server, OFFSET, &[])?,
+        200,
+        6,
+        "Upload-Offset: 4\r\n",
+    )?;
+    let (patch, _) = receive_at(&server, APPEND, b"ef", 4)?;
+    answer(patch, 204, 6, "Upload-Offset: 6\r\nPutio-File-Id: 42\r\n")?;
+    wait_for_upload(&case, SECOND)?;
+    drop(owner);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    claim(
+        &case,
+        SECOND,
+        Phase::Confirmed(Completion::File(42)),
+        (6, 6),
+    )?;
+    fs::write(&endpoint, &case._fixture.address)?;
+    let owner = case.start()?;
+    case.files(&[(2, MOVIE, b"abcdef")])?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    case.files(&[(42, MOVIE, b"abcdef")])?;
+    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Recovered);
+    assert!(case.call(op(SECOND, Step::Inspect))?.warning.is_none());
+    assert!(case.plan()?.is_empty());
+    assert_eq!(fs::read(local)?, b"abcdef");
+    drop(owner);
+    case.checkpoint(2, &[(42, MOVIE, MOVIE)])?;
     let record = case._fixture.finish()?;
-    assert_eq!(record.requests, [VALIDATE, CREATE, VALIDATE]);
+    assert_eq!(
+        record.requests,
+        [VALIDATE, CREATE, VALIDATE, VALIDATE, VALIDATE]
+    );
     assert!(record.uploaded.is_empty());
     Ok(())
 }
