@@ -48,7 +48,7 @@ pub(super) fn dispatch(
     root: &Path,
     catalog: &Catalog,
     command: Command,
-) -> io::Result<Option<Operation>> {
+) -> io::Result<(Option<Operation>, Option<String>)> {
     let observe = |phase| barrier(root, phase);
     let read = || source(root);
     let op = match command {
@@ -58,7 +58,7 @@ pub(super) fn dispatch(
             name,
         } => {
             super::folders::check_account(catalog, account)?;
-            return Ok(profile
+            let operation = profile
                 .rescan_local(
                     account,
                     revision,
@@ -67,7 +67,8 @@ pub(super) fn dispatch(
                     read,
                     observe,
                 )?
-                .map(view));
+                .map(view);
+            return Ok((operation, None));
         }
         Command::PrepareLocal {
             account,
@@ -96,7 +97,10 @@ pub(super) fn dispatch(
                 )
             };
             match step {
-                Step::Inspect => profile.operation(account, &request)?,
+                Step::Inspect => {
+                    let (op, warning) = profile.inspect_operation(account, &request)?;
+                    return Ok((Some(view(op)), warning.map(str::to_owned)));
+                }
                 Step::Stage => advance(Goal::Stage)?,
                 Step::Verify => advance(Goal::Verify)?,
                 Step::Commit => advance(Goal::Commit)?,
@@ -107,7 +111,7 @@ pub(super) fn dispatch(
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    Ok(Some(view(op)))
+    Ok((Some(view(op)), None))
 }
 
 pub(super) fn view(op: sync_core::profile::Operation) -> Operation {

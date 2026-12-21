@@ -201,8 +201,9 @@ fn handle(
         }
         #[cfg(feature = "fixture")]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
-            operation = recovery::dispatch(profile, _root, require()?, command)?;
-            None
+            let (result, warning) = recovery::dispatch(profile, _root, require()?, command)?;
+            operation = result;
+            warning
         }
         #[cfg(not(feature = "fixture"))]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
