@@ -73,6 +73,43 @@ fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
 }
 
 #[test]
+fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()> {
+    for (phase, step) in [("Verified", Step::Cancel), ("BeforeBackup", Step::Rollback)] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.crash(owner, phase, rescan(2))?;
+        let path = case.local.join(MOVIE);
+        fs::remove_file(&path)?;
+        let owner = case.start()?;
+        let snapshot = case.call(Command::Snapshot)?;
+        let request = snapshot.operation.unwrap().request;
+        assert_ne!(request, FIRST);
+        assert!(case.call(rescan(2)).is_err());
+        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        assert!(!path.try_exists()?);
+        assert_eq!(
+            fs::read(case.root.join(format!("{request}.stage")))?,
+            b"new"
+        );
+        let result = case.call(op(&request, step))?;
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+        assert!(!path.try_exists()?);
+        assert_eq!(case.plan()?[0].action, Action::Conflict);
+        case.files(&[(2, MOVIE, b"old")])?;
+        assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
+        case.files(&[(2, MOVIE, b"xyz")])?;
+        assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+        assert_eq!(fs::read(&path)?, b"xyz");
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn rescan_refreshes_only_unchanged_local_copies() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
@@ -90,6 +127,67 @@ fn rescan_refreshes_only_unchanged_local_copies() -> io::Result<()> {
     case.files(&[(2, MOVIE, b"xyz")])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     assert_eq!(fs::read(&path)?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn rescan_waits_for_interrupted_rollback_to_finish() -> io::Result<()> {
+    for phase in [
+        "RollingBack",
+        "BeforeRetract",
+        "Retracted",
+        "BeforeRestore",
+        "Restored",
+    ] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.commit(FIRST, 2)?;
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.crash(owner, "Installed", rescan(2))?;
+        let owner = case.start()?;
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        assert_ne!(request, FIRST);
+        case.crash(owner, phase, op(&request, Step::Rollback))?;
+        let owner = case.start()?;
+        let snapshot = case.call(op(&request, Step::Inspect))?;
+        assert_eq!(snapshot.operation.unwrap().outcome, Outcome::RollingBack);
+        let path = case.local.join(MOVIE);
+        let stage = case.root.join(format!("{request}.stage"));
+        let backup = case.root.join(format!("{request}.previous"));
+        let check = || -> io::Result<()> {
+            match phase {
+                "RollingBack" | "BeforeRetract" => {
+                    assert_eq!(fs::read(&path)?, b"new");
+                    assert_eq!(fs::read(&backup)?, b"old");
+                    assert!(!stage.try_exists()?);
+                }
+                "Restored" => {
+                    assert_eq!(fs::read(&path)?, b"old");
+                    assert_eq!(fs::read(&stage)?, b"new");
+                    assert!(!backup.try_exists()?);
+                }
+                _ => {
+                    assert!(!path.try_exists()?);
+                    assert_eq!(fs::read(&stage)?, b"new");
+                    assert_eq!(fs::read(&backup)?, b"old");
+                }
+            }
+            Ok(())
+        };
+        check()?;
+        let scan = case.call(rescan(2))?;
+        assert_eq!(scan.cursor, snapshot.cursor, "{phase}");
+        assert!(scan.operation.is_none());
+        check()?;
+        let rolled = case.call(op(&request, Step::Rollback))?;
+        assert_eq!(rolled.operation.unwrap().outcome, Outcome::RolledBack);
+        drop(owner);
+        let _owner = case.start()?;
+        assert_eq!(case.call(rescan(2))?.cursor, rolled.cursor);
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read(&stage)?, b"new");
+        assert!(!backup.try_exists()?);
+    }
     Ok(())
 }
 
@@ -659,6 +757,52 @@ fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<
     case.files(&[(2, MOVIE, b"new")])?;
     assert_eq!(case.status(rescan(revision))?, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+    assert!(case.plan()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn nested_refresh_waits_for_the_original_parent_after_backup() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let parent = case.local.join("Extras");
+    let nested = "Extras/movie.mp4";
+    fs::create_dir(&parent)?;
+    case.files(&[(2, nested, b"old")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    case.files(&[(2, nested, b"new")])?;
+    case.crash(owner, "Backup", rescan(2))?;
+    let original = case.root.join("original");
+    fs::rename(&parent, &original)?;
+    let owner = case.start()?;
+    let before = case.call(Command::Snapshot)?;
+    let request = before.operation.unwrap().request;
+    let backup = case.root.join(format!("{request}.previous"));
+    let stage = case.root.join(format!("{request}.stage"));
+    for replaced in [false, true] {
+        if replaced {
+            fs::create_dir(&parent)?;
+        }
+        assert!(case.call(rescan(2)).is_err());
+        assert_eq!(case.call(Command::Snapshot)?.cursor, before.cursor);
+        assert_eq!(fs::read(&backup)?, b"old");
+        assert_eq!(fs::read(&stage)?, b"new");
+        assert_eq!(parent.try_exists()?, replaced);
+        assert!(!parent.join(MOVIE).try_exists()?);
+        assert!(!original.join(MOVIE).try_exists()?);
+    }
+    fs::rename(&parent, case.root.join("replacement"))?;
+    fs::rename(original, &parent)?;
+    let result = case.call(rescan(2))?;
+    let op = result.operation.unwrap();
+    assert_eq!(op.request, request);
+    assert_eq!(op.outcome, Outcome::Recovered);
+    drop(owner);
+    let _owner = case.start()?;
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
+    assert_eq!(fs::read(parent.join(MOVIE))?, b"new");
+    assert_eq!(fs::read(backup)?, b"old");
+    assert!(!stage.try_exists()?);
     assert!(case.plan()?.is_empty());
     Ok(())
 }
