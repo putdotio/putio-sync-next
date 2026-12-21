@@ -346,6 +346,52 @@ fn stop_during_failed_transfer_lookup_preserves_the_claim() -> io::Result<()> {
 }
 
 #[test]
+fn stop_during_completed_transfer_lookup_blocks_media_until_start() -> io::Result<()> {
+    use putio_sdk::{FileId, Transfer, TransferStatus};
+    let case = pending(Some(Completion::Transfer(55)))?;
+    case.files(&[(9, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let completed = |id| {
+        assert_eq!(id, 55);
+        Ok(Transfer {
+            id,
+            file: Some(FileId::new(9)),
+            status: TransferStatus::Completed,
+        })
+    };
+    let profile = Profile::open(&case.root)?;
+    let before = profile.runtime()?;
+    let result = profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+        profile.stop(true)?;
+        completed(id)
+    });
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains("Sync stopped")),
+        "completed lookup did not honor Stop before media readback"
+    );
+    drop(profile);
+    let profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (before.0 + 1, true));
+    let (op, warning) = profile.inspect_operation(7, SECOND)?;
+    assert!(warning.unwrap().contains("received a transfer ID"));
+    assert!(!op.upload_cleanup_pending());
+    assert!(
+        profile
+            .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| {
+                panic!("lookup while stopped")
+            })
+            .is_err()
+    );
+    profile.stop(false)?;
+    let target = profile
+        .upload_readback(&source.catalog, 2, "films", 2, SECOND, completed)?
+        .unwrap();
+    assert_eq!((target.transfer_id(), target.id.get()), (Some(55), 9));
+    assert_eq!(profile.runtime()?, (before.0 + 2, false));
+    Ok(())
+}
+
+#[test]
 fn failed_transfer_survives_restart_until_fresh_confirmation() -> io::Result<()> {
     use putio_sdk::{FileId, Transfer, TransferStatus};
     for after_media in [false, true] {

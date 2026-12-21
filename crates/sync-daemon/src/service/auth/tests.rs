@@ -33,6 +33,10 @@ pub(super) enum ReceiptCase {
     File,
     Transfer,
     LimitedRecheck,
+    StopDuringReadback {
+        root: std::path::PathBuf,
+        step: usize,
+    },
 }
 
 pub(super) fn transfer_quota(mut run: impl FnMut(Https, u64) -> io::Result<()>) -> io::Result<()> {
@@ -112,6 +116,28 @@ pub(super) fn receipt_server(
             )
         };
         let complete = || status(55, "COMPLETED", Some(42));
+        if let ReceiptCase::StopDuringReadback { root, step } = case {
+            let script = [
+                ok(VALIDATE, USER),
+                complete(),
+                metadata(),
+                identity(7),
+                redirect(),
+                media("123456789"),
+                metadata(),
+                complete(),
+            ];
+            assert!((1..=script.len()).contains(&step));
+            let server = Server::scripted(
+                script.into_iter().take(step),
+                Some(Gate::StopBeforeLastReply(root)),
+                "fixture-token",
+            );
+            server.transport.set_time(1400);
+            let result = run(server.transport.clone());
+            server.done();
+            return result;
+        }
         if matches!(case, ReceiptCase::LimitedRecheck) {
             let server = Server::scripted(
                 [
@@ -283,6 +309,11 @@ fn limited(route: &str, status: u16) -> Reply {
     }
 }
 
+enum Gate {
+    Pause(&'static str),
+    StopBeforeLastReply(std::path::PathBuf),
+}
+
 struct Server {
     transport: Https,
     certificate: Vec<u8>,
@@ -298,12 +329,12 @@ impl Server {
     }
 
     fn gated(script: impl IntoIterator<Item = Reply>, pause: Option<&'static str>) -> Self {
-        Self::scripted(script, pause, TOKEN)
+        Self::scripted(script, pause.map(Gate::Pause), TOKEN)
     }
 
     fn scripted(
         script: impl IntoIterator<Item = Reply>,
-        pause: Option<&'static str>,
+        pause: Option<Gate>,
         token: &'static str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -399,12 +430,27 @@ impl Server {
                     let _ = stream.read(&mut [0]);
                     continue;
                 }
-                if pause == Some(expected.route.as_str()) {
+                if matches!(&pause, Some(Gate::Pause(route)) if *route == expected.route) {
                     pause = None;
                     notify.send(()).unwrap();
                     resume
                         .recv_timeout(Duration::from_secs(8))
                         .expect("release scan");
+                }
+                if queue.is_empty()
+                    && let Some(Gate::StopBeforeLastReply(root)) = &pause
+                {
+                    let db = rusqlite::Connection::open(root.join("runtime.sqlite")).unwrap();
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                            []
+                        )
+                        .unwrap(),
+                        1,
+                        "Stop during {}",
+                        expected.route
+                    );
                 }
                 let _ = stream.get_mut().write_all(expected.raw.as_bytes());
             }

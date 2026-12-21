@@ -336,8 +336,8 @@ impl Profile {
             Completion::File(id) => (id, None),
             Completion::Transfer(expected) => {
                 let transfer = resolve(expected)?;
+                self.running()?;
                 if transfer.id == expected && transfer.status == TransferStatus::Failed {
-                    self.running()?;
                     let op = self.operation(catalog.account(), request)?;
                     if op.confirmed_transfer() != Some(expected)
                         || !self.can_reconcile_upload(&op, remote)?
