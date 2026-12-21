@@ -251,6 +251,63 @@ fn cancellation_during_patch_preserves_the_acknowledgment() -> io::Result<()> {
 }
 
 #[test]
+fn rate_limited_head_keeps_the_attempted_range_until_both_deadlines_pass() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::LostAfterPrefix {
+                    sent: 0..6,
+                    accepted: 3,
+                },
+            ),
+            (
+                "HEAD",
+                Reply::Headers("429 Busy\r\nRetry-After: 15\r\nContent-Length: 0"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Complete),
+        ],
+        |root, server| {
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let attempt = worker_attempts(root, server, slot);
+            failure(attempt(6, 90, false), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (0, 6))?;
+            failure(attempt(6, 100, false), ErrorKind::RateLimited);
+            let after = UNIX_EPOCH + Duration::from_secs(115);
+            let waiting = Some(Schedule::Waiting { failures: 2, after });
+            assert_eq!(schedule(root)?, waiting);
+            assert_eq!(Profile::open(root)?.deadlines().api()?, Some(after));
+            for now in [114, 115, 119] {
+                if now == 115 {
+                    Profile::open(root)?
+                        .deadlines()
+                        .record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                }
+                for explicit in [false, true] {
+                    assert_eq!(
+                        attempt(6, now, explicit).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert_eq!(schedule(root)?, waiting);
+                    check_pending(root, Phase::Bound, (0, 6))?;
+                }
+            }
+            let confirmed = Phase::Confirmed(Completion::File(42));
+            assert_eq!(attempt(6, 120, false)?, confirmed);
+            check_pending(root, confirmed, (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
+    Ok(())
+}
+
+#[test]
 fn repeated_head_and_patch_failures_share_one_persistent_budget() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
