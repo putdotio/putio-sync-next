@@ -74,11 +74,9 @@ impl Pair {
     fn prepare(&self, request: &str, data: &[u8]) -> io::Result<PathBuf> {
         let mut profile = Profile::open(&self.root)?;
         let source = self.source(data)?;
+        let revision = profile.current()?.0;
         OTHER_DEVICE.set(true);
-        let result =
-            profile.prepare_local(&source, profile.current()?.0, "films", 42, request, |_| {
-                Ok(())
-            });
+        let result = profile.prepare_local(&source, revision, "films", 42, request, |_| Ok(()));
         OTHER_DEVICE.set(false);
         let op = result?;
         let path = self.local.join(op.staging.unwrap().name());
@@ -100,6 +98,193 @@ impl Pair {
             )?
             .outcome)
     }
+}
+
+#[test]
+fn missing_idle_staging_is_replaced_only_when_a_new_download_needs_it() -> io::Result<()> {
+    let pair = Pair::new(false)?;
+    let scratch = pair.prepare(FIRST, b"old")?;
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        pair.step(FIRST, b"old", goal)?;
+    }
+    fs::remove_file(scratch.join(".putio-sync-root"))?;
+    fs::remove_dir(&scratch)?;
+    let mut profile = Profile::open(&pair.root)?;
+    let catalog = pair.source(b"old")?.catalog;
+    assert!(profile.folders(&catalog)?.1[0].unavailable.is_none());
+    assert!(profile.plan(&catalog, "films")?.is_empty());
+    let config = fs::read_to_string(pair.root.join("config.toml"))?;
+    profile.preview(&catalog, profile.current()?.0, config)?;
+    drop(profile);
+    assert_eq!(fs::read_dir(&pair.local)?.count(), 2);
+    let next = pair.prepare(SECOND, b"new")?;
+    assert_ne!(next, scratch);
+    assert!(!scratch.try_exists()?);
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        pair.step(SECOND, b"new", goal)?;
+    }
+    assert_eq!(fs::read(pair.target)?, b"new");
+    assert_eq!(fs::read(next.join(format!("{SECOND}.previous")))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn a_new_directory_cannot_resume_an_old_request_or_expose_returned_stages() -> io::Result<()> {
+    let pair = Pair::new(true)?;
+    let scratch = pair.prepare(FIRST, b"abc")?;
+    pair.step(FIRST, b"abc", Goal::Stage)?;
+    let away = pair.root.with_file_name("away");
+    fs::rename(&scratch, &away)?;
+    let next = pair.prepare(SECOND, b"abc")?;
+    let name = format!("{FIRST}.stage");
+    fs::rename(away.join(&name), next.join(&name))?;
+    assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
+    assert_eq!(fs::read(next.join(&name))?, b"abc");
+    fs::rename(next.join(&name), away.join(&name))?;
+    let moved = pair.local.join("Extras/renamed");
+    fs::rename(&away, &moved)?;
+    let mut profile = Profile::open(&pair.root)?;
+    let catalog = pair.source(b"abc")?.catalog;
+    assert!(profile.plan(&catalog, "films").is_err());
+    let config = fs::read_to_string(pair.root.join("config.toml"))?;
+    assert!(
+        profile
+            .preview(
+                &catalog,
+                profile.current()?.0,
+                config.replace("download'", "two-way'")
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(moved.join(name))?, b"abc");
+    Ok(())
+}
+
+#[test]
+fn offline_cancellation_retains_stages_and_keeps_publication_claims() -> io::Result<()> {
+    for paused in [false, true] {
+        let pair = Pair::new(false)?;
+        let scratch = pair.prepare(FIRST, b"abc")?;
+        pair.step(FIRST, b"abc", Goal::Stage)?;
+        pair.prepare(SECOND, b"abc")?;
+        pair.step(SECOND, b"abc", Goal::Stage)?;
+        pair.step(SECOND, b"abc", Goal::Verify)?;
+        let mut profile = Profile::open(&pair.root)?;
+        let error = profile
+            .advance(
+                7,
+                SECOND,
+                Goal::Commit,
+                SystemTime::now(),
+                || pair.source(b"abc"),
+                |at| {
+                    if at == Boundary::Ambiguous {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let away = pair.root.with_file_name("away");
+        if paused {
+            profile.pause(&pair.catalog, profile.current()?.0, "films", true)?;
+        } else {
+            fs::rename(&pair.local, &away)?;
+        }
+        let no_read = || panic!("cancel read the remote source");
+        let error = profile
+            .cancel(7, FIRST, no_read, |at| {
+                if at == Boundary::CleanupPending {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        drop(profile);
+        let mut profile = Profile::open(&pair.root)?;
+        assert_eq!(
+            profile.cancel(7, FIRST, no_read, |_| Ok(()))?.outcome,
+            Outcome::Cancelled
+        );
+        assert!(profile.cancel(7, SECOND, no_read, |_| Ok(())).is_err());
+        drop(profile);
+        let profile = Profile::open(&pair.root)?;
+        assert!(profile.operation(7, SECOND)?.claimed());
+        assert!(profile.inspect_operation(7, FIRST)?.1.is_some());
+        if !paused {
+            assert!(!pair.local.try_exists()?);
+            fs::rename(&away, &pair.local)?;
+        }
+        for id in [FIRST, SECOND] {
+            assert_eq!(fs::read(scratch.join(format!("{id}.stage")))?, b"abc");
+        }
+        assert!(!pair.target.try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_verified_different_volume_can_discount_a_reservation() -> io::Result<()> {
+    use serde_json::{Value, json};
+
+    #[derive(Clone, Copy)]
+    enum Reservation {
+        ProfileDisk,
+        Same,
+        Other,
+        Inconsistent,
+        Unknown,
+    }
+    use Reservation::*;
+
+    for reservation in [ProfileDisk, Same, Other, Inconsistent, Unknown] {
+        let pair = Pair::new(false)?;
+        pair.prepare(FIRST, b"abc")?;
+        let mut profile = Profile::open(&pair.root)?;
+        let mut other = profile.operation(7, FIRST)?;
+        other.directory.pair = "disconnected".into();
+        other.id = THIRD.into();
+        other.content.size = i64::MAX.unsigned_abs();
+        let mut stage = serde_json::to_value(&other.staging)?;
+        let mut root: Value = serde_json::from_slice(&other.identity)?;
+        #[cfg(target_os = "macos")]
+        let (key, different, unknown) = ("volume_uuid", json!(vec![17_u8; 16]), Value::Null);
+        #[cfg(target_os = "linux")]
+        let (key, different, unknown) = ("device", json!(u64::MAX), json!(0));
+        assert_ne!(root[key], different);
+        match reservation {
+            ProfileDisk => stage = Value::Null,
+            Same => (),
+            Other => {
+                root[key] = different.clone();
+                stage["id"][key] = different;
+            }
+            Inconsistent => stage["id"][key] = different,
+            Unknown => {
+                root[key] = unknown.clone();
+                stage["id"][key] = unknown;
+            }
+        }
+        other.identity = serde_json::to_vec(&root)?;
+        other.staging = serde_json::from_value(stage)?;
+        profile.journal.insert(&other)?;
+        drop(profile);
+        let prepare = pair.prepare(SECOND, b"abc");
+        let write = pair.step(FIRST, b"abc", Goal::Stage);
+        if matches!(reservation, Other) {
+            prepare?;
+            assert!(matches!(write?, Outcome::Staged(_)));
+            pair.step(FIRST, b"abc", Goal::Verify)?;
+            pair.step(FIRST, b"abc", Goal::Commit)?;
+            assert_eq!(fs::read(pair.target)?, b"abc");
+        } else {
+            assert_eq!(prepare.unwrap_err().kind(), io::ErrorKind::StorageFull);
+            assert_eq!(write.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        }
+    }
+    Ok(())
 }
 
 #[test]

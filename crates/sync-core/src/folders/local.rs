@@ -25,6 +25,28 @@ pub(super) struct Identity {
     inode: u64,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) type Volume = [u8; 16];
+#[cfg(target_os = "linux")]
+pub(crate) type Volume = u64;
+
+impl Identity {
+    fn volume(&self) -> Option<Volume> {
+        #[cfg(target_os = "macos")]
+        {
+            self.volume_uuid.filter(|uuid| *uuid != [0; 16])
+        }
+        #[cfg(target_os = "linux")]
+        {
+            (self.device != 0).then_some(self.device)
+        }
+    }
+}
+
+pub(crate) fn volume(file: &File) -> io::Result<Option<Volume>> {
+    Ok(identity(file)?.volume())
+}
+
 fn identity(file: &File) -> io::Result<Identity> {
     let meta = file.metadata()?;
     Ok(Identity {
@@ -64,12 +86,42 @@ impl Staging {
         Self::leaf(self.nonce)
     }
 
-    pub(super) fn create(root: &File, owner: &File) -> io::Result<Self> {
+    pub(crate) fn volume(&self, root: &[u8]) -> Option<Volume> {
+        let root: Identity = serde_json::from_slice(root).ok()?;
+        self.id.volume().filter(|id| Some(*id) == root.volume())
+    }
+
+    pub(super) fn present(&self, root: &File, owner: &File) -> io::Result<bool> {
+        match statat(root, self.name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+            Ok(_) => self.open(root, owner).map(|_| true),
+        }
+    }
+
+    pub(super) fn create(root: &File, owner: &File, seed: &str) -> io::Result<Self> {
+        Self::allocate(root, owner, seed, Mode::RWXU)
+    }
+
+    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce)
-            .map_err(|_| io::Error::other("Cannot generate a staging ID."))?;
+        let digest = Sha256::new()
+            .chain_update(STAGING)
+            .chain_update(seed)
+            .finalize();
+        nonce.copy_from_slice(&digest[..16]);
         let name = Self::leaf(nonce);
-        rustix::fs::mkdirat(root, &name, Mode::RWXU)?;
+        match rustix::fs::mkdirat(root, &name, mode) {
+            Err(rustix::io::Errno::EXIST) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Cannot claim {name}. Keep its contents and move it outside the paired folder before retrying. Use a volume that supports private folders (0700)."
+                    ),
+                ));
+            }
+            result => result?,
+        }
         let dir = Self::private(root, owner, &name)?;
         let marker = create_marker(&dir)?;
         root.sync_all()?;
@@ -88,7 +140,7 @@ impl Staging {
             || meta.mode() & 0o777 != 0o700
         {
             return Err(io::Error::other(
-                "Restore private staging on the original volume.",
+                "Staging requires a folder owned by the profile user with mode 0700. Use a volume that supports private folders.",
             ));
         }
         Ok(dir)
@@ -101,6 +153,36 @@ impl Staging {
         }
         Ok(dir)
     }
+
+    pub(super) fn next(&self, root: &File, owner: &File) -> io::Result<Self> {
+        if self.present(root, owner)? {
+            return Ok(self.clone());
+        }
+        Self::create(root, owner, &self.marker)
+    }
+}
+
+#[test]
+fn retry_cannot_accumulate_or_adopt_directories_after_mode_failure() -> io::Result<()> {
+    let local = tempfile::tempdir()?;
+    let root = File::open(local.path())?;
+    let marker = super::nonce()?;
+    let error = Staging::allocate(&root, &root, &marker, Mode::RUSR | Mode::XUSR).unwrap_err();
+    assert!(error.to_string().contains("0700"));
+    let entry = std::fs::read_dir(local.path())?.next().unwrap()?.path();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(entry.join("keep"), b"editor")?;
+    for _ in 0..3 {
+        let reopened = File::open(local.path())?;
+        let error = Staging::create(&reopened, &root, &marker).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("move it outside"));
+    }
+    assert_eq!(std::fs::read_dir(local.path())?.count(), 1);
+    assert_eq!(std::fs::read(entry.join("keep"))?, b"editor");
+    assert!(!entry.join(MARKER).try_exists()?);
+    Ok(())
 }
 
 pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
@@ -350,6 +432,7 @@ pub(super) fn walk(
     dir: &File,
     prefix: &Path,
     filters: &super::Filters,
+    staging: Option<&Staging>,
     visit: &mut impl FnMut(&Path, FileType, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
@@ -373,6 +456,11 @@ pub(super) fn walk(
         }
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind == FileType::Directory && staging.is_some_and(|s| s.id.inode == stat.st_ino) {
+            return Err(io::Error::other(
+                "Restore the private staging directory before scanning.",
+            ));
+        }
         visit(&path, kind, stat.st_ino)?;
         if kind == FileType::Directory && !filters.excluded_directory(&path) {
             let sub = child(dir, name)?;
@@ -383,7 +471,12 @@ pub(super) fn walk(
             if opened.ino() != stat.st_ino {
                 return Err(io::Error::other("Folder changed. Preview again."));
             }
-            walk(&sub, &path, filters, visit)?;
+            if marker(&sub)?.is_some() {
+                return Err(io::Error::other(
+                    "Move the nested Sync folder or restore private staging before scanning.",
+                ));
+            }
+            walk(&sub, &path, filters, staging, visit)?;
         }
     }
     Ok(())
@@ -403,6 +496,7 @@ fn refuse_a_directory_swapped_between_stat_and_open() -> io::Result<()> {
         &File::open(&library)?,
         Path::new(""),
         &super::Filters::new(&[], &[])?,
+        None,
         &mut |path, _, _| {
             assert_eq!(path, Path::new("child"));
             fs::rename(&child, base.join("saved"))?;

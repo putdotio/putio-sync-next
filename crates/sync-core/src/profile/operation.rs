@@ -278,6 +278,20 @@ impl Operation {
         }
     }
 
+    pub(super) fn reservation_volume(
+        &self,
+        profile: Option<crate::folders::Volume>,
+    ) -> Option<crate::folders::Volume> {
+        match &self.staging {
+            Some(stage) => stage.volume(
+                self.subfolder
+                    .as_ref()
+                    .map_or(&self.identity, |folder| &folder.root_identity),
+            ),
+            None => profile,
+        }
+    }
+
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
         if let Change::Rebind { from, previous } = self.change {
             let progress = self.upload.as_ref().ok_or_else(stale)?;
@@ -915,8 +929,9 @@ impl Profile {
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::CleanupPending)?;
                 }
-                let scratch = self.scratch(&op)?;
-                if let Some(found) = receipt(&scratch, &op.stage())? {
+                if let Some(scratch) = self.cancellation_scratch(&op)?
+                    && let Some(found) = receipt(&scratch, &op.stage())?
+                {
                     if found.identity != file.identity || (!partial && found != file) {
                         return Err(stale());
                     }

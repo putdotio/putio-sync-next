@@ -7,7 +7,7 @@ pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
-pub(crate) use local::{Staging, capture, descendant, directory_key, receipt};
+pub(crate) use local::{Staging, Volume, capture, descendant, directory_key, receipt, volume};
 pub use plan::PlanItem;
 pub(crate) use plan::{Poll, Request, Subfolder};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ impl Binding {
     fn inspect(&self, local: &Path, profile: &Path) -> io::Result<(Root, File)> {
         let (root, dir) = Root::inspect(local, profile, Some(&self.root))?;
         if let Some(staging) = &self.staging {
-            staging.open(&dir, &File::open(profile)?)?;
+            staging.present(&dir, &File::open(profile)?)?;
         }
         Ok((root, dir))
     }
@@ -109,6 +109,13 @@ fn overlap(name: &str, other: &str, side: &str) -> io::Error {
 }
 
 impl Bindings {
+    pub(crate) fn paused(&self, directory: &crate::filenames::Directory) -> bool {
+        self.0
+            .get(&directory.account)
+            .and_then(|pairs| pairs.get(&directory.pair))
+            .is_some_and(|binding| binding.paused)
+    }
+
     pub(crate) fn staging(
         &mut self,
         directory: &crate::filenames::Directory,
@@ -120,10 +127,10 @@ impl Bindings {
             .get_mut(&directory.account)
             .and_then(|pairs| pairs.get_mut(&directory.pair))
             .ok_or_else(|| io::Error::other("Verify this folder first."))?;
-        if let Some(saved) = &binding.staging {
-            return Ok(saved.clone());
-        }
-        let staging = Staging::create(root, owner)?;
+        let staging = match &binding.staging {
+            Some(saved) => saved.next(root, owner)?,
+            None => Staging::create(root, owner, &directory.root_marker)?,
+        };
         binding.staging = Some(staging.clone());
         Ok(staging)
     }
@@ -372,17 +379,23 @@ impl Preview {
                 });
                 Ok::<_, io::Error>(())
             };
-            local::walk(dir, Path::new(""), &filters, &mut |path, kind, _| {
-                use rustix::fs::FileType;
-                if !matches!(kind, FileType::Directory | FileType::RegularFile)
-                    && !filters.excluded(path)
-                {
-                    return Err(io::Error::other(format!(
-                        "Exclude the link or special file {path:?} before previewing."
-                    )));
-                }
-                observe(path, kind == FileType::Directory, None)
-            })
+            local::walk(
+                dir,
+                Path::new(""),
+                &filters,
+                saved[name].staging.as_ref(),
+                &mut |path, kind, _| {
+                    use rustix::fs::FileType;
+                    if !matches!(kind, FileType::Directory | FileType::RegularFile)
+                        && !filters.excluded(path)
+                    {
+                        return Err(io::Error::other(format!(
+                            "Exclude the link or special file {path:?} before previewing."
+                        )));
+                    }
+                    observe(path, kind == FileType::Directory, None)
+                },
+            )
             .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
             let base = &catalog.directory(pair.remote)?.path;
             for (&id, entry) in &catalog.entries {

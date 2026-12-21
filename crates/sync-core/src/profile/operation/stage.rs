@@ -54,6 +54,22 @@ impl Profile {
         }
     }
 
+    pub(super) fn cancellation_scratch(&self, op: &Operation) -> io::Result<Option<File>> {
+        let Some(staging) = &op.staging else {
+            return self.scratch(op).map(Some);
+        };
+        if self.bindings.paused(&op.directory) {
+            return Ok(None);
+        }
+        let root = match self.staging_root(op) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        staging
+            .open(&root, &self.journal.scratch(&self.root)?)
+            .map(Some)
+    }
+
     pub(super) fn check_scratch(&self, op: &Operation) -> io::Result<()> {
         if op.staging.is_some() {
             self.scratch(op)?;
