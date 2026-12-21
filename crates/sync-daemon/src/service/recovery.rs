@@ -16,12 +16,19 @@ fn client(root: &Path) -> io::Result<sync_testkit::api::Client> {
 fn range_download(
     root: &Path,
     limits: &sync_core::profile::Deadlines,
-    expected: &[u8; 8],
+    remote: u64,
+    files: &RangeFiles,
     offset: u64,
     stage: &mut (impl io::Read + io::Write),
 ) -> io::Result<()> {
-    use sync_testkit::api::RANGE;
+    use sync_testkit::api::{MUSIC_RANGE, RANGE};
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let route = match remote {
+        2 => RANGE,
+        4 => MUSIC_RANGE,
+        _ => return Err(invalid()),
+    };
+    let expected = files.get(&remote).ok_or_else(invalid)?;
     if offset > 8 {
         return Err(invalid());
     }
@@ -42,7 +49,7 @@ fn range_download(
     {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    let reply = client(root)?.request(RANGE, &format!("Range: bytes={offset}-\r\n"), &[])?;
+    let reply = client(root)?.request(route, &format!("Range: bytes={offset}-\r\n"), &[])?;
     let head = putio_sdk::Response {
         status: reply.status,
         headers: reply
@@ -124,21 +131,30 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
     )
 }
 
-fn range_bytes(root: &Path) -> io::Result<[u8; 8]> {
+type RangeFiles = std::collections::BTreeMap<u64, [u8; 8]>;
+
+fn range_bytes(root: &Path) -> io::Result<RangeFiles> {
     let files = sync_testkit::replica(root)?;
-    let [(2, _, bytes)] = files.as_slice() else {
+    if !matches!(files.as_slice(), [(2, _, _)] | [(2, _, _), (4, _, _)]) {
         return Err(io::ErrorKind::InvalidData.into());
-    };
-    bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+    files
+        .into_iter()
+        .map(|(id, _, bytes)| {
+            Ok((
+                id,
+                bytes.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+            ))
+        })
+        .collect()
 }
 
-fn range_source(root: &Path, expected: &[u8; 8]) -> io::Result<Source> {
+fn range_source(root: &Path, expected: &RangeFiles) -> io::Result<Source> {
     let current = source(root)?.catalog;
     let mut verified = current.clone();
-    verified.verify_bytes(2, expected)?;
+    for (&id, bytes) in expected {
+        verified.verify_bytes(id, bytes)?;
+    }
     if current != verified {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -149,31 +165,43 @@ pub(super) fn resume_downloads(profile: &mut Profile, root: &Path, account: u64)
     if !root.join("resume-downloads").try_exists()? || !root.join("range-download").try_exists()? {
         return Ok(());
     }
+    let mut result = Ok(());
     for request in profile.interrupted_streams(account)? {
-        let now = sync_testkit::clock(root)?;
-        let limits = profile.deadlines();
-        if limits.api()?.is_some_and(|after| now < after) {
-            continue;
+        if let Err(error) = resume_stream(profile, root, account, &request) {
+            if result.is_ok() {
+                result = Err(error);
+            } else {
+                eprintln!("Cannot resume another fixture download: {}", error.kind());
+            }
         }
-        let expected = range_bytes(root)?;
-        let read = || range_source(root, &expected);
-        let observe = |phase| barrier(root, phase);
-        profile.stage_with(
-            account,
-            &request,
-            now,
-            read,
-            |op, offset, stage| {
-                if op.mapping.id != 2 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                range_download(root, &limits, &expected, offset, stage)
-            },
-            observe,
-        )?;
-        profile.advance(account, &request, Goal::Verify, now, read, observe)?;
-        profile.advance(account, &request, Goal::Commit, now, read, observe)?;
     }
+    result
+}
+
+fn resume_stream(
+    profile: &mut Profile,
+    root: &Path,
+    account: u64,
+    request: &str,
+) -> io::Result<()> {
+    let now = sync_testkit::clock(root)?;
+    let limits = profile.deadlines();
+    if limits.api()?.is_some_and(|after| now < after) {
+        return Ok(());
+    }
+    let expected = range_bytes(root)?;
+    let read = || range_source(root, &expected);
+    let observe = |phase| barrier(root, phase);
+    profile.stage_with(
+        account,
+        request,
+        now,
+        read,
+        |op, offset, stage| range_download(root, &limits, op.mapping.id, &expected, offset, stage),
+        observe,
+    )?;
+    profile.advance(account, request, Goal::Verify, now, read, observe)?;
+    profile.advance(account, request, Goal::Commit, now, read, observe)?;
     Ok(())
 }
 
@@ -209,10 +237,7 @@ pub(super) fn dispatch(
                     scan,
                     || range_source(root, &expected),
                     |op, offset, stage| {
-                        if op.mapping.id != 2 {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                        range_download(root, &limits, &expected, offset, stage)
+                        range_download(root, &limits, op.mapping.id, &expected, offset, stage)
                     },
                     observe,
                 )?;

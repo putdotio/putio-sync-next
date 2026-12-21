@@ -1139,6 +1139,93 @@ fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> 
 }
 
 #[test]
+fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Result<()> {
+    use sync_testkit::api::{MUSIC_RANGE, RANGE};
+    let case = Case::new()?;
+    let music = case.local.with_file_name("music");
+    let away = case.local.with_file_name("away");
+    fs::create_dir(&music)?;
+    let film = 42u64.to_be_bytes();
+    let track = 42u64.to_le_bytes();
+    case.files(&[(2, MOVIE, &film), (4, "Music/track.flac", &track)])?;
+    let owner = case.start()?;
+    let preview = case.call(Command::Preview {
+        account: 7,
+        revision: 1,
+        config: format!(
+            "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n\
+             [folders.7.pairs.music]\nlocal = {music:?}\nremote = 3\nmode = 'download'\n",
+            case.local
+        ),
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    case.call(Command::Apply { token })?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), b"")?;
+    }
+    for pair in ["films", "music"] {
+        let error = case
+            .call(Command::RescanLocal {
+                account: 7,
+                revision: 2,
+                name: pair.into(),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("interrupted range"), "{error}");
+    }
+    drop(owner);
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    let profile = Profile::open(&case.root)?;
+    let requests = profile.interrupted_streams(7)?;
+    assert_eq!(requests.len(), 2);
+    let mut pairs = [
+        (&case.local, MOVIE, film, RANGE),
+        (&music, "track.flac", track, MUSIC_RANGE),
+    ];
+    if profile.operation(7, &requests[0])?.mapping.id == 4 {
+        pairs.reverse();
+    }
+    drop(profile);
+    let [
+        (missing, leaf, original, first),
+        (available, name, other, second),
+    ] = pairs;
+    let stage = case.root.join(format!("{}.stage", requests[0]));
+    let inode = stage.metadata()?.ino();
+    fs::rename(missing, &away)?;
+    let owner = case.start()?;
+    assert_eq!(
+        case.status(op(&requests[1], Step::Inspect))?,
+        Outcome::Committed
+    );
+    assert_eq!(fs::read(available.join(name))?, other);
+    assert!(!missing.try_exists()?);
+    assert_eq!(fs::read(&stage)?, &original[..3]);
+    drop(owner);
+    fs::rename(away, missing)?;
+    let owner = case.start()?;
+    assert_eq!(
+        case.status(op(&requests[0], Step::Inspect))?,
+        Outcome::Committed
+    );
+    assert_eq!(fs::read(missing.join(leaf))?, original);
+    assert_eq!(missing.join(leaf).metadata()?.ino(), inode);
+    assert_eq!(fs::read(available.join(name))?, other);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 0, 3, 3]);
+    let routes: Vec<_> = record
+        .requests
+        .iter()
+        .map(|r| r.as_str())
+        .filter(|r| [RANGE, MUSIC_RANGE].contains(r))
+        .collect();
+    assert_eq!(routes, [RANGE, MUSIC_RANGE, second, first]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> io::Result<()> {
     let case = Case::new()?;
     let music = case.local.with_file_name("music");

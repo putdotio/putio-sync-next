@@ -13,6 +13,7 @@ pub const ROOT: &str = "GET /v2/files/list?parent_id=0&per_page=1000";
 pub const FOLDER: &str = "GET /v2/files/1";
 pub const LIST: &str = "GET /v2/files/list?parent_id=1&per_page=1000";
 pub const RANGE: &str = "GET /media/2";
+pub const MUSIC_RANGE: &str = "GET /media/4";
 pub const CREATE: &str = "POST /tus";
 pub const OFFSET: &str = "HEAD /tus/1";
 pub const APPEND: &str = "PATCH /tus/1";
@@ -190,8 +191,12 @@ impl Api {
             TRANSFERS => Response::data(
                 json!({"status":"OK","transfers":[{"id":3,"file_id":2,"status":"COMPLETED"}]}),
             ),
-            RANGE => {
-                let size = self.bytes.len();
+            RANGE | MUSIC_RANGE => {
+                let mut bytes = self.bytes.clone();
+                if route == MUSIC_RANGE {
+                    bytes.reverse();
+                }
+                let size = bytes.len();
                 let start = value("Range").and_then(|s| {
                     s.strip_prefix("bytes=")?
                         .strip_suffix('-')?
@@ -210,7 +215,7 @@ impl Api {
                                 "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"
                             ));
                         }
-                        Response::new(206, &headers, &self.bytes[n..])
+                        Response::new(206, &headers, &bytes[n..])
                     }
                     _ => Response::new(416, &format!("Content-Range: bytes */{size}\r\n"), &[]),
                 }
