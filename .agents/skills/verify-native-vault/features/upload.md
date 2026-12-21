@@ -17,11 +17,11 @@ Require exit 0, `status: ok` and an empty queue for the last run (11 distinct st
 
 [Retire](../model/Retire.tla) starts with one waiting operation and one saved location.
 `Reply` represents the [worker's durable outcome](../../../../crates/sync-core/src/profile/operation/upload/retry.rs).
-`Replace` injects a different entry before validation.
+`Replace` can substitute the original entry once while no check is active, including after a crash.
 `Check` and `Remove` split [Location::remove_if](../../../../crates/sync-daemon/src/service/auth/vault/upload.rs).
 `Mark` clears the [cleanup obligation](../../../../crates/sync-core/src/profile/operation/upload.rs) after deletion or observed absence.
 `Crash` drops the volatile check. Assume exclusive access between validation and deletion.
-This checks safety only. It excludes concurrent vault writers and eventual unlock.
+The model excludes writes after deletion and makes no guarantee of eventual unlock.
 
 ## Local HTTPS
 
