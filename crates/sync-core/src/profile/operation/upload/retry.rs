@@ -1,6 +1,7 @@
 use super::*;
 use crate::profile::Operation;
 use putio_sdk::Cause;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -83,7 +84,7 @@ impl Schedule {
     fn cancelled(self) -> Self {
         match self {
             Self::Waiting { after, .. } => Self::Cancelled { after: Some(after) },
-            Self::Ready => Self::Cancelled { after: None },
+            Self::Ready | Self::Exhausted => Self::Cancelled { after: None },
             other => other,
         }
     }
@@ -198,6 +199,34 @@ pub struct Worker<'a, Clock> {
     cancel: Option<&'a AtomicBool>,
 }
 
+pub struct InFlight<'a> {
+    profile: &'a mut Profile,
+    account: u64,
+    request: &'a str,
+    cancelled: &'a Cell<bool>,
+}
+
+impl InFlight<'_> {
+    pub fn profile(&self) -> &Profile {
+        self.profile
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.profile.discard_previews();
+        self.profile.stop(true)
+    }
+
+    pub fn cancel(&mut self, account: u64, request: &str) -> io::Result<()> {
+        if (account, request) != (self.account, self.request) {
+            return Err(invalid());
+        }
+        self.profile
+            .cancel(account, request, || Err(invalid()), |_| Ok(()))?;
+        self.cancelled.set(true);
+        Ok(())
+    }
+}
+
 impl Profile {
     /// Return continuations, retries and local cleanup in deadline order.
     pub fn upload_wakeups(&self, account: u64) -> io::Result<Vec<(String, SystemTime)>> {
@@ -256,7 +285,29 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         head: impl FnOnce(&Upload) -> io::Result<u64>,
         send: impl FnOnce(&Upload, u64, Vec<u8>) -> io::Result<Acknowledgment>,
     ) -> io::Result<Phase> {
-        let profile = &*self.profile;
+        self.step_with_control(
+            source,
+            request,
+            session,
+            chunk,
+            |_, upload| head(upload),
+            |_, upload, offset, bytes| send(upload, offset, bytes),
+        )
+    }
+
+    /// Service controls while a request is outstanding. Finish the request and
+    /// return its original reply even when Stop or Cancel has been acknowledged.
+    pub fn step_with_control(
+        self,
+        source: &Source,
+        request: &str,
+        session: &Upload,
+        chunk: u64,
+        head: impl FnOnce(InFlight<'_>, &Upload) -> io::Result<u64>,
+        send: impl FnOnce(InFlight<'_>, &Upload, u64, Vec<u8>) -> io::Result<Acknowledgment>,
+    ) -> io::Result<Phase> {
+        let profile = self.profile;
+        let interrupted = Cell::new(false);
         let mut op = profile.operation(source.catalog.account(), request)?;
         let Outcome::Ambiguous(file) = op.outcome else {
             return Err(invalid());
@@ -265,20 +316,21 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         if session.length() != file.content.size || !(1..=MAX_CHUNK).contains(&chunk) {
             return Err(invalid());
         }
-        let cancelled = || self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
-        let mut save = |mut p: Progress, schedule| {
+        let cancelled =
+            || interrupted.get() || self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let mut save = |profile: &Profile, mut p: Progress, schedule| {
             p.0.schedule = schedule;
             op.upload = Some(p);
             profile.journal.save(&op, |_| Ok(()))
         };
         if cancelled() && progress.phase() == Phase::Bound {
             let schedule = progress.0.schedule.cancelled();
-            save(progress, schedule)?;
+            save(profile, progress, schedule)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
         let failures = progress.0.schedule.due((self.now)(), self.inspected)?;
         progress.0.schedule = Schedule::Ready;
-        let current = |receipt| -> io::Result<Current> {
+        let current = |profile: &Profile, receipt| -> io::Result<Current> {
             if profile
                 .deadlines()
                 .api()?
@@ -293,11 +345,11 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             ))
         };
         let observed = profile.capture_upload(source, request, 0, &mut [])?;
-        progress.check(current(observed)?)?;
+        progress.check(current(profile, observed)?)?;
         let start = (self.now)();
         let reserved = Schedule::reserve(failures, start)?;
-        save(progress.clone(), reserved)?;
-        let failed = |error: &io::Error| {
+        save(profile, progress.clone(), reserved)?;
+        let failed = |profile: &Profile, error: &io::Error| {
             if let Some(rate) = sdk_error(error).and_then(|e| e.rate_limit) {
                 profile.deadlines().record_api(rate.retry_at)?;
             }
@@ -308,57 +360,81 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             )?;
             Ok::<_, io::Error>(if cancelled() { next.cancelled() } else { next })
         };
-        progress.check(current(observed)?)?;
+        progress.check(current(profile, observed)?)?;
         if cancelled() {
-            save(progress, reserved.cancelled())?;
+            save(profile, progress, reserved.cancelled())?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let offset = match session_reply(head(session)) {
+        let control = InFlight {
+            profile,
+            account: source.catalog.account(),
+            request,
+            cancelled: &interrupted,
+        };
+        let offset = match session_reply(head(control, session)) {
             Err(error) => {
                 return Err(record_failure(error, |error| {
-                    save(progress, failed(error)?)
+                    save(profile, progress, failed(profile, error)?)
                 }));
             }
             Ok(offset) => offset,
         };
-        let patch = progress.probed(chunk, offset, |intent| {
+        let paused = cancelled() || profile.runtime()?.1;
+        let patch = progress.probed(if paused { 0 } else { chunk }, offset, |intent| {
             let schedule = if intent.phase() == Phase::Bound {
-                reserved
+                if cancelled() {
+                    reserved.cancelled()
+                } else {
+                    reserved
+                }
             } else {
                 Schedule::Ready
             };
-            save(intent, schedule)
+            save(profile, intent, schedule)
         })?;
         if let Some(patch) = patch {
+            if paused {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let (offset, end) = patch.intent.bounds();
             let mut bytes = vec![0; usize::try_from(end - offset).map_err(|_| invalid())?];
             let observed = match profile.capture_upload(source, request, offset, &mut bytes) {
                 Ok(observed) => observed,
                 Err(error) => {
                     return Err(record_failure(error, |_| {
-                        save(patch.intent, Schedule::Inspect)
+                        save(profile, patch.intent, Schedule::Inspect)
                     }));
                 }
             };
             let intent = patch.intent.clone();
-            let checked = current(observed);
+            let checked = current(profile, observed);
             if cancelled() {
-                save(intent, reserved.cancelled())?;
+                save(profile, intent, reserved.cancelled())?;
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let result = patch.send(checked?, |_| send(session, offset, bytes));
+            let result = patch.send(checked?, |_| {
+                let control = InFlight {
+                    profile,
+                    account: source.catalog.account(),
+                    request,
+                    cancelled: &interrupted,
+                };
+                send(control, session, offset, bytes)
+            });
             match result {
                 Ok(progress) if cancelled() && progress.phase() == Phase::Bound => {
-                    save(progress, Schedule::Ready.cancelled())?;
+                    save(profile, progress, Schedule::Ready.cancelled())?;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 Ok(mut progress) => {
                     progress.0.cleanup_pending = self.managed_location
                         && matches!(progress.phase(), Phase::Confirmed(Completion::File(_)));
-                    save(progress, Schedule::Ready)?;
+                    save(profile, progress, Schedule::Ready)?;
                 }
                 Err(error) => {
-                    return Err(record_failure(error, |error| save(intent, failed(error)?)));
+                    return Err(record_failure(error, |error| {
+                        save(profile, intent, failed(profile, error)?)
+                    }));
                 }
             }
         }

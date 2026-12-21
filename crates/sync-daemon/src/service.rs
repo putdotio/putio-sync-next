@@ -5,6 +5,7 @@ use std::path::Path;
 use std::{env, fs};
 use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request, respond};
 use sync_core::folders::Catalog;
+use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
 
 mod auth;
@@ -87,7 +88,7 @@ fn serve(
         let _guard = runtime.enter();
         tokio::net::UnixListener::from_std(listener)?
     };
-    let mut wakeups = auth::Wakeups::default();
+    let mut wakeups = auth::Wakeups::new(&listener);
     loop {
         let stream = {
             let delay = owner
@@ -133,6 +134,10 @@ fn serve(
                     return Ok(snapshot.clone());
                 }
             }
+            #[cfg(feature = "fixture")]
+            let command = owner
+                .manual_upload(&mut profile, root, command, &runtime, &listener)
+                .map_err(|error| error.to_string())?;
             runtime
                 .block_on(owner.dispatch(&mut profile, root, command))
                 .map_err(|error| error.to_string())
@@ -140,6 +145,101 @@ fn serve(
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
+    }
+}
+
+struct UploadIo<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    listener: Option<&'a tokio::net::UnixListener>,
+    catalog: &'a Catalog,
+}
+
+impl UploadIo<'_> {
+    fn wait<T>(&self, mut control: InFlight<'_>, pending: impl Future<Output = T>) -> T {
+        use std::future::poll_fn;
+        use std::ops::ControlFlow;
+        use std::task::Poll;
+
+        self.runtime.block_on(async {
+            let Some(listener) = self.listener else {
+                return pending.await;
+            };
+            let mut pending = std::pin::pin!(pending);
+            loop {
+                let accepted = poll_fn(|cx| {
+                    if let Poll::Ready(result) = pending.as_mut().poll(cx) {
+                        return Poll::Ready(ControlFlow::Break(result));
+                    }
+                    listener.poll_accept(cx).map(ControlFlow::Continue)
+                })
+                .await;
+                let accepted = match accepted {
+                    ControlFlow::Break(result) => return result,
+                    ControlFlow::Continue(Ok((stream, _))) => stream,
+                    ControlFlow::Continue(Err(error)) => {
+                        eprintln!("Cannot accept upload controls: {}", error.kind());
+                        return pending.await;
+                    }
+                };
+                let result = accepted.into_std().and_then(|stream| {
+                    stream.set_nonblocking(false)?;
+                    let (command, response) = request(stream)?;
+                    let result = self.control(&mut control, command);
+                    response.reply(result.map_err(|error| error.to_string()))
+                });
+                if let Err(error) = result {
+                    eprintln!("Service connection closed: {}", error.kind());
+                }
+            }
+        })
+    }
+
+    fn control(&self, control: &mut InFlight<'_>, command: Command) -> io::Result<Snapshot> {
+        #[cfg(feature = "fixture")]
+        use sync_client::Step;
+        let (operation, warning) = match command {
+            #[cfg(feature = "fixture")]
+            Command::Operation {
+                account,
+                request,
+                step: step @ (Step::Cancel | Step::Inspect),
+            } => {
+                folders::check_account(self.catalog, account)?;
+                if step == Step::Cancel {
+                    control.cancel(account, &request)?;
+                }
+                let (op, warning) = control.profile().inspect_operation(account, &request)?;
+                (Some(recovery::view(op)), warning.map(str::to_owned))
+            }
+            Command::Snapshot | Command::Stop => {
+                if matches!(command, Command::Stop) {
+                    control.stop()?;
+                }
+                #[cfg(feature = "fixture")]
+                let operation = control
+                    .profile()
+                    .latest(self.catalog.account())?
+                    .map(recovery::view);
+                #[cfg(not(feature = "fixture"))]
+                let operation = None;
+                (operation, None)
+            }
+            _ => return Err(io::Error::other("Upload in progress. Try again shortly.")),
+        };
+        let profile = control.profile();
+        let (revision, download_limit_kib) = profile.current()?;
+        let (cursor, stopped) = profile.runtime()?;
+        Ok(Snapshot {
+            cursor,
+            stopped,
+            revision,
+            download_limit_kib,
+            warning,
+            operation,
+            account: (!cfg!(feature = "fixture")).then(|| self.catalog.account()),
+            link: None,
+            folders: Some(folders::view(profile, self.catalog, None, None, None)?),
+        })
     }
 }
 

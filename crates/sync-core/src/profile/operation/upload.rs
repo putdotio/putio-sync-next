@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 mod retry;
-pub use retry::{Schedule, Worker};
+pub use retry::{InFlight, Schedule, Worker};
 
 pub const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 

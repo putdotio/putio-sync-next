@@ -1,6 +1,7 @@
-use putio_sdk::{AccessToken, Request, Response, Transport, Upload, UploadState};
-use std::path::Path;
-use std::task::{Context, Poll, Waker};
+use crate::service::UploadIo;
+use putio_sdk::{AccessToken, Request, Response, Transport, Upload};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 use std::{fs, io};
 use sync_core::profile::{Outcome, Profile};
@@ -9,13 +10,21 @@ use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
 const TUS: &str = "Tus-Resumable: 1.0.0\r\n";
 const LOCATION: &str = "https://upload.put.io/files/fixture-1";
 
-struct Loopback<'a> {
-    client: &'a Client,
-    root: &'a Path,
+#[derive(Clone)]
+struct Loopback {
+    client: Arc<Client>,
+    root: PathBuf,
 }
 
-impl Transport for Loopback<'_> {
+impl Transport for Loopback {
     async fn send(&mut self, request: Request) -> io::Result<Response> {
+        let transport = self.clone();
+        tokio::task::spawn_blocking(move || transport.request(request)).await?
+    }
+}
+
+impl Loopback {
+    fn request(&self, request: Request) -> io::Result<Response> {
         if request.url != LOCATION {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -36,7 +45,7 @@ impl Transport for Loopback<'_> {
                 }
                 let result = self.client.request(APPEND, &headers, &request.body);
                 if result.is_err() {
-                    sync_testkit::save_barrier(self.root, "UploadReplyLost")?;
+                    sync_testkit::save_barrier(&self.root, "UploadReplyLost")?;
                 }
                 result?
             }
@@ -56,20 +65,7 @@ impl Transport for Loopback<'_> {
     }
 }
 
-fn ready<T>(future: impl Future<Output = Result<T, putio_sdk::Error>>) -> io::Result<T> {
-    let mut future = std::pin::pin!(future);
-    let Poll::Ready(reply) = future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    else {
-        return Err(io::Error::other(
-            "Fixture request did not complete synchronously.",
-        ));
-    };
-    reply.map_err(io::Error::other)
-}
-
-pub(super) fn enabled(root: &Path, remote: u64) -> io::Result<bool> {
+pub(in crate::service) fn enabled(root: &Path, remote: u64) -> io::Result<bool> {
     root.join(format!("drop-upload-reply-{remote}"))
         .try_exists()
 }
@@ -94,60 +90,51 @@ pub(super) fn create(root: &Path, length: u64) -> io::Result<Upload> {
     session(length)
 }
 
-pub(super) enum Trigger {
+pub(in crate::service) enum Trigger<'a> {
     Manual,
-    Deadline,
+    Client(UploadIo<'a>),
+    Deadline(UploadIo<'a>),
 }
 
-pub(super) fn resume(
+pub(in crate::service) fn resume(
     profile: &mut Profile,
     root: &Path,
     request: &str,
     length: u64,
-    trigger: Trigger,
+    trigger: Trigger<'_>,
 ) -> io::Result<()> {
-    let client = client(root)?;
-    let sdk = || {
-        let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
-        Ok::<_, io::Error>(putio_sdk::Client::new(
-            Loopback {
-                client: &client,
-                root,
-            },
-            Some(token),
-        ))
+    let transport = Loopback {
+        client: Arc::new(client(root)?),
+        root: root.to_owned(),
     };
+    let token = AccessToken::new("fixture".into()).map_err(io::Error::other)?;
+    let mut sdk = putio_sdk::Client::new(transport, Some(token));
     let frozen = root
         .join("clock-ms")
         .try_exists()?
         .then(|| sync_testkit::clock(root))
         .transpose()?;
     let worker = profile.upload_worker(|| frozen.unwrap_or_else(SystemTime::now));
-    let worker = match trigger {
-        Trigger::Manual => worker.after_inspection(),
-        Trigger::Deadline => worker,
+    let (worker, io) = match trigger {
+        Trigger::Manual => return Err(io::Error::other("Retry through the daemon listener.")),
+        Trigger::Client(io) => (worker.after_inspection(), io),
+        Trigger::Deadline(io) => (worker, io),
     };
-    worker.step(
+    io.step(
+        worker,
         &super::source(root)?,
         request,
         &session(length)?,
-        length,
-        |upload| match ready(sdk()?.upload_offset(upload))? {
-            UploadState::ResumeAt(offset) => Ok(offset),
-            UploadState::ReceiptUnknown => Ok(upload.length()),
-        },
-        |upload, offset, bytes| {
-            ready(sdk()?.append(upload, offset, bytes))?;
-            Err(io::Error::other("Expected a lost upload reply."))
-        },
-    )?;
-    Ok(())
+        length.min(4),
+        &mut sdk,
+    )
 }
 
 pub(in crate::service) fn dispatch(
     profile: &mut Profile,
     root: &Path,
     op: sync_core::profile::Operation,
+    io: UploadIo<'_>,
 ) -> io::Result<()> {
     let Outcome::Ambiguous(file) = op.outcome else {
         return Err(io::ErrorKind::InvalidData.into());
@@ -155,7 +142,13 @@ pub(in crate::service) fn dispatch(
     if !enabled(root, op.mapping.id)? || op.upload_cleanup_pending() {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    resume(profile, root, &op.id, file.content.size, Trigger::Deadline)?;
+    resume(
+        profile,
+        root,
+        &op.id,
+        file.content.size,
+        Trigger::Deadline(io),
+    )?;
     fs::File::create_new(root.join(format!("upload-advanced-{}", op.id)))?;
     Ok(())
 }
