@@ -3,7 +3,7 @@ use super::*;
 const BINARY: &[u8] = b"\x00\xff\r\n\x80\x00\xfe";
 
 impl Pair {
-    fn assert_target(&self, expected: Option<(Receipt, &[u8])>) -> io::Result<()> {
+    pub(super) fn assert_target(&self, expected: Option<(Receipt, &[u8])>) -> io::Result<()> {
         if let Some((file, bytes)) = expected {
             assert_eq!(self.target.metadata()?.ino(), file.identity);
             assert!(fs::read(&self.target)? == bytes);
@@ -13,7 +13,7 @@ impl Pair {
         Ok(())
     }
 
-    fn commit_download(
+    pub(super) fn commit_download(
         &self,
         request: &str,
         bytes: &[u8],

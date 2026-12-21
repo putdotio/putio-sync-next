@@ -1,6 +1,7 @@
 mod exclusions;
 mod independent;
 mod sizes;
+mod space;
 
 use super::*;
 use std::fs;
@@ -124,7 +125,7 @@ impl Pair {
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
     ) -> io::Result<Outcome> {
-        self.stage_observed(REQUEST, DATA, script, file, |_| Ok(()))
+        self.stage_observed(REQUEST, DATA, script, file, None, |_| Ok(()))
     }
 
     fn download(
@@ -133,7 +134,7 @@ impl Pair {
         bytes: &[u8],
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
     ) -> io::Result<Outcome> {
-        self.stage_observed(request, bytes, script, metadata(bytes), |_| Ok(()))
+        self.stage_observed(request, bytes, script, metadata(bytes), None, |_| Ok(()))
     }
 
     fn stage_observed(
@@ -142,6 +143,7 @@ impl Pair {
         bytes: &[u8],
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
+        write_budget: Option<usize>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Outcome> {
         serve(script, |runtime, media, account| {
@@ -154,7 +156,11 @@ impl Pair {
                 |op, offset, stage| {
                     let source = runtime.block_on(source(bytes, &mut api));
                     source.check_operation(op)?;
-                    let mut bounded = Bounded { stage, read: 0 };
+                    let mut bounded = Bounded {
+                        stage,
+                        read: 0,
+                        write_budget,
+                    };
                     runtime.block_on(media.download(
                         account,
                         &mut api,
@@ -206,6 +212,7 @@ impl Pair {
 struct Bounded<T> {
     stage: T,
     read: u64,
+    write_budget: Option<usize>,
 }
 
 impl<T: Read> Read for Bounded<T> {
@@ -226,7 +233,15 @@ impl<T: Seek> Seek for Bounded<T> {
 impl<T: Write> Write for Bounded<T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         assert!(bytes.len() <= BLOCK);
-        self.stage.write(bytes)
+        let Some(remaining) = &mut self.write_budget else {
+            return self.stage.write(bytes);
+        };
+        if *remaining == 0 && !bytes.is_empty() {
+            return Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
+        }
+        let written = self.stage.write(&bytes[..bytes.len().min(*remaining)])?;
+        *remaining -= written;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -269,12 +284,19 @@ fn range(size: usize, start: usize, body: &[u8]) -> [(Option<u64>, Vec<u8>); 1] 
 #[test]
 fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
     let pair = Pair::prepare()?;
-    let interrupted = pair.stage_observed(REQUEST, DATA, full(DATA), metadata(DATA), |boundary| {
-        if boundary == Boundary::StageWritten {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        Ok(())
-    });
+    let interrupted = pair.stage_observed(
+        REQUEST,
+        DATA,
+        full(DATA),
+        metadata(DATA),
+        None,
+        |boundary| {
+            if boundary == Boundary::StageWritten {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    );
     assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
     let Outcome::Allocated(file) = pair.outcome()? else {
         panic!("expected an interrupted stage");
