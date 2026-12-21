@@ -1041,6 +1041,9 @@ impl Profile {
             _ => return Ok(op),
         }
         self.running()?;
+        if matches!(op.outcome, Outcome::Intent | Outcome::Allocated(_)) {
+            self.journal.check_stage_claims(&op)?;
+        }
         let scratch = self.scratch(&op)?;
         let inspect = |op: &mut Operation, callback: &mut dyn FnMut(Boundary) -> io::Result<()>| {
             self.inspect_local(op, &scratch, now, &read, callback)
@@ -1086,7 +1089,6 @@ impl Profile {
                             observe(Boundary::Publishing)?;
                             let (_, poll) = inspect(&mut op, &mut observe)?;
                             op.original(&poll)?;
-                            op.staged(&scratch, &poll)?;
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
@@ -1112,7 +1114,6 @@ impl Profile {
                             {
                                 return Err(stale());
                             }
-                            op.staged(&scratch, &poll)?;
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;

@@ -626,6 +626,35 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn check_stage_claims(&self, op: &Operation) -> io::Result<()> {
+        let key = scope(&op.directory, &op.identity)?;
+        let db = self.db.lock()?;
+        Self::check_claims(&db, op, &key, true)
+    }
+
+    fn check_claims(db: &Connection, op: &Operation, key: &[u8], claiming: bool) -> io::Result<()> {
+        let resources = op.resources();
+        let mut claims = db
+            .prepare("SELECT id,data FROM operations WHERE scope=?1 AND ambiguous=1 AND id<>?2")
+            .map_err(sql)?;
+        let mut rows = claims.query(params![key, op.id]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let id: String = row.get(0).map_err(sql)?;
+            let pending = decode(&id, &row.get::<_, Vec<u8>>(1).map_err(sql)?, key, true)?;
+            if (claiming && pending.confirmed_file() == Some(op.mapping.id))
+                || pending
+                    .resources()
+                    .iter()
+                    .any(|resource| resources.contains(resource))
+            {
+                return Err(io::Error::other(format!(
+                    "File already reserved. Inspect request {id} before retrying."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         op: &Operation,
@@ -647,28 +676,10 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        if op.claimed() {
-            let resources = op.resources();
+        if op.claimed() || (insert && matches!(op.outcome, Outcome::Intent)) {
             let claiming =
                 insert || (!op.remote_update() && matches!(op.outcome, Outcome::Ambiguous(_)));
-            let mut claims = tx
-                .prepare("SELECT id,data FROM operations WHERE scope=?1 AND ambiguous=1 AND id<>?2")
-                .map_err(sql)?;
-            let mut rows = claims.query(params![key, op.id]).map_err(sql)?;
-            while let Some(row) = rows.next().map_err(sql)? {
-                let id: String = row.get(0).map_err(sql)?;
-                let pending = decode(&id, &row.get::<_, Vec<u8>>(1).map_err(sql)?, &key, true)?;
-                if (claiming && pending.confirmed_file() == Some(op.mapping.id))
-                    || pending
-                        .resources()
-                        .iter()
-                        .any(|resource| resources.contains(resource))
-                {
-                    return Err(io::Error::other(format!(
-                        "File already reserved. Inspect request {id} before retrying."
-                    )));
-                }
-            }
+            Self::check_claims(&tx, op, &key, claiming)?;
         }
         if let Some(mut baseline) = commit {
             if baseline.directory != op.directory || baseline.revision != op.baseline {
