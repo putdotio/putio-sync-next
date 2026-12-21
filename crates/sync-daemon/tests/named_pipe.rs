@@ -63,26 +63,69 @@ impl Owner {
     }
 }
 
+fn invoke(root: &std::path::Path, pid: u32, args: &[&str]) -> io::Result<std::process::Output> {
+    let client = std::env::var_os("SYNC_FIXTURE_CLIENT").ok_or(io::ErrorKind::NotFound)?;
+    Command::new(client)
+        .env_clear()
+        .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+        .current_dir(root)
+        .arg(pid.to_string())
+        .args(args)
+        .output()
+}
+
 #[test]
 #[ignore = "requires the built Windows fixture-client example"]
-fn separate_clients_observe_the_saved_limit() -> io::Result<()> {
-    let client = std::env::var_os("SYNC_FIXTURE_CLIENT").ok_or(io::ErrorKind::NotFound)?;
+fn concurrent_clients_can_publish_only_one_edit_per_revision() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
     std::fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
     std::fs::write(root.join("shared-state.fixture"), "sync-shared-state-v1")?;
     let launch = || Owner::spawn(daemon("--fixture-shared").current_dir(root));
-    let invoke = |owner: &Owner, args: &[&str]| {
-        Command::new(&client)
-            .env_clear()
-            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-            .current_dir(root)
-            .arg(owner.ready()?.to_string())
-            .args(args)
-            .output()
+    let owner = launch()?;
+    let pid = owner.ready()?;
+    let start = std::sync::Barrier::new(2);
+    let edit = |limit| {
+        start.wait();
+        invoke(root, pid, &["set-limit", limit, "1"])
     };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| edit("250"));
+        let second = edit("333");
+        (first.join().unwrap(), second)
+    });
+    let (first, second) = (first?, second?);
+    let (winner, stale, limit) = match (first.status.success(), second.status.success()) {
+        (true, false) => (first, second, 250),
+        (false, true) => (second, first, 333),
+        _ => panic!("expected one saved edit: {first:?}, {second:?}"),
+    };
+    assert!(winner.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&winner.stdout).trim(),
+        format!("Revision 2 | Download limit: {limit} KiB/s")
+    );
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains(sync_core::limit::STALE));
+    assert_eq!(owner.ready()?, pid);
+    let current = owner.call(Request::Snapshot)?;
+    assert_eq!((current.revision, current.download_limit_kib), (2, limit));
+    drop(owner);
+    assert!(!root.join("limit-3.toml").try_exists()?);
+    assert_eq!(launch()?.call(Request::Snapshot)?, current);
+    scratch.close()
+}
+
+#[test]
+#[ignore = "requires the built Windows fixture-client example"]
+fn separate_clients_observe_the_saved_limit() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    std::fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    std::fs::write(root.join("shared-state.fixture"), "sync-shared-state-v1")?;
+    let launch = || Owner::spawn(daemon("--fixture-shared").current_dir(root));
     let expect = |owner: &Owner, args: &[&str], expected: &str| -> io::Result<()> {
-        let output = invoke(owner, args)?;
+        let output = invoke(root, owner.ready()?, args)?;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
         assert!(output.stderr.is_empty());
@@ -97,7 +140,7 @@ fn separate_clients_observe_the_saved_limit() -> io::Result<()> {
     let saved = "Revision 2 | Download limit: 250 KiB/s";
     expect(&owner, &["set-limit", "250", "1"], saved)?;
     expect(&owner, &["status"], saved)?;
-    let stale = invoke(&owner, &["set-limit", "333", "1"])?;
+    let stale = invoke(root, owner.ready()?, &["set-limit", "333", "1"])?;
     assert!(!stale.status.success());
     assert!(stale.stdout.is_empty());
     assert!(String::from_utf8_lossy(&stale.stderr).contains(sync_core::limit::STALE));
