@@ -18,6 +18,13 @@ pub mod upload;
 
 use stage::{Stage, Stream};
 
+pub struct Rescan<'a> {
+    pub account: u64,
+    pub revision: u64,
+    pub pair: &'a str,
+    pub now: SystemTime,
+}
+
 pub struct Source {
     pub catalog: Catalog,
     bytes: BTreeMap<u64, Vec<u8>>,
