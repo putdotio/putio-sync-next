@@ -187,7 +187,9 @@ impl Operation {
 
 impl Progress {
     pub(in crate::profile::operation) fn cancel_retries(&mut self) {
-        self.0.schedule = self.0.schedule.cancelled();
+        if self.0.schedule != Schedule::Exhausted {
+            self.0.schedule = self.0.schedule.cancelled();
+        }
     }
 }
 
@@ -220,8 +222,14 @@ impl InFlight<'_> {
         if (account, request) != (self.account, self.request) {
             return Err(invalid());
         }
-        self.profile
-            .cancel(account, request, || Err(invalid()), |_| Ok(()))?;
+        let mut op = self.profile.operation(account, request)?;
+        let progress = op
+            .upload
+            .as_mut()
+            .filter(|p| p.phase() == Phase::Bound)
+            .ok_or_else(invalid)?;
+        progress.0.schedule = progress.0.schedule.cancelled();
+        self.profile.journal.save(&op, |_| Ok(()))?;
         self.cancelled.set(true);
         Ok(())
     }

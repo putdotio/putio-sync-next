@@ -67,6 +67,67 @@ fn interrupted_intent_and_acknowledgment_require_new_probes() -> io::Result<()> 
 }
 
 #[test]
+fn stopped_head_keeps_the_reserved_attempt_and_cannot_restart_itself() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [("POST", Reply::Headers(CREATED)), ("HEAD", Reply::Offset)],
+        |root, server| {
+            let source = listing(2, b"old")?;
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let mut sdk = client(server.transport());
+            let mut profile = Profile::open(root)?;
+            begin(&mut profile, &source, &mut sdk, &slot)?;
+            let session = slot.load().unwrap();
+            let result = profile
+                .upload_worker(|| UNIX_EPOCH + Duration::from_secs(100))
+                .step_with_control(
+                    &source,
+                    REQUEST,
+                    &session,
+                    4,
+                    |mut control, upload| {
+                        assert_eq!(
+                            Handle::current()
+                                .block_on(sdk.upload_offset(upload))
+                                .unwrap(),
+                            UploadState::ResumeAt(0)
+                        );
+                        control.stop()?;
+                        Ok(0)
+                    },
+                    |_, _, _, _| panic!("PATCH after Stop"),
+                );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            drop(profile);
+            let saved = schedule(root)?;
+            let Some(Schedule::Waiting { failures: 1, after }) = saved else {
+                panic!("missing HEAD reservation");
+            };
+            let mut profile = Profile::open(root)?;
+            assert!(profile.runtime()?.1);
+            assert!(profile.upload_wakeups(7)?.is_empty());
+            let retry = profile.upload_worker(|| after).after_inspection().step(
+                &source,
+                REQUEST,
+                &session,
+                4,
+                |_| panic!("HEAD while stopped"),
+                |_, _, _| panic!("PATCH while stopped"),
+            );
+            assert!(retry.unwrap_err().to_string().contains("Sync stopped"));
+            assert_eq!(profile.operation(7, REQUEST)?.upload_schedule(), saved);
+            profile.stop(false)?;
+            assert_eq!(profile.upload_wakeups(7)?, [(REQUEST.to_owned(), after)]);
+            Ok(())
+        },
+    );
+    assert!(stored.is_empty());
+    Ok(())
+}
+
+#[test]
 fn cancellation_during_head_prevents_patch_after_restart() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;
@@ -253,6 +314,15 @@ fn repeated_head_and_patch_failures_share_one_persistent_budget() -> io::Result<
             }
             failure(attempt(6, now), ErrorKind::Api);
             assert_eq!(schedule(root)?, Some(Schedule::Exhausted));
+            Profile::open(root)?.cancel(7, REQUEST, || panic!("unexpected read"), |_| Ok(()))?;
+            assert_eq!(schedule(root)?, Some(Schedule::Exhausted));
+            assert!(
+                Profile::open(root)?
+                    .inspect_operation(7, REQUEST)?
+                    .1
+                    .unwrap()
+                    .contains("retry limit reached")
+            );
             assert_eq!(
                 attempt(6, now + 3600).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
