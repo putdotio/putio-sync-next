@@ -234,9 +234,12 @@ impl DownloadWakeups {
                     None => continue,
                 },
             };
-            if let Some(at) = api.max(retry).or(media) {
-                next = Some(next.map_or(at, |other: SystemTime| other.min(at)));
-            }
+            let media = media.filter(|_| {
+                profile
+                    .stream_needs_media(account, &request)
+                    .unwrap_or(true)
+            });
+            next = earliest_resume(next, api, retry, media);
         }
         self.schedule = next.map_or(Schedule::Idle, Schedule::Waiting);
         let Some(at) = next else {
@@ -249,6 +252,31 @@ impl DownloadWakeups {
     }
 }
 
+fn earliest_resume(
+    pending: Option<SystemTime>,
+    api: Option<SystemTime>,
+    retry: Option<SystemTime>,
+    media: Option<SystemTime>,
+) -> Option<SystemTime> {
+    pending.into_iter().chain(api.max(retry).max(media)).min()
+}
+
+#[test]
+fn each_stream_waits_for_its_last_deadline_before_comparing_folders() {
+    let at = |second| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(second));
+    let partial = earliest_resume(None, at(120), at(125), at(130));
+    assert_eq!(partial, at(130));
+    let complete = earliest_resume(None, at(120), at(125), None);
+    assert_eq!(complete, at(125));
+    assert_eq!(earliest_resume(partial, at(120), at(125), None), complete);
+    assert_eq!(
+        earliest_resume(complete, at(120), at(125), at(130)),
+        complete
+    );
+    assert_eq!(earliest_resume(None, at(130), at(125), at(120)), at(130));
+    assert_eq!(earliest_resume(None, at(120), at(130), at(125)), at(130));
+}
+
 fn resume_stream(
     profile: &mut Profile,
     root: &Path,
@@ -257,7 +285,10 @@ fn resume_stream(
 ) -> io::Result<()> {
     let now = sync_testkit::clock(root)?;
     let limits = profile.deadlines();
-    if limits.api()?.is_some_and(|after| now < after) {
+    if limits.api()?.is_some_and(|after| now < after)
+        || (limits.media()?.is_some_and(|after| now < after)
+            && profile.stream_needs_media(account, request)?)
+    {
         return Ok(());
     }
     let remote = profile.operation(account, request)?.mapping.id;

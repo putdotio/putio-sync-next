@@ -94,9 +94,10 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
     assert!(case.call(rescan(2)).is_err());
     assert!(!target.try_exists()?);
     assert_eq!(fs::read(stage)?, bytes);
-    drop(owner);
-    fs::write(clock, "100000")?;
-    let owner = case.start()?;
+    let next = case.root.join("next-clock");
+    fs::write(&next, "100000")?;
+    fs::rename(next, clock)?;
+    wait(|| target.try_exists())?;
     let operation = case.call(Command::Snapshot)?.operation.unwrap();
     assert_eq!(operation.request, request);
     assert_eq!(operation.outcome, Outcome::Committed);
@@ -109,12 +110,18 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
 
 #[test]
 fn timed_out_stream_retries_the_source_after_restart() -> io::Result<()> {
-    retry_stream(1, None)?;
-    retry_stream(1, Some(120))?;
-    retry_stream(3, None)
+    retry_stream(1, None, None)?;
+    retry_stream(1, Some(120), None)?;
+    retry_stream(3, None, None)
 }
 
-fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
+#[test]
+fn media_wait_preserves_the_source_retry_budget() -> io::Result<()> {
+    retry_stream(1, Some(120), Some(130))?;
+    retry_stream(3, Some(120), Some(130))
+}
+
+fn retry_stream(attempts: u8, api_reset: Option<u64>, media_reset: Option<u64>) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     let bytes = 42u64.to_be_bytes();
@@ -175,11 +182,26 @@ fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
             .record_api(std::time::UNIX_EPOCH + Duration::from_secs(reset))?;
         due = u128::from(reset) * 1000;
     }
-    fs::remove_file(fault)?;
+    if let Some(reset) = media_reset {
+        Profile::open(&case.root)?
+            .deadlines()
+            .record_media(std::time::UNIX_EPOCH + Duration::from_secs(reset))?;
+        due = due.max(u128::from(reset) * 1000);
+    } else {
+        fs::remove_file(&fault)?;
+    }
     fs::write(&clock, (due - 50).to_string())?;
     let owner = case.start()?;
     assert_eq!(inspect()?.as_ref(), Some(&saved));
-    if attempts == 3 {
+    let retry_during_wait = attempts == 3 && media_reset.is_some();
+    if retry_during_wait {
+        assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);
+        assert!(inspect()?.is_none());
+    }
+    if media_reset.is_some() {
+        fs::remove_file(fault)?;
+    }
+    if attempts == 3 && !retry_during_wait {
         assert!(case.call(op(&request, Step::Retry)).is_err());
         assert_eq!(inspect()?.as_ref(), Some(&saved));
     }
@@ -189,7 +211,7 @@ fn retry_stream(attempts: u8, api_reset: Option<u64>) -> io::Result<()> {
     let next = case.root.join("next-clock");
     fs::write(&next, due.to_string())?;
     fs::rename(next, &clock)?;
-    if attempts == 3 {
+    if attempts == 3 && !retry_during_wait {
         assert_eq!(inspect()?, Some(saved));
         assert!(!target.try_exists()?);
         assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);

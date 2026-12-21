@@ -95,6 +95,23 @@ impl Profile {
         Ok(op)
     }
 
+    /// Scheduling hint only. Always revalidate the prefix and content before publication.
+    pub fn stream_needs_media(&self, account: u64, request: &str) -> io::Result<bool> {
+        let op = self.operation(account, request)?;
+        let Outcome::Allocated(file) = op.outcome else {
+            return Ok(op.outcome == Outcome::Intent);
+        };
+        if file.content.size == 0 {
+            return Ok(true);
+        }
+        let entry = statat(self.scratch(&op)?, op.stage(), AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(
+            rustix::fs::FileType::from_raw_mode(entry.st_mode) != rustix::fs::FileType::RegularFile
+                || entry.st_ino != file.identity
+                || u64::try_from(entry.st_size) != Ok(file.content.size),
+        )
+    }
+
     /// Return interrupted automatic streams with a saved allocation for this account and settings revision.
     /// Revalidate through stage_with, then advance through verification and commit.
     pub fn interrupted_streams(&self, account: u64) -> io::Result<Vec<String>> {
