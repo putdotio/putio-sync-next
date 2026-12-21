@@ -14,8 +14,15 @@ fn replay_interrupted_rename_in_fresh_scratch() -> io::Result<()> {
         fs::write(root.path().join(name), [])?;
     }
     fs::write(root.path().join(".archive-revision"), "a".repeat(40))?;
-    let run = |args: &[&str], code| -> io::Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    let invoke = |args: &[&str], code, ambient: bool| -> io::Result<Value> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command.env_clear();
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        if ambient {
+            command.env("PUTIO_TOKEN", "synthetic");
+        }
+        let output = command
             .current_dir(root.path())
             .env("TMPDIR", &scratch)
             .env("TMP", &scratch)
@@ -27,6 +34,7 @@ fn replay_interrupted_rename_in_fresh_scratch() -> io::Result<()> {
         assert_eq!(fs::read_dir(&scratch)?.count(), 0);
         Ok(serde_json::from_slice(&output.stdout)?)
     };
+    let run = |args: &[&str], code| invoke(args, code, false);
     let initial = [
         "scenario",
         "rename-recovery",
@@ -36,6 +44,8 @@ fn replay_interrupted_rename_in_fresh_scratch() -> io::Result<()> {
         "input.json",
     ];
     let replay = ["replay", "input.json", "--scenario", "rename-recovery"];
+    assert_eq!(invoke(&initial, 3, true)?["status"], "blocked");
+    assert!(!root.path().join("input.json").try_exists()?);
     let report = run(&initial, 0)?;
     println!("{report}");
     assert_eq!(report["status"], "passed");

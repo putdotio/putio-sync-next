@@ -245,7 +245,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let json = args.iter().any(|s| s == "--json");
     let Some(request) = Request::parse(args) else {
         eprintln!(
-            "Use cargo xtask scenario shared-state|rename-recovery [--seed N] or replay FILE [--scenario rename-recovery] [--bundle NEW_FILE] [--json]"
+            "Use cargo xtask scenario shared-state [--drop-persistence] or scenario rename-recovery [--seed N] or replay FILE [--scenario rename-recovery] [--bundle NEW_FILE] [--json]"
         );
         if json {
             println!(r#"{{"version":2,"check":"usage","status":"usage"}}"#);
