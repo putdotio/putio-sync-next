@@ -438,6 +438,10 @@ pub(super) fn walk(
     if prefix.components().count() >= 64 {
         return Err(io::Error::other("Folder preview exceeds 64 levels."));
     }
+    let possible_stage = match staging {
+        Some(stage) if stage.id.inode == dir.metadata()?.ino() => stage.id == identity(dir)?,
+        _ => false,
+    };
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
@@ -456,7 +460,11 @@ pub(super) fn walk(
         }
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
-        if kind == FileType::Directory && staging.is_some_and(|s| s.id.inode == stat.st_ino) {
+        if possible_stage
+            && let Some((id, "stage" | "previous")) = name.to_str().and_then(|s| s.split_once('.'))
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(io::Error::other(
                 "Restore the private staging directory before scanning.",
             ));
@@ -479,6 +487,41 @@ pub(super) fn walk(
             walk(&sub, &path, filters, staging, visit)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reused_staging_inode_allows_ordinary_files_but_never_private_payloads() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let root = File::open(scratch.path())?;
+    let folder = scratch.path().join("Extras");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("notes"), b"ordinary")?;
+    let staging = Staging {
+        nonce: [0; 16],
+        id: identity(&File::open(&folder)?)?,
+        marker: super::nonce()?,
+    };
+    let filters = super::Filters::new(&[], &[])?;
+    let scan = || {
+        walk(
+            &root,
+            Path::new(""),
+            &filters,
+            Some(&staging),
+            &mut |_, _, _| Ok(()),
+        )
+    };
+    scan()?;
+    for suffix in ["stage", "previous"] {
+        let file = folder.join(format!("{}.{suffix}", super::nonce()?));
+        fs::write(&file, b"private")?;
+        assert!(scan().is_err());
+        fs::remove_file(file)?;
+    }
+    create_marker(&File::open(&folder)?)?;
+    assert!(scan().unwrap_err().to_string().contains("nested Sync"));
     Ok(())
 }
 

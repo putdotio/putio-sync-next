@@ -161,6 +161,23 @@ fn a_new_directory_cannot_resume_an_old_request_or_expose_returned_stages() -> i
 }
 
 #[test]
+fn cancel_releases_the_claim_when_private_staging_is_missing() -> io::Result<()> {
+    let pair = Pair::new(false)?;
+    let scratch = pair.prepare(FIRST, b"abc")?;
+    pair.step(FIRST, b"abc", Goal::Stage)?;
+    let away = pair.root.with_file_name("away");
+    fs::rename(&scratch, &away)?;
+    let mut profile = Profile::open(&pair.root)?;
+    let cancelled = profile.cancel(7, FIRST, || panic!("unexpected read"), |_| Ok(()))?;
+    assert_eq!(cancelled.outcome, Outcome::Cancelled);
+    drop(profile);
+    assert!(!Profile::open(&pair.root)?.operation(7, FIRST)?.claimed());
+    assert_eq!(fs::read(away.join(format!("{FIRST}.stage")))?, b"abc");
+    assert!(!scratch.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn offline_cancellation_retains_stages_and_keeps_publication_claims() -> io::Result<()> {
     for paused in [false, true] {
         let pair = Pair::new(false)?;
@@ -447,8 +464,10 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
     let moved = pair.local.join("renamed");
     fs::rename(&scratch, &moved)?;
     let mut profile = Profile::open(&pair.root)?;
-    assert!(profile.cancel(7, FIRST, read, |_| Ok(())).is_err());
     assert!(profile.plan(&read()?.catalog, "films").is_err());
+    fs::create_dir(&scratch)?;
+    assert!(profile.cancel(7, FIRST, read, |_| Ok(())).is_err());
+    fs::remove_dir(&scratch)?;
     drop(profile);
     fs::rename(moved, &scratch)?;
     let saved = scratch.join("saved");

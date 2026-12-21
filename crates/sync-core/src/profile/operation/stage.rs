@@ -65,9 +65,10 @@ impl Profile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        staging
-            .open(&root, &self.journal.scratch(&self.root)?)
-            .map(Some)
+        match staging.open(&root, &self.journal.scratch(&self.root)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     pub(super) fn check_scratch(&self, op: &Operation) -> io::Result<()> {
