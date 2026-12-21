@@ -531,11 +531,28 @@ fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> i
 
 #[test]
 fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<()> {
+    removed_download(b"old", b"\0\xff\x80", false)
+}
+
+#[test]
+fn streamed_rescan_requests_only_the_new_version_after_a_removal() -> io::Result<()> {
+    removed_download(&41u64.to_be_bytes(), &42u64.to_be_bytes(), true)
+}
+
+fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
+    use sync_testkit::api::{RANGE, VALIDATE};
+    assert_eq!(old.len(), new.len());
     let case = Case::new()?;
     let owner = case.pair()?;
+    case.files(&[(2, MOVIE, old)])?;
     case.commit(FIRST, 2)?;
     let original = case.local.join(MOVIE);
+    assert_eq!(fs::read(&original)?, old);
     fs::remove_file(&original)?;
+    let marker = case.root.join("range-download");
+    if streamed {
+        fs::write(&marker, b"")?;
+    }
     let before = case.call(Command::Snapshot)?.cursor;
     assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
     assert_eq!(case.call(Command::Snapshot)?.cursor, before);
@@ -554,12 +571,14 @@ fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<(
     let renamed = "renamed.mp4";
     let moved = "Extras/renamed.mp4";
     let remote = case.root.join("replica.json");
-    case.files(&[(3, MOVIE, b"old")])?;
-    assert_eq!(case.plan()?[0].remote, Some(3));
-    assert_eq!(case.plan()?[0].action, Action::Download);
-    assert_eq!(case.call(rescan(2))?.cursor, removed);
+    if !streamed {
+        case.files(&[(3, MOVIE, old)])?;
+        assert_eq!(case.plan()?[0].remote, Some(3));
+        assert_eq!(case.plan()?[0].action, Action::Download);
+        assert_eq!(case.call(rescan(2))?.cursor, removed);
+    }
     for name in [MOVIE, renamed, moved] {
-        case.files(&[(2, name, b"old")])?;
+        case.files(&[(2, name, old)])?;
         let replica = fs::read(&remote)?;
         assert!(case.plan()?.is_empty(), "{name}");
         assert_eq!(case.call(rescan(2))?.cursor, removed);
@@ -567,7 +586,6 @@ fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<(
         assert!(!case.local.join(name).try_exists()?);
         assert_eq!(fs::read(&remote)?, replica);
     }
-    let new = b"\0\xff\x80";
     case.files(&[(2, moved, new)])?;
     let replica = fs::read(&remote)?;
     assert_eq!(
@@ -612,7 +630,15 @@ fn removed_download_follows_the_file_and_only_new_bytes_return() -> io::Result<(
     assert_eq!(count, 3);
     let record = case._fixture.finish()?;
     assert!(record.uploaded.is_empty());
-    assert_eq!(record.requests, ["GET /v2/oauth2/validate"; 4]);
+    if streamed {
+        assert_eq!(
+            record.requests,
+            [VALIDATE, VALIDATE, VALIDATE, RANGE, VALIDATE]
+        );
+        assert_eq!(record.range_starts, [0]);
+    } else {
+        assert_eq!(record.requests, [VALIDATE; 4]);
+    }
     Ok(())
 }
 
