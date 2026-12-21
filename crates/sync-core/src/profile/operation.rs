@@ -182,21 +182,6 @@ fn generation(local: &[Local], target: &str, change: &Change) -> io::Result<[u8;
     Ok(Sha256::digest(serde_json::to_vec(&others)?).into())
 }
 
-#[derive(Debug)]
-struct MoveDenied(io::Error);
-
-impl std::fmt::Display for MoveDenied {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Sync could not move the file. Restore write access to the folder and retry the same request.")
-    }
-}
-
-impl std::error::Error for MoveDenied {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
 fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Result<()> {
     match renameat_with(from, name, to, target, RenameFlags::NOREPLACE) {
         Err(rustix::io::Errno::EXIST) => {
@@ -205,13 +190,7 @@ fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Resul
                 "Destination occupied. Keep both copies and move the new occupant aside before retrying.",
             ));
         }
-        Err(error @ (rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                MoveDenied(error.into()),
-            ));
-        }
-        result => result?,
+        result => result.map_err(crate::folders::write_error)?,
     }
     to.sync_all()?;
     from.sync_all()

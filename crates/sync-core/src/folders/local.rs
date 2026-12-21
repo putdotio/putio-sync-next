@@ -189,16 +189,18 @@ impl Root {
                 "Choose a folder separate from the Sync profile.",
             ));
         }
-        if dir.metadata()?.permissions().readonly()
-            || accessat(
-                &dir,
-                ".",
-                Access::WRITE_OK | Access::EXEC_OK,
-                AtFlags::empty(),
-            )
-            .is_err()
-        {
-            return Err(io::Error::other("Restore write access to the folder."));
+        accessat(
+            &dir,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::empty(),
+        )
+        .map_err(super::write_error)?;
+        if dir.metadata()?.permissions().readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                super::RESTORE_ACCESS,
+            ));
         }
         let root = Self {
             id,

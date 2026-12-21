@@ -15,6 +15,52 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
+
+#[derive(Debug)]
+struct WriteDenied(io::Error);
+
+impl std::fmt::Display for WriteDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RESTORE_ACCESS)
+    }
+}
+
+impl std::error::Error for WriteDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(crate) fn write_error(errno: rustix::io::Errno) -> io::Error {
+    let error = io::Error::from(errno);
+    match error.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            io::Error::new(error.kind(), WriteDenied(error))
+        }
+        _ => error,
+    }
+}
+
+#[test]
+fn write_errors_preserve_the_native_reason() {
+    use rustix::io::Errno;
+    for errno in [Errno::ACCESS, Errno::PERM, Errno::ROFS] {
+        let error = write_error(errno);
+        assert_eq!(error.kind(), io::Error::from(errno).kind());
+        let source = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .unwrap();
+        assert_eq!(source.raw_os_error(), Some(errno.raw_os_error()));
+    }
+    for errno in [Errno::IO, Errno::NOENT] {
+        assert_eq!(
+            write_error(errno).raw_os_error(),
+            Some(errno.raw_os_error())
+        );
+    }
+}
+
 pub(crate) fn nonce() -> io::Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot generate a folder ID."))?;
