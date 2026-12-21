@@ -63,6 +63,21 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Use `logout` before switching accounts. It ends local access and clears the saved credential for this profile.
   If removal fails, unlock the vault and repeat `logout`. Remote revocation is separate.
 
+## Replay an interrupted filename change
+
+Use a clean checkout on Windows (NTFS), Linux or macOS. Remove `PUTIO_*`,
+`AUTHORIZATION`, `OAUTH_TOKEN` and `ACCESS_TOKEN` from the environment.
+Choose a new bundle path outside the checkout. Replay at the same revision.
+
+```sh
+cargo xtask scenario rename-recovery --seed 42 --bundle ../rename.json --json
+cargo xtask replay ../rename.json --scenario rename-recovery --json
+```
+
+The [fixture](xtask/src/scenario/rename.rs) reopens the filename map after a rename.
+It must reject a different file with identical bytes. Windows also checks a denied rename
+while another handle blocks deletion. This scenario runs without the daemon or IPC.
+
 ## Replay shared settings
 
 Use Linux or macOS with a pseudo-terminal, loopback and a temporary filesystem

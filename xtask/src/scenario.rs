@@ -1,5 +1,7 @@
 use std::io;
 use std::process::ExitCode;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod rename;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod local {
     use super::io;
@@ -167,6 +169,7 @@ mod local {
 
 #[derive(Default)]
 struct Request<'a> {
+    rename: bool,
     replay: Option<&'a str>,
     legacy: bool,
     seed: Option<u64>,
@@ -185,12 +188,19 @@ impl<'a> Request<'a> {
         match (action, name) {
             ("replay", path) => request.replay = Some(path),
             ("scenario", "legacy") => request.legacy = true,
+            ("scenario", "rename-recovery") => request.rename = true,
             ("scenario", "shared-state") => (),
             _ => return None,
         }
         let mut json = false;
         while let Some(flag) = flags.next() {
             match flag {
+                "--scenario" if request.replay.is_some() && !request.rename => {
+                    if flags.next()? != "rename-recovery" {
+                        return None;
+                    }
+                    request.rename = true;
+                }
                 "--seed" if request.replay.is_none() && request.seed.is_none() => {
                     request.seed = Some(flags.next()?.parse().ok()?)
                 }
@@ -208,6 +218,9 @@ impl<'a> Request<'a> {
                 "--json" if !json => json = true,
                 _ => return None,
             }
+        }
+        if request.rename && (request.control || request.required.is_some()) {
+            return None;
         }
         Some(request)
     }
@@ -232,13 +245,17 @@ pub fn run(args: &[String]) -> ExitCode {
     let json = args.iter().any(|s| s == "--json");
     let Some(request) = Request::parse(args) else {
         eprintln!(
-            "Use cargo xtask scenario shared-state [--seed N] [--drop-persistence] or replay FILE [--bundle NEW_FILE] [--json]"
+            "Use cargo xtask scenario shared-state [--drop-persistence] or scenario rename-recovery [--seed N] or replay FILE [--scenario rename-recovery] [--bundle NEW_FILE] [--json]"
         );
         if json {
             println!(r#"{{"version":2,"check":"usage","status":"usage"}}"#);
         }
         return ExitCode::from(2);
     };
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if request.rename {
+        return rename::run(request, json);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let result = local::execute(request, json);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

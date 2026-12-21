@@ -24,6 +24,31 @@ pub fn checkout_root() -> bool {
         && (Path::new(".git").exists() || Path::new(".archive-revision").is_file())
 }
 
+pub fn revision() -> io::Result<String> {
+    let revision = if Path::new(".git").exists() {
+        output(Command::new("git").args(["rev-parse", "HEAD"]))?
+    } else {
+        std::fs::read_to_string(".archive-revision")?
+            .trim()
+            .to_owned()
+    };
+    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("Invalid source revision."));
+    }
+    Ok(revision)
+}
+
+pub fn require_clean_source() -> io::Result<()> {
+    if Path::new(".git").exists()
+        && !output(Command::new("git").args(["status", "--porcelain"]))?.is_empty()
+    {
+        return Err(io::Error::other(
+            "Use a clean checkout for portable evidence.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn output(command: &mut Command) -> io::Result<String> {
     let result = command.output()?;
     if !result.status.success() {

@@ -42,7 +42,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
-          $tests = cargo test --frozen -p sync-core -p sync-testkit -p xtask --lib --test filenames --test windows --no-run --message-format=json-render-diagnostics |
+          $tests = cargo test --frozen -p sync-core -p sync-testkit -p xtask --lib --test filenames --test windows --test rename --no-run --message-format=json-render-diagnostics |
             ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.profile.test -and $_.executable }
           $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'filenames')
@@ -54,7 +54,7 @@ jobs:
           if ($fs -notin 'NTFS','ReFS','FAT','FAT32','exFAT') { $fs = 'other' }
           Write-Host "Fixture filesystem: $fs"
           if ($fs -ne 'NTFS') { throw 'Expected NTFS scratch' }
-          foreach ($name in 'filenames','sync_testkit','windows') {
+          foreach ($name in 'filenames','sync_testkit','windows','rename') {
             $binary = @($tests | Where-Object { $_.target.name -eq $name })
             if ($binary.Count -ne 1) { throw "Expected one $name test binary" }
             & ($binary[0].executable) --include-ignored --nocapture

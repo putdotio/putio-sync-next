@@ -1,5 +1,6 @@
 use crate::capabilities::{DISK_MIB, output};
 pub use crate::capabilities::{ROOT_REMEDY, WINDOWS_REMEDY, checkout_root, doctor};
+pub use crate::capabilities::{require_clean_source, revision};
 use serde_json::{Value, json};
 use std::env::consts::{ARCH, OS};
 use std::fs::{self, File, OpenOptions};
