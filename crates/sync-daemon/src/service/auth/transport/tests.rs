@@ -7,12 +7,19 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 use sync_core::profile::Profile;
 
+mod journey;
+
 const CREATE: &str = "https://upload.put.io/files/";
 const LOCATION: &str = "https://upload.put.io/files/fixture-private";
+const CREATED: &str =
+    "201 Created\r\nLocation: https://upload.put.io/files/fixture-private\r\nContent-Length: 0";
+const FINISHED: &str =
+    "204 No Content\r\nUpload-Offset: 9\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: cbf43926";
 const DATA: &[u8] = b"123456789";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -61,6 +68,7 @@ enum Reply {
     Headers(&'static str),
     Offset,
     Lost,
+    LostAfterPrefix { sent: Range<usize>, accepted: usize },
     Stall(mpsc::Sender<()>),
 }
 
@@ -82,7 +90,7 @@ fn client(transport: Https) -> Client<Https> {
     )
 }
 
-fn receive(stream: &mut impl BufRead, method: &str, stored: &mut Vec<u8>) {
+fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut Vec<u8>) {
     let path = if method == "POST" {
         "/files/"
     } else {
@@ -126,9 +134,20 @@ fn receive(stream: &mut impl BufRead, method: &str, stored: &mut Vec<u8>) {
         assert_eq!(headers["upload-offset"], stored.len().to_string());
         let start = stored.len();
         assert!((1..=DATA.len() - start).contains(&length));
-        stored.resize(start + length, 0);
-        stream.read_exact(&mut stored[start..]).unwrap();
-        assert_eq!(stored, &DATA[..start + length]);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(body, &DATA[start..start + length]);
+        let accepted = match reply {
+            Reply::Headers(raw) if !raw.starts_with("204 ") => 0,
+            Reply::Headers(_) | Reply::Lost | Reply::Stall(_) => length,
+            Reply::LostAfterPrefix { sent, accepted } => {
+                assert_eq!(start..start + length, *sent);
+                assert!(*accepted < length);
+                *accepted
+            }
+            Reply::Offset => panic!("expected HEAD"),
+        };
+        stored.extend_from_slice(&body[..accepted]);
     } else {
         assert_eq!(length, 0);
         assert!(!headers.contains_key("upload-offset"));
@@ -178,14 +197,14 @@ fn exercise<const N: usize>(
                 let (method, reply) = steps.next().expect("unexpected request");
                 let tls = ServerConnection::new(config.clone()).unwrap();
                 let mut stream = BufReader::new(StreamOwned::new(tls, tcp));
-                receive(&mut stream, method, &mut stored);
+                receive(&mut stream, method, &reply, &mut stored);
                 let headers = match reply {
                     Reply::Headers(raw) => raw.to_owned(),
                     Reply::Offset => format!(
                         "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: {}",
                         stored.len()
                     ),
-                    Reply::Lost => continue,
+                    Reply::Lost | Reply::LostAfterPrefix { .. } => continue,
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();
                         let closed = stream.read(&mut [0]).map_err(|e| e.kind());
@@ -224,20 +243,10 @@ fn exercise<const N: usize>(
 fn lost_patch_probes_the_accepted_bytes_and_finishes_once() {
     let stored = exercise(
         [
-            (
-                "POST",
-                Reply::Headers(
-                    "201 Created\r\nLocation: https://upload.put.io/files/fixture-private\r\nContent-Length: 0",
-                ),
-            ),
+            ("POST", Reply::Headers(CREATED)),
             ("PATCH", Reply::Lost),
             ("HEAD", Reply::Offset),
-            (
-                "PATCH",
-                Reply::Headers(
-                    "204 No Content\r\nUpload-Offset: 9\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: cbf43926",
-                ),
-            ),
+            ("PATCH", Reply::Headers(FINISHED)),
         ],
         async |server| {
             let mut sdk = client(server.transport());
@@ -425,7 +434,7 @@ fn truncated_rate_limit_blocks_a_reopened_profile_until_the_deadline() {
             transport.advance(Duration::from_secs(1));
             assert_eq!(
                 sdk.upload_offset(&upload).await.unwrap(),
-                UploadState::ResumeAt(2)
+                UploadState::ResumeAt(0)
             );
         },
     );

@@ -10,6 +10,8 @@ mod removal_trace;
 mod removals;
 #[path = "recovery/trace.rs"]
 mod trace;
+#[path = "recovery/upload.rs"]
+mod upload;
 
 use rusqlite::{Connection, OpenFlags};
 use std::fs;
