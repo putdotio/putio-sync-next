@@ -62,7 +62,7 @@ pub(in crate::service::auth) fn interrupt(
                     .is_err()
             );
             assert!(profile.operation(7, REQUEST).is_err());
-            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            owner.install_source(&mut profile, listing(2, b"old"))?;
             let command = if mock.is_some() {
                 owner.prepare_with(
                     &mut profile,
@@ -182,7 +182,37 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                 );
                 assert!(!owner.operation(7, REQUEST)?.upload_cleanup_pending());
                 assert_eq!(tick(&mut wakeups, &mut owner, &mut auth)?, None);
-                assert_eq!(reconcile(&mut owner)?, RemoteDecision::Recovered);
+                let mut service = crate::service::auth::Owner::new(auth);
+                let before = owner.runtime()?;
+                let mut replay = |owner: &mut Profile, source| -> io::Result<()> {
+                    service.install_source(owner, Ok(source))?;
+                    let command = service.prepare_with(
+                        owner,
+                        prepare_upload(),
+                        &runtime,
+                        |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
+                    )?;
+                    assert!(matches!(command, sync_client::Command::Snapshot));
+                    let snapshot = runtime.block_on(service.dispatch(owner, &profile, command))?;
+                    assert_eq!(snapshot.account, Some(7));
+                    assert_eq!(snapshot.cursor, owner.runtime()?.0);
+                    Ok(())
+                };
+                for incomplete in [
+                    Source::new(listing(42, DATA)?.catalog, Default::default())?,
+                    listing(2, DATA)?,
+                    listing(42, b"123456780")?,
+                ] {
+                    replay(&mut owner, incomplete)?;
+                    assert_eq!(owner.runtime()?, before);
+                    assert_eq!(owner.operation(7, REQUEST)?.mapping.id, 2);
+                }
+                replay(&mut owner, listing(42, DATA)?)?;
+                assert_eq!(owner.operation(7, REQUEST)?.mapping.id, 42);
+                assert!(owner.plan(&listing(42, DATA)?.catalog, "files")?.is_empty());
+                let recovered = owner.runtime()?;
+                replay(&mut owner, listing(42, DATA)?)?;
+                assert_eq!(owner.runtime()?, recovered);
                 Ok(())
             })
             .await
@@ -210,11 +240,11 @@ fn owner_refuses_creation_after_listing_failure_or_without_isolation() -> io::Re
             let mut transport = server.transport();
             transport.isolated = isolated;
             let mut owner = crate::service::auth::Owner::new(authenticated(transport));
-            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            owner.install_source(&mut profile, listing(2, b"old"))?;
             if paused {
                 assert!(
                     owner
-                        .install(&mut profile, Err(io::Error::other("listing interrupted")))
+                        .install_source(&mut profile, Err(io::Error::other("listing interrupted")))
                         .is_err()
                 );
             }

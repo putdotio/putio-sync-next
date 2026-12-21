@@ -137,7 +137,7 @@ fn begin_on(
 ) -> io::Result<RemoteDecision> {
     auth.begin_upload(
         profile,
-        &source.catalog,
+        source,
         &prepare_upload(),
         runtime,
         |_, account, request, _| {
@@ -327,7 +327,7 @@ fn deadline_during_storage_lookup_leaves_no_upload_claim() -> io::Result<()> {
             let error = auth
                 .begin_upload(
                     &mut profile,
-                    &source.catalog,
+                    &source,
                     &prepare_upload(),
                     &owner_runtime()?,
                     |_, _, _, _| {
@@ -362,7 +362,7 @@ fn edit_while_opening_private_storage_blocks_creation() -> io::Result<()> {
         let error = auth
             .begin_upload(
                 &mut profile,
-                &listing(2, b"old")?.catalog,
+                &listing(2, b"old")?,
                 &prepare_upload(),
                 &owner_runtime()?,
                 |path, account, request, length| {
@@ -395,7 +395,7 @@ fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
             let error = auth
                 .begin_upload(
                     &mut profile,
-                    &source.catalog,
+                    &source,
                     &prepare_upload(),
                     &owner_runtime()?,
                     |path, account, request, length| -> io::Result<Location> {
@@ -419,7 +419,7 @@ fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
             assert_eq!(
                 auth.begin_upload(
                     &mut profile,
-                    &source.catalog,
+                    &source,
                     &prepare_upload(),
                     &owner_runtime()?,
                     |_, _, _, _| -> io::Result<Location> { panic!("reopened a bound slot") },

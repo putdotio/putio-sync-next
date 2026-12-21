@@ -19,7 +19,7 @@ impl super::Auth {
     pub(super) fn begin_upload<L: Borrow<Location>>(
         &mut self,
         profile: &mut Profile,
-        catalog: &sync_core::folders::Catalog,
+        source: &Source,
         command: &sync_client::Command,
         runtime: &Runtime,
         open: impl FnOnce(&std::path::Path, u64, &str, u64) -> io::Result<L>,
@@ -34,13 +34,12 @@ impl super::Auth {
         else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        if *account != catalog.account() || !self.allows_upload(*account) {
+        if *account != source.catalog.account() || !self.allows_upload(*account) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.ready()?;
         let root = profile.upload_location_root().to_owned();
-        let source = Source::new(catalog.clone(), Default::default())?;
-        profile.begin_upload_with(&source, *revision, name, *remote, request, |length| {
+        profile.begin_upload_with(source, *revision, name, *remote, request, |length| {
             let slot = open(&root, *account, request, length)?;
             match slot.borrow().load() {
                 Err(Failure::Missing) => (),

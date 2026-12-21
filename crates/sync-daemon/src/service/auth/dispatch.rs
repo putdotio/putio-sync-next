@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 use sync_client::{Command, DeviceLink, Snapshot};
 use sync_core::folders::{Catalog, Entry};
-use sync_core::profile::Profile;
+use sync_core::profile::{Profile, Source};
 
 pub(in crate::service) struct Owner {
     auth: Option<Auth>,
@@ -27,14 +27,14 @@ pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
 
 enum Listing {
     Unverified,
-    Verified(Catalog),
+    Verified(Source),
     Paused(String),
 }
 
 impl Listing {
     fn catalog(&self) -> Option<&Catalog> {
         match self {
-            Self::Verified(catalog) => Some(catalog),
+            Self::Verified(source) => Some(&source.catalog),
             Self::Unverified | Self::Paused(_) => None,
         }
     }
@@ -109,10 +109,10 @@ impl Owner {
         open: impl FnOnce(&Path, u64, &str, u64) -> io::Result<L>,
     ) -> io::Result<Command> {
         if let Command::PrepareLocal { .. } = &command
-            && let (Some(auth), Some(catalog)) = (&mut self.auth, self.listing.catalog())
+            && let (Some(auth), Listing::Verified(source)) = (&mut self.auth, &self.listing)
             && auth.transport.uploads_allowed()
         {
-            auth.begin_upload(profile, catalog, &command, runtime, open)?;
+            auth.begin_upload(profile, source, &command, runtime, open)?;
             return Ok(Command::Snapshot);
         }
         Ok(command)
@@ -204,7 +204,7 @@ impl Owner {
             }
             return Ok(Self {
                 auth: None,
-                listing: Listing::Verified(catalog),
+                listing: Listing::Verified(Source::new(catalog, Default::default())?),
                 deferred: None,
             });
         }
@@ -272,14 +272,21 @@ impl Owner {
         self.install(profile, result)
     }
 
-    pub(super) fn install(
+    fn install(&mut self, profile: &mut Profile, result: io::Result<Catalog>) -> io::Result<()> {
+        self.install_source(
+            profile,
+            result.and_then(|catalog| Source::new(catalog, Default::default())),
+        )
+    }
+
+    pub(super) fn install_source(
         &mut self,
         profile: &mut Profile,
-        result: io::Result<Catalog>,
+        result: io::Result<Source>,
     ) -> io::Result<()> {
         match result {
-            Ok(catalog) => {
-                self.listing = Listing::Verified(catalog);
+            Ok(source) => {
+                self.listing = Listing::Verified(source);
                 Ok(())
             }
             Err(error) => {
