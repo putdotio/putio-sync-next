@@ -1,4 +1,4 @@
-use super::{Digest, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
+use super::{Digest, Operation, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
 use putio_sdk::{ApiCode, ErrorKind, Transfer, TransferStatus, Upload};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -55,6 +55,8 @@ struct Record {
     schedule: Schedule,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cleanup_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transfer_failed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +145,8 @@ impl TryFrom<Record> for Progress {
             || record.upper - record.lower > MAX_CHUNK
             || !valid_phase
             || !record.schedule.valid(record.phase)
+            || (record.transfer_failed
+                && !matches!(record.phase, Phase::Confirmed(Completion::Transfer(_))))
             || (record.cleanup_pending
                 && !matches!(record.phase, Phase::Confirmed(Completion::File(_))))
         {
@@ -163,6 +167,7 @@ impl Progress {
             phase: Phase::Bound,
             schedule: Schedule::Ready,
             cleanup_pending: false,
+            transfer_failed: false,
         }
         .try_into()
     }
@@ -173,6 +178,10 @@ impl Progress {
 
     pub fn phase(&self) -> Phase {
         self.0.phase
+    }
+
+    pub(super) fn transfer_failed(&self) -> bool {
+        self.0.transfer_failed
     }
 
     pub fn bounds(&self) -> (u64, u64) {
@@ -278,6 +287,15 @@ impl Patch {
 }
 
 impl Profile {
+    fn record_transfer_failure(&self, mut op: Operation) -> io::Result<()> {
+        let progress = op.upload.as_mut().ok_or_else(invalid)?;
+        if progress.transfer_failed() {
+            return Ok(());
+        }
+        progress.0.transfer_failed = true;
+        self.journal.save(&op, |_| Ok(()))
+    }
+
     /// Identify a confirmed upload eligible for a bounded read from the original account.
     pub fn upload_readback(
         &self,
@@ -318,6 +336,17 @@ impl Profile {
             Completion::File(id) => (id, None),
             Completion::Transfer(expected) => {
                 let transfer = resolve(expected)?;
+                if transfer.id == expected && transfer.status == TransferStatus::Failed {
+                    self.running()?;
+                    let op = self.operation(catalog.account(), request)?;
+                    if op.confirmed_transfer() != Some(expected)
+                        || !self.can_reconcile_upload(&op, remote)?
+                    {
+                        return Ok(None);
+                    }
+                    self.record_transfer_failure(op)?;
+                    return Ok(None);
+                }
                 let Some(file) = transfer.file else {
                     return Ok(None);
                 };
@@ -353,7 +382,7 @@ impl Profile {
         after: Transfer,
         source: &Source,
     ) -> io::Result<()> {
-        if target.transfer.as_ref() != Some(&after) || after.file != Some(target.id) {
+        if target.transfer_id() != Some(after.id) {
             return Ok(());
         }
         self.running()?;
@@ -371,7 +400,15 @@ impl Profile {
         if !self.can_reconcile_upload(&op, id)? {
             return Ok(());
         }
-        op.upload.as_mut().ok_or_else(invalid)?.0.phase = Phase::Confirmed(Completion::File(id));
+        if after.status == TransferStatus::Failed {
+            return self.record_transfer_failure(op);
+        }
+        if target.transfer.as_ref() != Some(&after) || after.file != Some(target.id) {
+            return Ok(());
+        }
+        let progress = op.upload.as_mut().ok_or_else(invalid)?;
+        progress.0.phase = Phase::Confirmed(Completion::File(id));
+        progress.0.transfer_failed = false;
         if poll.baseline.names.get(op.mapping.id) != Some(&op.mapping)
             || op.upload_target(source, &poll) != Some(id)
         {

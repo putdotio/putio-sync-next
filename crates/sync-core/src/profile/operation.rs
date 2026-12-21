@@ -935,6 +935,9 @@ impl Profile {
                 Phase::ReceiptUnknown => Some(
                     "Sync could not confirm the upload. Check the original file and the destination folder. Do not resubmit the upload.",
                 ),
+                Phase::Confirmed(Completion::Transfer(_)) if progress.transfer_failed() => Some(
+                    "The server reported a failed transfer. Sync kept the upload session reference. Check Transfers and the destination folder. Do not resubmit the upload.",
+                ),
                 Phase::Confirmed(Completion::Transfer(_)) => Some(
                     "Sync received a transfer ID instead of a file ID. Check Transfers and the destination folder. Do not resubmit the upload.",
                 ),
