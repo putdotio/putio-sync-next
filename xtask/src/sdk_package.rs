@@ -138,18 +138,18 @@ edition = "2024"
 
 [dependencies]
 putio-sdk = { path = "../sdk" }
-
-[[test]]
-name = "public_api"
-path = "public_api.rs"
 "#,
     )?;
-    let source = sdk.join("tests/public_api.rs");
-    fs::copy(&source, consumer.join("public_api.rs")).map_err(|error| {
-        io::Error::other(format!("Could not copy {}: {error}", source.display()))
-    })?;
+    let tests = consumer.join("tests");
+    fs::create_dir(&tests)?;
+    for name in ["public_api.rs", "download.rs"] {
+        let source = sdk.join("tests").join(name);
+        fs::copy(&source, tests.join(name)).map_err(|error| {
+            io::Error::other(format!("Could not copy {}: {error}", source.display()))
+        })?;
+    }
     let test = |target: &str| {
-        let mut command = cargo(&["test", "--frozen", "--test", "public_api"]);
+        let mut command = cargo(&["test", "--frozen"]);
         command
             .current_dir(&consumer)
             .env("CARGO_TARGET_DIR", consumer.join(target))
@@ -158,10 +158,13 @@ path = "public_api.rs"
     };
     run(cargo(&["generate-lockfile", "--offline"]).current_dir(&consumer))?;
     graph(&consumer, "sdk-consumer", &["sdk-consumer", "putio-sdk"])?;
-    run(&mut test("target"))?;
+    run(test("target").args(["--test", "public_api", "--test", "download"]))?;
 
     fs::write(sdk.join("src/lib.rs"), "")?;
-    let broken = test("broken").stderr(Stdio::piped()).output()?;
+    let broken = test("broken")
+        .args(["--test", "public_api"])
+        .stderr(Stdio::piped())
+        .output()?;
     if broken.status.success()
         || !String::from_utf8_lossy(&broken.stderr)
             .contains("unresolved import `putio_sdk::FileId`")
