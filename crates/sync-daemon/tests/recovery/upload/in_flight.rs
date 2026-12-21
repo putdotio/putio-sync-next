@@ -223,6 +223,93 @@ fn interrupt(held: Held, stop: bool) -> io::Result<()> {
 }
 
 #[test]
+fn queued_download_cancel_runs_before_start_recovery() -> io::Result<()> {
+    let case = Case::new()?;
+    let music = case.local.with_file_name("music");
+    fs::create_dir(&music)?;
+    let bytes = 42u64.to_be_bytes();
+    let film = (2, MOVIE, bytes.as_slice());
+    let track = (4, "Music/track.flac", b"old".as_slice());
+    case.files(&[film, track])?;
+    let owner = case.start()?;
+    let preview = case.call(Command::Preview {
+        account: 7,
+        revision: 1,
+        config: format!(
+            "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n\
+             [folders.7.pairs.music]\nlocal = {music:?}\nremote = 3\nmode = 'two-way'\n",
+            case.local
+        ),
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    case.call(Command::Apply { token })?;
+    let prepare_track = |id: &str| Command::PrepareLocal {
+        account: 7,
+        revision: 2,
+        name: "music".into(),
+        remote: 4,
+        request: id.into(),
+    };
+    case.call(prepare_track(FIRST))?;
+    for step in [Step::Stage, Step::Verify, Step::Commit] {
+        case.call(op(FIRST, step))?;
+    }
+    case.files(&[film])?;
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(case.root.join(marker), b"")?;
+    }
+    let scan = Command::RescanLocal {
+        account: 7,
+        revision: 2,
+        name: "films".into(),
+    };
+    assert!(
+        case.call(scan)
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted range")
+    );
+    let download = case.call(Command::Snapshot)?.operation.unwrap().request;
+    fs::remove_file(case.root.join("interrupt-range"))?;
+    case.files(&[film, track])?;
+    fs::write(music.join("track.flac"), b"new")?;
+    fs::write(case.root.join("drop-upload-reply-4"), b"")?;
+    set_clock(&case, 100000)?;
+    assert_eq!(case.status(prepare_track(SECOND))?, Outcome::Ambiguous);
+    let server = TcpListener::bind(("127.0.0.1", 0))?;
+    server.set_nonblocking(true)?;
+    let endpoint = case.root.join("endpoint");
+    fs::write(&endpoint, server.local_addr()?.to_string())?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    interrupt_request(&case, &head, true)?;
+    case.files(&[film])?;
+    fs::write(endpoint, &case._fixture.address)?;
+    let start = send(&case, Command::Start)?;
+    let cancel = send(&case, op(&download, Step::Cancel))?;
+    case.call(op(SECOND, Step::Inspect))?;
+    pending(&start)?;
+    pending(&cancel)?;
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    assert!(reply(retry).is_err());
+    assert!(!reply(start)?.stopped);
+    assert_eq!(
+        reply(cancel)?.operation.unwrap().outcome,
+        Outcome::Cancelled
+    );
+    assert_eq!(
+        case.status(op(&download, Step::Inspect))?,
+        Outcome::Cancelled
+    );
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn edit_beyond_the_chunk_while_head_is_pending_blocks_patch_across_restart() -> io::Result<()> {
     let (case, owner, server) = begin(b"abcdef")?;
     let local = case.local.join(MOVIE);
