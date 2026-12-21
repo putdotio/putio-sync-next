@@ -86,6 +86,7 @@ impl Location {
         Upload::restore(url, self.length).map_err(|_| Failure::Invalid)
     }
 
+    #[cfg(test)]
     pub fn save(&self, upload: &Upload) -> Result<(), Failure> {
         if upload.length() != self.length {
             return Err(Failure::Invalid);
@@ -100,11 +101,17 @@ impl Location {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn remove(&self) -> Result<(), Failure> {
+        self.remove_if(|_| true)
+    }
+
+    pub fn remove_if(&self, matches: impl FnOnce(&Upload) -> bool) -> Result<(), Failure> {
         match self.load() {
             Err(Failure::Missing) => return Ok(()),
             Err(error) => return Err(error),
-            Ok(_) => (),
+            Ok(session) if matches(&session) => (),
+            Ok(_) => return Err(Failure::Invalid),
         }
         match self.entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),

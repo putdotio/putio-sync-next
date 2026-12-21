@@ -33,6 +33,8 @@ struct Record {
     phase: Phase,
     #[serde(default, skip_serializing_if = "Schedule::ready")]
     schedule: Schedule,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cleanup_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +123,8 @@ impl TryFrom<Record> for Progress {
             || record.upper - record.lower > MAX_CHUNK
             || !valid_phase
             || !record.schedule.valid(record.phase)
+            || (record.cleanup_pending
+                && !matches!(record.phase, Phase::Confirmed(Completion::File(_))))
         {
             return Err(invalid());
         }
@@ -138,6 +142,7 @@ impl Progress {
             upper: 0,
             phase: Phase::Bound,
             schedule: Schedule::Ready,
+            cleanup_pending: false,
         }
         .try_into()
     }
@@ -152,6 +157,16 @@ impl Progress {
 
     pub fn bounds(&self) -> (u64, u64) {
         (self.0.lower, self.0.upper)
+    }
+
+    pub fn matches_session(&self, session: &Upload) -> bool {
+        self.source().content.size == session.length()
+            && self.0.location_sha256
+                == <[u8; 32]>::from(Sha256::digest(session.location().as_bytes()))
+    }
+
+    fn needs_cleanup(&self) -> bool {
+        self.0.cleanup_pending
     }
 
     fn check(&self, current: Current) -> io::Result<()> {
@@ -238,6 +253,30 @@ impl Patch {
 }
 
 impl Profile {
+    /// Retire only a durably confirmed file session. The callback must verify
+    /// the binding and tolerate absence after an interrupted cleanup.
+    pub fn retire_upload_location(
+        &mut self,
+        account: u64,
+        request: &str,
+        remove: impl FnOnce(&Progress) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.running()?;
+        let mut op = self.operation(account, request)?;
+        let progress = op
+            .upload
+            .as_mut()
+            .filter(|p| p.needs_cleanup())
+            .ok_or_else(invalid)?;
+        remove(progress)?;
+        progress.0.cleanup_pending = false;
+        self.journal.save(&op, |_| Ok(()))
+    }
+
+    pub fn upload_location_root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     /// The callback creates one session and stores its private location before
     /// returning it. An interruption leaves the original claim for inspection.
     pub fn begin_upload(

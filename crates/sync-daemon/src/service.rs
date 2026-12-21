@@ -82,31 +82,22 @@ fn serve(
     }
     #[cfg(all(feature = "fixture", drop_persistence))]
     let mut volatile = None;
-    #[cfg(feature = "fixture")]
     let listener = {
         listener.set_nonblocking(true)?;
         let _guard = runtime.enter();
         tokio::net::UnixListener::from_std(listener)?
     };
-    #[cfg(feature = "fixture")]
-    let mut wakeups = recovery::upload::Wakeups::default();
+    let mut wakeups = auth::Wakeups::default();
     loop {
-        #[cfg(not(feature = "fixture"))]
-        let stream = listener.accept()?.0;
-        #[cfg(feature = "fixture")]
         let stream = {
-            let delay = match owner.verified_account() {
-                Some(account) => {
-                    wakeups
-                        .next(&mut profile, root, account)
-                        .unwrap_or_else(|error| {
-                            eprintln!("Cannot schedule uploads: {}", error.kind());
-                            Some(std::time::Duration::from_secs(30))
-                        })
-                }
-                None => None,
-            };
+            let delay = owner
+                .next_upload(&mut profile, root, &runtime, &mut wakeups)
+                .unwrap_or_else(|error| {
+                    eprintln!("Cannot schedule uploads: {}", error.kind());
+                    Some(std::time::Duration::from_secs(30))
+                });
             let accepted = if let Some(delay) = delay {
+                #[cfg(feature = "fixture")]
                 sync_testkit::save_barrier(root, "UploadTimer")?;
                 let delay = delay.min(std::time::Duration::from_secs(60));
                 let Ok(result) = runtime

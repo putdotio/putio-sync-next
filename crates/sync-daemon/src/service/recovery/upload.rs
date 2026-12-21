@@ -1,7 +1,7 @@
 use putio_sdk::{AccessToken, Request, Response, Transport, Upload, UploadState};
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 use std::{fs, io};
 use sync_core::profile::{Outcome, Profile};
 use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
@@ -144,50 +144,16 @@ pub(super) fn resume(
     Ok(())
 }
 
-#[derive(Default)]
-pub(in crate::service) struct Wakeups {
-    blocked: std::collections::HashMap<String, (SystemTime, Instant)>,
-}
-
-impl Wakeups {
-    pub(in crate::service) fn next(
-        &mut self,
-        profile: &mut Profile,
-        root: &Path,
-        account: u64,
-    ) -> io::Result<Option<Duration>> {
-        let waiting = profile.upload_wakeups(account)?;
-        let now = Instant::now();
-        self.blocked.retain(|_, (_, until)| *until > now);
-        let mut delay = None;
-        for (id, after) in waiting {
-            let wait = if let Some((previous, until)) = self.blocked.get(&id)
-                && *previous == after
-            {
-                until.saturating_duration_since(now)
-            } else {
-                after
-                    .duration_since(sync_testkit::clock(root)?)
-                    .unwrap_or_default()
-            };
-            if !wait.is_zero() {
-                delay = Some(wait.min(delay.unwrap_or(wait)));
-                continue;
-            }
-            let op = profile.operation(account, &id)?;
-            let Outcome::Ambiguous(file) = op.outcome else {
-                return Err(io::ErrorKind::InvalidData.into());
-            };
-            if enabled(root, op.mapping.id)? {
-                match resume(profile, root, &id, file.content.size, Trigger::Deadline) {
-                    Ok(()) => return Ok(Some(Duration::ZERO)),
-                    Err(error) => eprintln!("Upload retry paused: {}", error.kind()),
-                }
-            }
-            self.blocked
-                .insert(id, (after, Instant::now() + Duration::from_secs(30)));
-            return Ok(Some(Duration::ZERO));
-        }
-        Ok(delay)
+pub(in crate::service) fn dispatch(
+    profile: &mut Profile,
+    root: &Path,
+    op: sync_core::profile::Operation,
+) -> io::Result<()> {
+    let Outcome::Ambiguous(file) = op.outcome else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if !enabled(root, op.mapping.id)? || op.upload_cleanup_pending() {
+        return Err(io::ErrorKind::Unsupported.into());
     }
+    resume(profile, root, &op.id, file.content.size, Trigger::Deadline)
 }

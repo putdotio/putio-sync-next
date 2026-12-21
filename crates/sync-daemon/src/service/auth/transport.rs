@@ -15,6 +15,7 @@ const UPLOADS: &str = "https://upload.put.io/files/";
 
 #[derive(Clone)]
 pub(super) struct Https {
+    isolated: bool,
     client: Client,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
@@ -50,6 +51,10 @@ fn destination(method: &str, target: &str) -> io::Result<(Method, Url)> {
 }
 
 impl Https {
+    pub(super) fn uploads_allowed(&self) -> bool {
+        self.isolated
+    }
+
     pub(super) fn new() -> io::Result<Self> {
         Self::build(Client::builder())
     }
@@ -65,6 +70,7 @@ impl Https {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map(|client| Self {
+                isolated: false,
                 client,
                 retry: Arc::default(),
                 deadlines: Arc::default(),
@@ -123,14 +129,16 @@ impl Https {
     #[cfg(test)]
     pub(super) fn loopback(addr: std::net::SocketAddr, der: &[u8]) -> Self {
         assert!(addr.ip().is_loopback());
-        Self::build(
+        let mut transport = Self::build(
             Client::builder()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
                 .resolve("api.put.io", addr)
                 .resolve("upload.put.io", addr),
         )
-        .expect("loopback adapter")
+        .expect("loopback adapter");
+        transport.isolated = true;
+        transport
     }
 }
 
@@ -141,6 +149,9 @@ impl Transport for Https {
     }
 
     async fn send(&mut self, request: Request) -> io::Result<Response> {
+        if request.url.starts_with(UPLOADS) && !self.uploads_allowed() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.ready(None)?;
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);

@@ -1,6 +1,7 @@
 mod catalog;
 mod dispatch;
 mod transport;
+mod upload;
 mod vault;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use transport::Https;
+pub(super) use upload::Wakeups;
 use vault::{Failure, OsVault, Vault};
 
 const SYNC_DESKTOP: u64 = 4865;

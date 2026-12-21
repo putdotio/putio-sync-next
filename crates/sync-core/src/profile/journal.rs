@@ -515,9 +515,11 @@ impl Journal {
         Ok(true)
     }
 
-    pub(super) fn waiting_uploads(&self, account: u64) -> io::Result<Vec<(String, SystemTime)>> {
-        use super::operation::upload::Schedule;
-
+    pub(super) fn waiting_uploads(
+        &self,
+        account: u64,
+        api: Option<SystemTime>,
+    ) -> io::Result<Vec<(String, SystemTime)>> {
         let db = self.db.lock()?;
         let mut query = db.prepare(
             "SELECT id,data,scope FROM operations WHERE account=?1 AND ambiguous=1 ORDER BY updated",
@@ -532,7 +534,7 @@ impl Journal {
             if op.directory.account != account {
                 return Err(invalid());
             }
-            if let Some(Schedule::Waiting { after, .. }) = op.upload_schedule() {
+            if let Some(after) = op.upload_deadline(api) {
                 waiting.push((id, after));
             }
         }

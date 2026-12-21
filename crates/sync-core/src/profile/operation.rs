@@ -413,6 +413,9 @@ impl Operation {
 
     fn upload_target(&self, source: &Source, poll: &Poll) -> Option<u64> {
         use upload::{Completion, Phase};
+        if self.upload_cleanup_pending() {
+            return None;
+        }
         let original = self.mapping.id;
         let target = match self.upload.as_ref().map(upload::Progress::phase) {
             None | Some(Phase::ReceiptUnknown) => original,
@@ -792,6 +795,12 @@ impl Profile {
         id: &str,
     ) -> io::Result<(Operation, Option<&'static str>)> {
         let op = self.operation(account, id)?;
+        if op.upload_cleanup_pending() {
+            return Ok((
+                op,
+                Some("Upload receipt saved. Unlock secure storage to finish session cleanup."),
+            ));
+        }
         if let Some(schedule) = op.upload_schedule() {
             let warning = match schedule {
                 upload::Schedule::Cancelled { .. } => Some(
