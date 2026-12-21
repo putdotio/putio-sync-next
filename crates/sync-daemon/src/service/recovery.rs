@@ -183,7 +183,7 @@ impl DownloadWakeups {
             *self = Self::Idle;
             return Ok(None);
         }
-        let pending = profile.interrupted_streams(account)?;
+        let mut pending = profile.interrupted_streams(account)?;
         if pending.is_empty() {
             *self = Self::Idle;
             return Ok(None);
@@ -196,15 +196,27 @@ impl DownloadWakeups {
                     eprintln!("Cannot resume fixture download: {}", error.kind());
                 }
             }
-            if profile.interrupted_streams(account)?.is_empty() {
+            pending = profile.interrupted_streams(account)?;
+            if pending.is_empty() {
                 return Ok(None);
             }
         }
         let limits = profile.deadlines();
-        let next = limits
-            .api()?
-            .filter(|at| *at > now)
-            .or(limits.media()?.filter(|at| *at > now));
+        let api = limits.api()?.filter(|at| *at > now);
+        let media = limits.media()?.filter(|at| *at > now);
+        let mut next = None;
+        for request in pending {
+            let retry = match profile.operation(account, &request)?.retry {
+                None => None,
+                Some(retry) => match retry.automatic_after() {
+                    Some(at) => Some(at).filter(|at| *at > now),
+                    None => continue,
+                },
+            };
+            if let Some(at) = api.max(retry).or(media) {
+                next = Some(next.map_or(at, |other: SystemTime| other.min(at)));
+            }
+        }
         *self = next.map_or(Self::Idle, Self::Waiting);
         let Some(at) = next else {
             return Ok(None);
@@ -227,15 +239,22 @@ fn resume_stream(
     if limits.api()?.is_some_and(|after| now < after) {
         return Ok(());
     }
-    let expected = range_bytes(root)?;
-    let read = || range_source(root, &expected);
+    let expected = std::cell::OnceCell::new();
+    let files = || -> io::Result<_> {
+        if let Some(bytes) = expected.get() {
+            return Ok(bytes);
+        }
+        let bytes = range_bytes(root)?;
+        Ok(expected.get_or_init(|| bytes))
+    };
+    let read = || range_source(root, files()?);
     let observe = |phase| barrier(root, phase);
     profile.stage_with(
         account,
         request,
         now,
         read,
-        |op, offset, stage| range_download(root, &limits, op.mapping.id, &expected, offset, stage),
+        |op, offset, stage| range_download(root, &limits, op.mapping.id, files()?, offset, stage),
         observe,
     )?;
     profile.advance(account, request, Goal::Verify, now, read, observe)?;

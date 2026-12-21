@@ -80,6 +80,10 @@ enum ReadFailure {
 impl Retry {
     const LIMIT: u8 = 3;
 
+    pub fn automatic_after(&self) -> Option<SystemTime> {
+        (self.attempts < Self::LIMIT).then_some(self.after)
+    }
+
     fn next(previous: Option<Self>, now: SystemTime, error: io::Error) -> io::Result<Self> {
         use io::ErrorKind;
         let reason = match error.kind() {
