@@ -7,6 +7,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 use sync_core::profile::Profile;
@@ -67,6 +68,7 @@ enum Reply {
     Headers(&'static str),
     Offset,
     Lost,
+    LostAfterPrefix { sent: Range<usize>, accepted: usize },
     Stall(mpsc::Sender<()>),
 }
 
@@ -136,13 +138,16 @@ fn receive(stream: &mut impl BufRead, method: &str, reply: &Reply, stored: &mut 
         stream.read_exact(&mut body).unwrap();
         assert_eq!(body, &DATA[start..start + length]);
         let accepted = match reply {
-            Reply::Headers(raw) => raw.starts_with("204 "),
-            Reply::Lost | Reply::Stall(_) => true,
+            Reply::Headers(raw) if !raw.starts_with("204 ") => 0,
+            Reply::Headers(_) | Reply::Lost | Reply::Stall(_) => length,
+            Reply::LostAfterPrefix { sent, accepted } => {
+                assert_eq!(start..start + length, *sent);
+                assert!((1..length).contains(accepted));
+                *accepted
+            }
             Reply::Offset => panic!("expected HEAD"),
         };
-        if accepted {
-            stored.extend_from_slice(&body);
-        }
+        stored.extend_from_slice(&body[..accepted]);
     } else {
         assert_eq!(length, 0);
         assert!(!headers.contains_key("upload-offset"));
@@ -199,7 +204,7 @@ fn exercise<const N: usize>(
                         "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: {}",
                         stored.len()
                     ),
-                    Reply::Lost => continue,
+                    Reply::Lost | Reply::LostAfterPrefix { .. } => continue,
                     Reply::Stall(notify) => {
                         notify.send(()).unwrap();
                         let closed = stream.read(&mut [0]).map_err(|e| e.kind());

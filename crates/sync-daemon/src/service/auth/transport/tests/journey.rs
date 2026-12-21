@@ -134,14 +134,15 @@ fn timed_attempts(root: &Path, server: Endpoint) -> impl Fn(u64, u64) -> io::Res
                 let reply = runtime
                     .block_on(client(transport).append(session, offset, bytes))
                     .map_err(io::Error::other)?;
-                let Append::File(id, crc) = reply else {
-                    panic!("expected a file receipt");
+                let (offset, receipt) = match reply {
+                    Append::Continue(offset) => (offset, None),
+                    Append::File(id, crc) => {
+                        assert_eq!(crc, Some(0xcbf43926));
+                        (session.length(), Some(Completion::File(id.get())))
+                    }
+                    Append::Transfer(_) => panic!("expected a file receipt"),
                 };
-                assert_eq!(crc, Some(0xcbf43926));
-                Ok(Acknowledgment {
-                    offset: session.length(),
-                    receipt: Some(Completion::File(id.get())),
-                })
+                Ok(Acknowledgment { offset, receipt })
             },
         )
     }
@@ -295,13 +296,72 @@ fn check_pending(root: &Path, phase: Phase, bounds: (u64, u64)) -> io::Result<()
 }
 
 #[test]
-fn missing_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
+fn partial_patches_resume_with_smaller_then_larger_chunks_after_reopen() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, _) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [
+            ("POST", Reply::Headers(CREATED)),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::LostAfterPrefix {
+                    sent: 0..6,
+                    accepted: 3,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::LostAfterPrefix {
+                    sent: 3..5,
+                    accepted: 1,
+                },
+            ),
+            ("HEAD", Reply::Offset),
+            (
+                "PATCH",
+                Reply::Headers("204 No Content\r\nUpload-Offset: 8"),
+            ),
+            ("HEAD", Reply::Offset),
+            ("PATCH", Reply::Headers(FINISHED)),
+        ],
+        |root, server| {
+            let attempt = attempts(root, server);
+            failure(attempt(6), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (0, 6))?;
+            failure(attempt(2), ErrorKind::Transport);
+            check_pending(root, Phase::Bound, (3, 5))?;
+            assert_eq!(attempt(4)?, Phase::Bound);
+            check_pending(root, Phase::Bound, (8, 8))?;
+            let confirmed = Phase::Confirmed(Completion::File(42));
+            assert_eq!(attempt(7)?, confirmed);
+            check_pending(root, confirmed, (9, 9))
+        },
+    );
+    assert_eq!(stored, DATA);
+    Ok(())
+}
+
+#[test]
+fn missing_out_of_bounds_and_full_heads_stop_resume_without_a_receipt() -> io::Result<()> {
     let full = "200 OK\r\nUpload-Length: 9\r\nUpload-Offset: 9";
     for (end, probe, phase) in [
         (6, Reply::Headers("404 Missing"), Phase::Review),
         (6, Reply::Headers("410 Gone"), Phase::Review),
         (9, Reply::Headers("404 Missing"), Phase::Review),
         (9, Reply::Headers("410 Gone"), Phase::Review),
+        (
+            6,
+            Reply::Headers("200 OK\r\nUpload-Length: 9\r\nUpload-Offset: 3"),
+            Phase::Review,
+        ),
+        (
+            6,
+            Reply::Headers("200 OK\r\nUpload-Length: 9\r\nUpload-Offset: 7"),
+            Phase::Review,
+        ),
         (6, Reply::Headers(full), Phase::Review),
         (9, Reply::Offset, Phase::ReceiptUnknown),
     ] {
