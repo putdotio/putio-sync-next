@@ -171,6 +171,7 @@ impl Profile {
                     let Change::Rename { from, .. } = &op.change else {
                         return Err(stale());
                     };
+                    before(Boundary::BeforeRestore)?;
                     move_exclusive(&dir, target, &dir, from)?;
                     observe(Boundary::Restored)?;
                 }

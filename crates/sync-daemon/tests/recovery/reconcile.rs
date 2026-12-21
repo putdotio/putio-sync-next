@@ -478,6 +478,48 @@ fn only_an_existing_claim_can_reconcile_unrelated_drift() -> io::Result<()> {
 }
 
 #[test]
+fn reverse_rename_keeps_an_edit_at_the_new_name_until_repaired() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.commit(FIRST, 2)?;
+    case.files(&[(2, "other", b"old")])?;
+    case.verify(SECOND, 2)?;
+    case.crash(owner, "Installed", commit(SECOND))?;
+    let owner = case.start()?;
+    let target = case.local.join("other");
+    let previous = case.local.join(MOVIE);
+    let inode = target.metadata()?.ino();
+    let undo = || op(SECOND, Step::Rollback);
+    case.hold("BeforeRestore")?;
+    let result = thread::scope(|scope| -> io::Result<_> {
+        let reply = scope.spawn(|| case.status(undo()));
+        case.paused("BeforeRestore")?;
+        fs::write(&target, b"new")?;
+        case.release()?;
+        Ok(reply.join().unwrap())
+    })?;
+    assert!(!previous.try_exists()?, "moved an edited file back");
+    assert!(result.is_err());
+    drop(owner);
+    let _owner = case.start()?;
+    assert_eq!(
+        case.status(op(SECOND, Step::Inspect))?,
+        Outcome::RollingBack
+    );
+    assert!(case.call(undo()).is_err());
+    assert!(!previous.try_exists()?);
+    let saved = case.root.join("saved-edit");
+    fs::copy(&target, &saved)?;
+    fs::write(&target, b"old")?;
+    assert_eq!(case.status(undo())?, Outcome::RolledBack);
+    assert_eq!(previous.metadata()?.ino(), inode);
+    assert_eq!(fs::read(previous)?, b"old");
+    assert_eq!(fs::read(saved)?, b"new");
+    assert!(!target.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn installed_create_and_rename_can_be_undone_without_removing_edits() -> io::Result<()> {
     for rename in [false, true] {
         let case = Case::new()?;
