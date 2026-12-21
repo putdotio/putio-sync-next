@@ -1,19 +1,18 @@
 ---
 name: verify-native-vault
-description: Verify native credential isolation and logout with a hosted journey and model when profile keys, OsVault, Auth logout, or Keychain and Secret Service fixtures change.
+description: Verify session restore, lock handling and logout when profile keys, OsVault, Auth or native Keychain and Secret Service fixtures change.
 ---
 
-# Verify native vault logout
+# Verify native session restore and logout
 
-After a successful logout, the selected profile's saved credential must be gone.
-Leaving it behind can sign the user back in. Deleting the wrong entry signs out another profile.
+Restore only the saved identity. A locked store must keep the profile signed out.
+After successful logout, only the selected profile loses its saved credential.
 
-synced-at: `6bc394959fd6dc7766eb22cc8436618e0211c316`
+synced-at: `a5a36684a22289fff81ad519c2271f42e9b27c41`
 
-[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50664205975):
-both platforms caught skipped logout, preserved the second profile and confirmed cleanup.
-Linux reloaded both entries after restarting GNOME Keyring.
-macOS denied a locked read without UI and returned [Unavailable](https://github.com/putdotio/putio-sync-next/issues/14#issuecomment-7892277915).
+[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50718342036):
+both platforms refused locked restore, restored both profiles after unlock and caught changed token identity and skipped logout.
+Linux restarted GNOME Keyring. macOS distinguished an unlocked item denial from a locked Keychain.
 
 ## Run
 
@@ -45,7 +44,7 @@ Exit 13 indicates a liveness violation. Any unexpected exit or property fails ve
 
 ## Hosted macOS and Linux
 
-Use the [logout journey](features/logout.md) on a clean, reviewed main revision.
+Use the [restore and logout journey](features/logout.md) on a clean, reviewed main revision.
 Confirm `git merge-base --is-ancestor HEAD origin/main`. Record `git rev-parse HEAD`.
 Launch the [workflow](../../../.github/workflows/native-vault.yml) from the checkout root:
 
@@ -63,13 +62,14 @@ Never set hosted flags locally or use an existing credential store.
 
 [Vault.tla](model/Vault.tla) starts with two saved credentials and one logout target.
 `Reset` and `Remove` follow [Auth::logout](../../../crates/sync-daemon/src/service/auth/mod.rs).
-`Reply` represents success returned to the caller. `Restart` starts a fresh client and can interrupt delivery.
+`Reply` represents success returned to the caller. `Restart` drops volatile state and permits a retry for the same target.
 [OsVault::remove](../../../crates/sync-daemon/src/service/auth/vault.rs) treats a missing entry as success.
-The model assumes distinct canonical paths, atomic removal and no simultaneous login.
+The logout model assumes distinct canonical paths, atomic removal and no concurrent credential writes.
+It checks entry presence and session reset. It provides no guarantee of eventual success.
 `ChangeLock` models denied removal. A failed logout can leave the credential saved.
-The [native fixture](../../../crates/sync-daemon/src/service/auth/vault/native.rs) checks persistence and repeated removal.
-The locked read exercises access denial. Locked removal and process death mid-logout are model-only cases.
-No daemon session restoration, remote revocation, installed app or Windows store is covered.
+The [native fixture](../../../crates/sync-daemon/src/service/auth/vault/native.rs) checks saved identities and restore through loopback TLS.
+Locked removal and process death mid-logout are model-only cases.
+This check excludes daemon dispatch, IPC, live revocation, installed apps and the Windows store.
 Deployed authentication needs an approved disposable identity, profile and deployed build.
 
 ## On red
