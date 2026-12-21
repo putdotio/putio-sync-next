@@ -9,6 +9,64 @@ fn schedule(root: &Path) -> io::Result<Option<Schedule>> {
 }
 
 #[test]
+fn failed_binding_after_private_save_keeps_the_original_claim() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (root, local) = seed(scratch.path())?;
+    let stored = journey(
+        &root,
+        [("POST", Reply::Headers(CREATED))],
+        |root, server| {
+            let source = listing(2, b"old")?;
+            let slot = Location::mock(root, 7, REQUEST, server.length);
+            let mut auth = authenticated(server.transport());
+            let mut profile = Profile::open(root)?;
+            let db = rusqlite::Connection::open(root.join("runtime.sqlite"))
+                .map_err(io::Error::other)?;
+            db.execute_batch(
+                "CREATE TRIGGER interrupt BEFORE UPDATE ON operations
+             WHEN json_extract(CAST(NEW.data AS TEXT), '$.upload') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'binding interruption'); END;",
+            )
+            .map_err(io::Error::other)?;
+            let error = begin(&mut profile, &source, &mut auth, &slot).unwrap_err();
+            assert!(
+                error.to_string().contains("binding interruption"),
+                "{error}"
+            );
+            assert!(slot.load().unwrap().location() == LOCATION);
+            db.execute_batch("DROP TRIGGER interrupt")
+                .map_err(io::Error::other)?;
+            drop(db);
+            let cursor = profile.runtime()?;
+            drop(profile);
+            for _ in 0..2 {
+                let mut profile = Profile::open(root)?;
+                let mut auth = authenticated(server.transport());
+                let (operation, warning) = profile.inspect_operation(7, REQUEST)?;
+                assert!(matches!(operation.outcome, Outcome::Ambiguous(_)));
+                assert!(serde_json::to_value(operation)?["upload"].is_null());
+                assert!(warning.unwrap().contains("Do not resubmit"));
+                assert!(profile.upload_wakeups(7)?.is_empty());
+                assert_eq!(
+                    begin(&mut profile, &source, &mut auth, &slot)?,
+                    RemoteDecision::Inspect
+                );
+                let blocked = profile
+                    .remote_update(&source, 2, "files", 2, OTHER)
+                    .unwrap_err();
+                assert!(blocked.to_string().contains(REQUEST));
+                assert_eq!(profile.runtime()?, cursor);
+                assert!(slot.load().unwrap().location() == LOCATION);
+            }
+            Ok(())
+        },
+    );
+    assert!(stored.is_empty());
+    assert_eq!(fs::read(local.join(NAME))?, DATA);
+    check_private(&root)
+}
+
+#[test]
 fn interrupted_intent_and_acknowledgment_require_new_probes() -> io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (root, _) = seed(scratch.path())?;

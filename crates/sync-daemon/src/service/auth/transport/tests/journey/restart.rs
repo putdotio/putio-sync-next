@@ -42,6 +42,44 @@ pub(in crate::service::auth) fn interrupt(
             ),
         ],
         move |root, server| {
+            let runtime = Handle::current();
+            let mut profile = Profile::open(root)?;
+            let transport = server.transport();
+            transport.attach(profile.deadlines())?;
+            transport.set_time(100);
+            let mut owner = crate::service::auth::Owner::new(authenticated(transport));
+            let command = owner.prepare_with(
+                &mut profile,
+                prepare_upload(),
+                &runtime,
+                |_, _, _, _| -> io::Result<Location> {
+                    panic!("unverified listing opened storage")
+                },
+            )?;
+            assert!(
+                runtime
+                    .block_on(owner.dispatch(&mut profile, root, command))
+                    .is_err()
+            );
+            assert!(profile.operation(7, REQUEST).is_err());
+            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            let command = owner.prepare_with(
+                &mut profile,
+                prepare_upload(),
+                &runtime,
+                |path, account, request, length| {
+                    assert_eq!((path, account, request, length), (root, 7, REQUEST, 9));
+                    Ok(&location)
+                },
+            )?;
+            assert!(matches!(command, sync_client::Command::Snapshot));
+            let snapshot = runtime.block_on(owner.dispatch(&mut profile, root, command))?;
+            assert_eq!(snapshot.account, Some(7));
+            assert_eq!(snapshot.cursor, profile.runtime()?.0);
+            assert!(location.load().unwrap().location() == LOCATION);
+            drop(owner);
+            drop(profile);
+            check_pending(root, Phase::Bound, (0, 0))?;
             let attempt = attempts_with_slot(root, server, location);
             assert_eq!(attempt(2, 100)?, Phase::Bound);
             failure(attempt(4, 100), ErrorKind::Transport);

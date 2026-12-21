@@ -85,17 +85,26 @@ impl Owner {
         command: Command,
         runtime: &tokio::runtime::Runtime,
     ) -> io::Result<Command> {
+        self.prepare_with(
+            profile,
+            command,
+            runtime.handle(),
+            super::upload::open_location,
+        )
+    }
+
+    pub(super) fn prepare_with<L: std::borrow::Borrow<super::vault::upload::Location>>(
+        &mut self,
+        profile: &mut Profile,
+        command: Command,
+        runtime: &tokio::runtime::Handle,
+        open: impl FnOnce(&Path, u64, &str, u64) -> io::Result<L>,
+    ) -> io::Result<Command> {
         if let Command::PrepareLocal { .. } = &command
             && let (Some(auth), Some(catalog)) = (&mut self.auth, self.listing.catalog())
             && auth.transport.uploads_allowed()
         {
-            auth.begin_upload(
-                profile,
-                catalog,
-                &command,
-                runtime.handle(),
-                super::upload::open_location,
-            )?;
+            auth.begin_upload(profile, catalog, &command, runtime, open)?;
             return Ok(Command::Snapshot);
         }
         Ok(command)
@@ -255,7 +264,11 @@ impl Owner {
         self.install(profile, result)
     }
 
-    fn install(&mut self, profile: &mut Profile, result: io::Result<Catalog>) -> io::Result<()> {
+    pub(super) fn install(
+        &mut self,
+        profile: &mut Profile,
+        result: io::Result<Catalog>,
+    ) -> io::Result<()> {
         match result {
             Ok(catalog) => {
                 self.listing = Listing::Verified(catalog);
