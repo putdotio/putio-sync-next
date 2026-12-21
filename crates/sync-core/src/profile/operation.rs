@@ -792,6 +792,21 @@ impl Profile {
         id: &str,
     ) -> io::Result<(Operation, Option<&'static str>)> {
         let op = self.operation(account, id)?;
+        if let Some(schedule) = op.upload_schedule() {
+            let warning = match schedule {
+                upload::Schedule::Cancelled => Some(
+                    "Upload retries cancelled. The remote outcome is unknown. Do not resubmit.",
+                ),
+                upload::Schedule::Exhausted => Some(
+                    "Upload retry limit reached. Check the remote file before taking further action.",
+                ),
+                upload::Schedule::Inspect => Some(
+                    "Upload retries stopped. Inspect the session and source before continuing.",
+                ),
+                _ => None,
+            };
+            return Ok((op, warning));
+        }
         if matches!(op.outcome, Outcome::Ambiguous(_))
             && op
                 .upload
@@ -848,6 +863,13 @@ impl Profile {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         let mut op = self.operation(account, id)?;
+        if let Some(progress) = op.upload.as_mut()
+            && progress.phase() == upload::Phase::Bound
+        {
+            progress.cancel_retries();
+            self.journal.save(&op, observe)?;
+            return Ok(op);
+        }
         op.retry = None;
         match op.outcome {
             Outcome::Ambiguous(_) | Outcome::RollingBack(_) => {

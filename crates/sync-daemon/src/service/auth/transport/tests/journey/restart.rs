@@ -61,7 +61,11 @@ pub(in crate::service::auth) fn resume(base: &Path, location: Location) -> io::R
             tokio::task::spawn_blocking(move || {
                 let attempt = attempts_with_slot(&profile, server, location);
                 assert_eq!(
-                    attempt(9, 100).unwrap(),
+                    attempt(9, 100).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(
+                    attempt(9, 102).unwrap(),
                     Phase::Confirmed(Completion::File(42))
                 );
             })

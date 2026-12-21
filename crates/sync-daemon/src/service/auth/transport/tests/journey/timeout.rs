@@ -129,7 +129,11 @@ fn resume_owner() -> io::Result<()> {
         .block_on(async move {
             tokio::task::spawn_blocking(move || {
                 let attempt = attempts_with_slot(&root, server, slot);
-                assert_eq!(attempt(9, 100)?, Phase::Confirmed(Completion::File(42)));
+                assert_eq!(
+                    attempt(9, 110).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(attempt(9, 112)?, Phase::Confirmed(Completion::File(42)));
                 Ok(())
             })
             .await

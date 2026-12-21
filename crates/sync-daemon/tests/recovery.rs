@@ -1132,7 +1132,12 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
             Ok(_) => panic!("expected lost reply"),
         }
     };
-    let attempt = || open()?.resume_upload(&source, SECOND, &session(), 2, head, send);
+    let attempt = || {
+        open()?
+            .upload_worker(std::time::SystemTime::now)
+            .after_inspection()
+            .step(&source, SECOND, &session(), 2, head, send)
+    };
     assert_eq!(
         attempt().unwrap_err().to_string(),
         "Incomplete fixture response."
@@ -1163,7 +1168,9 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     };
     assert!(
         open()?
-            .resume_upload(&source, SECOND, &session(), 2, edit_after_probe, send)
+            .upload_worker(std::time::SystemTime::now)
+            .after_inspection()
+            .step(&source, SECOND, &session(), 2, edit_after_probe, send)
             .is_err()
     );
     assert_eq!(fs::read(&local)?, b"New");

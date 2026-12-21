@@ -2,6 +2,10 @@ use super::{Digest, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, i
 use putio_sdk::{ApiCode, ErrorKind, Upload};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::time::SystemTime;
+
+mod retry;
+pub use retry::{Schedule, Worker};
 
 pub const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 
@@ -27,6 +31,8 @@ struct Record {
     lower: u64,
     upper: u64,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Schedule::ready")]
+    schedule: Schedule,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +120,7 @@ impl TryFrom<Record> for Progress {
             || record.upper > size
             || record.upper - record.lower > MAX_CHUNK
             || !valid_phase
+            || !record.schedule.valid(record.phase)
         {
             return Err(invalid());
         }
@@ -130,6 +137,7 @@ impl Progress {
             lower: 0,
             upper: 0,
             phase: Phase::Bound,
+            schedule: Schedule::Ready,
         }
         .try_into()
     }
@@ -152,7 +160,8 @@ impl Progress {
                 "Sync stopped. Start explicitly to continue.",
             ));
         }
-        if self.phase() != Phase::Bound
+        if !self.0.schedule.ready()
+            || self.phase() != Phase::Bound
             || self.source() != current.source
             || self.0.location_sha256 != current.location()?
         {
@@ -164,7 +173,7 @@ impl Progress {
     /// Use a fresh length-checked HEAD for this session. Persist under the profile
     /// owner's exclusive claim. Reload the journal after any uncertain write.
     pub fn resume(
-        mut self,
+        self,
         current: Current,
         chunk: u64,
         head: impl FnOnce() -> io::Result<u64>,
@@ -174,7 +183,16 @@ impl Progress {
         if !(1..=MAX_CHUNK).contains(&chunk) {
             return Err(invalid());
         }
-        if let Some(offset) = session_reply(head())?
+        self.probed(chunk, session_reply(head())?, persist)
+    }
+
+    fn probed(
+        mut self,
+        chunk: u64,
+        offset: Option<u64>,
+        persist: impl FnOnce(Progress) -> io::Result<()>,
+    ) -> io::Result<Option<Patch>> {
+        if let Some(offset) = offset
             && (self.0.lower..=self.0.upper).contains(&offset)
         {
             let size = self.source().content.size;
@@ -261,47 +279,8 @@ impl Profile {
         head: impl FnOnce(&Upload) -> io::Result<u64>,
         send: impl FnOnce(&Upload, u64, Vec<u8>) -> io::Result<Acknowledgment>,
     ) -> io::Result<Phase> {
-        let mut op = self.operation(source.catalog.account(), request)?;
-        let Outcome::Ambiguous(file) = op.outcome else {
-            return Err(invalid());
-        };
-        let progress = op.upload.take().ok_or_else(invalid)?;
-        if session.length() != file.content.size {
-            return Err(invalid());
-        }
-        let current = |receipt| -> io::Result<Current> {
-            if self
-                .deadlines()
-                .api()?
-                .is_some_and(|at| at > std::time::SystemTime::now())
-            {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            Ok(Current::new(
-                receipt,
-                Some(session.location()),
-                self.runtime()?.1,
-            ))
-        };
-        let observed = self.capture_upload(source, request, 0, &mut [])?;
-        let patch = progress.resume(
-            current(observed)?,
-            chunk,
-            || head(session),
-            |intent| {
-                op.upload = Some(intent);
-                self.journal.save(&op, |_| Ok(()))
-            },
-        )?;
-        if let Some(patch) = patch {
-            let (offset, end) = patch.intent.bounds();
-            let mut bytes = vec![0; usize::try_from(end - offset).map_err(|_| invalid())?];
-            let observed = self.capture_upload(source, request, offset, &mut bytes)?;
-            let progress = patch.send(current(observed)?, |_| send(session, offset, bytes))?;
-            op.upload = Some(progress);
-            self.journal.save(&op, |_| Ok(()))?;
-        }
-        Ok(op.upload.as_ref().ok_or_else(invalid)?.phase())
+        self.upload_worker(SystemTime::now)
+            .step(source, request, session, chunk, head, send)
     }
 }
 

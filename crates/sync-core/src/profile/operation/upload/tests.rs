@@ -348,6 +348,24 @@ fn decoding_rejects_corrupt_intervals_and_invalid_receipts() -> io::Result<()> {
     assert!(!format!("{progress:?}").contains(LOCATION));
     assert!(!String::from_utf8_lossy(&journal.0).contains(LOCATION));
     let record = serde_json::to_value(progress)?;
+    assert!(record.get("schedule").is_none());
+    for failures in [0, 4, 255] {
+        let mut bad = record.clone();
+        bad["schedule"] =
+            json!({"Waiting": {"failures": failures, "after": SystemTime::UNIX_EPOCH}});
+        assert!(serde_json::from_value::<Progress>(bad).is_err());
+    }
+    for schedule in [Schedule::Cancelled, Schedule::Exhausted, Schedule::Inspect] {
+        let mut saved = record.clone();
+        saved["schedule"] = json!(schedule);
+        let held: Progress = serde_json::from_value(saved.clone())?;
+        assert!(
+            held.resume(current(), 2, || panic!("unexpected HEAD"), |_| panic!())
+                .is_err()
+        );
+        saved["phase"] = json!("Review");
+        assert!(serde_json::from_value::<Progress>(saved).is_err());
+    }
     for (lower, upper, size, phase) in [
         (2, 1, 4, json!("Bound")),
         (0, 5, 4, json!("Bound")),
