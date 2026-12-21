@@ -827,7 +827,7 @@ impl Profile {
                     "Sync could not verify the upload session. Check the remote file before taking further action. Do not resubmit the upload.",
                 ),
                 Phase::ReceiptUnknown => Some(
-                    "Sync could not confirm the upload. Check the original file in your put.io account. Do not resubmit the upload.",
+                    "Sync could not confirm the upload. Check the original file and the destination folder. Do not resubmit the upload.",
                 ),
                 Phase::Confirmed(Completion::Transfer(_)) => Some(
                     "Sync received a transfer ID instead of a file ID. Check Transfers and the destination folder. Do not resubmit the upload.",
