@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 /// Remote metadata used for identity and change detection.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct File {
     /// Stable remote identity.
     pub id: FileId,

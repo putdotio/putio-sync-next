@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub mod pipe;
 pub mod wire;
 #[cfg(unix)]
-pub use unix::{Responder, SOCKET, call, check_profile, request, respond};
+pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
@@ -260,6 +260,7 @@ mod unix {
     struct TimedStream<'a> {
         stream: &'a UnixStream,
         deadline: Instant,
+        idle: Option<Duration>,
     }
 
     impl Read for TimedStream<'_> {
@@ -270,7 +271,11 @@ mod unix {
             if left.is_zero() || poll(&mut fds, remaining)? == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            self.stream.read(buf)
+            let count = self.stream.read(buf)?;
+            if let Some(idle) = self.idle {
+                self.deadline = Instant::now() + idle;
+            }
+            Ok(count)
         }
     }
 
@@ -278,6 +283,7 @@ mod unix {
         wire::receive(TimedStream {
             stream,
             deadline: Instant::now() + timeout,
+            idle: None,
         })
     }
 
@@ -286,12 +292,23 @@ mod unix {
         let mut stream = UnixStream::connect(profile.join(SOCKET))?;
         check_peer(&stream)?;
         send(&mut stream, command)?;
-        receive::<Reply>(&stream, Duration::from_secs(60))?.map_err(io::Error::other)
+        let idle = Duration::from_secs(60);
+        wire::receive::<Reply>(TimedStream {
+            stream: &stream,
+            deadline: Instant::now() + idle,
+            idle: Some(idle),
+        })?
+        .map_err(io::Error::other)
     }
 
     pub struct Responder(UnixStream);
 
     impl Responder {
+        /// Tell the client that its command is still running.
+        pub fn beat(&mut self) -> io::Result<()> {
+            io::Write::write_all(&mut self.0, b" ")
+        }
+
         pub fn reply(mut self, reply: Reply) -> io::Result<()> {
             send(&mut self.0, reply)
         }
@@ -300,6 +317,13 @@ mod unix {
     pub fn request(stream: UnixStream) -> io::Result<(Command, Responder)> {
         check_peer(&stream)?;
         let command = receive(&stream, Duration::from_secs(1))?;
+        Ok((command, Responder(stream)))
+    }
+
+    /// Decode a request whose bytes were already read from `stream`.
+    pub fn received(stream: UnixStream, frame: &[u8]) -> io::Result<(Command, Responder)> {
+        check_peer(&stream)?;
+        let command = wire::receive(frame)?;
         Ok((command, Responder(stream)))
     }
 
@@ -318,6 +342,30 @@ mod unix {
             let (mut caller, server) = UnixStream::pair()?;
             caller.write_all(b"[1,\"Snapshot\"]\n")?;
             assert!(respond(server, |_| panic!("dispatched")).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn a_beat_extends_an_idle_wait_but_not_a_deadline() -> io::Result<()> {
+            for idle in [Some(Duration::from_millis(500)), None] {
+                let (caller, server) = UnixStream::pair()?;
+                let worker = std::thread::spawn(move || -> io::Result<()> {
+                    let mut response = Responder(server);
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        response.beat()?;
+                    }
+                    response.reply(Err("done".into()))
+                });
+                let reply = wire::receive::<Reply>(TimedStream {
+                    stream: &caller,
+                    deadline: Instant::now() + Duration::from_millis(500),
+                    idle,
+                });
+                assert_eq!(reply.is_ok(), idle.is_some());
+                drop(caller);
+                let _ = worker.join().expect("worker");
+            }
             Ok(())
         }
 

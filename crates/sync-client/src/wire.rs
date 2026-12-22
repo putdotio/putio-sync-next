@@ -4,7 +4,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
 pub const VERSION: u16 = 7;
-pub(super) const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
     let mut frame = serde_json::to_vec(&(VERSION, message))?;

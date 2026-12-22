@@ -77,6 +77,7 @@ impl Https {
             .retry(retry::never())
             .referer(false)
             .timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map(|client| Self {
@@ -170,6 +171,9 @@ impl Transport for Https {
         self.ready(None)?;
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
+        if !request.url.starts_with(UPLOADS) {
+            outgoing = outgoing.timeout(Duration::from_secs(60));
+        }
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
         }

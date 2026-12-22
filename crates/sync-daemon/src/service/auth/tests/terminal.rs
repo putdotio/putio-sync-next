@@ -376,7 +376,6 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
     );
     assert_eq!(pending.account, Some(7));
     assert!(pending.folders.is_none());
-    assert!(call(&path, Command::Folders).is_err());
     let failed = settled(&path)?;
     assert!(failed.folders.is_none() && failed.warning.is_some());
     assert_eq!(failed.account, Some(7));

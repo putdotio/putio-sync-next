@@ -1,8 +1,8 @@
 use super::{Auth, signed_out};
-use putio_sdk::{File, FileId};
+use putio_sdk::{ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
-use std::time::Duration;
+use tokio::task::JoinSet;
 
 pub(in super::super) enum Scope {
     Status,
@@ -11,7 +11,8 @@ pub(in super::super) enum Scope {
 }
 
 const MAX_PAGES: usize = 32;
-const MAX_DIRECTORIES: usize = 512;
+const MAX_DIRECTORIES: usize = 4096;
+const LANES: usize = 8;
 const MAX_ITEMS: usize = 32_768;
 
 fn incomplete() -> io::Error {
@@ -111,9 +112,7 @@ impl Auth {
             return Err(super::changed());
         }
         self.ready()?;
-        tokio::time::timeout(Duration::from_secs(30), self.scan(roots, scope))
-            .await
-            .map_err(|_| io::Error::other("Folder refresh timed out. Try again."))?
+        self.scan(roots, scope).await
     }
 
     async fn scan(&mut self, roots: &[FileId], scope: Scope) -> io::Result<Vec<File>> {
@@ -144,25 +143,63 @@ impl Auth {
             required.entry(parent.get()).or_default().insert(file.id);
         }
         let mut queue: VecDeque<_> = required.keys().copied().map(FileId::new).collect();
-        queue.extend(roots.iter().copied().filter(|id| expand.contains(id)));
+        let mut trees: Vec<_> = roots
+            .iter()
+            .copied()
+            .filter(|id| expand.contains(id))
+            .collect();
         if let Scope::Browse(parent) = scope {
-            queue.push_back(parent);
+            trees.push(parent);
         }
         let mut visited = HashSet::new();
-        while let Some(parent) = queue.pop_front() {
-            if !visited.insert(parent) {
-                continue;
+        let mut lanes = JoinSet::new();
+        let mut idle = Vec::new();
+        let mut narrow = HashMap::new();
+        let mut widened = Vec::new();
+        loop {
+            if queue.is_empty() && lanes.is_empty() {
+                queue.extend(std::mem::take(&mut trees));
             }
-            if visited.len() > MAX_DIRECTORIES {
-                return Err(too_large());
+            while lanes.len() < LANES
+                && let Some(parent) = queue.pop_front()
+            {
+                if !visited.insert(parent) {
+                    widened.extend(narrow.remove(&parent).map(|files| (parent, files)));
+                    continue;
+                }
+                if visited.len() > MAX_DIRECTORIES {
+                    return Err(too_large());
+                }
+                self.ready()?;
+                let mut client = idle.pop().unwrap_or_else(|| self.client.fork());
+                lanes.spawn(async move {
+                    let files = client.files(parent, MAX_PAGES).await;
+                    (client, parent, files)
+                });
             }
+            let (parent, files) = if let Some(kept) = widened.pop() {
+                kept
+            } else {
+                let Some(listed) = lanes.join_next().await else {
+                    break;
+                };
+                let (client, parent, files) = listed.map_err(io::Error::other)?;
+                idle.push(client);
+                match files {
+                    Ok(files) => (parent, files),
+                    Err(error) => {
+                        if error.kind == ErrorKind::Transport {
+                            self.ready()?;
+                        }
+                        return Err(self.failure(error));
+                    }
+                }
+            };
             let mut children = required.remove(&parent.get()).unwrap_or_default();
             let listing = expand.contains(&parent);
-            let files = self
-                .client
-                .files(parent, MAX_PAGES)
-                .await
-                .map_err(|e| self.failure(e))?;
+            if review && !listing {
+                narrow.insert(parent, files.clone());
+            }
             for file in files {
                 if listing && file.folder && review {
                     expand.insert(file.id);
@@ -176,6 +213,7 @@ impl Auth {
                 return Err(incomplete());
             }
         }
+        self.ready()?;
         self.verify().await?;
         Ok(tree.entries)
     }

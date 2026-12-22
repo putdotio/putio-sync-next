@@ -4,13 +4,21 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 use std::{env, fs};
+#[cfg(feature = "fixture")]
+use sync_client::request;
 #[cfg(test)]
 use sync_client::respond;
-use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request};
+use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, received, wire};
 use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
+
+const READERS: usize = 32;
+const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
 mod folders;
@@ -73,24 +81,6 @@ fn serve(
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(socket)?;
-    if let Some(account) = owner.account() {
-        let mut pending = handle(&mut profile, root, None, Command::Snapshot)?;
-        pending.account = Some(account);
-        pending.warning = Some("Verifying remote folders.".into());
-        listener.set_nonblocking(true)?;
-        let cancelled = runtime.block_on(verify_startup(
-            listener.try_clone()?,
-            pending,
-            owner.resume(&mut profile),
-        ))?;
-        listener.set_nonblocking(false)?;
-        if let Some((command, response)) = cancelled {
-            let result = runtime.block_on(owner.dispatch(&mut profile, root, command));
-            if let Err(error) = response.reply(result.map_err(|e| e.to_string())) {
-                eprintln!("Service connection closed: {}", error.kind());
-            }
-        }
-    }
     #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
@@ -104,8 +94,16 @@ fn serve(
     #[cfg(feature = "fixture")]
     let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
+    if owner.account().is_some() {
+        let mut pending = owner.glance(&profile)?;
+        pending.warning = Some("Verifying remote folders.".into());
+        let scan = owner.resume(&mut profile);
+        if let Ok(Err(error)) = runtime.block_on(attend(&inbox, None, &Ok(pending), scan)) {
+            eprintln!("Folders paused: {error}");
+        }
+    }
     loop {
-        let delay = if inbox.deferred.borrow().is_empty() {
+        let delay = if inbox.is_idle() {
             #[cfg(feature = "fixture")]
             let download = owner
                 .next_download(&mut profile, root, &mut downloads, || {
@@ -116,14 +114,14 @@ fn serve(
                 })
                 .unwrap_or_else(|error| {
                     eprintln!("Cannot schedule fixture downloads: {}", error.kind());
-                    Some(std::time::Duration::from_secs(30))
+                    Some(Duration::from_secs(30))
                 });
-            let delay = if inbox.deferred.borrow().is_empty() {
+            let delay = if inbox.is_idle() {
                 owner
                     .next_upload(&mut profile, root, &runtime, &mut wakeups)
                     .unwrap_or_else(|error| {
                         eprintln!("Cannot schedule uploads: {}", error.kind());
-                        Some(std::time::Duration::from_secs(30))
+                        Some(Duration::from_secs(30))
                     })
             } else {
                 None
@@ -137,22 +135,21 @@ fn serve(
         let incoming = if let Some(pair) = inbox.pop() {
             Ok(pair)
         } else {
-            let accepted = if let Some(delay) = delay {
+            if let Some(delay) = delay {
                 #[cfg(feature = "fixture")]
                 sync_testkit::save_barrier(root, "UploadTimer")?;
-                let delay = delay.min(std::time::Duration::from_secs(60));
-                let Ok(result) = runtime
-                    .block_on(async { tokio::time::timeout(delay, inbox.listener.accept()).await })
+                let delay = delay.min(Duration::from_secs(60));
+                let Ok(result) =
+                    runtime.block_on(async { tokio::time::timeout(delay, inbox.request()).await })
                 else {
                     continue;
                 };
-                result?
+                result
             } else {
-                runtime.block_on(inbox.listener.accept())?
-            };
-            read_request(accepted.0)
+                runtime.block_on(inbox.request())
+            }
         };
-        let mut dispatch = |command| {
+        let mut dispatch = |command, response: &mut Responder| {
             #[cfg(feature = "drop-persistence")]
             {
                 if let Command::SetLimit { revision, kib } = command {
@@ -206,9 +203,20 @@ fn serve(
                 }
                 _ => None,
             };
-            let result = runtime
-                .block_on(owner.dispatch(&mut profile, root, command))
+            let pending = owner
+                .glance(&profile)
+                .map(|mut snapshot| {
+                    snapshot.warning.get_or_insert_with(|| {
+                        "Another command is running. This is the last known state.".into()
+                    });
+                    snapshot
+                })
                 .map_err(|error| error.to_string());
+            let work = owner.dispatch(&mut profile, root, command);
+            let result = runtime
+                .block_on(attend(&inbox, Some(response), &pending, work))
+                .map_err(str::to_owned)
+                .and_then(|result| result.map_err(|error| error.to_string()));
             #[cfg(feature = "fixture")]
             if result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
                 if starting {
@@ -219,22 +227,66 @@ fn serve(
             }
             result
         };
-        let result = incoming.and_then(|(command, response)| response.reply(dispatch(command)));
+        let result = incoming.and_then(|(command, mut response)| {
+            let reply = dispatch(command, &mut response);
+            response.reply(reply)
+        });
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
 }
 
-fn read_request(stream: tokio::net::UnixStream) -> io::Result<(Command, Responder)> {
-    let stream = stream.into_std()?;
-    stream.set_nonblocking(false)?;
-    request(stream)
+struct Reader {
+    stream: tokio::net::UnixStream,
+    frame: Vec<u8>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Reader {
+    fn new(stream: tokio::net::UnixStream) -> Self {
+        Self {
+            stream,
+            frame: Vec::new(),
+            deadline: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut buf = [0; 8192];
+        while self.frame.len() <= wire::MAX_FRAME && self.stream.poll_read_ready(cx)?.is_ready() {
+            match self.stream.try_read(&mut buf) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(count) => {
+                    self.frame.extend_from_slice(&buf[..count]);
+                    if buf[..count].contains(&b'\n') {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        if self.frame.len() > wire::MAX_FRAME {
+            return Poll::Ready(Ok(()));
+        }
+        self.deadline
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+
+    fn finish(self) -> io::Result<(Command, Responder)> {
+        let stream = self.stream.into_std()?;
+        stream.set_nonblocking(false)?;
+        received(stream, &self.frame)
+    }
 }
 
 struct Inbox {
     listener: tokio::net::UnixListener,
     deferred: RefCell<VecDeque<(Command, Responder)>>,
+    readers: RefCell<VecDeque<Reader>>,
 }
 
 impl Inbox {
@@ -284,11 +336,54 @@ impl Inbox {
         Self {
             listener,
             deferred: RefCell::default(),
+            readers: RefCell::default(),
         }
+    }
+
+    fn poll_request(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Command, Responder)>> {
+        let mut readers = self.readers.borrow_mut();
+        while readers.len() < READERS
+            && let Poll::Ready(accepted) = self.listener.poll_accept(cx)
+        {
+            match accepted {
+                Ok((stream, _)) => readers.push_back(Reader::new(stream)),
+                Err(error) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        for index in 0..readers.len() {
+            if let Poll::Ready(result) = readers[index].poll(cx) {
+                let reader = readers.remove(index);
+                return Poll::Ready(
+                    result.and_then(|()| reader.ok_or(io::ErrorKind::NotFound)?.finish()),
+                );
+            }
+        }
+        Poll::Pending
+    }
+
+    async fn request(&self) -> io::Result<(Command, Responder)> {
+        std::future::poll_fn(|cx| self.poll_request(cx)).await
+    }
+
+    fn is_idle(&self) -> bool {
+        self.deferred.borrow().is_empty() && self.readers.borrow().is_empty()
     }
 
     fn pop(&self) -> Option<(Command, Responder)> {
         self.deferred.borrow_mut().pop_front()
+    }
+
+    fn next(&self, command: Command, response: Responder) {
+        self.deferred.borrow_mut().push_front((command, response));
+    }
+
+    fn beat(&self) {
+        self.deferred
+            .borrow_mut()
+            .retain_mut(|(_, response)| response.beat().is_ok());
     }
 
     fn defer(&self, command: Command, response: Responder) -> io::Result<()> {
@@ -328,7 +423,6 @@ impl UploadIo<'_> {
     ) -> T {
         use std::future::poll_fn;
         use std::ops::ControlFlow;
-        use std::task::Poll;
 
         self.runtime.block_on(async {
             let Some(inbox) = self.inbox else {
@@ -340,18 +434,14 @@ impl UploadIo<'_> {
                     if let Poll::Ready(result) = pending.as_mut().poll(cx) {
                         return Poll::Ready(ControlFlow::Break(result));
                     }
-                    inbox.listener.poll_accept(cx).map(ControlFlow::Continue)
+                    inbox.poll_request(cx).map(ControlFlow::Continue)
                 })
                 .await;
-                let accepted = match accepted {
+                let request = match accepted {
                     ControlFlow::Break(result) => return result,
-                    ControlFlow::Continue(Ok((stream, _))) => stream,
-                    ControlFlow::Continue(Err(error)) => {
-                        eprintln!("Cannot accept upload controls: {}", error.kind());
-                        return pending.await;
-                    }
+                    ControlFlow::Continue(request) => request,
                 };
-                let result = read_request(accepted).and_then(|(command, response)| {
+                let result = request.and_then(|(command, response)| {
                     match self.control(inbox, active, &mut control, &command) {
                         Ok(None) => inbox.defer(command, response),
                         Ok(Some(snapshot)) => response.reply(Ok(snapshot)),
@@ -420,20 +510,7 @@ impl UploadIo<'_> {
             }
             _ => return Ok(None),
         };
-        let profile = control.profile();
-        let (revision, download_limit_kib) = profile.current()?;
-        let (cursor, stopped) = profile.runtime()?;
-        let mut snapshot = Snapshot {
-            cursor,
-            stopped,
-            revision,
-            download_limit_kib,
-            warning,
-            operation,
-            account: None,
-            link: None,
-            folders: Some(folders::view(profile, self.catalog, None, None, None)?),
-        };
+        let mut snapshot = glance(control.profile(), Some(self.catalog), operation, warning)?;
         if let Some(session) = self.session {
             session(&mut snapshot);
         }
@@ -441,44 +518,90 @@ impl UploadIo<'_> {
     }
 }
 
-async fn verify_startup(
-    listener: UnixListener,
-    pending: Snapshot,
-    scan: impl Future<Output = io::Result<()>>,
-) -> io::Result<Option<(Command, Responder)>> {
+async fn attend<T>(
+    inbox: &Inbox,
+    mut client: Option<&mut Responder>,
+    pending: &sync_client::Reply,
+    work: impl Future<Output = T>,
+) -> Result<T, &'static str> {
     use std::future::poll_fn;
-    use std::task::Poll;
 
-    let listener = tokio::net::UnixListener::from_std(listener)?;
-    let mut scan = std::pin::pin!(scan);
+    enum Event<T> {
+        Done(T),
+        Client(io::Result<(Command, Responder)>),
+        Beat,
+    }
+
+    let mut work = std::pin::pin!(work);
+    let mut beat = tokio::time::interval(BEAT);
+    beat.reset();
     loop {
-        let incoming = poll_fn(|cx| {
-            if let Poll::Ready(result) = scan.as_mut().poll(cx) {
-                if let Err(error) = result {
-                    eprintln!("Folders paused: {error}");
-                }
-                return Poll::Ready(None);
+        let event = poll_fn(|cx| {
+            if let Poll::Ready(result) = work.as_mut().poll(cx) {
+                return Poll::Ready(Event::Done(result));
             }
-            listener.poll_accept(cx).map(Some)
+            if beat.poll_tick(cx).is_ready() {
+                return Poll::Ready(Event::Beat);
+            }
+            inbox.poll_request(cx).map(Event::Client)
         })
         .await;
-        let Some(stream) = incoming else {
-            return Ok(None);
-        };
-        let stream = stream?.0.into_std()?;
-        stream.set_nonblocking(false)?;
-        let result = match request(stream) {
-            Ok(pair @ (Command::Logout | Command::Stop, _)) => return Ok(Some(pair)),
-            Ok((Command::Snapshot, response)) => response.reply(Ok(pending.clone())),
-            Ok((_, response)) => {
-                response.reply(Err("Verifying remote folders. Try again shortly.".into()))
+        let request = match event {
+            Event::Done(result) => return Ok(result),
+            Event::Client(request) => request,
+            Event::Beat => {
+                inbox.beat();
+                if client.as_mut().is_some_and(|client| client.beat().is_err()) {
+                    return Err("Cancelled because the client left.");
+                }
+                continue;
             }
-            Err(error) => Err(error),
         };
-        if let Err(error) = result {
-            eprintln!("Service connection closed: {}", error.kind());
+        let result = request.and_then(|(command, response)| {
+            let cancelled = match command {
+                Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
+                Command::Stop => "Cancelled by stop.",
+                Command::Logout => "Cancelled by sign-out.",
+                _ => return inbox.defer(command, response).map(|()| None),
+            };
+            if matches!(command, Command::Stop) {
+                inbox.supersede(
+                    |command| matches!(command, Command::Start),
+                    "Start superseded by Stop.",
+                );
+            }
+            inbox.next(command, response);
+            Ok(Some(cancelled))
+        });
+        match result {
+            Ok(Some(cancelled)) => return Err(cancelled),
+            Ok(None) => (),
+            Err(error) => eprintln!("Service connection closed: {}", error.kind()),
         }
     }
+}
+
+fn glance(
+    profile: &Profile,
+    catalog: Option<&Catalog>,
+    operation: Option<sync_client::Operation>,
+    warning: Option<String>,
+) -> io::Result<Snapshot> {
+    let (revision, download_limit_kib) = profile.current()?;
+    let (cursor, stopped) = profile.runtime()?;
+    Ok(Snapshot {
+        cursor,
+        stopped,
+        revision,
+        download_limit_kib,
+        warning,
+        operation,
+        account: None,
+        link: None,
+        folders: catalog
+            .map(|catalog| folders::view(profile, catalog, None, None, None))
+            .transpose()?,
+    })
 }
 
 fn handle(
