@@ -9,7 +9,7 @@ use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
 use sync_lab::meter;
-use sync_lab::{Daemon, Lab, Library};
+use sync_lab::{Daemon, Lab, Library, Link};
 use tempfile::TempDir;
 
 const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
@@ -163,6 +163,18 @@ impl Steps<'_> {
     }
 }
 
+/// Slow replies keep the startup scan open until the first status call. A call during the scan
+/// costs less than one after it.
+fn launch(lab: &Lab) -> io::Result<Daemon> {
+    lab.cloud.set_link(Link {
+        delay: QUIET / 4,
+        pace: Duration::ZERO,
+    });
+    let daemon = lab.headless(&lab.cloud.token());
+    lab.cloud.set_link(Link::default());
+    daemon
+}
+
 fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, Counts>, u64)> {
     let mut library = Library::new(218);
     let films = library.folder(0, "Films");
@@ -178,7 +190,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         found: BTreeMap::new(),
         peak: 0,
     };
-    let daemon = lab.headless(&lab.cloud.token())?;
+    let daemon = launch(&lab)?;
     steps.end("1 start")?;
     daemon.pair("films", &local, films)?;
     steps.end("2 pair, two scans")?;
@@ -193,7 +205,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
     daemon.kill()?;
     thread::sleep(QUIET);
     steps.before.clear();
-    let daemon = lab.headless(&lab.cloud.token())?;
+    let daemon = launch(&lab)?;
     steps.end("4 restart")?;
     if workload.local > 0 {
         for index in 0..workload.local {
