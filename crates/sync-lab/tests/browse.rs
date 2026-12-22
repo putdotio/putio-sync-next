@@ -86,7 +86,7 @@ fn a_linked_device_plans_every_remote_file_and_resumes_after_a_kill() -> io::Res
         .collect::<io::Result<_>>()?;
     assert_eq!(written, [MARKER]);
     assert_read_only(&lab.cloud.take_requests());
-    assert_eq!(lab.cloud.unexpected(), [""; 0]);
+    assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }
 

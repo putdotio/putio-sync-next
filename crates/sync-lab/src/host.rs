@@ -2,7 +2,7 @@
 
 use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi, CredentialPersistence};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Certificate, Client};
+use reqwest::{Certificate, Client, ClientBuilder};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -19,6 +19,16 @@ fn setting(name: &str) -> io::Result<std::ffi::OsString> {
     env::var_os(name).ok_or_else(|| io::Error::other(format!("Set {name}.")))
 }
 
+/// Send every hostname to `route` and trust only `certificate`.
+pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder> {
+    let certificate = Certificate::from_der(certificate).map_err(io::Error::other)?;
+    Ok(Client::builder()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificate)
+        .dns_resolver(Arc::new(Everywhere(route))))
+}
+
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
     let route: SocketAddr = setting(ROUTE)?
@@ -28,13 +38,8 @@ pub fn install() -> io::Result<Network> {
     if !route.ip().is_loopback() {
         return Err(io::Error::other("Route the lab to loopback."));
     }
-    let certificate =
-        Certificate::from_der(&fs::read(setting(CERTIFICATE)?)?).map_err(io::Error::other)?;
     keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
-    let client = Client::builder()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(certificate)
-        .dns_resolver(Arc::new(Everywhere(route)));
+    let client = client(route, &fs::read(setting(CERTIFICATE)?)?)?;
     Ok(Network {
         client,
         window: crate::WINDOW,

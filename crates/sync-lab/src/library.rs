@@ -1,13 +1,16 @@
+use hyper::body::Bytes;
+use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 
 pub(crate) const ROOT: u64 = 0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Content {
-    pub seed: u64,
-    pub size: u64,
+/// The bytes of one file. Seeded content is computed on demand, so size costs no memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Seeded { seed: u64, size: u64 },
+    Uploaded(Bytes),
 }
 
 fn mix(seed: u64) -> u64 {
@@ -18,12 +21,29 @@ fn mix(seed: u64) -> u64 {
 }
 
 impl Content {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
-        let left = self.size.saturating_sub(offset);
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Seeded { size, .. } => *size,
+            Self::Uploaded(bytes) => bytes.len() as u64,
+        }
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let left = self.size().saturating_sub(offset);
         let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let seed = match self {
+            Self::Seeded { seed, .. } => *seed,
+            Self::Uploaded(bytes) => {
+                if len > 0 {
+                    let start = offset as usize;
+                    buf[..len].copy_from_slice(&bytes[start..start + len]);
+                }
+                return len;
+            }
+        };
         let (mut at, mut filled) = (offset, 0);
         while filled < len {
-            let word = mix(self.seed ^ mix(at / 8)).to_le_bytes();
+            let word = mix(seed ^ mix(at / 8)).to_le_bytes();
             let tail = &word[(at % 8) as usize..];
             let count = tail.len().min(len - filled);
             buf[filled..filled + count].copy_from_slice(&tail[..count]);
@@ -94,11 +114,53 @@ impl Library {
     }
 
     pub fn file(&mut self, parent: u64, name: impl Into<String>, size: u64) -> u64 {
-        let content = Content {
+        let content = Content::Seeded {
             seed: mix(self.seed ^ self.next),
             size,
         };
-        self.insert(parent, name.into(), Some((content, content.crc32())))
+        let crc32 = content.crc32();
+        self.insert(parent, name.into(), Some((content, crc32)))
+    }
+
+    /// Save finished upload bytes, or refuse as put.io does. It decodes percent codes in the
+    /// name, and adds a suffix when another item has that name in any letter case.
+    pub(crate) fn upload(&mut self, parent: u64, name: &str, bytes: Bytes) -> Option<(u64, u32)> {
+        let folder = self.node(parent).is_some_and(|node| node.file.is_none());
+        let name = percent_decode_str(name).decode_utf8_lossy().into_owned();
+        let valid = !name.trim().is_empty() && !name.contains('/') && name.chars().count() <= 255;
+        if !valid || (parent != ROOT && !folder) {
+            return None;
+        }
+        let same = |node: &Node| node.name.to_lowercase() == name.to_lowercase();
+        let name = if self.children(parent).any(|(_, node)| same(node)) {
+            match name.rsplit_once('.') {
+                Some((stem, extension))
+                    if !stem.is_empty()
+                        && !extension.is_empty()
+                        && extension == extension.to_lowercase() =>
+                {
+                    format!("{stem} {}.{extension}", self.next)
+                }
+                Some((stem, _)) => format!("{stem} {}", self.next),
+                None => format!("{name} {}", self.next),
+            }
+        } else {
+            name
+        };
+        let content = Content::Uploaded(bytes);
+        let crc32 = content.crc32();
+        Some((self.insert(parent, name, Some((content, crc32))), crc32))
+    }
+
+    /// The whole content of one file.
+    pub fn bytes(&self, id: u64) -> io::Result<Vec<u8>> {
+        let (content, _) = self
+            .node(id)
+            .and_then(|node| node.file.as_ref())
+            .ok_or(io::ErrorKind::NotFound)?;
+        let mut bytes = vec![0; usize::try_from(content.size()).map_err(io::Error::other)?];
+        content.read_at(0, &mut bytes);
+        Ok(bytes)
     }
 
     /// Spread `folders` nested folders and `files` files below `parent`.
@@ -175,7 +237,7 @@ mod tests {
 
     #[test]
     fn content_reads_the_same_bytes_from_any_offset() {
-        let content = Content { seed: 7, size: 100 };
+        let content = Content::Seeded { seed: 7, size: 100 };
         let mut whole = [0; 128];
         assert_eq!(content.read_at(0, &mut whole), 100);
         for offset in 0..=100 {
@@ -186,7 +248,10 @@ mod tests {
             assert_eq!(part[..count], whole[start..start + count]);
         }
         assert_eq!(content.crc32(), crc32fast::hash(&whole[..100]));
-        assert_ne!(content.crc32(), Content { seed: 8, size: 100 }.crc32());
+        assert_ne!(
+            content.crc32(),
+            Content::Seeded { seed: 8, size: 100 }.crc32()
+        );
     }
 
     #[test]
