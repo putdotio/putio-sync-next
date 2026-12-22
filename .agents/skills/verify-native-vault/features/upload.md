@@ -36,7 +36,7 @@ everystate -json Original.tla
 Require exit 12 for all five controls. Metadata alone, wrong bytes and a different ID must violate `Verified` on `Save`.
 Removing the entry before `Save` must violate `Durable` on `Remove`.
 Marking cleanup complete while the entry remains must violate `Retired` on `Mark`.
-Require exit 0, `status: ok` and an empty queue for the [corrected model](../model/Original.tla) (14 distinct states on macOS arm64).
+Require exit 0, `status: ok` and an empty queue for the [corrected model](../model/Original.tla) (14 distinct states on Linux x86-64).
 `Restart` loses the read result. The model assumes atomic receipt writes and binding checks.
 It does not guarantee eventual cleanup. A different entry can block removal indefinitely.
 Use the [SQLite replay](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7931056846) to check the write boundary.
@@ -176,11 +176,13 @@ cargo test --frozen -p sync-core --lib late_transfer_reports
 
 Replay a [late report](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7931510097) with the operation captured before Stop.
 While stopped, reject both the failure and the file receipt without advancing the cursor.
-After Start, confirm file 2. Submit the earlier failure and require rejection.
+Run both [journal tests](../../../../crates/sync-core/src/profile/operation/upload/tests.rs).
+After Start, confirm file 2 in one case and replacement 42 in the other. Reject the earlier failure.
 Reopen with the confirmed receipt, pending cleanup and unchanged cursor.
 Reject a [baseline update](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7932702663) that assumes cleanup finished.
 Complete cleanup, then save Stop before the baseline write. Reopen with the previous revision and the stopped cursor.
-After Start, require `Recovered` and one baseline revision advance.
+While stopped, require mapping 2 and no replacement entry. After Start, reopen and require `Recovered` and one baseline revision advance.
+Check the confirmed ID in both the name and file records. Rebinding to 42 must remove both records for 2.
 The test calls the journal directly with real SQLite and synthetic transfer replies.
 
 Use the same [receipt tests](#original-file-after-a-lost-reply) and [local HTTPS journey](#local-https).
@@ -199,12 +201,18 @@ For a [single transfer](https://github.com/putdotio/putio-sync-next/issues/20#is
 1. Reject a reply naming transfer 56. Keep the claim for pending, seeding, failed and missing-file replies.
    A [failed report](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7928566317) on either lookup must persist a warning against resubmission.
    Require one cursor advance across duplicate reports. Interrupt the write and require rollback. Only fresh confirmation clears the warning.
-2. Change the associated file from 42 to 99 during readback. Repeat with stable metadata and wrong bytes without CRC.
-   Require mapping 2, an unchanged cursor and no wakeup.
+2. [Reopen after failure](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7941341773) with a fresh authenticated owner.
+   Repeat `ERROR`, then report completion without an ID and with ID 99.
+   Change the associated file from 42 to 99 during readback. Repeat with stable metadata and wrong bytes without CRC.
+   After each reply require the same operation, warning, mapping 2, unchanged cursor and no wakeup.
 3. Verify matching bytes with transfer 55 completed and file 42 unchanged across the read.
    Reopen the profile. Require a file receipt and pending cleanup together, with mapping 2 intact.
-4. Remove the matching mock entry. Verify file 42 again. Require mapping 42 and an empty plan.
-   Replaying the request must preserve the cursor. Reject any attempt to create another upload.
+4. Remove the matching mock entry. Save Stop and reopen. Require `Sync stopped`, mapping 2 and an unchanged cursor.
+   After Start, verify file 42 again. Require mapping 42 and an empty plan.
+5. Replay the request, then repeat with a fresh owner and server. Preserve the recovered operation and cursor.
+   Require no wakeup or duplicate creation. The [script](../../../../crates/sync-daemon/src/service/auth/tests.rs) allows only validation and listing on the fresh server.
+
+These owners share a test process. Only the hosted phases below reopen native storage in another process.
 
 ## Hosted phases
 

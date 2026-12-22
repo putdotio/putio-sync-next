@@ -22,3 +22,15 @@ Use [dispatch tests](../../../../crates/sync-daemon/src/service/auth/tests/termi
    On Linux check shutdown of the owned keyring and bus. Require scratch cleanup and redacted logs on both platforms.
 
 Keep the run URL and sanitized results after cleanup. Missing phases or a skipped platform block acceptance.
+
+## Terminal account switch
+
+On Linux or macOS, run the [CLI journey](../../../../crates/sync-daemon/src/service/auth/tests/terminal.rs) with its in-memory vault:
+
+```sh
+cargo test --frozen -p sync-daemon --bin sync-daemon terminal_link_confirm_switch_and_logout
+```
+
+Require the link prompt and correct account confirmation across short reads. Reject any synthetic credential in the transcript.
+Apply the folder choice for account 7, preview again and sign out. Account 8 must neither see the folder nor apply the stale confirmation.
+After logout, check that settings survived and `sync.db` contains neither the credential nor the link code.
