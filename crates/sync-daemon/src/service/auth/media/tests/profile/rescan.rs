@@ -78,6 +78,43 @@ fn https_disconnect_before_headers_reuses_the_partial_download() -> io::Result<(
 }
 
 #[test]
+fn automatic_stream_resumes_a_suffix_larger_than_the_api_body_limit() -> io::Result<()> {
+    use crate::service::auth::transport::MAX_BODY;
+
+    let words = 10 * 1024 * 1024 / size_of::<u32>();
+    let bytes: Vec<_> = (0..u32::try_from(words).unwrap())
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let cut = 1024 * 1024 + 13;
+    assert!(bytes.len() - cut > MAX_BODY);
+    let pair = Pair::unprepared(&bytes)?;
+    let error = scan(&pair, &bytes, range(bytes.len(), 0, &bytes[..cut])).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+    let pending = pair.open()?.latest(7)?.unwrap();
+    let Outcome::Allocated(receipt) = pending.outcome else {
+        panic!("missing allocation");
+    };
+    let stage = pair.entry(receipt.identity)?;
+    assert_eq!(stage.metadata()?.len(), cut as u64);
+    assert!(fs::read(stage.path())? == bytes[..cut]);
+    assert!(!pair.target.try_exists()?);
+
+    pair.now.set(pending.retry.unwrap().after);
+    let suffix = range(bytes.len(), cut, &bytes[cut..]);
+    let committed = scan(&pair, &bytes, suffix)?.unwrap();
+    assert_eq!(committed.id, pending.id);
+    assert!(matches!(committed.outcome, Outcome::Committed(_)));
+    assert!(committed.retry.is_none());
+    assert_eq!(pair.target.metadata()?.ino(), receipt.identity);
+    assert!(fs::read(&pair.target)? == bytes);
+    let cursor = pair.open()?.runtime()?;
+    assert!(scan(&pair, &bytes, [])?.is_none());
+    assert_eq!(pair.open()?.runtime()?, cursor);
+    assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn automatic_stream_resumes_first_download_and_replacement() -> io::Result<()> {
     let mut pair = Pair::unprepared(DATA)?;
     for (index, bytes) in [DATA, b"changed!"].into_iter().enumerate() {
