@@ -175,9 +175,11 @@ fn cleanup(root: &Path, observation: Option<busy::Observation>) -> io::Result<()
             observation.after_failure(root);
         }
     })?;
-    let lock = root.join("profile/owner.lock");
-    if lock.try_exists()? {
-        File::open(lock)?.try_lock()?;
+    for profile in ["profile", "retry"] {
+        let lock = root.join(profile).join("owner.lock");
+        if lock.try_exists()? {
+            File::open(lock)?.try_lock()?;
+        }
     }
     fs::remove_dir_all(root)
 }
@@ -231,6 +233,7 @@ fn accepted(case: &str, code: Option<i32>, text: &str) -> bool {
             text.contains("APFS restart before-detach visible_holders=")
                 && text.contains("APFS recovery=complete loopback_validations=6")
                 && text.contains(super::download::COMPLETE)
+                && text.contains(super::download::AUTOMATIC)
                 && text.contains(super::download::FIRST)
         }
         _ => false,
@@ -262,18 +265,17 @@ fn controls_require_the_expected_failure_and_candidate_must_finish() {
     let complete = "APFS recovery=complete loopback_validations=6";
     let holders = "APFS restart before-detach visible_holders={}";
     let download = super::download::COMPLETE;
-    let first = super::download::FIRST;
-    for partial in [
-        format!("{holders}\n{complete}\n{first}"),
-        format!("{holders}\n{download}\n{first}"),
-        format!("{complete}\n{download}\n{first}"),
-        format!("{holders}\n{complete}\n{download}"),
-    ] {
+    let lines = [
+        holders,
+        complete,
+        download,
+        super::download::AUTOMATIC,
+        super::download::FIRST,
+    ];
+    let full = lines.join("\n");
+    for line in lines {
+        let partial = full.replace(line, "");
         assert!(!accepted("candidate", Some(0), &partial));
     }
-    assert!(accepted(
-        "candidate",
-        Some(0),
-        &format!("{holders}\n{complete}\n{download}\n{first}")
-    ));
+    assert!(accepted("candidate", Some(0), &full));
 }
