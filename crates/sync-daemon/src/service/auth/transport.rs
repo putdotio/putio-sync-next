@@ -133,7 +133,11 @@ impl Https {
         }
     }
 
-    async fn pace(&self, kind: usize, limit: usize) {
+    async fn pace(&self, url: &str) {
+        let Some(kind) = PACED.iter().position(|(path, _)| url.starts_with(path)) else {
+            return;
+        };
+        let limit = PACED[kind].1;
         loop {
             let free = {
                 let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -237,14 +241,8 @@ impl Transport for Https {
         if request.url.starts_with(UPLOADS) && !self.uploads_allowed() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.pace(&request.url).await;
         self.ready(None)?;
-        let paced = PACED
-            .iter()
-            .position(|(url, _)| request.url.starts_with(url));
-        if let Some(kind) = paced {
-            self.pace(kind, PACED[kind].1).await;
-            self.ready(None)?;
-        }
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
         if !request.url.starts_with(UPLOADS) {

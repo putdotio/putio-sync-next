@@ -20,6 +20,14 @@ use tempfile::TempDir;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
+/// Name the step that hit an operating system error. Keep the service's own messages.
+fn during(step: &str, error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(_) => io::Error::new(error.kind(), format!("Cannot {step}: {error}")),
+        None => error,
+    }
+}
+
 /// One private profile, its local folders and its own put.io library.
 pub struct Lab {
     pub cloud: Cloud,
@@ -62,7 +70,8 @@ impl Lab {
             .env(host::CERTIFICATE, self.root.path().join("ca.der"))
             .env(host::SECRETS, self.root.path().join("secrets.json"))
             .stdin(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|error| during("start the daemon", error))?;
         Ok(Daemon {
             child,
             profile: self.profile(),
@@ -110,7 +119,7 @@ impl Daemon {
     }
 
     pub fn call(&self, command: Command) -> io::Result<Snapshot> {
-        sync_client::call(&self.profile, command)
+        sync_client::call(&self.profile, command).map_err(|error| during("reach the daemon", error))
     }
 
     /// Link this device, approving the code as the account owner would.

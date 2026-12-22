@@ -205,7 +205,10 @@ fn a_rate_limit_between_pages_keeps_the_scan() -> io::Result<()> {
     });
     for at in [4, 7, 10, 13] {
         shows.lab.cloud.fail(at, Fault::Limited(1));
+        let start = Instant::now();
         shows.assert_plans()?;
+        println!("REFUSED at {at}: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(8));
     }
     Ok(())
 }

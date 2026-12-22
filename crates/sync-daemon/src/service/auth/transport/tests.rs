@@ -495,3 +495,37 @@ fn truncated_rate_limit_blocks_a_reopened_profile_until_the_deadline() {
         },
     );
 }
+
+#[test]
+fn listings_and_follow_up_pages_wait_for_separate_quotas() {
+    let window = Duration::from_millis(500);
+    let transport = Https::new(super::Network {
+        client: reqwest::Client::builder(),
+        window,
+    })
+    .unwrap();
+    let urls = ["list?parent_id=1", "list/continue?per_page=1000", "1"]
+        .map(|path| format!("https://api.put.io/v2/files/{path}"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let start = tokio::time::Instant::now();
+        for (url, limit) in urls.iter().zip([900, 270, 2_000]) {
+            for _ in 0..limit {
+                transport.pace(url).await;
+            }
+        }
+        assert!(start.elapsed() < window);
+        for url in &urls[..2] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), transport.pace(url))
+                    .await
+                    .is_err()
+            );
+        }
+        transport.pace(&urls[1]).await;
+        assert!(start.elapsed() >= window);
+    });
+}

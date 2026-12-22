@@ -190,8 +190,8 @@ impl Auth {
         let mut idle = Vec::new();
         let mut narrow = HashMap::new();
         let mut widened = Vec::new();
-        let mut progress = Instant::now();
-        let mut resumed = progress;
+        let mut refused = None;
+        let mut resumed = Instant::now();
         loop {
             if queue.is_empty() && lanes.is_empty() {
                 queue.extend(std::mem::take(&mut trees));
@@ -224,13 +224,18 @@ impl Auth {
                 match files {
                     Ok(files) => {
                         idle.push(client);
-                        progress = Instant::now();
+                        refused = None;
                         (parent, files)
                     }
                     Err(error) => {
-                        if limited(&error) && progress.elapsed() < PATIENCE {
+                        if limited(&error) {
                             if began >= resumed {
-                                self.pause(progress).await?;
+                                let since = *refused.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= PATIENCE {
+                                    self.ready()?;
+                                    return Err(self.failure(error));
+                                }
+                                self.pause(since).await?;
                                 resumed = Instant::now();
                             }
                             visited.remove(&parent);
