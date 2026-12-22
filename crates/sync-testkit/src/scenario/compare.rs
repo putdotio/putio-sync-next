@@ -1,0 +1,227 @@
+use super::{FIRST, INITIAL, Process, cli, home, legacy, owner, require};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use std::{fs, io};
+use sync_testkit::api::{Fixture, NAME, VALIDATE};
+
+pub(super) struct Run {
+    pub observations: Vec<String>,
+    pub local_after: Vec<Vec<u8>>,
+    pub durations: Vec<Duration>,
+    pub requests: Vec<String>,
+}
+
+pub(super) fn measured(
+    mut child: Process,
+    start: Instant,
+) -> io::Result<(std::process::Output, Duration)> {
+    while child.0.try_wait()?.is_none() {
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Comparison child timed out.",
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let elapsed = start.elapsed();
+    Ok((child.output()?, elapsed))
+}
+
+fn command(root: &Path, args: &[&str]) -> io::Result<String> {
+    let result = cli(root, args)?.output()?;
+    require(result.status.success(), &format!("Rust {} failed", args[0]))?;
+    String::from_utf8(result.stdout).map_err(io::Error::other)
+}
+
+fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
+    let fixture = Fixture::start(seed)?;
+    let dir = home()?;
+    let root = dir.path();
+    let files = home()?;
+    let library = files.path().canonicalize()?.join("library");
+    fs::create_dir(&library)?;
+    fs::write(library.join(NAME), local)?;
+    fs::write(root.join("config.toml"), INITIAL)?;
+    fs::write(root.join("endpoint"), &fixture.address)?;
+    fs::write(root.join("credential"), &fixture.token)?;
+    let replica = serde_json::to_vec(&[(2, NAME, seed.to_be_bytes())])?;
+    fs::write(root.join("replica.json"), &replica)?;
+    let mut observations = Vec::new();
+    let mut local_after = Vec::new();
+    let mut durations = Vec::new();
+    let mut expected = FIRST.to_owned();
+    for attempt in 0..2 {
+        let daemon = owner(root, expected.trim())?;
+        if attempt == 0 {
+            let config = format!(
+                "{INITIAL}[folders.7.pairs.films]\nlocal = {library:?}\nremote = 1\nmode = 'two-way'\n"
+            );
+            fs::write(root.join("pair.toml"), config)?;
+            let preview = command(root, &["folders", "preview", "7", "1", "pair.toml"])?;
+            let token = preview
+                .lines()
+                .find_map(|line| line.strip_prefix("Confirm with: folders apply "))
+                .ok_or_else(|| io::Error::other("Missing preview token."))?;
+            command(root, &["folders", "apply", token])?;
+            expected = command(root, &["status"])?;
+            require(expected.starts_with("Revision 2 |"), "Pair was not saved.")?;
+        }
+        let started = Instant::now();
+        let (result, elapsed) = measured(cli(root, &["plan", "7", "films"])?, started)?;
+        durations.push(elapsed);
+        require(result.status.success(), "Rust plan failed.")?;
+        let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
+        drop(daemon);
+        let item = decision(&plan)?;
+        let bytes = fs::read(library.join(NAME))?;
+        require(
+            bytes == local && fs::read(root.join("replica.json"))? == replica,
+            "Plan changed the fixture.",
+        )?;
+        local_after.push(bytes);
+        observations.push(item.to_owned());
+    }
+    let record = fixture.finish()?;
+    require(
+        record.requests == [VALIDATE, VALIDATE],
+        "Unexpected Rust requests.",
+    )?;
+    files.close()?;
+    dir.close()?;
+    Ok(Run {
+        observations,
+        local_after,
+        durations,
+        requests: record.requests,
+    })
+}
+
+fn decision(plan: &str) -> io::Result<&str> {
+    let (_, items) = plan
+        .split_once("Read-only plan for films. No files changed.\n")
+        .ok_or_else(|| io::Error::other("Missing read-only plan."))?;
+    let item = items.trim();
+    require(
+        item == format!("Conflict: keep both copies | {NAME:?} | remote 2"),
+        "Unexpected plan for a file without a baseline.",
+    )?;
+    Ok(item)
+}
+
+fn summary(values: &[u128]) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    json!({"samples": values, "min": sorted[0], "max": sorted[n-1],
+        "median": (sorted[(n-1)/2] + sorted[n/2]) as f64 / 2.0})
+}
+
+fn scenario(seed: u64, equal: bool, samples: u8) -> io::Result<Value> {
+    let local = if equal { seed } else { !seed }.to_be_bytes();
+    let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut outcome = Value::Null;
+    for round in 0..=samples {
+        let observe = |client: &str, result: io::Result<Run>| {
+            result.map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{client} seed {seed} identical={equal} round {round}: {e}"),
+                )
+            })
+        };
+        let go = || observe("Go", legacy::observe(seed, local));
+        let rust = || observe("Rust", candidate(seed, local));
+        let (go, rust) = if round % 2 == 0 {
+            (go()?, rust()?)
+        } else {
+            let rust = rust()?;
+            (go()?, rust)
+        };
+        let false_synced = go
+            .observations
+            .iter()
+            .zip(&go.local_after)
+            .filter(|(row, bytes)| {
+                row.starts_with("synced ") && bytes.as_slice() != seed.to_be_bytes()
+            })
+            .count();
+        let observed = json!({
+            "case": if equal { "identical" } else { "same-size-different" },
+            "local_hex": format!("{:016x}", u64::from_be_bytes(local)),
+            "remote_hex": format!("{seed:016x}"),
+            "local_unchanged": go.local_after.iter().chain(&rust.local_after).all(|bytes| bytes == &local),
+            "go": {"bolt": go.observations.iter().map(|s| s.trim()).collect::<Vec<_>>(),
+                   "false_synced": false_synced, "requests": go.requests},
+            "rust": {"plan": rust.observations, "reviews": rust.observations.len(), "requests": rust.requests}
+        });
+        if round == 0 {
+            outcome = observed;
+            continue;
+        }
+        require(outcome == observed, "Outcomes changed between samples.")?;
+        for (series, duration) in times
+            .iter_mut()
+            .zip(go.durations.into_iter().chain(rust.durations))
+        {
+            series.push(duration.as_micros());
+        }
+    }
+    if samples > 0 {
+        outcome["diagnostic_us"] = json!({
+            "go_once": [summary(&times[0]), summary(&times[1])],
+            "rust_plan": [summary(&times[2]), summary(&times[3])]
+        });
+    }
+    Ok(outcome)
+}
+
+pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
+    require(
+        samples == 0 || (2..=50).contains(&samples),
+        "Invalid sample count.",
+    )?;
+    let cases = [
+        scenario(seed, false, samples)?,
+        scenario(seed, true, samples)?,
+    ];
+    let report = json!({
+        "version": 1, "seed": seed, "file": NAME, "phases": ["first", "restart"],
+        "go": "v2.1.4 once, loopback GET overlay, Bolt inspection",
+        "rust": "debug fixture daemon, local replica, read-only CLI plan",
+        "limits": "Different work; no speed ratio. Requested poll sleep: 100 us. No transfers.",
+        "rust_head": sync_testkit::runner::revision()?,
+        "clean": sync_testkit::runner::require_clean_source().is_ok(),
+        "expected_go_source": "1d3581a6eb02e8dddc5b1c8d4ce48dbd0afc7e0a",
+        "cases": cases
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_requires_the_exact_file_and_decision() {
+        let header = "Read-only plan for films. No files changed.\n";
+        let item = format!("Conflict: keep both copies | {NAME:?} | remote 2");
+        assert_eq!(decision(&format!("{header}{item}\n")).unwrap(), item);
+        for invalid in ["No changes proposed.", "Upload", "Download", ""] {
+            assert!(decision(&format!("{header}{invalid}")).is_err());
+        }
+        assert!(decision(&format!("{header}{item}\n{item}")).is_err());
+        assert!(decision(&format!("{header}{item}0")).is_err());
+    }
+
+    #[test]
+    fn summaries_preserve_order_and_spread() {
+        assert_eq!(
+            summary(&[9, 2, 6, 3]),
+            json!({"samples":[9,2,6,3],"median":4.5,"min":2,"max":9})
+        );
+        assert_eq!(summary(&[20, 1, 7])["median"], 7.0);
+    }
+}

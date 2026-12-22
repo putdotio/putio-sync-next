@@ -113,6 +113,44 @@ mod local {
             && replay.seed == 42)
     }
 
+    pub(super) fn compare(seed: u64, samples: u8) -> io::Result<()> {
+        sync_testkit::api::reject_ambient_auth()?;
+        if !runner::checkout_root() {
+            return Err(io::Error::other(runner::ROOT_REMEDY));
+        }
+        for tool in ["legacy-sync", "inspect"] {
+            if !Path::new("target/legacy").join(tool).is_file() {
+                return Err(io::Error::other(
+                    "Prepare Go v2.1.4 using testing/legacy/README.md first.",
+                ));
+            }
+        }
+        runner::require_clean_source()?;
+        let revision = runner::revision()?;
+        let mut scratch = Scratch::open()?;
+        scratch.build(false)?;
+        let result = Command::new(scratch.path().join("debug/sync-testkit"))
+            .args(["compare", &seed.to_string(), &samples.to_string()])
+            .output()?;
+        scratch.close()?;
+        if !result.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&result.stderr).into_owned(),
+            ));
+        }
+        runner::require_clean_source()?;
+        if runner::revision()? != revision {
+            return Err(io::Error::other(
+                "Source revision changed during comparison.",
+            ));
+        }
+        print!(
+            "{}",
+            String::from_utf8(result.stdout).map_err(io::Error::other)?
+        );
+        Ok(())
+    }
+
     pub(super) fn execute(request: super::Request<'_>, json: bool) -> io::Result<bool> {
         sync_testkit::api::reject_ambient_auth()?;
         if !runner::checkout_root() {
@@ -176,6 +214,63 @@ struct Request<'a> {
     control: bool,
     bundle: Option<&'a str>,
     required: Option<&'a str>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn comparison_options(args: &[String]) -> Option<(u64, u8)> {
+    let mut seed = None;
+    let mut samples = None;
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, value] if flag == "--seed" && seed.is_none() => seed = Some(value.parse().ok()?),
+            [flag, value] if flag == "--samples" && samples.is_none() => {
+                samples = Some(value.parse().ok().filter(|n| (2..=50).contains(n))?)
+            }
+            _ => return None,
+        }
+    }
+    Some((seed.unwrap_or(42), samples.unwrap_or(0)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn compare(args: &[String]) -> ExitCode {
+    let Some((seed, samples)) = comparison_options(args) else {
+        eprintln!("Use cargo xtask compare [--seed N] [--samples 2..50]");
+        return ExitCode::from(2);
+    };
+    match local::compare(seed, samples) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn comparison_requires_bounded_explicit_samples() {
+    let parse = |text: &str| {
+        comparison_options(
+            &text
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(parse(""), Some((42, 0)));
+    assert_eq!(parse("--samples 50 --seed 0"), Some((0, 50)));
+    for invalid in [
+        "--seed",
+        "--seed 1 --seed 2",
+        "--samples 0",
+        "--samples 1",
+        "--samples 51",
+        "--samples 2 --samples 3",
+        "--live 1",
+    ] {
+        assert_eq!(parse(invalid), None);
+    }
 }
 
 impl<'a> Request<'a> {
