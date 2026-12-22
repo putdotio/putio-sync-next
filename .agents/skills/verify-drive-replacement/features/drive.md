@@ -32,7 +32,7 @@ It substitutes a loopback catalog for the live account and bypasses argument par
 7. Require both controls to exit 101 with `oracle=passed`. The overwrite control must report `no-clobber: replacement bytes changed`.
    Require `APFS recovery=complete loopback_validations=6`, [Range recovery](#interrupted-download), [automatic reconnect](#automatic-reconnect), the [first download](#first-download) and candidate exit 0.
    Require `APFS holder-control open=detected closed=released` for the harness's own file.
-    Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
+   Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
    [Cleanup](../../../../crates/sync-daemon/tests/apfs/driver.rs) must acquire each existing `owner.lock` in `profile` and `retry` before removing scratch.
    Require the job's final `apfs-complete` file check to pass.
 
@@ -70,6 +70,30 @@ Check [automatic_return](../../../../crates/sync-daemon/tests/apfs/download.rs) 
 
 The `retry` profile has its own daemon, controlled clock and loopback server.
 Snapshot calls exercise IPC while the daemon checks deadlines. This replay does not measure idle wakeup latency.
+
+## Folder loss and planning
+
+Run the [recovery cases](../../../../crates/sync-daemon/tests/recovery/removals.rs) on Linux or macOS.
+For a [negative control](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7940364074), use a disposable checkout.
+In [root_was_missing](../../../../crates/sync-core/src/folders/local.rs), change `NotFound` to `AlreadyExists`.
+Require `Staged: timed out` from the command below. Restore the guard and rerun.
+
+```sh
+cargo test --frozen -p sync-daemon --features fixture --test recovery -- folder_lost_during_resume optional_sibling_hash verified_first_match
+```
+
+Require three passing tests. All use synthetic content on one filesystem. Only the reconnect case moves a directory.
+
+1. In `folder_lost_during_resume`, check both `Staged` and `BeforeInstall`. Recovery starts at `100000` ms.
+   Lose the root at `120000`. Return it before `ResumeFailed` releases or after the destination check.
+   For the invalid-clock case, restore the clock while the root is still absent.
+2. At `149900`, require the original request to remain staged or ambiguous and the target absent.
+   At `150000`, require commit or recovery with the original inode, expected bytes, offsets `0,3` and no uploads.
+3. In `verified_first_match`, require an empty plan after restart and an unchanged cursor and inode.
+   Changing the remote bytes must bring the conflict back. In `optional_sibling_hash`, require the original download
+   to commit after restart while the sibling keeps its inode and bytes, whether its contents match or differ.
+
+The APFS image replay covers a missing drive at startup. It does not move a drive during installation or test matching across a swap.
 
 ## First download
 
