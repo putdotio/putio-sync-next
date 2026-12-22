@@ -189,6 +189,134 @@ fn inspection_explains_missing_file_receipts_without_resubmitting() -> io::Resul
 }
 
 #[test]
+fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Result<()> {
+    let case = pending(None)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    let target = profile
+        .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| {
+            panic!("transfer lookup")
+        })?
+        .expect("original should qualify");
+    assert!(target.missing_receipt());
+    assert_eq!(target.id.get(), 2);
+    let before = profile.runtime()?;
+    profile.stop(true)?;
+    let error = profile.confirm_original(SECOND, &source).unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let mut profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (before.0 + 1, true));
+    assert!(!profile.operation(7, SECOND)?.upload_cleanup_pending());
+    profile.stop(false)?;
+    let other = upload_listing_for(&case, true, 8)?;
+    let error = profile.confirm_original(SECOND, &other).unwrap_err();
+    assert!(
+        error.to_string().starts_with("Operation changed"),
+        "{error}"
+    );
+    assert_eq!(profile.runtime()?, (before.0 + 2, false));
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    assert!(profile.upload_wakeups(8)?.is_empty());
+    profile.confirm_original(SECOND, &upload_listing(&case, true)?)?;
+    assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
+    assert!(profile.confirm_original(SECOND, &source).is_err());
+    assert_eq!(profile.runtime()?, (before.0 + 3, false));
+    Ok(())
+}
+
+#[test]
+fn original_readback_requires_durable_bytes_before_private_retirement() -> io::Result<()> {
+    let case = pending(None)?;
+    let open = || Profile::open(&case.root);
+    let mut profile = open()?;
+    let before = profile.runtime()?;
+    for (id, bytes) in [(9, b"new"), (2, b"bad")] {
+        case.files(&[(id, MOVIE, bytes)])?;
+        let source = upload_listing(&case, true)?;
+        assert!(
+            profile
+                .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| panic!(
+                    "transfer lookup"
+                ))?
+                .is_none()
+        );
+        profile.confirm_original(SECOND, &source)?;
+        assert_eq!(profile.runtime()?, before);
+    }
+    case.files(&[(2, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    profile.confirm_original(
+        SECOND,
+        &Source::new(source.catalog.clone(), Default::default())?,
+    )?;
+    assert_eq!(profile.runtime()?, before);
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let interrupt = || {
+        db.execute_batch(
+            "CREATE TRIGGER interrupt BEFORE UPDATE OF cursor ON runtime
+         BEGIN SELECT RAISE(ABORT, 'receipt interruption'); END;",
+        )
+        .unwrap()
+    };
+    interrupt();
+    let error = profile.confirm_original(SECOND, &source).unwrap_err();
+    assert!(
+        error.to_string().contains("receipt interruption"),
+        "{error}"
+    );
+    drop(profile);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    let mut profile = open()?;
+    assert_eq!(profile.runtime()?, before);
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    assert!(
+        profile
+            .retire_upload_location(7, SECOND, |_| panic!("uncommitted receipt"))
+            .is_err()
+    );
+    profile.confirm_original(SECOND, &source)?;
+    drop(profile);
+    assert_eq!(retry(&case, &source)?, RemoteDecision::Inspect);
+    let mut profile = open()?;
+    let confirmed = profile.runtime()?;
+    assert_eq!(confirmed.0, before.0 + 1);
+    interrupt();
+    let mut present = true;
+    let error = profile
+        .retire_upload_location(7, SECOND, |progress| {
+            assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+            assert!(progress.matches_session(
+                &Upload::restore("https://upload.put.io/files/fixture", 3).unwrap()
+            ));
+            present = false;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(!present);
+    assert!(
+        error.to_string().contains("receipt interruption"),
+        "{error}"
+    );
+    drop(profile);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    drop(db);
+    let mut profile = open()?;
+    assert_eq!(profile.runtime()?, confirmed);
+    assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
+    profile.retire_upload_location(7, SECOND, |progress| {
+        assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+        assert!(!present);
+        Ok(())
+    })?;
+    drop(profile);
+    assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+    case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
+    Ok(())
+}
+
+#[test]
 fn recovered_original_explains_the_retained_binding_after_restart() -> io::Result<()> {
     for receipt in [None, Some(Completion::File(2))] {
         let case = pending(receipt)?;

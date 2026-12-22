@@ -349,11 +349,13 @@ fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
 
 #[test]
 fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()> {
-    for (reply, expected) in [
-        (Reply::Lost, Phase::ReceiptUnknown),
+    for (reply, expected, read_original) in [
+        (Reply::Lost, Phase::ReceiptUnknown, false),
+        (Reply::Lost, Phase::ReceiptUnknown, true),
         (
             Reply::Headers("204 No Content\r\nUpload-Offset: 9\r\nPutio-Transfer-Id: 55"),
             Phase::Confirmed(Completion::Transfer(55)),
+            false,
         ),
     ] {
         let scratch = tempfile::tempdir()?;
@@ -394,7 +396,7 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
                         .retire_upload_location(7, REQUEST, |_| panic!("unexpected cleanup"))
                         .is_err()
                 );
-                if lost {
+                if lost && !read_original {
                     let fresh = listing(2, DATA)?;
                     let recover = |owner: &mut Profile| {
                         owner.begin_upload(&fresh, 2, "files", 2, REQUEST, |_| {
@@ -443,7 +445,10 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
             )
         };
         assert_eq!(stored, DATA);
-        if !lost {
+        if read_original {
+            check_pending(&root, expected, (9, 9))?;
+            resolve_original(&root)?;
+        } else if !lost {
             check_pending(&root, expected, (9, 9))?;
             transfer_limit(&root)?;
             check_pending(&root, expected, (9, 9))?;
@@ -455,6 +460,81 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
         }
     }
     Ok(())
+}
+
+fn resolve_original(root: &Path) -> io::Result<()> {
+    use crate::service::auth::tests::{ReceiptCase, receipt_server};
+    receipt_server(ReceiptCase::Original, |transport| {
+        let runtime = owner_runtime()?;
+        let mut auth = authenticated(transport);
+        let catalog = Catalog::new(
+            7,
+            [Entry {
+                id: FileId::new(2),
+                parent: FileId::ROOT,
+                name: NAME.into(),
+                directory: false,
+            }],
+        )?
+        .with_complete_trees(&[FileId::ROOT])?;
+        let replay = |auth: &mut Auth, profile: &mut Profile| {
+            auth.begin_upload(
+                profile,
+                &catalog,
+                &prepare_upload(),
+                &runtime,
+                |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
+            )
+        };
+        let mut profile = Profile::open(root)?;
+        let before = profile.runtime()?;
+        assert_eq!(replay(&mut auth, &mut profile)?, RemoteDecision::Inspect);
+        assert_eq!(profile.runtime()?, before);
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        assert_eq!(replay(&mut auth, &mut profile)?, RemoteDecision::Inspect);
+        assert!(
+            profile.operation(7, REQUEST)?.upload_cleanup_pending(),
+            "original readback did not save a file receipt"
+        );
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        assert_eq!(
+            profile.upload_wakeups(7)?,
+            [(REQUEST.to_owned(), UNIX_EPOCH)]
+        );
+        let location = Location::mock(root, 7, REQUEST, 9);
+        location
+            .save(&Upload::restore(LOCATION, 9).unwrap())
+            .unwrap();
+        profile.stop(true)?;
+        assert!(
+            profile
+                .retire_upload_location(7, REQUEST, |_| panic!("cleanup while stopped"))
+                .is_err()
+        );
+        profile.stop(false)?;
+        assert_eq!(replay(&mut auth, &mut profile)?, RemoteDecision::Inspect);
+        profile.retire_upload_location(7, REQUEST, |progress| {
+            assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+            location
+                .remove_if(|session| progress.matches_session(session))
+                .map_err(storage)
+        })?;
+        assert!(matches!(location.load(), Err(Failure::Missing)));
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        assert_eq!(replay(&mut auth, &mut profile)?, RemoteDecision::Recovered);
+        let saved = profile.runtime()?;
+        assert_eq!(replay(&mut auth, &mut profile)?, RemoteDecision::Recovered);
+        assert_eq!(profile.runtime()?, saved);
+        assert!(
+            profile
+                .plan(&listing(2, DATA)?.catalog, "files")?
+                .is_empty()
+        );
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        Ok(())
+    })
 }
 
 fn stop_during_readback(root: &Path, step: usize) -> io::Result<()> {

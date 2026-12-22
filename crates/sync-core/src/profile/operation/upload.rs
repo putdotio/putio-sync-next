@@ -14,12 +14,25 @@ pub struct Readback {
     pub parent: putio_sdk::FileId,
     pub name: String,
     pub length: u64,
-    transfer: Option<Transfer>,
+    evidence: Evidence,
+}
+
+enum Evidence {
+    Original,
+    File,
+    Transfer(Transfer),
 }
 
 impl Readback {
     pub fn transfer_id(&self) -> Option<u64> {
-        self.transfer.as_ref().map(|transfer| transfer.id)
+        match &self.evidence {
+            Evidence::Transfer(transfer) => Some(transfer.id),
+            _ => None,
+        }
+    }
+
+    pub fn missing_receipt(&self) -> bool {
+        matches!(self.evidence, Evidence::Original)
     }
 }
 
@@ -296,7 +309,7 @@ impl Profile {
         self.journal.save(&op, |_| Ok(()))
     }
 
-    /// Identify a confirmed upload eligible for a bounded read from the original account.
+    /// Without a completion receipt, only the original file can qualify for readback.
     pub fn upload_readback(
         &self,
         catalog: &crate::folders::Catalog,
@@ -309,8 +322,10 @@ impl Profile {
         let Some(op) = self.journal.get(request)? else {
             return Ok(None);
         };
-        let Some(Phase::Confirmed(receipt)) = op.upload.as_ref().map(Progress::phase) else {
-            return Ok(None);
+        let receipt = match op.upload.as_ref().map(Progress::phase) {
+            Some(Phase::ReceiptUnknown) if op.content.size > 0 => None,
+            Some(Phase::Confirmed(receipt)) => Some(receipt),
+            _ => return Ok(None),
         };
         if !matches!(op.outcome, Outcome::Ambiguous(_))
             || op.upload_cleanup_pending()
@@ -332,9 +347,10 @@ impl Profile {
         {
             return Ok(None);
         }
-        let (id, transfer) = match receipt {
-            Completion::File(id) => (id, None),
-            Completion::Transfer(expected) => {
+        let (id, evidence) = match receipt {
+            None => (remote, Evidence::Original),
+            Some(Completion::File(id)) => (id, Evidence::File),
+            Some(Completion::Transfer(expected)) => {
                 let transfer = resolve(expected)?;
                 self.running()?;
                 if transfer.id == expected && transfer.status == TransferStatus::Failed {
@@ -353,7 +369,7 @@ impl Profile {
                 if transfer.id != expected || transfer.status != TransferStatus::Completed {
                     return Ok(None);
                 }
-                (file.get(), Some(transfer))
+                (file.get(), Evidence::Transfer(transfer))
             }
         };
         if !catalog.unique_file(id, op.directory.parent, &op.mapping.remote, remote)
@@ -369,8 +385,28 @@ impl Profile {
             parent: putio_sdk::FileId::new(op.directory.parent),
             name: op.mapping.remote,
             length: op.content.size,
-            transfer,
+            evidence,
         }))
+    }
+
+    /// Save a file receipt only after rechecking the original ID, ownership and complete bytes.
+    pub fn confirm_original(&mut self, request: &str, source: &Source) -> io::Result<()> {
+        self.running()?;
+        let op = self.operation(source.catalog.account(), request)?;
+        let id = op.mapping.id;
+        if op.upload.as_ref().map(Progress::phase) != Some(Phase::ReceiptUnknown)
+            || op.revision != self.revision
+            || !matches!(op.outcome, Outcome::Ambiguous(_))
+            || !(1..=MAX_CHUNK).contains(&op.content.size)
+        {
+            return Err(invalid());
+        }
+        let poll = self.poll(&source.catalog, &op.directory.pair)?;
+        op.check(&poll)?;
+        if !self.can_reconcile_upload(&op, id)? {
+            return Ok(());
+        }
+        self.save_file_receipt(op, id, source, &poll)
     }
 
     /// A transfer must still identify the same completed file after reading its bytes.
@@ -386,7 +422,7 @@ impl Profile {
             return Ok(());
         }
         self.running()?;
-        let mut op = self.operation(source.catalog.account(), request)?;
+        let op = self.operation(source.catalog.account(), request)?;
         let phase = Phase::Confirmed(Completion::Transfer(after.id));
         if op.upload.as_ref().map(Progress::phase) != Some(phase)
             || op.revision != self.revision
@@ -403,14 +439,26 @@ impl Profile {
         if after.status == TransferStatus::Failed {
             return self.record_transfer_failure(op);
         }
-        if target.transfer.as_ref() != Some(&after) || after.file != Some(target.id) {
+        if !matches!(&target.evidence, Evidence::Transfer(before) if before == &after)
+            || after.file != Some(target.id)
+        {
             return Ok(());
         }
+        self.save_file_receipt(op, id, source, &poll)
+    }
+
+    fn save_file_receipt(
+        &self,
+        mut op: Operation,
+        id: u64,
+        source: &Source,
+        poll: &super::Poll,
+    ) -> io::Result<()> {
         let progress = op.upload.as_mut().ok_or_else(invalid)?;
         progress.0.phase = Phase::Confirmed(Completion::File(id));
         progress.0.transfer_failed = false;
         if poll.baseline.names.get(op.mapping.id) != Some(&op.mapping)
-            || op.upload_target(source, &poll) != Some(id)
+            || op.upload_target(source, poll) != Some(id)
         {
             return Ok(());
         }

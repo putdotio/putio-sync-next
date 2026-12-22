@@ -132,6 +132,11 @@ impl super::Auth {
             profile.deadlines().require_running()?;
             self.ready()?;
             runtime.block_on(self.verify())?;
+            if target.missing_receipt() {
+                let source = Source::new(catalog.clone(), bytes)?;
+                profile.confirm_original(request, &source)?;
+                return Ok(sync_core::profile::RemoteDecision::Inspect);
+            }
             if let Some(after) = after {
                 let source = Source::new(catalog.clone(), bytes)?;
                 profile.confirm_transfer(request, target, after, &source)?;
