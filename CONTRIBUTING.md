@@ -73,7 +73,7 @@ runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab
 - Credentials go to a file in the run's temporary directory.
 
 [`Cloud`](crates/sync-lab/src/cloud.rs) is a stateful put.io stand-in built from the SDK contracts.
-A passing run cannot show that live put.io matches it. Ignored tests name the issue that blocks them.
+A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
 
 ## Hunt for plan bugs
