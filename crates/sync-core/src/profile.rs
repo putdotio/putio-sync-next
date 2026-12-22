@@ -42,25 +42,38 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
     file.sync_all()
 }
 
-fn start_new(root: &Path) -> io::Result<()> {
-    for name in ["config.toml", "config.pending", "runtime.sqlite"] {
-        if fs::symlink_metadata(root.join(name)).is_ok() {
-            return Ok(());
-        }
+fn missing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "config.toml is missing from this profile. Restore the file.",
+    )
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
+}
+
+fn start_new(root: &Path, lock: &File) -> io::Result<()> {
     let staged = root.join("config.new");
-    match fs::remove_file(&staged) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => (),
+    if exists(&staged)? {
+        fs::remove_file(&staged)?;
+    }
+    let config = root.join("config.toml");
+    if exists(&config)? {
+        return Ok(());
+    }
+    if lock.metadata()?.len() != 0
+        || exists(&root.join("runtime.sqlite"))?
+        || exists(&root.join("config.pending"))?
+    {
+        return Err(missing());
     }
     write_new(&staged, DEFAULT_CONFIG)?;
-    renameat_with(
-        CWD,
-        &staged,
-        CWD,
-        root.join("config.toml"),
-        RenameFlags::NOREPLACE,
-    )?;
+    renameat_with(CWD, &staged, CWD, &config, RenameFlags::NOREPLACE)?;
     File::open(root)?.sync_all()
 }
 
@@ -145,7 +158,7 @@ impl Profile {
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                start_new(root)?;
+                start_new(root, &lock)?;
                 (0, String::new(), Bindings::default(), None)
             }
             Err(error) => return Err(error),
@@ -201,10 +214,7 @@ impl Profile {
 
     fn config(&self) -> io::Result<String> {
         read(&self.root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => io::Error::new(
-                error.kind(),
-                "config.toml is missing from this profile. Restore it and restart.",
-            ),
+            io::ErrorKind::NotFound => missing(),
             _ => error,
         })
     }
@@ -553,27 +563,39 @@ mod tests {
 
     #[test]
     fn only_an_empty_profile_receives_default_settings() -> io::Result<()> {
-        let missing = |dir: &Path| {
-            let error = Profile::open(dir).err().expect("missing settings");
-            assert!(error.to_string().contains("config.toml is missing"));
-            assert!(!dir.join("config.toml").exists());
-        };
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
         fs::write(dir.path().join("config.new"), "interrupted")?;
         assert_eq!(Profile::open(dir.path())?.current()?, (1, 1_048_576));
         assert_eq!(fs::read_to_string(&config)?, DEFAULT_CONFIG);
-        assert_eq!(Profile::open(dir.path())?.current()?, (1, 1_048_576));
+        assert!(!dir.path().join("config.new").exists());
 
         fs::remove_file(&config)?;
-        assert!(Profile::open(dir.path())?.refresh().is_err());
+        let mut profile = Profile::open(dir.path())?;
+        assert_eq!(profile.current()?, (1, 1_048_576));
+        assert_eq!(
+            profile.refresh().unwrap_err().to_string(),
+            missing().to_string()
+        );
         assert!(!config.exists());
-        fs::remove_file(dir.path().join("sync.db"))?;
-        missing(dir.path());
+        Ok(())
+    }
 
+    #[test]
+    fn any_saved_state_prevents_default_settings() -> io::Result<()> {
+        for name in ["owner.lock", "runtime.sqlite", "config.pending"] {
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join(name), "saved")?;
+            let error = Profile::open(dir.path()).err().expect("missing settings");
+            assert_eq!(error.to_string(), missing().to_string(), "{name}");
+            assert!(!dir.path().join("config.toml").exists(), "{name}");
+        }
         let dir = tempfile::tempdir()?;
-        std::os::unix::fs::symlink("elsewhere", dir.path().join("config.toml"))?;
+        let config = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("elsewhere", &config)?;
         assert!(Profile::open(dir.path()).is_err());
+        assert_eq!(fs::read_link(&config)?, Path::new("elsewhere"));
+        assert!(!dir.path().join("elsewhere").exists());
         Ok(())
     }
 
