@@ -10,9 +10,9 @@ After successful logout, only the selected profile loses its saved credential.
 
 Remove a managed upload location only after saving a file receipt and checking the session binding.
 
-synced-at: `4dc4cc121142b5e679bfe2d0c3caa5e8dbc1a581`
+synced-at: `83fdf4ea18b00850c76b185dda3ef344563988f0`
 
-[Hosted replay, attempt 2](https://github.com/putdotio/putio-sync-next/actions/runs/50947194672/attempts/2):
+[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/51005232644):
 both platforms refused locked restore, restored both profiles after unlock and caught changed token identity and skipped logout.
 Linux restarted GNOME Keyring. macOS distinguished an unlocked item denial from a locked Keychain.
 Both owners created a session through native storage. Fresh workers resumed at byte four and removed the confirmed session.
@@ -43,10 +43,11 @@ Then check [Vault.cfg](model/Vault.cfg):
 everystate -json Vault.tla
 ```
 
-Require exit 0, `status: ok` and an empty queue. Local macOS ARM64: 36 distinct states.
+Require exit 0, `status: ok` and an empty queue. Linux x86-64: 36 distinct states.
 Exit 13 indicates a liveness violation. Any unexpected exit or property fails verification.
 
 Run the [upload cleanup model and HTTPS journey](features/upload.md) before the hosted checks.
+For sign-in and logout changes, also run the [terminal account switch](features/logout.md#terminal-account-switch).
 
 ## Hosted macOS and Linux
 
@@ -75,7 +76,8 @@ It checks entry presence and session reset. It provides no guarantee of eventual
 `ChangeLock` models denied removal. A failed logout can leave the credential saved.
 The [native fixture](../../../crates/sync-daemon/src/service/auth/vault/native.rs) checks saved identities and restore through loopback TLS.
 Locked removal and process death mid-logout are model-only cases.
-This check excludes daemon dispatch, IPC, live revocation, installed apps and the Windows store.
+The native fixture bypasses daemon dispatch and IPC. The terminal journey exercises both with an in-memory vault.
+Neither covers live revocation, installed apps or the Windows store.
 Deployed authentication needs an approved disposable identity, profile and deployed build.
 
 ## On red
