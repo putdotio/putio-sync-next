@@ -1192,17 +1192,10 @@ fn release_stream(release: Release) -> io::Result<()> {
     ])?;
     assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
     case.verify(SECOND, 4)?;
-    if let Release::Rollback(interrupt) = release {
+    if matches!(release, Release::Rollback(_)) {
         case.verify(THIRD, 6)?;
-        let phase = if interrupt.is_some() {
-            "Installed"
-        } else {
-            "Ambiguous"
-        };
-        case.crash(owner, phase, commit(SECOND))?;
-    } else {
-        drop(owner);
     }
+    drop(owner);
     let result = Profile::open(&case.root)?.stage_with(
         7,
         FIRST,
@@ -1214,7 +1207,16 @@ fn release_stream(release: Release) -> io::Result<()> {
         },
         |_| Ok(()),
     );
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    if let Release::Rollback(interrupt) = release {
+        let phase = if interrupt.is_some() {
+            "Installed"
+        } else {
+            "Ambiguous"
+        };
+        case.crash(case.start()?, phase, commit(SECOND))?;
+    }
     mark_first_as_automatic(&case)?;
     assert!(
         Profile::open(&case.root)?
