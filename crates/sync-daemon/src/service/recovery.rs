@@ -224,6 +224,11 @@ impl DownloadWakeups {
             return Ok(false);
         };
         eprintln!("Cannot reopen download destination: {}", error.kind());
+        self.defer_reconnect(request, root)?;
+        Ok(true)
+    }
+
+    fn defer_reconnect(&mut self, request: &str, root: &Path) -> io::Result<()> {
         let next = sync_testkit::clock(root)
             .and_then(|now| {
                 now.checked_add(Duration::from_secs(30))
@@ -231,7 +236,7 @@ impl DownloadWakeups {
             })
             .inspect_err(|_| self.schedule = Schedule::Resume)?;
         self.reconnect.insert(request.to_owned(), next);
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn next(
@@ -287,7 +292,13 @@ impl DownloadWakeups {
                     Ok(ControlFlow::Continue(())) => {}
                     Err(error) => {
                         eprintln!("Cannot resume fixture download: {}", error.kind());
-                        self.defer_if_unavailable(profile, account, &request, root)?;
+                        sync_testkit::save_barrier(root, "ResumeFailed")
+                            .inspect_err(|_| self.schedule = Schedule::Resume)?;
+                        if sync_core::folders::root_was_missing(&error) {
+                            self.defer_reconnect(&request, root)?;
+                        } else {
+                            self.defer_if_unavailable(profile, account, &request, root)?;
+                        }
                     }
                 }
             }

@@ -7,6 +7,7 @@ pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
+pub use local::root_was_missing;
 pub(crate) use local::{Staging, Volume, capture, descendant, directory_key, receipt, volume};
 pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder};

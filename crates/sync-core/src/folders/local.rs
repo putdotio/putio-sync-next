@@ -305,6 +305,36 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+#[derive(Debug)]
+struct RootOpen(io::Error);
+
+impl std::fmt::Display for RootOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reconnect the original folder. Use a direct path without symlinks.")
+    }
+}
+
+impl std::error::Error for RootOpen {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub fn root_was_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound && error.get_ref().is_some_and(|e| e.is::<RootOpen>())
+}
+
+#[test]
+fn reconnect_requires_a_missing_root() {
+    let missing = io::Error::from(io::ErrorKind::NotFound);
+    assert!(!root_was_missing(&missing));
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+    assert!(!root_was_missing(&io::Error::new(
+        denied.kind(),
+        RootOpen(denied)
+    )));
+}
+
 fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     let mut dir = File::open("/")?;
     let mut parents = Vec::new();
@@ -369,12 +399,7 @@ impl Root {
         if path.iter().any(staging_name) {
             return Err(io::Error::other("Choose a folder outside private staging."));
         }
-        let (dir, parents) = open(path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                "Reconnect the original folder. Use a direct path without symlinks.",
-            )
-        })?;
+        let (dir, parents) = open(path).map_err(|e| io::Error::new(e.kind(), RootOpen(e)))?;
         let id = identity(&dir)?;
         if let Some(original) = expected {
             original.check_identity(&id)?;

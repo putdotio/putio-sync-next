@@ -1897,15 +1897,18 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 
 #[test]
 fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> {
-    for (phase, expected, finished, clock_fault) in [
-        ("Staged", Outcome::Staged, Outcome::Committed, false),
-        (
-            "BeforeInstall",
-            Outcome::Ambiguous,
-            Outcome::Recovered,
-            false,
-        ),
-        ("Staged", Outcome::Staged, Outcome::Committed, true),
+    use Outcome::{Ambiguous, Committed, Recovered, Staged};
+    enum Timing {
+        Later,
+        BeforeRecheck,
+        ClockFault,
+    }
+    for (phase, expected, finished, timing) in [
+        ("Staged", Staged, Committed, Timing::Later),
+        ("BeforeInstall", Ambiguous, Recovered, Timing::Later),
+        ("Staged", Staged, Committed, Timing::ClockFault),
+        ("Staged", Staged, Committed, Timing::BeforeRecheck),
+        ("BeforeInstall", Ambiguous, Recovered, Timing::BeforeRecheck),
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
@@ -1937,7 +1940,13 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
         fs::rename(&case.local, &away)?;
+        let clock_fault = matches!(timing, Timing::ClockFault);
         advance(if clock_fault { "invalid" } else { "120000" })?;
+        if matches!(timing, Timing::BeforeRecheck) {
+            case.hold("ResumeFailed")?;
+            case.paused("ResumeFailed")?;
+            fs::rename(&away, &case.local)?;
+        }
         case.release()?;
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
@@ -1951,7 +1960,9 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
             case.call(Command::Snapshot)?;
             assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         }
-        fs::rename(away, &case.local)?;
+        if !matches!(timing, Timing::BeforeRecheck) {
+            fs::rename(away, &case.local)?;
+        }
         let file = case.local.join(MOVIE);
         advance("149900")?;
         case.call(Command::Snapshot)?;
