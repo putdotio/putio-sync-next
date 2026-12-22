@@ -1811,6 +1811,69 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 }
 
 #[test]
+fn restored_drive_resumes_without_restart_or_reads_into_a_substitute() -> io::Result<()> {
+    reconnect(false)
+}
+
+#[test]
+fn restored_drive_waits_for_the_other_pairs_quota() -> io::Result<()> {
+    reconnect(true)
+}
+
+fn reconnect(limited: bool) -> io::Result<()> {
+    let case = interrupted_pairs()?;
+    let profile = Profile::open(&case.root)?;
+    let requests = profile.interrupted_streams(7)?;
+    let request = requests
+        .iter()
+        .find(|id| profile.operation(7, id).unwrap().mapping.id == 2)
+        .unwrap();
+    drop(profile);
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = stage.metadata()?.ino();
+    let film = 42u64.to_be_bytes();
+    let music = case.local.with_file_name("music").join("track.flac");
+    let away = case.local.with_file_name("away");
+    let advance = |ms: u64| {
+        let temp = case.root.join("next-clock");
+        fs::write(&temp, ms.to_string())?;
+        fs::rename(temp, case.root.join("clock-ms"))
+    };
+    advance(100_000)?;
+    fs::rename(&case.local, &away)?;
+    if limited {
+        case._fixture
+            .limit_next_range(sync_testkit::api::RangeLimit::Last { reset: 190 });
+    }
+    let owner = case.start()?;
+    assert_eq!(fs::read(music)?, 42u64.to_le_bytes());
+    assert!(!case.local.try_exists()?);
+    fs::create_dir(&case.local)?;
+    advance(130_000)?;
+    case.call(Command::Snapshot)?;
+    assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Allocated);
+    assert_eq!(fs::read(&stage)?, &film[..3]);
+    fs::remove_dir(&case.local)?;
+    fs::rename(away, &case.local)?;
+    let file = case.local.join(MOVIE);
+    let due = if limited { 190_000 } else { 160_000 };
+    advance(due - 100)?;
+    case.call(Command::Snapshot)?;
+    assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Allocated);
+    assert!(!file.try_exists()?);
+    advance(due)?;
+    wait(|| file.try_exists())?;
+    assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(file.metadata()?.ino(), inode);
+    assert_eq!(fs::read(file)?, film);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 0, 3, 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Result<()> {
     use sync_testkit::api::{MUSIC_RANGE, RANGE, Record};
     let check = |phase: &str, record: Record, expected: &[(&str, usize)]| {

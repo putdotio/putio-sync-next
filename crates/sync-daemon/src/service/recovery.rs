@@ -204,6 +204,7 @@ enum Schedule {
 pub(super) struct DownloadWakeups {
     schedule: Schedule,
     retries: std::collections::BTreeSet<String>,
+    reconnect: std::collections::BTreeMap<String, SystemTime>,
 }
 
 impl DownloadWakeups {
@@ -223,15 +224,23 @@ impl DownloadWakeups {
         {
             self.schedule = Schedule::Idle;
             self.retries.clear();
+            self.reconnect.clear();
             return Ok(None);
         }
         let mut pending = profile.interrupted_streams(account)?;
+        self.reconnect.retain(|id, _| pending.contains(id));
         if pending.is_empty() {
             self.schedule = Schedule::Idle;
             self.retries.clear();
             return Ok(None);
         }
         let now = sync_testkit::clock(root)?;
+        self.retries.extend(
+            self.reconnect
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(id, _)| id.clone()),
+        );
         let due = matches!(self.schedule, Schedule::Resume)
             || matches!(self.schedule, Schedule::Waiting(at) if at <= now);
         if due || !self.retries.is_empty() {
@@ -240,6 +249,16 @@ impl DownloadWakeups {
             self.schedule = Schedule::Idle;
             let mut selected = pending.into_iter();
             while let Some(request) = selected.next() {
+                if self.reconnect.get(&request).is_some_and(|at| *at > now) {
+                    continue;
+                }
+                self.reconnect.remove(&request);
+                if let Err(error) = profile.check_download_destination(account, &request) {
+                    eprintln!("Cannot reopen download destination: {}", error.kind());
+                    self.reconnect
+                        .insert(request, now + Duration::from_secs(30));
+                    continue;
+                }
                 match resume_stream(profile, root, account, &request, &control) {
                     Ok(ControlFlow::Break(())) => {
                         self.retries.insert(request);
@@ -275,7 +294,11 @@ impl DownloadWakeups {
             next = earliest_resume(next, api, retry, media);
         }
         self.schedule = next.map_or(Schedule::Idle, Schedule::Waiting);
-        let Some(at) = next else {
+        let Some(at) = next
+            .into_iter()
+            .chain(self.reconnect.values().copied())
+            .min()
+        else {
             return Ok(None);
         };
         let remaining = at
