@@ -765,6 +765,7 @@ impl Journal {
         }
         let insert = matches!(mutation, Mutation::Insert);
         if insert && op.remote_update() {
+            Deadlines::check_running(&tx)?;
             Deadlines::check_api(&tx)?;
         }
         if insert && matches!(op.outcome, Outcome::Intent) {

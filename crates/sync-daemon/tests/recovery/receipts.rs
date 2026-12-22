@@ -67,6 +67,41 @@ fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
 }
 
 #[test]
+fn stop_during_upload_preflight_prevents_reservation_and_post() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    drop(owner);
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    let before = profile.runtime()?.0;
+    let error = profile
+        .begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
+            let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+            Ok(|_: sync_core::profile::upload::Creation<'_>| panic!("POST after Stop"))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (before + 1, true));
+    assert!(profile.operation(7, SECOND).is_err());
+    profile.stop(false)?;
+    drop(profile);
+    submit(&case, 2, SECOND, Some(Completion::File(2)))?;
+    Ok(())
+}
+
+#[test]
 fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;
