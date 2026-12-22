@@ -198,6 +198,12 @@ pub(super) fn receipt_server(
             status(55, "DOWNLOADING", Some(42)),
             status(55, "SEEDING", Some(42)),
             status(55, "ERROR", Some(42)),
+        ] {
+            script.extend([ok(VALIDATE, USER), reply]);
+        }
+        script.extend([ok(VALIDATE, USER), listing(), ok(VALIDATE, USER)]);
+        for reply in [
+            status(55, "ERROR", Some(42)),
             status(55, "COMPLETED", None),
             status(55, "COMPLETED", Some(99)),
         ] {
