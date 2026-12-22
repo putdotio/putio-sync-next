@@ -2367,7 +2367,12 @@ fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<
 
 #[test]
 fn moving_a_nested_parent_before_install_keeps_the_stage_private() -> io::Result<()> {
-    for replacing in [false, true] {
+    for (phase, replacing, substitute) in [
+        ("BeforeBackup", true, Substitute::Copy),
+        ("BeforeBackup", true, Substitute::Original),
+        ("BeforeInstall", false, Substitute::Empty),
+        ("BeforeInstall", true, Substitute::Empty),
+    ] {
         let case = Case::new()?;
         let owner = case.pair()?;
         let parent = case.local.join("Extras");
@@ -2379,22 +2384,27 @@ fn moving_a_nested_parent_before_install_keeps_the_stage_private() -> io::Result
             assert_eq!(case.status(rescan(2))?, Outcome::Committed);
         }
         case.files(&[(2, nested, b"new")])?;
-        case.hold("BeforeInstall")?;
+        let old = replacing
+            .then(|| parent.join(MOVIE).metadata().map(|m| m.ino()))
+            .transpose()?;
+        case.hold(phase)?;
         thread::scope(|scope| -> io::Result<()> {
             let result = scope.spawn(|| case.call(rescan(2)));
-            case.paused("BeforeInstall")?;
+            case.paused(phase)?;
             fs::rename(&parent, &away)?;
             fs::create_dir(&parent)?;
+            substitute.populate(&away, &parent)?;
             case.release()?;
             assert!(result.join().unwrap().is_err());
             Ok(())
         })?;
-        assert!(
-            !away.join(MOVIE).try_exists()?,
-            "published outside the pair"
-        );
-        assert!(!parent.join(MOVIE).try_exists()?);
-        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        let operation = case.call(Command::Snapshot)?.operation.unwrap();
+        assert_eq!(operation.outcome, Outcome::Ambiguous);
+        let request = operation.request;
+        if phase == "BeforeBackup" {
+            assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+        }
+        substitute.check(&away, &parent, old)?;
         let stage = case.root.join(format!("{request}.stage"));
         let inode = stage.metadata()?.ino();
         assert_eq!(fs::read(&stage)?, b"new");
