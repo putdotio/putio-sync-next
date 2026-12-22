@@ -671,14 +671,22 @@ impl Journal {
         self.write(op, Mutation::Readback(previous), None, |_| Ok(()))
     }
 
+    pub(super) fn finish_readback(
+        &mut self,
+        previous: &Operation,
+        op: &Operation,
+        baseline: Baseline,
+    ) -> io::Result<()> {
+        self.finish_with(op, Mutation::Readback(previous), Some(baseline), |_| Ok(()))
+    }
+
     pub(super) fn finish(
         &mut self,
         op: &Operation,
         baseline: Option<Baseline>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let key = op.pair_key()?;
-        self.write(
+        self.finish_with(
             op,
             if matches!(op.outcome, Outcome::Removed(_)) {
                 Mutation::Insert
@@ -687,7 +695,18 @@ impl Journal {
             },
             baseline,
             observe,
-        )?;
+        )
+    }
+
+    fn finish_with(
+        &mut self,
+        op: &Operation,
+        mutation: Mutation<'_>,
+        baseline: Option<Baseline>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let key = op.pair_key()?;
+        self.write(op, mutation, baseline, observe)?;
         self.downloads.entry(key).or_default().record(op);
         Ok(())
     }

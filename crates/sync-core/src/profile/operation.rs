@@ -725,6 +725,7 @@ impl Profile {
             if !self.can_reconcile_upload(&op, target)? {
                 return Ok(RemoteDecision::Inspect);
             }
+            let pending = op.clone();
             if target == remote && op.confirmed_file().is_some() {
                 op.upload = None;
             } else if target != remote {
@@ -736,7 +737,7 @@ impl Profile {
             }
             op.baseline = poll.baseline.revision;
             op.outcome = Outcome::Recovered(file);
-            self.journal.finish(&op, Some(poll.baseline), |_| Ok(()))?;
+            self.journal.finish_readback(&pending, &op, poll.baseline)?;
             return Ok(RemoteDecision::Recovered);
         }
         let mapping = saved.names.get(remote).ok_or_else(stale)?;
