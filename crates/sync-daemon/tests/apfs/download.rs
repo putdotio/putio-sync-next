@@ -12,6 +12,8 @@ use sync_testkit::api::{Client, Fixture, NAME, RANGE, VALIDATE};
 
 pub(super) const COMPLETE: &str =
     "APFS download=published ranges=0,3 replacement=unchanged restart=committed next_plan=empty";
+pub(super) const AUTOMATIC: &str =
+    "APFS automatic=committed replacement=unchanged ranges=0,3 inode=preserved";
 pub(super) const FIRST: &str = "APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored";
 const REQUEST: &str = "00000000000000000000000000000001";
 const DATA: &[u8; 8] = b"abcdefgh";
@@ -239,6 +241,102 @@ fn interrupted_refresh(profile: &Path, films: &Path, name: &str) -> io::Result<S
     Ok(pending.id)
 }
 
+fn automatic_return(
+    profile: &Path,
+    folder: &Path,
+    unplug: impl FnOnce() -> io::Result<()>,
+    replace: impl FnOnce() -> io::Result<()>,
+    reconnect: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let fixture = Fixture::start(u64::from_be_bytes(*DATA))?;
+    fs::create_dir(profile)?;
+    fs::set_permissions(profile, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(folder)?;
+    fs::write(profile.join("endpoint"), &fixture.address)?;
+    fs::write(profile.join("credential"), &fixture.token)?;
+    fs::write(profile.join("config.toml"), "download_limit_kib = 100\n")?;
+    fs::write(
+        profile.join("replica.json"),
+        serde_json::to_vec(&[(2, NAME, DATA)])?,
+    )?;
+    let config = format!(
+        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n",
+        folder.canonicalize()?
+    );
+    let mut owner = Profile::open(profile)?;
+    let catalog = source()?.catalog;
+    let token = owner.preview(&catalog, 1, config)?.token.clone();
+    owner.apply(&catalog, &token, |_| Ok(()))?;
+    drop(owner);
+    for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+        fs::write(profile.join(marker), [])?;
+    }
+    let daemon = start(profile)?;
+    let error = call(
+        profile,
+        Command::RescanLocal {
+            account: 7,
+            revision: 2,
+            name: "films".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("interrupted range"), "{error}");
+    let saved = call(profile, Command::Snapshot)?;
+    let op = saved.operation.unwrap();
+    assert_eq!(op.outcome, Outcome::Allocated);
+    drop(daemon);
+    fs::remove_file(profile.join("interrupt-range"))?;
+    let State::Allocated(receipt) = Profile::open(profile)?.operation(7, &op.request)?.outcome
+    else {
+        panic!("missing automatic stage")
+    };
+    let marker = fs::read(folder.join(".putio-sync-root"))?;
+    let advance = |ms: &str| {
+        let temp = profile.join("next-clock");
+        fs::write(&temp, ms)?;
+        fs::rename(temp, profile.join("clock-ms"))
+    };
+    advance("100000")?;
+    unplug()?;
+    assert!(!folder.try_exists()?);
+    let daemon = start(profile)?;
+    assert_eq!(call(profile, Command::Snapshot)?.cursor, saved.cursor);
+    replace()?;
+    fs::create_dir(folder)?;
+    fs::write(folder.join(".putio-sync-root"), marker)?;
+    let before = tree(folder)?;
+    advance("130000")?;
+    call(profile, Command::Snapshot)?;
+    assert_eq!(call(profile, Command::Snapshot)?.cursor, saved.cursor);
+    assert!(tree(folder)? == before);
+    reconnect()?;
+    let target = folder.join(NAME);
+    advance("159900")?;
+    call(profile, Command::Snapshot)?;
+    assert_eq!(call(profile, Command::Snapshot)?.cursor, saved.cursor);
+    assert!(!target.try_exists()?);
+    advance("160000")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !target.try_exists()? {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other("automatic folder return timed out"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let finished = call(profile, Command::Snapshot)?.operation.unwrap();
+    assert_eq!(finished.request, op.request);
+    assert_eq!(finished.outcome, Outcome::Committed);
+    assert_eq!(target.metadata()?.ino(), receipt.identity);
+    assert_eq!(fs::read(target)?, DATA);
+    drop(daemon);
+    let record = fixture.finish()?;
+    assert_eq!(record.range_starts, [0, 3]);
+    assert!(record.uploaded.is_empty());
+    eprintln!("{AUTOMATIC}");
+    Ok(())
+}
+
 fn first_download(
     profile: &Path,
     films: &Path,
@@ -290,15 +388,25 @@ fn first_download(
         assert_eq!(snapshot.revision, revision);
         Ok(())
     };
-    unplug()?;
-    refuse("Reconnect the original folder")?;
-    assert!(!films.try_exists()?);
-    replace()?;
-    assert_eq!(fs::read(films.join(".putio-sync-root"))?, marker);
-    let replacement = tree(films)?;
-    refuse("Restore the original drive")?;
-    assert!(tree(films)? == replacement);
-    reconnect()?;
+    automatic_return(
+        &profile.with_file_name("retry"),
+        &films.with_file_name("Auto"),
+        || {
+            unplug()?;
+            refuse("Reconnect the original folder")?;
+            assert!(!films.try_exists()?);
+            Ok(())
+        },
+        || {
+            replace()?;
+            assert_eq!(fs::read(films.join(".putio-sync-root"))?, marker);
+            let replacement = tree(films)?;
+            refuse("Restore the original drive")?;
+            assert!(tree(films)? == replacement);
+            Ok(())
+        },
+        reconnect,
+    )?;
     assert_eq!(fs::read(films.join(NAME))?, b"replaced");
     let cursor = {
         let mut owner = Profile::open(profile)?;
@@ -443,9 +551,14 @@ fn replay_stream_and_restart_with_directories_on_one_volume() -> io::Result<()> 
     first_download(
         &profile,
         &films,
-        || fs::rename(&films, &away),
+        || {
+            fs::rename(base.join("Auto"), base.join("auto-away"))?;
+            fs::rename(&films, &away)
+        },
         || fs::rename(base.join("replacement"), &films),
         || {
+            fs::rename(base.join("Auto"), base.join("auto-other"))?;
+            fs::rename(base.join("auto-away"), base.join("Auto"))?;
             fs::rename(&films, base.join("replacement"))?;
             fs::rename(&away, &films)
         },
