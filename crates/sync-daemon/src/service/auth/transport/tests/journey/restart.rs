@@ -633,10 +633,10 @@ fn resolve_transfer(root: &Path) -> io::Result<()> {
     };
     receipt_server(ReceiptCase::Transfer, |transport| {
         let mut profile = Profile::open(root)?;
-        let mut replay = plan(transport, &mut profile)?;
+        let mut replay = plan(transport.clone(), &mut profile)?;
         let before = profile.runtime()?;
         assert!(replay(&mut profile).is_err(), "wrong transfer ID accepted");
-        for step in 0..7 {
+        for step in 0..3 {
             replay(&mut profile)?;
             let failed = step >= 2;
             assert_eq!(profile.runtime()?, (before.0 + u64::from(failed), before.1));
@@ -647,6 +647,20 @@ fn resolve_transfer(root: &Path) -> io::Result<()> {
             );
             assert!(profile.upload_wakeups(7)?.is_empty());
             assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 2);
+        }
+        let failed = profile.inspect_operation(7, REQUEST)?;
+        let saved = profile.runtime()?;
+        drop(replay);
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        assert_eq!(profile.inspect_operation(7, REQUEST)?, failed);
+        assert!(profile.upload_wakeups(7)?.is_empty());
+        let mut replay = plan(transport, &mut profile)?;
+        for _ in 0..5 {
+            replay(&mut profile)?;
+            assert_eq!(profile.runtime()?, saved);
+            assert_eq!(profile.inspect_operation(7, REQUEST)?, failed);
+            assert!(profile.upload_wakeups(7)?.is_empty());
         }
         replay(&mut profile)?;
         drop(profile);
