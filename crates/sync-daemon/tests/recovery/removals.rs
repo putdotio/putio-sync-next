@@ -1897,32 +1897,36 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 
 #[test]
 fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> {
+    resume_after_folder_loss(false)?;
+    resume_after_folder_loss(true)
+}
+
+fn resume_after_folder_loss(nested: bool) -> io::Result<()> {
     use Outcome::{Ambiguous, Committed, Recovered, Staged};
+    #[derive(Debug)]
     enum Timing {
         Later,
-        BeforeRecheck,
-        NestedBeforeRecheck,
+        BeforeRetryScheduled,
         ClockFault,
     }
     for (phase, expected, finished, timing) in [
         ("Staged", Staged, Committed, Timing::Later),
         ("BeforeInstall", Ambiguous, Recovered, Timing::Later),
         ("Staged", Staged, Committed, Timing::ClockFault),
-        ("Staged", Staged, Committed, Timing::BeforeRecheck),
-        ("BeforeInstall", Ambiguous, Recovered, Timing::BeforeRecheck),
+        ("BeforeInstall", Ambiguous, Recovered, Timing::ClockFault),
+        ("Staged", Staged, Committed, Timing::BeforeRetryScheduled),
         (
             "BeforeInstall",
             Ambiguous,
             Recovered,
-            Timing::NestedBeforeRecheck,
+            Timing::BeforeRetryScheduled,
         ),
-        ("Staged", Staged, Committed, Timing::NestedBeforeRecheck),
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
         let bytes = 42u64.to_be_bytes();
-        let early = matches!(timing, Timing::BeforeRecheck | Timing::NestedBeforeRecheck);
-        let (folder, movie) = if matches!(timing, Timing::NestedBeforeRecheck) {
+        let early = matches!(timing, Timing::BeforeRetryScheduled);
+        let (folder, movie) = if nested {
             let folder = case.local.join("Extras");
             fs::create_dir(&folder)?;
             (folder, "Extras/movie.mp4")
@@ -1956,12 +1960,22 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
         fs::rename(&folder, &away)?;
+        let context = format!("{movie} at {phase} ({timing:?})");
+        let restore = || -> io::Result<()> {
+            assert!(away.is_dir(), "{context}");
+            assert!(!away.join(MOVIE).try_exists()?, "{context}");
+            assert!(!folder.try_exists()?, "{context}");
+            if nested {
+                assert!(!case.local.join(MOVIE).try_exists()?, "{context}");
+            }
+            fs::rename(&away, &folder)
+        };
         let clock_fault = matches!(timing, Timing::ClockFault);
         advance(if clock_fault { "invalid" } else { "120000" })?;
         if early {
             case.hold("ResumeFailed")?;
             case.paused("ResumeFailed")?;
-            fs::rename(&away, &folder)?;
+            restore()?;
         }
         case.release()?;
         assert_eq!(
@@ -1969,7 +1983,6 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
             expected,
             "{phase}"
         );
-        assert!(!away.join(MOVIE).try_exists()?);
         assert_eq!(fs::read(&stage)?, bytes);
         if clock_fault {
             advance("120000")?;
@@ -1977,7 +1990,7 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
             assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         }
         if !early {
-            fs::rename(away, &folder)?;
+            restore()?;
         }
         let file = case.local.join(movie);
         advance("149900")?;
@@ -1985,10 +1998,14 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         assert!(!file.try_exists()?);
         advance("150000")?;
-        wait(|| file.try_exists()).map_err(|e| io::Error::other(format!("{phase}: {e}")))?;
+        wait(|| file.try_exists())
+            .map_err(|e| io::Error::other(format!("{phase}: {e} ({movie}, {timing:?})")))?;
         assert_eq!(case.status(op(&request, Step::Inspect))?, finished);
         assert_eq!(file.metadata()?.ino(), inode);
         assert_eq!(fs::read(file)?, bytes);
+        if nested {
+            assert!(!case.local.join(MOVIE).try_exists()?, "{context}");
+        }
         drop(owner);
         let record = case._fixture.finish()?;
         assert_eq!(record.range_starts, [0, 3]);
