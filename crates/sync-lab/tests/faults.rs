@@ -70,7 +70,7 @@ impl Films {
             .collect();
         assert_eq!(found.len(), expected.len());
         assert!(expected.iter().all(|item| found.contains(item)));
-        assert_eq!(self.lab.cloud.unexpected(), [""; 0]);
+        assert_eq!(self.lab.cloud.take_unexpected(), [""; 0]);
         let mut requests = self.lab.cloud.take_requests();
         requests.sort();
         Ok(requests)

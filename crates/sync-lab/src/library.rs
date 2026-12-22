@@ -134,7 +134,11 @@ impl Library {
         let same = |node: &Node| node.name.to_lowercase() == name.to_lowercase();
         let name = if self.children(parent).any(|(_, node)| same(node)) {
             match name.rsplit_once('.') {
-                Some((stem, extension)) if extension == extension.to_lowercase() => {
+                Some((stem, extension))
+                    if !stem.is_empty()
+                        && !extension.is_empty()
+                        && extension == extension.to_lowercase() =>
+                {
                     format!("{stem} {}.{extension}", self.next)
                 }
                 Some((stem, _)) => format!("{stem} {}", self.next),

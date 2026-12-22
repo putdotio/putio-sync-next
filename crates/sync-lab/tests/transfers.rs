@@ -293,6 +293,8 @@ async fn uploads_never_replace_a_file() -> Result {
         ("FILM.mkv", "FILM {}.mkv"),
         ("film.MKV", "film {}"),
         ("50%25 a%20b", "50% a b"),
+        (".bashrc", ".bashrc"),
+        (".bashrc", " {}"),
     ] {
         let upload = peer.create(name).await?;
         let (file, _) = peer.finish(&upload, &source).await?;
@@ -399,24 +401,31 @@ async fn a_refused_offset_is_refreshed_for_the_next_chunk() -> Result {
 }
 
 #[tokio::test]
-async fn starting_over_refuses_the_older_chunk() -> Result {
-    let (mut peer, source) = (Peer::new()?, source());
-    let upload = peer.create("New.mkv").await?;
-    peer.cloud.set_link(Link {
-        delay: Duration::ZERO,
-        pace: Duration::from_millis(10),
-    });
-    let mut other = peer.client.fork();
-    let (older, newer) = tokio::join!(peer.client.append(&upload, 0, source.clone()), async {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        other.append(&upload, 0, source.clone()).await
-    });
-    assert_eq!(older.unwrap_err().code, Some(ApiCode::OffsetMismatch));
-    let Append::File(file, _) = newer? else {
-        return Err("not finished".into());
-    };
-    let stored = peer.cloud.library(|library| library.bytes(file.get()))?;
-    assert_eq!(stored, source);
+async fn a_newer_chunk_takes_over_from_an_older_one() -> Result {
+    for from in [0, CHUNK] {
+        let (mut peer, source) = (Peer::new()?, source());
+        let upload = peer.create("New.mkv").await?;
+        if from > 0 {
+            let first = source[..from].to_vec();
+            peer.client.append(&upload, 0, first).await?;
+        }
+        peer.cloud.set_link(Link {
+            delay: Duration::ZERO,
+            pace: Duration::from_millis(10),
+        });
+        let mut other = peer.client.fork();
+        let (at, rest) = (from as u64, source[from..].to_vec());
+        let (older, newer) = tokio::join!(peer.client.append(&upload, at, rest.clone()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            other.append(&upload, at, rest).await
+        });
+        assert_eq!(older.unwrap_err().code, Some(ApiCode::OffsetMismatch));
+        let Append::File(file, _) = newer? else {
+            return Err("not finished".into());
+        };
+        let stored = peer.cloud.library(|library| library.bytes(file.get()))?;
+        assert_eq!(stored, source);
+    }
     Ok(())
 }
 
@@ -449,6 +458,26 @@ async fn overlapping_chunks_keep_one_intact_file() -> Result {
     let stored = peer.cloud.library(|library| library.bytes(file.get()))?;
     assert_eq!(stored, source);
     assert_eq!(peer.names(peer.folder).await?, ["Film.mkv", "New.mkv"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_last_byte_saves_nothing() -> Result {
+    let mut peer = Peer::new()?;
+    let parent = FileId::new(peer.folder);
+    let upload = peer.client.create_upload("New.mkv", parent, 10).await?;
+    peer.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(400),
+    });
+    let mut other = peer.client.fork();
+    let (sent, cancelled) = tokio::join!(peer.client.append(&upload, 0, vec![7; 10]), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        other.terminate(&upload).await
+    });
+    cancelled?;
+    assert_eq!(sent.unwrap_err().code, Some(ApiCode::OffsetMismatch));
+    assert_eq!(peer.names(peer.folder).await?, ["Film.mkv"]);
     Ok(())
 }
 
@@ -517,9 +546,109 @@ async fn a_refused_chunk_stores_nothing_and_hears_why() -> Result {
 }
 
 #[tokio::test]
-#[should_panic(expected = "CutUpload) had nothing to change")]
-async fn a_fault_that_cannot_happen_fails_the_run() {
-    let mut peer = Peer::new().unwrap();
+async fn an_offset_check_during_a_chunk_reports_the_last_saved_offset() -> Result {
+    let (mut peer, source) = (Peer::new()?, source());
+    let upload = peer.create("New.mkv").await?;
+    peer.client
+        .append(&upload, 0, source[..CHUNK].to_vec())
+        .await?;
+    peer.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(20),
+    });
+    let mut other = peer.client.fork();
+    let rest = source[CHUNK..].to_vec();
+    let busy = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        other.upload_offset(&upload).await
+    };
+    tokio::select! {
+        _ = peer.client.append(&upload, CHUNK as u64, rest) => return Err("too fast".into()),
+        offset = busy => assert_eq!(offset?, UploadState::ResumeAt(CHUNK as u64)),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match other.upload_offset(&upload).await? {
+            UploadState::ResumeAt(offset) if offset > CHUNK as u64 => break,
+            _ => assert!(
+                Instant::now() < deadline,
+                "the abandoned chunk was not saved"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (file, _) = peer.finish(&upload, &source).await?;
+    assert_eq!(peer.cloud.library(|library| library.bytes(file))?, source);
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_and_faults_outside_the_plan_are_reported() -> Result {
+    let mut peer = Peer::new()?;
+    let token = format!("Token {}", peer.cloud.token());
+    let url = "https://upload.put.io/files/";
+    for metadata in [
+        "name YQ==,parent_id MA==",
+        "name YQ==,parent_id MA==,no-torrent dHJ1ZQ==,overwrite dHJ1ZQ==",
+    ] {
+        let headers = [
+            ("Tus-Resumable", "1.0.0"),
+            ("Authorization", token.as_str()),
+            ("Upload-Length", "1"),
+            ("Upload-Metadata", metadata),
+        ];
+        assert_eq!(peer.raw("POST", url, &headers, &[]).await?.status, 404);
+        assert_eq!(peer.cloud.take_unexpected().len(), 1);
+    }
+    let parent = FileId::new(peer.folder);
+    let upload = peer.client.create_upload("New.mkv", parent, 1).await?;
+    let headers = [
+        ("Tus-Resumable", "1.0.0"),
+        ("Authorization", token.as_str()),
+        ("Content-Type", "application/offset+octet-stream"),
+        ("Upload-Offset", "0"),
+    ];
+    let long = peer
+        .raw("PATCH", upload.location(), &headers, b"ab")
+        .await?;
+    assert_eq!(long.status, 404);
+    assert_eq!(peer.cloud.take_unexpected().len(), 1);
+
+    for fault in [Fault::CutUpload, Fault::ShortListing] {
+        peer.cloud.fail(0, fault);
+        peer.names(0).await?;
+        let found = peer.cloud.take_unexpected();
+        assert_eq!(found, [format!("{fault:?} had nothing to change")]);
+    }
+    peer.cloud.fail(0, Fault::Corrupt);
+    peer.client.append(&upload, 0, vec![1]).await?;
+    assert_eq!(
+        peer.cloud.take_unexpected(),
+        ["Corrupt had nothing to change"]
+    );
+    peer.cloud.fail(
+        0,
+        Fault::Spent {
+            seconds: 60,
+            early: 0,
+        },
+    );
+    peer.cloud.fail(1, Fault::Unavailable);
+    for _ in 0..2 {
+        let list = "https://api.put.io/v2/files/list?parent_id=0&per_page=1000";
+        let sign = [("Authorization", token.as_str())];
+        assert_eq!(peer.raw("GET", list, &sign, &[]).await?.status, 429);
+    }
+    assert_eq!(
+        peer.cloud.take_unexpected(),
+        ["Unavailable had nothing to change"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[should_panic(expected = "CutUpload never happened")]
+async fn a_fault_that_never_happens_fails_the_run() {
+    let peer = Peer::new().unwrap();
     peer.cloud.fail(0, Fault::CutUpload);
-    peer.names(0).await.unwrap();
 }

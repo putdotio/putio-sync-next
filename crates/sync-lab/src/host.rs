@@ -23,6 +23,7 @@ fn setting(name: &str) -> io::Result<std::ffi::OsString> {
 pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder> {
     let certificate = Certificate::from_der(certificate).map_err(io::Error::other)?;
     Ok(Client::builder()
+        .no_proxy()
         .tls_built_in_root_certs(false)
         .add_root_certificate(certificate)
         .dns_resolver(Arc::new(Everywhere(route))))

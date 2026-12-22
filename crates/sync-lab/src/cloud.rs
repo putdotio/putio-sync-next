@@ -72,13 +72,22 @@ struct Session {
     length: usize,
     /// Bytes in storage. `None` before the first chunk and after a cancel.
     stored: Option<Vec<u8>>,
-    /// The offset put.io last recorded. A cut leaves it behind until the next HEAD.
+    /// The offset storage reports. It moves when a chunk ends, even in a cut.
+    saved: usize,
+    /// The offset the upload server expects. A cut leaves it behind until the next HEAD.
     recorded: usize,
 }
 
-impl Session {
-    fn offset(&self) -> usize {
-        self.stored.as_ref().map_or(0, Vec::len)
+/// Saves the offset when a chunk ends for any reason, including a client that leaves.
+struct Chunk<'a> {
+    state: &'a Mutex<State>,
+    call: &'a Call,
+    at: usize,
+}
+
+impl Drop for Chunk<'_> {
+    fn drop(&mut self) {
+        lock(self.state).save(self.call, self.at);
     }
 }
 
@@ -98,6 +107,7 @@ struct State {
     spent_until: Option<(SystemTime, u64)>,
     spent: [usize; 2],
     refused: usize,
+    shortened: bool,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -149,6 +159,7 @@ impl Cloud {
             spent_until: None,
             spent: [0; 2],
             refused: 0,
+            shortened: false,
         }));
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -224,9 +235,18 @@ impl Cloud {
         std::mem::take(&mut lock(&self.state).refused)
     }
 
-    /// Requests no put.io endpoint in this stand-in accepts.
-    pub fn unexpected(&self) -> Vec<String> {
-        lock(&self.state).unexpected.clone()
+    /// Take the requests this stand-in does not accept, and the faults that changed nothing.
+    /// Any left when the run ends fail it.
+    pub fn take_unexpected(&self) -> Vec<String> {
+        let mut state = lock(&self.state);
+        let unused = std::mem::take(&mut state.faults);
+        let mut found = std::mem::take(&mut state.unexpected);
+        found.extend(
+            unused
+                .values()
+                .map(|fault| format!("{fault:?} never happened")),
+        );
+        found
     }
 }
 
@@ -238,9 +258,9 @@ impl Drop for Cloud {
         }
         if !thread::panicking() {
             assert_eq!(
-                self.unexpected(),
+                self.take_unexpected(),
                 [""; 0],
-                "the lab saw unexpected requests"
+                "the run was not as planned"
             );
         }
     }
@@ -403,6 +423,7 @@ async fn answer(
         API => lock(&state).exceeded(&call),
         _ => None,
     };
+    let spent = quota.is_some();
     let refusal = match fault {
         _ if quota.is_some() => quota,
         Some(Fault::Unavailable) => Some(refuse(
@@ -440,10 +461,12 @@ async fn answer(
     let length = reply.body.len();
     let void = match fault {
         Some(Fault::CutUpload) => true,
+        Some(Fault::ShortListing) => !std::mem::take(&mut lock(&state).shortened),
+        Some(Fault::Limited(_) | Fault::Unavailable) => spent,
         Some(Fault::Corrupt) => length == 0,
         _ => false,
     };
-    if void {
+    if let Some(fault) = fault.filter(|_| void) {
         let line = format!("{fault:?} had nothing to change");
         lock(&state).unexpected.push(line);
     }
@@ -508,7 +531,7 @@ async fn receive(
     link: Link,
 ) -> io::Result<Option<Reply>> {
     let resumed = lock(state).resume(call);
-    let (mut at, length) = match resumed {
+    let (at, length) = match resumed {
         Ok(place) => place,
         Err(reply) => {
             drain(body).await;
@@ -523,6 +546,7 @@ async fn receive(
         drain(body).await;
         return Ok(None);
     };
+    let mut chunk = Chunk { state, call, at };
     let stop = match fault {
         Some(Fault::CutUpload) if sent > 1 => at + sent / 2,
         _ => usize::MAX,
@@ -533,20 +557,22 @@ async fn receive(
             continue;
         };
         for block in data.chunks(BLOCK) {
-            let block = &block[..block.len().min(stop - at)];
-            let appended = lock(state).append(call, at, block);
+            let block = &block[..block.len().min(stop - chunk.at)];
+            let appended = lock(state).append(call, chunk.at, block);
             if let Err(reply) = appended {
                 drain(body).await;
                 return Ok(Some(reply));
             }
-            at += block.len();
-            if at == stop {
+            chunk.at += block.len();
+            if chunk.at == stop {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             wait(link.pace).await;
         }
     }
-    Ok(Some(lock(state).finish(call, at)))
+    let end = chunk.at;
+    drop(chunk);
+    Ok(Some(lock(state).finish(call, end)))
 }
 
 fn timestamp(tick: u64) -> String {
@@ -722,7 +748,7 @@ impl State {
         )
     }
 
-    fn list(&self, parent: u64, returned: usize, size: usize, short: bool) -> Reply {
+    fn list(&mut self, parent: u64, returned: usize, size: usize, short: bool) -> Reply {
         let folder = match self.library.node(parent) {
             Some(node) if node.file.is_none() => describe(parent, node),
             None if parent == ROOT => root(),
@@ -734,6 +760,7 @@ impl State {
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
         let total = files.len();
         let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
+        self.shortened = short && end < total;
         let more = end < total && !short;
         let mut body = json!({
             "status": "OK",
@@ -834,7 +861,7 @@ impl State {
         };
         match call.method {
             Method::HEAD => {
-                session.recorded = session.offset();
+                session.recorded = session.saved;
                 Some(tus(
                     StatusCode::OK,
                     vec![
@@ -844,7 +871,10 @@ impl State {
                 ))
             }
             Method::DELETE => Some(match session.stored.take() {
-                Some(_) => tus(StatusCode::NO_CONTENT, vec![]),
+                Some(_) => {
+                    session.saved = 0;
+                    tus(StatusCode::NO_CONTENT, vec![])
+                }
                 None => tus(StatusCode::INTERNAL_SERVER_ERROR, vec![]),
             }),
             _ => None,
@@ -870,12 +900,14 @@ impl State {
             parent: fields.get("parent_id")?.parse().ok()?,
             length: call.header("Upload-Length")?.parse().ok()?,
             stored: None,
+            saved: 0,
             recorded: 0,
         }));
         Some(tus(StatusCode::CREATED, vec![("Location", location)]))
     }
 
     /// Accept a chunk at the recorded offset. Offset zero starts over.
+    /// The newest chunk wins an overlap. On put.io both keep writing and either can win.
     fn resume(&mut self, call: &Call) -> Result<(usize, usize), Reply> {
         let status = |status| Err(tus(status, vec![]));
         let Some(session) = self.session(call)? else {
@@ -892,9 +924,13 @@ impl State {
         }
         if offset == 0 {
             session.stored = Some(Vec::new());
-        } else if session.offset() != offset {
-            session.recorded = session.offset();
+            session.saved = 0;
+        } else if session.saved != offset {
+            session.recorded = session.saved;
             return status(StatusCode::CONFLICT);
+        }
+        if let Some(stored) = &mut session.stored {
+            stored.truncate(offset);
         }
         Ok((offset, session.length))
     }
@@ -911,6 +947,17 @@ impl State {
         Ok(())
     }
 
+    fn save(&mut self, call: &Call, at: usize) {
+        if let Ok(Some(session)) = self.session(call)
+            && session
+                .stored
+                .as_ref()
+                .is_some_and(|stored| stored.len() == at)
+        {
+            session.saved = at;
+        }
+    }
+
     /// Record the new offset. The last byte ends the session, even when saving the file fails.
     fn finish(&mut self, call: &Call, end: usize) -> Reply {
         let mut headers = vec![("Upload-Offset", end.to_string())];
@@ -918,9 +965,11 @@ impl State {
             Ok(slot) => slot,
             Err(reply) => return reply,
         };
-        if let Some(session) = slot.as_mut() {
-            session.recorded = end;
-        }
+        let current = |session: &&mut Session| session.stored.as_ref().map(Vec::len) == Some(end);
+        let Some(session) = slot.as_mut().filter(current) else {
+            return tus(StatusCode::CONFLICT, vec![]);
+        };
+        session.recorded = end;
         if let Some(done) = slot.take_if(|session| session.length == end) {
             let bytes = done.stored.unwrap_or_default().into();
             let Some((id, crc32)) = self.library.upload(done.parent, &done.name, bytes) else {
