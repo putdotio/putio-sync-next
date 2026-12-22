@@ -14,7 +14,11 @@ fn send_with_reply(case: &Case, command: Command, read_reply: bool) -> io::Resul
     if !read_reply {
         stream.shutdown(std::net::Shutdown::Read)?;
     }
-    writeln!(stream, "{}", serde_json::to_string(&(6, command))?)?;
+    writeln!(
+        stream,
+        "{}",
+        serde_json::to_string(&(sync_client::wire::VERSION, command))?
+    )?;
     Ok(stream)
 }
 
@@ -29,7 +33,7 @@ fn pending(mut stream: &UnixStream) -> io::Result<()> {
 
 fn reply(stream: UnixStream) -> io::Result<Snapshot> {
     let (version, result): (u16, sync_client::Reply) = serde_json::from_reader(stream)?;
-    assert_eq!(version, 6);
+    assert_eq!(version, sync_client::wire::VERSION);
     result.map_err(io::Error::other)
 }
 
@@ -376,7 +380,7 @@ fn disconnected_client_does_not_repeat_a_pending_range() -> io::Result<()> {
     fs::write(case.root.join("endpoint"), &case._fixture.address)?;
     let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
     partial.set_read_timeout(Some(Duration::from_secs(1)))?;
-    partial.write_all(b"[6,")?;
+    partial.write_all(b"[7,")?;
     partial.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(partial.read(&mut [0])?, 0);
     let bytes = 42u64.to_be_bytes();
@@ -418,7 +422,7 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
             case.release()?;
             let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
             partial.set_read_timeout(Some(Duration::from_secs(1)))?;
-            partial.write_all(b"[6,")?;
+            partial.write_all(b"[7,")?;
             partial.shutdown(std::net::Shutdown::Write)?;
             assert_eq!(partial.read(&mut [0])?, 0);
         }
@@ -546,7 +550,7 @@ fn disconnected_client_during_verification_keeps_recovery_scheduled() -> io::Res
         let (owner, id, inode) = paused_download(&case, "Verified")?;
         let target = case.local.join(MOVIE);
         let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
-        partial.write_all(b"[6,")?;
+        partial.write_all(b"[7,")?;
         drop(partial);
         let control = stop.then(|| send(&case, Command::Stop)).transpose()?;
         case.release()?;

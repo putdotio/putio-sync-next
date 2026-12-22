@@ -156,15 +156,30 @@ impl Daemon {
         })
     }
 
+    /// Every item of one plan, fetched page by page.
     pub fn plan(&self, name: &str) -> io::Result<Vec<sync_client::PlanItem>> {
-        self.call(Command::Plan {
+        let page = |command| {
+            self.call(command)?
+                .folders
+                .and_then(|folders| folders.plan)
+                .ok_or_else(|| io::Error::other("Plan returned no items."))
+        };
+        let mut plan = page(Command::Plan {
             account: ACCOUNT,
             name: name.into(),
-        })?
-        .folders
-        .and_then(|folders| folders.plan)
-        .map(|plan| plan.items)
-        .ok_or_else(|| io::Error::other("Plan returned no items."))
+        })?;
+        let mut items = std::mem::take(&mut plan.items);
+        while let Some(after) = plan.next {
+            plan = page(Command::More {
+                token: plan.token,
+                after,
+            })?;
+            items.append(&mut plan.items);
+        }
+        if items.len() as u64 != plan.total {
+            return Err(io::Error::other("Plan pages do not add up to the total."));
+        }
+        Ok(items)
     }
 
     /// End the process without a chance to clean up.

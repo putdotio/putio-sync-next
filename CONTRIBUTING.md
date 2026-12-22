@@ -58,6 +58,7 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Run `putio-sync --profile PROFILE plan ACCOUNT NAME` to preview a configured pair.
   Each request polls both trees. The daemon reports a conflict when it cannot verify matching content.
   An incomplete scan returns an error without a partial plan. The command cannot apply changes.
+  Long previews and plans show a total and one page. Run `Next page` to continue the same list.
   Run `cargo test --frozen -p sync-core --test planner` for the [Go comparison](testing/legacy)
   and `cargo test --frozen -p sync-daemon plan_polls_both_trees` for the isolated CLI replay.
 - Use `logout` before switching accounts. It ends local access and clears the saved credential for this profile.

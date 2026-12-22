@@ -564,7 +564,7 @@ fn case_alias_below_a_replacement_cannot_acquire_a_marker() -> io::Result<()> {
 }
 
 #[test]
-fn an_unchanged_tree_does_not_consume_an_edits_preview_budget() -> io::Result<()> {
+fn only_edited_pairs_are_reviewed_again() -> io::Result<()> {
     let disk = Disk::new()?;
     let catalog = catalog(7)?;
     let mut p = disk.configured(&catalog)?;
@@ -572,19 +572,44 @@ fn an_unchanged_tree_does_not_consume_an_edits_preview_budget() -> io::Result<()
         fs::write(disk.films.join(format!("{i}-{}", "x".repeat(190))), [])?;
     }
     let config = disk.config();
-    let edited = config.replace("= 42", "= 43");
-    let full = p
-        .preview(&catalog, 2, config.clone())
-        .err()
-        .expect("whole tree");
-    assert!(full.to_string().contains("smaller tree"));
-    assert!(
-        p.preview(&catalog, 2, config.replace("*.tmp", "*.part"))
-            .is_err()
-    );
-    let token = p.preview(&catalog, 2, edited)?.token.clone();
+    let mut films = |config: String| -> io::Result<(String, usize)> {
+        let proposal = p.preview(&catalog, 2, config)?;
+        let items = proposal.preview.observations.iter();
+        let count = items.filter(|item| item.pair == "films").count();
+        Ok((proposal.token.clone(), count))
+    };
+    assert!(films(config.replace("*.tmp", "*.part"))?.1 >= 550);
+    let (token, count) = films(config.replace("= 42", "= 43"))?;
+    assert_eq!(count, 0);
     p.apply(&catalog, &token, |_| Ok(()))?;
     assert_eq!(p.folders(&catalog)?.1[1].pair.download_limit_kib, Some(43));
+    Ok(())
+}
+
+#[test]
+fn pairs_share_the_local_limit_and_old_previews_make_room() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let catalog = catalog(7)?;
+    let mut p = disk.open()?;
+    for i in 0..16_000 {
+        fs::write(disk.films.join(format!("a{i}")), [])?;
+        fs::write(disk.music.join(format!("a{i}")), [])?;
+    }
+    let mut preview = || {
+        let proposal = p.preview(&catalog, 1, disk.config())?;
+        Ok::<_, io::Error>(proposal.token.clone())
+    };
+    let tokens = [preview()?, preview()?, preview()?];
+    for i in 0..400 {
+        fs::write(disk.films.join(format!("b{i}")), [])?;
+        fs::write(disk.music.join(format!("b{i}")), [])?;
+    }
+    let refused = preview().unwrap_err().to_string();
+    assert!(refused.contains("Local folders exceed 32768 items"));
+    assert_eq!(
+        tokens.map(|token| p.proposal(&token).is_some()),
+        [false, true, true]
+    );
     Ok(())
 }
 

@@ -16,6 +16,7 @@ pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Sou
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
+const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
@@ -89,6 +90,7 @@ pub struct Profile {
     revision: u64,
     bindings: Bindings,
     proposals: std::collections::VecDeque<Proposal>,
+    planned: Option<Planned>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +98,13 @@ struct Checkpoint {
     active: String,
     bindings: Bindings,
     prepared: Option<(String, Bindings)>,
+}
+
+pub struct Planned {
+    pub token: String,
+    pub account: u64,
+    pub name: String,
+    pub items: Vec<folders::PlanItem>,
 }
 
 pub struct Proposal {
@@ -171,6 +180,7 @@ impl Profile {
             revision,
             bindings,
             proposals: Default::default(),
+            planned: None,
         };
         let pending = root.join("config.pending");
         if pending.try_exists()? {
@@ -284,12 +294,38 @@ impl Profile {
         self.bindings = bindings;
         self.active = text;
         self.revision = revision;
-        self.proposals.clear();
+        self.discard_previews();
         Ok(())
     }
 
     pub fn discard_previews(&mut self) {
         self.proposals.clear();
+        self.planned = None;
+    }
+
+    pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
+        self.planned = None;
+        let items = self.plan(catalog, &name)?;
+        Ok(self.planned.insert(Planned {
+            token: folders::nonce()?,
+            account: catalog.account(),
+            name,
+            items,
+        }))
+    }
+
+    fn unchanged(&self, observed: &str) -> bool {
+        self.config().is_ok_and(|text| text == observed)
+    }
+
+    pub fn planned(&self, token: &str) -> Option<&Planned> {
+        let plan = self.planned.as_ref().filter(|plan| plan.token == token)?;
+        self.unchanged(&self.active).then_some(plan)
+    }
+
+    pub fn proposal(&self, token: &str) -> Option<&Proposal> {
+        let proposal = self.proposals.iter().find(|p| p.token == token)?;
+        self.unchanged(&proposal.observed).then_some(proposal)
     }
 
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
@@ -313,13 +349,9 @@ impl Profile {
     }
 
     pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
-        let proposal = self
-            .proposals
-            .iter()
-            .find(|p| p.token == token)
-            .ok_or_else(|| {
-                io::Error::other("Preview expired. Review the current folders again.")
-            })?;
+        let proposal = self.proposal(token).ok_or_else(|| {
+            io::Error::other("Preview expired. Review the current folders again.")
+        })?;
         self.remote_roots(account, Some(&proposal.text))
     }
 
@@ -455,9 +487,13 @@ impl Profile {
             return Err(io::Error::other(STALE));
         }
         let preview = self.inspect(catalog, &text)?;
-        if self.proposals.len() == 8 {
-            self.proposals.pop_front();
-        }
+        let mut reviewed = preview.observations.len();
+        let recent = self.proposals.iter().rev().take(7).take_while(|proposal| {
+            reviewed += proposal.preview.observations.len();
+            reviewed <= MAX_REVIEWED
+        });
+        let kept = recent.count();
+        self.proposals.drain(..self.proposals.len() - kept);
         self.proposals.push_back(Proposal {
             token: folders::nonce()?,
             preview,

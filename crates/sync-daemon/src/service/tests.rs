@@ -67,6 +67,49 @@ fn manual_preview_matches_the_next_terminal_snapshot() -> io::Result<()> {
 }
 
 #[test]
+fn another_account_cannot_read_a_kept_list() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    let films = base.join("Films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&films)?;
+    let mut profile = Profile::open(&root)?;
+    let owner = folders::fixture()?;
+    let other = Catalog::new(8, [])?;
+    let mut ask = |catalog: &Catalog, command| {
+        let folders = handle(&mut profile, &root, Some(catalog), command)?.folders;
+        Ok::<_, io::Error>(folders.expect("folders"))
+    };
+    let config = format!(
+        "download_limit_kib = 1048576\n[folders.7.pairs.films]\nlocal = {films:?}\nremote = 1\nmode = 'download'\n"
+    );
+    let preview = Command::Preview {
+        account: 7,
+        revision: 1,
+        config,
+    };
+    let token = ask(&owner, preview)?.preview.expect("preview").token;
+    let more = |token: &str| Command::More {
+        token: token.into(),
+        after: 0,
+    };
+    let refused = "Account changed. List folders again.";
+    assert!(ask(&owner, more(&token))?.preview.is_some());
+    assert_eq!(ask(&other, more(&token)).unwrap_err().to_string(), refused);
+
+    ask(&owner, Command::Apply { token })?;
+    let plan = Command::Plan {
+        account: 7,
+        name: "films".into(),
+    };
+    let token = ask(&owner, plan)?.plan.expect("plan").token;
+    assert!(ask(&owner, more(&token))?.plan.is_some());
+    assert_eq!(ask(&other, more(&token)).unwrap_err().to_string(), refused);
+    Ok(())
+}
+
+#[test]
 fn simultaneous_clients_cannot_commit_overlapping_roots() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;

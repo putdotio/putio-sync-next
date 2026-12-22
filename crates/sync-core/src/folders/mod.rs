@@ -316,6 +316,10 @@ fn check_overlap(
 }
 
 impl Preview {
+    pub fn account(&self) -> u64 {
+        self.catalog.account
+    }
+
     pub fn paused(&self, name: &str) -> bool {
         self.bindings
             .0
@@ -419,14 +423,11 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
-        let mut budget = 128 * 1024_usize;
+        let mut budget = local::Budget::default();
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
             let mut observe = |path: &Path, directory, remote_id| {
-                budget = budget
-                    .checked_sub(path.as_os_str().len() + name.len() + 64)
-                    .ok_or_else(|| io::Error::other("Select a smaller tree for preview."))?;
                 observations.push(Observation {
                     pair: name.clone(),
                     remote_id,
@@ -438,7 +439,6 @@ impl Preview {
                         filters.excluded(path)
                     },
                 });
-                Ok::<_, io::Error>(())
             };
             local::walk(
                 dir,
@@ -454,7 +454,9 @@ impl Preview {
                             "Exclude the link or special file {path:?} before previewing."
                         )));
                     }
-                    observe(path, kind == FileType::Directory, None)
+                    budget.charge(path)?;
+                    observe(path, kind == FileType::Directory, None);
+                    Ok(())
                 },
             )
             .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
@@ -468,7 +470,7 @@ impl Preview {
                         .filter(|p| !p.as_os_str().is_empty())
                         .any(|parent| filters.excluded_directory(parent))
                     {
-                        observe(path, entry.directory, Some(id))?;
+                        observe(path, entry.directory, Some(id));
                     }
                 }
             }

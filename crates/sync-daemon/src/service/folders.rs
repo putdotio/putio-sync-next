@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use sync_client::{Folders, Mode, Observation, Pair, Preview};
 use sync_core::folders::{self, Catalog};
-use sync_core::profile::{Profile, Proposal};
+use sync_core::profile::{Planned, Profile, Proposal};
 
 #[cfg(any(feature = "fixture", test))]
 pub(super) fn fixture() -> io::Result<Catalog> {
@@ -37,15 +37,32 @@ pub(super) fn fixture() -> io::Result<Catalog> {
     ])
 }
 
-pub(super) fn plan(
-    profile: &Profile,
-    catalog: &Catalog,
-    name: String,
-) -> io::Result<sync_client::Plan> {
+fn page<T>(items: &[T], after: u64, path: impl Fn(&T) -> usize) -> (&[T], Option<u64>) {
+    let start = usize::try_from(after).map_or(items.len(), |at| at.min(items.len()));
+    let mut budget = 128 * 1024_usize;
+    let count = items[start..]
+        .iter()
+        .take_while(|item| match budget.checked_sub(path(item) + 128) {
+            Some(left) => {
+                budget = left;
+                true
+            }
+            None => false,
+        })
+        .count();
+    let end = start + count;
+    (
+        &items[start..end],
+        (end < items.len()).then_some(end as u64),
+    )
+}
+
+pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     use sync_client::{Action, Plan, PlanItem};
     use sync_core::planner::{Action as Core, Side};
     let mut items = Vec::new();
-    for item in profile.plan(catalog, &name)? {
+    let (page, next) = page(&planned.items, after, |item| item.path.as_os_str().len());
+    for item in page {
         let action = match item.action {
             Core::Matched => continue,
             Core::Upload => Action::Upload,
@@ -57,12 +74,18 @@ pub(super) fn plan(
             Core::ReviewMissing(Side::Remote) => Action::ReviewMissingRemote,
         };
         items.push(PlanItem {
-            path: item.path,
+            path: item.path.clone(),
             remote: item.remote,
             action,
         });
     }
-    Ok(Plan { name, items })
+    Plan {
+        name: planned.name.clone(),
+        token: planned.token.clone(),
+        total: planned.items.len() as u64,
+        items,
+        next,
+    }
 }
 
 pub(super) fn check_account(catalog: &Catalog, account: u64) -> io::Result<()> {
@@ -89,8 +112,11 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
     }
 }
 
-pub(super) fn preview(catalog: &Catalog, proposal: &Proposal) -> Preview {
+pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Preview {
     let preview = &proposal.preview;
+    let (page, next) = page(&preview.observations, after, |item| {
+        item.path.as_os_str().len() + item.pair.len()
+    });
     Preview {
         token: proposal.token.clone(),
         exclude: preview.settings.exclude.clone(),
@@ -111,8 +137,9 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal) -> Preview {
             })
             .collect(),
         removed: preview.removed.clone(),
-        observations: preview
-            .observations
+        total: preview.observations.len() as u64,
+        next,
+        observations: page
             .iter()
             .map(|item| Observation {
                 pair: item.pair.clone(),

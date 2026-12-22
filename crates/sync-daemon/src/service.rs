@@ -553,7 +553,7 @@ fn handle(
             #[cfg(feature = "fixture")]
             let catalog = replica.as_ref().map_or(catalog, |source| &source.catalog);
             folders::check_account(catalog, account)?;
-            plan = Some(folders::plan(profile, catalog, name)?);
+            plan = Some(folders::plan(profile.plan_pages(catalog, name)?, 0));
             None
         }
         Command::Browse {
@@ -574,8 +574,23 @@ fn handle(
             folders::check_account(catalog, account)?;
             let warning = profile.refresh().err().map(|err| err.to_string());
             let proposal = profile.preview(catalog, revision, config)?;
-            preview = Some(folders::preview(catalog, proposal));
+            preview = Some(folders::preview(catalog, proposal, 0));
             warning
+        }
+        Command::More { token, after } => {
+            if let Some(planned) = profile.planned(&token) {
+                folders::check_account(require()?, planned.account)?;
+                plan = Some(folders::plan(planned, after));
+            } else if let Some(proposal) = profile.proposal(&token) {
+                let catalog = require()?;
+                folders::check_account(catalog, proposal.preview.account())?;
+                preview = Some(folders::preview(catalog, proposal, after));
+            } else {
+                return Err(io::Error::other(
+                    "This list expired. Run the command again.",
+                ));
+            }
+            None
         }
         Command::Apply { token } => {
             profile.apply(require()?, &token, save)?;

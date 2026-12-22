@@ -383,6 +383,10 @@ impl Owner {
                 auth.logout()?;
                 Command::Snapshot
             }
+            Command::More { .. } => {
+                active()?;
+                command
+            }
             Command::Snapshot | Command::SetLimit { .. } | Command::Stop | Command::Start => {
                 command
             }

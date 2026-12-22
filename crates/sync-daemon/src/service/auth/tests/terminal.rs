@@ -264,7 +264,7 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
     );
     let daemon = start_headless(&path, &api)?;
     api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    for prefix in [&b""[..], b"[6,\"Logout\"]"] {
+    for prefix in [&b""[..], b"[7,\"Logout\"]"] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
         interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
         interrupted.write_all(prefix)?;
@@ -653,7 +653,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
             .split_once("Read-only plan for films. No files changed.\n")
             .unwrap()
             .1,
-        "Download | \"HIDDEN-3.tmp\" | remote 3\nConflict: keep both copies | \"Northbound (2019).mkv\" | remote 2\nDownload | \"link-4\" | remote 4\n"
+        "Changes proposed: 3.\nDownload | \"HIDDEN-3.tmp\" | remote 3\nConflict: keep both copies | \"Northbound (2019).mkv\" | remote 2\nDownload | \"link-4\" | remote 4\n"
     );
     plan("7", false)?;
     fs::write(local.join("new"), "new")?;

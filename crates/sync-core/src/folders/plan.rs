@@ -1,8 +1,7 @@
 //! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
 //! Listing metadata alone cannot prove matching content or prior ownership.
-//! Each local scan and the result have separate 128 KiB budgets. Each entry
-//! costs its relative path length in bytes plus 96 bytes. The local walk
-//! rejects depth 64. New names use a 1024-byte path budget including the
+//! Each local scan stops above 32,768 entries or 32 MiB of relative paths.
+//! The local walk rejects depth 64. New names use a 1024-byte path budget including the
 //! separator and terminator, and a 255-byte maximum per component.
 
 use super::{Bindings, Catalog, Filters, Mode, Root, Settings, local};
@@ -71,13 +70,6 @@ fn incomplete() -> io::Error {
     io::Error::other("Incomplete or changed folder scan. Run plan again.")
 }
 
-fn charge(budget: &mut usize, path: &Path) -> io::Result<()> {
-    *budget = budget
-        .checked_sub(path.as_os_str().len() + 96)
-        .ok_or_else(|| io::Error::other("Select a smaller tree for preview."))?;
-    Ok(())
-}
-
 fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
     if directory {
         filters.excluded_directory(path)
@@ -91,7 +83,7 @@ fn scan(
     filters: &Filters,
     staging: Option<&local::Staging>,
 ) -> io::Result<BTreeMap<PathBuf, Local>> {
-    let mut budget = 128 * 1024;
+    let mut budget = local::Budget::default();
     let mut entries = BTreeMap::new();
     local::walk(
         dir,
@@ -99,7 +91,7 @@ fn scan(
         filters,
         staging,
         &mut |path, kind, identity| {
-            charge(&mut budget, path)?;
+            budget.charge(path)?;
             let kind = if excluded(filters, path, kind == FileType::Directory) {
                 Kind::Reserved
             } else {
@@ -243,7 +235,6 @@ impl Settings {
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
         let mut missing_parents = BTreeSet::new();
-        let mut budget = 128 * 1024;
         let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
         let epoch = getrandom::u64().map_err(|_| incomplete())?;
         while let Some((prefix, parent)) = queue.pop_front() {
@@ -394,7 +385,6 @@ impl Settings {
                     queue.push_back((path.clone(), change.remote));
                 }
                 if change.action != Action::Matched {
-                    charge(&mut budget, &path)?;
                     items.push(PlanItem {
                         path,
                         remote: change.remote,
