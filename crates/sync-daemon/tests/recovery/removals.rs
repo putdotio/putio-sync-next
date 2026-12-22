@@ -1903,9 +1903,10 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
 
 fn resume_after_folder_loss(nested: bool) -> io::Result<()> {
     use Outcome::{Ambiguous, Committed, Recovered, Staged};
+    #[derive(Debug)]
     enum Timing {
         Later,
-        BeforeRecheck,
+        BeforeRetryScheduled,
         ClockFault,
     }
     for (phase, expected, finished, timing) in [
@@ -1913,13 +1914,18 @@ fn resume_after_folder_loss(nested: bool) -> io::Result<()> {
         ("BeforeInstall", Ambiguous, Recovered, Timing::Later),
         ("Staged", Staged, Committed, Timing::ClockFault),
         ("BeforeInstall", Ambiguous, Recovered, Timing::ClockFault),
-        ("Staged", Staged, Committed, Timing::BeforeRecheck),
-        ("BeforeInstall", Ambiguous, Recovered, Timing::BeforeRecheck),
+        ("Staged", Staged, Committed, Timing::BeforeRetryScheduled),
+        (
+            "BeforeInstall",
+            Ambiguous,
+            Recovered,
+            Timing::BeforeRetryScheduled,
+        ),
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
         let bytes = 42u64.to_be_bytes();
-        let early = matches!(timing, Timing::BeforeRecheck);
+        let early = matches!(timing, Timing::BeforeRetryScheduled);
         let (folder, movie) = if nested {
             let folder = case.local.join("Extras");
             fs::create_dir(&folder)?;
@@ -1954,10 +1960,14 @@ fn resume_after_folder_loss(nested: bool) -> io::Result<()> {
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
         fs::rename(&folder, &away)?;
+        let context = format!("{movie} at {phase} ({timing:?})");
         let restore = || -> io::Result<()> {
-            assert!(away.is_dir());
-            assert!(!away.join(MOVIE).try_exists()?);
-            assert!(!folder.try_exists()?);
+            assert!(away.is_dir(), "{context}");
+            assert!(!away.join(MOVIE).try_exists()?, "{context}");
+            assert!(!folder.try_exists()?, "{context}");
+            if nested {
+                assert!(!case.local.join(MOVIE).try_exists()?, "{context}");
+            }
             fs::rename(&away, &folder)
         };
         let clock_fault = matches!(timing, Timing::ClockFault);
@@ -1988,14 +1998,14 @@ fn resume_after_folder_loss(nested: bool) -> io::Result<()> {
         assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         assert!(!file.try_exists()?);
         advance("150000")?;
-        wait(|| file.try_exists()).map_err(|e| {
-            io::Error::other(format!(
-                "{phase}: {e} ({movie}, early={early}, clock_fault={clock_fault})"
-            ))
-        })?;
+        wait(|| file.try_exists())
+            .map_err(|e| io::Error::other(format!("{phase}: {e} ({movie}, {timing:?})")))?;
         assert_eq!(case.status(op(&request, Step::Inspect))?, finished);
         assert_eq!(file.metadata()?.ino(), inode);
         assert_eq!(fs::read(file)?, bytes);
+        if nested {
+            assert!(!case.local.join(MOVIE).try_exists()?, "{context}");
+        }
         drop(owner);
         let record = case._fixture.finish()?;
         assert_eq!(record.range_starts, [0, 3]);
