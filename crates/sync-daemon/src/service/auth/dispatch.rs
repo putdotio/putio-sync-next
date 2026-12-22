@@ -247,7 +247,7 @@ impl Owner {
         let Err(error) = auth.authenticate(token, None).await else {
             return Ok(());
         };
-        if super::temporary(&error) || auth.ready().is_err() {
+        if super::temporary(&error) {
             self.deferred = Some(kept);
             return Err(io::Error::other(format!(
                 "Token not checked yet. {error} Run folders to try again."

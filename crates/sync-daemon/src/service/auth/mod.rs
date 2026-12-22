@@ -80,7 +80,6 @@ fn revoked(error: &putio_sdk::Error) -> bool {
 fn remote(error: putio_sdk::Error) -> io::Error {
     match error.kind {
         ErrorKind::Auth => io::Error::other("Credential refused. Sign in again."),
-        ErrorKind::RateLimited => io::Error::other("Rate limited. Wait before trying again."),
         _ => io::Error::other(error),
     }
 }
@@ -90,7 +89,8 @@ fn temporary(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|source| source.downcast_ref::<putio_sdk::Error>())
         .is_some_and(|error| {
-            error.kind == ErrorKind::Transport || matches!(error.status, Some(500..=599))
+            matches!(error.kind, ErrorKind::Transport | ErrorKind::RateLimited)
+                || matches!(error.status, Some(500..=599))
         })
 }
 

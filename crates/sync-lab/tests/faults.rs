@@ -10,7 +10,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const DROPPED: &str = "The connection to put.io failed.";
 const REFUSED: &str = "put.io is unavailable (HTTP 503).";
 const INCOMPLETE: &str = "put.io sent an incomplete or unexpected reply.";
-const LIMITED: &str = "Rate limited.";
+const LIMITED: &str = "Rate limited";
 const EXPIRED: &str = "This list expired. Run the command again.";
 const BROKEN: [(Fault, &str); 3] = [
     (Fault::LostReply, DROPPED),
@@ -195,7 +195,10 @@ fn a_headless_daemon_keeps_its_token_until_put_io_answers() -> io::Result<()> {
     }
 
     let lab = Lab::new(DAEMON, Library::new(1))?;
+    lab.cloud.fail(0, Fault::Unavailable);
     let daemon = lab.headless("wrong-token")?;
+    let error = daemon.call(Command::Folders).unwrap_err().to_string();
+    assert!(error.contains("Token validation failed"), "{error}");
     lab.cloud.take_requests();
     assert!(daemon.call(Command::Folders).is_err());
     assert_eq!(lab.cloud.take_requests(), [""; 0]);
