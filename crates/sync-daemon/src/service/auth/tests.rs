@@ -380,12 +380,8 @@ impl Server {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![
-            "api.put.io".into(),
-            media::ORIGIN.into(),
-            media::MEDIA.into(),
-        ])
-        .unwrap();
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["api.put.io".into(), media::MEDIA.into()]).unwrap();
         let transport = Https::loopback(addr, cert.der());
         #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
         let provider = rustls::crypto::ring::default_provider();

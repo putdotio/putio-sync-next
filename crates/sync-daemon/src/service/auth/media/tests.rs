@@ -229,7 +229,7 @@ fn serve_at<T>(
         let listener = &listener;
         scope.spawn(move || {
             let redirect = format!(
-                "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=fixture.test; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=put.io; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             for (offset, response) in script {
                 if host == ORIGIN {
@@ -402,22 +402,39 @@ fn rate_limit_blocks_a_second_attempt_without_reading_the_body() {
 }
 
 #[test]
-fn only_fixture_tls_destinations_are_allowed() {
+fn media_comes_only_from_https_hosts_under_put_io() {
     let root = profile_root().unwrap();
     let profile = sync_core::profile::Profile::open(root.path()).unwrap();
     assert!(matches!(
         Media::loopback("192.0.2.1:443".parse().unwrap(), &[], profile.deadlines()),
         Err(error) if error.kind() == ErrorKind::InvalidInput
     ));
-    for location in [
-        "http://media.fixture.test/object",
-        "https://media.fixture.test:444/object",
-        "https://media.fixture.test.other.test/object",
-        "https://user:secret@media.fixture.test/object",
-        "https://media.fixture.test/object#fragment",
-        "https://127.0.0.1/object",
-        "https://download.fixture.test/object",
+    let allowed = |location: &str, authorized| {
+        check_destination(&Url::parse(location).unwrap(), authorized).is_ok()
+    };
+    for media in [
+        "https://s1.put.io/object",
+        "https://S100-eu.PUT.io:443/object",
     ] {
-        assert!(check_destination(&Url::parse(location).unwrap(), MEDIA).is_err());
+        assert!(allowed(media, false));
+        assert!(!allowed(media, true));
+    }
+    assert!(allowed("https://api.put.io/v2/files/42/download", true));
+    for location in [
+        "http://s1.put.io/object",
+        "https://s1.put.io:444/object",
+        "https://s1.put.io.other.test/object",
+        "https://s1-put.io/object",
+        "https://notput.io/object",
+        "https://put.io/object",
+        "https://a.b.put.io/object",
+        "https://.put.io/object",
+        "https://s1.put.io./object",
+        "https://user:secret@s1.put.io/object",
+        "https://s1.put.io/object#fragment",
+        "https://127.0.0.1/object",
+        "https://api.put.io/object",
+    ] {
+        assert!(!allowed(location, false), "{location}");
     }
 }

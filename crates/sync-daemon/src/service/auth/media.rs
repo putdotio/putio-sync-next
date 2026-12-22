@@ -20,8 +20,9 @@ use std::time::Duration;
 use std::time::SystemTime;
 use sync_core::profile::Deadlines;
 
-pub(super) const ORIGIN: &str = "download.fixture.test";
-pub(super) const MEDIA: &str = "media.fixture.test";
+pub(super) const ORIGIN: &str = "api.put.io";
+#[cfg(test)]
+pub(super) const MEDIA: &str = "s1.put.io";
 const BLOCK: usize = 8192;
 
 #[cfg(test)]
@@ -122,9 +123,25 @@ fn request_failure(error: reqwest::Error) -> io::Error {
     interrupted(error)
 }
 
-fn check_destination(url: &Url, host: &str) -> io::Result<()> {
+/// Whether the host sits directly under `put.io` and is not the API.
+fn serves_media(host: &str) -> bool {
+    host != ORIGIN
+        && host
+            .strip_suffix(".put.io")
+            .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+}
+
+/// The API answers a download with a redirect to a media host. The token goes only to the API.
+fn check_destination(url: &Url, authorized: bool) -> io::Result<()> {
+    let allowed = |host| {
+        if authorized {
+            host == ORIGIN
+        } else {
+            serves_media(host)
+        }
+    };
     if url.scheme() != "https"
-        || url.host_str() != Some(host)
+        || !url.host_str().is_some_and(allowed)
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -219,14 +236,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         range: Option<&str>,
     ) -> io::Result<(Response, reqwest::Response)> {
         self.ready()?;
-        check_destination(
-            &url,
-            if authorization.is_some() {
-                ORIGIN
-            } else {
-                MEDIA
-            },
-        )?;
+        check_destination(&url, authorization.is_some())?;
         let mut request = self.client.get(url).header(ACCEPT_ENCODING, "identity");
         if let Some(value) = authorization {
             request = request.header(AUTHORIZATION, value);
@@ -313,15 +323,13 @@ impl<C: Fn() -> SystemTime> Media<C> {
         }
         let request = account.download(file, offset).map_err(super::remote)?;
         let source = Url::parse(&request.url).map_err(|_| invalid())?;
-        let mut origin = Url::parse(&format!("https://{ORIGIN}")).map_err(|_| invalid())?;
-        origin.set_path(source.path());
         let (token, range) = match request.headers.as_slice() {
             [("Authorization", token), ("Range", range)]
             | [("Range", range), ("Authorization", token)] => (token, range),
             _ => return Err(invalid()),
         };
         let range = (size != 0).then_some(range.as_str());
-        let (mut head, mut reply) = self.send(origin, Some(token), range).await?;
+        let (mut head, mut reply) = self.send(source, Some(token), range).await?;
         if matches!(head.status, 302 | 307 | 308) {
             let mut locations = reply.headers().get_all(LOCATION).iter();
             let location = locations.next().ok_or_else(invalid)?;
