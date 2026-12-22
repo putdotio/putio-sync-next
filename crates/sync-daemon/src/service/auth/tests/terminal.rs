@@ -734,10 +734,14 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
         fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         let mut terminal = File::from(pty.master);
-        let result = command().arg("login").stdout(pty.slave).output()?;
+        let result = command()
+            .arg("login")
+            .stdout(pty.slave.try_clone()?)
+            .output()?;
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
         let deadline = Instant::now() + Duration::from_secs(5);
+        let confirmation = format!("Signed in as account {id}.");
         let mut bytes = Vec::new();
         let mut chunk = [0; 32];
         loop {
@@ -747,9 +751,12 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             match terminal.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-                #[cfg(target_os = "linux")]
-                Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => break,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if bytes.ends_with(b"\n")
+                        && String::from_utf8_lossy(&bytes).contains(&confirmation)
+                    {
+                        break;
+                    }
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -759,7 +766,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
         }
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("Enter ABCDEF at https://app.put.io/link"));
-        assert!(text.contains(&format!("Signed in as account {id}.")));
+        assert!(text.contains(&confirmation));
         assert!(!text.contains(TOKEN));
         Ok(())
     };
