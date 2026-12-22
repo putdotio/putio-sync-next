@@ -2614,6 +2614,56 @@ fn a_legacy_receipt_without_mode_evidence_stays_read_only() -> io::Result<()> {
 }
 
 #[test]
+fn nested_exclusion_preserves_both_edits_across_restart_and_rescan() -> io::Result<()> {
+    use sync_testkit::api::VALIDATE;
+
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let movie = "Extras/movie.mp4";
+    fs::create_dir(case.local.join("Extras"))?;
+    case.files(&[(2, movie, b"old")])?;
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    let target = case.local.join(movie);
+    let inode = target.metadata()?.ino();
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    let revision = configure(&case, 2, "films", "download", "exclude = ['Extras/**']\n")?;
+    drop(owner);
+    assert_eq!(fs::read(&target)?, b"old");
+    fs::write(&target, b"one")?;
+    case.files(&[(2, movie, b"two")])?;
+    let replica = case.root.join("replica.json");
+    let remote = fs::read(&replica)?;
+    let unchanged = || -> io::Result<()> {
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&target)?, b"one");
+        assert_eq!(fs::read(&replica)?, remote);
+        Ok(())
+    };
+    let owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    unchanged()?;
+    let revision = configure(&case, revision, "films", "download", "")?;
+    let conflict = [sync_client::PlanItem {
+        path: movie.into(),
+        remote: Some(2),
+        action: Action::Conflict,
+    }];
+    assert_eq!(case.plan()?, conflict);
+    assert_eq!(case.call(rescan(revision))?.cursor, cursor);
+    unchanged()?;
+    drop(owner);
+    let owner = case.start()?;
+    assert_eq!(case.plan()?, conflict);
+    unchanged()?;
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE; 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
