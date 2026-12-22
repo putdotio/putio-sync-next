@@ -2366,6 +2366,52 @@ fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<
 }
 
 #[test]
+fn moving_a_nested_parent_before_install_keeps_the_stage_private() -> io::Result<()> {
+    for replacing in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let parent = case.local.join("Extras");
+        let away = case.local.with_file_name("away");
+        fs::create_dir(&parent)?;
+        let nested = "Extras/movie.mp4";
+        if replacing {
+            case.files(&[(2, nested, b"old")])?;
+            assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+        }
+        case.files(&[(2, nested, b"new")])?;
+        case.hold("BeforeInstall")?;
+        thread::scope(|scope| -> io::Result<()> {
+            let result = scope.spawn(|| case.call(rescan(2)));
+            case.paused("BeforeInstall")?;
+            fs::rename(&parent, &away)?;
+            fs::create_dir(&parent)?;
+            case.release()?;
+            assert!(result.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert!(
+            !away.join(MOVIE).try_exists()?,
+            "published outside the pair"
+        );
+        assert!(!parent.join(MOVIE).try_exists()?);
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        let stage = case.root.join(format!("{request}.stage"));
+        let inode = stage.metadata()?.ino();
+        assert_eq!(fs::read(&stage)?, b"new");
+        drop(owner);
+        fs::rename(&parent, case.root.join("substitute"))?;
+        fs::rename(away, &parent)?;
+        let _owner = case.start()?;
+        let saved = case.call(rescan(2))?.operation.unwrap();
+        assert_eq!(saved.request, request);
+        assert_eq!(saved.outcome, Outcome::Recovered);
+        assert_eq!(parent.join(MOVIE).metadata()?.ino(), inode);
+        assert_eq!(fs::read(parent.join(MOVIE))?, b"new");
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_refresh_waits_for_the_original_parent_after_backup() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
