@@ -51,6 +51,19 @@ pub(super) fn pair(root: &Path, library: &Path, mode: &str) -> io::Result<String
     Ok(expected)
 }
 
+pub(super) fn check_library(library: &Path, expected: &[&str]) -> io::Result<()> {
+    let mut count = 0;
+    for entry in fs::read_dir(library)? {
+        let entry = entry?;
+        require(
+            entry.file_type()?.is_file() && expected.iter().any(|name| entry.file_name() == *name),
+            "Unexpected library entry.",
+        )?;
+        count += 1;
+    }
+    require(count == expected.len(), "Missing library entry.")
+}
+
 fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
     let fixture = Fixture::start(seed)?;
     let dir = home()?;
@@ -80,6 +93,7 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
         let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
         drop(daemon);
         let item = decision(&plan, local == seed.to_be_bytes())?;
+        check_library(&library, &[NAME, ".putio-sync-root"])?;
         let bytes = fs::read(library.join(NAME))?;
         require(
             bytes == local && fs::read(root.join("replica.json"))? == replica,
@@ -186,6 +200,21 @@ fn scenario(seed: u64, equal: bool, samples: u8) -> io::Result<Value> {
     Ok(outcome)
 }
 
+pub(super) fn build_directory() -> io::Result<&'static str> {
+    let exe = std::env::current_exe()?;
+    Ok(
+        match exe
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|s| s.to_str())
+        {
+            Some("release") => "release",
+            Some("debug") => "debug",
+            _ => "unknown",
+        },
+    )
+}
+
 pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
     require(
         samples == 0 || (2..=50).contains(&samples),
@@ -198,7 +227,9 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
     let report = json!({
         "version": 1, "seed": seed, "file": NAME, "phases": ["first", "restart"],
         "go": "v2.1.4 once, loopback GET overlay, Bolt inspection",
-        "rust": "debug fixture daemon, local replica, read-only CLI plan",
+        "rust": "fixture daemon, local replica, read-only CLI plan",
+        "rust_build_directory": build_directory()?,
+        "rust_debug_assertions": cfg!(debug_assertions),
         "limits": "Different work; no speed ratio. Requested poll sleep: 100 us. No transfers.",
         "rust_head": sync_testkit::runner::revision()?,
         "clean": sync_testkit::runner::require_clean_source().is_ok(),
@@ -212,6 +243,16 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexpected_conflict_copy_fails_the_comparison() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(NAME), b"local")?;
+        check_library(dir.path(), &[NAME])?;
+        fs::write(dir.path().join("conflict"), b"local")?;
+        assert!(check_library(dir.path(), &[NAME]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn plan_requires_the_exact_file_and_decision() {

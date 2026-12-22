@@ -56,7 +56,14 @@ cargo xtask compare --seed 42 > ../first.json
 cargo xtask compare --seed 42 > ../repeat.json
 cmp ../first.json ../repeat.json
 cargo xtask compare --seed 42 --samples 10 > ../timed.json
+cargo xtask compare --release --seed 42 --samples 10 > ../release.json
 ```
+
+Both comparisons default to debug builds. `--release` builds the Rust
+harness, daemon and CLI together with Cargo's release profile. Check
+`rust_build_directory` and `rust_debug_assertions` before comparing runs.
+The directory identifies the Cargo output location. Profile overrides
+can change optimization settings.
 
 The seed sets the remote bytes in big-endian order. The mismatch flips every
 bit. Both clients use fresh private profiles for each case. Each profile
@@ -69,7 +76,7 @@ stops the run with a nonzero exit and no success report.
 alternates Rust first and Go first. `diagnostic_us` includes raw wall times,
 median, minimum and maximum. Each timer covers process launch to observed
 exit (100 µs requested sleep between polls). Go runs `once` with loopback requests and a
-database write path. Rust runs a debug CLI plan against an already running
+database write path. Rust runs a CLI plan against an already running
 fixture daemon with `replica.json`. Setup, builds, daemon startup, Bolt
 inspection and post-run checks are outside the timers.
 
@@ -83,6 +90,7 @@ network behavior or memory use.
 ```bash
 cargo xtask compare resume --seed 42 > ../resume.json
 cargo xtask compare resume --seed 42 --samples 2 > ../resources.json
+cargo xtask compare resume --release --seed 42 --samples 5 > ../release-resources.json
 ```
 
 The loopback server advertises eight bytes, sends four and closes the

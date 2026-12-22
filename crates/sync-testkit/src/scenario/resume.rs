@@ -286,6 +286,8 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
         results.push(json!({"workers":workers,"go":go.report(),"rust":rust.report()}));
     }
     let mut report = json!({"version":1,"seed":seed,
+        "rust_build_directory":compare::build_directory()?,
+        "rust_debug_assertions":cfg!(debug_assertions),
         "revision":sync_testkit::runner::revision()?,"case":"truncated-download",
         "scope":"Four independent profiles. CPU and peak RSS per restarted process. Go once exit vs Rust daemon receipt via CLI. No throughput comparison.",
         "results":results});

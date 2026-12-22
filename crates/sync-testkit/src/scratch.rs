@@ -105,7 +105,15 @@ impl Scratch {
     }
 
     pub fn build(&mut self, control: bool) -> io::Result<()> {
-        if self.request(if control { "control" } else { "build" })? != "built" {
+        self.compile(if control { "control" } else { "build" })
+    }
+
+    pub fn build_release(&mut self) -> io::Result<()> {
+        self.compile("release")
+    }
+
+    fn compile(&mut self, action: &str) -> io::Result<()> {
+        if self.request(action)? != "built" {
             return Err(io::Error::other("Fixture build failed."));
         }
         Ok(())
@@ -169,9 +177,12 @@ fn supervise(root: &Path, build: impl Fn(&Path, bool) -> io::Result<Command>) ->
     writeln!(io::stdout(), "{}", serde_json::to_string(root)?)?;
     io::stdout().flush()?;
     while let Ok(action) = rx.recv_timeout(Duration::from_secs(600)) {
-        let building = matches!(action.as_str(), "control" | "build");
+        let building = matches!(action.as_str(), "control" | "build" | "release");
         let mut command = if building {
             let mut cmd = build(root, action == "control")?;
+            if action == "release" {
+                cmd.arg("--release");
+            }
             cmd.env("CARGO_BUILD_JOBS", WORKERS.to_string())
                 .stdout(io::stderr());
             cmd
