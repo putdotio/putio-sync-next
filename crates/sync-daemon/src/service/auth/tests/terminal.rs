@@ -481,6 +481,10 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
     api.done();
     for (response, reason) in [
         (reply(VALIDATE, 401, TOKEN), "validation failed"),
+        (
+            reply(VALIDATE, 503, r#"{"error_type":"invalid_token"}"#),
+            "validation failed",
+        ),
         (limited(VALIDATE, 401), "validation failed"),
         (limited(VALIDATE, 429), "not checked yet"),
     ] {

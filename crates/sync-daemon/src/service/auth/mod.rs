@@ -89,8 +89,9 @@ fn temporary(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|source| source.downcast_ref::<putio_sdk::Error>())
         .is_some_and(|error| {
-            matches!(error.kind, ErrorKind::Transport | ErrorKind::RateLimited)
-                || matches!(error.status, Some(500..=599))
+            !revoked(error)
+                && (matches!(error.kind, ErrorKind::Transport | ErrorKind::RateLimited)
+                    || matches!(error.status, Some(500..=599)))
         })
 }
 
