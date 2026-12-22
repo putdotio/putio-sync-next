@@ -34,9 +34,7 @@ else
     executable="target/native/sync-rune-probe-windows-x86_64/$bin"
     cmp "target/debug/$bin" "$executable"
     perl -e 'binmode STDIN; while (<STDIN>) { exit 0 if /RNWININSTALL_V1\x00/ } exit 1' < "$executable"
-    tail -c 80 target/native/*-setup.exe > target/footer
-    printf 'RNWINSETUP_V1\0\0\0' > target/magic
-    head -c 16 target/footer | cmp - target/magic
+    cargo test --frozen --test windows_setup -- --ignored --nocapture
 fi
 "$executable" --script activity.json --frames 40 --tree target/activity.json
 grep -Fq '"text": "src"' target/activity.json
