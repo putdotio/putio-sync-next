@@ -233,3 +233,21 @@ fn signing_in_again_works_after_any_lost_reply() -> io::Result<()> {
         runs.into_iter().try_for_each(|run| run.join().unwrap())
     })
 }
+
+#[test]
+fn stop_and_start_hold_across_a_restart() -> io::Result<()> {
+    let mut films = Films::paired()?;
+    for (command, stopped) in [(Command::Stop, true), (Command::Start, false)] {
+        assert_eq!(films.daemon.call(command)?.stopped, stopped);
+        films.daemon.kill()?;
+        films.daemon = films.lab.headless(&films.lab.cloud.token())?;
+        if stopped {
+            let error = films.daemon.plan("films").unwrap_err().to_string();
+            assert!(error.contains("Sync stopped."), "{error}");
+        } else {
+            films.assert_plans()?;
+        }
+        assert_eq!(films.daemon.call(Command::Snapshot)?.stopped, stopped);
+    }
+    Ok(())
+}

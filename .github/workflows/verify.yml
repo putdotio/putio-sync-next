@@ -43,3 +43,27 @@ jobs:
           command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
           cargo fetch --locked
           cargo xtask lab bench
+
+  bugs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Tear
+        env:
+          NAME: tear-0.4.0-x86_64-unknown-linux-gnu
+          SHA256: 2f1b9d104b7f88c412cfd1c900f65d94dfa3154814ec979ac7695ab4a194b6d5
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/anomalyco/tear/releases/download/v0.4.0/$NAME.tar.gz"
+          echo "$SHA256  $NAME.tar.gz" | sha256sum -c -
+          tar -xzf "$NAME.tar.gz"
+          echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
+      - name: Check that the lab catches every planted bug
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          cargo xtask lab check

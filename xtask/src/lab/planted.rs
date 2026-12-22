@@ -1,0 +1,379 @@
+//! Known bugs that the lab must catch. Each one changes a scratch copy of the sources.
+
+use super::{HUNT_SEED, target, tear};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
+use std::{env, fs};
+
+const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
+const SERVICE: &str = "crates/sync-daemon/src/service.rs";
+const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
+const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
+const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
+const PLANNER: &str = "crates/sync-core/src/planner.rs";
+const PROFILE: &str = "crates/sync-core/src/profile.rs";
+const LISTING: &str = "crates/putio-sdk/src/files.rs";
+
+/// The check that must fail, and no other.
+enum Catch {
+    /// A test, as its file and its name.
+    Test(&'static str, &'static str),
+    /// The hunt, by any of these checks.
+    Hunt(&'static [&'static str]),
+}
+
+struct Bug {
+    /// The promise it breaks, in the words of the user.
+    breaks: &'static str,
+    name: &'static str,
+    file: &'static str,
+    /// Text that appears once in the file, and its replacement.
+    from: &'static str,
+    to: &'static str,
+    catch: Catch,
+}
+
+const FILES: &str = "local files are never lost";
+const PLACE: &str = "nothing is written outside the folder or to another drive";
+const REMOTE: &str = "download-only never changes put.io";
+const DELETION: &str = "a failed listing never counts as a deletion";
+const STOP: &str = "Stop holds across a restart";
+const REVIEW: &str = "a preview shows what will happen";
+
+#[rustfmt::skip]
+const BUGS: [Bug; 14] = [
+    Bug {
+        breaks: FILES,
+        name: "a download replaces a local file with the same name",
+        file: PLANNER,
+        from: "        _ => Action::Conflict,\n    }",
+        to: "        _ => Action::Download,\n    }",
+        catch: Catch::Hunt(&["download-never-replaces"]),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a marker from another drive is accepted",
+        file: LOCAL,
+        from: "self.marker.is_none() || self.marker != current.marker",
+        to: "self.marker.is_none() || current.marker.is_none()",
+        catch: Catch::Hunt(&["problem-is-refused", "refusal-has-a-reason"]),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a missing marker is accepted",
+        file: LOCAL,
+        from: "self.marker.is_none() || self.marker != current.marker",
+        to: "current.marker.is_some() && self.marker != current.marker",
+        catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a Sync folder inside another one is accepted",
+        file: LOCAL,
+        from: "if marker(&sub)?.is_some() {",
+        to: "if marker(&sub)?.is_none() && false {",
+        catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+    Bug {
+        breaks: REMOTE,
+        name: "a download-only folder plans uploads",
+        file: PLANNER,
+        from: "current.mode == Mode::TwoWay && !counts",
+        to: "!counts",
+        catch: Catch::Hunt(&["plan-matches-both-folders"]),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a folder that cannot be listed counts as empty",
+        file: CATALOG,
+        from: "                            continue;\n                        }\n                        return Err(self.failure(error));",
+        to: "                            continue;\n                        }\n                        (parent, Vec::new())",
+        catch: Catch::Test("faults", "a_failed_request_never_becomes_a_plan"),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a listing with missing items is accepted",
+        file: LISTING,
+        from: "if total.is_some_and(|total| total != ids.len() as u64) => {",
+        to: "if total.is_some_and(|_| false) => {",
+        catch: Catch::Test("faults", "a_failed_request_never_becomes_a_plan"),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "the account check after a scan is ignored",
+        file: CATALOG,
+        from: "        self.confirm(session)?;\n        Ok(tree.entries)",
+        to: "        let _ = self.confirm(session);\n        Ok(tree.entries)",
+        catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+    Bug {
+        breaks: STOP,
+        name: "a restart forgets Stop",
+        file: SERVICE,
+        from: "    let mut wakeups = auth::Wakeups::new(&inbox);\n",
+        to: "    let mut wakeups = auth::Wakeups::new(&inbox);\n    profile.stop(false)?;\n",
+        catch: Catch::Test("faults", "stop_and_start_hold_across_a_restart"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "an old preview is applied",
+        file: PROFILE,
+        from: "|| self.inspect(catalog, &proposal.text)? != proposal.preview\n",
+        to: "|| self.inspect(catalog, &proposal.text)?.settings != proposal.preview.settings\n",
+        catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a preview hides put.io files",
+        file: FOLDERS,
+        from: "observe(path, entry.directory, Some(id));",
+        to: "if entry.directory { observe(path, true, Some(id)); }",
+        catch: Catch::Hunt(&["preview-shows-both-folders"]),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a preview shows the wrong mode",
+        file: PAGES,
+        from: "                    paused: preview.paused(name),",
+        to: "                    mode: Mode::Download,\n                    paused: preview.paused(name),",
+        catch: Catch::Hunt(&["preview-shows-the-folder-pair"]),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a page of a preview skips an item",
+        file: PAGES,
+        from: "    let end = start + count;",
+        to: "    let end = start + count;\n    let start = start + usize::from(start > 0);",
+        catch: Catch::Test("browse", "a_preview_lists_every_item_across_its_pages"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a settings change with the same number of items is missed",
+        file: PROFILE,
+        from: "|| self.inspect(catalog, &proposal.text)? != proposal.preview\n",
+        to: "|| self.inspect(catalog, &proposal.text)?.observations.len() != proposal.preview.observations.len()\n",
+        catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+];
+
+impl Bug {
+    /// The changed file. Fails when the sources moved on and the bug needs an update.
+    fn plant(&self, text: &str) -> Result<String, String> {
+        match text.matches(self.from).count() {
+            1 => Ok(text.replacen(self.from, self.to, 1)),
+            count => Err(format!(
+                "Update the planted bug {:?}: its text appears {count} times in {}.",
+                self.name, self.file
+            )),
+        }
+    }
+}
+
+/// A scratch copy of the checkout with its own build folder.
+struct Copy {
+    root: PathBuf,
+    target: PathBuf,
+}
+
+impl Copy {
+    /// Copy every file that Git tracks or would add. Each one gets a new modification time, or
+    /// Cargo would keep the last planted build.
+    fn new() -> Result<Self, String> {
+        let failed = |error: std::io::Error| error.to_string();
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+        let checkout = checkout.ok_or("Cannot find the checkout.")?;
+        let place = target()?.join("lab-planted");
+        let copy = Self {
+            root: place.join("source"),
+            target: place.join("target"),
+        };
+        if copy.root.exists() {
+            fs::remove_dir_all(&copy.root).map_err(failed)?;
+        }
+        let listed = Command::new("git")
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+            .current_dir(checkout)
+            .output()
+            .map_err(failed)?;
+        if !listed.status.success() {
+            return Err("Cannot list the files of the checkout.".into());
+        }
+        let listed = String::from_utf8(listed.stdout).map_err(|error| error.to_string())?;
+        for name in listed.split_terminator('\0') {
+            let (from, to) = (checkout.join(name), copy.root.join(name));
+            if !from.is_file() {
+                continue;
+            }
+            fs::create_dir_all(to.parent().ok_or("Cannot copy the checkout.")?).map_err(failed)?;
+            fs::write(to, fs::read(from).map_err(failed)?).map_err(failed)?;
+        }
+        Ok(copy)
+    }
+
+    fn cargo(&self, args: &[&str]) -> Command {
+        let mut command = super::super::cargo(args);
+        command
+            .env("RUSTFLAGS", "")
+            .env("CARGO_BUILD_WARNINGS", "allow")
+            .env("CARGO_TARGET_DIR", &self.target)
+            .current_dir(&self.root)
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Run a check. Returns whether it passed, and what it printed.
+    fn run(&self, catch: &Catch) -> Result<(bool, String), String> {
+        let build = ["build", "--frozen", "-p", "sync-lab", "--bins", "--tests"];
+        let built = self.cargo(&build).status();
+        if !built.is_ok_and(|status| status.success()) {
+            return Err("it does not build".into());
+        }
+        let output = match catch {
+            Catch::Test(file, name) => self
+                .cargo(&["test", "--frozen", "-p", "sync-lab", "--test", file])
+                .args(["--", "--exact", name])
+                .output(),
+            Catch::Hunt(_) => {
+                let host = self.target.join("debug/lab-host");
+                let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
+                Command::new("tear")
+                    .args(["test", "--host", &format!("'{host}'")])
+                    .args(["--runs", "300", "--seed", HUNT_SEED])
+                    .output()
+            }
+        };
+        let output = output.map_err(|error| error.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok((output.status.success(), text))
+    }
+}
+
+impl Catch {
+    /// Whether the output shows that this check failed. A failure elsewhere proves nothing.
+    fn failed_in(&self, text: &str) -> bool {
+        match self {
+            Self::Test(_, name) => text.contains(&format!("test {name} ... FAILED")),
+            Self::Hunt(checks) => text.lines().any(|line| {
+                let failure = line.trim().strip_prefix("failed: assert:");
+                let end = |c: char| c == '@' || c == ' ';
+                let check = failure.and_then(|failure| failure.split(end).next());
+                check.is_some_and(|check| checks.contains(&check))
+            }),
+        }
+    }
+
+    fn passed_in(&self, text: &str) -> bool {
+        match self {
+            Self::Test(_, name) => text.contains(&format!("test {name} ... ok")),
+            Self::Hunt(_) => text.contains("300/300 passed"),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Test(_, name) => (*name).into(),
+            Self::Hunt(checks) => checks.join(" or "),
+        }
+    }
+}
+
+/// First every check must pass on the unchanged copy. Then each must fail on its bug.
+/// `only` picks the bugs with that text in their name.
+pub fn check(only: &str) -> Result<ExitCode, String> {
+    tear()?;
+    let bugs: Vec<_> = BUGS.iter().filter(|bug| bug.name.contains(only)).collect();
+    if bugs.is_empty() {
+        return Err(format!("No planted bug has {only:?} in its name."));
+    }
+    let copy = Copy::new()?;
+    let mut clean = Vec::new();
+    for bug in &bugs {
+        let name = match bug.catch {
+            Catch::Test(_, name) => name,
+            Catch::Hunt(_) => "hunt",
+        };
+        if clean.contains(&name) {
+            continue;
+        }
+        clean.push(name);
+        let (passed, text) = copy.run(&bug.catch)?;
+        if !passed || !bug.catch.passed_in(&text) {
+            println!("{text}");
+            println!("FAILED without a planted bug: {name}");
+            return Ok(ExitCode::FAILURE);
+        }
+        println!("passes without a bug: {name}");
+    }
+    let mut missed = 0;
+    for bug in &bugs {
+        let start = Instant::now();
+        let path = copy.root.join(bug.file);
+        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        fs::write(&path, bug.plant(&text)?).map_err(|error| error.to_string())?;
+        let result = copy.run(&bug.catch);
+        fs::write(&path, text).map_err(|error| error.to_string())?;
+        let (passed, output) =
+            result.map_err(|error| format!("Cannot test {:?}: {error}.", bug.name))?;
+        let caught = !passed && bug.catch.failed_in(&output);
+        missed += usize::from(!caught);
+        println!(
+            "{} {} ({}), by {}, {} s",
+            if caught { "caught" } else { "MISSED" },
+            bug.name,
+            bug.breaks,
+            bug.catch.name(),
+            start.elapsed().as_secs()
+        );
+        if !caught {
+            let failures = output.lines().filter(|line| {
+                line.contains("failed: ") || line.contains(" ... FAILED") || line.contains("passed")
+            });
+            failures.for_each(|line| println!("  {}", line.trim()));
+        }
+    }
+    println!(
+        "{} of {} planted bugs caught",
+        bugs.len() - missed,
+        bugs.len()
+    );
+    Ok(if missed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_planted_bug_still_fits_the_sources() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for bug in &BUGS {
+            let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
+            assert_ne!(bug.plant(&text).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn only_the_named_check_counts() {
+        let hunt = Catch::Hunt(&["plan-stays-inside"]);
+        assert!(hunt.failed_in("  failed: assert:plan-stays-inside (assert)\n"));
+        assert!(hunt.failed_in("  failed: assert:plan-stays-inside@/0/3 (assert)\n"));
+        assert!(!hunt.failed_in("  failed: assert:plan-stays (assert)\n"));
+        assert!(!hunt.failed_in("  failed: assert:problem-is-refused (assert)\n"));
+        assert!(!hunt.failed_in("coverage: FAIL planned 10.0% >= 60%\n"));
+        let test = Catch::Test("scan", "a_scan_ends");
+        assert!(test.failed_in("test a_scan_ends ... FAILED\n"));
+        assert!(!test.failed_in("error: could not compile\n"));
+        assert!(!test.passed_in("running 0 tests\n"));
+    }
+}
