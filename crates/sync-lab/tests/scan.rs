@@ -163,6 +163,26 @@ fn a_rate_limit_pauses_every_parallel_request() -> io::Result<()> {
 }
 
 #[test]
+fn a_short_rate_limit_delays_a_scan_without_losing_it() -> io::Result<()> {
+    let shows = Shows::new(100, 100)?;
+    shows.lab.cloud.fail(30, Fault::Limited(2));
+    let start = Instant::now();
+    shows.assert_plans()?;
+    assert!(start.elapsed() > Duration::from_secs(1));
+    let sent = shows.lab.cloud.take_requests().len();
+    assert!(sent <= 104 + LANES, "{sent}");
+    Ok(())
+}
+
+#[test]
+fn a_large_library_stays_within_the_listing_quota() -> io::Result<()> {
+    let shows = Shows::new(3_000, 3_000)?;
+    shows.assert_plans()?;
+    assert_eq!(shows.lab.cloud.take_refused(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_waiting_client_hears_that_its_command_still_runs() -> io::Result<()> {
     let shows = Shows::new(3, 10)?;
     shows.lab.cloud.fail(3, Fault::Stall);

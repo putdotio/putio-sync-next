@@ -8,7 +8,7 @@ fn main() -> std::io::Result<()> {
         return sync_daemon::pipe_fixture(true);
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    return sync_daemon::run(reqwest::Client::builder());
+    return sync_daemon::run(reqwest::Client::builder().into());
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Err(std::io::Error::other(
         "Local IPC is unavailable on this platform.",

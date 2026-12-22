@@ -2,13 +2,14 @@
 
 use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi, CredentialPersistence};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Certificate, Client, ClientBuilder};
+use reqwest::{Certificate, Client};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, fs, io};
+use sync_daemon::Network;
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
@@ -19,7 +20,7 @@ fn setting(name: &str) -> io::Result<std::ffi::OsString> {
 }
 
 /// Read the lab settings, replace the credential store and return the network route.
-pub fn install() -> io::Result<ClientBuilder> {
+pub fn install() -> io::Result<Network> {
     let route: SocketAddr = setting(ROUTE)?
         .to_string_lossy()
         .parse()
@@ -30,10 +31,14 @@ pub fn install() -> io::Result<ClientBuilder> {
     let certificate =
         Certificate::from_der(&fs::read(setting(CERTIFICATE)?)?).map_err(io::Error::other)?;
     keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
-    Ok(Client::builder()
+    let client = Client::builder()
         .tls_built_in_root_certs(false)
         .add_root_certificate(certificate)
-        .dns_resolver(Arc::new(Everywhere(route))))
+        .dns_resolver(Arc::new(Everywhere(route)));
+    Ok(Network {
+        client,
+        window: crate::WINDOW,
+    })
 }
 
 /// Sends every hostname to the lab, so no request can leave the machine.

@@ -1,9 +1,11 @@
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use sync_core::profile::Deadlines;
+use tokio::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -11,12 +13,34 @@ mod tests;
 pub(super) use tests::restart;
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
+const LISTINGS: usize = 900;
+const LIST: &str = "https://api.put.io/v2/files/list?";
+const PATIENCE: Duration = Duration::from_secs(120);
 const UPLOADS: &str = "https://upload.put.io/files/";
+
+/// How the service reaches put.io.
+pub struct Network {
+    /// Route and trust settings.
+    pub client: ClientBuilder,
+    /// Period over which put.io counts folder listings.
+    pub window: Duration,
+}
+
+impl From<ClientBuilder> for Network {
+    fn from(client: ClientBuilder) -> Self {
+        Self {
+            client,
+            window: Duration::from_secs(60),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Https {
     isolated: bool,
     client: Client,
+    window: Duration,
+    listed: Arc<Mutex<VecDeque<Instant>>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
     #[cfg(test)]
@@ -69,8 +93,9 @@ impl Https {
         self.isolated
     }
 
-    pub(super) fn new(builder: ClientBuilder) -> io::Result<Self> {
-        builder
+    pub(super) fn new(network: impl Into<Network>) -> io::Result<Self> {
+        let Network { client, window } = network.into();
+        client
             .no_proxy()
             .https_only(true)
             .redirect(redirect::Policy::none())
@@ -83,6 +108,8 @@ impl Https {
             .map(|client| Self {
                 isolated: false,
                 client,
+                window,
+                listed: Arc::default(),
                 retry: Arc::default(),
                 deadlines: Arc::default(),
                 #[cfg(test)]
@@ -104,7 +131,42 @@ impl Https {
         }
     }
 
-    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
+    async fn pace(&self) {
+        loop {
+            let free = {
+                let mut listed = self.listed.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                while listed.front().is_some_and(|at| *at + self.window <= now) {
+                    listed.pop_front();
+                }
+                match listed.front() {
+                    Some(at) if listed.len() >= LISTINGS => *at + self.window,
+                    _ => {
+                        listed.push_back(now);
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep_until(free).await;
+        }
+    }
+
+    /// Wait out a short server deadline. Refuse a longer one.
+    pub(super) async fn settle(&self) -> io::Result<()> {
+        while let Err(limited) = self.ready(None) {
+            let wait = self
+                .deadline()?
+                .and_then(|at| at.duration_since(self.now()).ok())
+                .unwrap_or_default();
+            if wait > PATIENCE {
+                return Err(limited);
+            }
+            tokio::time::sleep(wait).await;
+        }
+        Ok(())
+    }
+
+    fn deadline(&self) -> io::Result<Option<SystemTime>> {
         let local = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self
             .deadlines
@@ -112,8 +174,12 @@ impl Https {
             .map(Deadlines::api)
             .transpose()?
             .flatten();
+        Ok(local.max(saved))
+    }
+
+    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
         let now = self.now();
-        if let Some(at) = local.max(saved).max(client.map(|limit| limit.retry_at))
+        if let Some(at) = self.deadline()?.max(client.map(|limit| limit.retry_at))
             && at > now
         {
             let deadline = at
@@ -169,6 +235,10 @@ impl Transport for Https {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.ready(None)?;
+        if request.url.starts_with(LIST) {
+            self.pace().await;
+            self.ready(None)?;
+        }
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
         if !request.url.starts_with(UPLOADS) {

@@ -13,6 +13,7 @@ pub(in super::super) enum Scope {
 const MAX_PAGES: usize = 32;
 const MAX_DIRECTORIES: usize = 4096;
 const LANES: usize = 8;
+const MAX_REFUSED: usize = 64;
 const MAX_ITEMS: usize = 32_768;
 
 fn incomplete() -> io::Error {
@@ -156,6 +157,7 @@ impl Auth {
         let mut idle = Vec::new();
         let mut narrow = HashMap::new();
         let mut widened = Vec::new();
+        let mut refused = 0;
         loop {
             if queue.is_empty() && lanes.is_empty() {
                 queue.extend(std::mem::take(&mut trees));
@@ -170,7 +172,7 @@ impl Auth {
                 if visited.len() > MAX_DIRECTORIES {
                     return Err(too_large());
                 }
-                self.ready()?;
+                self.transport.settle().await?;
                 let mut client = idle.pop().unwrap_or_else(|| self.client.fork());
                 lanes.spawn(async move {
                     let files = client.files(parent, MAX_PAGES).await;
@@ -184,11 +186,22 @@ impl Auth {
                     break;
                 };
                 let (client, parent, files) = listed.map_err(io::Error::other)?;
-                idle.push(client);
                 match files {
-                    Ok(files) => (parent, files),
+                    Ok(files) => {
+                        idle.push(client);
+                        (parent, files)
+                    }
                     Err(error) => {
-                        if error.kind == ErrorKind::Transport {
+                        let limited = error.kind == ErrorKind::RateLimited
+                            || (error.kind == ErrorKind::Transport && self.ready().is_err());
+                        if limited && refused < MAX_REFUSED {
+                            refused += 1;
+                            self.transport.settle().await?;
+                            visited.remove(&parent);
+                            queue.push_front(parent);
+                            continue;
+                        }
+                        if limited {
                             self.ready()?;
                         }
                         return Err(self.failure(error));
@@ -213,7 +226,7 @@ impl Auth {
                 return Err(incomplete());
             }
         }
-        self.ready()?;
+        self.transport.settle().await?;
         self.verify().await?;
         Ok(tree.entries)
     }

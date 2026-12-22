@@ -5,7 +5,7 @@ mod cloud;
 pub mod host;
 mod library;
 
-pub use cloud::{ACCOUNT, Cloud, Fault, Link};
+pub use cloud::{ACCOUNT, Cloud, Fault, Link, WINDOW};
 pub use library::Library;
 
 use std::fs::{self, Permissions};

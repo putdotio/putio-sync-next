@@ -21,6 +21,7 @@ const READERS: usize = 32;
 const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
+pub use auth::Network;
 mod folders;
 #[cfg(feature = "fixture")]
 mod recovery;
@@ -28,8 +29,8 @@ mod recovery;
 mod tests;
 
 /// Serve the profile named in the arguments until the process ends.
-/// The HTTPS policy overrides conflicting settings on `network`.
-pub fn run(network: reqwest::ClientBuilder) -> io::Result<()> {
+/// The HTTPS policy overrides conflicting settings on [`Network::client`].
+pub fn run(network: Network) -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (directory, headless) = match args.as_slice() {
         [directory] => (directory, false),
