@@ -13,6 +13,7 @@ on:
       - crates/putio-sync/examples/fixture-client.rs
       - crates/putio-sync/src/settings.rs
       - crates/sync-daemon/Cargo.toml
+      - crates/sync-daemon/src/lib.rs
       - crates/sync-daemon/src/main.rs
       - crates/sync-daemon/src/shared.rs
       - crates/sync-daemon/tests/named_pipe.rs
@@ -62,7 +63,7 @@ jobs:
             Where-Object { $_.target.name -eq 'fixture-client' -and $_.executable })
           if ($client.Count -ne 1) { throw 'Expected one Windows fixture client' }
           $env:SYNC_FIXTURE_CLIENT = $client[0].executable
-          cargo test --frozen -p sync-daemon --features fixture --bin sync-daemon --test named_pipe -- --include-ignored
+          cargo test --frozen -p sync-daemon --features fixture --lib --test named_pipe -- --include-ignored
       - name: Build offline and run the filename corpus, rename control and blocked runner on NTFS
         env:
           CARGO_NET_OFFLINE: 'true'

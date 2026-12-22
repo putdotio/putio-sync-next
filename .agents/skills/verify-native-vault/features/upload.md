@@ -47,7 +47,7 @@ The models omit transfer lookup, Stop and account changes. Check those in the da
 From the checkout root run:
 
 ```sh
-cargo test --frozen -p sync-daemon --bin sync-daemon transport::tests::journey::
+cargo test --frozen -p sync-daemon --lib transport::tests::journey::
 ```
 
 Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey.rs) and [journal recovery](../../../../crates/sync-daemon/src/service/auth/transport/tests/journey/retry.rs):

@@ -335,7 +335,10 @@ fn profiles() {
             uploads::cleanup(&first, &second);
         }
         "logout-second" => {
-            Auth::desktop(&first).unwrap().logout().unwrap();
+            Auth::desktop(&first, reqwest::Client::builder())
+                .unwrap()
+                .logout()
+                .unwrap();
             verify(&b, &BOB, TWO);
             logout(sign_in(b, SignIn::Restore(TWO, &BOB)));
         }

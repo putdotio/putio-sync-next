@@ -41,7 +41,7 @@ fn restart_blocks_both_hops_until_the_exact_deadline() -> io::Result<()> {
         assert_eq!(deadlines.api()?, (host == ORIGIN).then(due));
         assert_eq!(deadlines.media()?, (host == MEDIA).then(due));
         {
-            let transport = super::super::super::Https::new()?;
+            let transport = super::super::super::Https::new(reqwest::Client::builder())?;
             transport.attach(deadlines.clone())?;
             transport.set_time(159);
             assert_eq!(transport.ready(None).is_ok(), host == MEDIA);

@@ -115,9 +115,9 @@ impl Auth {
         }
     }
 
-    pub(super) fn desktop(root: &Path) -> io::Result<Self> {
+    pub(super) fn desktop(root: &Path, network: reqwest::ClientBuilder) -> io::Result<Self> {
         let vault = OsVault::open(root).map_err(storage)?;
-        Ok(Self::new(Https::new()?, Some(Box::new(vault))))
+        Ok(Self::new(Https::new(network)?, Some(Box::new(vault))))
     }
 
     pub(super) fn account(&self) -> Option<u64> {

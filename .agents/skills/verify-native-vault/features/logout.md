@@ -28,7 +28,7 @@ Keep the run URL and sanitized results after cleanup. Missing phases or a skippe
 On Linux or macOS, run the [CLI journey](../../../../crates/sync-daemon/src/service/auth/tests/terminal.rs) with its in-memory vault:
 
 ```sh
-cargo test --frozen -p sync-daemon --bin sync-daemon terminal_link_confirm_switch_and_logout
+cargo test --frozen -p sync-daemon --lib terminal_link_confirm_switch_and_logout
 ```
 
 Require the link prompt and correct account confirmation across short reads. Reject any synthetic credential in the transcript.

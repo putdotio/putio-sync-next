@@ -19,7 +19,9 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-pub fn run() -> io::Result<()> {
+/// Serve the profile named in the arguments until the process ends.
+/// The HTTPS policy overrides conflicting settings on `network`.
+pub fn run(network: reqwest::ClientBuilder) -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (directory, headless) = match args.as_slice() {
         [directory] => (directory, false),
@@ -51,7 +53,9 @@ pub fn run() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let owner = runtime.block_on(auth::Owner::open(root, headless, catalog, &profile))?;
+    let owner = runtime.block_on(auth::Owner::open(
+        root, headless, catalog, &profile, network,
+    ))?;
     serve(root, profile, owner, runtime)
 }
 
