@@ -108,6 +108,12 @@ enum Reservation {
     Update,
 }
 
+enum Mutation<'a> {
+    Insert,
+    Update,
+    Readback(&'a Operation),
+}
+
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
@@ -501,9 +507,11 @@ impl Journal {
     }
 
     pub(super) fn get(&self, id: &str) -> io::Result<Option<Operation>> {
-        let saved: Option<(Vec<u8>, Vec<u8>, bool)> = self
-            .db
-            .lock()?
+        Self::read_operation(&*self.db.lock()?, id)
+    }
+
+    fn read_operation(db: &Connection, id: &str) -> io::Result<Option<Operation>> {
+        let saved: Option<(Vec<u8>, Vec<u8>, bool)> = db
             .query_row(
                 "SELECT data,scope,ambiguous FROM operations WHERE id=?1",
                 [id],
@@ -646,7 +654,7 @@ impl Journal {
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
         let key = op.pair_key()?;
-        self.write(op, true, None, |_| Ok(()))?;
+        self.write(op, Mutation::Insert, None, |_| Ok(()))?;
         self.downloads.entry(key).or_default().record(op);
         Ok(())
     }
@@ -656,7 +664,11 @@ impl Journal {
         op: &Operation,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.write(op, false, None, observe)
+        self.write(op, Mutation::Update, None, observe)
+    }
+
+    pub(super) fn save_readback(&self, previous: &Operation, op: &Operation) -> io::Result<()> {
+        self.write(op, Mutation::Readback(previous), None, |_| Ok(()))
     }
 
     pub(super) fn finish(
@@ -668,7 +680,11 @@ impl Journal {
         let key = op.pair_key()?;
         self.write(
             op,
-            matches!(op.outcome, Outcome::Removed(_)),
+            if matches!(op.outcome, Outcome::Removed(_)) {
+                Mutation::Insert
+            } else {
+                Mutation::Update
+            },
             baseline,
             observe,
         )?;
@@ -721,7 +737,7 @@ impl Journal {
     fn write(
         &self,
         op: &Operation,
-        insert: bool,
+        mutation: Mutation<'_>,
         commit: Option<Baseline>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -739,6 +755,15 @@ impl Journal {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        if let Mutation::Readback(previous) = mutation {
+            Deadlines::check_running(&tx)?;
+            if Self::read_operation(&tx, &op.id)?.as_ref() != Some(previous) {
+                return Err(io::Error::other(
+                    "Upload changed during readback. Inspect it again.",
+                ));
+            }
+        }
+        let insert = matches!(mutation, Mutation::Insert);
         if insert && op.remote_update() {
             Deadlines::check_api(&tx)?;
         }
@@ -824,7 +849,16 @@ impl Journal {
 
 impl Deadlines {
     pub fn require_running(&self) -> io::Result<()> {
-        if self.0.runtime()?.1 {
+        Self::check_running(&*self.0.lock()?)
+    }
+
+    fn check_running(db: &Connection) -> io::Result<()> {
+        if db
+            .query_row("SELECT stopped FROM runtime", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(sql)?
+        {
             return Err(io::Error::other(
                 "Sync stopped. Start explicitly to continue.",
             ));

@@ -5,6 +5,92 @@ use serde_json::{Value, json};
 const LOCATION: &str = "fixture-session";
 const BYTES: &[u8] = b"abcd";
 
+#[test]
+fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Result<()> {
+    use crate::folders::{Catalog, Entry, FileId};
+    use crate::profile::Goal;
+    use std::fs;
+
+    const FIRST: &str = "0123456789abcdef0123456789abcdef";
+    const SECOND: &str = "1123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    let catalog = Catalog::new(
+        7,
+        vec![Entry {
+            id: FileId::new(2),
+            parent: FileId::ROOT,
+            name: "film.bin".into(),
+            directory: false,
+        }],
+    )?
+    .with_complete_trees(&[FileId::ROOT])?;
+    let mut profile = Profile::open(&root)?;
+    let config = format!(
+        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'two-way'\n"
+    );
+    let token = profile.preview(&catalog, 1, config)?.token.clone();
+    profile.apply(&catalog, &token, |_| Ok(()))?;
+    let old = || Source::new(catalog.clone(), [(2, b"old".to_vec())].into());
+    profile.prepare_local(&old()?, 2, "films", 2, FIRST, |_| Ok(()))?;
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        profile.advance(7, FIRST, goal, SystemTime::now(), old, |_| Ok(()))?;
+    }
+    fs::write(local.join("film.bin"), b"new")?;
+    let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
+    profile.begin_upload(&old()?, 2, "films", 2, SECOND, |_| Ok(session()))?;
+    profile.resume_upload(
+        &old()?,
+        SECOND,
+        &session(),
+        3,
+        |_| Ok(0),
+        |_, _, _| {
+            Ok(Acknowledgment {
+                offset: 3,
+                receipt: Some(Completion::Transfer(55)),
+            })
+        },
+    )?;
+    let prior = profile.operation(7, SECOND)?;
+    let new = Source::new(catalog, [(2, b"new".to_vec())].into())?;
+    let poll = profile.poll(&new.catalog, "films")?;
+    profile.stop(true)?;
+    let stopped = profile.runtime()?;
+    let error = profile.record_transfer_failure(prior.clone()).unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    let error = profile
+        .save_file_receipt(prior.clone(), 2, &new, &poll)
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    assert_eq!(profile.runtime()?, stopped);
+    profile.stop(false)?;
+    let completed = || Transfer {
+        id: 55,
+        file: Some(FileId::new(2)),
+        status: TransferStatus::Completed,
+    };
+    let target = profile
+        .upload_readback(&new.catalog, 2, "films", 2, SECOND, |_| Ok(completed()))?
+        .unwrap();
+    profile.confirm_transfer(SECOND, target, completed(), &new)?;
+    let saved = profile.runtime()?;
+    assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
+    assert!(profile.record_transfer_failure(prior).is_err());
+    drop(profile);
+    let profile = Profile::open(&root)?;
+    assert_eq!(profile.runtime()?, saved);
+    let op = profile.operation(7, SECOND)?;
+    assert_eq!(op.confirmed_file(), Some(2));
+    assert!(op.upload_cleanup_pending());
+    Ok(())
+}
+
 fn source() -> Receipt {
     Receipt {
         identity: 7,
