@@ -13,6 +13,16 @@ fn main() -> std::io::Result<()> {
         .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
         .ok_or_else(usage)?;
     let command = settings::parse(&args.collect::<Vec<_>>()).ok_or_else(usage)?;
+    if std::env::var_os("SYNC_FIXTURE_BARRIER").is_some() {
+        use io::{Read, Write};
+        println!("ready");
+        io::stdout().flush()?;
+        let mut signal = [0];
+        io::stdin().read_exact(&mut signal)?;
+        if signal != [1] {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
     let snapshot = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
