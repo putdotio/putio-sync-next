@@ -7,6 +7,16 @@ const BYTES: &[u8] = b"abcd";
 
 #[test]
 fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Result<()> {
+    transfer_readback(2)
+}
+
+#[test]
+fn late_transfer_reports_cannot_rebind_a_stopped_or_changed_upload() -> io::Result<()> {
+    transfer_readback(42)
+}
+
+fn transfer_readback(id: u64) -> io::Result<()> {
+    use super::super::Change;
     use crate::folders::{Catalog, Entry, FileId};
     use crate::profile::Goal;
     use std::fs;
@@ -20,23 +30,26 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
     fs::create_dir(&root)?;
     fs::create_dir(&local)?;
     fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
-    let catalog = Catalog::new(
-        7,
-        vec![Entry {
-            id: FileId::new(2),
-            parent: FileId::ROOT,
-            name: "film.bin".into(),
-            directory: false,
-        }],
-    )?
-    .with_complete_trees(&[FileId::ROOT])?;
+    let catalog = |id| {
+        Catalog::new(
+            7,
+            vec![Entry {
+                id: FileId::new(id),
+                parent: FileId::ROOT,
+                name: "film.bin".into(),
+                directory: false,
+            }],
+        )?
+        .with_complete_trees(&[FileId::ROOT])
+    };
+    let original = catalog(2)?;
     let mut profile = Profile::open(&root)?;
     let config = format!(
         "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'two-way'\n"
     );
-    let token = profile.preview(&catalog, 1, config)?.token.clone();
-    profile.apply(&catalog, &token, |_| Ok(()))?;
-    let old = || Source::new(catalog.clone(), [(2, b"old".to_vec())].into());
+    let token = profile.preview(&original, 1, config)?.token.clone();
+    profile.apply(&original, &token, |_| Ok(()))?;
+    let old = || Source::new(original.clone(), [(2, b"old".to_vec())].into());
     profile.prepare_local(&old()?, 2, "films", 2, FIRST, |_| Ok(()))?;
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
         profile.advance(7, FIRST, goal, SystemTime::now(), old, |_| Ok(()))?;
@@ -58,21 +71,21 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
         },
     )?;
     let prior = profile.operation(7, SECOND)?;
-    let new = Source::new(catalog, [(2, b"new".to_vec())].into())?;
+    let new = Source::new(catalog(id)?, [(id, b"new".to_vec())].into())?;
     let poll = profile.poll(&new.catalog, "films")?;
     profile.stop(true)?;
     let stopped = profile.runtime()?;
     let error = profile.record_transfer_failure(prior.clone()).unwrap_err();
     assert!(error.to_string().contains("Sync stopped"), "{error}");
     let error = profile
-        .save_file_receipt(prior.clone(), 2, &new, &poll)
+        .save_file_receipt(prior.clone(), id, &new, &poll)
         .unwrap_err();
     assert!(error.to_string().contains("Sync stopped"), "{error}");
     assert_eq!(profile.runtime()?, stopped);
     profile.stop(false)?;
     let completed = || Transfer {
         id: 55,
-        file: Some(FileId::new(2)),
+        file: Some(FileId::new(id)),
         status: TransferStatus::Completed,
     };
     let target = profile
@@ -92,7 +105,7 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
     let mut profile = Profile::open(&root)?;
     assert_eq!(profile.runtime()?, saved);
     let op = profile.operation(7, SECOND)?;
-    assert_eq!(op.confirmed_file(), Some(2));
+    assert_eq!(op.confirmed_file(), Some(id));
     assert!(op.upload_cleanup_pending());
     let mut pending = op.clone();
     pending.upload.as_mut().unwrap().0.cleanup_pending = false;
@@ -100,7 +113,15 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
     let Outcome::Ambiguous(file) = pending.outcome else {
         panic!("expected an ambiguous upload");
     };
-    recovered.upload = None;
+    if id == 2 {
+        recovered.upload = None;
+    } else {
+        let Change::RemoteUpdate(previous) = pending.change else {
+            panic!("expected a remote update");
+        };
+        recovered.change = Change::Rebind { from: 2, previous };
+        recovered.mapping.id = id;
+    }
     recovered.outcome = Outcome::Recovered(file);
     let baseline = profile.poll(&new.catalog, "films")?.baseline;
     let revision = baseline.revision;
@@ -131,20 +152,29 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
     let mut profile = Profile::open(&root)?;
     assert_eq!(profile.runtime()?, stopped);
     assert_eq!(profile.operation(7, SECOND)?, pending);
-    assert_eq!(
-        profile.poll(&new.catalog, "films")?.baseline.revision,
-        revision
-    );
+    let baseline = profile.poll(&new.catalog, "films")?.baseline;
+    assert_eq!(baseline.revision, revision);
+    assert_eq!(baseline.names.get(2), Some(&pending.mapping));
+    if id != 2 {
+        assert!(baseline.names.get(id).is_none());
+        assert!(!baseline.files.contains_key(&id));
+    }
     profile.stop(false)?;
     assert!(matches!(
         profile.remote_update(&new, 2, "films", 2, SECOND)?,
         RemoteDecision::Recovered
     ));
+    drop(profile);
+    let profile = Profile::open(&root)?;
     assert_eq!(profile.operation(7, SECOND)?, recovered);
-    assert_eq!(
-        profile.poll(&new.catalog, "films")?.baseline.revision,
-        revision + 1
-    );
+    let baseline = profile.poll(&new.catalog, "films")?.baseline;
+    assert_eq!(baseline.revision, revision + 1);
+    assert_eq!(baseline.names.get(id), Some(&recovered.mapping));
+    assert_eq!(baseline.files.get(&id), Some(&file));
+    if id != 2 {
+        assert!(baseline.names.get(2).is_none());
+        assert!(!baseline.files.contains_key(&2));
+    }
     Ok(())
 }
 
