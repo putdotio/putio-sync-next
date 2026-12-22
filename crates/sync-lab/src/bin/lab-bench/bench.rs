@@ -1,6 +1,7 @@
 //! Runs fixed workloads on the shipped daemon and counts the work of each step.
 
 use crate::budget::{ALLOCATIONS, Budget, Counts, compare};
+use crate::time;
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -8,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
+use sync_client::Command;
 use sync_lab::meter;
-use sync_lab::{Daemon, Lab, Library, Link};
+use sync_lab::{Daemon, Lab, Library, Link, WINDOW};
 use tempfile::TempDir;
 
 const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
@@ -27,7 +29,7 @@ const FOLDERS: &str = "new folders";
 const CUTS: &str = "truncations";
 /// Varies while the daemon works, so only the idle step keeps it.
 const WAKEUPS: &str = "wakeups";
-const IDLE_STEP: &str = "6 idle";
+const IDLE_STEP: &str = "7 idle";
 const CALLS: [(&str, &str); 16] = [
     ("openat", OPENS),
     ("fsync", SYNCS),
@@ -47,25 +49,33 @@ const CALLS: [(&str, &str); 16] = [
     ("futex", WAKEUPS),
 ];
 
-struct Workload {
-    name: &'static str,
+pub struct Workload {
+    pub name: &'static str,
     folders: u64,
     files: u64,
     local: u64,
+    /// Timed scans per process, and the pause before each one. The small library stays below the
+    /// request limit. The large one pauses until the limit resets.
+    pub scans: usize,
+    pub pause: Duration,
 }
 
-const WORKLOADS: [Workload; 2] = [
+pub const WORKLOADS: [Workload; 2] = [
     Workload {
         name: "5,000 files",
         folders: 40,
         files: 5_000,
         local: 1_000,
+        scans: 15,
+        pause: Duration::ZERO,
     },
     Workload {
         name: "near the item limit",
         folders: 700,
         files: 32_000,
         local: 0,
+        scans: 3,
+        pause: WINDOW,
     },
 ];
 
@@ -125,10 +135,14 @@ struct Steps<'a> {
 
 impl Steps<'_> {
     /// Wait until the daemon stops working, then charge everything since the last step to `name`.
+    /// An idle daemon has nothing to wait for.
     fn end(&mut self, name: &str) -> io::Result<()> {
         let deadline = Instant::now() + DEADLINE;
         let mut last = self.totals()?;
         loop {
+            if name == IDLE_STEP {
+                break;
+            }
             thread::sleep(QUIET);
             let next = self.totals()?;
             if next == last {
@@ -175,10 +189,24 @@ fn launch(lab: &Lab) -> io::Result<Daemon> {
     daemon
 }
 
-fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, Counts>, u64)> {
+pub fn prepare(workload: &Workload) -> (Library, u64) {
     let mut library = Library::new(218);
     let films = library.folder(0, "Films");
     library.grow(films, workload.folders, workload.files);
+    (library, films)
+}
+
+pub fn check_plan(found: usize, expected: usize) -> io::Result<()> {
+    if found == expected {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "The plan has {found} items, expected {expected}."
+    )))
+}
+
+fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, Counts>, u64)> {
+    let (library, films) = prepare(workload);
     let expected = library.tree(films).len();
     let trace = Trace::new(daemon)?;
     let lab = Lab::new(trace.program(), library)?;
@@ -194,19 +222,15 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
     steps.end("1 start")?;
     daemon.pair("films", &local, films)?;
     steps.end("2 pair, two scans")?;
-    let plan = |daemon: &Daemon, items: usize| match daemon.plan("films")?.len() {
-        found if found == items => Ok(()),
-        found => Err(io::Error::other(format!(
-            "The plan has {found} items, expected {items}."
-        ))),
-    };
-    plan(&daemon, expected)?;
+    check_plan(daemon.plan("films")?.len(), expected)?;
     steps.end("3 scan")?;
     daemon.kill()?;
     thread::sleep(QUIET);
     steps.before.clear();
     let daemon = launch(&lab)?;
     steps.end("4 restart")?;
+    daemon.call(Command::Snapshot)?;
+    steps.end("5 status")?;
     if workload.local > 0 {
         for index in 0..workload.local {
             let folder = local.join(format!("Local {}", index % 20));
@@ -214,7 +238,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
             fs::write(folder.join(format!("{index}.txt")), index.to_string())?;
         }
         daemon.plan("films")?;
-        steps.end("5 scan local files")?;
+        steps.end("6 scan local files")?;
     }
     thread::sleep(IDLE);
     steps.end(IDLE_STEP)?;
@@ -254,12 +278,16 @@ fn print(found: &Budget) {
     }
 }
 
-fn bench(accept: bool) -> io::Result<bool> {
+fn check_build() -> io::Result<()> {
     if cfg!(not(all(target_os = "linux", target_arch = "x86_64"))) || cfg!(debug_assertions) {
         return Err(io::Error::other(
             "Run a release build on x86-64 Linux. Budgets hold only there.",
         ));
     }
+    Ok(())
+}
+
+fn bench(accept: bool) -> io::Result<bool> {
     if env::temp_dir() != Path::new("/tmp") {
         return Err(io::Error::other(
             "Unset TMPDIR. The daemon opens every folder above its own, so depth changes the counts.",
@@ -295,15 +323,15 @@ fn bench(accept: bool) -> io::Result<bool> {
 
 pub fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
-    let accept = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => false,
-        ["--accept"] => true,
-        _ => {
-            eprintln!("usage: cargo xtask lab bench [--accept]");
-            return BLOCKED.into();
-        }
+    let run = || match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => bench(false),
+        ["--accept"] => bench(true),
+        ["--time", old, new] => time::compare(Path::new(old), Path::new(new)),
+        _ => Err(io::Error::other(
+            "usage: lab-bench [--accept | --time OLD NEW]",
+        )),
     };
-    match bench(accept) {
+    match check_build().and_then(|()| run()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
