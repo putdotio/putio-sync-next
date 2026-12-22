@@ -98,7 +98,8 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Exit `1` means a bug got through. Exit `3` means it could not run, or a bug no longer fits the sources.
+Add part of a name to try one bug.
+Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 
 ## Count the work

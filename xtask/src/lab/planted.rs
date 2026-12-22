@@ -10,6 +10,7 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
+const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
@@ -42,7 +43,7 @@ const STOP: &str = "Stop holds across a restart";
 const REVIEW: &str = "a preview shows what will happen";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 14] = [
+const BUGS: [Bug; 17] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -52,8 +53,24 @@ const BUGS: [Bug; 14] = [
         catch: Catch::Hunt(&["download-never-replaces"]),
     },
     Bug {
+        breaks: FILES,
+        name: "a plan deletes the local file of a conflict",
+        file: PLAN,
+        from: "        inspect()?;\n        items.sort_by(",
+        to: "        inspect()?;\n        for item in &items { if item.action == Action::Conflict { let _ = std::fs::remove_file(pair.local.join(&item.path)); } }\n        items.sort_by(",
+        catch: Catch::Hunt(&["local-files-untouched"]),
+    },
+    Bug {
         breaks: PLACE,
-        name: "a marker from another drive is accepted",
+        name: "another folder with a copied marker is accepted",
+        file: LOCAL,
+        from: "if self.id != *current {",
+        to: "if self.id != *current && false {",
+        catch: Catch::Test("faults", "another_folder_with_a_copied_marker_is_refused"),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a folder with another marker is accepted",
         file: LOCAL,
         from: "self.marker.is_none() || self.marker != current.marker",
         to: "self.marker.is_none() || current.marker.is_none()",
@@ -82,6 +99,14 @@ const BUGS: [Bug; 14] = [
         from: "current.mode == Mode::TwoWay && !counts",
         to: "!counts",
         catch: Catch::Hunt(&["plan-matches-both-folders"]),
+    },
+    Bug {
+        breaks: REMOTE,
+        name: "a scan renames a file on put.io",
+        file: CATALOG,
+        from: "        self.confirm(session)?;\n        Ok(tree.entries)",
+        to: "        self.confirm(session)?;\n        if let Some(file) = tree.entries.last() { let _ = self.client.rename(file.id, \"planted\").await; }\n        Ok(tree.entries)",
+        catch: Catch::Hunt(&["known-requests"]),
     },
     Bug {
         breaks: DELETION,
@@ -174,6 +199,8 @@ impl Bug {
 struct Copy {
     root: PathBuf,
     target: PathBuf,
+    /// Keeps a second run away from the same folder.
+    _lock: fs::File,
 }
 
 impl Copy {
@@ -184,9 +211,14 @@ impl Copy {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
         let checkout = checkout.ok_or("Cannot find the checkout.")?;
         let place = target()?.join("lab-planted");
+        fs::create_dir_all(&place).map_err(failed)?;
+        let lock = fs::File::create(place.join("lock")).map_err(failed)?;
+        lock.try_lock()
+            .map_err(|_| "Another check is running in this checkout.")?;
         let copy = Self {
             root: place.join("source"),
             target: place.join("target"),
+            _lock: lock,
         };
         if copy.root.exists() {
             fs::remove_dir_all(&copy.root).map_err(failed)?;
@@ -224,15 +256,17 @@ impl Copy {
             .env("CARGO_BUILD_WARNINGS", "allow")
             .env("CARGO_TARGET_DIR", &self.target)
             .current_dir(&self.root)
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         command
     }
 
     /// Run a check. Returns whether it passed, and what it printed.
     fn run(&self, catch: &Catch) -> Result<(bool, String), String> {
         let build = ["build", "--frozen", "-p", "sync-lab", "--bins", "--tests"];
-        let built = self.cargo(&build).status();
-        if !built.is_ok_and(|status| status.success()) {
+        let built = self.cargo(&build).output();
+        let built = built.map_err(|error| error.to_string())?;
+        if !built.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&built.stderr));
             return Err("it does not build".into());
         }
         let output = match catch {
