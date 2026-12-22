@@ -87,20 +87,21 @@ fn range_download(
     }
     let mut body = head.download_body(offset, 8).map_err(|_| invalid())?;
     let suffix = body.chunk(&bytes).map_err(|_| invalid())?;
+    if !expected[start..].starts_with(suffix) {
+        return Err(invalid());
+    }
     if suffix.len() < expected.len() - start
         && head
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
     {
+        stage.write_all(suffix)?;
         return Err(sync_core::profile::Retry::stream_error(
             io::ErrorKind::UnexpectedEof.into(),
         ));
     }
     body.finish().map_err(|_| invalid())?;
-    if suffix != &expected[start..] {
-        return Err(invalid());
-    }
     if start == 0 && root.join("interrupt-range").try_exists()? {
         stage.write_all(&suffix[..3])?;
         return Err(io::Error::other("Fixture interrupted range"));

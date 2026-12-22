@@ -29,10 +29,26 @@ pub(super) fn measured(
     Ok((child.output()?, elapsed))
 }
 
-fn command(root: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn command(root: &Path, args: &[&str]) -> io::Result<String> {
     let result = cli(root, args)?.output()?;
     require(result.status.success(), &format!("Rust {} failed", args[0]))?;
     String::from_utf8(result.stdout).map_err(io::Error::other)
+}
+
+pub(super) fn pair(root: &Path, library: &Path, mode: &str) -> io::Result<String> {
+    let config = format!(
+        "{INITIAL}[folders.7.pairs.films]\nlocal = {library:?}\nremote = 1\nmode = '{mode}'\n"
+    );
+    fs::write(root.join("pair.toml"), config)?;
+    let preview = command(root, &["folders", "preview", "7", "1", "pair.toml"])?;
+    let token = preview
+        .lines()
+        .find_map(|line| line.strip_prefix("Confirm with: folders apply "))
+        .ok_or_else(|| io::Error::other("Missing preview token."))?;
+    command(root, &["folders", "apply", token])?;
+    let expected = command(root, &["status"])?;
+    require(expected.starts_with("Revision 2 |"), "Pair was not saved.")?;
+    Ok(expected)
 }
 
 fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
@@ -55,18 +71,7 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
     for attempt in 0..2 {
         let daemon = owner(root, expected.trim())?;
         if attempt == 0 {
-            let config = format!(
-                "{INITIAL}[folders.7.pairs.films]\nlocal = {library:?}\nremote = 1\nmode = 'two-way'\n"
-            );
-            fs::write(root.join("pair.toml"), config)?;
-            let preview = command(root, &["folders", "preview", "7", "1", "pair.toml"])?;
-            let token = preview
-                .lines()
-                .find_map(|line| line.strip_prefix("Confirm with: folders apply "))
-                .ok_or_else(|| io::Error::other("Missing preview token."))?;
-            command(root, &["folders", "apply", token])?;
-            expected = command(root, &["status"])?;
-            require(expected.starts_with("Revision 2 |"), "Pair was not saved.")?;
+            expected = pair(root, &library, "two-way")?;
         }
         let started = Instant::now();
         let (result, elapsed) = measured(cli(root, &["plan", "7", "films"])?, started)?;
@@ -110,7 +115,7 @@ fn decision(plan: &str) -> io::Result<&str> {
     Ok(item)
 }
 
-fn summary(values: &[u128]) -> Value {
+pub(super) fn summary(values: &[u128]) -> Value {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     let n = sorted.len();

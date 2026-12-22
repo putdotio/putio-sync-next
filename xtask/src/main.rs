@@ -153,7 +153,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "usage",
-                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json] or compare [--seed N] [--samples 2..50] on Linux or macOS",
+                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--seed N] [--samples 2..50] on Linux or macOS",
             );
             return ExitCode::from(2);
         }

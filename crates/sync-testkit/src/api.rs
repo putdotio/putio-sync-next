@@ -13,6 +13,7 @@ pub const ROOT: &str = "GET /v2/files/list?parent_id=0&per_page=1000";
 pub const FOLDER: &str = "GET /v2/files/1";
 pub const LIST: &str = "GET /v2/files/list?parent_id=1&per_page=1000";
 pub const RANGE: &str = "GET /media/2";
+pub const DOWNLOAD_URL: &str = "GET /v2/files/2/url?notunnel=0";
 pub const MUSIC_RANGE: &str = "GET /media/4";
 pub const CREATE: &str = "POST /tus";
 pub const OFFSET: &str = "HEAD /tus/1";
@@ -237,11 +238,14 @@ impl Response {
 pub struct Record {
     pub requests: Vec<String>,
     pub range_starts: Vec<usize>,
+    pub range_sent: Vec<usize>,
     pub upload_metadata: Option<String>,
     pub uploaded: Vec<u8>,
 }
 
 struct Api {
+    ticket: String,
+    interrupted: bool,
     limit_range: Arc<Mutex<Option<RangeLimit>>>,
     token: String,
     grant: Option<String>,
@@ -267,13 +271,19 @@ impl Api {
             request.method.unwrap_or_default(),
             request.path.unwrap_or_default()
         );
-        if route != TOKEN
+        let media = self.interrupted && route == format!("GET /media/2?ticket={}", self.ticket);
+        let route = if media { RANGE.to_owned() } else { route };
+        if !media
+            && route != TOKEN
             && header("Authorization") != Some(format!("Bearer {}", self.token).as_bytes())
         {
             return Err(io::Error::other("Rejected fixture authentication."));
         }
         let dir = json!({"id":1,"name":"putio-sync","content_type":"application/x-directory"});
         let response = match route.as_str() {
+            DOWNLOAD_URL if self.interrupted => Response::data(
+                json!({"status":"OK","url":format!("https://api.put.io/media/2?ticket={}", self.ticket)}),
+            ),
             TOKEN
                 if self
                     .grant
@@ -408,10 +418,11 @@ impl Api {
                         return Ok(());
                     }
                     let truncate = response.status == 206
-                        && req.headers.iter().any(|header| {
-                            header.name.eq_ignore_ascii_case("X-Fixture-Truncate-Range")
-                                && header.value == b"1"
-                        });
+                        && ((self.interrupted && self.record.range_starts.len() == 1)
+                            || req.headers.iter().any(|header| {
+                                header.name.eq_ignore_ascii_case("X-Fixture-Truncate-Range")
+                                    && header.value == b"1"
+                            }));
                     break (response, truncate);
                 }
             }
@@ -424,11 +435,16 @@ impl Api {
             response.body.len()
         )?;
         let body = &response.body;
-        stream.write_all(if truncate {
+        let sent = if truncate {
             &body[..body.len() / 2]
         } else {
             body
-        })
+        };
+        stream.write_all(sent)?;
+        if response.status == 206 {
+            self.record.range_sent.push(sent.len());
+        }
+        Ok(())
     }
 }
 
@@ -452,6 +468,14 @@ impl Fixture {
     }
 
     pub fn start(seed: u64) -> io::Result<Self> {
+        Self::launch(seed, false)
+    }
+
+    pub fn interrupted_download(seed: u64) -> io::Result<Self> {
+        Self::launch(seed, true)
+    }
+
+    fn launch(seed: u64, interrupted: bool) -> io::Result<Self> {
         reject_ambient_auth()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?.to_string();
@@ -466,6 +490,8 @@ impl Fixture {
         let grant = format!("grant_type=authorization_code&code={}", nonce()?);
         let limit_range = Arc::new(Mutex::new(None));
         let mut api = Api {
+            ticket: nonce()?,
+            interrupted,
             limit_range: limit_range.clone(),
             token: token.clone(),
             grant: Some(grant.clone()),
@@ -521,6 +547,28 @@ impl Drop for Fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_counts_only_payload_sent_and_only_once() -> io::Result<()> {
+        let fixture = Fixture::interrupted_download(42)?;
+        let client = Client::new(&fixture.address, fixture.token.clone())?;
+        let url = client.request(DOWNLOAD_URL, "", &[])?.json()?;
+        let route = url["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("https://api.put.io")
+            .unwrap();
+        assert!(!route.contains(&fixture.token));
+        let first = client.request(&format!("GET {route}"), "Range: bytes=0-\r\n", &[]);
+        assert_eq!(first?.body, 42u64.to_be_bytes()[..4]);
+        let next = client.request(RANGE, "Range: bytes=4-\r\n", &[])?;
+        assert_eq!(next.body, 42u64.to_be_bytes()[4..]);
+        let record = fixture.finish()?;
+        assert_eq!(record.requests, [DOWNLOAD_URL, RANGE, RANGE]);
+        assert_eq!(record.range_starts, [0, 4]);
+        assert_eq!(record.range_sent, [4, 4]);
+        Ok(())
+    }
 
     #[test]
     fn range_reports_complete_headers_before_the_next_read() -> io::Result<()> {

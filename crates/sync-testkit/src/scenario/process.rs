@@ -127,11 +127,42 @@ impl Drop for Worker {
     }
 }
 
-pub struct Process(pub Child);
+pub struct Process(pub Child, bool);
 
 impl Process {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        Ok(Self(command.spawn()?))
+        Ok(Self(command.spawn()?, false))
+    }
+
+    pub fn try_usage(
+        &mut self,
+    ) -> io::Result<Option<(std::process::ExitStatus, nix::libc::rusage)>> {
+        use nix::libc;
+        use std::os::unix::process::ExitStatusExt;
+        let mut status = 0;
+        let mut usage = std::mem::MaybeUninit::uninit();
+        // SAFETY: wait4 initializes both outputs only when it returns the requested child PID.
+        let pid = unsafe {
+            libc::wait4(
+                self.0.id() as libc::pid_t,
+                &mut status,
+                libc::WNOHANG,
+                usage.as_mut_ptr(),
+            )
+        };
+        if pid > 0 {
+            self.1 = true;
+            return Ok(Some((std::process::ExitStatus::from_raw(status), unsafe {
+                usage.assume_init()
+            })));
+        }
+        if pid < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(None)
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
@@ -160,7 +191,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.0.try_wait().is_ok_and(|s| s.is_none()) {
+        if !self.1 && self.0.try_wait().is_ok_and(|s| s.is_none()) {
             let _ = self.kill();
         }
     }

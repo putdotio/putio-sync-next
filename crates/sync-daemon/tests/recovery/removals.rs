@@ -114,7 +114,30 @@ fn dropped_range_replies_share_the_source_budget_and_resume_the_same_prefix() ->
 }
 
 #[test]
-fn truncated_range_bodies_never_append_unverified_bytes() -> io::Result<()> {
+fn truncated_range_never_stages_a_mismatched_prefix() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(2, MOVIE, b"mismatch")])?;
+    for marker in ["range-download", "truncate-range"] {
+        fs::write(case.root.join(marker), [])?;
+    }
+    let error = case.call(rescan(2)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        io::Error::from(io::ErrorKind::InvalidData).to_string()
+    );
+    let operation = case.call(Command::Snapshot)?.operation.unwrap();
+    assert!(operation.retry.is_none());
+    let request = operation.request;
+    assert!(fs::read(case.root.join(format!("{request}.stage")))?.is_empty());
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    drop(owner);
+    assert_eq!(case._fixture.finish()?.range_starts, [0]);
+    Ok(())
+}
+
+#[test]
+fn truncated_range_bodies_keep_only_verified_bytes() -> io::Result<()> {
     interrupted_replies("truncate-range")
 }
 
@@ -150,6 +173,11 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
             .retry)
     };
     let mut due = 100000;
+    let lengths = if marker == "truncate-range" {
+        [5, 5, 6]
+    } else {
+        [3; 3]
+    };
     for (attempt, fault) in [(1, &lost), (2, &timeout), (3, &lost)] {
         fs::write(fault, [])?;
         fs::write(&clock, due.to_string())?;
@@ -167,7 +195,8 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
             .as_millis();
         let backoff = 1000_u128 << (attempt - 1);
         assert!((backoff..backoff + backoff / 2).contains(&(due - previous)));
-        assert_eq!(fs::read(&stage)?, &bytes[..3]);
+        let saved = lengths[usize::from(attempt) - 1];
+        assert_eq!(fs::read(&stage)?, &bytes[..saved]);
         assert!(!target.try_exists()?);
         drop(owner);
         fs::remove_file(fault)?;
@@ -189,7 +218,11 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
     assert_eq!(fs::read(target)?, bytes);
     drop(owner);
     let record = case._fixture.finish()?;
-    assert_eq!(record.range_starts, [0, 3, 3, 3]);
+    if marker == "truncate-range" {
+        assert_eq!(record.range_starts, [0, 3, 5, 6]);
+    } else {
+        assert_eq!(record.range_starts, [0, 3, 3, 3]);
+    }
     assert!(record.uploaded.is_empty());
     Ok(())
 }

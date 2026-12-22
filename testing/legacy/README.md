@@ -75,6 +75,50 @@ different work. Neither the elapsed times nor the request counts establish
 a speedup. The fixture does not measure transfer throughput, production
 network behavior or memory use.
 
+## Interrupted downloads
+
+```bash
+cargo xtask compare resume --seed 42 > ../resume.json
+cargo xtask compare resume --seed 42 --samples 2 > ../resources.json
+```
+
+The loopback server advertises eight bytes, sends four and closes the
+connection. The destination must stay absent. Restart each process with
+its saved state and check every final byte.
+
+| Client | First body | Restart offset | Second body | Bytes fetched again |
+|---|---:|---:|---:|---:|
+| Go | 4 | 4 | 4 | 0 |
+| Rust | 4 | 4 | 4 | 0 |
+
+Rust checks the partial body against its replica before staging. The seeded replica
+supplies Rust's expected content outside the network. `body_bytes` counts
+media payload written by the server. `refetched_bytes` counts repeated bytes.
+
+Each batch recovers four independent profiles using consecutive seeds.
+Workers run in groups of 1, 2 or 4. The same four files run at each
+setting. This measures concurrent processes. It cannot establish how
+one daemon schedules competing transfers.
+
+With `--samples`, each setting gets a warmup pair and alternating client
+order. Read `batch_us` once per batch and the other series once per
+profile, in seed order. Preparation, the injected failure and final byte
+checks happen outside the batch. Batch time includes worker launch and
+cleanup. An unexpected failure stops the run without publishing a sample.
+
+`restart_us` ends at Go process exit or Rust's observed commit receipt.
+Rust skips retry backoff using a fixture clock. Its status check includes
+CLI startup and polling delay. `user_cpu_us`, `system_cpu_us` and
+`peak_rss_bytes` come from `wait4` for the restarted Go process or Rust
+daemon. Rust accounting includes serving the status request and any idle
+time until termination. The fixture server and status CLI run separately.
+`true_peak_rss_bytes` measures `/usr/bin/true` as a launch reference. On
+Linux the reported peak may include memory inherited at launch. Do not
+subtract the reference or sum peaks across processes.
+
+Use these numbers to track each client over time. The small payload and
+different completion checks cannot establish a throughput advantage.
+
 ## Go-only reproduction
 
 Use `cargo xtask scenario legacy --seed 42` for the original counterexample.
