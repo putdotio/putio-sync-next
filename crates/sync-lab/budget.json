@@ -6,44 +6,54 @@
       "deletes": 2,
       "disk syncs": 11,
       "file opens": 21,
+      "new folders": 0,
       "renames": 2,
-      "requests": 1
+      "requests": 1,
+      "truncations": 0
     },
-    "2 pair": {
-      "allocations": 236776,
+    "2 pair, two scans": {
+      "allocations": 236924,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
       "file opens": 53,
+      "new folders": 0,
       "renames": 3,
-      "requests": 90
+      "requests": 90,
+      "truncations": 0
     },
-    "3 first scan": {
-      "allocations": 176851,
+    "3 scan": {
+      "allocations": 176848,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
       "file opens": 230,
+      "new folders": 0,
       "renames": 0,
-      "requests": 45
+      "requests": 45,
+      "truncations": 0
     },
-    "4 rescan": {
-      "allocations": 176845,
+    "4 restart": {
+      "allocations": 972,
       "database writes": 0,
-      "deletes": 0,
+      "deletes": 2,
       "disk syncs": 0,
-      "file opens": 230,
+      "file opens": 31,
+      "new folders": 0,
       "renames": 0,
-      "requests": 45
+      "requests": 5,
+      "truncations": 0
     },
     "5 scan local files": {
-      "allocations": 189754,
+      "allocations": 190777,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
       "file opens": 350,
+      "new folders": 0,
       "renames": 0,
-      "requests": 45
+      "requests": 45,
+      "truncations": 0
     },
     "6 idle": {
       "allocations": 0,
@@ -51,46 +61,57 @@
       "deletes": 0,
       "disk syncs": 0,
       "file opens": 0,
+      "new folders": 0,
       "renames": 0,
-      "requests": 0
+      "requests": 0,
+      "truncations": 0,
+      "wakeups": 0
     }
   },
   "near the item limit": {
     "1 start": {
-      "allocations": 375,
+      "allocations": 379,
       "database writes": 14,
       "deletes": 2,
       "disk syncs": 11,
       "file opens": 21,
+      "new folders": 0,
       "renames": 2,
-      "requests": 1
+      "requests": 1,
+      "truncations": 0
     },
-    "2 pair": {
-      "allocations": 1596301,
+    "2 pair, two scans": {
+      "allocations": 1596287,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
       "file opens": 53,
+      "new folders": 0,
       "renames": 3,
-      "requests": 1410
+      "requests": 1410,
+      "truncations": 0
     },
-    "3 first scan": {
-      "allocations": 1203061,
+    "3 scan": {
+      "allocations": 1203047,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
       "file opens": 1560,
+      "new folders": 0,
       "renames": 0,
-      "requests": 705
+      "requests": 705,
+      "truncations": 0
     },
-    "4 rescan": {
-      "allocations": 1202973,
+    "4 restart": {
+      "allocations": 972,
       "database writes": 0,
-      "deletes": 0,
+      "deletes": 2,
       "disk syncs": 0,
-      "file opens": 1560,
+      "file opens": 31,
+      "new folders": 0,
       "renames": 0,
-      "requests": 705
+      "requests": 5,
+      "truncations": 0
     },
     "6 idle": {
       "allocations": 0,
@@ -98,8 +119,11 @@
       "deletes": 0,
       "disk syncs": 0,
       "file opens": 0,
+      "new folders": 0,
       "renames": 0,
-      "requests": 0
+      "requests": 0,
+      "truncations": 0,
+      "wakeups": 0
     }
   }
 }

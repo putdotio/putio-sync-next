@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
-use sync_lab::meter::{self, Memory};
+use sync_lab::meter;
 use sync_lab::{Daemon, Lab, Library};
 use tempfile::TempDir;
 
@@ -120,7 +120,7 @@ struct Steps<'a> {
     trace: &'a Trace,
     before: Counts,
     found: BTreeMap<String, Counts>,
-    memory: Memory,
+    peak: u64,
 }
 
 impl Steps<'_> {
@@ -156,8 +156,9 @@ impl Steps<'_> {
 
     fn totals(&mut self) -> io::Result<Counts> {
         let mut totals = self.trace.counts()?;
-        self.memory = meter::read(&self.lab.meter())?;
-        totals.insert(ALLOCATIONS.into(), self.memory.allocations);
+        let memory = meter::read(&self.lab.meter())?;
+        self.peak = self.peak.max(memory.peak);
+        totals.insert(ALLOCATIONS.into(), memory.allocations);
         Ok(totals)
     }
 }
@@ -175,10 +176,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         trace: &trace,
         before: Counts::new(),
         found: BTreeMap::new(),
-        memory: Memory {
-            allocations: 0,
-            peak: 0,
-        },
+        peak: 0,
     };
     let daemon = lab.headless(&lab.cloud.token())?;
     steps.end("1 start")?;
@@ -212,7 +210,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
     if !unexpected.is_empty() {
         return Err(io::Error::other(format!("Unexpected: {unexpected:?}")));
     }
-    Ok((steps.found, steps.memory.peak))
+    Ok((steps.found, steps.peak))
 }
 
 fn run(daemon: &Path) -> io::Result<Budget> {
