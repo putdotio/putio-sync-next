@@ -67,6 +67,41 @@ fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
 }
 
 #[test]
+fn stop_during_upload_preflight_prevents_reservation_and_post() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair_with("two-way")?;
+    case.commit(FIRST, 2)?;
+    fs::write(case.local.join(MOVIE), b"new")?;
+    drop(owner);
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    let before = profile.runtime()?.0;
+    let error = profile
+        .begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
+            let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+            Ok(|_: sync_core::profile::upload::Creation<'_>| panic!("POST after Stop"))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (before + 1, true));
+    assert!(profile.operation(7, SECOND).is_err());
+    profile.stop(false)?;
+    drop(profile);
+    submit(&case, 2, SECOND, Some(Completion::File(2)))?;
+    Ok(())
+}
+
+#[test]
 fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair_with("two-way")?;
@@ -223,6 +258,52 @@ fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Resul
     assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
     assert!(profile.confirm_original(SECOND, &source).is_err());
     assert_eq!(profile.runtime()?, (before.0 + 3, false));
+    Ok(())
+}
+
+#[test]
+fn stop_during_private_removal_keeps_cleanup_pending_until_start() -> io::Result<()> {
+    let case = pending(None)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    profile.confirm_original(SECOND, &source)?;
+    let confirmed = profile.runtime()?.0;
+    let mut present = true;
+    let error = profile
+        .retire_upload_location(7, SECOND, |progress| {
+            assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+            present = false;
+            let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let mut profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (confirmed + 1, true));
+    let op = profile.operation(7, SECOND)?;
+    assert!(op.upload_cleanup_pending());
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    profile.stop(false)?;
+    assert_eq!(profile.upload_wakeups(7)?[0].0, SECOND);
+    profile.retire_upload_location(7, SECOND, |progress| {
+        assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+        assert!(!present);
+        Ok(())
+    })?;
+    assert_eq!(profile.runtime()?, (confirmed + 3, false));
+    drop(profile);
+    assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+    case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
     Ok(())
 }
 
