@@ -244,6 +244,14 @@ impl Inbox {
             stream.set_nonblocking(false)?;
             let (command, response) = match request(stream) {
                 Ok(pair) => pair,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(error);
+                }
                 Err(error) => {
                     eprintln!("Cannot read download control: {}", error.kind());
                     continue;
