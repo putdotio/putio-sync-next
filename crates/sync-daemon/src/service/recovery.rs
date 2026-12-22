@@ -77,6 +77,7 @@ fn range_download(
                 limits
                     .record_api(limit.retry_at)
                     .map_err(io::Error::other)?;
+                sync_testkit::save_barrier(root, "RangeQuota").map_err(io::Error::other)?;
             }
             Ok(head)
         })

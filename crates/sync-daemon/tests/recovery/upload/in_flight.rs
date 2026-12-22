@@ -412,16 +412,10 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
         assert!(!case.call(Command::Start)?.stopped);
         let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
         if partial_body {
+            case.hold("RangeQuota")?;
             held.write_all(b"HTTP/1.1 206 Fixture\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 160\r\nConnection: close\r\n\r\n\x00")?;
-            let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-            wait(|| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM deadlines WHERE scope='api' AND seconds=160)",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(io::Error::other)
-            })?;
+            case.paused("RangeQuota")?;
+            case.release()?;
             let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
             partial.set_read_timeout(Some(Duration::from_secs(1)))?;
             partial.write_all(b"[6,")?;
@@ -466,12 +460,16 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
             assert!(case.call(Command::Snapshot)?.stopped);
             assert_eq!(fs::read(&stage)?, &bytes[..3]);
             assert_eq!(stage.metadata()?.ino(), inode);
+            if partial_body {
+                case.hold("UploadTimer")?;
+            }
             case.call(Command::Start)?;
             if partial_body {
-                assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Allocated);
+                case.paused("UploadTimer")?;
                 assert!(!target.try_exists()?);
                 assert_eq!(fs::read(&stage)?, &bytes[..3]);
                 set_clock(&case, 160000)?;
+                case.release()?;
             }
             wait(|| target.try_exists())?;
             assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
