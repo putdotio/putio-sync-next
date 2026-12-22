@@ -95,6 +95,13 @@ impl Profile {
         Ok(op)
     }
 
+    pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
+        let op = self.operation(account, request)?;
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        op.destination(&self.root, &self.bindings, &settings)?;
+        Ok(())
+    }
+
     /// Scheduling hint only. Always revalidate the prefix and content before publication.
     pub fn stream_needs_media(&self, account: u64, request: &str) -> io::Result<bool> {
         let op = self.operation(account, request)?;
