@@ -58,28 +58,35 @@ fn range_download(
     } else if root.join("truncate-range").try_exists()? {
         headers.push_str("X-Fixture-Truncate-Range: 1\r\n");
     }
-    let reply = client(root)?
-        .range(route, &headers, control)
+    let (head, bytes) = client(root)?
+        .range(route, &headers, control, |reply| {
+            let head = putio_sdk::Response {
+                status: reply.status,
+                headers: reply
+                    .headers
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
+                    .collect(),
+                body: Vec::new(),
+            };
+            if let Some(limit) =
+                head.rate_limit(sync_testkit::clock(root).map_err(io::Error::other)?)
+            {
+                limits
+                    .record_api(limit.retry_at)
+                    .map_err(io::Error::other)?;
+                sync_testkit::save_barrier(root, "RangeQuota").map_err(io::Error::other)?;
+            }
+            Ok(head)
+        })
         .map_err(sync_core::profile::Retry::stream_error)?;
-    let head = putio_sdk::Response {
-        status: reply.status,
-        headers: reply
-            .headers
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
-            .collect(),
-        body: Vec::new(),
-    };
-    if let Some(limit) = head.rate_limit(sync_testkit::clock(root)?) {
-        limits.record_api(limit.retry_at)?;
-    }
     if head.status == 429 {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     let mut body = head.download_body(offset, 8).map_err(|_| invalid())?;
-    let suffix = body.chunk(&reply.body).map_err(|_| invalid())?;
+    let suffix = body.chunk(&bytes).map_err(|_| invalid())?;
     if suffix.len() < expected.len() - start
         && head
             .headers

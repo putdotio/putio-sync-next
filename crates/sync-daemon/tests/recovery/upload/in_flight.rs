@@ -364,9 +364,43 @@ fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)>
 }
 
 #[test]
+fn disconnected_client_does_not_repeat_a_pending_range() -> io::Result<()> {
+    let case = Case::new()?;
+    let (owner, id, inode) = partial_download(&case)?;
+    assert!(case.call(Command::Stop)?.stopped);
+    let server = TcpListener::bind(("127.0.0.1", 0))?;
+    server.set_nonblocking(true)?;
+    fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
+    assert!(!case.call(Command::Start)?.stopped);
+    let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
+    fs::write(case.root.join("endpoint"), &case._fixture.address)?;
+    let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+    partial.set_read_timeout(Some(Duration::from_secs(1)))?;
+    partial.write_all(b"[6,")?;
+    partial.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(partial.read(&mut [0])?, 0);
+    let bytes = 42u64.to_be_bytes();
+    let mut response = b"HTTP/1.1 206 Fixture\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(&bytes[3..]);
+    held.write_all(&response)?;
+    drop(held);
+    let target = case.local.join(MOVIE);
+    wait(|| target.try_exists())?;
+    assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(target)?, bytes);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Result<()> {
-    for cancel in [false, true] {
+    for (cancel, partial_body) in [(false, false), (true, false), (false, true), (true, true)] {
         let case = Case::new()?;
+        set_clock(&case, 100000)?;
         let (owner, id, inode) = partial_download(&case)?;
         let stage = case.root.join(format!("{id}.stage"));
         let target = case.local.join(MOVIE);
@@ -377,6 +411,17 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
         fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
         assert!(!case.call(Command::Start)?.stopped);
         let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
+        if partial_body {
+            case.hold("RangeQuota")?;
+            held.write_all(b"HTTP/1.1 206 Fixture\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 160\r\nConnection: close\r\n\r\n\x00")?;
+            case.paused("RangeQuota")?;
+            case.release()?;
+            let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+            partial.set_read_timeout(Some(Duration::from_secs(1)))?;
+            partial.write_all(b"[6,")?;
+            partial.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(partial.read(&mut [0])?, 0);
+        }
         let inspect = send(&case, op(&id, Step::Inspect))?;
         let command = if cancel {
             op(&id, Step::Cancel)
@@ -396,6 +441,14 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
             io::ErrorKind::WouldBlock
         );
         drop(owner);
+        if partial_body {
+            let profile = Profile::open(&case.root)?;
+            assert_eq!(
+                profile.deadlines().api()?,
+                Some(std::time::UNIX_EPOCH + Duration::from_secs(160))
+            );
+            set_clock(&case, 159999)?;
+        }
         fs::write(case.root.join("endpoint"), &case._fixture.address)?;
         let owner = case.start()?;
         if cancel {
@@ -407,7 +460,17 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
             assert!(case.call(Command::Snapshot)?.stopped);
             assert_eq!(fs::read(&stage)?, &bytes[..3]);
             assert_eq!(stage.metadata()?.ino(), inode);
+            if partial_body {
+                case.hold("UploadTimer")?;
+            }
             case.call(Command::Start)?;
+            if partial_body {
+                case.paused("UploadTimer")?;
+                assert!(!target.try_exists()?);
+                assert_eq!(fs::read(&stage)?, &bytes[..3]);
+                set_clock(&case, 160000)?;
+                case.release()?;
+            }
             wait(|| target.try_exists())?;
             assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
             assert_eq!(target.metadata()?.ino(), inode);
