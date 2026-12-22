@@ -1875,15 +1875,28 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
 
 #[test]
 fn restored_drive_resumes_without_restart_or_reads_into_a_substitute() -> io::Result<()> {
-    reconnect(false)
+    reconnect(Return::Ready)
 }
 
 #[test]
 fn restored_drive_waits_for_the_other_pairs_quota() -> io::Result<()> {
-    reconnect(true)
+    reconnect(Return::Limited)
 }
 
-fn reconnect(limited: bool) -> io::Result<()> {
+#[test]
+fn restored_drive_respects_stop_and_cancel_across_restart() -> io::Result<()> {
+    reconnect(Return::Stopped)?;
+    reconnect(Return::Cancelled)
+}
+
+enum Return {
+    Ready,
+    Limited,
+    Stopped,
+    Cancelled,
+}
+
+fn reconnect(state: Return) -> io::Result<()> {
     let case = interrupted_pairs()?;
     let profile = Profile::open(&case.root)?;
     let requests = profile.interrupted_streams(7)?;
@@ -1904,6 +1917,7 @@ fn reconnect(limited: bool) -> io::Result<()> {
     };
     advance(100_000)?;
     fs::rename(&case.local, &away)?;
+    let limited = matches!(state, Return::Limited);
     if limited {
         case._fixture
             .limit_next_range(sync_testkit::api::RangeLimit::Last { reset: 190 });
@@ -1917,8 +1931,43 @@ fn reconnect(limited: bool) -> io::Result<()> {
     assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Allocated);
     assert_eq!(fs::read(&stage)?, &film[..3]);
     fs::remove_dir(&case.local)?;
+    let control = match state {
+        Return::Stopped => Some(Command::Stop),
+        Return::Cancelled => Some(op(request, Step::Cancel)),
+        _ => None,
+    };
+    let saved = control.map(|command| case.call(command)).transpose()?;
     fs::rename(away, &case.local)?;
     let file = case.local.join(MOVIE);
+    if let Some(saved) = saved {
+        let stopped = matches!(state, Return::Stopped);
+        assert_eq!(saved.stopped, stopped);
+        advance(160_000)?;
+        case.call(Command::Snapshot)?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, saved.cursor);
+        assert!(!file.try_exists()?);
+        drop(owner);
+        let owner = case.start()?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, saved.cursor);
+        assert_eq!(fs::read(&stage)?, &film[..3]);
+        assert_eq!(stage.metadata()?.ino(), inode);
+        assert!(!file.try_exists()?);
+        if stopped {
+            assert!(!case.call(Command::Start)?.stopped);
+            wait(|| file.try_exists())?;
+            assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Committed);
+            assert_eq!(file.metadata()?.ino(), inode);
+            assert_eq!(fs::read(file)?, film);
+        } else {
+            assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Cancelled);
+        }
+        drop(owner);
+        let record = case._fixture.finish()?;
+        let expected: &[usize] = if stopped { &[0, 0, 3, 3] } else { &[0, 0, 3] };
+        assert_eq!(record.range_starts, expected);
+        assert!(record.uploaded.is_empty());
+        return Ok(());
+    }
     let due = if limited { 190_000 } else { 160_000 };
     advance(due - 100)?;
     case.call(Command::Snapshot)?;
