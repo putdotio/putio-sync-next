@@ -87,7 +87,7 @@ cargo xtask lab replay TOKEN --twice
 ```
 
 A hunt prints its seed. A failure prints a replay token for the same revision.
-Exit `1` means it found a failure. Exit `3` means it could not run.
+Exit `1` means it found a failure, or ran too few times to reach every case. Use at least 100 runs. Exit `3` means it could not run.
 
 ## Replay an interrupted filename change
 

@@ -101,6 +101,7 @@ struct State {
     requests: Vec<String>,
     unexpected: Vec<String>,
     void: Vec<Fault>,
+    armed: Option<(usize, Fault)>,
     uploads: Vec<Option<Session>>,
     received: usize,
     blocks: usize,
@@ -160,6 +161,7 @@ impl Cloud {
             requests: Vec::new(),
             unexpected: Vec::new(),
             void: Vec::new(),
+            armed: None,
             uploads: Vec::new(),
             received: 0,
             blocks: 0,
@@ -225,6 +227,12 @@ impl Cloud {
         action(&mut lock(&self.state).library)
     }
 
+    /// Schedule a fault for the next call that checks the session, counted from that check.
+    /// Requests from an earlier call that arrive before the check do not count.
+    pub fn fail_call(&self, skip: usize, fault: Fault) {
+        lock(&self.state).armed = Some((skip, fault));
+    }
+
     /// Schedule a fault for the request that follows `skip` others.
     pub fn fail(&self, skip: usize, fault: Fault) {
         let mut state = lock(&self.state);
@@ -280,6 +288,7 @@ impl Cloud {
         let mut state = lock(&self.state);
         let mut unused = std::mem::take(&mut state.void);
         unused.extend(std::mem::take(&mut state.faults).into_values());
+        unused.extend(state.armed.take().map(|(_, fault)| fault));
         unused
     }
 
@@ -460,6 +469,11 @@ async fn answer(
         let at = state.received;
         state.received += 1;
         state.requests.push(line.clone());
+        if call.path == "/v2/oauth2/validate"
+            && let Some((skip, fault)) = state.armed.take()
+        {
+            state.faults.insert(at + skip, fault);
+        }
         let mut fault = state.faults.remove(&at);
         if fault == Some(Fault::ShortListing) && !call.path.starts_with("/v2/files/list") {
             state.faults.entry(at + 1).or_insert(Fault::ShortListing);

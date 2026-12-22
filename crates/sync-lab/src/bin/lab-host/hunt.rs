@@ -1,12 +1,12 @@
 //! Generated edits, faults and restarts against the shipped daemon, driven by Tear.
 
-use crate::expected::{Folders, MARKER, NAMES, Plan, Tree, key};
+use crate::expected::{Folders, MARKER, NAMES, Plan, Seen, Tree, key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
-use sync_client::{Action, Command, PlanItem};
+use sync_client::{Action, Command, Mode, PlanItem, Preview};
 use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library};
 use tear_host::{
     Choice, CoverRequirement, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World,
@@ -16,7 +16,9 @@ use tear_host::{
 const PAIR: &str = "films";
 const HIDDEN: &str = "listing-hides-an-item";
 const UNMARKED: [&str; 1] = ["Restore the original"];
-const NESTED: [&str; 2] = ["Check the folder marker.", "Move the nested Sync folder"];
+const DAMAGED: &str = "Check the folder marker.";
+const NESTED: &str = "Move the nested Sync folder";
+const EXPIRED: &str = "Preview expired.";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Break {
@@ -57,6 +59,17 @@ enum Marker {
     Missing,
 }
 
+/// What changes after a preview, before it is applied.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Between {
+    Nothing,
+    LocalFile,
+    RemoteFile,
+    ForeignMarker,
+    /// Keeps the number of items.
+    RemoteRename,
+}
+
 /// Items are picked by position, so a shrunk run still names something real.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[rustfmt::skip]
@@ -70,8 +83,9 @@ enum Step {
     MakeLocalFolder { parent: usize, name: usize },
     RemoveLocal { item: usize },
     SetMarker { to: Marker },
+    NestMarker { folder: usize },
     PreviewMode { two_way: bool, fault: Plant },
-    ApplyMode { two_way: bool, fault: Plant },
+    ApplyMode { two_way: bool, between: Between, fault: Plant },
     Kill,
     Plan { fault: Plant },
 }
@@ -81,10 +95,11 @@ enum Reply {
     Done,
     /// The step had nothing to act on.
     Skipped,
-    /// The daemon refused because of a fault, the marker or a sync folder inside this one.
+    /// The daemon refused because of a fault, an old preview, or a marker here or in a subfolder.
     Refused {
         fault: bool,
         marker: bool,
+        expired: bool,
     },
     Planned {
         uploads: usize,
@@ -165,6 +180,12 @@ impl App {
     /// Whether the folder still carries the marker written when it was paired.
     fn marked(&self) -> bool {
         self.tree.get(Path::new(MARKER)) == Some(&Some(self.marker.clone()))
+    }
+
+    fn foreign(&self) -> Vec<u8> {
+        let mut marker = self.marker.clone();
+        marker[0] = if marker[0] == b'0' { b'1' } else { b'0' };
+        marker
     }
 
     fn edit(&mut self, step: &Step) -> io::Result<Reply> {
@@ -249,16 +270,27 @@ impl App {
                     None => fs::remove_dir_all(path)?,
                 }
             }
-            Step::SetMarker { to } => {
-                let mut foreign = self.marker.clone();
-                foreign[0] = if foreign[0] == b'0' { b'1' } else { b'0' };
-                match to {
-                    Marker::Original => fs::write(marker, &self.marker)?,
-                    Marker::Foreign => fs::write(marker, foreign)?,
-                    Marker::Garbage => fs::write(marker, "not a marker")?,
-                    Marker::Missing if marker.exists() => fs::remove_file(marker)?,
-                    Marker::Missing => return Ok(Reply::Skipped),
+            Step::SetMarker { to } => match to {
+                Marker::Original => fs::write(marker, &self.marker)?,
+                Marker::Foreign => fs::write(marker, self.foreign())?,
+                Marker::Garbage => fs::write(marker, "not a marker")?,
+                Marker::Missing if marker.exists() => fs::remove_file(marker)?,
+                Marker::Missing => return Ok(Reply::Skipped),
+            },
+            Step::NestMarker { folder } => {
+                let folders: Vec<_> = self
+                    .tree
+                    .iter()
+                    .filter(|(_, bytes)| bytes.is_none())
+                    .collect();
+                let Some((path, _)) = folders.get(folder % folders.len().max(1)) else {
+                    return Ok(Reply::Skipped);
+                };
+                let path = self.local.join(path).join(MARKER);
+                if path.is_dir() {
+                    return Ok(Reply::Skipped);
                 }
+                fs::write(path, self.foreign())?;
             }
             _ => return Ok(Reply::Skipped),
         }
@@ -268,18 +300,18 @@ impl App {
 
     /// The refusals the local folder calls for. An empty list means it can sync.
     fn problems(&self) -> Vec<&'static str> {
-        let marker = |path: &&PathBuf| path.file_name().is_some_and(|name| name == MARKER);
-        let nested = self
-            .tree
-            .keys()
-            .filter(marker)
-            .any(|path| path != Path::new(MARKER));
         let mut problems = Vec::new();
         if !self.marked() {
             problems.extend(UNMARKED);
         }
-        if nested {
-            problems.extend(NESTED);
+        for (path, bytes) in &self.tree {
+            if path == Path::new(MARKER) || path.file_name().is_none_or(|name| name != MARKER) {
+                continue;
+            }
+            let valid =
+                |bytes: &Vec<u8>| bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit);
+            let valid = bytes.as_ref().is_some_and(valid);
+            problems.push(if valid { NESTED } else { DAMAGED });
         }
         problems
     }
@@ -293,7 +325,7 @@ impl App {
         run: impl FnOnce(&Daemon) -> io::Result<T>,
     ) -> Result<Result<T, Reply>, Failure> {
         if let Some((at, fault)) = plant {
-            self.lab.cloud.fail(at, fault.fault());
+            self.lab.cloud.fail_call(at, fault.fault());
         }
         let result = run(self.daemon()?);
         let unused = self.lab.cloud.take_unused();
@@ -314,7 +346,8 @@ impl App {
         }
         Ok(Err(Reply::Refused {
             fault: faulted,
-            marker: !faulted,
+            marker: !faulted && !error.contains(EXPIRED),
+            expired: !faulted && error.contains(EXPIRED),
         }))
     }
 
@@ -327,6 +360,7 @@ impl App {
         &mut self,
         two_way: bool,
         at_preview: Plant,
+        between: Between,
         at_apply: Plant,
     ) -> Result<Reply, Failure> {
         let mode = |two_way| {
@@ -356,11 +390,17 @@ impl App {
                 .ok_or_else(|| io::Error::other("Preview returned no proposal."))
         })?;
         let applied = match preview {
-            Ok(preview) => self.call(at_apply, &self.problems(), |daemon| {
-                daemon.call(Command::Apply {
-                    token: preview.token,
-                })
-            })?,
+            Ok(preview) => {
+                let token = preview.token.clone();
+                self.check_preview(preview, two_way)?;
+                let mut problems = self
+                    .interrupt(between)
+                    .map_err(broken("edit-after-preview"))?;
+                problems.extend(self.problems());
+                self.call(at_apply, &problems, |daemon| {
+                    daemon.call(Command::Apply { token })
+                })?
+            }
             Err(refused) => Err(refused),
         };
         if let Err(refused) = applied {
@@ -370,6 +410,93 @@ impl App {
         expect_eq!("settings-saved", self.saved()?, wanted);
         (self.config, self.two_way) = (wanted, two_way);
         Ok(Reply::Done)
+    }
+
+    /// Change something the preview has already shown, and name the refusal it calls for.
+    fn interrupt(&mut self, between: Between) -> io::Result<Vec<&'static str>> {
+        match between {
+            Between::Nothing => return Ok(vec![]),
+            Between::RemoteFile => {
+                let films = self.remote;
+                self.lab
+                    .cloud
+                    .library(|library| library.file(films, "late.mkv", 1));
+                return Ok(vec![EXPIRED]);
+            }
+            Between::RemoteRename => {
+                self.writes += 1;
+                let (films, name) = (self.remote, format!("renamed {}", self.writes));
+                return self.lab.cloud.library(|library| {
+                    let Some(id) = library.items(films).first().map(|item| item.id) else {
+                        return Ok(vec![]);
+                    };
+                    library.rename(id, name)?;
+                    Ok(vec![EXPIRED])
+                });
+            }
+            Between::LocalFile => {
+                self.writes += 1;
+                let name = format!("late {}", self.writes);
+                fs::write(self.local.join(&name), name)?;
+            }
+            Between::ForeignMarker => fs::write(self.local.join(MARKER), self.foreign())?,
+        }
+        self.tree = walk(&self.local)?;
+        let expired = matches!(between, Between::LocalFile);
+        Ok(expired.then_some(EXPIRED).into_iter().collect())
+    }
+
+    fn check_preview(&self, mut preview: Preview, two_way: bool) -> Result<(), Failure> {
+        let pairs: Vec<_> = preview
+            .pairs
+            .iter()
+            .map(|pair| {
+                (
+                    &pair.name,
+                    &pair.local,
+                    pair.remote,
+                    pair.mode == Mode::TwoWay,
+                )
+            })
+            .collect();
+        expect_eq!(
+            "preview-shows-the-folder-pair",
+            pairs,
+            [(&PAIR.to_owned(), &self.local, self.remote, two_way)]
+        );
+        let mut listed = std::mem::take(&mut preview.observations);
+        while let Some(after) = preview.next {
+            let token = preview.token.clone();
+            let next = self.daemon()?.call(Command::More { token, after });
+            let next = next.map_err(broken("preview-continues"))?.folders;
+            preview = next
+                .and_then(|folders| folders.preview)
+                .ok_or_else(|| Failure::assert("preview-continues", "The page is missing."))?;
+            listed.append(&mut preview.observations);
+        }
+        expect_eq!("preview-total", preview.total, listed.len() as u64);
+        let found: BTreeSet<Seen> = listed
+            .into_iter()
+            .map(|item| (item.remote_id, item.path, item.directory, item.excluded))
+            .collect();
+        expect_eq!(
+            "preview-has-each-item-once",
+            found.len() as u64,
+            preview.total
+        );
+        let remote = self.lab.cloud.library(|library| library.items(self.remote));
+        let folders = Folders {
+            remote: &remote,
+            local: &self.tree,
+            two_way: self.two_way,
+        };
+        let expected = folders.preview(self.remote);
+        if found != expected {
+            let differs: Vec<_> = found.symmetric_difference(&expected).collect();
+            let message = format!("differs in {differs:?}");
+            return Err(Failure::assert("preview-shows-both-folders", message));
+        }
+        Ok(())
     }
 
     fn plan(&self, fault: Plant) -> Result<Reply, Failure> {
@@ -473,13 +600,20 @@ impl Host for LabHost {
     fn act(&self, app: &mut App, step: Step, _: &HostCtx) -> Result<Reply, Failure> {
         let reply = match step {
             Step::Plan { fault } => app.plan(fault)?,
-            Step::PreviewMode { two_way, fault } => app.set_mode(two_way, fault, None)?,
-            Step::ApplyMode { two_way, fault } => app.set_mode(two_way, None, fault)?,
+            Step::PreviewMode { two_way, fault } => {
+                app.set_mode(two_way, fault, Between::Nothing, None)?
+            }
+            Step::ApplyMode {
+                two_way,
+                between,
+                fault,
+            } => app.set_mode(two_way, None, between, fault)?,
             Step::Kill => app.restart()?,
             Step::WriteLocal { .. }
             | Step::MakeLocalFolder { .. }
             | Step::RemoveLocal { .. }
-            | Step::SetMarker { .. } => app.edit_local(&step).map_err(broken("local-edit"))?,
+            | Step::SetMarker { .. }
+            | Step::NestMarker { .. } => app.edit_local(&step).map_err(broken("local-edit"))?,
             _ => app.edit(&step).map_err(broken("remote-edit"))?,
         };
         app.check()?;
@@ -520,11 +654,12 @@ impl Test for Plans {
             processes: None,
             cover: Some(
                 [
-                    ("planned", 80.0),
-                    ("planned uploads", 10.0),
+                    ("planned", 60.0),
+                    ("planned uploads", 5.0),
                     ("planned conflicts", 5.0),
                     ("refused a fault", 50.0),
                     ("refused a marker", 10.0),
+                    ("refused an old preview", 5.0),
                 ]
                 .map(cover)
                 .into(),
@@ -549,23 +684,25 @@ impl Test for Plans {
             g::option(g::tuple([g::int(0, 6), g::element(kinds)]))
         };
         let marker = || g::element(["Original", "Original", "Original", "Foreign", "Garbage", "Missing"]);
+        let between = || g::element(["Nothing", "Nothing", "Nothing", "LocalFile", "RemoteFile", "ForeignMarker", "RemoteRename"]);
         let step = |tag: &'static str, fields: Vec<(&'static str, _)>| {
             Choice::generated(tag, g::object([(tag, g::object(fields))]))
         };
         vec![
-            step("AddFile", vec![("parent", at()), ("name", name()), ("size", g::int(0, 9))]).weight(2),
-            step("AddFolder", vec![("parent", at()), ("name", name())]).weight(2),
-            step("Rename", vec![("item", at()), ("name", name())]),
-            step("Move", vec![("item", at()), ("parent", at())]),
-            step("Remove", vec![("item", at())]),
-            step("WriteLocal", vec![("parent", at()), ("name", name())]).weight(2),
-            step("MakeLocalFolder", vec![("parent", at()), ("name", name())]).weight(2),
-            step("RemoveLocal", vec![("item", at())]),
-            step("SetMarker", vec![("to", marker())]),
-            step("PreviewMode", vec![("two_way", g::boolean()), ("fault", fault())]),
-            step("ApplyMode", vec![("two_way", g::boolean()), ("fault", fault())]),
-            Choice::exact(Step::Kill),
-            step("Plan", vec![("fault", fault())]).weight(8),
+            step("AddFile", vec![("parent", at()), ("name", name()), ("size", g::int(0, 9))]).weight(4),
+            step("AddFolder", vec![("parent", at()), ("name", name())]).weight(4),
+            step("Rename", vec![("item", at()), ("name", name())]).weight(2),
+            step("Move", vec![("item", at()), ("parent", at())]).weight(2),
+            step("Remove", vec![("item", at())]).weight(2),
+            step("WriteLocal", vec![("parent", at()), ("name", name())]).weight(4),
+            step("MakeLocalFolder", vec![("parent", at()), ("name", name())]).weight(4),
+            step("RemoveLocal", vec![("item", at())]).weight(2),
+            step("SetMarker", vec![("to", marker())]).weight(2),
+            step("NestMarker", vec![("folder", at())]).weight(1),
+            step("PreviewMode", vec![("two_way", g::boolean()), ("fault", fault())]).weight(2),
+            step("ApplyMode", vec![("two_way", g::boolean()), ("between", between()), ("fault", fault())]).weight(4),
+            Choice::exact(Step::Kill).weight(2),
+            step("Plan", vec![("fault", fault())]).weight(16),
         ]
     }
 
@@ -588,8 +725,16 @@ impl Test for Plans {
                 (*uploads > 0, "planned uploads"),
                 (*conflicts > 0, "planned conflicts"),
             ],
-            Some(Reply::Refused { fault, marker }) => {
-                vec![(*fault, "refused a fault"), (*marker, "refused a marker")]
+            Some(Reply::Refused {
+                fault,
+                marker,
+                expired,
+            }) => {
+                vec![
+                    (*fault, "refused a fault"),
+                    (*marker, "refused a marker"),
+                    (*expired, "refused an old preview"),
+                ]
             }
             Some(Reply::Skipped) => vec![(true, "skipped")],
             _ => vec![],
