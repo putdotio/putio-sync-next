@@ -19,11 +19,18 @@ on:
       - crates/sync-core/Cargo.toml
       - crates/sync-core/src/lib.rs
       - crates/sync-core/src/limit.rs
-      - crates/sync-core/src/filenames*
-      - crates/sync-core/src/filenames/**
+      - crates/sync-core/src/filenames.rs
       - crates/sync-core/tests/filenames.rs
+      - crates/putio-sdk/Cargo.toml
+      - crates/putio-sdk/src/**
       - crates/sync-testkit/**
+      - '!crates/sync-testkit/src/runner.rs'
+      - '!crates/sync-testkit/src/scratch.rs'
+      - '!crates/sync-testkit/src/ubuntu.rs'
+      - '!crates/sync-testkit/src/scenario/**'
       - xtask/**
+      - '!xtask/tests/reexec.rs'
+      - '!xtask/tests/scenario.rs'
   push:
     branches: [main]
     paths: *inputs
