@@ -22,6 +22,7 @@ fn range_download(
     files: &RangeFiles,
     offset: u64,
     stage: &mut (impl io::Read + io::Write),
+    control: impl FnMut() -> bool,
 ) -> io::Result<()> {
     use sync_testkit::api::{MUSIC_RANGE, RANGE};
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
@@ -58,7 +59,7 @@ fn range_download(
         headers.push_str("X-Fixture-Truncate-Range: 1\r\n");
     }
     let reply = client(root)?
-        .request(route, &headers, &[])
+        .range(route, &headers, control)
         .map_err(sync_core::profile::Retry::stream_error)?;
     let head = putio_sdk::Response {
         status: reply.status,
@@ -331,14 +332,36 @@ fn resume_stream(
     };
     let read = || range_source(root, files()?);
     let observe = |phase| barrier(root, phase);
-    profile.stage_with(
+    let mut yielding = false;
+    let staged = profile.stage_with(
         account,
         request,
         now,
         read,
-        |op, offset, stage| range_download(root, &limits, op.mapping.id, files()?, offset, stage),
+        |op, offset, stage| {
+            range_download(
+                root,
+                &limits,
+                op.mapping.id,
+                files()?,
+                offset,
+                stage,
+                || {
+                    yielding = control();
+                    yielding
+                },
+            )
+        },
         observe,
-    )?;
+    );
+    if yielding
+        && staged
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+    {
+        return Ok(ControlFlow::Break(()));
+    }
+    staged?;
     if control() {
         return Ok(ControlFlow::Break(()));
     }
@@ -382,7 +405,15 @@ pub(super) fn dispatch(
                     scan,
                     || range_source(root, &expected),
                     |op, offset, stage| {
-                        range_download(root, &limits, op.mapping.id, &expected, offset, stage)
+                        range_download(
+                            root,
+                            &limits,
+                            op.mapping.id,
+                            &expected,
+                            offset,
+                            stage,
+                            || false,
+                        )
                     },
                     observe,
                 )?;
