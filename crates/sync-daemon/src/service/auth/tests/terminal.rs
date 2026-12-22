@@ -727,7 +727,12 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
         Ok(output)
     };
     let login = |id| -> io::Result<()> {
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+
         let pty = openpty(None, None)?;
+        fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         let mut terminal = File::from(pty.master);
         let result = command()
             .arg("login")
@@ -735,11 +740,33 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             .output()?;
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
-        let mut bytes = [0; 4096];
-        let n = terminal.read(&mut bytes)?;
-        let text = String::from_utf8_lossy(&bytes[..n]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let confirmation = format!("Signed in as account {id}.");
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 32];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match terminal.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if bytes.ends_with(b"\n")
+                        && String::from_utf8_lossy(&bytes).contains(&confirmation)
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            assert!(bytes.len() <= 4096);
+        }
+        let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("Enter ABCDEF at https://app.put.io/link"));
-        assert!(text.contains(&format!("Signed in as account {id}.")));
+        assert!(text.contains(&confirmation));
         assert!(!text.contains(TOKEN));
         Ok(())
     };
