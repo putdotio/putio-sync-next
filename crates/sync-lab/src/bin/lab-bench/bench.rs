@@ -9,7 +9,7 @@ use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
 use sync_lab::meter::{self, Memory};
-use sync_lab::{Lab, Library};
+use sync_lab::{Daemon, Lab, Library};
 use tempfile::TempDir;
 
 const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
@@ -23,7 +23,12 @@ const SYNCS: &str = "disk syncs";
 const RENAMES: &str = "renames";
 const DELETES: &str = "deletes";
 const WRITES: &str = "database writes";
-const CALLS: [(&str, &str); 9] = [
+const FOLDERS: &str = "new folders";
+const CUTS: &str = "truncations";
+/// Varies while the daemon works, so only the idle step keeps it.
+const WAKEUPS: &str = "wakeups";
+const IDLE_STEP: &str = "6 idle";
+const CALLS: [(&str, &str); 16] = [
     ("openat", OPENS),
     ("fsync", SYNCS),
     ("fdatasync", SYNCS),
@@ -33,6 +38,13 @@ const CALLS: [(&str, &str); 9] = [
     ("unlink", DELETES),
     ("unlinkat", DELETES),
     ("pwrite64", WRITES),
+    ("mkdir", FOLDERS),
+    ("mkdirat", FOLDERS),
+    ("ftruncate", CUTS),
+    ("epoll_wait", WAKEUPS),
+    ("epoll_pwait", WAKEUPS),
+    ("clock_nanosleep", WAKEUPS),
+    ("futex", WAKEUPS),
 ];
 
 struct Workload {
@@ -134,6 +146,9 @@ impl Steps<'_> {
             .collect();
         let requests = self.lab.cloud.take_requests().len() as u64;
         counts.insert("requests".into(), requests);
+        if name != IDLE_STEP {
+            counts.remove(WAKEUPS);
+        }
         self.found.insert(name.into(), counts);
         self.before = last;
         Ok(())
@@ -168,17 +183,20 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
     let daemon = lab.headless(&lab.cloud.token())?;
     steps.end("1 start")?;
     daemon.pair("films", &local, films)?;
-    steps.end("2 pair")?;
-    let plan = |items: usize| match daemon.plan("films")?.len() {
+    steps.end("2 pair, two scans")?;
+    let plan = |daemon: &Daemon, items: usize| match daemon.plan("films")?.len() {
         found if found == items => Ok(()),
         found => Err(io::Error::other(format!(
             "The plan has {found} items, expected {items}."
         ))),
     };
-    plan(expected)?;
-    steps.end("3 first scan")?;
-    plan(expected)?;
-    steps.end("4 rescan")?;
+    plan(&daemon, expected)?;
+    steps.end("3 scan")?;
+    daemon.kill()?;
+    thread::sleep(QUIET);
+    steps.before.clear();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    steps.end("4 restart")?;
     if workload.local > 0 {
         for index in 0..workload.local {
             let folder = local.join(format!("Local {}", index % 20));
@@ -189,7 +207,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         steps.end("5 scan local files")?;
     }
     thread::sleep(IDLE);
-    steps.end("6 idle")?;
+    steps.end(IDLE_STEP)?;
     let unexpected = lab.cloud.take_unexpected();
     if !unexpected.is_empty() {
         return Err(io::Error::other(format!("Unexpected: {unexpected:?}")));
@@ -230,6 +248,11 @@ fn bench(accept: bool) -> io::Result<bool> {
     if cfg!(not(all(target_os = "linux", target_arch = "x86_64"))) || cfg!(debug_assertions) {
         return Err(io::Error::other(
             "Run a release build on x86-64 Linux. Budgets hold only there.",
+        ));
+    }
+    if env::temp_dir() != Path::new("/tmp") {
+        return Err(io::Error::other(
+            "Unset TMPDIR. The daemon opens every folder above its own, so depth changes the counts.",
         ));
     }
     let strace = Process::new("strace").arg("--version").output();

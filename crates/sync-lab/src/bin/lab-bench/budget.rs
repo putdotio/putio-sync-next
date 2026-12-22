@@ -11,7 +11,7 @@ pub const ALLOCATIONS: &str = "allocations";
 /// Threads race for a few allocations. Every other count is exact.
 fn slack(count: &str, budget: u64) -> u64 {
     match count {
-        ALLOCATIONS => budget.div_ceil(200),
+        ALLOCATIONS if budget > 0 => budget.div_ceil(200).max(16),
         _ => 0,
     }
 }
@@ -79,6 +79,13 @@ mod tests {
     fn an_idle_daemon_may_not_allocate() {
         let saved = budget(&[(ALLOCATIONS, 0)]);
         assert_eq!(compare(&saved, &budget(&[(ALLOCATIONS, 1)])).len(), 1);
+    }
+
+    #[test]
+    fn a_short_step_may_vary_by_sixteen_allocations() {
+        let saved = budget(&[(ALLOCATIONS, 375)]);
+        assert!(compare(&saved, &budget(&[(ALLOCATIONS, 391)])).is_empty());
+        assert_eq!(compare(&saved, &budget(&[(ALLOCATIONS, 392)])).len(), 1);
     }
 
     #[test]

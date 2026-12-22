@@ -98,7 +98,8 @@ cargo xtask lab bench
 cargo xtask lab bench --accept
 ```
 
-It counts put.io requests, disk syncs, file changes and allocations for each step, in a release build.
+It counts put.io requests, disk syncs, file opens and allocations for each step, in a release build.
+It does not count bytes, time, file writes outside the database or memory that SQLite allocates.
 Exit `1` means a count differs from the [budget](crates/sync-lab/budget.json), up or down, or two runs disagree.
 Use `--accept` only for an intended change, and explain it in the PR. Exit `3` means it could not run.
 
