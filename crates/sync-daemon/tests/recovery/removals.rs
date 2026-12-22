@@ -1812,8 +1812,33 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 
 #[test]
 fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Result<()> {
-    use sync_testkit::api::{MUSIC_RANGE, RANGE};
+    use sync_testkit::api::{MUSIC_RANGE, RANGE, Record};
+    let check = |phase: &str, record: Record, expected: &[(&str, usize)]| {
+        let routes = record
+            .requests
+            .iter()
+            .map(String::as_str)
+            .filter(|route| [RANGE, MUSIC_RANGE].contains(route))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes.len(),
+            record.range_starts.len(),
+            "{phase}: {routes:?}"
+        );
+        let reads = routes
+            .into_iter()
+            .zip(record.range_starts)
+            .collect::<Vec<_>>();
+        assert_eq!(reads, expected, "{phase}");
+        assert!(record.uploaded.is_empty(), "{phase}");
+    };
     let case = interrupted_pairs()?;
+    let fresh_server = || -> io::Result<Fixture> {
+        let fixture = Fixture::start(42)?;
+        fs::write(case.root.join("endpoint"), &fixture.address)?;
+        fs::write(case.root.join("credential"), &fixture.token)?;
+        Ok(fixture)
+    };
     let music = case.local.with_file_name("music");
     let away = case.local.with_file_name("away");
     let film = 42u64.to_be_bytes();
@@ -1836,6 +1861,7 @@ fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Res
     let stage = case.root.join(format!("{}.stage", requests[0]));
     let inode = stage.metadata()?.ino();
     fs::rename(missing, &away)?;
+    let absent = fresh_server()?;
     let owner = case.start()?;
     assert_eq!(
         case.status(op(&requests[1], Step::Inspect))?,
@@ -1845,7 +1871,9 @@ fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Res
     assert!(!missing.try_exists()?);
     assert_eq!(fs::read(&stage)?, &original[..3]);
     drop(owner);
+    check("drive absent", absent.finish()?, &[(second, 3)]);
     fs::rename(away, missing)?;
+    let restored = fresh_server()?;
     let owner = case.start()?;
     assert_eq!(
         case.status(op(&requests[0], Step::Inspect))?,
@@ -1855,16 +1883,12 @@ fn startup_resumes_the_other_stream_when_the_first_drive_is_missing() -> io::Res
     assert_eq!(missing.join(leaf).metadata()?.ino(), inode);
     assert_eq!(fs::read(available.join(name))?, other);
     drop(owner);
-    let record = case._fixture.finish()?;
-    assert_eq!(record.range_starts, [0, 0, 3, 3]);
-    let routes: Vec<_> = record
-        .requests
-        .iter()
-        .map(|r| r.as_str())
-        .filter(|r| [RANGE, MUSIC_RANGE].contains(r))
-        .collect();
-    assert_eq!(routes, [RANGE, MUSIC_RANGE, second, first]);
-    assert!(record.uploaded.is_empty());
+    check("drive restored", restored.finish()?, &[(first, 3)]);
+    check(
+        "initial prefixes",
+        case._fixture.finish()?,
+        &[(RANGE, 0), (MUSIC_RANGE, 0)],
+    );
     Ok(())
 }
 
