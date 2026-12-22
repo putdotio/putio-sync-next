@@ -695,6 +695,64 @@ fn a_late_remote_edit_or_missing_backup_blocks_the_commit() -> io::Result<()> {
 }
 
 #[test]
+fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.verify(FIRST, 2)?;
+    drop(owner);
+    let path = case.root.join("runtime.sqlite");
+    let db = Connection::open(&path).unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(db);
+    let owner = case.start()?;
+    assert!(case.call(Command::Stop)?.stopped);
+    drop(owner);
+    for suffix in ["", "-wal", "-shm"] {
+        let meta = fs::symlink_metadata(case.root.join(format!("runtime.sqlite{suffix}")))?;
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o077, 0);
+        assert!(meta.len() > 0);
+    }
+    let copies = tempfile::tempdir()?;
+    let copy = copies.path().join("without-sidecars.sqlite");
+    fs::copy(&path, &copy)?;
+    let stopped = |path: &Path| -> bool {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert!(!stopped(&copy));
+    let next = case.start()?;
+    assert!(case.call(Command::Snapshot)?.stopped);
+    assert!(case.call(commit(FIRST)).is_err());
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    drop(next);
+    let db = Connection::open(&path).unwrap();
+    let result: (i64, i64, i64) = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(result, (0, 0, 0));
+    drop(db);
+    let checkpointed = copies.path().join("checkpointed.sqlite");
+    fs::copy(&path, &checkpointed)?;
+    assert!(stopped(&checkpointed));
+    let _owner = case.start()?;
+    assert!(case.call(Command::Snapshot)?.stopped);
+    assert!(case.call(commit(FIRST)).is_err());
+    assert!(!case.call(Command::Start)?.stopped);
+    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    Ok(())
+}
+
+#[test]
 fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
