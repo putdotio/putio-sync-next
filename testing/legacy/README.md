@@ -117,6 +117,14 @@ profile, in seed order. Preparation, the injected failure and final byte
 checks happen outside the batch. Batch time includes worker launch and
 cleanup. An unexpected failure stops the run without publishing a sample.
 
+`launch_wait_us` starts when all four profiles are ready and ends just
+before the harness spawns that profile's process. It includes thread
+scheduling, command setup and any earlier groups, including their cleanup.
+`completion_us` adds that profile's `restart_us` to its wait. Read each
+group of four samples alongside one `batch_us` value. A later group waits
+for every process in the previous group to finish. These waits describe
+the harness schedule. The daemon's internal queue is outside this measurement.
+
 `restart_us` ends at Go process exit or Rust's observed commit receipt.
 Rust skips retry backoff using a fixture clock. Its status check includes
 CLI startup. For Rust, `target_visible_us` runs from daemon launch until
