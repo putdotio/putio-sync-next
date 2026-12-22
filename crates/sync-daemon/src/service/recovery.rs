@@ -212,6 +212,22 @@ impl DownloadWakeups {
         self.retries.insert(request);
     }
 
+    fn defer_if_unavailable(
+        &mut self,
+        profile: &Profile,
+        account: u64,
+        request: &str,
+        now: SystemTime,
+    ) -> bool {
+        let Err(error) = profile.check_download_destination(account, request) else {
+            return false;
+        };
+        eprintln!("Cannot reopen download destination: {}", error.kind());
+        self.reconnect
+            .insert(request.to_owned(), now + Duration::from_secs(30));
+        true
+    }
+
     pub(super) fn next(
         &mut self,
         profile: &mut Profile,
@@ -253,10 +269,7 @@ impl DownloadWakeups {
                     continue;
                 }
                 self.reconnect.remove(&request);
-                if let Err(error) = profile.check_download_destination(account, &request) {
-                    eprintln!("Cannot reopen download destination: {}", error.kind());
-                    self.reconnect
-                        .insert(request, now + Duration::from_secs(30));
+                if self.defer_if_unavailable(profile, account, &request, now) {
                     continue;
                 }
                 match resume_stream(profile, root, account, &request, &control) {
@@ -266,7 +279,10 @@ impl DownloadWakeups {
                         return Ok(Some(Duration::from_millis(10)));
                     }
                     Ok(ControlFlow::Continue(())) => {}
-                    Err(error) => eprintln!("Cannot resume fixture download: {}", error.kind()),
+                    Err(error) => {
+                        eprintln!("Cannot resume fixture download: {}", error.kind());
+                        self.defer_if_unavailable(profile, account, &request, now);
+                    }
                 }
             }
             pending = profile.interrupted_streams(account)?;

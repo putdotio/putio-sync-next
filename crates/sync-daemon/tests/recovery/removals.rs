@@ -1811,6 +1811,69 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 }
 
 #[test]
+fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> {
+    for (phase, expected, finished) in [
+        ("Staged", Outcome::Staged, Outcome::Committed),
+        ("BeforeInstall", Outcome::Ambiguous, Outcome::Recovered),
+    ] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        for marker in ["range-download", "resume-downloads", "interrupt-range"] {
+            fs::write(case.root.join(marker), [])?;
+        }
+        assert!(
+            case.call(rescan(2))
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted range")
+        );
+        let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        drop(owner);
+        fs::remove_file(case.root.join("interrupt-range"))?;
+        let stage = case.root.join(format!("{request}.stage"));
+        let inode = stage.metadata()?.ino();
+        let clock = case.root.join("clock-ms");
+        let advance = |value: &str| {
+            let temp = case.root.join("next-clock");
+            fs::write(&temp, value)?;
+            fs::rename(temp, &clock)
+        };
+        advance("100000")?;
+        case.hold(phase)?;
+        let owner = case.spawn()?;
+        case.paused(phase)?;
+        let away = case.local.with_file_name("away");
+        fs::rename(&case.local, &away)?;
+        case.release()?;
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            expected,
+            "{phase}"
+        );
+        assert!(!away.join(MOVIE).try_exists()?);
+        assert_eq!(fs::read(&stage)?, bytes);
+        fs::rename(away, &case.local)?;
+        let file = case.local.join(MOVIE);
+        advance("129900")?;
+        case.call(Command::Snapshot)?;
+        assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
+        assert!(!file.try_exists()?);
+        advance("130000")?;
+        wait(|| file.try_exists()).map_err(|e| io::Error::other(format!("{phase}: {e}")))?;
+        assert_eq!(case.status(op(&request, Step::Inspect))?, finished);
+        assert_eq!(file.metadata()?.ino(), inode);
+        assert_eq!(fs::read(file)?, bytes);
+        drop(owner);
+        let record = case._fixture.finish()?;
+        assert_eq!(record.range_starts, [0, 3]);
+        assert!(record.uploaded.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn restored_drive_resumes_without_restart_or_reads_into_a_substitute() -> io::Result<()> {
     reconnect(false)
 }
