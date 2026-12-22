@@ -131,7 +131,8 @@ fn serves_media(host: &str) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains('.'))
 }
 
-/// The API answers a download with a redirect to a media host. The token goes only to the API.
+/// The API answers a download with a redirect to a media host. The
+/// `Authorization` header goes only to the API.
 fn check_destination(url: &Url, authorized: bool) -> io::Result<()> {
     let allowed = |host| {
         if authorized {

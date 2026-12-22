@@ -438,3 +438,41 @@ fn media_comes_only_from_https_hosts_under_put_io() {
         assert!(!allowed(location, false), "{location}");
     }
 }
+
+/// Run one download that must fail as invalid, without another request or a staged byte.
+fn refuse_redirect(host: &str, location: &str) {
+    let root = profile_root().unwrap();
+    let profile = sync_core::profile::Profile::open(root.path()).unwrap();
+    let headers = format!("Location: {location}\r\nContent-Length: 0");
+    let script = [(Some(0), reply(302, &headers, ""))];
+    serve_at(
+        profile.deadlines(),
+        host,
+        script,
+        |runtime, media, account| {
+            let mut stage = Vec::new();
+            let error = runtime
+                .block_on(media.stream(account, FILE, 0, 3, &mut stage))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{location}");
+            assert!(stage.is_empty());
+        },
+    );
+}
+
+#[test]
+fn a_redirect_to_another_host_is_never_requested() {
+    for location in [
+        "https://media.other.test/object",
+        "http://s1.put.io/object",
+        "https://api.put.io/v2/files/42/download",
+        "/object",
+    ] {
+        refuse_redirect(ORIGIN, location);
+    }
+}
+
+#[test]
+fn a_media_host_cannot_redirect_again() {
+    refuse_redirect(MEDIA, &format!("https://{MEDIA}{SIGNED}"));
+}
