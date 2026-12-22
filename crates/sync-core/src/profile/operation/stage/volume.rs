@@ -639,7 +639,12 @@ fn late_changes_never_publish_a_substitute_or_overwrite_an_occupant() -> io::Res
 
 #[test]
 fn nested_install_requires_the_original_parent_even_with_private_staging() -> io::Result<()> {
-    for request in [FIRST, SECOND] {
+    for (request, inside) in [
+        (FIRST, false),
+        (SECOND, false),
+        (FIRST, true),
+        (SECOND, true),
+    ] {
         let pair = Pair::new(true)?;
         if request == SECOND {
             pair.prepare(FIRST, b"old")?;
@@ -654,7 +659,11 @@ fn nested_install_requires_the_original_parent_even_with_private_staging() -> io
         let backup = scratch.join(format!("{request}.previous"));
         let inode = stage.metadata()?.ino();
         let parent = pair.local.join("Extras");
-        let away = pair.local.with_file_name("away");
+        let away = if inside {
+            pair.local.join("Other")
+        } else {
+            pair.local.with_file_name("away")
+        };
         let result = Profile::open(&pair.root)?.advance(
             7,
             request,
@@ -673,6 +682,9 @@ fn nested_install_requires_the_original_parent_even_with_private_staging() -> io
         assert_eq!(fs::read_dir(&away)?.count(), 0);
         assert_eq!(fs::read_dir(&parent)?.count(), 0);
         assert!(pair.step(request, b"new", Goal::Commit).is_err());
+        let op = Profile::open(&pair.root)?.operation(7, request)?;
+        assert!(matches!(op.outcome, Outcome::Ambiguous(_)));
+        assert!(op.claimed());
         assert_eq!(fs::read(&stage)?, b"new");
         assert_eq!(stage.metadata()?.ino(), inode);
         if request == SECOND {
