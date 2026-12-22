@@ -1,7 +1,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
 
-#[cfg(all(feature = "fixture", any(windows, test)))]
+#[cfg(any(
+    all(windows, feature = "fixture"),
+    all(test, any(target_os = "linux", target_os = "macos"))
+))]
 mod shared;
 
 #[cfg(all(windows, feature = "fixture"))]
