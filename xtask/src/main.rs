@@ -1,6 +1,8 @@
 use std::env;
 use std::process::{Command, ExitCode, Stdio};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod lab;
 mod scenario;
 mod sdk_package;
 
@@ -141,6 +143,8 @@ fn main() -> ExitCode {
     let verify = match args.first().map(String::as_str) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some("compare") => return scenario::compare(&args[1..]),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some("lab") => return lab::run(&args[1..]),
         Some("scenario" | "replay") => return scenario::run(&args),
         Some(command @ ("doctor" | "verify"))
             if args[1..]
@@ -153,7 +157,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "usage",
-                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] on Linux or macOS",
+                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <hunt|replay TOKEN> on Linux or macOS",
             );
             return ExitCode::from(2);
         }
