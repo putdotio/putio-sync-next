@@ -12,6 +12,7 @@ const REFUSED: &str = "put.io is unavailable (HTTP 503).";
 const INCOMPLETE: &str = "put.io sent an incomplete or unexpected reply.";
 const LIMITED: &str = "Rate limited";
 const EXPIRED: &str = "This list expired. Run the command again.";
+const MARKER: &str = ".putio-sync-root";
 const LANES: usize = 8;
 const FIRST_PAGE: usize = 3;
 const BROKEN: [(Fault, &str); 3] = [
@@ -232,4 +233,36 @@ fn signing_in_again_works_after_any_lost_reply() -> io::Result<()> {
             .collect();
         runs.into_iter().try_for_each(|run| run.join().unwrap())
     })
+}
+
+#[test]
+fn stop_and_start_hold_across_a_restart() -> io::Result<()> {
+    let mut films = Films::paired()?;
+    for (command, stopped) in [(Command::Stop, true), (Command::Start, false)] {
+        assert_eq!(films.daemon.call(command)?.stopped, stopped);
+        films.daemon.kill()?;
+        films.daemon = films.lab.headless(&films.lab.cloud.token())?;
+        if stopped {
+            let error = films.daemon.plan("films").unwrap_err().to_string();
+            assert!(error.contains("Sync stopped."), "{error}");
+        } else {
+            films.assert_plans()?;
+        }
+        assert_eq!(films.daemon.call(Command::Snapshot)?.stopped, stopped);
+    }
+    Ok(())
+}
+
+#[test]
+fn another_folder_with_a_copied_marker_is_refused() -> io::Result<()> {
+    let films = Films::paired()?;
+    let original = films.local.with_extension("original");
+    fs::rename(&films.local, &original)?;
+    fs::create_dir(&films.local)?;
+    fs::copy(original.join(MARKER), films.local.join(MARKER))?;
+    let error = films.daemon.plan("films").unwrap_err().to_string();
+    assert!(error.contains("Restore the original"), "{error}");
+    fs::remove_dir_all(&films.local)?;
+    fs::rename(original, &films.local)?;
+    films.assert_plans().map(drop)
 }

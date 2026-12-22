@@ -1,3 +1,5 @@
+mod planted;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
@@ -6,7 +8,8 @@ use std::{env, fs};
 const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
-const USAGE: &str = "usage: cargo xtask lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION";
+const HUNT_SEED: &str = "218";
+const USAGE: &str = "usage: cargo xtask lab check [NAME] or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -156,6 +159,8 @@ fn hunt(options: &[String]) -> Result<ExitCode, String> {
 pub fn run(args: &[String]) -> ExitCode {
     let seed = UNIX_EPOCH.elapsed().map_or(1, |time| time.as_secs());
     let result = match args {
+        [command] if command == "check" => planted::check(""),
+        [command, only] if command == "check" => planted::check(only),
         [command, rest @ ..] if command == "bench" => bench(rest),
         [command, rest @ ..] if command == "time" => time(rest),
         _ => options(args, seed)

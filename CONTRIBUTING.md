@@ -89,6 +89,19 @@ cargo xtask lab replay TOKEN --twice
 A hunt prints its seed. A failure prints a replay token for the same revision.
 Exit `1` means it found a failure, or ran too few times to reach every case. Use at least 100 runs. Exit `3` means it could not run.
 
+## Check that the lab still finds bugs
+
+Linux and macOS only. Install Tear as above.
+
+```sh
+cargo xtask lab check
+```
+
+It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
+Add part of a name to try one bug.
+Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
+When you add a promise or a check, add a bug that breaks it.
+
 ## Count the work
 
 x86-64 Linux only. Install `strace` first.
