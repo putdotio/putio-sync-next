@@ -36,10 +36,10 @@ Then check [Drive.cfg](model/Drive.cfg):
 everystate -json Drive.tla
 ```
 
-Require exit 0, `status: ok` and an empty queue. Linux x86-64: 63 distinct states.
+Require exit 0, `status: ok` and an empty queue. [Linux x86-64 replay](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7940640745): 63 distinct states.
 Exit 13 indicates a liveness violation. Any unexpected exit or property fails verification.
 
-For changes to planning or reconnect scheduling, run [folder loss during recovery](features/drive.md#folder-loss-during-recovery).
+For changes to planning or reconnect scheduling, run [folder loss and planning](features/drive.md#folder-loss-and-planning).
 Check the missing-root error in [Root::inspect](../../../crates/sync-core/src/folders/local.rs)
 and the retry deadline in [DownloadWakeups](../../../crates/sync-daemon/src/service/recovery.rs).
 

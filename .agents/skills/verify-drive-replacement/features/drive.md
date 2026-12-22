@@ -71,7 +71,7 @@ Check [automatic_return](../../../../crates/sync-daemon/tests/apfs/download.rs) 
 The `retry` profile has its own daemon, controlled clock and loopback server.
 Snapshot calls exercise IPC while the daemon checks deadlines. This replay does not measure idle wakeup latency.
 
-## Folder loss during recovery
+## Folder loss and planning
 
 Run the [recovery cases](../../../../crates/sync-daemon/tests/recovery/removals.rs) on Linux or macOS.
 For a [negative control](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7940364074), use a disposable checkout.
@@ -82,7 +82,7 @@ Require `Staged: timed out` from the command below. Restore the guard and rerun.
 cargo test --frozen -p sync-daemon --features fixture --test recovery -- folder_lost_during_resume optional_sibling_hash verified_first_match
 ```
 
-Require three passing tests. These use directory moves and synthetic content on one filesystem.
+Require three passing tests. All use synthetic content on one filesystem. Only the reconnect case moves a directory.
 
 1. In `folder_lost_during_resume`, check both `Staged` and `BeforeInstall`. Recovery starts at `100000` ms.
    Lose the root at `120000`. Return it before `ResumeFailed` releases or after the destination check.
