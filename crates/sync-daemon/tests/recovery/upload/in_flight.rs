@@ -235,20 +235,85 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
         reply(snapshot)?;
         case.call(Command::Folders)?;
     }
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("retry limit reached"), "{warning}");
+    cancel_explicit_probe(case, owner, server)
+}
+
+#[test]
+fn cancelling_a_manual_probe_after_inspection_keeps_automatic_retries_off() -> io::Result<()> {
+    let (case, owner, server) = inspection_required()?;
+    cancel_explicit_probe(case, owner, server)
+}
+
+fn inspection_required() -> io::Result<(Case, Owner, TcpListener)> {
+    let (case, owner, server) = begin(b"new")?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    answer(receive(&server, OFFSET, &[])?, 400, 3, "")?;
+    assert!(reply(retry).is_err());
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("Check the source"), "{warning}");
+    Ok((case, owner, server))
+}
+
+#[test]
+fn cancelling_a_manual_probe_after_cancellation_keeps_automatic_retries_off() -> io::Result<()> {
+    let (case, owner, server) = retries_cancelled()?;
+    cancel_explicit_probe(case, owner, server)
+}
+
+fn retries_cancelled() -> io::Result<(Case, Owner, TcpListener)> {
+    let (case, owner, server) = begin(b"new")?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    interrupt_request(&case, &head, false)?;
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    assert!(reply(retry).is_err());
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("retries cancelled"), "{warning}");
+    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    set_clock(&case, 110000)?;
+    Ok((case, owner, server))
+}
+
+#[test]
+fn crashing_during_a_manual_probe_keeps_automatic_retries_off() -> io::Result<()> {
+    for prepare in [inspection_required, retries_cancelled] {
+        let (case, owner, server) = prepare()?;
+        let retry = send(&case, op(SECOND, Step::Retry))?;
+        let head = receive(&server, OFFSET, &[])?;
+        pending(&retry)?;
+        drop(owner);
+        assert!(reply(retry).is_err());
+        drop(head);
+        restart_exhausted(case, server)?;
+    }
+    Ok(())
+}
+
+fn cancel_explicit_probe(case: Case, owner: Owner, server: TcpListener) -> io::Result<()> {
     let check = || -> io::Result<()> {
         let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
         assert!(warning.contains("retry limit reached"), "{warning}");
         Ok(())
     };
-    check()?;
     let retry = send(&case, op(SECOND, Step::Retry))?;
     let head = receive(&server, OFFSET, &[])?;
+    check()?;
     interrupt_request(&case, &head, false)?;
     check()?;
     answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
     assert!(reply(retry).is_err());
     check()?;
     drop(owner);
+    restart_exhausted(case, server)
+}
+
+fn restart_exhausted(case: Case, server: TcpListener) -> io::Result<()> {
     assert_eq!(
         server.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
@@ -256,7 +321,8 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
     fs::write(case.root.join("endpoint"), &case._fixture.address)?;
     set_clock(&case, 900000)?;
     let owner = case.start()?;
-    check()?;
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("retry limit reached"), "{warning}");
     claim(&case, SECOND, Phase::Bound, (0, 0))?;
     drop(owner);
     assert!(Profile::open(&case.root)?.upload_wakeups(7)?.is_empty());
