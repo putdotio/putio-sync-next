@@ -74,6 +74,14 @@ pub(crate) struct Node {
     pub file: Option<(Content, u32)>,
 }
 
+/// One file or folder. Names may repeat inside a folder.
+pub struct Item {
+    pub id: u64,
+    pub parent: u64,
+    pub name: String,
+    pub folder: bool,
+}
+
 /// The files and folders one account owns.
 pub struct Library {
     seed: u64,
@@ -216,6 +224,27 @@ impl Library {
                 found.insert(path, id);
             }
         }
+        found
+    }
+
+    /// Every item below `folder`, by ID.
+    pub fn items(&self, folder: u64) -> Vec<Item> {
+        let (mut found, mut pending) = (Vec::new(), vec![folder]);
+        while let Some(parent) = pending.pop() {
+            for (id, node) in self.children(parent) {
+                let folder = node.file.is_none();
+                if folder {
+                    pending.push(id);
+                }
+                found.push(Item {
+                    id,
+                    parent,
+                    name: node.name.clone(),
+                    folder,
+                });
+            }
+        }
+        found.sort_by_key(|item| item.id);
         found
     }
 

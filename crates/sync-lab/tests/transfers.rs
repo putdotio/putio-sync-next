@@ -645,14 +645,11 @@ async fn requests_and_faults_outside_the_plan_are_reported() -> Result {
         peer.cloud.fail(0, fault);
         peer.names(0).await?;
         let found = peer.cloud.take_unexpected();
-        assert_eq!(found, [format!("{fault:?} had nothing to change")]);
+        assert_eq!(found, [format!("{fault:?} changed nothing")]);
     }
     peer.cloud.fail(0, Fault::Corrupt);
     peer.client.append(&upload, 0, vec![1]).await?;
-    assert_eq!(
-        peer.cloud.take_unexpected(),
-        ["Corrupt had nothing to change"]
-    );
+    assert_eq!(peer.cloud.take_unexpected(), ["Corrupt changed nothing"]);
     peer.cloud.fail(
         0,
         Fault::Spent {
@@ -668,13 +665,13 @@ async fn requests_and_faults_outside_the_plan_are_reported() -> Result {
     }
     assert_eq!(
         peer.cloud.take_unexpected(),
-        ["Unavailable had nothing to change"]
+        ["Unavailable changed nothing"]
     );
     Ok(())
 }
 
 #[tokio::test]
-#[should_panic(expected = "CutUpload never happened")]
+#[should_panic(expected = "CutUpload changed nothing")]
 async fn a_fault_that_never_happens_fails_the_run() {
     let peer = Peer::new().unwrap();
     peer.cloud.fail(0, Fault::CutUpload);

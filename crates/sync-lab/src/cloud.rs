@@ -34,7 +34,7 @@ pub const WINDOW: Duration = Duration::from_secs(2);
 /// A way the service can answer one request badly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// End a listing after this page.
+    /// End a listing after this page. It waits for the next listing request.
     ShortListing,
     /// Do the work, then close the connection without a reply.
     LostReply,
@@ -100,6 +100,7 @@ struct State {
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
     unexpected: Vec<String>,
+    void: Vec<Fault>,
     uploads: Vec<Option<Session>>,
     received: usize,
     blocks: usize,
@@ -113,6 +114,8 @@ struct State {
     spent: [usize; 2],
     refused: usize,
     shortened: bool,
+    hiding: bool,
+    page: usize,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -156,6 +159,7 @@ impl Cloud {
             codes: BTreeMap::new(),
             requests: Vec::new(),
             unexpected: Vec::new(),
+            void: Vec::new(),
             uploads: Vec::new(),
             received: 0,
             blocks: 0,
@@ -169,6 +173,8 @@ impl Cloud {
             spent: [0; 2],
             refused: 0,
             shortened: false,
+            hiding: false,
+            page: 1000,
         }));
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -226,6 +232,16 @@ impl Cloud {
         state.faults.insert(at, fault);
     }
 
+    /// Send at most this many items per listing page, so small folders need several.
+    pub fn set_page(&self, items: usize) {
+        lock(&self.state).page = items.max(1);
+    }
+
+    /// Leave the last item out of every listing and its total. A harness must notice.
+    pub fn hide_last_item(&self, hide: bool) {
+        lock(&self.state).hiding = hide;
+    }
+
     pub fn set_link(&self, link: Link) {
         lock(&self.state).link = link;
     }
@@ -259,16 +275,23 @@ impl Cloud {
         lock(&self.state).blocks
     }
 
-    /// Take the requests this stand-in does not accept, and the faults that changed nothing.
-    /// This cancels faults still waiting for their request. Any left when the run ends fail it.
-    pub fn take_unexpected(&self) -> Vec<String> {
+    /// Take the faults that changed nothing, and cancel those still waiting for their request.
+    pub fn take_unused(&self) -> Vec<Fault> {
         let mut state = lock(&self.state);
-        let unused = std::mem::take(&mut state.faults);
-        let mut found = std::mem::take(&mut state.unexpected);
+        let mut unused = std::mem::take(&mut state.void);
+        unused.extend(std::mem::take(&mut state.faults).into_values());
+        unused
+    }
+
+    /// Take the requests this stand-in does not accept, and every unused fault.
+    /// Any left when the run ends fail it.
+    pub fn take_unexpected(&self) -> Vec<String> {
+        let mut found = std::mem::take(&mut lock(&self.state).unexpected);
+        let unused = self.take_unused();
         found.extend(
             unused
-                .values()
-                .map(|fault| format!("{fault:?} never happened")),
+                .iter()
+                .map(|fault| format!("{fault:?} changed nothing")),
         );
         found
     }
@@ -437,7 +460,11 @@ async fn answer(
         let at = state.received;
         state.received += 1;
         state.requests.push(line.clone());
-        let fault = state.faults.remove(&at);
+        let mut fault = state.faults.remove(&at);
+        if fault == Some(Fault::ShortListing) && !call.path.starts_with("/v2/files/list") {
+            state.faults.entry(at + 1).or_insert(Fault::ShortListing);
+            fault = None;
+        }
         if let Some(Fault::Spent { seconds, early }) = fault {
             state.spent_until = Some((SystemTime::now() + Duration::from_secs(seconds), early));
         }
@@ -491,8 +518,7 @@ async fn answer(
         _ => false,
     };
     if let Some(fault) = fault.filter(|_| void) {
-        let line = format!("{fault:?} had nothing to change");
-        lock(&state).unexpected.push(line);
+        lock(&state).void.push(fault);
     }
     match fault {
         Some(Fault::Stall) => std::future::pending().await,
@@ -797,8 +823,11 @@ impl State {
         items.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
         let mut files: Vec<_> = (parent == ROOT).then(shared).into_iter().collect();
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
+        if self.hiding {
+            files.pop();
+        }
         let total = files.len();
-        let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
+        let end = returned.saturating_add(size.clamp(1, self.page)).min(total);
         self.shortened = short && end < total;
         let more = end < total && !short;
         let mut body = json!({

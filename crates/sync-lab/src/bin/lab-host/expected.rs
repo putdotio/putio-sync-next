@@ -1,0 +1,116 @@
+//! The plan for two folders that were never synced, worked out without the daemon's code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use sync_client::Action;
+use sync_lab::Item;
+use unicode_normalization::UnicodeNormalization;
+
+pub const MARKER: &str = ".putio-sync-root";
+
+/// Names that clash by letter case, Unicode form, device name or the folder marker,
+/// each with the name it gets on disk.
+pub const NAMES: [(&str, &str); 8] = [
+    ("a", "a"),
+    ("A", "A"),
+    ("b.mkv", "b.mkv"),
+    ("\u{e9}", "\u{e9}"),
+    ("e\u{301}", "e\u{301}"),
+    ("CON", "_CON"),
+    ("x:y", "x_y"),
+    (MARKER, MARKER),
+];
+
+/// Local paths, with the bytes of each file. A folder has none.
+pub type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+pub type Plan = BTreeMap<(PathBuf, Option<u64>), Action>;
+
+/// Names with the same key cannot share a folder.
+pub fn key(name: &str) -> String {
+    let lower = name.nfd().collect::<String>().to_lowercase();
+    lower.nfd().collect()
+}
+
+fn on_disk(name: &str) -> &str {
+    let known = NAMES.iter().find(|(remote, _)| *remote == name);
+    known.map_or(name, |(_, saved)| saved)
+}
+
+fn numbered(name: &str, id: u64) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}-{id}.{extension}"),
+        _ => format!("{name}-{id}"),
+    }
+}
+
+pub struct Folders<'a> {
+    pub remote: &'a [Item],
+    pub local: &'a Tree,
+    pub two_way: bool,
+}
+
+impl Folders<'_> {
+    pub fn plan(&self, root: u64) -> Plan {
+        let mut plan = Plan::new();
+        self.level(Path::new(""), Some(root), &mut plan);
+        plan
+    }
+
+    fn level(&self, at: &Path, parent: Option<u64>, plan: &mut Plan) {
+        let local: BTreeMap<_, _> = self
+            .local
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(at))
+            .filter_map(|(path, bytes)| Some((path.file_name()?.to_str()?, bytes.is_none())))
+            .collect();
+        let mut remote: Vec<_> = self
+            .remote
+            .iter()
+            .filter(|item| Some(item.parent) == parent && item.name != MARKER)
+            .collect();
+        remote.sort_by_key(|item| item.id);
+        let mut taken: BTreeSet<_> = local.keys().map(|name| key(name)).collect();
+        taken.insert(key(MARKER));
+
+        for item in &remote {
+            let alone = remote
+                .iter()
+                .filter(|other| other.name == item.name)
+                .count()
+                == 1;
+            if let Some(folder) = local.get(item.name.as_str()) {
+                let path = at.join(&item.name);
+                if alone && *folder && item.folder {
+                    self.level(&path, Some(item.id), plan);
+                } else {
+                    plan.insert((path, Some(item.id)), Action::Conflict);
+                }
+                continue;
+            }
+            let plain = on_disk(&item.name);
+            let name = if taken.insert(key(plain)) {
+                plain.to_owned()
+            } else {
+                numbered(plain, item.id)
+            };
+            let path = at.join(name);
+            if item.folder {
+                self.level(&path, Some(item.id), plan);
+            }
+            plan.insert((path, Some(item.id)), Action::Download);
+        }
+        if !self.two_way {
+            return;
+        }
+        for (name, folder) in local {
+            if name == MARKER || remote.iter().any(|item| item.name == name) {
+                continue;
+            }
+            let path = at.join(name);
+            if folder {
+                self.level(&path, None, plan);
+            }
+            plan.insert((path, None), Action::Upload);
+        }
+    }
+}
