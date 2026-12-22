@@ -477,7 +477,8 @@ impl Profile {
         remove: impl FnOnce(&Progress) -> io::Result<()>,
     ) -> io::Result<()> {
         self.running()?;
-        let mut op = self.operation(account, request)?;
+        let previous = self.operation(account, request)?;
+        let mut op = previous.clone();
         let progress = op
             .upload
             .as_mut()
@@ -485,7 +486,7 @@ impl Profile {
             .ok_or_else(invalid)?;
         remove(progress)?;
         progress.0.cleanup_pending = false;
-        self.journal.save(&op, |_| Ok(()))
+        self.journal.save_readback(&previous, &op)
     }
 
     pub fn upload_location_root(&self) -> &std::path::Path {
