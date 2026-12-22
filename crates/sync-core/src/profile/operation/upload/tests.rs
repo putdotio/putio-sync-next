@@ -89,11 +89,62 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
         "{error}"
     );
     drop(profile);
-    let profile = Profile::open(&root)?;
+    let mut profile = Profile::open(&root)?;
     assert_eq!(profile.runtime()?, saved);
     let op = profile.operation(7, SECOND)?;
     assert_eq!(op.confirmed_file(), Some(2));
     assert!(op.upload_cleanup_pending());
+    let mut pending = op.clone();
+    pending.upload.as_mut().unwrap().0.cleanup_pending = false;
+    let mut recovered = pending.clone();
+    let Outcome::Ambiguous(file) = pending.outcome else {
+        panic!("expected an ambiguous upload");
+    };
+    recovered.upload = None;
+    recovered.outcome = Outcome::Recovered(file);
+    let baseline = profile.poll(&new.catalog, "films")?.baseline;
+    let revision = baseline.revision;
+    let error = profile
+        .journal
+        .finish_readback(&pending, &recovered, baseline)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("Upload changed during readback"),
+        "{error}"
+    );
+    assert_eq!(profile.runtime()?, saved);
+    assert_eq!(profile.operation(7, SECOND)?, op);
+    profile.retire_upload_location(7, SECOND, |_| Ok(()))?;
+    assert_eq!(profile.operation(7, SECOND)?, pending);
+    let baseline = profile.poll(&new.catalog, "films")?.baseline;
+    assert_eq!(baseline.revision, revision);
+    profile.stop(true)?;
+    let stopped = profile.runtime()?;
+    let error = profile
+        .journal
+        .finish_readback(&pending, &recovered, baseline)
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let mut profile = Profile::open(&root)?;
+    assert_eq!(profile.runtime()?, stopped);
+    assert_eq!(profile.operation(7, SECOND)?, pending);
+    assert_eq!(
+        profile.poll(&new.catalog, "films")?.baseline.revision,
+        revision
+    );
+    profile.stop(false)?;
+    assert!(matches!(
+        profile.remote_update(&new, 2, "films", 2, SECOND)?,
+        RemoteDecision::Recovered
+    ));
+    assert_eq!(profile.operation(7, SECOND)?, recovered);
+    assert_eq!(
+        profile.poll(&new.catalog, "films")?.baseline.revision,
+        revision + 1
+    );
     Ok(())
 }
 
