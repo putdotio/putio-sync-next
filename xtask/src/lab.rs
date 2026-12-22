@@ -1,13 +1,12 @@
-use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
+use std::{env, fs};
 
 const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
-const USAGE: &str =
-    "usage: cargo xtask lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept]";
+const USAGE: &str = "usage: cargo xtask lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -44,6 +43,12 @@ fn options(args: &[String], seed: u64) -> Option<Vec<String>> {
     Some(options)
 }
 
+fn target() -> Result<PathBuf, String> {
+    let xtask = env::current_exe().map_err(|error| error.to_string())?;
+    let target = xtask.parent().and_then(Path::parent);
+    Ok(target.ok_or("Run this through cargo xtask.")?.to_owned())
+}
+
 /// Build the lab programs and return the path of one.
 fn program(name: &str, release: bool) -> Result<PathBuf, String> {
     let mut build = vec!["build", "--frozen", "-p", "sync-lab", "--bins"];
@@ -53,11 +58,8 @@ fn program(name: &str, release: bool) -> Result<PathBuf, String> {
     if !super::run(&build) {
         return Err("Cannot build the lab.".into());
     }
-    let xtask = env::current_exe().map_err(|error| error.to_string())?;
     let profile = if release { "release" } else { "debug" };
-    let target = xtask.parent().and_then(Path::parent);
-    let target = target.ok_or("Run this through cargo xtask.")?;
-    Ok(target.join(profile).join(name))
+    Ok(target()?.join(profile).join(name))
 }
 
 fn code(status: ExitStatus) -> ExitCode {
@@ -69,6 +71,61 @@ fn code(status: ExitStatus) -> ExitCode {
 fn bench(args: &[String]) -> Result<ExitCode, String> {
     let status = Command::new(program("lab-bench", true)?)
         .args(args)
+        .status();
+    status.map(code).map_err(|error| error.to_string())
+}
+
+/// Build the lab daemon of another revision from its own sources.
+fn daemon_at(revision: &str) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| error.to_string();
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "--end-of-options"])
+        .arg(format!("{revision}^{{commit}}"))
+        .output()
+        .map_err(failed)?;
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() {
+        return Err(format!("Cannot find the revision {revision}."));
+    }
+    let builds = target()?.join("lab-old");
+    let build = builds.join(&commit);
+    if !build.exists() && builds.exists() {
+        fs::remove_dir_all(&builds).map_err(failed)?;
+    }
+    let (source, archive) = (build.join("source"), build.join("source.tar"));
+    fs::create_dir_all(&source).map_err(failed)?;
+    let run = |command: &mut Command| match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("Cannot build {revision}: {status}")),
+        Err(error) => Err(error.to_string()),
+    };
+    run(Command::new("git")
+        .args(["archive", "-o"])
+        .arg(&archive)
+        .arg(&commit))?;
+    run(Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&source))?;
+    let args = ["build", "--frozen", "--release", "-p", "sync-lab", "--bin"];
+    run(super::cargo(&args)
+        .args(["lab-daemon", "--target-dir"])
+        .arg(build.join("target"))
+        .current_dir(&source))?;
+    Ok(build.join("target/release/lab-daemon"))
+}
+
+fn time(args: &[String]) -> Result<ExitCode, String> {
+    let [revision] = args else {
+        return Err(USAGE.into());
+    };
+    let old = daemon_at(revision)?;
+    let bench = program("lab-bench", true)?;
+    let status = Command::new(&bench)
+        .arg("--time")
+        .arg(old)
+        .arg(bench.with_file_name("lab-daemon"))
         .status();
     status.map(code).map_err(|error| error.to_string())
 }
@@ -90,6 +147,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let seed = UNIX_EPOCH.elapsed().map_or(1, |time| time.as_secs());
     let result = match args {
         [command, rest @ ..] if command == "bench" => bench(rest),
+        [command, rest @ ..] if command == "time" => time(rest),
         _ => options(args, seed)
             .ok_or_else(|| USAGE.into())
             .and_then(|options| hunt(&options)),

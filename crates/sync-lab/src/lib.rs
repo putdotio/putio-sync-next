@@ -198,6 +198,11 @@ impl Daemon {
         Ok(items)
     }
 
+    /// The process ID.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// End the process without a chance to clean up.
     pub fn kill(mut self) -> io::Result<()> {
         self.child.kill()?;
