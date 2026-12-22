@@ -324,10 +324,44 @@ pub fn root_was_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound && error.get_ref().is_some_and(|e| e.is::<RootOpen>())
 }
 
+#[derive(Debug)]
+struct MissingParent(io::Error);
+
+impl std::fmt::Display for MissingParent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for MissingParent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(super) fn missing_parent(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), MissingParent(error))
+}
+
+pub(crate) fn destination_parent(root: &File, path: &Path) -> io::Result<File> {
+    descendant(root, path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => missing_parent(error),
+        _ => error,
+    })
+}
+
+pub fn destination_was_missing(error: &io::Error) -> bool {
+    root_was_missing(error) || error.get_ref().is_some_and(|e| e.is::<MissingParent>())
+}
+
 #[test]
 fn reconnect_requires_a_missing_root() {
     let missing = io::Error::from(io::ErrorKind::NotFound);
     assert!(!root_was_missing(&missing));
+    assert!(!destination_was_missing(&missing));
+    let parent = missing_parent(missing);
+    assert!(destination_was_missing(&parent));
+    assert!(!root_was_missing(&parent));
     let denied = io::Error::from(io::ErrorKind::PermissionDenied);
     assert!(!root_was_missing(&io::Error::new(
         denied.kind(),

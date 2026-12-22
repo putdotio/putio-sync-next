@@ -294,7 +294,7 @@ impl DownloadWakeups {
                         eprintln!("Cannot resume fixture download: {}", error.kind());
                         sync_testkit::save_barrier(root, "ResumeFailed")
                             .inspect_err(|_| self.schedule = Schedule::Resume)?;
-                        if sync_core::folders::root_was_missing(&error) {
+                        if sync_core::folders::destination_was_missing(&error) {
                             self.defer_reconnect(&request, root)?;
                         } else {
                             self.defer_if_unavailable(profile, account, &request, root)?;
