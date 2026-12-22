@@ -165,6 +165,14 @@ fn first_matches_share_one_hash_budget_across_directories() -> io::Result<()> {
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].remote, Some(9));
     assert_eq!(plan[0].action, Action::Conflict);
+    let track = disk.music.join("Static Bloom.flac");
+    fs::rename(track, disk.music.join("temporary"))?;
+    fs::rename(
+        disk.music.join("temporary"),
+        disk.music.join("static bloom.flac"),
+    )?;
+    let plan = profile.plan(&full, "music")?;
+    assert!(plan.iter().all(|item| item.remote != Some(9)), "{plan:?}");
     Ok(())
 }
 

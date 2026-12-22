@@ -300,24 +300,25 @@ impl Settings {
             let mut verified_names = BTreeMap::new();
             if match_budget.is_some() {
                 for entry in &children {
-                    let size = match entry.kind {
+                    let candidate = match entry.kind {
                         Kind::File(Some(content)) if saved.names.get(entry.id).is_none() => {
-                            Some(content.size)
+                            Some((entry.name.as_str(), content.size))
                         }
                         _ => None,
                     };
                     verified_names
                         .entry(crate::filenames::key(&entry.name))
-                        .and_modify(|size| *size = None)
-                        .or_insert(size);
+                        .and_modify(|candidate| *candidate = None)
+                        .or_insert(candidate);
                 }
             }
             let mut nested = None;
             for item in &mut leaves {
                 if matches!(item.kind, Kind::File(None))
                     && let Some(budget) = match_budget.as_mut()
-                    && let Some(&Some(size)) =
+                    && let Some(&Some((name, size))) =
                         verified_names.get(&crate::filenames::key(&item.name))
+                    && item.name == name
                     && size <= *budget
                     && saved.names.reverse(&item.name).is_none()
                 {
