@@ -80,8 +80,10 @@ fn render(snapshot: Snapshot) -> String {
                 "\nRead-only plan for {}. No files changed.",
                 plan.name
             ));
-            if plan.items.is_empty() {
+            if plan.total == 0 {
                 text.push_str("\nNo changes proposed.");
+            } else {
+                text.push_str(&format!("\nChanges proposed: {}.", plan.total));
             }
             for item in plan.items {
                 let action = match item.action {
@@ -97,6 +99,9 @@ fn render(snapshot: Snapshot) -> String {
                 if let Some(id) = item.remote {
                     text.push_str(&format!(" | remote {id}"));
                 }
+            }
+            if let Some(after) = plan.next {
+                text.push_str(&format!("\nNext page: folders more {} {after}", plan.token));
             }
         }
         if !view.choices.is_empty() || view.preview.is_some() {
@@ -133,6 +138,7 @@ fn render(snapshot: Snapshot) -> String {
             for pair in &preview.pairs {
                 render_pair(&mut text, pair);
             }
+            text.push_str(&format!("\nItems reviewed: {}.", preview.total));
             for item in preview.observations {
                 let source = item
                     .remote_id
@@ -146,6 +152,12 @@ fn render(snapshot: Snapshot) -> String {
                 text.push_str(&format!(
                     "\n{} | {source} {kind} | {action} | {:?}",
                     item.pair, item.path
+                ));
+            }
+            if let Some(after) = preview.next {
+                text.push_str(&format!(
+                    "\nNext page: folders more {} {after}",
+                    preview.token
                 ));
             }
             text.push_str(&format!("\nExcluded copies stay in place. Apply saves settings and folder markers only.\nConfirm with: folders apply {}", preview.token));
@@ -251,6 +263,10 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
                 config,
             })
         }
+        [op, token, after] if op == "more" => Ok(Command::More {
+            token: token.clone(),
+            after: number(after)?,
+        }),
         [op, token] if op == "apply" => Ok(Command::Apply {
             token: token.clone(),
         }),

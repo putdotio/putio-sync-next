@@ -8,6 +8,8 @@ use sync_lab::{ACCOUNT, Fault, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const MARKER: &str = ".putio-sync-root";
+const EXPIRED: &str = "This list expired. Run the command again.";
+const TOO_LARGE: &str = "Folder scan exceeded its limit. Select a smaller folder.";
 const INCOMPLETE: &str = "put.io request failed: Contract";
 
 fn assert_downloads(items: &[PlanItem], expected: &BTreeMap<PathBuf, u64>) {
@@ -113,8 +115,7 @@ fn a_short_listing_never_becomes_a_plan() -> io::Result<()> {
 }
 
 #[test]
-#[ignore = "blocked by #220: a folder pair stops near a thousand files"]
-fn a_folder_of_thirty_thousand_files_plans() -> io::Result<()> {
+fn a_large_folder_plans_in_full_until_the_scan_limit() -> io::Result<()> {
     let mut library = Library::new(220);
     let films = library.folder(0, "Films");
     library.grow(films, 100, 30_000);
@@ -124,5 +125,23 @@ fn a_folder_of_thirty_thousand_files_plans() -> io::Result<()> {
     daemon.pair("films", &local, films)?;
     let expected = lab.cloud.library(|library| library.tree(films));
     assert_downloads(&daemon.plan("films")?, &expected);
+
+    let first = daemon.call(Command::Plan {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    let first = first.folders.and_then(|folders| folders.plan).unwrap();
+    assert_eq!(first.total, expected.len() as u64);
+    let more = || Command::More {
+        token: first.token.clone(),
+        after: first.next.unwrap(),
+    };
+    lab.cloud.take_requests();
+    assert!(daemon.call(more()).is_ok());
+    assert_eq!(lab.cloud.take_requests(), [""; 0]);
+
+    lab.cloud.library(|library| library.grow(films, 0, 2_768));
+    assert_eq!(daemon.plan("films").unwrap_err().to_string(), TOO_LARGE);
+    assert_eq!(daemon.call(more()).unwrap_err().to_string(), EXPIRED);
     Ok(())
 }

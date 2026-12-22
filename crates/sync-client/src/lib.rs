@@ -56,6 +56,10 @@ pub enum Command {
         revision: u64,
         config: String,
     },
+    More {
+        token: String,
+        after: u64,
+    },
     Apply {
         token: String,
     },
@@ -150,7 +154,10 @@ pub struct Folders {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Plan {
     pub name: String,
+    pub token: String,
+    pub total: u64,
     pub items: Vec<PlanItem>,
+    pub next: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -196,7 +203,9 @@ pub struct Preview {
     pub exclude: Vec<String>,
     pub pairs: Vec<Pair>,
     pub removed: Vec<String>,
+    pub total: u64,
     pub observations: Vec<Observation>,
+    pub next: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

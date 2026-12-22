@@ -774,7 +774,11 @@ fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result
                         let send = |command| -> io::Result<_> {
                             let mut stream = UnixStream::connect(path.join(SOCKET))?;
                             stream.set_read_timeout(Some(TIMEOUT))?;
-                            writeln!(stream, "{}", serde_json::to_string(&(6, command))?)?;
+                            writeln!(
+                                stream,
+                                "{}",
+                                serde_json::to_string(&(sync_client::wire::VERSION, command))?
+                            )?;
                             Ok(stream)
                         };
                         let status = send(Command::Snapshot)?;
