@@ -21,9 +21,12 @@ fn pipe_fixture(shared: bool) -> std::io::Result<()> {
                 let mut state = shared::Settings::open(std::env::current_dir()?)?;
                 loop {
                     writeln!(std::io::stdout(), "ready")?;
-                    listener
+                    if let sync_client::pipe::Exchange::Unacknowledged(error) = listener
                         .serve_next(|command| state.dispatch(command))
-                        .await?;
+                        .await?
+                    {
+                        eprintln!("Fixture connection closed: {}", error.kind());
+                    }
                 }
             }
             writeln!(std::io::stdout(), "ready")?;
