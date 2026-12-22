@@ -25,6 +25,9 @@ pub const NAMES: [(&str, &str); 8] = [
 pub type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
 pub type Plan = BTreeMap<(PathBuf, Option<u64>), Action>;
 
+/// What a preview says about one item: put.io ID, path, folder and excluded.
+pub type Seen = (Option<u64>, PathBuf, bool, bool);
+
 /// Names with the same key cannot share a folder.
 pub fn key(name: &str) -> String {
     let lower = name.nfd().collect::<String>().to_lowercase();
@@ -54,6 +57,28 @@ impl Folders<'_> {
         let mut plan = Plan::new();
         self.level(Path::new(""), Some(root), &mut plan);
         plan
+    }
+
+    /// Every item a settings preview lists, with its original name.
+    pub fn preview(&self, root: u64) -> BTreeSet<Seen> {
+        let local = self
+            .local
+            .iter()
+            .filter(|(path, _)| *path != Path::new(MARKER));
+        let mut seen: BTreeSet<_> = local
+            .map(|(path, bytes)| (None, path.clone(), bytes.is_none(), false))
+            .collect();
+        let mut open = vec![(root, PathBuf::new())];
+        while let Some((parent, at)) = open.pop() {
+            for item in self.remote.iter().filter(|item| item.parent == parent) {
+                let (path, excluded) = (at.join(&item.name), item.name == MARKER);
+                if item.folder && !excluded {
+                    open.push((item.id, path.clone()));
+                }
+                seen.insert((Some(item.id), path, item.folder, excluded));
+            }
+        }
+        seen
     }
 
     fn level(&self, at: &Path, parent: Option<u64>, plan: &mut Plan) {
