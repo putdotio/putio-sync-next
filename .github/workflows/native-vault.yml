@@ -10,6 +10,7 @@ on:
   pull_request:
     paths: &inputs
       - .github/workflows/native-vault.yml
+      - crates/sync-daemon/src/lib.rs
       - crates/sync-daemon/src/service/auth/**
       - '!crates/sync-daemon/src/service/auth/tests/terminal.rs'
       - crates/sync-core/src/profile/operation/upload.rs

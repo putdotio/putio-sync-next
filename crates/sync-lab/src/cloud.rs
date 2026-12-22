@@ -349,8 +349,7 @@ impl State {
         )
     }
 
-    /// `start` counts the items already returned, so an edit between pages shifts the rest.
-    fn list(&self, parent: u64, start: usize, size: usize) -> Reply {
+    fn list(&self, parent: u64, returned: usize, size: usize) -> Reply {
         let folder = match self.library.node(parent) {
             Some(node) if node.file.is_none() => describe(parent, node),
             None if parent == ROOT => root(),
@@ -361,15 +360,15 @@ impl State {
         let mut files: Vec<_> = (parent == ROOT).then(shared).into_iter().collect();
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
         let total = files.len();
-        let end = start.saturating_add(size.clamp(1, 1000)).min(total);
+        let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
         let more = end < total && self.fault != Some(Fault::ShortListing);
         let mut body = json!({
             "status": "OK",
-            "files": files.get(start..end).unwrap_or_default(),
+            "files": files.get(returned..end).unwrap_or_default(),
             "total": total,
             "cursor": more.then(|| format!("{parent}x{end}")),
         });
-        if start == 0 {
+        if returned == 0 {
             body["parent"] = folder;
         }
         (StatusCode::OK, body)

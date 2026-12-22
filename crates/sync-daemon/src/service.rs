@@ -91,7 +91,7 @@ fn serve(
             }
         }
     }
-    #[cfg(all(feature = "fixture", drop_persistence))]
+    #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
     let controls = listener.try_clone()?;
@@ -153,7 +153,7 @@ fn serve(
             read_request(accepted.0)
         };
         let mut dispatch = |command| {
-            #[cfg(all(feature = "fixture", drop_persistence))]
+            #[cfg(feature = "drop-persistence")]
             {
                 if let Command::SetLimit { revision, kib } = command {
                     volatile = Some(Snapshot {

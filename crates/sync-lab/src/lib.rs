@@ -6,7 +6,7 @@ pub mod host;
 mod library;
 
 pub use cloud::{ACCOUNT, Cloud, Fault};
-pub use library::{Content, Library};
+pub use library::Library;
 
 use std::fs::{self, Permissions};
 use std::io::{self, Write};
@@ -56,8 +56,8 @@ impl Lab {
         Ok(path)
     }
 
-    fn launch(&self, args: &[&str]) -> io::Result<Child> {
-        Process::new(&self.program)
+    fn launch(&self, args: &[&str]) -> io::Result<Daemon> {
+        let child = Process::new(&self.program)
             .arg(self.profile())
             .args(args)
             .env_clear()
@@ -66,21 +66,25 @@ impl Lab {
             .env(host::CERTIFICATE, self.root.path().join("ca.der"))
             .env(host::SECRETS, self.root.path().join("secrets.json"))
             .stdin(Stdio::piped())
-            .spawn()
+            .spawn()?;
+        Ok(Daemon {
+            child,
+            profile: self.profile(),
+        })
     }
 
     /// Start with the saved credential store and wait for local IPC.
     pub fn daemon(&self) -> io::Result<Daemon> {
-        Daemon::ready(self.launch(&[])?, self.profile())
+        self.launch(&[])?.ready()
     }
 
     /// Start with one API token on standard input.
     pub fn headless(&self, token: &str) -> io::Result<Daemon> {
-        let mut child = self.launch(&["--token-stdin"])?;
-        if let Some(mut input) = child.stdin.take() {
+        let mut daemon = self.launch(&["--token-stdin"])?;
+        if let Some(mut input) = daemon.child.stdin.take() {
             input.write_all(token.as_bytes())?;
         }
-        Daemon::ready(child, self.profile())
+        daemon.ready()
     }
 }
 
@@ -91,15 +95,14 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    fn ready(child: Child, profile: PathBuf) -> io::Result<Self> {
-        let mut daemon = Self { child, profile };
+    fn ready(mut self) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
-        while let Err(error) = daemon.call(Command::Snapshot) {
+        while let Err(error) = self.call(Command::Snapshot) {
             let starting = matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             );
-            if let Some(status) = daemon.child.try_wait()? {
+            if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!("Daemon exited: {status}")));
             }
             if !starting || Instant::now() >= deadline {
@@ -107,7 +110,7 @@ impl Daemon {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(daemon)
+        Ok(self)
     }
 
     pub fn call(&self, command: Command) -> io::Result<Snapshot> {

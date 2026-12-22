@@ -4,9 +4,8 @@ use std::path::PathBuf;
 
 pub(crate) const ROOT: u64 = 0;
 
-/// Reproducible file bytes, addressable at any offset without storing them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Content {
+pub(crate) struct Content {
     pub seed: u64,
     pub size: u64,
 }
@@ -19,8 +18,7 @@ fn mix(seed: u64) -> u64 {
 }
 
 impl Content {
-    /// Copy bytes from `offset`, returning zero at the end.
-    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
         let left = self.size.saturating_sub(offset);
         let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let (mut at, mut filled) = (offset, 0);
@@ -35,7 +33,7 @@ impl Content {
         len
     }
 
-    pub fn crc32(&self) -> u32 {
+    fn crc32(&self) -> u32 {
         let mut hash = crc32fast::Hasher::new();
         let (mut offset, mut buf) = (0, [0; 8192]);
         loop {

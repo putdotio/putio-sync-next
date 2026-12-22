@@ -8,6 +8,7 @@ use sync_lab::{ACCOUNT, Fault, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const MARKER: &str = ".putio-sync-root";
+const INCOMPLETE: &str = "put.io request failed: Contract";
 
 fn assert_downloads(items: &[PlanItem], expected: &BTreeMap<PathBuf, u64>) {
     let found: BTreeMap<_, _> = items
@@ -101,7 +102,7 @@ fn a_short_listing_never_becomes_a_plan() -> io::Result<()> {
 
     lab.cloud.set_fault(Some(Fault::ShortListing));
     let refused = daemon.plan("films").unwrap_err().to_string();
-    assert!(!refused.contains("Clip"), "{refused}");
+    assert_eq!(refused, INCOMPLETE);
     let paused = daemon.call(Command::Snapshot)?;
     assert!(paused.warning.is_some_and(|text| text.contains(&refused)));
 
