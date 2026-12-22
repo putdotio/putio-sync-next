@@ -65,7 +65,8 @@ Never attach images on a developer machine.
 The invariant covers accepted handles. It assumes durable bindings and excludes descendant traversal, baselines and publication.
 A later path change still requires validation before a write.
 The [interrupted download](features/drive.md#interrupted-download) and [automatic reconnect](features/drive.md#automatic-reconnect) use loopback media.
-Only the hosted journey checks the reconnect deadline and staged inode. The model ends at handle acceptance.
+The model ends at handle acceptance. Both fixture replays check the reconnect deadline and staged inode.
+Only the hosted replay checks them across volumes.
 The [first download](features/drive.md#first-download) uses a synthetic replica.
 Exact clones, physical unplug, live transfers and power loss remain untested.
 Installed and live checks require a disposable machine, approved test account and deployed candidate.
