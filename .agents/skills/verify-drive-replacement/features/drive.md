@@ -74,24 +74,40 @@ Snapshot calls exercise IPC while the daemon checks deadlines. This replay does 
 ## Folder loss and planning
 
 Run the [recovery cases](../../../../crates/sync-daemon/tests/recovery/removals.rs) on Linux or macOS.
-For a [negative control](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7940364074), use a disposable checkout.
-In [root_was_missing](../../../../crates/sync-core/src/folders/local.rs), change `NotFound` to `AlreadyExists`.
-Require `Staged: timed out` from the command below. Restore the guard and rerun.
+In a disposable checkout, apply one change at a time. Run the affected test and require the listed failure.
+Restore each change before the next control.
+
+| Change | Expected failure |
+|---|---|
+| In [root_was_missing](../../../../crates/sync-core/src/folders/local.rs), change `NotFound` to `AlreadyExists` | `Staged: timed out` |
+| In [the focused scan](../../../../crates/sync-core/src/folders/plan.rs), replace `local::missing_parent(incomplete())` with `incomplete()` | `Staged: timed out` |
+| In [Operation::destination](../../../../crates/sync-core/src/profile/operation/removals.rs), append `.map_err(\|e\| io::Error::from(e.kind()))` before `?` on `destination_parent` | `BeforeInstall: timed out` |
+| In `nested_exclusion_preserves`, change `Extras/**` to `Elsewhere/**` | The excluded plan is nonempty |
+| Remove `self.check_scratch(op)?` from [check_install](../../../../crates/sync-core/src/profile/operation/stage.rs) | One entry appears in the moved directory |
 
 ```sh
-cargo test --frozen -p sync-daemon --features fixture --test recovery -- folder_lost_during_resume optional_sibling_hash verified_first_match
+cargo test --frozen -p sync-daemon --features fixture --test recovery -- folder_lost_during_resume optional_sibling_hash verified_first_match nested_exclusion_preserves
+cargo test --frozen -p sync-core --lib nested_install_requires
 ```
 
-Require three passing tests. All use synthetic content on one filesystem. Only the reconnect case moves a directory.
+Restore the checkout and require four recovery tests and one core test to pass. All use synthetic content on one filesystem.
 
 1. In `folder_lost_during_resume`, check both `Staged` and `BeforeInstall`. Recovery starts at `100000` ms.
    Lose the root at `120000`. Return it before `ResumeFailed` releases or after the destination check.
    For the invalid-clock case, restore the clock while the root is still absent.
+   At both boundaries, also move only `Extras` and return it before releasing `ResumeFailed`.
 2. At `149900`, require the original request to remain staged or ambiguous and the target absent.
-   At `150000`, require commit or recovery with the original inode, expected bytes, offsets `0,3` and no uploads.
+   At `150000`, require `Staged` → `Committed` or `Ambiguous` → `Recovered` respectively.
+   Check the original inode, expected bytes, offsets `0,3` and no uploads.
 3. In `verified_first_match`, require an empty plan after restart and an unchanged cursor and inode.
    Changing the remote bytes must bring the conflict back. In `optional_sibling_hash`, require the original download
    to commit after restart while the sibling keeps its inode and bytes, whether its contents match or differ.
+4. In `nested_exclusion_preserves`, require an empty plan while excluded. Removing the exclusion must expose
+   one conflict that survives rescan and restart. Check both edits, local inode, unchanged cursor and zero uploads.
+5. The [private staging test](../../../../crates/sync-core/src/profile/operation/stage/volume.rs) simulates different devices.
+   At `BeforeInstall`, move `Extras` inside or outside the pair and substitute an empty directory.
+   For first downloads and replacements, require both directories empty and the request still claimed after retry.
+   Restore the original parent. Require `Recovered`, the staged inode and bytes, and the old bytes in any replacement backup.
 
 The APFS image replay covers a missing drive at startup. It does not move a drive during installation or test matching across a swap.
 

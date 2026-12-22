@@ -8,9 +8,9 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `f326db558a517260d4d8d49fb978c9319835ba39`
+synced-at: `0a3d8bb65640e26695ebdca95b7f3aadaa56aea0`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50995051126):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/51002552800):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 Both images reported attachment order. The nested volume blocked planning without writes. Planning succeeded after detach.
 The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7916678226) resumed at byte three and kept the staged inode.
@@ -36,12 +36,14 @@ Then check [Drive.cfg](model/Drive.cfg):
 everystate -json Drive.tla
 ```
 
-Require exit 0, `status: ok` and an empty queue. [Linux x86-64 replay](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7940640745): 63 distinct states.
+Require exit 0, `status: ok` and an empty queue. [Linux x86-64 replay](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7942199303): 63 distinct states.
 Exit 13 indicates a liveness violation. Any unexpected exit or property fails verification.
 
-For changes to planning or reconnect scheduling, run [folder loss and planning](features/drive.md#folder-loss-and-planning).
-Check the missing-root error in [Root::inspect](../../../crates/sync-core/src/folders/local.rs)
-and the retry deadline in [DownloadWakeups](../../../crates/sync-daemon/src/service/recovery.rs).
+For planning, staging or reconnect changes, run [folder loss and planning](features/drive.md#folder-loss-and-planning).
+Trace a missing root through [Root::inspect](../../../crates/sync-core/src/folders/local.rs).
+Trace a missing parent through both the [focused scan](../../../crates/sync-core/src/folders/plan.rs)
+and [destination open](../../../crates/sync-core/src/profile/operation/removals.rs).
+Check that [DownloadWakeups](../../../crates/sync-daemon/src/service/recovery.rs) schedules a retry even if the path already returned.
 
 ## Hosted macOS
 
