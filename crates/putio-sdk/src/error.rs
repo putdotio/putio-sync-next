@@ -110,6 +110,20 @@ impl Error {
         }
     }
 
+    fn disconnected(&self) -> bool {
+        use io::ErrorKind as Io;
+        matches!(&self.cause, Some(Cause::Transport(error)) if matches!(
+            error.kind(),
+            Io::TimedOut
+                | Io::ConnectionAborted
+                | Io::ConnectionRefused
+                | Io::ConnectionReset
+                | Io::NotConnected
+                | Io::BrokenPipe
+                | Io::UnexpectedEof
+        ))
+    }
+
     pub(crate) fn contract() -> Self {
         Self::new(ErrorKind::Contract)
     }
@@ -121,11 +135,23 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "put.io request failed: {:?}", self.kind)?;
+        f.write_str(match (self.kind, self.status) {
+            (ErrorKind::Validation, _) => "The put.io request was invalid",
+            (ErrorKind::Auth, _) => "put.io refused the credential",
+            (ErrorKind::Api, Some(500..=599)) => "put.io is unavailable",
+            (ErrorKind::Api, _) => "put.io refused the request",
+            (ErrorKind::Transport, _) if self.disconnected() => "The connection to put.io failed",
+            (ErrorKind::Transport, _) => "The put.io request did not complete",
+            (ErrorKind::Contract | ErrorKind::RepeatedCursor, _) => {
+                "put.io sent an incomplete or unexpected reply"
+            }
+            (ErrorKind::RateLimited, _) => "Rate limited by put.io",
+            (ErrorKind::PageLimit, _) => "The put.io list has too many pages",
+        })?;
         if let Some(status) = self.status {
             write!(f, " (HTTP {status})")?;
         }
-        Ok(())
+        f.write_str(".")
     }
 }
 

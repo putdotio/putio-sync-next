@@ -243,11 +243,19 @@ impl Owner {
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         auth.ready()?;
         let token = self.deferred.take().ok_or_else(signed_out)?;
-        auth.authenticate(token, None).await.map_err(|error| {
-            io::Error::other(format!(
-                "Token validation failed: {error} Restart the daemon to supply a credential."
-            ))
-        })
+        let kept = putio_sdk::AccessToken::new(token.expose().to_owned()).map_err(super::remote)?;
+        let Err(error) = auth.authenticate(token, None).await else {
+            return Ok(());
+        };
+        if super::temporary(&error) {
+            self.deferred = Some(kept);
+            return Err(io::Error::other(format!(
+                "Token not checked yet. {error} Run folders to try again."
+            )));
+        }
+        Err(io::Error::other(format!(
+            "Token validation failed: {error} Restart the daemon to supply a credential."
+        )))
     }
 
     pub(in crate::service) fn account(&self) -> Option<u64> {

@@ -121,7 +121,10 @@ fn losing_creation_reply_keeps_the_claim_without_a_session() -> io::Result<()> {
     let fault = case.root.join("drop-create-reply");
     fs::write(&fault, b"")?;
     let error = case.call(prepare(SECOND, 2)).unwrap_err();
-    assert!(error.to_string().contains("Transport"), "{error}");
+    assert!(
+        error.to_string().contains("connection to put.io failed"),
+        "{error}"
+    );
     drop(owner);
     fs::remove_file(fault)?;
     for _ in 0..2 {
@@ -165,7 +168,10 @@ fn dropped_reply_arms_an_idle_timer_without_an_owner_restart() -> io::Result<()>
     assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
     case.hold("UploadTimer")?;
     let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
-    assert!(error.to_string().contains("Transport"), "{error}");
+    assert!(
+        error.to_string().contains("connection to put.io failed"),
+        "{error}"
+    );
     case.paused("UploadTimer")?;
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     set_clock(&case, 102000)?;
