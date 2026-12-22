@@ -383,11 +383,13 @@ impl Owner {
                 auth.logout()?;
                 Command::Snapshot
             }
-            Command::Snapshot
-            | Command::More { .. }
-            | Command::SetLimit { .. }
-            | Command::Stop
-            | Command::Start => command,
+            Command::More { .. } => {
+                active()?;
+                command
+            }
+            Command::Snapshot | Command::SetLimit { .. } | Command::Stop | Command::Start => {
+                command
+            }
             Command::PrepareLocal { .. }
             | Command::Operation { .. }
             | Command::RescanLocal { .. } => {

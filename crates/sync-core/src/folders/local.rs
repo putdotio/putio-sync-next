@@ -29,7 +29,7 @@ impl Budget {
         let left = |budget: usize, cost| {
             budget.checked_sub(cost).ok_or_else(|| {
                 io::Error::other(
-                    "This folder exceeds 32768 items or 32 MiB of names. Select a smaller folder.",
+                    "Local folders exceed 32768 items or 32 MiB of names. Select fewer or smaller folders.",
                 )
             })
         };

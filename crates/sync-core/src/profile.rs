@@ -102,6 +102,7 @@ struct Checkpoint {
 
 pub struct Planned {
     pub token: String,
+    pub account: u64,
     pub name: String,
     pub items: Vec<folders::PlanItem>,
 }
@@ -302,24 +303,29 @@ impl Profile {
         self.planned = None;
     }
 
-    pub fn keep_plan(
-        &mut self,
-        name: String,
-        items: Vec<folders::PlanItem>,
-    ) -> io::Result<&Planned> {
+    pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
+        self.planned = None;
+        let items = self.plan(catalog, &name)?;
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
+            account: catalog.account(),
             name,
             items,
         }))
     }
 
+    fn unchanged(&self, observed: &str) -> bool {
+        self.config().is_ok_and(|text| text == observed)
+    }
+
     pub fn planned(&self, token: &str) -> Option<&Planned> {
-        self.planned.as_ref().filter(|plan| plan.token == token)
+        let plan = self.planned.as_ref().filter(|plan| plan.token == token)?;
+        self.unchanged(&self.active).then_some(plan)
     }
 
     pub fn proposal(&self, token: &str) -> Option<&Proposal> {
-        self.proposals.iter().find(|p| p.token == token)
+        let proposal = self.proposals.iter().find(|p| p.token == token)?;
+        self.unchanged(&proposal.observed).then_some(proposal)
     }
 
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {

@@ -587,6 +587,33 @@ fn only_edited_pairs_are_reviewed_again() -> io::Result<()> {
 }
 
 #[test]
+fn pairs_share_the_local_limit_and_old_previews_make_room() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let catalog = catalog(7)?;
+    let mut p = disk.open()?;
+    for i in 0..16_000 {
+        fs::write(disk.films.join(format!("a{i}")), [])?;
+        fs::write(disk.music.join(format!("a{i}")), [])?;
+    }
+    let mut preview = || {
+        let proposal = p.preview(&catalog, 1, disk.config())?;
+        Ok::<_, io::Error>(proposal.token.clone())
+    };
+    let tokens = [preview()?, preview()?, preview()?];
+    for i in 0..400 {
+        fs::write(disk.films.join(format!("b{i}")), [])?;
+        fs::write(disk.music.join(format!("b{i}")), [])?;
+    }
+    let refused = preview().unwrap_err().to_string();
+    assert!(refused.contains("Local folders exceed 32768 items"));
+    assert_eq!(
+        tokens.map(|token| p.proposal(&token).is_some()),
+        [false, true, true]
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unsafe_path_is_named_without_terminal_control_sequences() -> io::Result<()> {
     let disk = Disk::new()?;
     let remote = catalog(7)?;

@@ -214,6 +214,7 @@ fn watch(profile: &Path) -> io::Result<()> {
                             let text = render(snapshot.clone());
                             if let Some(folders) = snapshot.folders.as_mut() {
                                 folders.preview = None;
+                                folders.plan = None;
                                 folders.choices.clear();
                                 folders.next = None;
                                 proposal = Some((snapshot, text));
@@ -233,7 +234,7 @@ fn watch(profile: &Path) -> io::Result<()> {
 fn folder_command(args: &[String]) -> io::Result<Command> {
     let usage = || {
         io::Error::other(
-            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
+            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
         )
     };
     let [cmd, rest @ ..] = args else {

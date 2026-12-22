@@ -316,6 +316,10 @@ fn check_overlap(
 }
 
 impl Preview {
+    pub fn account(&self) -> u64 {
+        self.catalog.account
+    }
+
     pub fn paused(&self, name: &str) -> bool {
         self.bindings
             .0
@@ -419,6 +423,7 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
+        let mut budget = local::Budget::default();
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
@@ -435,7 +440,6 @@ impl Preview {
                     },
                 });
             };
-            let mut budget = local::Budget::default();
             local::walk(
                 dir,
                 Path::new(""),

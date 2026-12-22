@@ -145,3 +145,59 @@ fn a_large_folder_plans_in_full_until_the_scan_limit() -> io::Result<()> {
     assert_eq!(daemon.call(more()).unwrap_err().to_string(), EXPIRED);
     Ok(())
 }
+
+#[test]
+fn a_list_expires_when_settings_change_or_the_next_scan_fails() -> io::Result<()> {
+    let mut library = Library::new(223);
+    let films = library.folder(0, "Films");
+    library.grow(films, 0, 1_500);
+    let lab = Lab::new(DAEMON, library)?;
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let config = lab.profile().join("config.toml");
+    let saved = fs::read_to_string(&config)?;
+    let plan = || Command::Plan {
+        account: ACCOUNT,
+        name: "films".into(),
+    };
+    let preview = || -> io::Result<Command> {
+        Ok(Command::Preview {
+            account: ACCOUNT,
+            revision: daemon.call(Command::Snapshot)?.revision,
+            config: saved.replace("mode = 'download'", "mode = 'two-way'"),
+        })
+    };
+    let more = |command| -> io::Result<Command> {
+        let folders = daemon.call(command)?.folders.unwrap();
+        let plan = folders.plan.map(|plan| (plan.token, plan.next));
+        let preview = folders.preview.map(|list| (list.token, list.next));
+        let (token, after) = plan.or(preview).unwrap();
+        Ok(Command::More {
+            token,
+            after: after.unwrap(),
+        })
+    };
+    let expired = |command| {
+        let error = daemon.call(command).unwrap_err();
+        assert_eq!(error.to_string(), EXPIRED);
+    };
+
+    for list in [plan(), preview()?] {
+        let next = more(list)?;
+        fs::write(&config, format!("{saved}exclude = ['*.mkv']\n"))?;
+        expired(next);
+        fs::write(&config, &saved)?;
+    }
+
+    let next = more(plan())?;
+    let away = local.with_extension("away");
+    fs::rename(&local, &away)?;
+    assert!(daemon.call(plan()).is_err());
+    fs::rename(&away, &local)?;
+    expired(next);
+
+    assert!(daemon.call(more(plan())?).is_ok());
+    assert!(daemon.call(more(preview()?)?).is_ok());
+    Ok(())
+}

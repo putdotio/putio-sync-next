@@ -553,8 +553,7 @@ fn handle(
             #[cfg(feature = "fixture")]
             let catalog = replica.as_ref().map_or(catalog, |source| &source.catalog);
             folders::check_account(catalog, account)?;
-            let items = profile.plan(catalog, &name)?;
-            plan = Some(folders::plan(profile.keep_plan(name, items)?, 0));
+            plan = Some(folders::plan(profile.plan_pages(catalog, name)?, 0));
             None
         }
         Command::Browse {
@@ -580,8 +579,11 @@ fn handle(
         }
         Command::More { token, after } => {
             if let Some(planned) = profile.planned(&token) {
+                folders::check_account(require()?, planned.account)?;
                 plan = Some(folders::plan(planned, after));
-            } else if let (Some(proposal), Some(catalog)) = (profile.proposal(&token), catalog) {
+            } else if let Some(proposal) = profile.proposal(&token) {
+                let catalog = require()?;
+                folders::check_account(catalog, proposal.preview.account())?;
                 preview = Some(folders::preview(catalog, proposal, after));
             } else {
                 return Err(io::Error::other(
