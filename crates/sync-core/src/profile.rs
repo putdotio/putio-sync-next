@@ -15,6 +15,7 @@ pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Sou
 
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
+const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
@@ -39,6 +40,41 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
         .open(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
+}
+
+fn missing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "config.toml is missing from this profile. Restore the file.",
+    )
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn start_new(root: &Path, lock: &File) -> io::Result<()> {
+    let staged = root.join("config.new");
+    if exists(&staged)? {
+        fs::remove_file(&staged)?;
+    }
+    let config = root.join("config.toml");
+    if exists(&config)? {
+        return Ok(());
+    }
+    if lock.metadata()?.len() != 0
+        || exists(&root.join("runtime.sqlite"))?
+        || exists(&root.join("config.pending"))?
+    {
+        return Err(missing());
+    }
+    write_new(&staged, DEFAULT_CONFIG)?;
+    renameat_with(CWD, &staged, CWD, &config, RenameFlags::NOREPLACE)?;
+    File::open(root)?.sync_all()
 }
 
 fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
@@ -122,6 +158,7 @@ impl Profile {
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                start_new(root, &lock)?;
                 (0, String::new(), Bindings::default(), None)
             }
             Err(error) => return Err(error),
@@ -176,7 +213,10 @@ impl Profile {
     }
 
     fn config(&self) -> io::Result<String> {
-        read(&self.root.join("config.toml"), MAX_CONFIG)
+        read(&self.root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => missing(),
+            _ => error,
+        })
     }
 
     pub fn current(&self) -> io::Result<(u64, u32)> {
@@ -520,6 +560,44 @@ impl Profile {
 mod tests {
     use super::SavePhase::{Checked, Exchanged, Staged};
     use super::*;
+
+    #[test]
+    fn only_an_empty_profile_receives_default_settings() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        fs::write(dir.path().join("config.new"), "interrupted")?;
+        assert_eq!(Profile::open(dir.path())?.current()?, (1, 1_048_576));
+        assert_eq!(fs::read_to_string(&config)?, DEFAULT_CONFIG);
+        assert!(!dir.path().join("config.new").exists());
+
+        fs::remove_file(&config)?;
+        let mut profile = Profile::open(dir.path())?;
+        assert_eq!(profile.current()?, (1, 1_048_576));
+        assert_eq!(
+            profile.refresh().unwrap_err().to_string(),
+            missing().to_string()
+        );
+        assert!(!config.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn any_saved_state_prevents_default_settings() -> io::Result<()> {
+        for name in ["owner.lock", "runtime.sqlite", "config.pending"] {
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join(name), "saved")?;
+            let error = Profile::open(dir.path()).err().expect("missing settings");
+            assert_eq!(error.to_string(), missing().to_string(), "{name}");
+            assert!(!dir.path().join("config.toml").exists(), "{name}");
+        }
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("elsewhere", &config)?;
+        assert!(Profile::open(dir.path()).is_err());
+        assert_eq!(fs::read_link(&config)?, Path::new("elsewhere"));
+        assert!(!dir.path().join("elsewhere").exists());
+        Ok(())
+    }
 
     #[test]
     fn editor_and_process_exit_at_each_save_boundary() -> io::Result<()> {
