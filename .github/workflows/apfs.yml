@@ -10,7 +10,6 @@ on:
   pull_request:
     paths: &inputs
       - .github/workflows/apfs.yml
-      - .agents/skills/verify-drive-replacement/**
       - .cargo/config.toml
       - Cargo.toml
       - Cargo.lock
@@ -18,18 +17,29 @@ on:
       - crates/sync-core/Cargo.toml
       - crates/sync-core/src/lib.rs
       - crates/sync-core/src/filenames.rs
+      - crates/sync-core/src/limit.rs
       - crates/sync-core/src/folders/**
       - crates/sync-core/src/planner.rs
       - crates/sync-core/src/profile.rs
       - crates/sync-core/src/profile/**
+      - crates/sync-core/tests/folders.rs
+      - crates/sync-core/tests/planner.rs
+      - crates/putio-sdk/Cargo.toml
+      - crates/putio-sdk/src/**
       - crates/sync-client/**
+      - '!crates/sync-client/src/pipe.rs'
+      - '!crates/sync-client/src/pipe/**'
       - crates/putio-sync/**
+      - '!crates/putio-sync/examples/**'
       - crates/sync-daemon/tests/recovery.rs
       - crates/sync-daemon/tests/recovery/**
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/**
+      - '!crates/sync-daemon/src/service/auth/media/tests.rs'
+      - '!crates/sync-daemon/src/service/auth/media/tests/**'
       - crates/sync-daemon/tests/apfs.rs
       - crates/sync-daemon/tests/apfs/**
+      - crates/sync-testkit/Cargo.toml
       - crates/sync-testkit/src/api.rs
       - crates/sync-testkit/src/lib.rs
   push:
@@ -47,8 +57,6 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       APFS_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
     steps:
-      - name: Require a full commit SHA
-        run: '[[ "$APFS_REVISION" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: source
         with:
@@ -60,7 +68,6 @@ jobs:
         run: |
           test "$CHECKED_OUT" = "$APFS_REVISION"
           echo "APFS revision=$CHECKED_OUT"
-          echo "gh workflow run apfs.yml -R $GITHUB_REPOSITORY --ref main -f revision=$CHECKED_OUT"
       - name: Install pinned Rust and fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
