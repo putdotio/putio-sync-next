@@ -398,7 +398,7 @@ fn disconnected_client_does_not_repeat_a_pending_range() -> io::Result<()> {
 
 #[test]
 fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Result<()> {
-    for cancel in [false, true] {
+    for (cancel, partial_body) in [(false, false), (true, false), (false, true), (true, true)] {
         let case = Case::new()?;
         let (owner, id, inode) = partial_download(&case)?;
         let stage = case.root.join(format!("{id}.stage"));
@@ -410,6 +410,14 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
         fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
         assert!(!case.call(Command::Start)?.stopped);
         let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
+        if partial_body {
+            held.write_all(b"HTTP/1.1 206 Fixture\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\x00")?;
+            let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+            partial.set_read_timeout(Some(Duration::from_secs(1)))?;
+            partial.write_all(b"[6,")?;
+            partial.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(partial.read(&mut [0])?, 0);
+        }
         let inspect = send(&case, op(&id, Step::Inspect))?;
         let command = if cancel {
             op(&id, Step::Cancel)
