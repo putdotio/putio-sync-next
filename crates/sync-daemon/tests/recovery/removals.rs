@@ -1297,6 +1297,16 @@ fn release_stream(release: Release) -> io::Result<()> {
         let path = case.local.join(MOVIE);
         wait(|| path.try_exists())?;
         assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+        if matches!(release, Release::Rollback(Some("RolledBack"))) {
+            let saved = case.call(op(SECOND, Step::Inspect))?;
+            let replay = case.call(op(SECOND, Step::Rollback))?;
+            assert_eq!(replay.cursor, saved.cursor);
+            assert_eq!(replay.operation, saved.operation);
+            assert_eq!(
+                fs::read(case.root.join(format!("{SECOND}.stage")))?,
+                b"next"
+            );
+        }
         assert_eq!(fs::read(&path)?, bytes);
         assert_eq!(path.metadata()?.ino(), inode);
         assert!(!case.local.join("other").try_exists()?);
