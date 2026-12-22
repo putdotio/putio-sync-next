@@ -218,15 +218,17 @@ impl DownloadWakeups {
         profile: &Profile,
         account: u64,
         request: &str,
-        now: SystemTime,
-    ) -> bool {
+        root: &Path,
+    ) -> io::Result<bool> {
         let Err(error) = profile.check_download_destination(account, request) else {
-            return false;
+            return Ok(false);
         };
         eprintln!("Cannot reopen download destination: {}", error.kind());
-        self.reconnect
-            .insert(request.to_owned(), now + Duration::from_secs(30));
-        true
+        let next = sync_testkit::clock(root)?
+            .checked_add(Duration::from_secs(30))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.reconnect.insert(request.to_owned(), next);
+        Ok(true)
     }
 
     pub(super) fn next(
@@ -270,7 +272,7 @@ impl DownloadWakeups {
                     continue;
                 }
                 self.reconnect.remove(&request);
-                if self.defer_if_unavailable(profile, account, &request, now) {
+                if self.defer_if_unavailable(profile, account, &request, root)? {
                     continue;
                 }
                 match resume_stream(profile, root, account, &request, &control) {
@@ -282,7 +284,7 @@ impl DownloadWakeups {
                     Ok(ControlFlow::Continue(())) => {}
                     Err(error) => {
                         eprintln!("Cannot resume fixture download: {}", error.kind());
-                        self.defer_if_unavailable(profile, account, &request, now);
+                        self.defer_if_unavailable(profile, account, &request, root)?;
                     }
                 }
             }

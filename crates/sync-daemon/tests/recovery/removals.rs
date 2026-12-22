@@ -1931,6 +1931,7 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
         fs::rename(&case.local, &away)?;
+        advance("120000")?;
         case.release()?;
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
@@ -1941,11 +1942,11 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         assert_eq!(fs::read(&stage)?, bytes);
         fs::rename(away, &case.local)?;
         let file = case.local.join(MOVIE);
-        advance("129900")?;
+        advance("149900")?;
         case.call(Command::Snapshot)?;
         assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         assert!(!file.try_exists()?);
-        advance("130000")?;
+        advance("150000")?;
         wait(|| file.try_exists()).map_err(|e| io::Error::other(format!("{phase}: {e}")))?;
         assert_eq!(case.status(op(&request, Step::Inspect))?, finished);
         assert_eq!(file.metadata()?.ino(), inode);
