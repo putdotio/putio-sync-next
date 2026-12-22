@@ -202,6 +202,42 @@ fn only_snapshot_crosses_the_fixture_endpoint() -> io::Result<()> {
 }
 
 #[test]
+fn missing_ack_keeps_the_saved_edit_and_the_same_owner() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    std::fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    std::fs::write(root.join("shared-state.fixture"), "sync-shared-state-v1")?;
+    let launch = || Owner::spawn(daemon("--fixture-shared").current_dir(root));
+    let owner = launch()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let saved = runtime.block_on(pipe::disconnect_before_ack(
+        u128::from(owner.ready()?),
+        Request::SetLimit {
+            revision: 1,
+            kib: 250,
+        },
+    ))?;
+    assert_eq!((saved.revision, saved.download_limit_kib), (2, 250));
+    assert_eq!(owner.call(Request::Snapshot)?, saved);
+    assert_eq!(
+        owner
+            .call(Request::SetLimit {
+                revision: 1,
+                kib: 333
+            })
+            .unwrap_err()
+            .to_string(),
+        sync_core::limit::STALE
+    );
+    drop(owner);
+    assert!(!root.join("limit-3.toml").try_exists()?);
+    assert_eq!(launch()?.call(Request::Snapshot)?, saved);
+    scratch.close()
+}
+
+#[test]
 fn independent_connections_share_the_acknowledged_limit_after_kill() -> io::Result<()> {
     use std::fs;
     let scratch = tempfile::tempdir()?;

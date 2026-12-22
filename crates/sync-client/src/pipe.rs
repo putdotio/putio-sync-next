@@ -4,7 +4,7 @@ use crate::{Command, Reply, Snapshot, wire};
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 use tokio::time::timeout;
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
@@ -52,16 +52,23 @@ impl Listener {
     }
 
     pub async fn serve_once(mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+        self.connect().await?;
         self.exchange(dispatch).await
     }
 
     pub async fn serve_next(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
-        self.exchange(dispatch).await?;
+        self.connect().await?;
+        if let Err(error) = self.exchange(dispatch).await {
+            eprintln!("Fixture connection closed: {}", error.kind());
+        }
         self.pipe.disconnect()
     }
 
+    async fn connect(&self) -> io::Result<()> {
+        timeout(Duration::from_secs(10), self.pipe.connect()).await?
+    }
+
     async fn exchange(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
-        timeout(Duration::from_secs(10), self.pipe.connect()).await??;
         let bytes = timeout(Duration::from_secs(1), read(&mut self.pipe)).await??;
         identity::client(&self.pipe, &self.user)?;
         let result = dispatch(wire::receive(bytes.as_slice())?);
@@ -77,6 +84,17 @@ impl Listener {
 }
 
 pub async fn call(id: u128, command: Command) -> io::Result<Snapshot> {
+    let (mut pipe, reply) = request(id, command).await?;
+    timeout(Duration::from_secs(3), pipe.write_u8(b'\n')).await??;
+    reply.map_err(io::Error::other)
+}
+
+pub async fn disconnect_before_ack(id: u128, command: Command) -> io::Result<Snapshot> {
+    let (_, reply) = request(id, command).await?;
+    reply.map_err(io::Error::other)
+}
+
+async fn request(id: u128, command: Command) -> io::Result<(NamedPipeClient, Reply)> {
     let mut options = ClientOptions::new();
     options.security_qos_flags(SECURITY_IDENTIFICATION);
     let address = name(id);
@@ -95,13 +113,41 @@ pub async fn call(id: u128, command: Command) -> io::Result<Snapshot> {
     timeout(Duration::from_secs(3), send(&mut pipe, command)).await??;
     let bytes = timeout(Duration::from_secs(60), read(&mut pipe)).await??;
     let reply = wire::receive::<Reply>(bytes.as_slice())?;
-    timeout(Duration::from_secs(3), pipe.write_u8(b'\n')).await??;
-    reply.map_err(io::Error::other)
+    Ok((pipe, reply))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_request_expires_without_stopping_the_listener() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let id = (u128::from(std::process::id()) << 64) + 3;
+                let mut listener = Listener::bind(id)?;
+                let mut partial = ClientOptions::new()
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(name(id))?;
+                partial.write_all(b"[6,").await?;
+                listener
+                    .serve_next(|_| panic!("partial request dispatched"))
+                    .await?;
+                drop(partial);
+                let server = tokio::spawn(listener.serve_once(|command| {
+                    assert!(matches!(command, Command::Snapshot));
+                    Err("still serving".into())
+                }));
+                assert_eq!(
+                    call(id, Command::Snapshot).await.unwrap_err().to_string(),
+                    "still serving"
+                );
+                server.await??;
+                Ok(())
+            })
+    }
 
     #[test]
     fn busy_pipe_waits_for_the_next_connection_before_sending() -> io::Result<()> {
