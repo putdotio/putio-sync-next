@@ -270,6 +270,7 @@ mod tests {
         fs::remove_file(dir.path().join("conflict"))?;
         let expected = [NAME, ".putio-sync-root"];
         assert!(check_library(dir.path(), &expected, None).is_err());
+        assert!(check_library(dir.path(), &[NAME], Some(expected[1])).is_err());
         let marker = dir.path().join(expected[1]);
         fs::create_dir(&marker)?;
         assert!(check_library(dir.path(), &expected, None).is_err());
@@ -280,6 +281,7 @@ mod tests {
         fs::remove_file(extra)?;
         fs::remove_dir(&marker)?;
         fs::write(marker, b"marker")?;
+        assert!(check_library(dir.path(), &[NAME], Some(expected[1])).is_err());
         check_library(dir.path(), &expected, None)?;
         Ok(())
     }

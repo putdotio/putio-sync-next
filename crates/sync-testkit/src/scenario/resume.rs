@@ -161,6 +161,15 @@ impl Job {
     }
 
     fn verify(self) -> io::Result<Value> {
+        let library = self
+            .target
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing library."))?;
+        if self.go.is_some() {
+            compare::check_library(library, &[NAME], Some(".putio-sync-tmp"))?;
+        } else {
+            compare::check_library(library, &[NAME, ".putio-sync-root"], None)?;
+        }
         require(
             fs::read(&self.target)? == self.seed.to_be_bytes(),
             "Wrong recovered bytes.",

@@ -123,7 +123,8 @@ CLI startup. For Rust, `target_visible_us` runs from daemon launch until
 the harness sees the destination, including the 10 ms polling interval.
 `status_us` then covers the CLI call and receipt check. Together these
 equal `restart_us` for each sample. `teardown_us` covers termination
-and reaping after that check. Go runs to exit without a status CLI.
+and reaping after that check, including the requested 100 µs poll delay.
+Go runs to exit without a status CLI.
 
 `user_cpu_us`, `system_cpu_us` and
 `peak_rss_bytes` come from `wait4` for the restarted Go process or Rust
