@@ -64,21 +64,16 @@ fn read_range(
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let wait = if used == 0 {
-            remaining.min(Duration::from_millis(25))
-        } else {
-            remaining
-        };
+        let wait = remaining.min(Duration::from_millis(25));
         match read(&mut bytes[used..], wait) {
             Ok(0) => break,
             Ok(n) => used += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
-                if used == 0
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
             {
                 if interrupted() {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -498,7 +493,7 @@ mod tests {
             || clock.get(),
             |buf, wait| {
                 waits.push(wait.as_millis());
-                let elapsed = [10, 20, 1000, 970][waits.len() - 1];
+                let elapsed = [10, 20, 1950, 20][waits.len() - 1];
                 clock.set(clock.get() + Duration::from_millis(elapsed));
                 if waits.len() == 1 {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -509,7 +504,7 @@ mod tests {
             || panic!("signal mistaken for a control"),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(waits, [25, 25, 1970, 970]);
+        assert_eq!(waits, [25, 25, 25, 20]);
     }
 
     #[test]
