@@ -608,28 +608,32 @@ fn transfer_limit(root: &Path) -> io::Result<()> {
 fn resolve_transfer(root: &Path) -> io::Result<()> {
     use crate::service::auth::tests::{ReceiptCase, receipt_server};
     use sync_client::Command;
-    receipt_server(ReceiptCase::Transfer, |transport| {
-        let runtime = owner_runtime()?;
-        let mut profile = Profile::open(root)?;
+    let runtime = owner_runtime()?;
+    let plan = |transport, profile: &mut Profile| {
         let mut service = crate::service::auth::Owner::new(authenticated(transport));
         runtime.block_on(service.dispatch(
-            &mut profile,
+            profile,
             root,
             Command::Plan {
                 account: 7,
                 name: "files".into(),
             },
         ))?;
-        let mut replay = |profile: &mut Profile| -> io::Result<()> {
+        let runtime = &runtime;
+        Ok::<_, io::Error>(move |profile: &mut Profile| -> io::Result<()> {
             let command = service.prepare_with(
                 profile,
                 prepare_upload(),
-                &runtime,
+                runtime,
                 |_, _, _, _| -> io::Result<Location> { panic!("duplicate creation") },
             )?;
             assert!(matches!(command, Command::Snapshot));
             Ok(())
-        };
+        })
+    };
+    receipt_server(ReceiptCase::Transfer, |transport| {
+        let mut profile = Profile::open(root)?;
+        let mut replay = plan(transport, &mut profile)?;
         let before = profile.runtime()?;
         assert!(replay(&mut profile).is_err(), "wrong transfer ID accepted");
         for step in 0..7 {
@@ -664,6 +668,15 @@ fn resolve_transfer(root: &Path) -> io::Result<()> {
                 .map_err(storage)
         })?;
         assert!(matches!(location.load(), Err(Failure::Missing)));
+        profile.stop(true)?;
+        let stopped = profile.runtime()?;
+        drop(profile);
+        let mut profile = Profile::open(root)?;
+        let error = replay(&mut profile).unwrap_err();
+        assert!(error.to_string().contains("Sync stopped"), "{error}");
+        assert_eq!(profile.runtime()?, stopped);
+        assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 2);
+        profile.stop(false)?;
         replay(&mut profile)?;
         assert_eq!(profile.operation(7, REQUEST)?.mapping.id, 42);
         assert!(
@@ -674,6 +687,19 @@ fn resolve_transfer(root: &Path) -> io::Result<()> {
         let saved = profile.runtime()?;
         replay(&mut profile)?;
         assert_eq!(profile.runtime()?, saved);
+        Ok(())
+    })?;
+    receipt_server(ReceiptCase::RecoveredTransfer, |transport| {
+        let mut profile = Profile::open(root)?;
+        let saved = profile.runtime()?;
+        let recovered = profile.operation(7, REQUEST)?;
+        assert_eq!(recovered.mapping.id, 42);
+        assert!(matches!(recovered.outcome, Outcome::Recovered(_)));
+        let mut replay = plan(transport, &mut profile)?;
+        replay(&mut profile)?;
+        assert_eq!(profile.runtime()?, saved);
+        assert_eq!(profile.operation(7, REQUEST)?, recovered);
+        assert!(profile.upload_wakeups(7)?.is_empty());
         Ok(())
     })
 }
