@@ -298,6 +298,39 @@ fn paused_download(case: &Case, phase: &str) -> io::Result<(Owner, String, u64)>
 }
 
 #[test]
+fn disconnected_client_does_not_repeat_a_pending_range() -> io::Result<()> {
+    let case = Case::new()?;
+    let (owner, id, inode) = partial_download(&case)?;
+    assert!(case.call(Command::Stop)?.stopped);
+    let server = TcpListener::bind(("127.0.0.1", 0))?;
+    server.set_nonblocking(true)?;
+    fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
+    assert!(!case.call(Command::Start)?.stopped);
+    let mut held = receive(&server, sync_testkit::api::RANGE, &[])?;
+    fs::write(case.root.join("endpoint"), &case._fixture.address)?;
+    let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
+    partial.set_read_timeout(Some(Duration::from_secs(1)))?;
+    partial.write_all(b"[6,")?;
+    partial.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(partial.read(&mut [0])?, 0);
+    let bytes = 42u64.to_be_bytes();
+    let mut response = b"HTTP/1.1 206 Fixture\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(&bytes[3..]);
+    held.write_all(&response)?;
+    drop(held);
+    let target = case.local.join(MOVIE);
+    wait(|| target.try_exists())?;
+    assert_eq!(case.status(op(&id, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(target)?, bytes);
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.range_starts, [0]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Result<()> {
     for cancel in [false, true] {
         let case = Case::new()?;

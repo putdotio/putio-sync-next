@@ -234,14 +234,21 @@ struct Inbox {
 impl Inbox {
     #[cfg(feature = "fixture")]
     fn download_control(&self, listener: &UnixListener) -> io::Result<bool> {
-        while self.deferred.borrow().len() < 16 {
+        let queued = self.deferred.borrow().len();
+        for _ in queued..16 {
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error),
             };
             stream.set_nonblocking(false)?;
-            let (command, response) = request(stream)?;
+            let (command, response) = match request(stream) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("Cannot read download control: {}", error.kind());
+                    continue;
+                }
+            };
             let control = matches!(
                 command,
                 Command::Stop
