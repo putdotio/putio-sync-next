@@ -224,9 +224,12 @@ impl DownloadWakeups {
             return Ok(false);
         };
         eprintln!("Cannot reopen download destination: {}", error.kind());
-        let next = sync_testkit::clock(root)?
-            .checked_add(Duration::from_secs(30))
-            .ok_or(io::ErrorKind::InvalidData)?;
+        let next = sync_testkit::clock(root)
+            .and_then(|now| {
+                now.checked_add(Duration::from_secs(30))
+                    .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            })
+            .inspect_err(|_| self.schedule = Schedule::Resume)?;
         self.reconnect.insert(request.to_owned(), next);
         Ok(true)
     }

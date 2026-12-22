@@ -1897,9 +1897,15 @@ fn changed_film_length_does_not_block_music_recovery() -> io::Result<()> {
 
 #[test]
 fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> {
-    for (phase, expected, finished) in [
-        ("Staged", Outcome::Staged, Outcome::Committed),
-        ("BeforeInstall", Outcome::Ambiguous, Outcome::Recovered),
+    for (phase, expected, finished, clock_fault) in [
+        ("Staged", Outcome::Staged, Outcome::Committed, false),
+        (
+            "BeforeInstall",
+            Outcome::Ambiguous,
+            Outcome::Recovered,
+            false,
+        ),
+        ("Staged", Outcome::Staged, Outcome::Committed, true),
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
@@ -1931,7 +1937,7 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
         fs::rename(&case.local, &away)?;
-        advance("120000")?;
+        advance(if clock_fault { "invalid" } else { "120000" })?;
         case.release()?;
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
@@ -1940,6 +1946,11 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         );
         assert!(!away.join(MOVIE).try_exists()?);
         assert_eq!(fs::read(&stage)?, bytes);
+        if clock_fault {
+            advance("120000")?;
+            case.call(Command::Snapshot)?;
+            assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
+        }
         fs::rename(away, &case.local)?;
         let file = case.local.join(MOVIE);
         advance("149900")?;
