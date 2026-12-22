@@ -329,7 +329,7 @@ fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
         Some(|profile| Location::mock(profile, 7, REQUEST, 9)),
     )?;
     let mut profile = Profile::open(&scratch.path().join("profile"))?;
-    let transport = Https::new()?;
+    let transport = Https::new(reqwest::Client::builder())?;
     transport.set_time(102);
     let mut auth = authenticated(transport);
     let runtime = tokio::runtime::Builder::new_current_thread()

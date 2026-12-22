@@ -79,7 +79,7 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-daemon --bin sync-daemon service::auth::tests::terminal
+          cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal
           cargo test --frozen -p sync-daemon --features fixture --test recovery
           cargo test --frozen -p sync-core --lib --test folders --test planner
       - name: Exercise disposable APFS images and negative controls

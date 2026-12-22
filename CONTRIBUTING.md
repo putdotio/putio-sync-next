@@ -63,6 +63,18 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Use `logout` before switching accounts. It ends local access and clears the saved credential for this profile.
   If removal fails, unlock the vault and repeat `logout`. Remote revocation is separate.
 
+## Run the shipped daemon offline
+
+Run `cargo test --frozen -p sync-lab` on Linux or macOS. The [lab daemon](crates/sync-lab/src/bin/lab-daemon.rs)
+runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab/src/host.rs):
+
+- Every hostname resolves to loopback, and only the lab certificate is trusted.
+- Credentials go to a file in the run's temporary directory.
+
+[`Cloud`](crates/sync-lab/src/cloud.rs) is a stateful put.io stand-in built from the SDK contracts.
+A passing run cannot show that live put.io matches it. Ignored tests name the issue that blocks them.
+To check a new assertion, break the code it covers and confirm that it fails.
+
 ## Replay an interrupted filename change
 
 Use a clean checkout on Windows (NTFS), Linux or macOS. Remove `PUTIO_*`,

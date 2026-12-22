@@ -10,6 +10,7 @@ on:
   pull_request:
     paths: &inputs
       - .github/workflows/native-vault.yml
+      - crates/sync-daemon/src/lib.rs
       - crates/sync-daemon/src/service/auth/**
       - '!crates/sync-daemon/src/service/auth/tests/terminal.rs'
       - crates/sync-core/src/profile/operation/upload.rs
@@ -70,14 +71,14 @@ jobs:
           SYNC_BUILD_NATIVE_VAULT: ${{ runner.environment }}
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-daemon --bin sync-daemon --no-run \
+          cargo test --frozen -p sync-daemon --lib --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/vault-build.jsonl"
       - name: Verify isolated restore, loopback validation and logout
         env:
           SYNC_NATIVE_VAULT: isolated
         shell: bash
         run: |
-          test_bin=$(jq -ser '[.[] | select(.executable and .profile.test and .target.name == "sync-daemon") | .executable] | if length == 1 then .[0] else error("Expected a single daemon test binary") end' "$RUNNER_TEMP/vault-build.jsonl")
+          test_bin=$(jq -ser '[.[] | select(.executable and .profile.test and .target.name == "sync_daemon") | .executable] | if length == 1 then .[0] else error("Expected a single daemon test binary") end' "$RUNNER_TEMP/vault-build.jsonl")
           if [[ "$RUNNER_OS" == macOS ]]; then
             "$test_bin" service::auth::vault::macos:: | tee "$RUNNER_TEMP/vault-status.log"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/vault-status.log"

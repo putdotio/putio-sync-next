@@ -20,12 +20,12 @@ mod local {
     pub fn build(dir: &Path, control: bool) -> io::Result<Command> {
         let mut command = if control {
             cargo(&[
-                "rustc",
+                "build",
                 "--frozen",
                 "-p",
                 "sync-daemon",
                 "--features",
-                "fixture",
+                "drop-persistence",
             ])
         } else {
             cargo(&[
@@ -46,9 +46,6 @@ mod local {
             .arg(dir)
             .env("CARGO_BUILD_BUILD_DIR", "target")
             .env("TMPDIR", dir);
-        if control {
-            command.args(["--", "--cfg", "drop_persistence"]);
-        }
         Ok(command)
     }
 

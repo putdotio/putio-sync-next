@@ -1,0 +1,120 @@
+//! Replaces the network route and credential store of the shipped daemon.
+
+use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi, CredentialPersistence};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{Certificate, Client, ClientBuilder};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::{env, fs, io};
+
+pub const ROUTE: &str = "SYNC_LAB_ROUTE";
+pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
+pub const SECRETS: &str = "SYNC_LAB_SECRETS";
+
+fn setting(name: &str) -> io::Result<std::ffi::OsString> {
+    env::var_os(name).ok_or_else(|| io::Error::other(format!("Set {name}.")))
+}
+
+/// Read the lab settings, replace the credential store and return the network route.
+pub fn install() -> io::Result<ClientBuilder> {
+    let route: SocketAddr = setting(ROUTE)?
+        .to_string_lossy()
+        .parse()
+        .map_err(io::Error::other)?;
+    if !route.ip().is_loopback() {
+        return Err(io::Error::other("Route the lab to loopback."));
+    }
+    let certificate =
+        Certificate::from_der(&fs::read(setting(CERTIFICATE)?)?).map_err(io::Error::other)?;
+    keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
+    Ok(Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificate)
+        .dns_resolver(Arc::new(Everywhere(route))))
+}
+
+/// Sends every hostname to the lab, so no request can leave the machine.
+struct Everywhere(SocketAddr);
+
+impl Resolve for Everywhere {
+    fn resolve(&self, _: Name) -> Resolving {
+        let addrs: Addrs = Box::new(std::iter::once(self.0));
+        Box::pin(std::future::ready(Ok(addrs)))
+    }
+}
+
+struct Store(PathBuf);
+
+impl CredentialBuilderApi for Store {
+    fn build(
+        &self,
+        _: Option<&str>,
+        service: &str,
+        user: &str,
+    ) -> keyring::Result<Box<Credential>> {
+        Ok(Box::new(Secret {
+            store: self.0.clone(),
+            key: format!("{service}\n{user}"),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn persistence(&self) -> CredentialPersistence {
+        CredentialPersistence::UntilDelete
+    }
+}
+
+struct Secret {
+    store: PathBuf,
+    key: String,
+}
+
+fn failure(error: impl std::error::Error + Send + Sync + 'static) -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(error))
+}
+
+fn read(store: &Path) -> keyring::Result<BTreeMap<String, Vec<u8>>> {
+    match fs::read(store) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(failure),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+impl Secret {
+    fn write(&self, secrets: &BTreeMap<String, Vec<u8>>) -> keyring::Result<()> {
+        let staged = self.store.with_extension("new");
+        fs::write(&staged, serde_json::to_vec(secrets).map_err(failure)?).map_err(failure)?;
+        fs::rename(staged, &self.store).map_err(failure)
+    }
+}
+
+impl CredentialApi for Secret {
+    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+        let mut secrets = read(&self.store)?;
+        secrets.insert(self.key.clone(), secret.to_vec());
+        self.write(&secrets)
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        read(&self.store)?
+            .remove(&self.key)
+            .ok_or(keyring::Error::NoEntry)
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        let mut secrets = read(&self.store)?;
+        secrets.remove(&self.key).ok_or(keyring::Error::NoEntry)?;
+        self.write(&secrets)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}

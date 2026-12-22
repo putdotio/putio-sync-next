@@ -198,6 +198,7 @@ impl Owner {
         headless: bool,
         fixture: Option<Catalog>,
         profile: &Profile,
+        network: reqwest::ClientBuilder,
     ) -> io::Result<Self> {
         if let Some(catalog) = fixture {
             if headless {
@@ -213,11 +214,11 @@ impl Owner {
             if io::stdin().is_terminal() {
                 return Err(io::Error::other("Pipe one API token to standard input."));
             }
-            let transport = Https::new()?;
+            let transport = Https::new(network)?;
             transport.attach(profile.deadlines())?;
             return Self::headless(io::stdin().lock(), transport, profile.runtime()?.1).await;
         }
-        let auth = Auth::desktop(root)?;
+        let auth = Auth::desktop(root, network)?;
         auth.transport.attach(profile.deadlines())?;
         Ok(Self::new(auth))
     }

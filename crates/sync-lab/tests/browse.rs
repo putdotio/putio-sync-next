@@ -1,0 +1,128 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::{fs, io};
+use sync_client::{Action, Command, PlanItem};
+use sync_lab::{ACCOUNT, Fault, Lab, Library};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const MARKER: &str = ".putio-sync-root";
+const INCOMPLETE: &str = "put.io request failed: Contract";
+
+fn assert_downloads(items: &[PlanItem], expected: &BTreeMap<PathBuf, u64>) {
+    let found: BTreeMap<_, _> = items
+        .iter()
+        .map(|item| (&item.path, (item.action, item.remote)))
+        .collect();
+    assert_eq!(found.len(), items.len(), "the plan repeats a path");
+    let missing = expected
+        .iter()
+        .filter(|(path, id)| found.get(path) != Some(&(Action::Download, Some(**id))));
+    let extra = found
+        .iter()
+        .filter(|(path, _)| !expected.contains_key(**path));
+    let missing: Vec<_> = missing.take(5).collect();
+    let extra: Vec<_> = extra.take(5).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{} planned, {} expected; first missing {missing:?}; first extra {extra:?}",
+        found.len(),
+        expected.len(),
+    );
+}
+
+fn assert_read_only(requests: &[String]) {
+    assert!(!requests.is_empty());
+    for line in requests {
+        assert!(
+            line.starts_with("GET ") || line.starts_with("POST /v2/files/list/continue?"),
+            "download-only folder changed put.io: {line}"
+        );
+    }
+}
+
+#[test]
+fn a_linked_device_plans_every_remote_file_and_resumes_after_a_kill() -> io::Result<()> {
+    let mut library = Library::new(42);
+    let films = library.folder(0, "Films");
+    let season = library.folder(films, "TV");
+    for index in 0..1_005 {
+        library.file(season, format!("{index:04}.mkv"), index % 9);
+    }
+    library.grow(films, 5, 40);
+    library.file(0, "Outside.mkv", 5);
+    let lab = Lab::new(DAEMON, library)?;
+    let local = lab.local("films")?;
+
+    let daemon = lab.daemon()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+    assert_eq!(daemon.sign_in(&lab.cloud)?.account, Some(ACCOUNT));
+    let choices = daemon.call(Command::Folders)?.folders.unwrap().choices;
+    assert_eq!(choices, [(0, "/".into()), (films, "/Films".into())]);
+    daemon.pair("films", &local, films)?;
+
+    let expected = lab.cloud.library(|library| library.tree(films));
+    assert_eq!(expected.len(), 1_051);
+    assert_downloads(&daemon.plan("films")?, &expected);
+
+    daemon.kill()?;
+    let daemon = lab.daemon()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+    assert_eq!(daemon.call(Command::Restore)?.account, Some(ACCOUNT));
+    assert_downloads(&daemon.plan("films")?, &expected);
+
+    lab.cloud.library(|library| {
+        library.rename(season, "TV 2")?;
+        library.remove(*expected.values().next_back().unwrap())
+    })?;
+    let changed = lab.cloud.library(|library| library.tree(films));
+    assert_ne!(changed, expected);
+    assert_downloads(&daemon.plan("films")?, &changed);
+
+    let written: Vec<_> = fs::read_dir(&local)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(written, [MARKER]);
+    assert_read_only(&lab.cloud.take_requests());
+    assert_eq!(lab.cloud.unexpected(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_short_listing_never_becomes_a_plan() -> io::Result<()> {
+    let mut library = Library::new(7);
+    let films = library.folder(0, "Films");
+    library.grow(films, 0, 1_001);
+    let lab = Lab::new(DAEMON, library)?;
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let expected = lab.cloud.library(|library| library.tree(films));
+
+    lab.cloud.set_fault(Some(Fault::ShortListing));
+    let refused = daemon.plan("films").unwrap_err().to_string();
+    assert_eq!(refused, INCOMPLETE);
+    let paused = daemon.call(Command::Snapshot)?;
+    assert!(paused.warning.is_some_and(|text| text.contains(&refused)));
+
+    lab.cloud.set_fault(None);
+    assert_downloads(&daemon.plan("films")?, &expected);
+    assert_eq!(lab.cloud.unexpected(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "blocked by #220: a folder pair stops near a thousand files"]
+fn a_folder_of_thirty_thousand_files_plans() -> io::Result<()> {
+    let mut library = Library::new(220);
+    let films = library.folder(0, "Films");
+    library.grow(films, 100, 30_000);
+    let lab = Lab::new(DAEMON, library)?;
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let expected = lab.cloud.library(|library| library.tree(films));
+    assert_downloads(&daemon.plan("films")?, &expected);
+    Ok(())
+}

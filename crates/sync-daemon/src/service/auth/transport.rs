@@ -69,11 +69,7 @@ impl Https {
         self.isolated
     }
 
-    pub(super) fn new() -> io::Result<Self> {
-        Self::build(Client::builder())
-    }
-
-    fn build(builder: ClientBuilder) -> io::Result<Self> {
+    pub(super) fn new(builder: ClientBuilder) -> io::Result<Self> {
         builder
             .no_proxy()
             .https_only(true)
@@ -146,7 +142,7 @@ impl Https {
     #[cfg(test)]
     pub(super) fn loopback(addr: std::net::SocketAddr, der: &[u8]) -> Self {
         assert!(addr.ip().is_loopback());
-        let mut transport = Self::build(
+        let mut transport = Self::new(
             Client::builder()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
