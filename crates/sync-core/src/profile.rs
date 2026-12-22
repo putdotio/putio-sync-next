@@ -15,6 +15,7 @@ pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Sou
 
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
+const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
@@ -39,6 +40,28 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
         .open(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
+}
+
+fn start_new(root: &Path) -> io::Result<()> {
+    for name in ["config.toml", "config.pending", "runtime.sqlite"] {
+        if fs::symlink_metadata(root.join(name)).is_ok() {
+            return Ok(());
+        }
+    }
+    let staged = root.join("config.new");
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => (),
+    }
+    write_new(&staged, DEFAULT_CONFIG)?;
+    renameat_with(
+        CWD,
+        &staged,
+        CWD,
+        root.join("config.toml"),
+        RenameFlags::NOREPLACE,
+    )?;
+    File::open(root)?.sync_all()
 }
 
 fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
@@ -122,6 +145,7 @@ impl Profile {
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                start_new(root)?;
                 (0, String::new(), Bindings::default(), None)
             }
             Err(error) => return Err(error),
@@ -176,7 +200,13 @@ impl Profile {
     }
 
     fn config(&self) -> io::Result<String> {
-        read(&self.root.join("config.toml"), MAX_CONFIG)
+        read(&self.root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => io::Error::new(
+                error.kind(),
+                "config.toml is missing from this profile. Restore it and restart.",
+            ),
+            _ => error,
+        })
     }
 
     pub fn current(&self) -> io::Result<(u64, u32)> {
@@ -520,6 +550,32 @@ impl Profile {
 mod tests {
     use super::SavePhase::{Checked, Exchanged, Staged};
     use super::*;
+
+    #[test]
+    fn only_an_empty_profile_receives_default_settings() -> io::Result<()> {
+        let missing = |dir: &Path| {
+            let error = Profile::open(dir).err().expect("missing settings");
+            assert!(error.to_string().contains("config.toml is missing"));
+            assert!(!dir.join("config.toml").exists());
+        };
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        fs::write(dir.path().join("config.new"), "interrupted")?;
+        assert_eq!(Profile::open(dir.path())?.current()?, (1, 1_048_576));
+        assert_eq!(fs::read_to_string(&config)?, DEFAULT_CONFIG);
+        assert_eq!(Profile::open(dir.path())?.current()?, (1, 1_048_576));
+
+        fs::remove_file(&config)?;
+        assert!(Profile::open(dir.path())?.refresh().is_err());
+        assert!(!config.exists());
+        fs::remove_file(dir.path().join("sync.db"))?;
+        missing(dir.path());
+
+        let dir = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("elsewhere", dir.path().join("config.toml"))?;
+        assert!(Profile::open(dir.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn editor_and_process_exit_at_each_save_boundary() -> io::Result<()> {

@@ -37,10 +37,6 @@ impl Lab {
         };
         fs::create_dir(lab.profile())?;
         fs::set_permissions(lab.profile(), Permissions::from_mode(0o700))?;
-        fs::write(
-            lab.profile().join("config.toml"),
-            "download_limit_kib = 1024\n",
-        )?;
         fs::write(lab.root.path().join("ca.der"), lab.cloud.certificate())?;
         Ok(lab)
     }
@@ -141,14 +137,15 @@ impl Daemon {
 
     /// Preview and confirm one download-only folder pair.
     pub fn pair(&self, name: &str, local: &Path, remote: u64) -> io::Result<Snapshot> {
+        let current = self.call(Command::Snapshot)?;
         let config = format!(
-            "download_limit_kib = 1024\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+            "download_limit_kib = {}\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n",
+            current.download_limit_kib,
         );
-        let revision = self.call(Command::Snapshot)?.revision;
         let preview = self
             .call(Command::Preview {
                 account: ACCOUNT,
-                revision,
+                revision: current.revision,
                 config,
             })?
             .folders
