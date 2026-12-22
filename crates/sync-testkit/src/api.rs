@@ -63,12 +63,12 @@ fn read_range(
     let mut check_at = interval;
     while used < MAX_REPLY {
         let now = elapsed();
-        if now >= TIMEOUT {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if now >= check_at {
+        if now >= check_at.min(TIMEOUT) {
             if interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
+            }
+            if now >= TIMEOUT {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             check_at = elapsed().saturating_add(interval);
             continue;
@@ -492,6 +492,31 @@ impl Drop for Fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_control_wins_the_last_range_timeout() {
+        for queued in [false, true] {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let error = read_range(
+                || clock.get(),
+                |_, wait| {
+                    clock.set(clock.get() + wait);
+                    Err(io::ErrorKind::TimedOut.into())
+                },
+                || queued && clock.get() == TIMEOUT,
+            )
+            .unwrap_err();
+            assert_eq!(clock.get(), TIMEOUT);
+            assert_eq!(
+                error.kind(),
+                if queued {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::TimedOut
+                }
+            );
+        }
+    }
 
     #[test]
     fn continuous_range_fragments_cannot_starve_controls() {
