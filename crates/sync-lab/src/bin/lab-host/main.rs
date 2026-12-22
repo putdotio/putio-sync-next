@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[path = "../hunt.rs"]
+mod expected;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod hunt;
 
 fn main() -> std::io::Result<()> {

@@ -76,6 +76,19 @@ runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab
 A passing run cannot show that live put.io matches it. Ignored tests name the issue that blocks them.
 To check a new assertion, break the code it covers and confirm that it fails.
 
+## Hunt for plan bugs
+
+Linux and macOS only. Install [Tear 0.4.0](https://github.com/anomalyco/tear/releases/tag/v0.4.0) first.
+A hunt runs generated edits, faults and restarts against the shipped daemon and a local put.io stand-in.
+
+```sh
+cargo xtask lab hunt --runs 1000
+cargo xtask lab replay TOKEN --twice
+```
+
+A hunt prints its seed. A failure prints a replay token for the same revision.
+Exit `1` means it found a failure. Exit `3` means it could not run.
+
 ## Replay an interrupted filename change
 
 Use a clean checkout on Windows (NTFS), Linux or macOS. Remove `PUTIO_*`,

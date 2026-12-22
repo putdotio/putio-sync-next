@@ -2028,6 +2028,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2077,7 +2078,7 @@ dependencies = [
 [[package]]
 name = "tear-host"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?tag=v0.4.0#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+source = "git+https://github.com/anomalyco/tear?rev=5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
 dependencies = [
  "libc",
  "serde",
@@ -2088,7 +2089,7 @@ dependencies = [
 [[package]]
 name = "tear-protocol"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?tag=v0.4.0#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+source = "git+https://github.com/anomalyco/tear?rev=5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
 dependencies = [
  "serde",
  "serde_json",

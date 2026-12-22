@@ -74,6 +74,14 @@ pub(crate) struct Node {
     pub file: Option<(Content, u32)>,
 }
 
+/// One file or folder. Names may repeat inside a folder.
+pub struct Item {
+    pub id: u64,
+    pub parent: u64,
+    pub name: String,
+    pub folder: bool,
+}
+
 /// The files and folders one account owns.
 pub struct Library {
     seed: u64,
@@ -219,27 +227,25 @@ impl Library {
         found
     }
 
-    /// Everything below `folder`: ID, parent and whether it is a folder. Names may repeat.
-    pub fn items(&self, folder: u64) -> Vec<(u64, u64, bool)> {
+    /// Every item below `folder`, by ID.
+    pub fn items(&self, folder: u64) -> Vec<Item> {
         let (mut found, mut pending) = (Vec::new(), vec![folder]);
         while let Some(parent) = pending.pop() {
             for (id, node) in self.children(parent) {
-                if node.file.is_none() {
+                let folder = node.file.is_none();
+                if folder {
                     pending.push(id);
                 }
-                found.push((id, parent, node.file.is_none()));
+                found.push(Item {
+                    id,
+                    parent,
+                    name: node.name.clone(),
+                    folder,
+                });
             }
         }
-        found.sort_unstable();
+        found.sort_by_key(|item| item.id);
         found
-    }
-
-    /// The name of every item below `folder`.
-    pub fn names(&self, folder: u64) -> BTreeMap<u64, String> {
-        let items = self.items(folder).into_iter();
-        items
-            .filter_map(|(id, ..)| Some((id, self.node(id)?.name.clone())))
-            .collect()
     }
 
     pub(crate) fn node(&self, id: u64) -> Option<&Node> {
