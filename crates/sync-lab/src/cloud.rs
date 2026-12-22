@@ -57,6 +57,8 @@ struct State {
     requests: Vec<String>,
     unexpected: Vec<String>,
     received: usize,
+    open: usize,
+    peak: usize,
     faults: BTreeMap<usize, Fault>,
     link: Link,
 }
@@ -100,6 +102,8 @@ impl Cloud {
             requests: Vec::new(),
             unexpected: Vec::new(),
             received: 0,
+            open: 0,
+            peak: 0,
             faults: BTreeMap::new(),
             link: Link::default(),
         }));
@@ -164,6 +168,11 @@ impl Cloud {
         std::mem::take(&mut lock(&self.state).requests)
     }
 
+    /// Take the highest number of requests answered at the same time.
+    pub fn take_peak(&self) -> usize {
+        std::mem::take(&mut lock(&self.state).peak)
+    }
+
     /// Requests no put.io endpoint in this stand-in accepts.
     pub fn unexpected(&self) -> Vec<String> {
         lock(&self.state).unexpected.clone()
@@ -216,6 +225,23 @@ fn pairs(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
+struct Open(Arc<Mutex<State>>);
+
+impl Open {
+    fn new(state: &Arc<Mutex<State>>) -> Self {
+        let mut held = lock(state);
+        held.open += 1;
+        held.peak = held.peak.max(held.open);
+        Self(state.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        lock(&self.0).open -= 1;
+    }
+}
+
 async fn answer(
     state: Arc<Mutex<State>>,
     request: Request<Incoming>,
@@ -236,6 +262,7 @@ async fn answer(
             Err(_) => Bytes::new(),
         },
     };
+    let _open = Open::new(&state);
     let (status, body, fault, link) = {
         let mut state = lock(&state);
         let at = state.received;

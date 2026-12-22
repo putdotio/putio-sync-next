@@ -237,29 +237,41 @@ impl Owner {
     }
 
     async fn validate_pending(&mut self) -> io::Result<()> {
-        if self.deferred.is_none() {
-            return Ok(());
-        }
-        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
-        auth.ready()?;
-        let token = self.deferred.take().ok_or_else(signed_out)?;
-        let kept = putio_sdk::AccessToken::new(token.expose().to_owned()).map_err(super::remote)?;
-        let Err(error) = auth.authenticate(token, None).await else {
+        let Some(token) = &self.deferred else {
             return Ok(());
         };
-        if super::temporary(&error) {
-            self.deferred = Some(kept);
+        let token =
+            putio_sdk::AccessToken::new(token.expose().to_owned()).map_err(super::remote)?;
+        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
+        auth.ready()?;
+        let result = auth.authenticate(token, None).await;
+        if let Err(error) = &result
+            && super::temporary(error)
+        {
             return Err(io::Error::other(format!(
                 "Token not checked yet. {error} Run folders to try again."
             )));
         }
-        Err(io::Error::other(format!(
-            "Token validation failed: {error} Restart the daemon to supply a credential."
-        )))
+        self.deferred = None;
+        result.map_err(|error| {
+            io::Error::other(format!(
+                "Token validation failed: {error} Restart the daemon to supply a credential."
+            ))
+        })
     }
 
     pub(in crate::service) fn account(&self) -> Option<u64> {
         self.auth.as_ref().and_then(Auth::account)
+    }
+
+    pub(in crate::service) fn glance(&self, profile: &Profile) -> io::Result<Snapshot> {
+        let warning = match &self.listing {
+            Listing::Paused(reason) => Some(reason.clone()),
+            Listing::Unverified | Listing::Verified(_) => None,
+        };
+        let mut snapshot = crate::service::glance(profile, self.listing.catalog(), None, warning)?;
+        snapshot.account = self.account();
+        Ok(snapshot)
     }
 
     pub(in crate::service) async fn resume(&mut self, profile: &mut Profile) -> io::Result<()> {

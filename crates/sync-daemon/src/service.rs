@@ -12,6 +12,8 @@ use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
 
+const BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+
 mod auth;
 mod folders;
 #[cfg(feature = "fixture")]
@@ -73,24 +75,6 @@ fn serve(
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(socket)?;
-    if let Some(account) = owner.account() {
-        let mut pending = handle(&mut profile, root, None, Command::Snapshot)?;
-        pending.account = Some(account);
-        pending.warning = Some("Verifying remote folders.".into());
-        listener.set_nonblocking(true)?;
-        let cancelled = runtime.block_on(verify_startup(
-            listener.try_clone()?,
-            pending,
-            owner.resume(&mut profile),
-        ))?;
-        listener.set_nonblocking(false)?;
-        if let Some((command, response)) = cancelled {
-            let result = runtime.block_on(owner.dispatch(&mut profile, root, command));
-            if let Err(error) = response.reply(result.map_err(|e| e.to_string())) {
-                eprintln!("Service connection closed: {}", error.kind());
-            }
-        }
-    }
     #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
@@ -104,6 +88,14 @@ fn serve(
     #[cfg(feature = "fixture")]
     let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
+    if owner.account().is_some() {
+        let mut pending = owner.glance(&profile)?;
+        pending.warning = Some("Verifying remote folders.".into());
+        let scan = owner.resume(&mut profile);
+        if let Ok(Err(error)) = runtime.block_on(attend(&inbox, None, &Ok(pending), scan)) {
+            eprintln!("Folders paused: {error}");
+        }
+    }
     loop {
         let delay = if inbox.deferred.borrow().is_empty() {
             #[cfg(feature = "fixture")]
@@ -152,7 +144,7 @@ fn serve(
             };
             read_request(accepted.0)
         };
-        let mut dispatch = |command| {
+        let mut dispatch = |command, response: &mut Responder| {
             #[cfg(feature = "drop-persistence")]
             {
                 if let Command::SetLimit { revision, kib } = command {
@@ -206,9 +198,12 @@ fn serve(
                 }
                 _ => None,
             };
+            let pending = owner.glance(&profile).map_err(|error| error.to_string());
+            let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
-                .block_on(owner.dispatch(&mut profile, root, command))
-                .map_err(|error| error.to_string());
+                .block_on(attend(&inbox, Some(response), &pending, work))
+                .map_err(str::to_owned)
+                .and_then(|result| result.map_err(|error| error.to_string()));
             #[cfg(feature = "fixture")]
             if result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
                 if starting {
@@ -219,7 +214,10 @@ fn serve(
             }
             result
         };
-        let result = incoming.and_then(|(command, response)| response.reply(dispatch(command)));
+        let result = incoming.and_then(|(command, mut response)| {
+            let reply = dispatch(command, &mut response);
+            response.reply(reply)
+        });
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
@@ -289,6 +287,16 @@ impl Inbox {
 
     fn pop(&self) -> Option<(Command, Responder)> {
         self.deferred.borrow_mut().pop_front()
+    }
+
+    fn next(&self, command: Command, response: Responder) {
+        self.deferred.borrow_mut().push_front((command, response));
+    }
+
+    fn beat(&self) {
+        self.deferred
+            .borrow_mut()
+            .retain_mut(|(_, response)| response.beat().is_ok());
     }
 
     fn defer(&self, command: Command, response: Responder) -> io::Result<()> {
@@ -420,20 +428,7 @@ impl UploadIo<'_> {
             }
             _ => return Ok(None),
         };
-        let profile = control.profile();
-        let (revision, download_limit_kib) = profile.current()?;
-        let (cursor, stopped) = profile.runtime()?;
-        let mut snapshot = Snapshot {
-            cursor,
-            stopped,
-            revision,
-            download_limit_kib,
-            warning,
-            operation,
-            account: None,
-            link: None,
-            folders: Some(folders::view(profile, self.catalog, None, None, None)?),
-        };
+        let mut snapshot = glance(control.profile(), Some(self.catalog), operation, warning)?;
         if let Some(session) = self.session {
             session(&mut snapshot);
         }
@@ -441,44 +436,100 @@ impl UploadIo<'_> {
     }
 }
 
-async fn verify_startup(
-    listener: UnixListener,
-    pending: Snapshot,
-    scan: impl Future<Output = io::Result<()>>,
-) -> io::Result<Option<(Command, Responder)>> {
+/// Finish `work` while other clients read `pending` or queue their commands.
+/// Stop and Logout drop `work` and run next.
+async fn attend<T>(
+    inbox: &Inbox,
+    mut client: Option<&mut Responder>,
+    pending: &sync_client::Reply,
+    work: impl Future<Output = T>,
+) -> Result<T, &'static str> {
     use std::future::poll_fn;
     use std::task::Poll;
 
-    let listener = tokio::net::UnixListener::from_std(listener)?;
-    let mut scan = std::pin::pin!(scan);
+    enum Event<T> {
+        Done(T),
+        Client(tokio::net::UnixStream),
+        Beat,
+    }
+
+    let mut work = std::pin::pin!(work);
+    let mut beat = tokio::time::interval(BEAT);
+    beat.reset();
     loop {
-        let incoming = poll_fn(|cx| {
-            if let Poll::Ready(result) = scan.as_mut().poll(cx) {
-                if let Err(error) = result {
-                    eprintln!("Folders paused: {error}");
-                }
-                return Poll::Ready(None);
+        let event = poll_fn(|cx| {
+            if let Poll::Ready(result) = work.as_mut().poll(cx) {
+                return Poll::Ready(Event::Done(result));
             }
-            listener.poll_accept(cx).map(Some)
+            if beat.poll_tick(cx).is_ready() {
+                return Poll::Ready(Event::Beat);
+            }
+            match inbox.listener.poll_accept(cx) {
+                Poll::Ready(Ok((stream, _))) => Poll::Ready(Event::Client(stream)),
+                Poll::Ready(Err(error)) => {
+                    eprintln!("Cannot accept clients: {}", error.kind());
+                    Poll::Pending
+                }
+                Poll::Pending => Poll::Pending,
+            }
         })
         .await;
-        let Some(stream) = incoming else {
-            return Ok(None);
-        };
-        let stream = stream?.0.into_std()?;
-        stream.set_nonblocking(false)?;
-        let result = match request(stream) {
-            Ok(pair @ (Command::Logout | Command::Stop, _)) => return Ok(Some(pair)),
-            Ok((Command::Snapshot, response)) => response.reply(Ok(pending.clone())),
-            Ok((_, response)) => {
-                response.reply(Err("Verifying remote folders. Try again shortly.".into()))
+        let stream = match event {
+            Event::Done(result) => return Ok(result),
+            Event::Client(stream) => stream,
+            Event::Beat => {
+                if let Some(client) = &mut client {
+                    let _ = client.beat();
+                }
+                inbox.beat();
+                continue;
             }
-            Err(error) => Err(error),
         };
-        if let Err(error) = result {
-            eprintln!("Service connection closed: {}", error.kind());
+        let result = read_request(stream).and_then(|(command, response)| {
+            let cancelled = match command {
+                Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
+                Command::Stop => "Cancelled by stop.",
+                Command::Logout => "Cancelled by sign-out.",
+                _ => return inbox.defer(command, response).map(|()| None),
+            };
+            if matches!(command, Command::Stop) {
+                inbox.supersede(
+                    |command| matches!(command, Command::Start),
+                    "Start superseded by Stop.",
+                );
+            }
+            inbox.next(command, response);
+            Ok(Some(cancelled))
+        });
+        match result {
+            Ok(Some(cancelled)) => return Err(cancelled),
+            Ok(None) => (),
+            Err(error) => eprintln!("Service connection closed: {}", error.kind()),
         }
     }
+}
+
+fn glance(
+    profile: &Profile,
+    catalog: Option<&Catalog>,
+    operation: Option<sync_client::Operation>,
+    warning: Option<String>,
+) -> io::Result<Snapshot> {
+    let (revision, download_limit_kib) = profile.current()?;
+    let (cursor, stopped) = profile.runtime()?;
+    Ok(Snapshot {
+        cursor,
+        stopped,
+        revision,
+        download_limit_kib,
+        warning,
+        operation,
+        account: None,
+        link: None,
+        folders: catalog
+            .map(|catalog| folders::view(profile, catalog, None, None, None))
+            .transpose()?,
+    })
 }
 
 fn handle(

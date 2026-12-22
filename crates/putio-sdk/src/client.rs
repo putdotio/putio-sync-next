@@ -145,6 +145,22 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Open another request stream for the same account, to run requests in parallel.
+    /// Streams do not see each other's later deadlines. Share those in the transport.
+    pub fn fork(&self) -> Self
+    where
+        T: Clone,
+    {
+        Self {
+            transport: self.transport.clone(),
+            token: self
+                .token
+                .as_ref()
+                .map(|token| AccessToken(token.0.clone())),
+            blocked: self.blocked,
+        }
+    }
+
     /// Return the active deadline, including one received with a successful response.
     pub fn rate_limit(&self) -> Option<RateLimit> {
         self.blocked.filter(|r| r.retry_at > self.transport.now())
