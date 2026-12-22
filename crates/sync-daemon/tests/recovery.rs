@@ -1462,9 +1462,55 @@ fn cancel_survives_cleanup_failure_and_never_unlinks_a_substitute() -> io::Resul
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Substitute {
+    Copy,
+    Original,
+    Empty,
+}
+
+impl Substitute {
+    fn populate(self, away: &Path, substitute: &Path) -> io::Result<()> {
+        match self {
+            Self::Copy => fs::copy(away.join(MOVIE), substitute.join(MOVIE)).map(drop),
+            Self::Original => fs::rename(away.join(MOVIE), substitute.join(MOVIE)),
+            Self::Empty => Ok(()),
+        }
+    }
+
+    fn check(self, away: &Path, substitute: &Path, old: Option<u64>) -> io::Result<()> {
+        match self {
+            Self::Copy => {
+                assert_eq!(Some(away.join(MOVIE).metadata()?.ino()), old);
+                assert_eq!(fs::read(away.join(MOVIE))?, b"old");
+                assert_eq!(fs::read(substitute.join(MOVIE))?, b"old");
+            }
+            Self::Original => {
+                assert!(!away.join(MOVIE).try_exists()?);
+                assert_eq!(Some(substitute.join(MOVIE).metadata()?.ino()), old);
+                assert_eq!(fs::read(substitute.join(MOVIE))?, b"old");
+                fs::rename(substitute.join(MOVIE), away.join(MOVIE))?;
+            }
+            Self::Empty => {
+                assert!(
+                    !away.join(MOVIE).try_exists()?,
+                    "published outside the pair"
+                );
+                assert!(!substitute.join(MOVIE).try_exists()?);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
-    for replacing in [false, true] {
+    for (phase, replacing, substitute) in [
+        ("BeforeBackup", true, Substitute::Copy),
+        ("BeforeBackup", true, Substitute::Original),
+        ("BeforeInstall", false, Substitute::Empty),
+        ("BeforeInstall", true, Substitute::Empty),
+    ] {
         let case = Case::new()?;
         let owner = case.pair()?;
         let request = if replacing {
@@ -1478,29 +1524,33 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
         let stage = case.root.join(format!("{request}.stage"));
         let inode = stage.metadata()?.ino();
         let away = case.local.with_file_name("away");
-        case.hold("BeforeInstall")?;
+        let old = replacing
+            .then(|| case.local.join(MOVIE).metadata().map(|m| m.ino()))
+            .transpose()?;
+        case.hold(phase)?;
         thread::scope(|scope| -> io::Result<()> {
             let result = scope.spawn(|| case.call(commit(request)));
-            case.paused("BeforeInstall")?;
+            case.paused(phase)?;
             fs::rename(&case.local, &away)?;
             fs::create_dir(&case.local)?;
             fs::copy(
                 away.join(".putio-sync-root"),
                 case.local.join(".putio-sync-root"),
             )?;
+            substitute.populate(&away, &case.local)?;
             case.release()?;
             assert!(result.join().unwrap().is_err());
             Ok(())
         })?;
-        assert!(!away.join(MOVIE).try_exists()?, "published into moved root");
-        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Ambiguous);
         assert_eq!(fs::read(&stage)?, b"new");
-        if replacing {
-            assert_eq!(
-                fs::read(case.root.join(format!("{request}.previous")))?,
-                b"old"
-            );
+        let backup = case.root.join(format!("{request}.previous"));
+        if phase == "BeforeBackup" {
+            assert!(!backup.try_exists()?, "backed up through a moved root");
+        } else if replacing {
+            assert_eq!(fs::read(backup)?, b"old");
         }
+        substitute.check(&away, &case.local, old)?;
         drop(owner);
         fs::rename(&case.local, case.local.with_file_name("substitute"))?;
         fs::rename(away, &case.local)?;
