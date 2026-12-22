@@ -813,6 +813,29 @@ fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<(
 }
 
 #[test]
+fn owner_exit_identifies_fixture_validation_without_printing_credentials() -> io::Result<()> {
+    let case = Case::new()?;
+    let invalid = "synthetic-invalid-credential";
+    let refused = |expected: &str| -> io::Result<()> {
+        let Err(error) = case.start() else {
+            panic!("started with invalid fixture settings");
+        };
+        let reason = error.to_string();
+        assert!(!reason.contains(invalid));
+        assert!(
+            reason.contains("Validating fixture connection failed."),
+            "{reason}"
+        );
+        assert!(reason.contains(expected), "{reason}");
+        Ok(())
+    };
+    fs::write(case.root.join("credential"), invalid)?;
+    refused("Invalid fixture credential.")?;
+    fs::remove_file(case.root.join("endpoint"))?;
+    refused("NotFound")
+}
+
+#[test]
 fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<()> {
     let first = Case::new()?;
     let owner = first.pair()?;
@@ -822,6 +845,12 @@ fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<(
     let mut competing = first.spawn()?;
     wait(|| Ok(competing.0.try_wait()?.is_some()))?;
     assert!(!competing.0.wait()?.success());
+    let reason = io::read_to_string(competing.0.stderr.take().unwrap())?;
+    assert!(
+        reason.contains("Opening fixture profile failed."),
+        "{reason}"
+    );
+    assert!(reason.contains("Profile already owned"), "{reason}");
     assert_eq!(first.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
     drop(owner);
     let other = Case::new()?;

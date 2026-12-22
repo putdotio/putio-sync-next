@@ -36,12 +36,14 @@ pub fn run() -> io::Result<()> {
         });
     }
     #[cfg(feature = "fixture")]
-    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))?;
+    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))
+        .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
     #[cfg(not(feature = "fixture"))]
     let profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
     let catalog = {
-        sync_testkit::connect_fixture(root)?;
+        sync_testkit::connect_fixture(root)
+            .inspect_err(|_| eprintln!("Validating fixture connection failed."))?;
         Some(folders::fixture()?)
     };
     #[cfg(not(feature = "fixture"))]
