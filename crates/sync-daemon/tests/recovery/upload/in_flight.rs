@@ -235,14 +235,50 @@ fn cancel_during_an_exhausted_probe_preserves_the_retry_limit() -> io::Result<()
         reply(snapshot)?;
         case.call(Command::Folders)?;
     }
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("retry limit reached"), "{warning}");
+    cancel_explicit_probe(case, owner, server)
+}
+
+#[test]
+fn cancelling_a_manual_probe_after_inspection_keeps_automatic_retries_off() -> io::Result<()> {
+    let (case, owner, server) = begin(b"new")?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    answer(receive(&server, OFFSET, &[])?, 400, 3, "")?;
+    assert!(reply(retry).is_err());
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("Check the source"), "{warning}");
+    cancel_explicit_probe(case, owner, server)
+}
+
+#[test]
+fn cancelling_a_manual_probe_after_cancellation_keeps_automatic_retries_off() -> io::Result<()> {
+    let (case, owner, server) = begin(b"new")?;
+    let retry = send(&case, op(SECOND, Step::Retry))?;
+    let head = receive(&server, OFFSET, &[])?;
+    interrupt_request(&case, &head, false)?;
+    answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
+    assert!(reply(retry).is_err());
+    let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
+    assert!(warning.contains("retries cancelled"), "{warning}");
+    assert!(case.call(op(SECOND, Step::Retry)).is_err());
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    set_clock(&case, 110000)?;
+    cancel_explicit_probe(case, owner, server)
+}
+
+fn cancel_explicit_probe(case: Case, owner: Owner, server: TcpListener) -> io::Result<()> {
     let check = || -> io::Result<()> {
         let warning = case.call(op(SECOND, Step::Inspect))?.warning.unwrap();
         assert!(warning.contains("retry limit reached"), "{warning}");
         Ok(())
     };
-    check()?;
     let retry = send(&case, op(SECOND, Step::Retry))?;
     let head = receive(&server, OFFSET, &[])?;
+    check()?;
     interrupt_request(&case, &head, false)?;
     check()?;
     answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
