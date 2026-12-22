@@ -1,0 +1,129 @@
+{
+  "5,000 files": {
+    "1 start": {
+      "allocations": 375,
+      "database writes": 14,
+      "deletes": 2,
+      "disk syncs": 11,
+      "file opens": 21,
+      "new folders": 0,
+      "renames": 2,
+      "requests": 1,
+      "truncations": 0
+    },
+    "2 pair, two scans": {
+      "allocations": 236938,
+      "database writes": 0,
+      "deletes": 1,
+      "disk syncs": 8,
+      "file opens": 53,
+      "new folders": 0,
+      "renames": 3,
+      "requests": 90,
+      "truncations": 0
+    },
+    "3 scan": {
+      "allocations": 176834,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 230,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 45,
+      "truncations": 0
+    },
+    "4 restart": {
+      "allocations": 768,
+      "database writes": 0,
+      "deletes": 2,
+      "disk syncs": 0,
+      "file opens": 12,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 5,
+      "truncations": 0
+    },
+    "5 scan local files": {
+      "allocations": 190924,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 350,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 45,
+      "truncations": 0
+    },
+    "6 idle": {
+      "allocations": 0,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 0,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 0,
+      "truncations": 0,
+      "wakeups": 0
+    }
+  },
+  "near the item limit": {
+    "1 start": {
+      "allocations": 375,
+      "database writes": 14,
+      "deletes": 2,
+      "disk syncs": 11,
+      "file opens": 21,
+      "new folders": 0,
+      "renames": 2,
+      "requests": 1,
+      "truncations": 0
+    },
+    "2 pair, two scans": {
+      "allocations": 1596335,
+      "database writes": 0,
+      "deletes": 1,
+      "disk syncs": 8,
+      "file opens": 53,
+      "new folders": 0,
+      "renames": 3,
+      "requests": 1410,
+      "truncations": 0
+    },
+    "3 scan": {
+      "allocations": 1203031,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 1560,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 705,
+      "truncations": 0
+    },
+    "4 restart": {
+      "allocations": 768,
+      "database writes": 0,
+      "deletes": 2,
+      "disk syncs": 0,
+      "file opens": 12,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 5,
+      "truncations": 0
+    },
+    "6 idle": {
+      "allocations": 0,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 0,
+      "new folders": 0,
+      "renames": 0,
+      "requests": 0,
+      "truncations": 0,
+      "wakeups": 0
+    }
+  }
+}

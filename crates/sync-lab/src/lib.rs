@@ -4,6 +4,7 @@
 mod cloud;
 pub mod host;
 mod library;
+pub mod meter;
 
 pub use cloud::{ACCOUNT, Cloud, Fault, Link, WINDOW};
 pub use library::{Item, Library};
@@ -53,6 +54,11 @@ impl Lab {
         self.root.path().join("p")
     }
 
+    /// The socket that reports the memory use of the running daemon.
+    pub fn meter(&self) -> PathBuf {
+        self.root.path().join("meter")
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);
@@ -69,6 +75,7 @@ impl Lab {
             .env(host::ROUTE, self.cloud.address().to_string())
             .env(host::CERTIFICATE, self.root.path().join("ca.der"))
             .env(host::SECRETS, self.root.path().join("secrets.json"))
+            .env(meter::METER, self.meter())
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|error| during("start the daemon", error))?;

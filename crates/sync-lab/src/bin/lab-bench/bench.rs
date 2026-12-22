@@ -1,0 +1,314 @@
+//! Runs fixed workloads on the shipped daemon and counts the work of each step.
+
+use crate::budget::{ALLOCATIONS, Budget, Counts, compare};
+use std::collections::BTreeMap;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, ExitCode};
+use std::time::{Duration, Instant};
+use std::{env, io, thread};
+use sync_lab::meter;
+use sync_lab::{Daemon, Lab, Library, Link};
+use tempfile::TempDir;
+
+const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
+const QUIET: Duration = Duration::from_millis(400);
+const DEADLINE: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(5);
+const BLOCKED: u8 = 3;
+
+const OPENS: &str = "file opens";
+const SYNCS: &str = "disk syncs";
+const RENAMES: &str = "renames";
+const DELETES: &str = "deletes";
+const WRITES: &str = "database writes";
+const FOLDERS: &str = "new folders";
+const CUTS: &str = "truncations";
+/// Varies while the daemon works, so only the idle step keeps it.
+const WAKEUPS: &str = "wakeups";
+const IDLE_STEP: &str = "6 idle";
+const CALLS: [(&str, &str); 16] = [
+    ("openat", OPENS),
+    ("fsync", SYNCS),
+    ("fdatasync", SYNCS),
+    ("rename", RENAMES),
+    ("renameat", RENAMES),
+    ("renameat2", RENAMES),
+    ("unlink", DELETES),
+    ("unlinkat", DELETES),
+    ("pwrite64", WRITES),
+    ("mkdir", FOLDERS),
+    ("mkdirat", FOLDERS),
+    ("ftruncate", CUTS),
+    ("epoll_wait", WAKEUPS),
+    ("epoll_pwait", WAKEUPS),
+    ("clock_nanosleep", WAKEUPS),
+    ("futex", WAKEUPS),
+];
+
+struct Workload {
+    name: &'static str,
+    folders: u64,
+    files: u64,
+    local: u64,
+}
+
+const WORKLOADS: [Workload; 2] = [
+    Workload {
+        name: "5,000 files",
+        folders: 40,
+        files: 5_000,
+        local: 1_000,
+    },
+    Workload {
+        name: "near the item limit",
+        folders: 700,
+        files: 32_000,
+        local: 0,
+    },
+];
+
+/// Starts the daemon under strace, which writes one line per call.
+struct Trace {
+    dir: TempDir,
+}
+
+impl Trace {
+    fn new(daemon: &Path) -> io::Result<Self> {
+        let trace = Self {
+            dir: TempDir::new()?,
+        };
+        let calls = CALLS.map(|(call, _)| call).join(",");
+        let script = format!(
+            "#!/bin/sh\nexec strace -D -f -qq -o {:?} -e trace={calls} {daemon:?} \"$@\"\n",
+            trace.log()
+        );
+        fs::write(trace.program(), script)?;
+        fs::set_permissions(trace.program(), Permissions::from_mode(0o700))?;
+        Ok(trace)
+    }
+
+    fn program(&self) -> PathBuf {
+        self.dir.path().join("daemon")
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.path().join("calls")
+    }
+
+    fn counts(&self) -> io::Result<Counts> {
+        let mut counts: Counts = CALLS
+            .iter()
+            .map(|(_, count)| ((*count).to_owned(), 0))
+            .collect();
+        for line in fs::read_to_string(self.log())?.lines() {
+            let call = line.split_whitespace().nth(1).unwrap_or_default();
+            let name = call.split_once('(').map(|(name, _)| name);
+            let known = CALLS.iter().find(|(call, _)| Some(*call) == name);
+            if let Some((_, count)) = known {
+                *counts.entry((*count).to_owned()).or_default() += 1;
+            }
+        }
+        Ok(counts)
+    }
+}
+
+/// Splits the running totals into steps.
+struct Steps<'a> {
+    lab: &'a Lab,
+    trace: &'a Trace,
+    before: Counts,
+    found: BTreeMap<String, Counts>,
+    peak: u64,
+}
+
+impl Steps<'_> {
+    /// Wait until the daemon stops working, then charge everything since the last step to `name`.
+    fn end(&mut self, name: &str) -> io::Result<()> {
+        let deadline = Instant::now() + DEADLINE;
+        let mut last = self.totals()?;
+        loop {
+            thread::sleep(QUIET);
+            let next = self.totals()?;
+            if next == last {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(format!("{name} did not settle.")));
+            }
+            last = next;
+        }
+        let before = |count: &String| self.before.get(count).copied().unwrap_or_default();
+        let mut counts: Counts = last
+            .iter()
+            .map(|(count, total)| (count.clone(), total - before(count)))
+            .collect();
+        let requests = self.lab.cloud.take_requests().len() as u64;
+        counts.insert("requests".into(), requests);
+        if name != IDLE_STEP {
+            counts.remove(WAKEUPS);
+        }
+        self.found.insert(name.into(), counts);
+        self.before = last;
+        Ok(())
+    }
+
+    fn totals(&mut self) -> io::Result<Counts> {
+        let mut totals = self.trace.counts()?;
+        let memory = meter::read(&self.lab.meter())?;
+        self.peak = self.peak.max(memory.peak);
+        totals.insert(ALLOCATIONS.into(), memory.allocations);
+        Ok(totals)
+    }
+}
+
+/// Slow replies keep the startup scan open until the first status call. A call during the scan
+/// costs less than one after it.
+fn launch(lab: &Lab) -> io::Result<Daemon> {
+    lab.cloud.set_link(Link {
+        delay: QUIET / 4,
+        pace: Duration::ZERO,
+    });
+    let daemon = lab.headless(&lab.cloud.token());
+    lab.cloud.set_link(Link::default());
+    daemon
+}
+
+fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, Counts>, u64)> {
+    let mut library = Library::new(218);
+    let films = library.folder(0, "Films");
+    library.grow(films, workload.folders, workload.files);
+    let expected = library.tree(films).len();
+    let trace = Trace::new(daemon)?;
+    let lab = Lab::new(trace.program(), library)?;
+    let local = lab.local("films")?;
+    let mut steps = Steps {
+        lab: &lab,
+        trace: &trace,
+        before: Counts::new(),
+        found: BTreeMap::new(),
+        peak: 0,
+    };
+    let daemon = launch(&lab)?;
+    steps.end("1 start")?;
+    daemon.pair("films", &local, films)?;
+    steps.end("2 pair, two scans")?;
+    let plan = |daemon: &Daemon, items: usize| match daemon.plan("films")?.len() {
+        found if found == items => Ok(()),
+        found => Err(io::Error::other(format!(
+            "The plan has {found} items, expected {items}."
+        ))),
+    };
+    plan(&daemon, expected)?;
+    steps.end("3 scan")?;
+    daemon.kill()?;
+    thread::sleep(QUIET);
+    steps.before.clear();
+    let daemon = launch(&lab)?;
+    steps.end("4 restart")?;
+    if workload.local > 0 {
+        for index in 0..workload.local {
+            let folder = local.join(format!("Local {}", index % 20));
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join(format!("{index}.txt")), index.to_string())?;
+        }
+        daemon.plan("films")?;
+        steps.end("5 scan local files")?;
+    }
+    thread::sleep(IDLE);
+    steps.end(IDLE_STEP)?;
+    let unexpected = lab.cloud.take_unexpected();
+    if !unexpected.is_empty() {
+        return Err(io::Error::other(format!("Unexpected: {unexpected:?}")));
+    }
+    Ok((steps.found, steps.peak))
+}
+
+fn run(daemon: &Path) -> io::Result<Budget> {
+    let mut found = Budget::new();
+    for workload in &WORKLOADS {
+        let start = Instant::now();
+        let (steps, peak) = measure(workload, daemon)?;
+        eprintln!(
+            "{}: {:.1} s, peak heap {:.1} MiB (not gated)",
+            workload.name,
+            start.elapsed().as_secs_f64(),
+            peak as f64 / f64::from(1 << 20)
+        );
+        found.insert(workload.name.into(), steps);
+    }
+    Ok(found)
+}
+
+fn print(found: &Budget) {
+    for (workload, steps) in found {
+        println!("\n{workload}");
+        for (step, counts) in steps {
+            let counts: Vec<_> = counts
+                .iter()
+                .map(|(name, n)| format!("{name} {n}"))
+                .collect();
+            println!("  {step}: {}", counts.join(", "));
+        }
+    }
+}
+
+fn bench(accept: bool) -> io::Result<bool> {
+    if cfg!(not(all(target_os = "linux", target_arch = "x86_64"))) || cfg!(debug_assertions) {
+        return Err(io::Error::other(
+            "Run a release build on x86-64 Linux. Budgets hold only there.",
+        ));
+    }
+    if env::temp_dir() != Path::new("/tmp") {
+        return Err(io::Error::other(
+            "Unset TMPDIR. The daemon opens every folder above its own, so depth changes the counts.",
+        ));
+    }
+    let strace = Process::new("strace").arg("--version").output();
+    strace.map_err(|error| io::Error::other(format!("Install strace ({error}).")))?;
+    let daemon = env::current_exe()?.with_file_name("lab-daemon");
+    let (first, second) = (run(&daemon)?, run(&daemon)?);
+    print(&first);
+    let varies = compare(&first, &second);
+    if !varies.is_empty() {
+        println!("\nTwo runs disagree:\n  {}", varies.join("\n  "));
+        return Ok(false);
+    }
+    if accept {
+        let mut text = serde_json::to_string_pretty(&first)?;
+        text.push('\n');
+        fs::write(SAVED, text)?;
+        println!("\nSaved {SAVED}");
+        return Ok(true);
+    }
+    let saved: Budget = serde_json::from_str(&fs::read_to_string(SAVED)?)?;
+    let differs = compare(&saved, &first);
+    if differs.is_empty() {
+        println!("\nWithin budget.");
+    } else {
+        println!("\nBudget -> found:\n  {}", differs.join("\n  "));
+        println!("Fix the extra work. If the change is intended, run again with --accept.");
+    }
+    Ok(differs.is_empty())
+}
+
+pub fn main() -> ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let accept = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => false,
+        ["--accept"] => true,
+        _ => {
+            eprintln!("usage: cargo xtask lab bench [--accept]");
+            return BLOCKED.into();
+        }
+    };
+    match bench(accept) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("{error}");
+            BLOCKED.into()
+        }
+    }
+}
