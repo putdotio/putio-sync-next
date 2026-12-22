@@ -259,7 +259,11 @@ impl Settings {
                     .get(&prefix)
                     .is_some_and(|item| item.kind == Kind::Directory)
             {
-                let handle = local::descendant(&dir, &prefix)?;
+                let handle = if parent == Some(focus) {
+                    local::destination_parent(&dir, &prefix)?
+                } else {
+                    local::descendant(&dir, &prefix)?
+                };
                 if Some(handle.metadata()?.ino()) != local[&prefix].identity {
                     return Err(incomplete());
                 }
@@ -399,6 +403,9 @@ impl Settings {
                 }
             }
             if parent == Some(focus) {
+                if missing_parents.contains(&prefix) {
+                    return Err(local::missing_parent(incomplete()));
+                }
                 selected = Some((
                     saved,
                     plan,

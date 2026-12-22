@@ -1901,6 +1901,7 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
     enum Timing {
         Later,
         BeforeRecheck,
+        NestedBeforeRecheck,
         ClockFault,
     }
     for (phase, expected, finished, timing) in [
@@ -1909,11 +1910,26 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         ("Staged", Staged, Committed, Timing::ClockFault),
         ("Staged", Staged, Committed, Timing::BeforeRecheck),
         ("BeforeInstall", Ambiguous, Recovered, Timing::BeforeRecheck),
+        (
+            "BeforeInstall",
+            Ambiguous,
+            Recovered,
+            Timing::NestedBeforeRecheck,
+        ),
+        ("Staged", Staged, Committed, Timing::NestedBeforeRecheck),
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
         let bytes = 42u64.to_be_bytes();
-        case.files(&[(2, MOVIE, &bytes)])?;
+        let early = matches!(timing, Timing::BeforeRecheck | Timing::NestedBeforeRecheck);
+        let (folder, movie) = if matches!(timing, Timing::NestedBeforeRecheck) {
+            let folder = case.local.join("Extras");
+            fs::create_dir(&folder)?;
+            (folder, "Extras/movie.mp4")
+        } else {
+            (case.local.clone(), MOVIE)
+        };
+        case.files(&[(2, movie, &bytes)])?;
         for marker in ["range-download", "resume-downloads", "interrupt-range"] {
             fs::write(case.root.join(marker), [])?;
         }
@@ -1939,13 +1955,13 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
         let owner = case.spawn()?;
         case.paused(phase)?;
         let away = case.local.with_file_name("away");
-        fs::rename(&case.local, &away)?;
+        fs::rename(&folder, &away)?;
         let clock_fault = matches!(timing, Timing::ClockFault);
         advance(if clock_fault { "invalid" } else { "120000" })?;
-        if matches!(timing, Timing::BeforeRecheck) {
+        if early {
             case.hold("ResumeFailed")?;
             case.paused("ResumeFailed")?;
-            fs::rename(&away, &case.local)?;
+            fs::rename(&away, &folder)?;
         }
         case.release()?;
         assert_eq!(
@@ -1960,10 +1976,10 @@ fn folder_lost_during_resume_wakes_the_same_staged_download() -> io::Result<()> 
             case.call(Command::Snapshot)?;
             assert_eq!(case.status(op(&request, Step::Inspect))?, expected);
         }
-        if !matches!(timing, Timing::BeforeRecheck) {
-            fs::rename(away, &case.local)?;
+        if !early {
+            fs::rename(away, &folder)?;
         }
-        let file = case.local.join(MOVIE);
+        let file = case.local.join(movie);
         advance("149900")?;
         case.call(Command::Snapshot)?;
         assert_eq!(case.status(op(&request, Step::Inspect))?, expected);

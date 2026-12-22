@@ -3,7 +3,7 @@ use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
     Stage, Stream, stale,
 };
-use crate::folders::{Bindings, Catalog, Mode, PlanItem, Settings, descendant, nonce};
+use crate::folders::{Bindings, Catalog, Mode, PlanItem, Settings, destination_parent, nonce};
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
 use std::fs::File;
@@ -40,7 +40,7 @@ impl Operation {
         let Some(folder) = &self.subfolder else {
             return Ok(dir);
         };
-        let dir = descendant(&dir, &folder.path)?;
+        let dir = destination_parent(&dir, &folder.path)?;
         if folder.key(&dir)? != self.identity {
             return Err(stale());
         }
