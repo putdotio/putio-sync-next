@@ -2615,6 +2615,8 @@ fn a_legacy_receipt_without_mode_evidence_stays_read_only() -> io::Result<()> {
 
 #[test]
 fn nested_exclusion_preserves_both_edits_across_restart_and_rescan() -> io::Result<()> {
+    use sync_testkit::api::VALIDATE;
+
     let case = Case::new()?;
     let owner = case.pair()?;
     let movie = "Extras/movie.mp4";
@@ -2651,9 +2653,14 @@ fn nested_exclusion_preserves_both_edits_across_restart_and_rescan() -> io::Resu
     assert_eq!(case.call(rescan(revision))?.cursor, cursor);
     unchanged()?;
     drop(owner);
-    let _owner = case.start()?;
+    let owner = case.start()?;
     assert_eq!(case.plan()?, conflict);
-    unchanged()
+    unchanged()?;
+    drop(owner);
+    let record = case._fixture.finish()?;
+    assert_eq!(record.requests, [VALIDATE; 3]);
+    assert!(record.uploaded.is_empty());
+    Ok(())
 }
 
 #[test]
