@@ -1,7 +1,7 @@
 use crate::library::{Content, Library, Node, ROOT};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Limited, channel::Channel};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONTENT_LENGTH, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -38,7 +38,7 @@ pub enum Fault {
     ShortListing,
     /// Do the work, then close the connection without a reply.
     LostReply,
-    /// Do the work, then close the connection halfway through the reply.
+    /// Do the work, then close the connection halfway through the reply. An empty reply is lost.
     CutReply,
     /// Accept half of the bytes in one upload chunk, then close the connection.
     CutUpload,
@@ -70,8 +70,16 @@ struct Session {
     name: String,
     parent: u64,
     length: usize,
-    bytes: Vec<u8>,
-    finished: bool,
+    /// Bytes in storage. `None` before the first chunk and after a cancel.
+    stored: Option<Vec<u8>>,
+    /// The offset put.io last recorded. A cut leaves it behind until the next HEAD.
+    recorded: usize,
+}
+
+impl Session {
+    fn offset(&self) -> usize {
+        self.stored.as_ref().map_or(0, Vec::len)
+    }
 }
 
 struct State {
@@ -80,7 +88,7 @@ struct State {
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
     unexpected: Vec<String>,
-    uploads: Vec<Session>,
+    uploads: Vec<Option<Session>>,
     received: usize,
     open: usize,
     peak: usize,
@@ -228,6 +236,13 @@ impl Drop for Cloud {
         if let Some(server) = self.server.take() {
             let _ = server.join();
         }
+        if !thread::panicking() {
+            assert_eq!(
+                self.unexpected(),
+                [""; 0],
+                "the lab saw unexpected requests"
+            );
+        }
     }
 }
 
@@ -344,7 +359,7 @@ async fn answer(
     state: Arc<Mutex<State>>,
     request: Request<Incoming>,
 ) -> io::Result<Response<Channel<Bytes, io::Error>>> {
-    let _open = Open::new(&state);
+    let open = Open::new(&state);
     let (head, body) = request.into_parts();
     let text = |name: &str| {
         let value = head.headers.get(name)?;
@@ -384,7 +399,12 @@ async fn answer(
         }
         (fault, state.link)
     };
+    let quota = match call.host.as_str() {
+        API => lock(&state).exceeded(&call),
+        _ => None,
+    };
     let refusal = match fault {
+        _ if quota.is_some() => quota,
         Some(Fault::Unavailable) => Some(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailable",
@@ -397,18 +417,17 @@ async fn answer(
         _ => None,
     };
     let reply = if let Some(reply) = refusal {
+        drain(body).await;
         Some(reply)
     } else if call.host == UPLOAD && call.method == Method::PATCH {
-        Some(receive(&state, &call, body, fault, link).await?)
+        receive(&state, &call, body, fault, link).await?
     } else {
         if let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await {
             call.body = body.to_bytes();
         }
         let mut state = lock(&state);
         match call.host.as_str() {
-            API => state
-                .exceeded(&call)
-                .or_else(|| state.route(&call, fault == Some(Fault::ShortListing))),
+            API => state.route(&call, fault == Some(Fault::ShortListing)),
             UPLOAD => state.upload(&call),
             MEDIA => state.media(&call),
             _ => None,
@@ -418,12 +437,24 @@ async fn answer(
         lock(&state).unexpected.push(line);
         refuse(StatusCode::NOT_FOUND, "NotFound")
     });
+    let length = reply.body.len();
+    let void = match fault {
+        Some(Fault::CutUpload) => true,
+        Some(Fault::Corrupt) => length == 0,
+        _ => false,
+    };
+    if void {
+        let line = format!("{fault:?} had nothing to change");
+        lock(&state).unexpected.push(line);
+    }
     match fault {
         Some(Fault::Stall) => std::future::pending().await,
+        Some(Fault::CutReply) if length == 0 => {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         Some(Fault::LostReply) => return Err(io::ErrorKind::ConnectionAborted.into()),
-        _ => tokio::time::sleep(link.delay).await,
+        _ => wait(link.delay).await,
     }
-    let length = reply.body.len();
     let mut response = Response::builder().status(reply.status);
     if reply.status != StatusCode::NO_CONTENT && call.method != Method::HEAD {
         response = response.header(CONTENT_LENGTH, length);
@@ -433,13 +464,14 @@ async fn answer(
     }
     let (mut sender, channel) = Channel::new(1);
     tokio::spawn(async move {
+        let _open = open;
         let cut = fault == Some(Fault::CutReply);
         let end = if cut { length / 2 } else { length };
         let mut at = 0;
         while at < end {
             let next = end.min(at + BLOCK as u64);
             if at > 0 {
-                tokio::time::sleep(link.pace).await;
+                wait(link.pace).await;
             }
             let mut block = reply.body.read(at, (next - at) as usize);
             if fault == Some(Fault::Corrupt) && (at..next).contains(&(length / 2)) {
@@ -457,22 +489,42 @@ async fn answer(
     response.body(channel).map_err(io::Error::other)
 }
 
+/// Read and drop the rest of a refused request, so the client hears the refusal.
+async fn drain(mut body: Incoming) {
+    while let Some(Ok(_)) = body.frame().await {}
+}
+
+async fn wait(time: Duration) {
+    if !time.is_zero() {
+        tokio::time::sleep(time).await;
+    }
+}
+
 async fn receive(
     state: &Mutex<State>,
     call: &Call,
     mut body: Incoming,
     fault: Option<Fault>,
     link: Link,
-) -> io::Result<Reply> {
-    let mut at = match lock(state).resume(call) {
-        Ok(at) => at,
-        Err(reply) => return Ok(reply),
+) -> io::Result<Option<Reply>> {
+    let resumed = lock(state).resume(call);
+    let (mut at, length) = match resumed {
+        Ok(place) => place,
+        Err(reply) => {
+            drain(body).await;
+            return Ok(Some(reply));
+        }
     };
-    let expected = call
-        .header("Content-Length")
-        .and_then(|n| n.parse::<usize>().ok());
-    let stop = match (fault, expected) {
-        (Some(Fault::CutUpload), Some(length)) => at + length / 2,
+    let sent = body
+        .size_hint()
+        .exact()
+        .and_then(|n| usize::try_from(n).ok());
+    let Some(sent) = sent.filter(|sent| *sent <= length - at) else {
+        drain(body).await;
+        return Ok(None);
+    };
+    let stop = match fault {
+        Some(Fault::CutUpload) if sent > 1 => at + sent / 2,
         _ => usize::MAX,
     };
     while let Some(frame) = body.frame().await {
@@ -482,17 +534,19 @@ async fn receive(
         };
         for block in data.chunks(BLOCK) {
             let block = &block[..block.len().min(stop - at)];
-            if let Err(reply) = lock(state).append(call, at, block) {
-                return Ok(reply);
+            let appended = lock(state).append(call, at, block);
+            if let Err(reply) = appended {
+                drain(body).await;
+                return Ok(Some(reply));
             }
             at += block.len();
             if at == stop {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            tokio::time::sleep(link.pace).await;
+            wait(link.pace).await;
         }
     }
-    Ok(lock(state).finish(call, at))
+    Ok(Some(lock(state).finish(call, at)))
 }
 
 fn timestamp(tick: u64) -> String {
@@ -754,16 +808,16 @@ impl State {
         })
     }
 
-    fn session(&mut self, call: &Call) -> Result<&mut Session, Reply> {
+    fn session(&mut self, call: &Call) -> Result<&mut Option<Session>, Reply> {
         let gone = || tus(StatusCode::NOT_FOUND, vec![]);
         if !self.authorized(call) {
-            return Err(tus(StatusCode::UNAUTHORIZED, vec![]));
+            return Err(refuse(StatusCode::UNAUTHORIZED, "invalid_token"));
         }
         let id = call.path.strip_prefix("/files/").ok_or_else(gone)?;
         let index = usize::from_str_radix(id, 16).map_err(|_| gone())?;
         self.uploads
             .get_mut(index)
-            .filter(|session| session.length != usize::MAX)
+            .filter(|session| session.is_some())
             .ok_or_else(gone)
     }
 
@@ -775,29 +829,31 @@ impl State {
             return self.create(call);
         }
         let session = match self.session(call) {
-            Ok(session) => session,
+            Ok(session) => session.as_mut()?,
             Err(reply) => return Some(reply),
         };
         match call.method {
-            Method::HEAD => Some(tus(
-                StatusCode::OK,
-                vec![
-                    ("Upload-Length", session.length.to_string()),
-                    ("Upload-Offset", session.bytes.len().to_string()),
-                ],
-            )),
-            Method::DELETE => {
-                session.length = usize::MAX;
-                session.bytes = Vec::new();
-                Some(tus(StatusCode::NO_CONTENT, vec![]))
+            Method::HEAD => {
+                session.recorded = session.offset();
+                Some(tus(
+                    StatusCode::OK,
+                    vec![
+                        ("Upload-Length", session.length.to_string()),
+                        ("Upload-Offset", session.recorded.to_string()),
+                    ],
+                ))
             }
+            Method::DELETE => Some(match session.stored.take() {
+                Some(_) => tus(StatusCode::NO_CONTENT, vec![]),
+                None => tus(StatusCode::INTERNAL_SERVER_ERROR, vec![]),
+            }),
             _ => None,
         }
     }
 
     fn create(&mut self, call: &Call) -> Option<Reply> {
         if !self.authorized(call) {
-            return Some(tus(StatusCode::UNAUTHORIZED, vec![]));
+            return Some(refuse(StatusCode::UNAUTHORIZED, "invalid_token"));
         }
         let mut fields = HashMap::new();
         for field in call.header("Upload-Metadata")?.split(',') {
@@ -809,47 +865,67 @@ impl State {
             return None;
         }
         let location = format!("https://{UPLOAD}/files/{:032x}", self.uploads.len());
-        self.uploads.push(Session {
+        self.uploads.push(Some(Session {
             name: fields.remove("name")?,
             parent: fields.get("parent_id")?.parse().ok()?,
             length: call.header("Upload-Length")?.parse().ok()?,
-            bytes: Vec::new(),
-            finished: false,
-        });
+            stored: None,
+            recorded: 0,
+        }));
         Some(tus(StatusCode::CREATED, vec![("Location", location)]))
     }
 
-    fn resume(&mut self, call: &Call) -> Result<usize, Reply> {
-        let offset = call.header("Upload-Offset").and_then(|n| n.parse().ok());
-        let session = self.session(call)?;
-        if session.finished {
-            return Err(tus(StatusCode::NOT_FOUND, vec![]));
+    /// Accept a chunk at the recorded offset. Offset zero starts over.
+    fn resume(&mut self, call: &Call) -> Result<(usize, usize), Reply> {
+        let status = |status| Err(tus(status, vec![]));
+        let Some(session) = self.session(call)? else {
+            return status(StatusCode::NOT_FOUND);
+        };
+        if call.header("Content-Type") != Some("application/offset+octet-stream") {
+            return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
-        offset
-            .filter(|offset| *offset == session.bytes.len())
-            .ok_or_else(|| tus(StatusCode::CONFLICT, vec![]))
+        let Some(offset) = call.header("Upload-Offset").and_then(|n| n.parse().ok()) else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        if session.recorded != offset {
+            return status(StatusCode::CONFLICT);
+        }
+        if offset == 0 {
+            session.stored = Some(Vec::new());
+        } else if session.offset() != offset {
+            session.recorded = session.offset();
+            return status(StatusCode::CONFLICT);
+        }
+        Ok((offset, session.length))
     }
 
     fn append(&mut self, call: &Call, at: usize, block: &[u8]) -> Result<(), Reply> {
-        let session = self.session(call)?;
-        if session.bytes.len() != at || block.len() > session.length - at {
-            return Err(tus(StatusCode::CONFLICT, vec![]));
+        let stored = self
+            .session(call)?
+            .as_mut()
+            .and_then(|session| session.stored.as_mut());
+        match stored.filter(|stored| stored.len() == at) {
+            Some(stored) => stored.extend_from_slice(block),
+            None => return Err(tus(StatusCode::CONFLICT, vec![])),
         }
-        session.bytes.extend_from_slice(block);
         Ok(())
     }
 
+    /// Record the new offset. The last byte ends the session, even when saving the file fails.
     fn finish(&mut self, call: &Call, end: usize) -> Reply {
         let mut headers = vec![("Upload-Offset", end.to_string())];
-        let session = match self.session(call) {
-            Ok(session) => session,
+        let slot = match self.session(call) {
+            Ok(slot) => slot,
             Err(reply) => return reply,
         };
-        if end == session.length && !session.finished {
-            session.finished = true;
-            let (parent, name) = (session.parent, session.name.clone());
-            let bytes = session.bytes.clone().into();
-            let (id, crc32) = self.library.upload(parent, &name, bytes);
+        if let Some(session) = slot.as_mut() {
+            session.recorded = end;
+        }
+        if let Some(done) = slot.take_if(|session| session.length == end) {
+            let bytes = done.stored.unwrap_or_default().into();
+            let Some((id, crc32)) = self.library.upload(done.parent, &done.name, bytes) else {
+                return tus(StatusCode::INTERNAL_SERVER_ERROR, vec![]);
+            };
             headers.push(("Putio-File-Id", id.to_string()));
             headers.push(("Putio-File-Crc32", format!("{crc32:08x}")));
         }

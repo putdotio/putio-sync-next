@@ -2016,6 +2016,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keyring",
+ "percent-encoding",
  "putio-sdk",
  "rcgen",
  "reqwest",

@@ -1,4 +1,5 @@
 use hyper::body::Bytes;
+use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -121,27 +122,30 @@ impl Library {
         self.insert(parent, name.into(), Some((content, crc32)))
     }
 
-    /// Save finished upload bytes as put.io does. A missing parent becomes the root.
-    /// A taken name gains the new file's ID.
-    pub(crate) fn upload(&mut self, parent: u64, name: &str, bytes: Bytes) -> (u64, u32) {
-        let parent = if self.node(parent).is_some_and(|node| node.file.is_none()) {
-            parent
+    /// Save finished upload bytes, or refuse as put.io does. It decodes percent codes in the
+    /// name, and adds a suffix when another item has that name in any letter case.
+    pub(crate) fn upload(&mut self, parent: u64, name: &str, bytes: Bytes) -> Option<(u64, u32)> {
+        let folder = self.node(parent).is_some_and(|node| node.file.is_none());
+        let name = percent_decode_str(name).decode_utf8_lossy().into_owned();
+        let valid = !name.trim().is_empty() && !name.contains('/') && name.chars().count() <= 255;
+        if !valid || (parent != ROOT && !folder) {
+            return None;
+        }
+        let same = |node: &Node| node.name.to_lowercase() == name.to_lowercase();
+        let name = if self.children(parent).any(|(_, node)| same(node)) {
+            match name.rsplit_once('.') {
+                Some((stem, extension)) if extension == extension.to_lowercase() => {
+                    format!("{stem} {}.{extension}", self.next)
+                }
+                Some((stem, _)) => format!("{stem} {}", self.next),
+                None => format!("{name} {}", self.next),
+            }
         } else {
-            ROOT
-        };
-        let taken = self.children(parent).any(|(_, node)| node.name == name);
-        let name = if taken {
-            let (stem, extension) = match name.rfind('.') {
-                Some(dot) if dot > 0 => name.split_at(dot),
-                _ => (name, ""),
-            };
-            format!("{stem} {}{extension}", self.next)
-        } else {
-            name.to_owned()
+            name
         };
         let content = Content::Uploaded(bytes);
         let crc32 = content.crc32();
-        (self.insert(parent, name, Some((content, crc32))), crc32)
+        Some((self.insert(parent, name, Some((content, crc32))), crc32))
     }
 
     /// The whole content of one file.
