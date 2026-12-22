@@ -44,6 +44,13 @@ pub struct Listener {
     user: String,
 }
 
+#[must_use]
+#[derive(Debug)]
+pub enum Exchange {
+    Acknowledged,
+    Unacknowledged(io::Error),
+}
+
 impl Listener {
     pub fn bind(id: u128) -> io::Result<Self> {
         let user = identity::current()?;
@@ -56,12 +63,17 @@ impl Listener {
         self.exchange(dispatch).await
     }
 
-    pub async fn serve_next(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
+    pub async fn serve_next(
+        &mut self,
+        dispatch: impl FnOnce(Command) -> Reply,
+    ) -> io::Result<Exchange> {
         self.connect().await?;
-        if let Err(error) = self.exchange(dispatch).await {
-            eprintln!("Fixture connection closed: {}", error.kind());
-        }
-        self.pipe.disconnect()
+        let outcome = match self.exchange(dispatch).await {
+            Ok(()) => Exchange::Acknowledged,
+            Err(error) => Exchange::Unacknowledged(error),
+        };
+        self.pipe.disconnect()?;
+        Ok(outcome)
     }
 
     async fn connect(&self) -> io::Result<()> {
@@ -132,9 +144,13 @@ mod tests {
                     .security_qos_flags(SECURITY_IDENTIFICATION)
                     .open(name(id))?;
                 partial.write_all(b"[6,").await?;
-                listener
+                let outcome = listener
                     .serve_next(|_| panic!("partial request dispatched"))
                     .await?;
+                assert!(
+                    matches!(outcome, Exchange::Unacknowledged(ref e) if e.kind() == io::ErrorKind::TimedOut),
+                    "{outcome:?}"
+                );
                 drop(partial);
                 let server = tokio::spawn(listener.serve_once(|command| {
                     assert!(matches!(command, Command::Snapshot));
@@ -145,6 +161,43 @@ mod tests {
                     "still serving"
                 );
                 server.await??;
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn listener_serves_a_verified_client_after_rejecting_a_peer() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let id = (u128::from(std::process::id()) << 64) + 4;
+                let mut listener = Listener::bind(id)?;
+                let mut rejected = ClientOptions::new()
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(name(id))?;
+                let user = std::mem::replace(&mut listener.user, "S-1-0-0".into());
+                timeout(Duration::from_secs(3), send(&mut rejected, Command::Stop)).await??;
+                let outcome = listener
+                    .serve_next(|_| panic!("rejected Stop dispatched"))
+                    .await?;
+                assert!(
+                    matches!(outcome, Exchange::Unacknowledged(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                    "{outcome:?}"
+                );
+                drop(rejected);
+                listener.user = user;
+                let server = tokio::spawn(async move {
+                    listener
+                        .serve_next(|command| {
+                            assert!(matches!(command, Command::Snapshot));
+                            Err("verified after rejection".into())
+                        })
+                        .await
+                });
+                let reply = timeout(Duration::from_secs(5), call(id, Command::Snapshot)).await?;
+                assert_eq!(reply.unwrap_err().to_string(), "verified after rejection");
+                assert!(matches!(server.await??, Exchange::Acknowledged));
                 Ok(())
             })
     }
@@ -168,7 +221,10 @@ mod tests {
                         .is_pending()
                 );
                 let server = tokio::spawn(async move {
-                    listener.serve_next(|_| Err("first".into())).await?;
+                    assert!(matches!(
+                        listener.serve_next(|_| Err("first".into())).await?,
+                        Exchange::Acknowledged
+                    ));
                     listener.serve_once(|_| Err("second".into())).await
                 });
                 send(&mut first, Command::Snapshot).await?;
