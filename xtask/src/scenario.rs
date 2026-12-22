@@ -113,7 +113,7 @@ mod local {
             && replay.seed == 42)
     }
 
-    pub(super) fn compare(seed: u64, samples: u8, action: &str) -> io::Result<()> {
+    pub(super) fn compare(seed: u64, samples: u8, action: &str, release: bool) -> io::Result<()> {
         sync_testkit::api::reject_ambient_auth()?;
         if !runner::checkout_root() {
             return Err(io::Error::other(runner::ROOT_REMEDY));
@@ -128,8 +128,14 @@ mod local {
         runner::require_clean_source()?;
         let revision = runner::revision()?;
         let mut scratch = Scratch::open()?;
-        scratch.build(false)?;
-        let result = Command::new(scratch.path().join("debug/sync-testkit"))
+        let binary = if release {
+            scratch.build_release()?;
+            "release/sync-testkit"
+        } else {
+            scratch.build(false)?;
+            "debug/sync-testkit"
+        };
+        let result = Command::new(scratch.path().join(binary))
             .args([action, &seed.to_string(), &samples.to_string()])
             .output()?;
         scratch.close()?;
@@ -217,19 +223,22 @@ struct Request<'a> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn comparison_options(args: &[String]) -> Option<(u64, u8)> {
+fn comparison_options(args: &[String]) -> Option<(u64, u8, bool)> {
     let mut seed = None;
     let mut samples = None;
-    for pair in args.chunks(2) {
-        match pair {
-            [flag, value] if flag == "--seed" && seed.is_none() => seed = Some(value.parse().ok()?),
-            [flag, value] if flag == "--samples" && samples.is_none() => {
-                samples = Some(value.parse().ok().filter(|n| (2..=50).contains(n))?)
+    let mut release = false;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--release" if !release => release = true,
+            "--seed" if seed.is_none() => seed = Some(args.next()?.parse().ok()?),
+            "--samples" if samples.is_none() => {
+                samples = Some(args.next()?.parse().ok().filter(|n| (2..=50).contains(n))?)
             }
             _ => return None,
         }
     }
-    Some((seed.unwrap_or(42), samples.unwrap_or(0)))
+    Some((seed.unwrap_or(42), samples.unwrap_or(0), release))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -238,11 +247,11 @@ pub fn compare(args: &[String]) -> ExitCode {
         [first, rest @ ..] if first == "resume" => ("resume", rest),
         _ => ("compare", args),
     };
-    let Some((seed, samples)) = comparison_options(args) else {
-        eprintln!("Use cargo xtask compare [resume] [--seed N] [--samples 2..50]");
+    let Some((seed, samples, release)) = comparison_options(args) else {
+        eprintln!("Use cargo xtask compare [resume] [--release] [--seed N] [--samples 2..50]");
         return ExitCode::from(2);
     };
-    match local::compare(seed, samples, action) {
+    match local::compare(seed, samples, action, release) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -262,9 +271,12 @@ fn comparison_requires_bounded_explicit_samples() {
                 .collect::<Vec<_>>(),
         )
     };
-    assert_eq!(parse(""), Some((42, 0)));
-    assert_eq!(parse("--samples 50 --seed 0"), Some((0, 50)));
+    assert_eq!(parse(""), Some((42, 0, false)));
+    assert_eq!(parse("--samples 50 --seed 0"), Some((0, 50, false)));
+    assert_eq!(parse("--samples 2 --release --seed 0"), Some((0, 2, true)));
     for invalid in [
+        "--release --release",
+        "--seed --release",
         "--seed",
         "--seed 1 --seed 2",
         "--samples 0",

@@ -80,6 +80,7 @@ fn run(
             isolated(root, &tools.join("inspect")).args(["putio-sync/sync.db", NAME]),
         )?
         .output()?;
+        super::compare::check_library(&local, &[NAME], Some(".putio-sync-tmp"))?;
         let bytes = fs::read(local.join(NAME))?;
         if !state.status.success() || state.stdout != expected.as_bytes() || bytes != local_bytes {
             return Err(io::Error::other(

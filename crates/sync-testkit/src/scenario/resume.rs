@@ -12,9 +12,16 @@ use sync_testkit::scratch::Scratch;
 
 struct Sample {
     elapsed: u128,
+    daemon: Option<DaemonTiming>,
     user: u128,
     system: u128,
     rss: u128,
+}
+
+struct DaemonTiming {
+    visible: u128,
+    status: u128,
+    teardown: u128,
 }
 
 fn reap(mut child: Process, start: Instant) -> io::Result<(ExitStatus, Sample)> {
@@ -26,6 +33,7 @@ fn reap(mut child: Process, start: Instant) -> io::Result<(ExitStatus, Sample)> 
                 status,
                 Sample {
                     elapsed: start.elapsed().as_micros(),
+                    daemon: None,
                     user: micros(usage.ru_utime),
                     system: micros(usage.ru_stime),
                     rss: usage.ru_maxrss as u128 * if cfg!(target_os = "linux") { 1024 } else { 1 },
@@ -134,6 +142,7 @@ impl Job {
             require(daemon.0.try_wait()?.is_none(), "Recovery daemon exited.")?;
             self.target.try_exists()
         })?;
+        let visible = start.elapsed().as_micros();
         let snapshot = compare::command(self.profile.path(), &["status"])?;
         require(
             snapshot.contains(" | Committed | "),
@@ -142,11 +151,25 @@ impl Job {
         let elapsed = start.elapsed().as_micros();
         daemon.0.kill()?;
         let (_, mut sample) = reap(daemon, start)?;
+        sample.daemon = Some(DaemonTiming {
+            visible,
+            status: elapsed - visible,
+            teardown: sample.elapsed - elapsed,
+        });
         sample.elapsed = elapsed;
         Ok(sample)
     }
 
     fn verify(self) -> io::Result<Value> {
+        let library = self
+            .target
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing library."))?;
+        if self.go.is_some() {
+            compare::check_library(library, &[NAME], Some(".putio-sync-tmp"))?;
+        } else {
+            compare::check_library(library, &[NAME, ".putio-sync-root"], None)?;
+        }
         require(
             fs::read(&self.target)? == self.seed.to_be_bytes(),
             "Wrong recovered bytes.",
@@ -229,6 +252,20 @@ impl Series {
             report["measured"] = json!({"batch_us":compare::summary(&self.wall),
                 "restart_us":stats(|s|s.elapsed),"user_cpu_us":stats(|s|s.user),
                 "system_cpu_us":stats(|s|s.system),"peak_rss_bytes":stats(|s|s.rss)});
+            let phases: Vec<_> = self
+                .samples
+                .iter()
+                .filter_map(|s| s.daemon.as_ref())
+                .collect();
+            if !phases.is_empty() {
+                let phase = |field: fn(&DaemonTiming) -> u128| {
+                    compare::summary(&phases.iter().map(|p| field(p)).collect::<Vec<_>>())
+                };
+                let measured = &mut report["measured"];
+                measured["target_visible_us"] = phase(|p| p.visible);
+                measured["status_us"] = phase(|p| p.status);
+                measured["teardown_us"] = phase(|p| p.teardown);
+            }
         }
         report
     }
@@ -286,6 +323,8 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
         results.push(json!({"workers":workers,"go":go.report(),"rust":rust.report()}));
     }
     let mut report = json!({"version":1,"seed":seed,
+        "rust_build_directory":compare::build_directory()?,
+        "rust_debug_assertions":cfg!(debug_assertions),
         "revision":sync_testkit::runner::revision()?,"case":"truncated-download",
         "scope":"Four independent profiles. CPU and peak RSS per restarted process. Go once exit vs Rust daemon receipt via CLI. No throughput comparison.",
         "results":results});

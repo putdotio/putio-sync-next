@@ -51,6 +51,35 @@ pub(super) fn pair(root: &Path, library: &Path, mode: &str) -> io::Result<String
     Ok(expected)
 }
 
+pub(super) fn check_library(
+    library: &Path,
+    expected: &[&str],
+    scratch: Option<&str>,
+) -> io::Result<()> {
+    let mut count = 0;
+    let mut found = false;
+    for entry in fs::read_dir(library)? {
+        let entry = entry?;
+        if scratch.is_some_and(|name| entry.file_name() == name) {
+            require(
+                entry.file_type()?.is_dir() && fs::read_dir(entry.path())?.next().is_none(),
+                "Expected an empty legacy scratch directory.",
+            )?;
+            found = true;
+            continue;
+        }
+        require(
+            entry.file_type()?.is_file() && expected.iter().any(|name| entry.file_name() == *name),
+            "Unexpected library entry.",
+        )?;
+        count += 1;
+    }
+    require(
+        count == expected.len() && found == scratch.is_some(),
+        "Missing library entry.",
+    )
+}
+
 fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
     let fixture = Fixture::start(seed)?;
     let dir = home()?;
@@ -80,6 +109,7 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
         let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
         drop(daemon);
         let item = decision(&plan, local == seed.to_be_bytes())?;
+        check_library(&library, &[NAME, ".putio-sync-root"], None)?;
         let bytes = fs::read(library.join(NAME))?;
         require(
             bytes == local && fs::read(root.join("replica.json"))? == replica,
@@ -186,6 +216,21 @@ fn scenario(seed: u64, equal: bool, samples: u8) -> io::Result<Value> {
     Ok(outcome)
 }
 
+pub(super) fn build_directory() -> io::Result<&'static str> {
+    let exe = std::env::current_exe()?;
+    Ok(
+        match exe
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|s| s.to_str())
+        {
+            Some("release") => "release",
+            Some("debug") => "debug",
+            _ => "unknown",
+        },
+    )
+}
+
 pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
     require(
         samples == 0 || (2..=50).contains(&samples),
@@ -198,7 +243,9 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
     let report = json!({
         "version": 1, "seed": seed, "file": NAME, "phases": ["first", "restart"],
         "go": "v2.1.4 once, loopback GET overlay, Bolt inspection",
-        "rust": "debug fixture daemon, local replica, read-only CLI plan",
+        "rust": "fixture daemon, local replica, read-only CLI plan",
+        "rust_build_directory": build_directory()?,
+        "rust_debug_assertions": cfg!(debug_assertions),
         "limits": "Different work; no speed ratio. Requested poll sleep: 100 us. No transfers.",
         "rust_head": sync_testkit::runner::revision()?,
         "clean": sync_testkit::runner::require_clean_source().is_ok(),
@@ -212,6 +259,32 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_requires_exact_library_files() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(NAME), b"local")?;
+        check_library(dir.path(), &[NAME], None)?;
+        fs::write(dir.path().join("conflict"), b"local")?;
+        assert!(check_library(dir.path(), &[NAME], None).is_err());
+        fs::remove_file(dir.path().join("conflict"))?;
+        let expected = [NAME, ".putio-sync-root"];
+        assert!(check_library(dir.path(), &expected, None).is_err());
+        assert!(check_library(dir.path(), &[NAME], Some(expected[1])).is_err());
+        let marker = dir.path().join(expected[1]);
+        fs::create_dir(&marker)?;
+        assert!(check_library(dir.path(), &expected, None).is_err());
+        check_library(dir.path(), &[NAME], Some(expected[1]))?;
+        let extra = marker.join("unexpected");
+        fs::write(&extra, b"copy")?;
+        assert!(check_library(dir.path(), &[NAME], Some(expected[1])).is_err());
+        fs::remove_file(extra)?;
+        fs::remove_dir(&marker)?;
+        fs::write(marker, b"marker")?;
+        assert!(check_library(dir.path(), &[NAME], Some(expected[1])).is_err());
+        check_library(dir.path(), &expected, None)?;
+        Ok(())
+    }
 
     #[test]
     fn plan_requires_the_exact_file_and_decision() {
