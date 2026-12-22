@@ -316,3 +316,33 @@ fn a_scan_ends_when_its_client_leaves() -> io::Result<()> {
     assert_eq!(shows.lab.cloud.take_requests(), [""; 0]);
     shows.prompt(Command::Snapshot).map(drop)
 }
+
+#[test]
+fn queued_commands_run_in_the_order_they_arrived() -> io::Result<()> {
+    let shows = Shows::new(3, 10)?;
+    let revision = shows.daemon.call(Command::Snapshot)?.revision;
+    for round in 0..20 {
+        shows.lab.cloud.set_link(Link {
+            delay: Duration::from_millis(30),
+            pace: Duration::ZERO,
+        });
+        let send = |command| -> io::Result<UnixStream> {
+            let stream = UnixStream::connect(shows.lab.profile().join(SOCKET))?;
+            wire::send(&stream, command)?;
+            Ok(stream)
+        };
+        let first = revision + round * 10;
+        let mut waiting = vec![send(Command::Folders)?];
+        for step in 0..10 {
+            waiting.push(send(Command::SetLimit {
+                revision: first + step,
+                kib: 100 + step as u32,
+            })?);
+        }
+        for stream in waiting {
+            let reply: sync_client::Reply = wire::receive(stream)?;
+            assert!(reply.is_ok(), "round {round}: {reply:?}");
+        }
+    }
+    Ok(())
+}

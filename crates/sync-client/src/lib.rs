@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub mod pipe;
 pub mod wire;
 #[cfg(unix)]
-pub use unix::{Responder, SOCKET, call, check_profile, request, respond};
+pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
@@ -317,6 +317,13 @@ mod unix {
     pub fn request(stream: UnixStream) -> io::Result<(Command, Responder)> {
         check_peer(&stream)?;
         let command = receive(&stream, Duration::from_secs(1))?;
+        Ok((command, Responder(stream)))
+    }
+
+    /// Decode a request whose bytes were already read from `stream`.
+    pub fn received(stream: UnixStream, frame: &[u8]) -> io::Result<(Command, Responder)> {
+        check_peer(&stream)?;
+        let command = wire::receive(frame)?;
         Ok((command, Responder(stream)))
     }
 

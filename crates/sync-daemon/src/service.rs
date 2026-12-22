@@ -4,18 +4,21 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use std::{env, fs};
+#[cfg(feature = "fixture")]
+use sync_client::request;
 #[cfg(test)]
 use sync_client::respond;
-use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request};
+use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, received, wire};
 use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
-use tokio::task::JoinSet;
 
 const READERS: usize = 32;
-const BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
 mod folders;
@@ -100,7 +103,7 @@ fn serve(
         }
     }
     loop {
-        let delay = if inbox.deferred.borrow().is_empty() {
+        let delay = if inbox.is_idle() {
             #[cfg(feature = "fixture")]
             let download = owner
                 .next_download(&mut profile, root, &mut downloads, || {
@@ -111,14 +114,14 @@ fn serve(
                 })
                 .unwrap_or_else(|error| {
                     eprintln!("Cannot schedule fixture downloads: {}", error.kind());
-                    Some(std::time::Duration::from_secs(30))
+                    Some(Duration::from_secs(30))
                 });
-            let delay = if inbox.deferred.borrow().is_empty() {
+            let delay = if inbox.is_idle() {
                 owner
                     .next_upload(&mut profile, root, &runtime, &mut wakeups)
                     .unwrap_or_else(|error| {
                         eprintln!("Cannot schedule uploads: {}", error.kind());
-                        Some(std::time::Duration::from_secs(30))
+                        Some(Duration::from_secs(30))
                     })
             } else {
                 None
@@ -135,7 +138,7 @@ fn serve(
             if let Some(delay) = delay {
                 #[cfg(feature = "fixture")]
                 sync_testkit::save_barrier(root, "UploadTimer")?;
-                let delay = delay.min(std::time::Duration::from_secs(60));
+                let delay = delay.min(Duration::from_secs(60));
                 let Ok(result) =
                     runtime.block_on(async { tokio::time::timeout(delay, inbox.request()).await })
                 else {
@@ -234,16 +237,56 @@ fn serve(
     }
 }
 
-fn read_request(stream: tokio::net::UnixStream) -> io::Result<(Command, Responder)> {
-    let stream = stream.into_std()?;
-    stream.set_nonblocking(false)?;
-    request(stream)
+struct Reader {
+    stream: tokio::net::UnixStream,
+    frame: Vec<u8>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Reader {
+    fn new(stream: tokio::net::UnixStream) -> Self {
+        Self {
+            stream,
+            frame: Vec::new(),
+            deadline: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut buf = [0; 8192];
+        while self.frame.len() <= wire::MAX_FRAME && self.stream.poll_read_ready(cx)?.is_ready() {
+            match self.stream.try_read(&mut buf) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(count) => {
+                    self.frame.extend_from_slice(&buf[..count]);
+                    if buf[..count].contains(&b'\n') {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        if self.frame.len() > wire::MAX_FRAME {
+            return Poll::Ready(Ok(()));
+        }
+        self.deadline
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+
+    fn finish(self) -> io::Result<(Command, Responder)> {
+        let stream = self.stream.into_std()?;
+        stream.set_nonblocking(false)?;
+        received(stream, &self.frame)
+    }
 }
 
 struct Inbox {
     listener: tokio::net::UnixListener,
     deferred: RefCell<VecDeque<(Command, Responder)>>,
-    reading: RefCell<JoinSet<io::Result<(Command, Responder)>>>,
+    readers: RefCell<VecDeque<Reader>>,
 }
 
 impl Inbox {
@@ -293,36 +336,40 @@ impl Inbox {
         Self {
             listener,
             deferred: RefCell::default(),
-            reading: RefCell::default(),
+            readers: RefCell::default(),
         }
     }
 
     fn poll_request(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Command, Responder)>> {
-        let mut reading = self.reading.borrow_mut();
-        while reading.len() < READERS
+        let mut readers = self.readers.borrow_mut();
+        while readers.len() < READERS
             && let Poll::Ready(accepted) = self.listener.poll_accept(cx)
         {
             match accepted {
-                Ok((stream, _)) => {
-                    reading.spawn_blocking(|| read_request(stream));
-                }
+                Ok((stream, _)) => readers.push_back(Reader::new(stream)),
                 Err(error) => {
-                    reading.spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        Err(error)
-                    });
-                    break;
+                    std::thread::sleep(Duration::from_millis(100));
+                    return Poll::Ready(Err(error));
                 }
             }
         }
-        match reading.poll_join_next(cx) {
-            Poll::Ready(Some(request)) => Poll::Ready(request.map_err(io::Error::other)?),
-            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        for index in 0..readers.len() {
+            if let Poll::Ready(result) = readers[index].poll(cx) {
+                let reader = readers.remove(index);
+                return Poll::Ready(
+                    result.and_then(|()| reader.ok_or(io::ErrorKind::NotFound)?.finish()),
+                );
+            }
         }
+        Poll::Pending
     }
 
     async fn request(&self) -> io::Result<(Command, Responder)> {
         std::future::poll_fn(|cx| self.poll_request(cx)).await
+    }
+
+    fn is_idle(&self) -> bool {
+        self.deferred.borrow().is_empty() && self.readers.borrow().is_empty()
     }
 
     fn pop(&self) -> Option<(Command, Responder)> {
