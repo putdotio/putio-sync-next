@@ -10,13 +10,13 @@ After successful logout, only the selected profile loses its saved credential.
 
 Remove a managed upload location only after saving a file receipt and checking the session binding.
 
-synced-at: `9dfb72f7b274636023daa90d9a608f00f4bcf06f`
+synced-at: `4dc4cc121142b5e679bfe2d0c3caa5e8dbc1a581`
 
-[Hosted replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50905438868):
+[Hosted replay, attempt 2](https://github.com/putdotio/putio-sync-next/actions/runs/50947194672/attempts/2):
 both platforms refused locked restore, restored both profiles after unlock and caught changed token identity and skipped logout.
 Linux restarted GNOME Keyring. macOS distinguished an unlocked item denial from a locked Keychain.
 Both owners created a session through native storage. Fresh workers resumed at byte four and removed the confirmed session.
-The [local controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7927530223) caught conflicting transfer ownership and missing guidance after a lost reply.
+The [local controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7933836246) caught stale upload writes, missed Stop checks and premature cleanup after a lost reply.
 
 ## Run
 
