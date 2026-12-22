@@ -42,6 +42,9 @@ pub enum Fault {
     Unavailable,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
+    /// Refuse every folder listing for some seconds, as when the quota is spent.
+    /// The reported reset time is `early` seconds too soon.
+    Spent { seconds: u64, early: u64 },
 }
 
 /// How fast every reply travels.
@@ -67,6 +70,7 @@ struct State {
     faults: BTreeMap<usize, Fault>,
     link: Link,
     window: u64,
+    spent_until: Option<(SystemTime, u64)>,
     spent: [usize; 2],
     refused: usize,
 }
@@ -115,6 +119,7 @@ impl Cloud {
             faults: BTreeMap::new(),
             link: Link::default(),
             window: 0,
+            spent_until: None,
             spent: [0; 2],
             refused: 0,
         }));
@@ -285,6 +290,9 @@ async fn answer(
         state.received += 1;
         state.requests.push(line.clone());
         let fault = state.faults.remove(&at);
+        if let Some(Fault::Spent { seconds, early }) = fault {
+            state.spent_until = Some((SystemTime::now() + Duration::from_secs(seconds), early));
+        }
         let quota = state.exceeded(&call);
         let reply = match fault {
             _ if quota.is_some() => refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
@@ -455,6 +463,14 @@ impl State {
             _ => return None,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        if let Some((until, early)) = self.spent_until {
+            if until > SystemTime::now() {
+                self.refused += 1;
+                let until = until.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                return Some((limit, until + 1 - early));
+            }
+            self.spent_until = None;
+        }
         let window = now.as_secs() / WINDOW.as_secs();
         if self.window != window {
             self.window = window;

@@ -24,6 +24,10 @@ impl Shows {
         let mut library = Library::new(224);
         let remote = library.folder(0, "Shows");
         library.grow(remote, folders, files);
+        Self::from(library, remote)
+    }
+
+    fn from(library: Library, remote: u64) -> io::Result<Self> {
         let lab = Lab::new(DAEMON, library)?;
         let local = lab.local("shows")?;
         let daemon = lab.headless(&lab.cloud.token())?;
@@ -171,6 +175,53 @@ fn a_short_rate_limit_delays_a_scan_without_losing_it() -> io::Result<()> {
     assert!(start.elapsed() > Duration::from_secs(1));
     let sent = shows.lab.cloud.take_requests().len();
     assert!(sent <= 104 + LANES, "{sent}");
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_at_any_step_after_the_first_keeps_the_scan() -> io::Result<()> {
+    let shows = Shows::new(20, 20)?;
+    shows.assert_plans()?;
+    let last = shows.lab.cloud.take_requests().len() - 1;
+    for at in [1, 2, last] {
+        shows.lab.cloud.fail(at, Fault::Limited(1));
+        shows.assert_plans()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_limit_between_pages_keeps_the_scan() -> io::Result<()> {
+    let mut library = Library::new(228);
+    let remote = library.folder(0, "Shows");
+    for index in 0..LANES as u64 {
+        let folder = library.folder(remote, format!("{index}"));
+        library.grow(folder, 0, 1_500);
+    }
+    let shows = Shows::from(library, remote)?;
+    shows.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(50),
+        pace: Duration::ZERO,
+    });
+    for at in [4, 7, 10, 13] {
+        shows.lab.cloud.fail(at, Fault::Limited(1));
+        shows.assert_plans()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_spent_quota_delays_a_scan_even_when_the_clock_is_ahead() -> io::Result<()> {
+    let shows = Shows::new(200, 200)?;
+    for early in [0, 60] {
+        shows
+            .lab
+            .cloud
+            .fail(20, Fault::Spent { seconds: 12, early });
+        shows.assert_plans()?;
+        let refused = shows.lab.cloud.take_refused();
+        assert!((1..=6 * LANES).contains(&refused), "{refused}");
+    }
     Ok(())
 }
 

@@ -13,9 +13,11 @@ mod tests;
 pub(super) use tests::restart;
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
-const LISTINGS: usize = 900;
-const LIST: &str = "https://api.put.io/v2/files/list?";
-const PATIENCE: Duration = Duration::from_secs(120);
+const PACED: [(&str, usize); 2] = [
+    ("https://api.put.io/v2/files/list?", 900),
+    ("https://api.put.io/v2/files/list/continue?", 270),
+];
+pub(super) const PATIENCE: Duration = Duration::from_secs(120);
 const UPLOADS: &str = "https://upload.put.io/files/";
 
 /// How the service reaches put.io.
@@ -40,7 +42,7 @@ pub(super) struct Https {
     isolated: bool,
     client: Client,
     window: Duration,
-    listed: Arc<Mutex<VecDeque<Instant>>>,
+    sent: Arc<Mutex<[VecDeque<Instant>; 2]>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
     #[cfg(test)]
@@ -109,7 +111,7 @@ impl Https {
                 isolated: false,
                 client,
                 window,
-                listed: Arc::default(),
+                sent: Arc::default(),
                 retry: Arc::default(),
                 deadlines: Arc::default(),
                 #[cfg(test)]
@@ -131,18 +133,19 @@ impl Https {
         }
     }
 
-    async fn pace(&self) {
+    async fn pace(&self, kind: usize, limit: usize) {
         loop {
             let free = {
-                let mut listed = self.listed.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = &mut sent[kind];
                 let now = Instant::now();
-                while listed.front().is_some_and(|at| *at + self.window <= now) {
-                    listed.pop_front();
+                while sent.front().is_some_and(|at| *at + self.window <= now) {
+                    sent.pop_front();
                 }
-                match listed.front() {
-                    Some(at) if listed.len() >= LISTINGS => *at + self.window,
+                match sent.front() {
+                    Some(at) if sent.len() >= limit => *at + self.window,
                     _ => {
-                        listed.push_back(now);
+                        sent.push_back(now);
                         return;
                     }
                 }
@@ -235,8 +238,11 @@ impl Transport for Https {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.ready(None)?;
-        if request.url.starts_with(LIST) {
-            self.pace().await;
+        let paced = PACED
+            .iter()
+            .position(|(url, _)| request.url.starts_with(url));
+        if let Some(kind) = paced {
+            self.pace(kind, PACED[kind].1).await;
             self.ready(None)?;
         }
         let (method, url) = destination(request.method, &request.url)?;
