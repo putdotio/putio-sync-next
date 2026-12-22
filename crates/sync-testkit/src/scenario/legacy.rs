@@ -16,6 +16,11 @@ pub(super) fn observe(seed: u64, local_bytes: [u8; 8]) -> io::Result<super::comp
     let fixture = Fixture::start(seed)?;
     let dir = home()?;
     let root = dir.path();
+    probe(root, &tools)?;
+    run(seed, local_bytes, &tools, fixture, dir)
+}
+
+pub(super) fn probe(root: &Path, tools: &Path) -> io::Result<()> {
     let version = Process::spawn(
         isolated(root, &tools.join("legacy-sync"))
             .env("FIXTURE_PROBE", "1")
@@ -30,6 +35,17 @@ pub(super) fn observe(seed: u64, local_bytes: [u8; 8]) -> io::Result<super::comp
             "Build Go v2.1.4 as described in testing/legacy.",
         ));
     }
+    Ok(())
+}
+
+fn run(
+    seed: u64,
+    local_bytes: [u8; 8],
+    tools: &Path,
+    fixture: Fixture,
+    dir: sync_testkit::scratch::Scratch,
+) -> io::Result<super::compare::Run> {
+    let root = dir.path();
     let local = root.join("library");
     fs::create_dir(&local)?;
     fs::write(local.join(NAME), local_bytes)?;

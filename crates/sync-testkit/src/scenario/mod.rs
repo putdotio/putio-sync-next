@@ -1,6 +1,7 @@
 mod compare;
 mod legacy;
 mod process;
+mod resume;
 
 use process::{Process, Terminal, Worker, binary, cli, home, isolated, wait};
 use serde_json::json;
@@ -473,6 +474,14 @@ pub fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["__scratch"] {
         return sync_testkit::scratch::serve(|_, _| Err(io::Error::other("Profile cannot build.")));
+    }
+    if let [action, seed, samples] = args.as_slice()
+        && action == "resume"
+    {
+        return resume::run(
+            seed.parse().map_err(io::Error::other)?,
+            samples.parse().map_err(io::Error::other)?,
+        );
     }
     if let [action, seed, samples] = args.as_slice()
         && action == "compare"

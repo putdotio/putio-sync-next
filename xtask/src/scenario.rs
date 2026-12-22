@@ -113,7 +113,7 @@ mod local {
             && replay.seed == 42)
     }
 
-    pub(super) fn compare(seed: u64, samples: u8) -> io::Result<()> {
+    pub(super) fn compare(seed: u64, samples: u8, action: &str) -> io::Result<()> {
         sync_testkit::api::reject_ambient_auth()?;
         if !runner::checkout_root() {
             return Err(io::Error::other(runner::ROOT_REMEDY));
@@ -130,7 +130,7 @@ mod local {
         let mut scratch = Scratch::open()?;
         scratch.build(false)?;
         let result = Command::new(scratch.path().join("debug/sync-testkit"))
-            .args(["compare", &seed.to_string(), &samples.to_string()])
+            .args([action, &seed.to_string(), &samples.to_string()])
             .output()?;
         scratch.close()?;
         if !result.status.success() {
@@ -234,11 +234,15 @@ fn comparison_options(args: &[String]) -> Option<(u64, u8)> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn compare(args: &[String]) -> ExitCode {
+    let (action, args) = match args {
+        [first, rest @ ..] if first == "resume" => ("resume", rest),
+        _ => ("compare", args),
+    };
     let Some((seed, samples)) = comparison_options(args) else {
-        eprintln!("Use cargo xtask compare [--seed N] [--samples 2..50]");
+        eprintln!("Use cargo xtask compare [resume] [--seed N] [--samples 2..50]");
         return ExitCode::from(2);
     };
-    match local::compare(seed, samples) {
+    match local::compare(seed, samples, action) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
