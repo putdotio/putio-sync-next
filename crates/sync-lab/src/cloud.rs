@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio_rustls::rustls::{ServerConfig, crypto::ring};
@@ -76,18 +76,21 @@ struct Session {
     saved: usize,
     /// The offset the upload server expects. A cut leaves it behind until the next HEAD.
     recorded: usize,
+    /// The newest chunk. Older ones may no longer write.
+    writer: usize,
 }
 
 /// Saves the offset when a chunk ends for any reason, including a client that leaves.
 struct Chunk<'a> {
     state: &'a Mutex<State>,
     call: &'a Call,
+    writer: usize,
     at: usize,
 }
 
 impl Drop for Chunk<'_> {
     fn drop(&mut self) {
-        lock(self.state).save(self.call, self.at);
+        lock(self.state).save(self.call, self.writer, self.at);
     }
 }
 
@@ -99,6 +102,8 @@ struct State {
     unexpected: Vec<String>,
     uploads: Vec<Option<Session>>,
     received: usize,
+    blocks: usize,
+    held: watch::Receiver<bool>,
     open: usize,
     peak: usize,
     faults: BTreeMap<usize, Fault>,
@@ -115,6 +120,7 @@ pub struct Cloud {
     address: SocketAddr,
     certificate: Vec<u8>,
     state: Arc<Mutex<State>>,
+    held: watch::Sender<bool>,
     stop: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<()>>,
 }
@@ -143,6 +149,7 @@ impl Cloud {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
+        let (hold, held) = watch::channel(false);
         let state = Arc::new(Mutex::new(State {
             library,
             token: "lab-token".into(),
@@ -151,6 +158,8 @@ impl Cloud {
             unexpected: Vec::new(),
             uploads: Vec::new(),
             received: 0,
+            blocks: 0,
+            held,
             open: 0,
             peak: 0,
             faults: BTreeMap::new(),
@@ -178,6 +187,7 @@ impl Cloud {
             address,
             certificate,
             state,
+            held: hold,
             stop: Some(stop),
             server: Some(server),
         })
@@ -235,8 +245,22 @@ impl Cloud {
         std::mem::take(&mut lock(&self.state).refused)
     }
 
+    /// Stop file bytes after the next block of every transfer, until `release`.
+    pub fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    pub fn release(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// How many blocks of upload bytes were stored so far.
+    pub fn stored_blocks(&self) -> usize {
+        lock(&self.state).blocks
+    }
+
     /// Take the requests this stand-in does not accept, and the faults that changed nothing.
-    /// Any left when the run ends fail it.
+    /// This cancels faults still waiting for their request. Any left when the run ends fail it.
     pub fn take_unexpected(&self) -> Vec<String> {
         let mut state = lock(&self.state);
         let unused = std::mem::take(&mut state.faults);
@@ -486,6 +510,7 @@ async fn answer(
         response = response.header(name, value);
     }
     let (mut sender, channel) = Channel::new(1);
+    let media = call.host == MEDIA;
     tokio::spawn(async move {
         let _open = open;
         let cut = fault == Some(Fault::CutReply);
@@ -493,7 +518,9 @@ async fn answer(
         let mut at = 0;
         while at < end {
             let next = end.min(at + BLOCK as u64);
-            if at > 0 {
+            if at > 0 && media {
+                flow(&state, link).await;
+            } else if at > 0 {
                 wait(link.pace).await;
             }
             let mut block = reply.body.read(at, (next - at) as usize);
@@ -523,6 +550,13 @@ async fn wait(time: Duration) {
     }
 }
 
+/// Pace one block of file bytes, and wait while the test holds them.
+async fn flow(state: &Mutex<State>, link: Link) {
+    wait(link.pace).await;
+    let mut held = lock(state).held.clone();
+    let _ = held.wait_for(|held| !held).await;
+}
+
 async fn receive(
     state: &Mutex<State>,
     call: &Call,
@@ -531,7 +565,7 @@ async fn receive(
     link: Link,
 ) -> io::Result<Option<Reply>> {
     let resumed = lock(state).resume(call);
-    let (at, length) = match resumed {
+    let (at, length, writer) = match resumed {
         Ok(place) => place,
         Err(reply) => {
             drain(body).await;
@@ -546,7 +580,12 @@ async fn receive(
         drain(body).await;
         return Ok(None);
     };
-    let mut chunk = Chunk { state, call, at };
+    let mut chunk = Chunk {
+        state,
+        call,
+        writer,
+        at,
+    };
     let stop = match fault {
         Some(Fault::CutUpload) if sent > 1 => at + sent / 2,
         _ => usize::MAX,
@@ -558,7 +597,7 @@ async fn receive(
         };
         for block in data.chunks(BLOCK) {
             let block = &block[..block.len().min(stop - chunk.at)];
-            let appended = lock(state).append(call, chunk.at, block);
+            let appended = lock(state).append(call, writer, block);
             if let Err(reply) = appended {
                 drain(body).await;
                 return Ok(Some(reply));
@@ -567,12 +606,12 @@ async fn receive(
             if chunk.at == stop {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            wait(link.pace).await;
+            flow(state, link).await;
         }
     }
     let end = chunk.at;
     drop(chunk);
-    Ok(Some(lock(state).finish(call, end)))
+    Ok(Some(lock(state).finish(call, writer, end)))
 }
 
 fn timestamp(tick: u64) -> String {
@@ -902,13 +941,14 @@ impl State {
             stored: None,
             saved: 0,
             recorded: 0,
+            writer: 0,
         }));
         Some(tus(StatusCode::CREATED, vec![("Location", location)]))
     }
 
     /// Accept a chunk at the recorded offset. Offset zero starts over.
     /// The newest chunk wins an overlap. On put.io both keep writing and either can win.
-    fn resume(&mut self, call: &Call) -> Result<(usize, usize), Reply> {
+    fn resume(&mut self, call: &Call) -> Result<(usize, usize, usize), Reply> {
         let status = |status| Err(tus(status, vec![]));
         let Some(session) = self.session(call)? else {
             return status(StatusCode::NOT_FOUND);
@@ -932,40 +972,40 @@ impl State {
         if let Some(stored) = &mut session.stored {
             stored.truncate(offset);
         }
-        Ok((offset, session.length))
+        session.writer += 1;
+        Ok((offset, session.length, session.writer))
     }
 
-    fn append(&mut self, call: &Call, at: usize, block: &[u8]) -> Result<(), Reply> {
-        let stored = self
-            .session(call)?
-            .as_mut()
-            .and_then(|session| session.stored.as_mut());
-        match stored.filter(|stored| stored.len() == at) {
-            Some(stored) => stored.extend_from_slice(block),
-            None => return Err(tus(StatusCode::CONFLICT, vec![])),
-        }
+    fn append(&mut self, call: &Call, writer: usize, block: &[u8]) -> Result<(), Reply> {
+        let stored = match self.session(call)? {
+            Some(session) if session.writer == writer => session.stored.as_mut(),
+            _ => None,
+        };
+        let Some(stored) = stored else {
+            return Err(tus(StatusCode::CONFLICT, vec![]));
+        };
+        stored.extend_from_slice(block);
+        self.blocks += 1;
         Ok(())
     }
 
-    fn save(&mut self, call: &Call, at: usize) {
+    fn save(&mut self, call: &Call, writer: usize, at: usize) {
         if let Ok(Some(session)) = self.session(call)
-            && session
-                .stored
-                .as_ref()
-                .is_some_and(|stored| stored.len() == at)
+            && session.writer == writer
+            && session.stored.is_some()
         {
             session.saved = at;
         }
     }
 
     /// Record the new offset. The last byte ends the session, even when saving the file fails.
-    fn finish(&mut self, call: &Call, end: usize) -> Reply {
+    fn finish(&mut self, call: &Call, writer: usize, end: usize) -> Reply {
         let mut headers = vec![("Upload-Offset", end.to_string())];
         let slot = match self.session(call) {
             Ok(slot) => slot,
             Err(reply) => return reply,
         };
-        let current = |session: &&mut Session| session.stored.as_ref().map(Vec::len) == Some(end);
+        let current = |session: &&mut Session| session.writer == writer && session.stored.is_some();
         let Some(session) = slot.as_mut().filter(current) else {
             return tus(StatusCode::CONFLICT, vec![]);
         };
