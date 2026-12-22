@@ -638,6 +638,74 @@ fn late_changes_never_publish_a_substitute_or_overwrite_an_occupant() -> io::Res
 }
 
 #[test]
+fn nested_install_requires_the_original_parent_even_with_private_staging() -> io::Result<()> {
+    for (request, inside) in [
+        (FIRST, false),
+        (SECOND, false),
+        (FIRST, true),
+        (SECOND, true),
+    ] {
+        let pair = Pair::new(true)?;
+        if request == SECOND {
+            pair.prepare(FIRST, b"old")?;
+            for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+                pair.step(FIRST, b"old", goal)?;
+            }
+        }
+        let scratch = pair.prepare(request, b"new")?;
+        pair.step(request, b"new", Goal::Stage)?;
+        pair.step(request, b"new", Goal::Verify)?;
+        let stage = scratch.join(format!("{request}.stage"));
+        let backup = scratch.join(format!("{request}.previous"));
+        let inode = stage.metadata()?.ino();
+        let parent = pair.local.join("Extras");
+        let away = if inside {
+            pair.local.join("Other")
+        } else {
+            pair.local.with_file_name("away")
+        };
+        let result = Profile::open(&pair.root)?.advance(
+            7,
+            request,
+            Goal::Commit,
+            SystemTime::now(),
+            || pair.source(b"new"),
+            |at| {
+                if at == Boundary::BeforeInstall {
+                    fs::rename(&parent, &away)?;
+                    fs::create_dir(&parent)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&away)?.count(), 0);
+        assert_eq!(fs::read_dir(&parent)?.count(), 0);
+        assert!(pair.step(request, b"new", Goal::Commit).is_err());
+        let op = Profile::open(&pair.root)?.operation(7, request)?;
+        assert!(matches!(op.outcome, Outcome::Ambiguous(_)));
+        assert!(op.claimed());
+        assert_eq!(fs::read(&stage)?, b"new");
+        assert_eq!(stage.metadata()?.ino(), inode);
+        if request == SECOND {
+            assert_eq!(fs::read(&backup)?, b"old");
+        }
+        fs::remove_dir(&parent)?;
+        fs::rename(&away, &parent)?;
+        assert!(matches!(
+            pair.step(request, b"new", Goal::Commit)?,
+            Outcome::Recovered(_)
+        ));
+        assert_eq!(pair.target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&pair.target)?, b"new");
+        if request == SECOND {
+            assert_eq!(fs::read(backup)?, b"old");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn replacement_keeps_backup_on_destination_through_recovery_and_rollback() -> io::Result<()> {
     let pair = Pair::new(true)?;
     let scratch = pair.prepare(FIRST, b"old")?;
