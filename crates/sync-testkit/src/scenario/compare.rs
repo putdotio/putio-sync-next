@@ -79,7 +79,7 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
         require(result.status.success(), "Rust plan failed.")?;
         let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
         drop(daemon);
-        let item = decision(&plan)?;
+        let item = decision(&plan, local == seed.to_be_bytes())?;
         let bytes = fs::read(library.join(NAME))?;
         require(
             bytes == local && fs::read(root.join("replica.json"))? == replica,
@@ -103,13 +103,17 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
     })
 }
 
-fn decision(plan: &str) -> io::Result<&str> {
+fn decision(plan: &str, equal: bool) -> io::Result<&str> {
     let (_, items) = plan
         .split_once("Read-only plan for films. No files changed.\n")
         .ok_or_else(|| io::Error::other("Missing read-only plan."))?;
     let item = items.trim();
     require(
-        item == format!("Conflict: keep both copies | {NAME:?} | remote 2"),
+        if equal {
+            item == "No changes proposed."
+        } else {
+            item == format!("Conflict: keep both copies | {NAME:?} | remote 2")
+        },
         "Unexpected plan for a file without a baseline.",
     )?;
     Ok(item)
@@ -159,7 +163,7 @@ fn scenario(seed: u64, equal: bool, samples: u8) -> io::Result<Value> {
             "local_unchanged": go.local_after.iter().chain(&rust.local_after).all(|bytes| bytes == &local),
             "go": {"bolt": go.observations.iter().map(|s| s.trim()).collect::<Vec<_>>(),
                    "false_synced": false_synced, "requests": go.requests},
-            "rust": {"plan": rust.observations, "reviews": rust.observations.len(), "requests": rust.requests}
+            "rust": {"plan": rust.observations, "reviews": rust.observations.iter().filter(|s| s.starts_with("Conflict:")).count(), "requests": rust.requests}
         });
         if round == 0 {
             outcome = observed;
@@ -213,12 +217,14 @@ mod tests {
     fn plan_requires_the_exact_file_and_decision() {
         let header = "Read-only plan for films. No files changed.\n";
         let item = format!("Conflict: keep both copies | {NAME:?} | remote 2");
-        assert_eq!(decision(&format!("{header}{item}\n")).unwrap(), item);
+        assert_eq!(decision(&format!("{header}{item}\n"), false).unwrap(), item);
+        assert!(decision(&format!("{header}{item}\n"), true).is_err());
+        assert!(decision(&format!("{header}No changes proposed.\n"), true).is_ok());
         for invalid in ["No changes proposed.", "Upload", "Download", ""] {
-            assert!(decision(&format!("{header}{invalid}")).is_err());
+            assert!(decision(&format!("{header}{invalid}"), false).is_err());
         }
-        assert!(decision(&format!("{header}{item}\n{item}")).is_err());
-        assert!(decision(&format!("{header}{item}0")).is_err());
+        assert!(decision(&format!("{header}{item}\n{item}"), false).is_err());
+        assert!(decision(&format!("{header}{item}0"), false).is_err());
     }
 
     #[test]

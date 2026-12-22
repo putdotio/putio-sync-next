@@ -61,6 +61,12 @@ pub(crate) struct Request<'a> {
     pub file: Option<u64>,
 }
 
+#[derive(Default)]
+pub(crate) struct PairHistory {
+    pub pending: bool,
+    pub removed: BTreeMap<u64, Verified>,
+}
+
 fn incomplete() -> io::Error {
     io::Error::other("Incomplete or changed folder scan. Run plan again.")
 }
@@ -129,7 +135,7 @@ impl Bindings {
         settings: &Settings,
         request: Request<'_>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
-        removals: impl FnOnce(&Directory, &[u8]) -> io::Result<BTreeMap<u64, Verified>>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory>,
     ) -> io::Result<Poll> {
         let name = request.name;
         let binding = self
@@ -151,7 +157,7 @@ impl Bindings {
             inspect,
             binding.staging.as_ref(),
             load,
-            removals,
+            history,
         )
     }
 }
@@ -164,7 +170,7 @@ impl Settings {
         mut inspect: impl FnMut() -> io::Result<(Root, File)>,
         staging: Option<&local::Staging>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
-        removals: impl FnOnce(&Directory, &[u8]) -> io::Result<BTreeMap<u64, Verified>>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory>,
     ) -> io::Result<Poll> {
         let Request {
             name,
@@ -190,8 +196,14 @@ impl Settings {
             root_marker: root.marker.ok_or_else(incomplete)?,
             parent: pair.remote,
         };
+        let history = history(&root, &identity)?;
+        let mut match_budget = if history.pending {
+            None
+        } else {
+            Some(8 * 1024 * 1024_u64)
+        };
         let removed = match pair.mode {
-            Mode::Download => removals(&root, &identity)?,
+            Mode::Download => history.removed,
             Mode::TwoWay => BTreeMap::new(),
         };
         let local = scan(&dir, &filters, staging)?;
@@ -285,7 +297,47 @@ impl Settings {
                 _ => true,
             });
             let mut leaves = locals.remove(prefix.as_path()).unwrap_or_default();
+            let mut verified_names = BTreeMap::new();
+            if match_budget.is_some() {
+                for entry in &children {
+                    let size = match entry.kind {
+                        Kind::File(Some(content)) if saved.names.get(entry.id).is_none() => {
+                            Some(content.size)
+                        }
+                        _ => None,
+                    };
+                    verified_names
+                        .entry(crate::filenames::key(&entry.name))
+                        .and_modify(|size| *size = None)
+                        .or_insert(size);
+                }
+            }
+            let mut nested = None;
             for item in &mut leaves {
+                if matches!(item.kind, Kind::File(None))
+                    && let Some(budget) = match_budget.as_mut()
+                    && let Some(&Some(size)) =
+                        verified_names.get(&crate::filenames::key(&item.name))
+                    && size <= *budget
+                    && saved.names.reverse(&item.name).is_none()
+                {
+                    if handle.is_none() && nested.is_none() {
+                        let folder = local::descendant(&dir, &prefix)?;
+                        if local.get(&prefix).and_then(|entry| entry.identity)
+                            != Some(folder.metadata()?.ino())
+                        {
+                            return Err(incomplete());
+                        }
+                        nested = Some(folder);
+                    }
+                    let folder = handle.as_ref().or(nested.as_ref()).ok_or_else(incomplete)?;
+                    if let Some(file) = local::candidate(folder, &item.name, size, budget)
+                        && item.identity == Some(file.identity)
+                    {
+                        item.kind = Kind::File(Some(file.content));
+                    }
+                    continue;
+                }
                 if let Some(entry) = saved.names.reverse(&item.name)
                     && let Some(old) = saved.files.get(&entry.id)
                     && item.identity == Some(old.identity)
@@ -417,7 +469,7 @@ mod tests {
         let inspect = || Root::inspect(&library, &profile, Some(&root));
         let mut opens = 0;
         let empty = |directory, _: &[u8]| Baseline::empty(directory);
-        let no_removals = |_: &Directory, _: &[u8]| Ok(BTreeMap::new());
+        let no_removals = |_: &Directory, _: &[u8]| Ok(PairHistory::default());
         let request = || Request {
             name: "films",
             revision: 1,

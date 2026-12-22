@@ -9,7 +9,7 @@ pub use config::{Filters, Mode, Pair, Settings};
 use local::Root;
 pub(crate) use local::{Staging, Volume, capture, descendant, directory_key, receipt, volume};
 pub use plan::PlanItem;
-pub(crate) use plan::{Poll, Request, Subfolder};
+pub(crate) use plan::{PairHistory, Poll, Request, Subfolder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

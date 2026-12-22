@@ -8,11 +8,14 @@ on first use and after restart?
 | Eight-byte fixture | Go `once` (saved record) | Rust `plan` (proposal) |
 |---|---|---|
 | Different contents | `synced` twice, despite different bytes | `Conflict: keep both copies` twice |
-| Identical contents | `synced` twice | The same conflict twice |
+| Identical contents | `synced` twice | `No changes proposed.` twice |
 
-Both leave the local bytes intact. Rust avoids a false match but asks for
-review even for identical files. [An untracked local file](../../crates/sync-core/src/folders/plan.rs)
-has no verified local digest in this plan. A proposal does not create a conflict copy.
+Both leave the local bytes intact. Rust [checks the local file](../../crates/sync-core/src/folders/plan.rs)
+when the replica supplies verified content. A listing with only size and
+CRC32 still requires review. A proposal creates no mapping or conflict copy.
+Planning and rescan share an 8 MiB limit per scan for hashing untracked
+candidates. Hashing runs synchronously. Over-budget files, hard links
+and ambiguous names stay in review. Pending operations take priority.
 
 ## Prepare the baseline on Linux or macOS
 
