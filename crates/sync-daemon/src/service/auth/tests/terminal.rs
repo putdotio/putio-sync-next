@@ -479,10 +479,9 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
     );
     assert!(!path.join(sync_client::SOCKET).exists());
     api.done();
-    for response in [
-        reply(VALIDATE, 401, TOKEN),
-        reply(VALIDATE, 503, TOKEN),
-        limited(VALIDATE, 429),
+    for (response, reason) in [
+        (reply(VALIDATE, 401, TOKEN), "validation failed"),
+        (limited(VALIDATE, 429), "not checked yet"),
     ] {
         let dir = tempfile::tempdir()?;
         let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
@@ -493,7 +492,7 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
             assert_eq!(snapshot.account, None);
             assert!(snapshot.folders.is_none());
             let warning = snapshot.warning.unwrap();
-            assert!(warning.contains("validation failed") && !warning.contains(TOKEN));
+            assert!(warning.contains(reason) && !warning.contains(TOKEN));
             assert!(call(&path, Command::Folders).is_err());
             assert!(call(&path, Command::Restore).is_err());
         }

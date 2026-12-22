@@ -121,11 +121,22 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "put.io request failed: {:?}", self.kind)?;
+        f.write_str(match (self.kind, self.status) {
+            (ErrorKind::Validation, _) => "The put.io request was invalid",
+            (ErrorKind::Auth, _) => "put.io refused the credential",
+            (ErrorKind::Api, Some(500..=599)) => "put.io is unavailable",
+            (ErrorKind::Api, _) => "put.io refused the request",
+            (ErrorKind::Transport, _) => "The connection to put.io failed",
+            (ErrorKind::Contract | ErrorKind::RepeatedCursor, _) => {
+                "put.io sent an incomplete or unexpected reply"
+            }
+            (ErrorKind::RateLimited, _) => "put.io is limiting requests",
+            (ErrorKind::PageLimit, _) => "The put.io list has too many pages",
+        })?;
         if let Some(status) = self.status {
             write!(f, " (HTTP {status})")?;
         }
-        Ok(())
+        f.write_str(".")
     }
 }
 

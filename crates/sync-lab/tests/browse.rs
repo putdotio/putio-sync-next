@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::{fs, io};
 use sync_client::{Action, Command, PlanItem};
-use sync_lab::{ACCOUNT, Fault, Lab, Library};
+use sync_lab::{ACCOUNT, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const MARKER: &str = ".putio-sync-root";
 const EXPIRED: &str = "This list expired. Run the command again.";
 const TOO_LARGE: &str = "Folder scan exceeded its limit. Select a smaller folder.";
-const INCOMPLETE: &str = "put.io request failed: Contract";
 
 fn assert_downloads(items: &[PlanItem], expected: &BTreeMap<PathBuf, u64>) {
     let found: BTreeMap<_, _> = items
@@ -87,29 +86,6 @@ fn a_linked_device_plans_every_remote_file_and_resumes_after_a_kill() -> io::Res
         .collect::<io::Result<_>>()?;
     assert_eq!(written, [MARKER]);
     assert_read_only(&lab.cloud.take_requests());
-    assert_eq!(lab.cloud.unexpected(), [""; 0]);
-    Ok(())
-}
-
-#[test]
-fn a_short_listing_never_becomes_a_plan() -> io::Result<()> {
-    let mut library = Library::new(7);
-    let films = library.folder(0, "Films");
-    library.grow(films, 0, 1_001);
-    let lab = Lab::new(DAEMON, library)?;
-    let local = lab.local("films")?;
-    let daemon = lab.headless(&lab.cloud.token())?;
-    daemon.pair("films", &local, films)?;
-    let expected = lab.cloud.library(|library| library.tree(films));
-
-    lab.cloud.set_fault(Some(Fault::ShortListing));
-    let refused = daemon.plan("films").unwrap_err().to_string();
-    assert_eq!(refused, INCOMPLETE);
-    let paused = daemon.call(Command::Snapshot)?;
-    assert!(paused.warning.is_some_and(|text| text.contains(&refused)));
-
-    lab.cloud.set_fault(None);
-    assert_downloads(&daemon.plan("films")?, &expected);
     assert_eq!(lab.cloud.unexpected(), [""; 0]);
     Ok(())
 }

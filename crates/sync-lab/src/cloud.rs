@@ -1,16 +1,16 @@
 use crate::library::{Library, Node, ROOT};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited, channel::Channel};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER};
 use hyper::{Method, Request, Response, StatusCode, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -22,12 +22,33 @@ const TOKEN_ID: u64 = 42;
 const HOSTS: [&str; 1] = ["api.put.io"];
 const MAX_REQUEST: usize = 64 * 1024;
 
-/// A way the service can misbehave until cleared.
+/// A way the service can answer one request badly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// End every multi-page listing after its first page.
+    /// End a listing after this page.
     ShortListing,
+    /// Do the work, then close the connection without a reply.
+    LostReply,
+    /// Do the work, then close the connection halfway through the reply.
+    CutReply,
+    /// Do the work, then never reply.
+    Stall,
+    /// Refuse with status 503.
+    Unavailable,
+    /// Refuse with status 429 and a wait in seconds.
+    Limited(u64),
 }
+
+/// How fast every reply travels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    /// Wait before each reply starts.
+    pub delay: Duration,
+    /// Wait between blocks of 16 KiB.
+    pub pace: Duration,
+}
+
+const BLOCK: usize = 16 * 1024;
 
 struct State {
     library: Library,
@@ -35,7 +56,9 @@ struct State {
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
     unexpected: Vec<String>,
-    fault: Option<Fault>,
+    received: usize,
+    faults: BTreeMap<usize, Fault>,
+    link: Link,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -76,7 +99,9 @@ impl Cloud {
             codes: BTreeMap::new(),
             requests: Vec::new(),
             unexpected: Vec::new(),
-            fault: None,
+            received: 0,
+            faults: BTreeMap::new(),
+            link: Link::default(),
         }));
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -123,8 +148,15 @@ impl Cloud {
         action(&mut lock(&self.state).library)
     }
 
-    pub fn set_fault(&self, fault: Option<Fault>) {
-        lock(&self.state).fault = fault;
+    /// Schedule a fault for the request that follows `skip` others.
+    pub fn fail(&self, skip: usize, fault: Fault) {
+        let mut state = lock(&self.state);
+        let at = state.received + skip;
+        state.faults.insert(at, fault);
+    }
+
+    pub fn set_link(&self, link: Link) {
+        lock(&self.state).link = link;
     }
 
     /// Take the requests received since the last call, without credentials.
@@ -186,7 +218,7 @@ fn pairs(text: &str) -> HashMap<String, String> {
 async fn answer(
     state: Arc<Mutex<State>>,
     request: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> io::Result<Response<Channel<Bytes, io::Error>>> {
     let (head, body) = request.into_parts();
     let line = format!("{} {}", head.method, head.uri);
     let text = |name| head.headers.get(name).and_then(|value| value.to_str().ok());
@@ -203,24 +235,63 @@ async fn answer(
             Err(_) => Bytes::new(),
         },
     };
-    let (status, body) = {
+    let (status, body, fault, link) = {
         let mut state = lock(&state);
+        let at = state.received;
+        state.received += 1;
         state.requests.push(line.clone());
-        known
-            .then(|| state.route(&call))
-            .flatten()
-            .unwrap_or_else(|| {
-                state.unexpected.push(line);
-                refuse(StatusCode::NOT_FOUND, "NotFound")
-            })
+        let fault = state.faults.remove(&at);
+        let reply = match fault {
+            Some(Fault::Unavailable) => {
+                refuse(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+            }
+            Some(Fault::Limited(_)) => refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
+            _ => known
+                .then(|| state.route(&call))
+                .flatten()
+                .unwrap_or_else(|| {
+                    state.unexpected.push(line);
+                    refuse(StatusCode::NOT_FOUND, "NotFound")
+                }),
+        };
+        let (status, mut body) = reply;
+        if fault == Some(Fault::ShortListing) {
+            body["cursor"] = Value::Null;
+        }
+        (status, Bytes::from(body.to_string()), fault, state.link)
     };
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
-    );
-    Ok(response)
+    match fault {
+        Some(Fault::Stall) => std::future::pending().await,
+        Some(Fault::LostReply) => return Err(io::ErrorKind::ConnectionAborted.into()),
+        _ => tokio::time::sleep(link.delay).await,
+    }
+    let mut response = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len());
+    if let Some(Fault::Limited(seconds)) = fault {
+        response = response.header(RETRY_AFTER, seconds);
+    }
+    let (mut sender, channel) = Channel::new(1);
+    let cut = fault == Some(Fault::CutReply);
+    tokio::spawn(async move {
+        let end = if cut { body.len() / 2 } else { body.len() };
+        let mut at = 0;
+        while at < end {
+            let next = end.min(at + BLOCK);
+            if at > 0 {
+                tokio::time::sleep(link.pace).await;
+            }
+            if sender.send_data(body.slice(at..next)).await.is_err() {
+                return;
+            }
+            at = next;
+        }
+        if cut {
+            sender.abort(io::ErrorKind::ConnectionAborted.into());
+        }
+    });
+    response.body(channel).map_err(io::Error::other)
 }
 
 fn timestamp(tick: u64) -> String {
@@ -361,7 +432,7 @@ impl State {
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
         let total = files.len();
         let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
-        let more = end < total && self.fault != Some(Fault::ShortListing);
+        let more = end < total;
         let mut body = json!({
             "status": "OK",
             "files": files.get(returned..end).unwrap_or_default(),

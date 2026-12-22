@@ -85,6 +85,15 @@ fn remote(error: putio_sdk::Error) -> io::Error {
     }
 }
 
+fn temporary(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<putio_sdk::Error>())
+        .is_some_and(|error| {
+            error.kind == ErrorKind::Transport || matches!(error.status, Some(500..=599))
+        })
+}
+
 fn read_token(input: impl Read) -> io::Result<AccessToken> {
     let invalid = || io::Error::other("Pipe one valid API token to the daemon.");
     let mut text = String::new();
