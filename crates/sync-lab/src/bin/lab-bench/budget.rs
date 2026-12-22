@@ -90,8 +90,8 @@ mod tests {
 
     #[test]
     fn allocations_may_vary_by_half_a_percent() {
-        let saved = budget(&[(ALLOCATIONS, 10_000)]);
-        assert!(compare(&saved, &budget(&[(ALLOCATIONS, 10_050)])).is_empty());
-        assert_eq!(compare(&saved, &budget(&[(ALLOCATIONS, 10_051)])).len(), 1);
+        let saved = budget(&[(ALLOCATIONS, 100_000)]);
+        assert!(compare(&saved, &budget(&[(ALLOCATIONS, 100_500)])).is_empty());
+        assert_eq!(compare(&saved, &budget(&[(ALLOCATIONS, 100_501)])).len(), 1);
     }
 }
