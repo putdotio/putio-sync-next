@@ -56,7 +56,7 @@ pub enum Phase {
     Confirmed(Completion),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     source: Receipt,
@@ -72,7 +72,7 @@ struct Record {
     transfer_failed: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Record")]
 pub struct Progress(Record);
 
@@ -300,13 +300,14 @@ impl Patch {
 }
 
 impl Profile {
-    fn record_transfer_failure(&self, mut op: Operation) -> io::Result<()> {
+    fn record_transfer_failure(&self, previous: Operation) -> io::Result<()> {
+        let mut op = previous.clone();
         let progress = op.upload.as_mut().ok_or_else(invalid)?;
         if progress.transfer_failed() {
             return Ok(());
         }
         progress.0.transfer_failed = true;
-        self.journal.save(&op, |_| Ok(()))
+        self.journal.save_readback(&previous, &op)
     }
 
     /// Without a completion receipt, only the original file can qualify for readback.
@@ -449,11 +450,12 @@ impl Profile {
 
     fn save_file_receipt(
         &self,
-        mut op: Operation,
+        previous: Operation,
         id: u64,
         source: &Source,
         poll: &super::Poll,
     ) -> io::Result<()> {
+        let mut op = previous.clone();
         let progress = op.upload.as_mut().ok_or_else(invalid)?;
         progress.0.phase = Phase::Confirmed(Completion::File(id));
         progress.0.transfer_failed = false;
@@ -463,7 +465,7 @@ impl Profile {
             return Ok(());
         }
         op.upload.as_mut().ok_or_else(invalid)?.0.cleanup_pending = true;
-        self.journal.save(&op, |_| Ok(()))
+        self.journal.save_readback(&previous, &op)
     }
 
     /// Retire only a durably confirmed file session. The callback must verify

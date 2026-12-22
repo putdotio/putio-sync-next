@@ -63,14 +63,14 @@ pub enum Goal {
     Retry,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Retry {
     pub attempts: u8,
     pub after: SystemTime,
     reason: ReadFailure,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum ReadFailure {
     Timeout,
     Disconnected,
@@ -181,7 +181,7 @@ pub enum RemoteDecision<T = Receipt> {
     Recovered,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
     pub id: String,
