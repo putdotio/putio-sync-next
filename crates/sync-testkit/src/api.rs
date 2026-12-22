@@ -52,11 +52,14 @@ pub struct Client {
     token: String,
 }
 
-fn read_range(
+fn read_range<T>(
     elapsed: impl Fn() -> Duration,
     mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
     mut interrupted: impl FnMut() -> bool,
-) -> io::Result<Vec<u8>> {
+    observe: impl FnOnce(&Response) -> io::Result<T>,
+) -> io::Result<(T, Vec<u8>)> {
+    let mut observe = Some(observe);
+    let mut received = None;
     let mut bytes = vec![0; MAX_REPLY];
     let mut used = 0;
     let interval = Duration::from_millis(25);
@@ -76,7 +79,17 @@ fn read_range(
         let wait = check_at.min(TIMEOUT) - now;
         match read(&mut bytes[used..], wait) {
             Ok(0) => break,
-            Ok(n) => used += n,
+            Ok(n) => {
+                let start = used;
+                used += n;
+                if observe.is_some()
+                    && bytes[start..used].contains(&b'\n')
+                    && let Some((head, offset)) = Response::head(&bytes[..used])?
+                    && let Some(notify) = observe.take()
+                {
+                    received = Some((notify(&head)?, offset));
+                }
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -90,8 +103,12 @@ fn read_range(
             Err(error) => return Err(error),
         }
     }
-    bytes.truncate(used);
-    Ok(bytes)
+    let (head, offset) = received.ok_or_else(incomplete)?;
+    Ok((head, bytes[offset..used].to_vec()))
+}
+
+fn incomplete() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete fixture response.")
 }
 
 impl Client {
@@ -107,16 +124,17 @@ impl Client {
         self.exchange(route, headers, body, |stream| {
             let mut bytes = Vec::new();
             stream.take(MAX_REPLY as u64).read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Response::parse(&bytes)
         })
     }
 
-    pub fn range(
+    pub fn range<T>(
         &self,
         route: &str,
         headers: &str,
         interrupted: impl FnMut() -> bool,
-    ) -> io::Result<Response> {
+        observe: impl FnOnce(&Response) -> io::Result<T>,
+    ) -> io::Result<(T, Vec<u8>)> {
         if !matches!(route, RANGE | MUSIC_RANGE) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -129,17 +147,18 @@ impl Client {
                     stream.read(buf)
                 },
                 interrupted,
+                observe,
             )
         })
     }
 
-    fn exchange(
+    fn exchange<T>(
         &self,
         route: &str,
         headers: &str,
         body: &[u8],
-        receive: impl FnOnce(&mut TcpStream) -> io::Result<Vec<u8>>,
-    ) -> io::Result<Response> {
+        receive: impl FnOnce(&mut TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut stream = TcpStream::connect_timeout(&self.addr.into(), TIMEOUT)?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         stream.set_read_timeout(Some(TIMEOUT))?;
@@ -155,24 +174,34 @@ impl Client {
             body.len()
         )?;
         stream.write_all(body)?;
-        let bytes = receive(&mut stream)?;
+        receive(&mut stream)
+    }
+}
+
+impl Response {
+    fn head(bytes: &[u8]) -> io::Result<Option<(Self, usize)>> {
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut response = httparse::Response::new(&mut headers);
-        let httparse::Status::Complete(offset) =
-            response.parse(&bytes).map_err(io::Error::other)?
+        let httparse::Status::Complete(offset) = response.parse(bytes).map_err(io::Error::other)?
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Incomplete fixture response.",
-            ));
+            return Ok(None);
         };
-        Ok(Response {
-            status: response
-                .code
-                .ok_or_else(|| io::Error::other("Missing status."))?,
-            headers: String::from_utf8_lossy(&bytes[..offset]).into_owned(),
-            body: bytes[offset..].to_vec(),
-        })
+        Ok(Some((
+            Response {
+                status: response
+                    .code
+                    .ok_or_else(|| io::Error::other("Missing status."))?,
+                headers: String::from_utf8_lossy(&bytes[..offset]).into_owned(),
+                body: Vec::new(),
+            },
+            offset,
+        )))
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let (mut response, offset) = Self::head(bytes)?.ok_or_else(incomplete)?;
+        response.body.extend_from_slice(&bytes[offset..]);
+        Ok(response)
     }
 }
 
@@ -494,6 +523,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn range_reports_complete_headers_before_the_next_read() -> io::Result<()> {
+        let seen = std::cell::Cell::new(false);
+        let mut parts = [
+            &b"HTTP/1.1 206 Fixture\r\nContent-Length: 3\r\n\r"[..],
+            b"\na",
+            b"bc",
+            b"",
+        ]
+        .into_iter();
+        let (status, bytes) = read_range(
+            || Duration::ZERO,
+            |buf, _| {
+                let part = parts.next().unwrap();
+                assert_eq!(seen.get(), parts.len() < 2);
+                buf[..part.len()].copy_from_slice(part);
+                Ok(part.len())
+            },
+            || false,
+            |head| {
+                assert!(!seen.replace(true));
+                assert!(head.headers.ends_with("Content-Length: 3\r\n\r\n"));
+                Ok(head.status)
+            },
+        )?;
+        assert_eq!(status, 206);
+        assert_eq!(bytes, b"abc");
+        Ok(())
+    }
+
+    #[test]
     fn queued_control_wins_the_last_range_timeout() {
         for queued in [false, true] {
             let clock = std::cell::Cell::new(Duration::ZERO);
@@ -504,6 +563,7 @@ mod tests {
                     Err(io::ErrorKind::TimedOut.into())
                 },
                 || queued && clock.get() == TIMEOUT,
+                |_| -> io::Result<()> { panic!("unexpected headers") },
             )
             .unwrap_err();
             assert_eq!(clock.get(), TIMEOUT);
@@ -534,6 +594,7 @@ mod tests {
                 checks.push(clock.get().as_millis());
                 checks.len() == 2
             },
+            |_| -> io::Result<()> { panic!("unexpected headers") },
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(checks, [25, 50]);
@@ -559,6 +620,7 @@ mod tests {
                 assert!(clock.get() >= Duration::from_millis(25));
                 false
             },
+            |_| -> io::Result<()> { panic!("unexpected headers") },
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(waits, [25, 15, 25, 20]);
