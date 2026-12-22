@@ -113,6 +113,8 @@ struct State {
     spent: [usize; 2],
     refused: usize,
     shortened: bool,
+    hiding: bool,
+    page: usize,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -169,6 +171,8 @@ impl Cloud {
             spent: [0; 2],
             refused: 0,
             shortened: false,
+            hiding: false,
+            page: 1000,
         }));
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -224,6 +228,16 @@ impl Cloud {
         let mut state = lock(&self.state);
         let at = state.received + skip;
         state.faults.insert(at, fault);
+    }
+
+    /// Send at most this many items per listing page, so small folders need several.
+    pub fn set_page(&self, items: usize) {
+        lock(&self.state).page = items.max(1);
+    }
+
+    /// Leave the last item out of every listing and its total. A harness must notice.
+    pub fn hide_last_item(&self, hide: bool) {
+        lock(&self.state).hiding = hide;
     }
 
     pub fn set_link(&self, link: Link) {
@@ -797,8 +811,11 @@ impl State {
         items.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
         let mut files: Vec<_> = (parent == ROOT).then(shared).into_iter().collect();
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
+        if self.hiding {
+            files.pop();
+        }
         let total = files.len();
-        let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
+        let end = returned.saturating_add(size.clamp(1, self.page)).min(total);
         self.shortened = short && end < total;
         let more = end < total && !short;
         let mut body = json!({

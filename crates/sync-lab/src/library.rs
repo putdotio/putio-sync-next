@@ -219,6 +219,29 @@ impl Library {
         found
     }
 
+    /// Everything below `folder`: ID, parent and whether it is a folder. Names may repeat.
+    pub fn items(&self, folder: u64) -> Vec<(u64, u64, bool)> {
+        let (mut found, mut pending) = (Vec::new(), vec![folder]);
+        while let Some(parent) = pending.pop() {
+            for (id, node) in self.children(parent) {
+                if node.file.is_none() {
+                    pending.push(id);
+                }
+                found.push((id, parent, node.file.is_none()));
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// The name of every item below `folder`.
+    pub fn names(&self, folder: u64) -> BTreeMap<u64, String> {
+        let items = self.items(folder).into_iter();
+        items
+            .filter_map(|(id, ..)| Some((id, self.node(id)?.name.clone())))
+            .collect()
+    }
+
     pub(crate) fn node(&self, id: u64) -> Option<&Node> {
         self.nodes.get(&id)
     }
