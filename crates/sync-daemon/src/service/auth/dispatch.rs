@@ -198,7 +198,7 @@ impl Owner {
         headless: bool,
         fixture: Option<Catalog>,
         profile: &Profile,
-        network: reqwest::ClientBuilder,
+        network: super::Network,
     ) -> io::Result<Self> {
         if let Some(catalog) = fixture {
             if headless {

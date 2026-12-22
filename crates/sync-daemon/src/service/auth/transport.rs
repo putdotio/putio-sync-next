@@ -1,9 +1,11 @@
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use sync_core::profile::Deadlines;
+use tokio::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -11,12 +13,36 @@ mod tests;
 pub(super) use tests::restart;
 
 pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
+const PACED: [(&str, usize); 2] = [
+    ("https://api.put.io/v2/files/list?", 900),
+    ("https://api.put.io/v2/files/list/continue?", 270),
+];
+pub(super) const PATIENCE: Duration = Duration::from_secs(120);
 const UPLOADS: &str = "https://upload.put.io/files/";
+
+/// How the service reaches put.io.
+pub struct Network {
+    /// Route and trust settings.
+    pub client: ClientBuilder,
+    /// Period over which put.io counts folder listings.
+    pub window: Duration,
+}
+
+impl From<ClientBuilder> for Network {
+    fn from(client: ClientBuilder) -> Self {
+        Self {
+            client,
+            window: Duration::from_secs(60),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Https {
     isolated: bool,
     client: Client,
+    window: Duration,
+    sent: Arc<Mutex<[VecDeque<Instant>; 2]>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
     #[cfg(test)]
@@ -69,8 +95,9 @@ impl Https {
         self.isolated
     }
 
-    pub(super) fn new(builder: ClientBuilder) -> io::Result<Self> {
-        builder
+    pub(super) fn new(network: impl Into<Network>) -> io::Result<Self> {
+        let Network { client, window } = network.into();
+        client
             .no_proxy()
             .https_only(true)
             .redirect(redirect::Policy::none())
@@ -83,6 +110,8 @@ impl Https {
             .map(|client| Self {
                 isolated: false,
                 client,
+                window,
+                sent: Arc::default(),
                 retry: Arc::default(),
                 deadlines: Arc::default(),
                 #[cfg(test)]
@@ -104,7 +133,47 @@ impl Https {
         }
     }
 
-    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
+    async fn pace(&self, url: &str) {
+        let Some(kind) = PACED.iter().position(|(path, _)| url.starts_with(path)) else {
+            return;
+        };
+        let limit = PACED[kind].1;
+        loop {
+            let free = {
+                let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = &mut sent[kind];
+                let now = Instant::now();
+                while sent.front().is_some_and(|at| *at + self.window <= now) {
+                    sent.pop_front();
+                }
+                match sent.front() {
+                    Some(at) if sent.len() >= limit => *at + self.window,
+                    _ => {
+                        sent.push_back(now);
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep_until(free).await;
+        }
+    }
+
+    /// Wait out a short server deadline. Refuse a longer one.
+    pub(super) async fn settle(&self) -> io::Result<()> {
+        while let Err(limited) = self.ready(None) {
+            let wait = self
+                .deadline()?
+                .and_then(|at| at.duration_since(self.now()).ok())
+                .unwrap_or_default();
+            if wait > PATIENCE {
+                return Err(limited);
+            }
+            tokio::time::sleep(wait).await;
+        }
+        Ok(())
+    }
+
+    fn deadline(&self) -> io::Result<Option<SystemTime>> {
         let local = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self
             .deadlines
@@ -112,8 +181,12 @@ impl Https {
             .map(Deadlines::api)
             .transpose()?
             .flatten();
+        Ok(local.max(saved))
+    }
+
+    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
         let now = self.now();
-        if let Some(at) = local.max(saved).max(client.map(|limit| limit.retry_at))
+        if let Some(at) = self.deadline()?.max(client.map(|limit| limit.retry_at))
             && at > now
         {
             let deadline = at
@@ -168,6 +241,7 @@ impl Transport for Https {
         if request.url.starts_with(UPLOADS) && !self.uploads_allowed() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.pace(&request.url).await;
         self.ready(None)?;
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);

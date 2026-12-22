@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use service::run;
+pub use service::{Network, run};
 
 #[cfg(any(
     all(windows, feature = "fixture"),

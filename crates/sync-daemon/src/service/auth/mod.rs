@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use transport::Https;
+pub use transport::Network;
 pub(super) use upload::Wakeups;
 use vault::{Failure, OsVault, Vault};
 
@@ -125,7 +126,7 @@ impl Auth {
         }
     }
 
-    pub(super) fn desktop(root: &Path, network: reqwest::ClientBuilder) -> io::Result<Self> {
+    pub(super) fn desktop(root: &Path, network: impl Into<Network>) -> io::Result<Self> {
         let vault = OsVault::open(root).map_err(storage)?;
         Ok(Self::new(Https::new(network)?, Some(Box::new(vault))))
     }
@@ -272,10 +273,15 @@ impl Auth {
     }
 
     async fn verify(&mut self) -> io::Result<()> {
+        let session = self.client.validate().await;
+        self.confirm(session)
+    }
+
+    fn confirm(&mut self, session: putio_sdk::Result<Session>) -> io::Result<()> {
         let State::Active(expected) = &self.state else {
             return Err(signed_out());
         };
-        match self.client.validate().await {
+        match session {
             Ok(session) if &session == expected => Ok(()),
             Ok(_) => {
                 self.reset();

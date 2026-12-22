@@ -1,8 +1,11 @@
+use super::transport::{Https, PATIENCE};
 use super::{Auth, signed_out};
-use putio_sdk::{ErrorKind, File, FileId};
+use putio_sdk::{Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
+use std::time::Duration;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep};
 
 pub(in super::super) enum Scope {
     Status,
@@ -13,10 +16,16 @@ pub(in super::super) enum Scope {
 const MAX_PAGES: usize = 32;
 const MAX_DIRECTORIES: usize = 4096;
 const LANES: usize = 8;
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const MAX_ITEMS: usize = 32_768;
 
 fn incomplete() -> io::Error {
     io::Error::other("Incomplete or changed folder tree. Refresh before confirming.")
+}
+
+fn limited(error: &putio_sdk::Error) -> bool {
+    error.kind == ErrorKind::RateLimited
+        || matches!(&error.cause, Some(Cause::Transport(cause)) if cause.kind() == io::ErrorKind::WouldBlock)
 }
 
 fn too_large() -> io::Error {
@@ -64,6 +73,31 @@ impl Tree {
 }
 
 impl Auth {
+    /// Wait for the server deadline, and longer the longer it keeps refusing.
+    async fn pause(&self, since: Instant) -> io::Result<()> {
+        let refused = since.elapsed();
+        self.transport.settle().await?;
+        sleep(refused.min(MAX_BACKOFF)).await;
+        Ok(())
+    }
+
+    async fn patiently<T>(
+        &mut self,
+        mut call: impl AsyncFnMut(&mut Client<Https>) -> putio_sdk::Result<T>,
+    ) -> putio_sdk::Result<T> {
+        let since = Instant::now();
+        loop {
+            match call(&mut self.client).await {
+                Err(error) if limited(&error) && since.elapsed() < PATIENCE => {
+                    if self.pause(since).await.is_err() {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
     async fn ancestors(
         &mut self,
         tree: &mut Tree,
@@ -77,7 +111,7 @@ impl Auth {
                 return Err(incomplete());
             }
             let optional_root = !required && chain.is_empty();
-            let file = match self.client.file(id).await {
+            let file = match self.patiently(async |client| client.file(id).await).await {
                 Ok(file) if file.folder => file,
                 Ok(_) if optional_root => {
                     tree.unavailable.insert(id);
@@ -156,6 +190,8 @@ impl Auth {
         let mut idle = Vec::new();
         let mut narrow = HashMap::new();
         let mut widened = Vec::new();
+        let mut refused = None;
+        let mut resumed = Instant::now();
         loop {
             if queue.is_empty() && lanes.is_empty() {
                 queue.extend(std::mem::take(&mut trees));
@@ -170,11 +206,12 @@ impl Auth {
                 if visited.len() > MAX_DIRECTORIES {
                     return Err(too_large());
                 }
-                self.ready()?;
+                self.transport.settle().await?;
                 let mut client = idle.pop().unwrap_or_else(|| self.client.fork());
                 lanes.spawn(async move {
+                    let began = Instant::now();
                     let files = client.files(parent, MAX_PAGES).await;
-                    (client, parent, files)
+                    (client, parent, began, files)
                 });
             }
             let (parent, files) = if let Some(kept) = widened.pop() {
@@ -183,13 +220,27 @@ impl Auth {
                 let Some(listed) = lanes.join_next().await else {
                     break;
                 };
-                let (client, parent, files) = listed.map_err(io::Error::other)?;
-                idle.push(client);
+                let (client, parent, began, files) = listed.map_err(io::Error::other)?;
                 match files {
-                    Ok(files) => (parent, files),
+                    Ok(files) => {
+                        idle.push(client);
+                        refused = None;
+                        (parent, files)
+                    }
                     Err(error) => {
-                        if error.kind == ErrorKind::Transport {
-                            self.ready()?;
+                        if limited(&error) {
+                            if began >= resumed {
+                                let since = *refused.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= PATIENCE {
+                                    self.ready()?;
+                                    return Err(self.failure(error));
+                                }
+                                self.pause(since).await?;
+                                resumed = Instant::now();
+                            }
+                            visited.remove(&parent);
+                            queue.push_front(parent);
+                            continue;
                         }
                         return Err(self.failure(error));
                     }
@@ -213,8 +264,9 @@ impl Auth {
                 return Err(incomplete());
             }
         }
-        self.ready()?;
-        self.verify().await?;
+        self.transport.settle().await?;
+        let session = self.patiently(async |client| client.validate().await).await;
+        self.confirm(session)?;
         Ok(tree.entries)
     }
 }

@@ -10,7 +10,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -21,6 +21,11 @@ pub const ACCOUNT: u64 = 7;
 const TOKEN_ID: u64 = 42;
 const HOSTS: [&str; 1] = ["api.put.io"];
 const MAX_REQUEST: usize = 64 * 1024;
+const LISTINGS: usize = 1_000;
+const CONTINUATIONS: usize = 300;
+
+/// put.io counts requests per clock minute. The lab counts them per window of this length.
+pub const WINDOW: Duration = Duration::from_secs(2);
 
 /// A way the service can answer one request badly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +42,9 @@ pub enum Fault {
     Unavailable,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
+    /// Refuse every folder listing for some seconds, as when the quota is spent.
+    /// The reported reset time is `early` seconds too soon.
+    Spent { seconds: u64, early: u64 },
 }
 
 /// How fast every reply travels.
@@ -61,6 +69,10 @@ struct State {
     peak: usize,
     faults: BTreeMap<usize, Fault>,
     link: Link,
+    window: u64,
+    spent_until: Option<(SystemTime, u64)>,
+    spent: [usize; 2],
+    refused: usize,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -106,6 +118,10 @@ impl Cloud {
             peak: 0,
             faults: BTreeMap::new(),
             link: Link::default(),
+            window: 0,
+            spent_until: None,
+            spent: [0; 2],
+            refused: 0,
         }));
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -171,6 +187,11 @@ impl Cloud {
     /// Take the highest number of requests answered at the same time.
     pub fn take_peak(&self) -> usize {
         std::mem::take(&mut lock(&self.state).peak)
+    }
+
+    /// Take the number of requests refused for exceeding a quota.
+    pub fn take_refused(&self) -> usize {
+        std::mem::take(&mut lock(&self.state).refused)
     }
 
     /// Requests no put.io endpoint in this stand-in accepts.
@@ -263,13 +284,18 @@ async fn answer(
         },
     };
     let _open = Open::new(&state);
-    let (status, body, fault, link) = {
+    let (status, body, fault, link, reset) = {
         let mut state = lock(&state);
         let at = state.received;
         state.received += 1;
         state.requests.push(line.clone());
         let fault = state.faults.remove(&at);
+        if let Some(Fault::Spent { seconds, early }) = fault {
+            state.spent_until = Some((SystemTime::now() + Duration::from_secs(seconds), early));
+        }
+        let quota = state.exceeded(&call);
         let reply = match fault {
+            _ if quota.is_some() => refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
             Some(Fault::Unavailable) => {
                 refuse(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
             }
@@ -286,7 +312,13 @@ async fn answer(
         if fault == Some(Fault::ShortListing) {
             body["cursor"] = Value::Null;
         }
-        (status, Bytes::from(body.to_string()), fault, state.link)
+        (
+            status,
+            Bytes::from(body.to_string()),
+            fault,
+            state.link,
+            quota,
+        )
     };
     match fault {
         Some(Fault::Stall) => std::future::pending().await,
@@ -299,6 +331,12 @@ async fn answer(
         .header(CONTENT_LENGTH, body.len());
     if let Some(Fault::Limited(seconds)) = fault {
         response = response.header(RETRY_AFTER, seconds);
+    }
+    if let Some((limit, reset)) = reset {
+        response = response
+            .header("X-RateLimit-Limit", limit)
+            .header("X-RateLimit-Remaining", 0)
+            .header("X-RateLimit-Reset", reset);
     }
     let (mut sender, channel) = Channel::new(1);
     let cut = fault == Some(Fault::CutReply);
@@ -416,6 +454,33 @@ impl State {
             }
             _ => None,
         }
+    }
+
+    fn exceeded(&mut self, call: &Call) -> Option<(usize, u64)> {
+        let (kind, limit) = match call.path.as_str() {
+            "/v2/files/list" => (0, LISTINGS),
+            "/v2/files/list/continue" => (1, CONTINUATIONS),
+            _ => return None,
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        if let Some((until, early)) = self.spent_until {
+            if until > SystemTime::now() {
+                self.refused += 1;
+                let until = until.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                return Some((limit, until + 1 - early));
+            }
+            self.spent_until = None;
+        }
+        let window = now.as_secs() / WINDOW.as_secs();
+        if self.window != window {
+            self.window = window;
+            self.spent = [0; 2];
+        }
+        self.spent[kind] += 1;
+        (self.spent[kind] > limit).then(|| {
+            self.refused += 1;
+            (limit, (window + 1) * WINDOW.as_secs())
+        })
     }
 
     fn authorized(&self, call: &Call) -> bool {

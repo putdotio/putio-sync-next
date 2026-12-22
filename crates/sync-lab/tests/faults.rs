@@ -151,11 +151,10 @@ fn a_failed_request_never_saves_half_a_folder_pair() -> io::Result<()> {
 #[test]
 fn a_rate_limit_holds_every_request_across_a_restart() -> io::Result<()> {
     let mut films = Films::paired()?;
-    for at in [0, FIRST_PAGE] {
-        films.assert_refused(at, Fault::Limited(1), LIMITED)?;
-        thread::sleep(Duration::from_millis(1_100));
-        films.assert_plans()?;
-    }
+    films.assert_refused(0, Fault::Limited(1), LIMITED)?;
+    thread::sleep(Duration::from_millis(1_100));
+    films.lab.cloud.fail(FIRST_PAGE, Fault::Limited(1));
+    films.assert_plans()?;
     films.assert_refused(1, Fault::Limited(3_600), LIMITED)?;
     for restart in [false, true] {
         if restart {
