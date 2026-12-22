@@ -34,6 +34,7 @@ pub(super) enum ReceiptCase {
     File,
     Original,
     Transfer,
+    RecoveredTransfer,
     LimitedRecheck,
     StopDuringReadback {
         root: std::path::PathBuf,
@@ -186,6 +187,12 @@ pub(super) fn receipt_server(
             return result;
         }
         let mut script = vec![ok(VALIDATE, USER), listing(), ok(VALIDATE, USER)];
+        if matches!(case, ReceiptCase::RecoveredTransfer) {
+            let server = Server::scripted(script, None, "fixture-token");
+            let result = run(server.transport.clone());
+            server.done();
+            return result;
+        }
         for reply in [
             status(56, "COMPLETED", Some(42)),
             status(55, "DOWNLOADING", Some(42)),
