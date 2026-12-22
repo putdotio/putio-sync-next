@@ -81,7 +81,13 @@ fn late_transfer_reports_cannot_cross_stop_or_replace_a_saved_file() -> io::Resu
     profile.confirm_transfer(SECOND, target, completed(), &new)?;
     let saved = profile.runtime()?;
     assert!(profile.operation(7, SECOND)?.upload_cleanup_pending());
-    assert!(profile.record_transfer_failure(prior).is_err());
+    let error = profile.record_transfer_failure(prior).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("Upload changed during readback"),
+        "{error}"
+    );
     drop(profile);
     let profile = Profile::open(&root)?;
     assert_eq!(profile.runtime()?, saved);
