@@ -1,7 +1,8 @@
-use crate::library::{Library, Node, ROOT};
+use crate::library::{Content, Library, Node, ROOT};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Limited, channel::Channel};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER};
+use hyper::header::{CONTENT_LENGTH, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -19,7 +20,10 @@ use tokio_rustls::rustls::{ServerConfig, crypto::ring};
 
 pub const ACCOUNT: u64 = 7;
 const TOKEN_ID: u64 = 42;
-const HOSTS: [&str; 1] = ["api.put.io"];
+const API: &str = "api.put.io";
+const UPLOAD: &str = "upload.put.io";
+const MEDIA: &str = "s1.put.io";
+const DOWNLOAD_TOKEN: &str = "lab-download-token";
 const MAX_REQUEST: usize = 64 * 1024;
 const LISTINGS: usize = 1_000;
 const CONTINUATIONS: usize = 300;
@@ -36,6 +40,10 @@ pub enum Fault {
     LostReply,
     /// Do the work, then close the connection halfway through the reply.
     CutReply,
+    /// Accept half of the bytes in one upload chunk, then close the connection.
+    CutUpload,
+    /// Flip one bit halfway through the reply.
+    Corrupt,
     /// Do the work, then never reply.
     Stall,
     /// Refuse with status 503.
@@ -52,11 +60,19 @@ pub enum Fault {
 pub struct Link {
     /// Wait before each reply starts.
     pub delay: Duration,
-    /// Wait between blocks of 16 KiB.
+    /// Wait between blocks of 16 KiB, in both directions.
     pub pace: Duration,
 }
 
 const BLOCK: usize = 16 * 1024;
+
+struct Session {
+    name: String,
+    parent: u64,
+    length: usize,
+    bytes: Vec<u8>,
+    finished: bool,
+}
 
 struct State {
     library: Library,
@@ -64,6 +80,7 @@ struct State {
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
     unexpected: Vec<String>,
+    uploads: Vec<Session>,
     received: usize,
     open: usize,
     peak: usize,
@@ -90,7 +107,7 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 impl Cloud {
     pub fn start(library: Library) -> io::Result<Self> {
-        let hosts = HOSTS.map(String::from).to_vec();
+        let hosts = [API, UPLOAD, MEDIA].map(String::from).to_vec();
         let signed = rcgen::generate_simple_self_signed(hosts).map_err(io::Error::other)?;
         let certificate = signed.cert.der().to_vec();
         let key = PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der());
@@ -105,7 +122,8 @@ impl Cloud {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let state = Arc::new(Mutex::new(State {
             library,
@@ -113,6 +131,7 @@ impl Cloud {
             codes: BTreeMap::new(),
             requests: Vec::new(),
             unexpected: Vec::new(),
+            uploads: Vec::new(),
             received: 0,
             open: 0,
             peak: 0,
@@ -127,6 +146,9 @@ impl Cloud {
         let shared = state.clone();
         let server = thread::spawn(move || {
             runtime.block_on(async {
+                let Ok(listener) = TcpListener::from_std(listener) else {
+                    return;
+                };
                 tokio::select! {
                     () = serve(listener, TlsAcceptor::from(Arc::new(config)), shared) => (),
                     _ = stopped => (),
@@ -226,17 +248,72 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
 }
 
 struct Call {
+    host: String,
     method: Method,
+    headers: HeaderMap,
     path: String,
     query: HashMap<String, String>,
     token: Option<String>,
     body: Bytes,
 }
 
-type Reply = (StatusCode, Value);
+impl Call {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+}
+
+enum Body {
+    Text(Bytes),
+    File { content: Content, offset: u64 },
+}
+
+impl Body {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Text(bytes) => bytes.len() as u64,
+            Self::File { content, offset } => content.size() - offset,
+        }
+    }
+
+    fn read(&self, at: u64, count: usize) -> Vec<u8> {
+        match self {
+            Self::Text(bytes) => bytes[at as usize..at as usize + count].to_vec(),
+            Self::File { content, offset } => {
+                let mut block = vec![0; count];
+                content.read_at(offset + at, &mut block);
+                block
+            }
+        }
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: Vec<(&'static str, String)>,
+    body: Body,
+}
+
+fn json(status: StatusCode, body: Value) -> Reply {
+    Reply {
+        status,
+        headers: vec![("Content-Type", "application/json".into())],
+        body: Body::Text(body.to_string().into()),
+    }
+}
 
 fn refuse(status: StatusCode, error: &str) -> Reply {
-    (status, json!({"status": "ERROR", "error_type": error}))
+    json(status, json!({"status": "ERROR", "error_type": error}))
+}
+
+fn tus(status: StatusCode, headers: Vec<(&'static str, String)>) -> Reply {
+    let mut reply = Reply {
+        status,
+        headers,
+        body: Body::Text(Bytes::new()),
+    };
+    reply.headers.push(("Tus-Resumable", "1.0.0".into()));
+    reply
 }
 
 fn pairs(text: &str) -> HashMap<String, String> {
@@ -267,24 +344,36 @@ async fn answer(
     state: Arc<Mutex<State>>,
     request: Request<Incoming>,
 ) -> io::Result<Response<Channel<Bytes, io::Error>>> {
+    let _open = Open::new(&state);
     let (head, body) = request.into_parts();
-    let line = format!("{} {}", head.method, head.uri);
-    let text = |name| head.headers.get(name).and_then(|value| value.to_str().ok());
-    let known = text(HOST).is_some_and(|host| HOSTS.contains(&host));
-    let call = Call {
-        token: text(AUTHORIZATION)
-            .and_then(|value| value.strip_prefix("Token "))
-            .map(str::to_owned),
+    let text = |name: &str| {
+        let value = head.headers.get(name)?;
+        value.to_str().ok().map(str::to_owned)
+    };
+    let mut call = Call {
+        host: text("Host").unwrap_or_default(),
+        token: text("Authorization")
+            .and_then(|value| value.strip_prefix("Token ").map(str::to_owned)),
         path: head.uri.path().to_owned(),
         query: pairs(head.uri.query().unwrap_or_default()),
         method: head.method,
-        body: match Limited::new(body, MAX_REQUEST).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(_) => Bytes::new(),
-        },
+        headers: head.headers,
+        body: Bytes::new(),
     };
-    let _open = Open::new(&state);
-    let (status, body, fault, link, reset) = {
+    let line = match call.host.as_str() {
+        API => format!("{} {}", call.method, head.uri),
+        host => {
+            let place = call.header("Range").or(call.header("Upload-Offset"));
+            let line = format!(
+                "{} https://{host}{} {}",
+                call.method,
+                call.path,
+                place.unwrap_or_default()
+            );
+            line.trim_end().to_owned()
+        }
+    };
+    let (fault, link) = {
         let mut state = lock(&state);
         let at = state.received;
         state.received += 1;
@@ -293,62 +382,70 @@ async fn answer(
         if let Some(Fault::Spent { seconds, early }) = fault {
             state.spent_until = Some((SystemTime::now() + Duration::from_secs(seconds), early));
         }
-        let quota = state.exceeded(&call);
-        let reply = match fault {
-            _ if quota.is_some() => refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
-            Some(Fault::Unavailable) => {
-                refuse(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
-            }
-            Some(Fault::Limited(_)) => refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
-            _ => known
-                .then(|| state.route(&call))
-                .flatten()
-                .unwrap_or_else(|| {
-                    state.unexpected.push(line);
-                    refuse(StatusCode::NOT_FOUND, "NotFound")
-                }),
-        };
-        let (status, mut body) = reply;
-        if fault == Some(Fault::ShortListing) {
-            body["cursor"] = Value::Null;
-        }
-        (
-            status,
-            Bytes::from(body.to_string()),
-            fault,
-            state.link,
-            quota,
-        )
+        (fault, state.link)
     };
+    let refusal = match fault {
+        Some(Fault::Unavailable) => Some(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+        )),
+        Some(Fault::Limited(seconds)) => {
+            let mut reply = refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
+            reply.headers.push(("Retry-After", seconds.to_string()));
+            Some(reply)
+        }
+        _ => None,
+    };
+    let reply = if let Some(reply) = refusal {
+        Some(reply)
+    } else if call.host == UPLOAD && call.method == Method::PATCH {
+        Some(receive(&state, &call, body, fault, link).await?)
+    } else {
+        if let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await {
+            call.body = body.to_bytes();
+        }
+        let mut state = lock(&state);
+        match call.host.as_str() {
+            API => state
+                .exceeded(&call)
+                .or_else(|| state.route(&call, fault == Some(Fault::ShortListing))),
+            UPLOAD => state.upload(&call),
+            MEDIA => state.media(&call),
+            _ => None,
+        }
+    };
+    let reply = reply.unwrap_or_else(|| {
+        lock(&state).unexpected.push(line);
+        refuse(StatusCode::NOT_FOUND, "NotFound")
+    });
     match fault {
         Some(Fault::Stall) => std::future::pending().await,
         Some(Fault::LostReply) => return Err(io::ErrorKind::ConnectionAborted.into()),
         _ => tokio::time::sleep(link.delay).await,
     }
-    let mut response = Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .header(CONTENT_LENGTH, body.len());
-    if let Some(Fault::Limited(seconds)) = fault {
-        response = response.header(RETRY_AFTER, seconds);
+    let length = reply.body.len();
+    let mut response = Response::builder().status(reply.status);
+    if reply.status != StatusCode::NO_CONTENT && call.method != Method::HEAD {
+        response = response.header(CONTENT_LENGTH, length);
     }
-    if let Some((limit, reset)) = reset {
-        response = response
-            .header("X-RateLimit-Limit", limit)
-            .header("X-RateLimit-Remaining", 0)
-            .header("X-RateLimit-Reset", reset);
+    for (name, value) in reply.headers {
+        response = response.header(name, value);
     }
     let (mut sender, channel) = Channel::new(1);
-    let cut = fault == Some(Fault::CutReply);
     tokio::spawn(async move {
-        let end = if cut { body.len() / 2 } else { body.len() };
+        let cut = fault == Some(Fault::CutReply);
+        let end = if cut { length / 2 } else { length };
         let mut at = 0;
         while at < end {
-            let next = end.min(at + BLOCK);
+            let next = end.min(at + BLOCK as u64);
             if at > 0 {
                 tokio::time::sleep(link.pace).await;
             }
-            if sender.send_data(body.slice(at..next)).await.is_err() {
+            let mut block = reply.body.read(at, (next - at) as usize);
+            if fault == Some(Fault::Corrupt) && (at..next).contains(&(length / 2)) {
+                block[(length / 2 - at) as usize] ^= 1;
+            }
+            if sender.send_data(block.into()).await.is_err() {
                 return;
             }
             at = next;
@@ -358,6 +455,44 @@ async fn answer(
         }
     });
     response.body(channel).map_err(io::Error::other)
+}
+
+async fn receive(
+    state: &Mutex<State>,
+    call: &Call,
+    mut body: Incoming,
+    fault: Option<Fault>,
+    link: Link,
+) -> io::Result<Reply> {
+    let mut at = match lock(state).resume(call) {
+        Ok(at) => at,
+        Err(reply) => return Ok(reply),
+    };
+    let expected = call
+        .header("Content-Length")
+        .and_then(|n| n.parse::<usize>().ok());
+    let stop = match (fault, expected) {
+        (Some(Fault::CutUpload), Some(length)) => at + length / 2,
+        _ => usize::MAX,
+    };
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(io::Error::other)?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        for block in data.chunks(BLOCK) {
+            let block = &block[..block.len().min(stop - at)];
+            if let Err(reply) = lock(state).append(call, at, block) {
+                return Ok(reply);
+            }
+            at += block.len();
+            if at == stop {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            tokio::time::sleep(link.pace).await;
+        }
+    }
+    Ok(lock(state).finish(call, at))
 }
 
 fn timestamp(tick: u64) -> String {
@@ -372,8 +507,8 @@ fn describe(id: u64, node: &Node) -> Value {
         "parent_id": node.parent,
         "name": node.name,
         "file_type": if node.file.is_some() { "VIDEO" } else { "FOLDER" },
-        "size": node.file.map_or(0, |(content, _)| content.size),
-        "crc32": node.file.map(|(_, crc)| format!("{crc:08x}")),
+        "size": node.file.as_ref().map_or(0, |(content, _)| content.size()),
+        "crc32": node.file.as_ref().map(|(_, crc)| format!("{crc:08x}")),
         "updated_at": timestamp(node.updated),
     })
 }
@@ -404,9 +539,9 @@ fn shared() -> Value {
 }
 
 impl State {
-    fn route(&mut self, call: &Call) -> Option<Reply> {
+    fn route(&mut self, call: &Call, short: bool) -> Option<Reply> {
         let path = call.path.strip_prefix("/v2/")?;
-        let ok = |body| Some((StatusCode::OK, body));
+        let ok = |body| Some(json(StatusCode::OK, body));
         if call.method == Method::GET {
             if path == "oauth2/oob/code" {
                 return ok(self.code());
@@ -427,6 +562,13 @@ impl State {
                 });
             }
         }
+        if let Some(id) = path
+            .strip_prefix("files/")
+            .and_then(|path| path.strip_suffix("/download"))
+            && call.method == Method::GET
+        {
+            return Some(self.redirect(call, id.parse().ok()?));
+        }
         if !self.authorized(call) {
             return Some(refuse(StatusCode::UNAUTHORIZED, "invalid_token"));
         }
@@ -434,21 +576,27 @@ impl State {
         match (call.method.as_str(), path) {
             ("GET", "files/list") => {
                 let parent = call.query.get("parent_id")?.parse().ok()?;
-                Some(self.list(parent, 0, size()?))
+                Some(self.list(parent, 0, size()?, short))
             }
             ("POST", "files/list/continue") => {
                 let form = pairs(std::str::from_utf8(&call.body).ok()?);
                 let (parent, start) = form.get("cursor")?.split_once('x')?;
-                Some(self.list(parent.parse().ok()?, start.parse().ok()?, size()?))
+                Some(self.list(parent.parse().ok()?, start.parse().ok()?, size()?, short))
+            }
+            ("GET", "account/info") => {
+                let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
+                ok(json!({"status": "OK", "info": {"user_id": ACCOUNT, "download_token": token}}))
             }
             ("GET", path) => {
                 let id = path.strip_prefix("files/")?.parse().ok()?;
                 Some(match self.library.node(id) {
-                    Some(node) => (
+                    Some(node) => json(
                         StatusCode::OK,
                         json!({"status": "OK", "file": describe(id, node)}),
                     ),
-                    None if id == ROOT => (StatusCode::OK, json!({"status": "OK", "file": root()})),
+                    None if id == ROOT => {
+                        json(StatusCode::OK, json!({"status": "OK", "file": root()}))
+                    }
                     None => refuse(StatusCode::NOT_FOUND, "NotFound"),
                 })
             }
@@ -456,31 +604,38 @@ impl State {
         }
     }
 
-    fn exceeded(&mut self, call: &Call) -> Option<(usize, u64)> {
+    fn exceeded(&mut self, call: &Call) -> Option<Reply> {
         let (kind, limit) = match call.path.as_str() {
             "/v2/files/list" => (0, LISTINGS),
             "/v2/files/list/continue" => (1, CONTINUATIONS),
             _ => return None,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        if let Some((until, early)) = self.spent_until {
-            if until > SystemTime::now() {
-                self.refused += 1;
-                let until = until.duration_since(UNIX_EPOCH).ok()?.as_secs();
-                return Some((limit, until + 1 - early));
-            }
-            self.spent_until = None;
-        }
         let window = now.as_secs() / WINDOW.as_secs();
         if self.window != window {
             self.window = window;
             self.spent = [0; 2];
         }
-        self.spent[kind] += 1;
-        (self.spent[kind] > limit).then(|| {
-            self.refused += 1;
-            (limit, (window + 1) * WINDOW.as_secs())
-        })
+        let reset = match self.spent_until {
+            Some((until, early)) if until > SystemTime::now() => {
+                until.duration_since(UNIX_EPOCH).ok()?.as_secs() + 1 - early
+            }
+            _ => {
+                self.spent[kind] += 1;
+                if self.spent[kind] <= limit {
+                    return None;
+                }
+                (window + 1) * WINDOW.as_secs()
+            }
+        };
+        self.refused += 1;
+        let mut reply = refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
+        reply.headers.extend([
+            ("X-RateLimit-Limit", limit.to_string()),
+            ("X-RateLimit-Remaining", "0".into()),
+            ("X-RateLimit-Reset", reset.to_string()),
+        ]);
+        Some(reply)
     }
 
     fn authorized(&self, call: &Call) -> bool {
@@ -507,13 +662,13 @@ impl State {
                 Some(self.token.clone())
             }
         };
-        (
+        json(
             StatusCode::OK,
             json!({"status": "OK", "oauth_token": token}),
         )
     }
 
-    fn list(&self, parent: u64, returned: usize, size: usize) -> Reply {
+    fn list(&self, parent: u64, returned: usize, size: usize, short: bool) -> Reply {
         let folder = match self.library.node(parent) {
             Some(node) if node.file.is_none() => describe(parent, node),
             None if parent == ROOT => root(),
@@ -525,7 +680,7 @@ impl State {
         files.extend(items.into_iter().map(|(id, node)| describe(id, node)));
         let total = files.len();
         let end = returned.saturating_add(size.clamp(1, 1000)).min(total);
-        let more = end < total;
+        let more = end < total && !short;
         let mut body = json!({
             "status": "OK",
             "files": files.get(returned..end).unwrap_or_default(),
@@ -535,6 +690,169 @@ impl State {
         if returned == 0 {
             body["parent"] = folder;
         }
-        (StatusCode::OK, body)
+        json(StatusCode::OK, body)
+    }
+
+    fn redirect(&self, call: &Call, id: u64) -> Reply {
+        if !self.authorized(call) && call.token.as_deref() != Some(DOWNLOAD_TOKEN) {
+            return refuse(StatusCode::UNAUTHORIZED, "invalid_token");
+        }
+        if self.library.node(id).is_none_or(|node| node.file.is_none()) {
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
+        }
+        let mut reply = json(StatusCode::FOUND, Value::Null);
+        let location = format!("https://{MEDIA}/download/{id}?u=lab&oauth_token={DOWNLOAD_TOKEN}");
+        reply.headers.push(("Location", location));
+        reply
+    }
+
+    fn media(&self, call: &Call) -> Option<Reply> {
+        let id = call.path.strip_prefix("/download/")?.parse().ok()?;
+        if call.method != Method::GET || call.token.is_some() {
+            return None;
+        }
+        if call.query.get("oauth_token").map(String::as_str) != Some(DOWNLOAD_TOKEN) {
+            return Some(refuse(StatusCode::FORBIDDEN, "Forbidden"));
+        }
+        let Some((content, _)) = self.library.node(id).and_then(|node| node.file.as_ref()) else {
+            return Some(refuse(StatusCode::NOT_FOUND, "NotFound"));
+        };
+        let size = content.size();
+        let start = match call.header("Range") {
+            Some(range) => Some(
+                range
+                    .strip_prefix("bytes=")?
+                    .strip_suffix('-')?
+                    .parse::<u64>()
+                    .ok()?,
+            ),
+            None => None,
+        };
+        let (status, offset, range) = match start {
+            Some(start) if size > 0 && start >= size => {
+                let mut reply = refuse(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange");
+                reply
+                    .headers
+                    .push(("Content-Range", format!("bytes */{size}")));
+                return Some(reply);
+            }
+            Some(start) if size > 0 => {
+                let range = format!("bytes {start}-{}/{size}", size - 1);
+                (StatusCode::PARTIAL_CONTENT, start, Some(range))
+            }
+            _ => (StatusCode::OK, 0, None),
+        };
+        let mut headers = vec![("Content-Type", "application/octet-stream".into())];
+        headers.extend(range.map(|range| ("Content-Range", range)));
+        Some(Reply {
+            status,
+            headers,
+            body: Body::File {
+                content: content.clone(),
+                offset,
+            },
+        })
+    }
+
+    fn session(&mut self, call: &Call) -> Result<&mut Session, Reply> {
+        let gone = || tus(StatusCode::NOT_FOUND, vec![]);
+        if !self.authorized(call) {
+            return Err(tus(StatusCode::UNAUTHORIZED, vec![]));
+        }
+        let id = call.path.strip_prefix("/files/").ok_or_else(gone)?;
+        let index = usize::from_str_radix(id, 16).map_err(|_| gone())?;
+        self.uploads
+            .get_mut(index)
+            .filter(|session| session.length != usize::MAX)
+            .ok_or_else(gone)
+    }
+
+    fn upload(&mut self, call: &Call) -> Option<Reply> {
+        if call.header("Tus-Resumable") != Some("1.0.0") {
+            return None;
+        }
+        if call.method == Method::POST && call.path == "/files/" {
+            return self.create(call);
+        }
+        let session = match self.session(call) {
+            Ok(session) => session,
+            Err(reply) => return Some(reply),
+        };
+        match call.method {
+            Method::HEAD => Some(tus(
+                StatusCode::OK,
+                vec![
+                    ("Upload-Length", session.length.to_string()),
+                    ("Upload-Offset", session.bytes.len().to_string()),
+                ],
+            )),
+            Method::DELETE => {
+                session.length = usize::MAX;
+                session.bytes = Vec::new();
+                Some(tus(StatusCode::NO_CONTENT, vec![]))
+            }
+            _ => None,
+        }
+    }
+
+    fn create(&mut self, call: &Call) -> Option<Reply> {
+        if !self.authorized(call) {
+            return Some(tus(StatusCode::UNAUTHORIZED, vec![]));
+        }
+        let mut fields = HashMap::new();
+        for field in call.header("Upload-Metadata")?.split(',') {
+            let (key, value) = field.split_once(' ')?;
+            fields.insert(key, String::from_utf8(STANDARD.decode(value).ok()?).ok()?);
+        }
+        let enabled = |key| fields.get(key).map(String::as_str) == Some("true");
+        if !enabled("no-torrent") || enabled("overwrite") {
+            return None;
+        }
+        let location = format!("https://{UPLOAD}/files/{:032x}", self.uploads.len());
+        self.uploads.push(Session {
+            name: fields.remove("name")?,
+            parent: fields.get("parent_id")?.parse().ok()?,
+            length: call.header("Upload-Length")?.parse().ok()?,
+            bytes: Vec::new(),
+            finished: false,
+        });
+        Some(tus(StatusCode::CREATED, vec![("Location", location)]))
+    }
+
+    fn resume(&mut self, call: &Call) -> Result<usize, Reply> {
+        let offset = call.header("Upload-Offset").and_then(|n| n.parse().ok());
+        let session = self.session(call)?;
+        if session.finished {
+            return Err(tus(StatusCode::NOT_FOUND, vec![]));
+        }
+        offset
+            .filter(|offset| *offset == session.bytes.len())
+            .ok_or_else(|| tus(StatusCode::CONFLICT, vec![]))
+    }
+
+    fn append(&mut self, call: &Call, at: usize, block: &[u8]) -> Result<(), Reply> {
+        let session = self.session(call)?;
+        if session.bytes.len() != at || block.len() > session.length - at {
+            return Err(tus(StatusCode::CONFLICT, vec![]));
+        }
+        session.bytes.extend_from_slice(block);
+        Ok(())
+    }
+
+    fn finish(&mut self, call: &Call, end: usize) -> Reply {
+        let mut headers = vec![("Upload-Offset", end.to_string())];
+        let session = match self.session(call) {
+            Ok(session) => session,
+            Err(reply) => return reply,
+        };
+        if end == session.length && !session.finished {
+            session.finished = true;
+            let (parent, name) = (session.parent, session.name.clone());
+            let bytes = session.bytes.clone().into();
+            let (id, crc32) = self.library.upload(parent, &name, bytes);
+            headers.push(("Putio-File-Id", id.to_string()));
+            headers.push(("Putio-File-Crc32", format!("{crc32:08x}")));
+        }
+        tus(StatusCode::NO_CONTENT, headers)
     }
 }

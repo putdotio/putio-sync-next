@@ -2010,11 +2010,13 @@ version = "0.0.0"
 name = "sync-lab"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "http-body-util",
  "hyper",
  "hyper-util",
  "keyring",
+ "putio-sdk",
  "rcgen",
  "reqwest",
  "serde_json",
