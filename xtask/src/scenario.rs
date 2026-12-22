@@ -41,7 +41,11 @@ mod local {
                 "sync-daemon/fixture",
             ])
         };
-        command.arg("--target-dir").arg(dir).env("TMPDIR", dir);
+        command
+            .arg("--target-dir")
+            .arg(dir)
+            .env("CARGO_BUILD_BUILD_DIR", "target")
+            .env("TMPDIR", dir);
         if control {
             command.args(["--", "--cfg", "drop_persistence"]);
         }
@@ -65,7 +69,7 @@ mod local {
             }
             if fs::read_dir(&scope)?
                 .flatten()
-                .any(|e| e.path().join("debug/build").is_dir())
+                .any(|e| e.path().join("debug").is_dir())
             {
                 break true;
             }
