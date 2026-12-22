@@ -350,7 +350,16 @@ impl Profile {
                 file,
             },
             |directory, identity| self.journal.baseline(directory, identity),
-            |root, identity| self.journal.removals(root, identity),
+            |root, identity| {
+                Ok(folders::PairHistory {
+                    pending: self
+                        .journal
+                        .pending_in(&journal::scope(root, identity)?)
+                        .next()
+                        .is_some(),
+                    removed: self.journal.removals(root, identity)?,
+                })
+            },
         )?;
         self.plan_root(catalog.account(), name)?;
         Ok(items)

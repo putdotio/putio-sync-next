@@ -185,6 +185,25 @@ fn retry_cannot_accumulate_or_adopt_directories_after_mode_failure() -> io::Resu
     Ok(())
 }
 
+pub(super) fn candidate(
+    dir: &File,
+    name: &str,
+    size: u64,
+    budget: &mut u64,
+) -> Option<crate::planner::Receipt> {
+    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if stat.st_nlink != 1
+        || u64::try_from(stat.st_size).ok()? != size
+        || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+    {
+        return None;
+    }
+    *budget = budget.checked_sub(size)?;
+    read_receipt(dir, name, 0, &mut [], Some(size))
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
     capture(dir, name, 0, &mut [])
 }
@@ -194,6 +213,16 @@ pub(crate) fn capture(
     name: &str,
     offset: u64,
     bytes: &mut [u8],
+) -> io::Result<Option<crate::planner::Receipt>> {
+    read_receipt(dir, name, offset, bytes, None)
+}
+
+fn read_receipt(
+    dir: &File,
+    name: &str,
+    offset: u64,
+    bytes: &mut [u8],
+    limit: Option<u64>,
 ) -> io::Result<Option<crate::planner::Receipt>> {
     use crate::planner::{Receipt, Verified};
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
@@ -218,7 +247,12 @@ pub(crate) fn capture(
     }
     file.read_exact(bytes)?;
     hash.update(&*bytes);
-    let size = offset + bytes.len() as u64 + io::copy(&mut file, &mut hash)?;
+    let size = offset
+        + bytes.len() as u64
+        + io::copy(
+            &mut Read::by_ref(&mut file).take(limit.unwrap_or(u64::MAX)),
+            &mut hash,
+        )?;
     let after = file.metadata()?;
     let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if size != before.len()

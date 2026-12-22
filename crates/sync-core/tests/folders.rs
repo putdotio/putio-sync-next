@@ -121,6 +121,125 @@ fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> 
 }
 
 #[test]
+fn first_plan_requires_verified_bytes_to_skip_a_same_name_file() -> io::Result<()> {
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let profile = disk.configured(&full)?;
+    let target = disk.music.join("Static Bloom.flac");
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
+    full.verify_bytes(6, b"music")?;
+    assert!(profile.plan(&full, "music")?.is_empty());
+    drop(profile);
+    let profile = Profile::open(&disk.root)?;
+    assert!(profile.plan(&full, "music")?.is_empty());
+    fs::write(&target, b"other")?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
+    assert_eq!(fs::read(target)?, b"other");
+    Ok(())
+}
+
+#[test]
+fn first_matches_share_one_hash_budget_across_directories() -> io::Result<()> {
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let mut full = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(6, 2, "Static Bloom.flac", false),
+            entry(8, 2, "live", true),
+            entry(9, 8, "movie", false),
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let profile = disk.configured(&full)?;
+    let data = vec![42; 8 * 1024 * 1024];
+    full.verify_bytes(6, &data)?;
+    full.verify_bytes(9, b"a")?;
+    fs::write(disk.music.join("Static Bloom.flac"), data)?;
+    fs::create_dir(disk.music.join("live"))?;
+    fs::write(disk.music.join("live/movie"), b"a")?;
+    let plan = profile.plan(&full, "music")?;
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].remote, Some(9));
+    assert_eq!(plan[0].action, Action::Conflict);
+    let track = disk.music.join("Static Bloom.flac");
+    fs::rename(track, disk.music.join("temporary"))?;
+    fs::rename(
+        disk.music.join("temporary"),
+        disk.music.join("static bloom.flac"),
+    )?;
+    let plan = profile.plan(&full, "music")?;
+    assert!(plan.iter().all(|item| item.remote != Some(9)), "{plan:?}");
+    Ok(())
+}
+
+#[test]
+fn matching_requires_a_unique_local_file_and_remote_name() -> io::Result<()> {
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let profile = disk.configured(&full)?;
+    let track = disk.music.join("Static Bloom.flac");
+    full.verify_bytes(6, b"music")?;
+    let alias = disk.root.with_file_name("another-copy");
+    fs::hard_link(&track, &alias)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
+    fs::remove_file(alias)?;
+    let mut duplicate = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(6, 2, "Static Bloom.flac", false),
+            entry(8, 2, "Static Bloom.flac", false),
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    duplicate.verify_bytes(6, b"music")?;
+    let plan = profile.plan(&duplicate, "music")?;
+    assert_eq!(plan.len(), 2);
+    assert!(plan.iter().all(|item| item.action == Action::Conflict));
+    Ok(())
+}
+
+#[test]
+fn nested_first_match_checks_the_correct_directory() -> io::Result<()> {
+    use sync_core::planner::Action;
+    let disk = Disk::new()?;
+    let mut full = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(3, 1, "Extras", true),
+            entry(4, 3, "movie", false),
+            entry(6, 2, "Static Bloom.flac", false),
+            entry(8, 2, "live", true),
+            entry(9, 8, "movie", false),
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let profile = disk.configured(&full)?;
+    fs::create_dir(disk.music.join("live"))?;
+    full.verify_bytes(6, b"music")?;
+    for (id, pair, folder) in [
+        (4, "films", disk.films.join("Extras")),
+        (9, "music", disk.music.join("live")),
+    ] {
+        full.verify_bytes(id, b"match")?;
+        let path = folder.join("movie");
+        fs::write(&path, b"match")?;
+        assert!(profile.plan(&full, pair)?.is_empty());
+        fs::write(&path, b"changed")?;
+        assert_eq!(profile.plan(&full, pair)?[0].action, Action::Conflict);
+    }
+    Ok(())
+}
+
+#[test]
 fn plan_needs_a_complete_tree_and_the_bound_root_for_just_this_pair() -> io::Result<()> {
     use sync_core::folders::PlanItem;
     use sync_core::planner::Action;

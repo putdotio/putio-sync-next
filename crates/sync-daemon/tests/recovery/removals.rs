@@ -686,6 +686,52 @@ fn start_resumes_only_an_uncancelled_automatic_stream_after_restart() -> io::Res
 }
 
 #[test]
+fn optional_sibling_hash_does_not_stale_a_download() -> io::Result<()> {
+    for bytes in [b"old", b"new"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+        let sibling = case.local.join(MOVIE);
+        fs::write(&sibling, bytes)?;
+        let inode = sibling.metadata()?.ino();
+        case.crash(owner, "Intent", rescan(2))?;
+        let _owner = case.start()?;
+        let pending = case.call(Command::Snapshot)?.operation.unwrap();
+        let finished = case.call(rescan(2))?.operation.unwrap();
+        assert_eq!(finished.request, pending.request);
+        assert_eq!(finished.outcome, Outcome::Committed);
+        assert_eq!(fs::read(case.local.join("other"))?, b"next");
+        assert_eq!(sibling.metadata()?.ino(), inode);
+        assert_eq!(fs::read(sibling)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_first_match_survives_rescan_without_claiming_the_local_file() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    let target = case.local.join(MOVIE);
+    fs::write(&target, b"old")?;
+    let inode = target.metadata()?.ino();
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert!(case.plan()?.is_empty());
+    let result = case.call(rescan(2))?;
+    assert_eq!(result.cursor, cursor);
+    assert!(result.operation.is_none());
+    drop(owner);
+    let _owner = case.start()?;
+    assert!(case.plan()?.is_empty());
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert_eq!(fs::read(&target)?, b"old");
+    case.files(&[(2, MOVIE, b"new")])?;
+    assert!(!case.plan()?.is_empty());
+    assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    assert_eq!(fs::read(target)?, b"old");
+    Ok(())
+}
+
+#[test]
 fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
@@ -1622,6 +1668,12 @@ fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> 
         case.crash(owner, phase, rescan(2))?;
         let owner = case.start()?;
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
+        if phase == "Installed" {
+            assert!(
+                !case.plan()?.is_empty(),
+                "An installed file still needs its receipt."
+            );
+        }
         let result = case.call(rescan(2))?;
         assert_eq!(result.operation.unwrap().request, request);
         assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
