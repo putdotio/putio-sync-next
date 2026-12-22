@@ -686,6 +686,28 @@ fn start_resumes_only_an_uncancelled_automatic_stream_after_restart() -> io::Res
 }
 
 #[test]
+fn optional_sibling_hash_does_not_stale_a_download() -> io::Result<()> {
+    for bytes in [b"old", b"new"] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
+        let sibling = case.local.join(MOVIE);
+        fs::write(&sibling, bytes)?;
+        let inode = sibling.metadata()?.ino();
+        case.crash(owner, "Intent", rescan(2))?;
+        let _owner = case.start()?;
+        let pending = case.call(Command::Snapshot)?.operation.unwrap();
+        let finished = case.call(rescan(2))?.operation.unwrap();
+        assert_eq!(finished.request, pending.request);
+        assert_eq!(finished.outcome, Outcome::Committed);
+        assert_eq!(fs::read(case.local.join("other"))?, b"next");
+        assert_eq!(sibling.metadata()?.ino(), inode);
+        assert_eq!(fs::read(sibling)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn verified_first_match_survives_rescan_without_claiming_the_local_file() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;

@@ -312,8 +312,9 @@ impl Settings {
                         .or_insert(candidate);
                 }
             }
+            let mut observations = leaves.clone();
             let mut nested = None;
-            for item in &mut leaves {
+            for (item, observed) in leaves.iter_mut().zip(&mut observations) {
                 if matches!(item.kind, Kind::File(None))
                     && let Some(budget) = match_budget.as_mut()
                     && let Some(&Some((name, size))) =
@@ -335,7 +336,7 @@ impl Settings {
                     if let Some(file) = local::candidate(folder, &item.name, size, budget)
                         && item.identity == Some(file.identity)
                     {
-                        item.kind = Kind::File(Some(file.content));
+                        observed.kind = Kind::File(Some(file.content));
                     }
                     continue;
                 }
@@ -348,13 +349,14 @@ impl Settings {
                     && file.identity == old.identity
                 {
                     item.kind = Kind::File(Some(file.content));
+                    observed.kind = item.kind;
                 }
             }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
             let mut plan = saved
                 .plan(
                     &generation,
-                    &Observation::Complete(generation.clone(), leaves.clone()),
+                    &Observation::Complete(generation.clone(), observations),
                     &Observation::Complete(generation.clone(), children),
                     1024usize.saturating_sub(used),
                 )
