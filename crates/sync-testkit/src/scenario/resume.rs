@@ -11,6 +11,7 @@ use sync_testkit::api::{DOWNLOAD_URL, FOLDER, Fixture, LIST, NAME, RANGE, ROOT, 
 use sync_testkit::scratch::Scratch;
 
 struct Sample {
+    launch: Instant,
     elapsed: u128,
     daemon: Option<DaemonTiming>,
     user: u128,
@@ -32,6 +33,7 @@ fn reap(mut child: Process, start: Instant) -> io::Result<(ExitStatus, Sample)> 
             return Ok((
                 status,
                 Sample {
+                    launch: start,
                     elapsed: start.elapsed().as_micros(),
                     daemon: None,
                     user: micros(usage.ru_utime),
@@ -201,33 +203,54 @@ impl Job {
     }
 }
 
+struct Recovery {
+    wait: u128,
+    process: Sample,
+}
+
+impl Recovery {
+    fn completion(&self) -> u128 {
+        self.wait + self.process.elapsed
+    }
+
+    fn finish(&self) -> u128 {
+        self.completion() + self.process.daemon.as_ref().map_or(0, |d| d.teardown)
+    }
+}
+
 fn batch(
     seed: u64,
     tools: Option<&Path>,
     workers: usize,
-) -> io::Result<(Value, u128, Vec<Sample>)> {
+) -> io::Result<(Value, u128, Vec<Recovery>)> {
     let jobs = (0..4)
         .map(|n| Job::prepare(seed.wrapping_add(n), tools))
         .collect::<io::Result<Vec<_>>>()?;
     let mut samples = Vec::new();
     let start = Instant::now();
+    let mut previous_finish = 0;
     for chunk in jobs.chunks(workers) {
+        let earliest_launch = previous_finish;
         thread::scope(|scope| -> io::Result<()> {
             let threads = chunk
                 .iter()
                 .map(|job| scope.spawn(|| job.restart()))
                 .collect::<Vec<_>>();
             for handle in threads {
-                samples.push(
-                    handle
-                        .join()
-                        .map_err(|_| io::Error::other("Recovery worker panicked."))??,
-                );
+                let process = handle
+                    .join()
+                    .map_err(|_| io::Error::other("Recovery worker panicked."))??;
+                let wait = process.launch.duration_since(start).as_micros();
+                require(wait >= earliest_launch, "Recovery groups overlapped.")?;
+                let recovery = Recovery { wait, process };
+                previous_finish = previous_finish.max(recovery.finish());
+                samples.push(recovery);
             }
             Ok(())
         })?;
     }
     let wall = start.elapsed().as_micros();
+    require(previous_finish <= wall, "Recovery exceeded batch time.")?;
     let outcomes = jobs
         .into_iter()
         .map(Job::verify)
@@ -239,23 +262,24 @@ fn batch(
 struct Series {
     outcome: Option<Value>,
     wall: Vec<u128>,
-    samples: Vec<Sample>,
+    samples: Vec<Recovery>,
 }
 
 impl Series {
     fn report(self) -> Value {
         let mut report = json!({"profiles":self.outcome});
         if !self.wall.is_empty() {
-            let stats = |field: fn(&Sample) -> u128| {
+            let stats = |field: fn(&Recovery) -> u128| {
                 compare::summary(&self.samples.iter().map(field).collect::<Vec<_>>())
             };
             report["measured"] = json!({"batch_us":compare::summary(&self.wall),
-                "restart_us":stats(|s|s.elapsed),"user_cpu_us":stats(|s|s.user),
-                "system_cpu_us":stats(|s|s.system),"peak_rss_bytes":stats(|s|s.rss)});
+                "launch_wait_us":stats(|s|s.wait),"completion_us":stats(Recovery::completion),
+                "restart_us":stats(|s|s.process.elapsed),"user_cpu_us":stats(|s|s.process.user),
+                "system_cpu_us":stats(|s|s.process.system),"peak_rss_bytes":stats(|s|s.process.rss)});
             let phases: Vec<_> = self
                 .samples
                 .iter()
-                .filter_map(|s| s.daemon.as_ref())
+                .filter_map(|s| s.process.daemon.as_ref())
                 .collect();
             if !phases.is_empty() {
                 let phase = |field: fn(&DaemonTiming) -> u128| {
