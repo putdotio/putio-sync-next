@@ -111,8 +111,10 @@ x86-64 Linux only, on a machine without other work. It takes about eight minutes
 cargo xtask lab time origin/main
 ```
 
-It builds the daemon at that revision, then runs it and the current one in turns.
-Exit `1` means the current one lost at least 18 of 20 rounds, by more than 3%, in scan time, CPU or peak memory.
+It builds the daemon at that revision with the current toolchain, then runs it and the current one in turns.
+Exit `1` means that scan time, CPU or peak memory was worse in at least 18 of 20 rounds, and more than 3% worse in the median.
+It keeps the fastest scan of each process, so it can miss a scan that is only sometimes slow.
+Exit `3` means it could not run. If dependencies are missing, run `cargo fetch --locked` at that revision.
 
 ## Replay an interrupted filename change
 

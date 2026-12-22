@@ -83,7 +83,11 @@ fn sample(workload: &Workload, program: &Path) -> io::Result<Sample> {
         let (before, start) = (cpu(daemon.id())?, Instant::now());
         let items = daemon.plan("films")?.len();
         wall = wall.min(start.elapsed().as_secs_f64() * 1e3);
-        spent = spent.min(cpu(daemon.id())? - before);
+        let used = cpu(daemon.id())? - before;
+        if used <= 0.0 {
+            return Err(io::Error::other("Cannot read the CPU time of the daemon."));
+        }
+        spent = spent.min(used);
         check_plan(items, expected)?;
     }
     if lab.cloud.take_refused() > 0 {

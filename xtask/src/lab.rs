@@ -78,13 +78,16 @@ fn bench(args: &[String]) -> Result<ExitCode, String> {
 /// Build the lab daemon of another revision from its own sources.
 fn daemon_at(revision: &str) -> Result<PathBuf, String> {
     let failed = |error: std::io::Error| error.to_string();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = root.parent().ok_or("Cannot find the checkout.")?;
     let output = Command::new("git")
         .args(["rev-parse", "--verify", "--end-of-options"])
         .arg(format!("{revision}^{{commit}}"))
+        .current_dir(root)
         .output()
         .map_err(failed)?;
     let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !output.status.success() {
+    if !output.status.success() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("Cannot find the revision {revision}."));
     }
     let builds = target()?.join("lab-old");
@@ -102,12 +105,16 @@ fn daemon_at(revision: &str) -> Result<PathBuf, String> {
     run(Command::new("git")
         .args(["archive", "-o"])
         .arg(&archive)
-        .arg(&commit))?;
+        .arg(&commit)
+        .current_dir(root))?;
     run(Command::new("tar")
         .arg("-xf")
         .arg(&archive)
         .arg("-C")
         .arg(&source))?;
+    if !source.join("Cargo.toml").exists() {
+        return Err(format!("The sources of {revision} are incomplete."));
+    }
     let args = ["build", "--frozen", "--release", "-p", "sync-lab", "--bin"];
     run(super::cargo(&args)
         .args(["lab-daemon", "--target-dir"])
@@ -120,6 +127,9 @@ fn time(args: &[String]) -> Result<ExitCode, String> {
     let [revision] = args else {
         return Err(USAGE.into());
     };
+    if cfg!(not(all(target_os = "linux", target_arch = "x86_64"))) {
+        return Err("Run this on x86-64 Linux.".into());
+    }
     let old = daemon_at(revision)?;
     let bench = program("lab-bench", true)?;
     let status = Command::new(&bench)
