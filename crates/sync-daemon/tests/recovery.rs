@@ -1463,6 +1463,57 @@ fn cancel_survives_cleanup_failure_and_never_unlinks_a_substitute() -> io::Resul
 }
 
 #[test]
+fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
+    for replacing in [false, true] {
+        let case = Case::new()?;
+        let owner = case.pair()?;
+        let request = if replacing {
+            case.commit(FIRST, 2)?;
+            SECOND
+        } else {
+            FIRST
+        };
+        case.files(&[(2, MOVIE, b"new")])?;
+        case.verify(request, 2)?;
+        let stage = case.root.join(format!("{request}.stage"));
+        let inode = stage.metadata()?.ino();
+        let away = case.local.with_file_name("away");
+        case.hold("BeforeInstall")?;
+        thread::scope(|scope| -> io::Result<()> {
+            let result = scope.spawn(|| case.call(commit(request)));
+            case.paused("BeforeInstall")?;
+            fs::rename(&case.local, &away)?;
+            fs::create_dir(&case.local)?;
+            fs::copy(
+                away.join(".putio-sync-root"),
+                case.local.join(".putio-sync-root"),
+            )?;
+            case.release()?;
+            assert!(result.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert!(!away.join(MOVIE).try_exists()?, "published into moved root");
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(fs::read(&stage)?, b"new");
+        if replacing {
+            assert_eq!(
+                fs::read(case.root.join(format!("{request}.previous")))?,
+                b"old"
+            );
+        }
+        drop(owner);
+        fs::rename(&case.local, case.local.with_file_name("substitute"))?;
+        fs::rename(away, &case.local)?;
+        let _owner = case.start()?;
+        assert_eq!(case.status(commit(request))?, Outcome::Recovered);
+        assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
+        assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
