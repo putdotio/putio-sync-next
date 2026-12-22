@@ -22,6 +22,25 @@ Require exit 0, `status: ok` and an empty queue for the last run (11 distinct st
 `Mark` clears the [cleanup obligation](../../../../crates/sync-core/src/profile/operation/upload.rs) after deletion or observed absence.
 `Crash` drops the volatile check. Assume exclusive access between validation and deletion.
 The model excludes writes after deletion and makes no guarantee of eventual unlock.
+It treats unconfirmed replies as terminal. Check the transition from a lost reply to a file receipt separately:
+
+```sh
+everystate -json -config Metadata.cfg Original.tla
+everystate -json -config Bytes.cfg Original.tla
+everystate -json -config Different.cfg Original.tla
+everystate -json -config Volatile.cfg Original.tla
+everystate -json -config SkipRemoval.cfg Original.tla
+everystate -json Original.tla
+```
+
+Require exit 12 for all five controls. Metadata alone, wrong bytes and a different ID must violate `Verified` on `Save`.
+Removing the entry before `Save` must violate `Durable` on `Remove`.
+Marking cleanup complete while the entry remains must violate `Retired` on `Mark`.
+Require exit 0, `status: ok` and an empty queue for the [corrected model](../model/Original.tla) (14 distinct states on macOS arm64).
+`Restart` loses the read result. The model assumes atomic receipt writes and binding checks.
+It does not guarantee eventual cleanup. A different entry can block removal indefinitely.
+Use the [SQLite replay](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7931056846) to check the write boundary.
+The models omit transfer lookup, Stop and account changes. Check those in the daemon below.
 
 ## Local HTTPS
 
@@ -36,9 +55,11 @@ Check [creation](../../../../crates/sync-daemon/src/service/auth/transport/tests
 - Reject the wrong account, a future API deadline, locked storage and an occupied entry before reserving a request.
 - [Set the API deadline during storage lookup](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7924373593). Require `WouldBlock`, reset time 120, an unchanged cursor, no claim and an empty slot.
   At second 120, retry the same request. Require one POST and a saved location.
-- Run `cargo test --frozen -p sync-daemon --features fixture --test recovery upload_claim_checks_the_saved_deadline_after_preflight`.
+- Run the [receipt tests](#original-file-after-a-lost-reply).
   [Save a deadline before reservation](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7924879128). Require `WouldBlock` without a POST.
   Reopen the profile. Require the saved deadline, unchanged cursor and no claim.
+- [Save Stop during storage preparation](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7932202878) through a second SQLite connection.
+  Require only the Stop cursor advance and no claim after restart. After Start, create once with the same request ID.
 - Reopen with an [occupied entry](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921889365). Keep its address private. Require guidance to check the destination and avoid resubmission.
 - Change the local source while opening storage. Require an unchanged cursor and no claim.
 - Lose the creation reply or fail the private save. Reopen without a second POST.
@@ -54,10 +75,8 @@ Require all five [restart tests](../../../../crates/sync-daemon/src/service/auth
 - A [failed listing](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7921424503) or missing isolation blocks creation before storage opens.
 - A different location of equal length survives cleanup. A failed SQLite save after removal leaves cleanup pending.
   Reopen the profile. A missing entry completes cleanup without another HTTP request. Then check [file verification](#file-verification).
-- A lost final reply followed by a full offset and a transfer-only receipt each retain the location.
-  For the [lost reply](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7925688424), supply matching content at the original file ID.
-  Reopen and require `Recovered` with the original session binding and `ReceiptUnknown`. Require no wakeup or duplicate POST.
-  Repeating recovery must preserve the cursor. A transfer ID alone keeps the request pending.
+- A full offset after a lost final reply leaves `ReceiptUnknown`. A transfer ID alone also retains the location.
+  Check [both recovery paths](#original-file-after-a-lost-reply) and [transfer receipts](#transfer-receipts).
 - Hold PATCH at offset four. Queue Snapshot and Logout. Stop must reply before release with account 7 and the rate-limit warning.
   After release, Snapshot retains account 7. Logout clears it. Both replies retain Stop and the warning.
   Require nine bytes on the server and the saved private location in both [final PATCH cases](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7922554051).
@@ -80,7 +99,7 @@ and [reversed cleanup order](https://github.com/putdotio/putio-sync-next/issues/
 cargo test --frozen -p sync-daemon --features fixture --test recovery upload::in_flight
 ```
 
-Require all 13 [IPC tests](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
+Require the full [IPC suite](../../../../crates/sync-daemon/tests/recovery/upload/in_flight.rs) to pass.
 Check the [queue and offset controls](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7913489388) when changing request ordering.
 Stop and Cancel must respond during the request. Reject the wrong account.
 Queue up to 16 ordinary commands in arrival order. Reject overflow and superseded Start or Retry.
@@ -88,6 +107,9 @@ Check that restart respects the saved control after a lost reply or owner exit.
 
 - [Exhaust retries](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7924083934) with four 503 responses. Cancel during an explicit HEAD.
   Require the limit warning before and after the reply and after restart. Keep `Bound` at `0..0`, with no PATCH or wakeup.
+- From `Inspect` and `Cancelled`, hold the [manual HEAD](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7932600594) after any saved deadline.
+  Cancel in one run and kill the daemon in another. Restart past all deadlines.
+  Require the limit warning, the same bound session and no automatic HEAD or PATCH.
 - [Hold HEAD and stop syncing](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7924258775). Queue Start, then Cancel for a partial download.
   Release HEAD. Require `Cancelled`, no destination file, only the initial range at zero and no uploaded bytes.
 
@@ -121,25 +143,62 @@ Require `Range: bytes=0-` on both hops. Only the origin receives the download to
 
 This path uses isolated hosts and reads at most 8 MiB per attempt. It does not verify live media routing.
 
-## Transfer receipts
+## Original file after a lost reply
 
 Run the [ownership check](../../../../crates/sync-daemon/tests/recovery/receipts.rs) alongside the HTTPS journey:
 
 ```sh
-cargo test --frozen -p sync-daemon --features fixture --test recovery -- shared_transfer_receipt recovered_original_explains two_clients_share_one_upload
+cargo test --frozen -p sync-daemon --features fixture --test recovery -- receipts:: two_clients_share_one_upload
 ```
 
-Give two pending uploads the same transfer ID. After restart, require both to refuse lookup before any request.
-Neither may advance the cursor or schedule cleanup.
-
-Check [inspection after recovery](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7927142150) across two restarts.
-When the original file matches but the receipt is missing, require an explanation of the retained session reference.
+For [direct reconciliation](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7925688424), supply matching content at the original ID.
+Across two restarts, require `Recovered`, `ReceiptUnknown`, the original binding, no wakeup and [retention guidance](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7927142150).
 Reject a session URL, a new submission or a cursor change. A confirmed file receipt must leave inspection quiet.
 In the two-client replay, keep the later local edit and its upload plan.
+
+For [authenticated readback](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7931037091), start with an ambiguous upload of 1 byte through 8 MiB.
+The loopback journey uses nine bytes and reconstructs the mock location on reopen.
+
+1. Refuse a different ID, wrong bytes or metadata alone. Stop after readback or switch accounts. Require no receipt or cleanup.
+2. Interrupt the cursor update during confirmation. Reopen with the old cursor and require removal to fail before storage access.
+3. Verify matching bytes at file 2. Require one cursor advance in the receipt tests.
+   In the HTTPS journey's `resolve_original`, require one immediate cleanup wakeup after reopening.
+4. Stop must prevent removal. After Start, check the session binding. Interrupt the journal update after removal.
+   Repeat with [Stop during removal](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7932096745). The fixture simulates deletion and saves Stop through SQLite.
+   Reopen with cleanup pending. After Start, an absent entry must allow completion without a new POST.
+5. Read the file again. Require `Recovered`, mapping 2 and an empty plan. Replaying must preserve the cursor.
+
+## Transfer receipts
+
+```sh
+cargo test --frozen -p sync-core --lib late_transfer_reports
+```
+
+Replay a [late report](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7931510097) with the operation captured before Stop.
+While stopped, reject both the failure and the file receipt without advancing the cursor.
+After Start, confirm file 2. Submit the earlier failure and require rejection.
+Reopen with the confirmed receipt, pending cleanup and unchanged cursor.
+Reject a [baseline update](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7932702663) that assumes cleanup finished.
+Complete cleanup, then save Stop before the baseline write. Reopen with the previous revision and the stopped cursor.
+After Start, require `Recovered` and one baseline revision advance.
+The test calls the journal directly with real SQLite and synthetic transfer replies.
+
+Use the same [receipt tests](#original-file-after-a-lost-reply) and [local HTTPS journey](#local-https).
+Give two uploads the same transfer ID. After restart, refuse both lookups without advancing the cursor or scheduling cleanup.
+Add a [competing download](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7927478601) after readback. Refuse confirmation until cancellation.
+
+Check [API limits](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7928351091) on both lookups with fresh clients.
+At seconds 200 and 800, require 429 and deadlines 800 and 1400 respectively. At 799 and 1399 require `WouldBlock` without traffic.
+At 1400 require `Inspect`. Keep the cursor unchanged, with no media deadline or cleanup.
+
+Save [Stop at each of eight response boundaries](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7930001811).
+The active response can finish. Require no next request, one cursor advance and the original claim after restart.
 
 For a [single transfer](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7926591538), start with transfer 55 and file mapping 2.
 
 1. Reject a reply naming transfer 56. Keep the claim for pending, seeding, failed and missing-file replies.
+   A [failed report](https://github.com/putdotio/putio-sync-next/issues/20#issuecomment-7928566317) on either lookup must persist a warning against resubmission.
+   Require one cursor advance across duplicate reports. Interrupt the write and require rollback. Only fresh confirmation clears the warning.
 2. Change the associated file from 42 to 99 during readback. Repeat with stable metadata and wrong bytes without CRC.
    Require mapping 2, an unchanged cursor and no wakeup.
 3. Verify matching bytes with transfer 55 completed and file 42 unchanged across the read.
