@@ -1,6 +1,6 @@
 ---
 name: verify-drive-replacement
-description: Verify the APFS drive swap journey and model after changes to folder binding, volume identity, planner scans, destination staging, daemon restart or the hosted APFS fixture.
+description: Verify the APFS drive swap journey and model after changes to folder binding, volume identity, planner scans, destination staging, automatic reconnect, daemon restart or the hosted APFS fixture.
 ---
 
 # Verify drive replacement
@@ -8,12 +8,13 @@ description: Verify the APFS drive swap journey and model after changes to folde
 Sync must refuse a replacement drive even when its folder and marker look identical.
 Accepting it can expose another volume's files for upload.
 
-synced-at: `359e491b43f8dd62bb84985b0582939b135a3909`
+synced-at: `dcfd876ba2d044a0ad44606cfba09242a0789317`
 
-[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50898933241):
+[Hosted macOS replay, attempt 1](https://github.com/putdotio/putio-sync-next/actions/runs/50986789600):
 both controls exited 101 for the expected reasons. The candidate rejected the copied marker after restart.
 Both images reported attachment order. The nested volume blocked planning without writes. Planning succeeded after detach.
 The [interrupted download](https://github.com/putdotio/putio-sync-next/issues/19#issuecomment-7916678226) resumed at byte three and kept the staged inode.
+The [automatic reconnect](features/drive.md#automatic-reconnect) completed the original request and left the replacement unchanged.
 The [competing download](https://github.com/putdotio/putio-sync-next/issues/10#issuecomment-7925994218) stayed blocked.
 Rollback restored the previous bytes and inode only after the original drive returned.
 The next download completed. Restart preserved the tree and cursor.
@@ -63,7 +64,8 @@ Never attach images on a developer machine.
 `Restart` discards the inspection and assumes the binding survived. The journey checks that assumption.
 The invariant covers accepted handles. It assumes durable bindings and excludes descendant traversal, baselines and publication.
 A later path change still requires validation before a write.
-The [interrupted download](features/drive.md#interrupted-download) uses loopback media.
+The [interrupted download](features/drive.md#interrupted-download) and [automatic reconnect](features/drive.md#automatic-reconnect) use loopback media.
+Only the hosted journey checks the reconnect deadline and staged inode. The model ends at handle acceptance.
 The [first download](features/drive.md#first-download) uses a synthetic replica.
 Exact clones, physical unplug, live transfers and power loss remain untested.
 Installed and live checks require a disposable machine, approved test account and deployed candidate.
