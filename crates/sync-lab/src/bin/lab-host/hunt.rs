@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
-use sync_client::{Action, Command, PlanItem, Preview};
+use sync_client::{Action, Command, Mode, PlanItem, Preview};
 use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library};
 use tear_host::{
     Choice, CoverRequirement, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World,
@@ -66,6 +66,8 @@ enum Between {
     LocalFile,
     RemoteFile,
     ForeignMarker,
+    /// Keeps the number of items.
+    RemoteRename,
 }
 
 /// Items are picked by position, so a shrunk run still names something real.
@@ -93,10 +95,11 @@ enum Reply {
     Done,
     /// The step had nothing to act on.
     Skipped,
-    /// The daemon refused because of a fault, the marker or a sync folder inside this one.
+    /// The daemon refused because of a fault, an old preview, or a marker here or in a subfolder.
     Refused {
         fault: bool,
         marker: bool,
+        expired: bool,
     },
     Planned {
         uploads: usize,
@@ -343,7 +346,8 @@ impl App {
         }
         Ok(Err(Reply::Refused {
             fault: faulted,
-            marker: !faulted,
+            marker: !faulted && !error.contains(EXPIRED),
+            expired: !faulted && error.contains(EXPIRED),
         }))
     }
 
@@ -388,7 +392,7 @@ impl App {
         let applied = match preview {
             Ok(preview) => {
                 let token = preview.token.clone();
-                self.check_preview(preview)?;
+                self.check_preview(preview, two_way)?;
                 let mut problems = self
                     .interrupt(between)
                     .map_err(broken("edit-after-preview"))?;
@@ -419,6 +423,17 @@ impl App {
                     .library(|library| library.file(films, "late.mkv", 1));
                 return Ok(vec![EXPIRED]);
             }
+            Between::RemoteRename => {
+                self.writes += 1;
+                let (films, name) = (self.remote, format!("renamed {}", self.writes));
+                return self.lab.cloud.library(|library| {
+                    let Some(id) = library.items(films).first().map(|item| item.id) else {
+                        return Ok(vec![]);
+                    };
+                    library.rename(id, name)?;
+                    Ok(vec![EXPIRED])
+                });
+            }
             Between::LocalFile => {
                 self.writes += 1;
                 let name = format!("late {}", self.writes);
@@ -431,7 +446,24 @@ impl App {
         Ok(expired.then_some(EXPIRED).into_iter().collect())
     }
 
-    fn check_preview(&self, mut preview: Preview) -> Result<(), Failure> {
+    fn check_preview(&self, mut preview: Preview, two_way: bool) -> Result<(), Failure> {
+        let pairs: Vec<_> = preview
+            .pairs
+            .iter()
+            .map(|pair| {
+                (
+                    &pair.name,
+                    &pair.local,
+                    pair.remote,
+                    pair.mode == Mode::TwoWay,
+                )
+            })
+            .collect();
+        expect_eq!(
+            "preview-shows-the-folder-pair",
+            pairs,
+            [(&PAIR.to_owned(), &self.local, self.remote, two_way)]
+        );
         let mut listed = std::mem::take(&mut preview.observations);
         while let Some(after) = preview.next {
             let token = preview.token.clone();
@@ -622,11 +654,12 @@ impl Test for Plans {
             processes: None,
             cover: Some(
                 [
-                    ("planned", 80.0),
-                    ("planned uploads", 10.0),
+                    ("planned", 60.0),
+                    ("planned uploads", 5.0),
                     ("planned conflicts", 5.0),
                     ("refused a fault", 50.0),
                     ("refused a marker", 10.0),
+                    ("refused an old preview", 5.0),
                 ]
                 .map(cover)
                 .into(),
@@ -651,7 +684,7 @@ impl Test for Plans {
             g::option(g::tuple([g::int(0, 6), g::element(kinds)]))
         };
         let marker = || g::element(["Original", "Original", "Original", "Foreign", "Garbage", "Missing"]);
-        let between = || g::element(["Nothing", "Nothing", "Nothing", "LocalFile", "RemoteFile", "ForeignMarker"]);
+        let between = || g::element(["Nothing", "Nothing", "Nothing", "LocalFile", "RemoteFile", "ForeignMarker", "RemoteRename"]);
         let step = |tag: &'static str, fields: Vec<(&'static str, _)>| {
             Choice::generated(tag, g::object([(tag, g::object(fields))]))
         };
@@ -692,8 +725,16 @@ impl Test for Plans {
                 (*uploads > 0, "planned uploads"),
                 (*conflicts > 0, "planned conflicts"),
             ],
-            Some(Reply::Refused { fault, marker }) => {
-                vec![(*fault, "refused a fault"), (*marker, "refused a marker")]
+            Some(Reply::Refused {
+                fault,
+                marker,
+                expired,
+            }) => {
+                vec![
+                    (*fault, "refused a fault"),
+                    (*marker, "refused a marker"),
+                    (*expired, "refused an old preview"),
+                ]
             }
             Some(Reply::Skipped) => vec![(true, "skipped")],
             _ => vec![],

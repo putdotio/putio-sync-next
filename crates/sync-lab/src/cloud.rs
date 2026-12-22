@@ -228,7 +228,7 @@ impl Cloud {
     }
 
     /// Schedule a fault for the next call that checks the session, counted from that check.
-    /// Requests left over from an earlier call do not count.
+    /// Requests from an earlier call that arrive before the check do not count.
     pub fn fail_call(&self, skip: usize, fault: Fault) {
         lock(&self.state).armed = Some((skip, fault));
     }

@@ -177,3 +177,42 @@ fn a_list_expires_when_settings_change_or_the_next_scan_fails() -> io::Result<()
     assert!(daemon.call(more(preview()?)?).is_ok());
     Ok(())
 }
+
+#[test]
+fn a_preview_lists_every_item_across_its_pages() -> io::Result<()> {
+    let mut library = Library::new(231);
+    let films = library.folder(0, "Films");
+    library.grow(films, 5, 3_000);
+    let lab = Lab::new(DAEMON, library)?;
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let config = fs::read_to_string(lab.profile().join("config.toml"))?;
+    let page = |command| -> io::Result<_> {
+        let folders = daemon.call(command)?.folders.unwrap();
+        Ok(folders.preview.unwrap())
+    };
+    let mut preview = page(Command::Preview {
+        account: ACCOUNT,
+        revision: daemon.call(Command::Snapshot)?.revision,
+        config,
+    })?;
+    let mut listed = std::mem::take(&mut preview.observations);
+    let mut pages = 1;
+    while let Some(after) = preview.next {
+        let token = preview.token.clone();
+        preview = page(Command::More { token, after })?;
+        listed.append(&mut preview.observations);
+        pages += 1;
+    }
+    assert!(pages > 2);
+    assert_eq!(listed.len() as u64, preview.total);
+    let found: BTreeMap<_, _> = listed
+        .into_iter()
+        .filter_map(|item| Some((item.path, item.remote_id?)))
+        .collect();
+    let expected = lab.cloud.library(|library| library.tree(films));
+    assert_eq!(expected.len(), 3_005);
+    assert_eq!(found, expected);
+    Ok(())
+}
