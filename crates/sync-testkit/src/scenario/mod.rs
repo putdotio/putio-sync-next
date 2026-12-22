@@ -1,3 +1,4 @@
+mod compare;
 mod legacy;
 mod process;
 
@@ -472,6 +473,14 @@ pub fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["__scratch"] {
         return sync_testkit::scratch::serve(|_, _| Err(io::Error::other("Profile cannot build.")));
+    }
+    if let [action, seed, samples] = args.as_slice()
+        && action == "compare"
+    {
+        return compare::run(
+            seed.parse().map_err(io::Error::other)?,
+            samples.parse().map_err(io::Error::other)?,
+        );
     }
     let [action, seed] = args.as_slice() else {
         return Err(io::Error::other("Supply a scenario and seed."));
