@@ -529,3 +529,12 @@ fn listings_and_follow_up_pages_wait_for_separate_quotas() {
         assert!(start.elapsed() >= window);
     });
 }
+
+#[test]
+fn a_shipped_transport_refuses_downloads() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::open(root.path()).unwrap();
+    let transport = Https::new(reqwest::Client::builder()).unwrap();
+    let refused = transport.media(profile.deadlines()).err().unwrap();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+}
