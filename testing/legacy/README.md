@@ -119,7 +119,13 @@ cleanup. An unexpected failure stops the run without publishing a sample.
 
 `restart_us` ends at Go process exit or Rust's observed commit receipt.
 Rust skips retry backoff using a fixture clock. Its status check includes
-CLI startup and polling delay. `user_cpu_us`, `system_cpu_us` and
+CLI startup. For Rust, `target_visible_us` runs from daemon launch until
+the harness sees the destination, including the 10 ms polling interval.
+`status_us` then covers the CLI call and receipt check. Together these
+equal `restart_us` for each sample. `teardown_us` covers termination
+and reaping after that check. Go runs to exit without a status CLI.
+
+`user_cpu_us`, `system_cpu_us` and
 `peak_rss_bytes` come from `wait4` for the restarted Go process or Rust
 daemon. Rust accounting includes serving the status request and any idle
 time until termination. The fixture server and status CLI run separately.
