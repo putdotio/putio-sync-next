@@ -227,6 +227,52 @@ fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Resul
 }
 
 #[test]
+fn stop_during_private_removal_keeps_cleanup_pending_until_start() -> io::Result<()> {
+    let case = pending(None)?;
+    case.files(&[(2, MOVIE, b"new")])?;
+    let source = upload_listing(&case, true)?;
+    let mut profile = Profile::open(&case.root)?;
+    profile.confirm_original(SECOND, &source)?;
+    let confirmed = profile.runtime()?.0;
+    let mut present = true;
+    let error = profile
+        .retire_upload_location(7, SECOND, |progress| {
+            assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+            present = false;
+            let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE runtime SET stopped=1,cursor=cursor+1 WHERE stopped=0",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("Sync stopped"), "{error}");
+    drop(profile);
+    let mut profile = Profile::open(&case.root)?;
+    assert_eq!(profile.runtime()?, (confirmed + 1, true));
+    let op = profile.operation(7, SECOND)?;
+    assert!(op.upload_cleanup_pending());
+    assert!(profile.upload_wakeups(7)?.is_empty());
+    profile.stop(false)?;
+    assert_eq!(profile.upload_wakeups(7)?[0].0, SECOND);
+    profile.retire_upload_location(7, SECOND, |progress| {
+        assert_eq!(progress.phase(), Phase::Confirmed(Completion::File(2)));
+        assert!(!present);
+        Ok(())
+    })?;
+    assert_eq!(profile.runtime()?, (confirmed + 3, false));
+    drop(profile);
+    assert_eq!(retry(&case, &source)?, RemoteDecision::Recovered);
+    case.checkpoint(2, &[(2, MOVIE, MOVIE)])?;
+    Ok(())
+}
+
+#[test]
 fn original_readback_requires_durable_bytes_before_private_retirement() -> io::Result<()> {
     let case = pending(None)?;
     let open = || Profile::open(&case.root);
