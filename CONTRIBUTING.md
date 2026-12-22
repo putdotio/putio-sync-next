@@ -89,6 +89,19 @@ cargo xtask lab replay TOKEN --twice
 A hunt prints its seed. A failure prints a replay token for the same revision.
 Exit `1` means it found a failure, or ran too few times to reach every case. Use at least 100 runs. Exit `3` means it could not run.
 
+## Count the work
+
+x86-64 Linux only. Install `strace` first.
+
+```sh
+cargo xtask lab bench
+cargo xtask lab bench --accept
+```
+
+It counts put.io requests, disk syncs, file changes and allocations for each step, in a release build.
+Exit `1` means a count differs from the [budget](crates/sync-lab/budget.json), up or down, or two runs disagree.
+Use `--accept` only for an intended change, and explain it in the PR. Exit `3` means it could not run.
+
 ## Replay an interrupted filename change
 
 Use a clean checkout on Windows (NTFS), Linux or macOS. Remove `PUTIO_*`,

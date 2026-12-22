@@ -1,0 +1,105 @@
+{
+  "5,000 files": {
+    "1 start": {
+      "allocations": 375,
+      "database writes": 14,
+      "deletes": 2,
+      "disk syncs": 11,
+      "file opens": 21,
+      "renames": 2,
+      "requests": 1
+    },
+    "2 pair": {
+      "allocations": 236776,
+      "database writes": 0,
+      "deletes": 1,
+      "disk syncs": 8,
+      "file opens": 53,
+      "renames": 3,
+      "requests": 90
+    },
+    "3 first scan": {
+      "allocations": 176851,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 230,
+      "renames": 0,
+      "requests": 45
+    },
+    "4 rescan": {
+      "allocations": 176845,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 230,
+      "renames": 0,
+      "requests": 45
+    },
+    "5 scan local files": {
+      "allocations": 189754,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 350,
+      "renames": 0,
+      "requests": 45
+    },
+    "6 idle": {
+      "allocations": 0,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 0,
+      "renames": 0,
+      "requests": 0
+    }
+  },
+  "near the item limit": {
+    "1 start": {
+      "allocations": 375,
+      "database writes": 14,
+      "deletes": 2,
+      "disk syncs": 11,
+      "file opens": 21,
+      "renames": 2,
+      "requests": 1
+    },
+    "2 pair": {
+      "allocations": 1596301,
+      "database writes": 0,
+      "deletes": 1,
+      "disk syncs": 8,
+      "file opens": 53,
+      "renames": 3,
+      "requests": 1410
+    },
+    "3 first scan": {
+      "allocations": 1203061,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 1560,
+      "renames": 0,
+      "requests": 705
+    },
+    "4 rescan": {
+      "allocations": 1202973,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 1560,
+      "renames": 0,
+      "requests": 705
+    },
+    "6 idle": {
+      "allocations": 0,
+      "database writes": 0,
+      "deletes": 0,
+      "disk syncs": 0,
+      "file opens": 0,
+      "renames": 0,
+      "requests": 0
+    }
+  }
+}
