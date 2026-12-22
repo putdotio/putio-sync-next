@@ -13,7 +13,8 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    The fixture requests `-layout NONE`. APFS can add entries. Record their order without assuming a fixed count.
 2. `start` waits for `Command::Snapshot`. [Socket readiness](../../../../crates/sync-daemon/tests/apfs/events.rs) must skip closed or reused descriptors and reject a bound socket until it listens.
    Check that the original `films` plan repeats.
-   Compare the tree, marker, `config.toml` and `sync.db` around each plan.
+   Compare the tree, marker and full contents of `config.toml` and `sync.db` around each `pair_plan` call.
+   Check `runtime.sqlite` through the operation outcome and cursor during recovery.
 3. In `drive_replacement_boundary` → [driver::run](../../../../crates/sync-daemon/tests/apfs/driver.rs) → `scenario`, disconnect the original.
    Reject a stale apply and a replacement with a different inode. Return the renumbered original.
    On the read-only mount, require `Restore write access`. Check status, plan, resume and preview.
@@ -29,9 +30,10 @@ It substitutes a loopback catalog for the live account and bypasses argument par
    Legacy pairs without saved volume UUIDs must stay unavailable until confirmed removal and addition.
    Require `APFS verified=legacy-bindings removal-and-addition=confirmed`.
 7. Require both controls to exit 101 with `oracle=passed`. The overwrite control must report `no-clobber: replacement bytes changed`.
-   Require `APFS recovery=complete loopback_validations=6`, [Range recovery](#interrupted-download), the [first download](#first-download) and candidate exit 0.
+   Require `APFS recovery=complete loopback_validations=6`, [Range recovery](#interrupted-download), [automatic reconnect](#automatic-reconnect), the [first download](#first-download) and candidate exit 0.
    Require `APFS holder-control open=detected closed=released` for the harness's own file.
-   Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
+    Require `cleanup=passed images=detached profile=released scratch=removed` for `overwrite`, `nested` and `candidate`.
+   [Cleanup](../../../../crates/sync-daemon/tests/apfs/driver.rs) must acquire each existing `owner.lock` in `profile` and `retry` before removing scratch.
    Require the job's final `apfs-complete` file check to pass.
 
 Retain the hosted logs. A missing control, busy volume, unmatched revision or absent cleanup evidence blocks the claim.
@@ -52,9 +54,26 @@ In the candidate section of the log, check [download::run](../../../../crates/sy
 Preparation, refusal and resume use `Profile` directly. The fixture injects a reset after receiving the loopback response.
 Verify, commit, restart inspection, planning and final rescan use daemon IPC.
 
+## Automatic reconnect
+
+Between `APFS download=published` and `APFS first=committed`, require
+`APFS automatic=committed replacement=unchanged ranges=0,3 inode=preserved` in the candidate log.
+Check [automatic_return](../../../../crates/sync-daemon/tests/apfs/download.rs) against these fixture times in milliseconds:
+
+1. Interrupt `RescanLocal` on loopback media. Save the allocated request, cursor and staged inode.
+2. At `100000`, restart with the original absent. Mount the replacement and copy the marker into `Auto`.
+   Advance to `130000`. Require an unchanged cursor at both checks and an unchanged `Auto` tree on the replacement.
+3. Return the original. At `159900`, keep the snapshot calls so the daemon can recalculate its wait to 100 ms.
+   Require the saved cursor and no target.
+4. At `160000`, allow five seconds for the same request to commit without another rescan.
+   Require `abcdefgh`, the staged inode, offsets `0,3` and no uploads.
+
+The `retry` profile has its own daemon, controlled clock and loopback server.
+Snapshot calls exercise IPC while the daemon checks deadlines. This replay does not measure idle wakeup latency.
+
 ## First download
 
-After the Range recovery line, require `APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored`.
+After [automatic reconnect](#automatic-reconnect), require `APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored`.
 Check [first_download](../../../../crates/sync-daemon/tests/apfs/download.rs) against these conditions:
 
 1. Interrupt the refresh of ID 2 at `Installed`. Require `replaced` on disk and an ambiguous journal entry.
@@ -70,6 +89,6 @@ Check [first_download](../../../../crates/sync-daemon/tests/apfs/download.rs) ag
    The four daemon starts must produce four validations and no uploads.
 
 The refresh, competing request and rollback use `Profile` directly. The daemon reads ID 4 from `replica.json`.
-Only the earlier download uses loopback Range requests.
+The interrupted download and automatic reconnect each use their own loopback Range requests.
 The one-volume replay substitutes directory renames and profile staging. It cannot establish cross-volume recovery.
 The replay does not try a competing request on the replacement or interrupt rollback itself.
