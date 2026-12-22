@@ -4,6 +4,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::task::{Context, Poll};
 use std::{env, fs};
 #[cfg(test)]
 use sync_client::respond;
@@ -11,7 +12,9 @@ use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, request};
 use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
 use sync_core::profile::{Profile, SavePhase};
+use tokio::task::JoinSet;
 
+const READERS: usize = 32;
 const BEAT: std::time::Duration = std::time::Duration::from_secs(5);
 
 mod auth;
@@ -129,20 +132,19 @@ fn serve(
         let incoming = if let Some(pair) = inbox.pop() {
             Ok(pair)
         } else {
-            let accepted = if let Some(delay) = delay {
+            if let Some(delay) = delay {
                 #[cfg(feature = "fixture")]
                 sync_testkit::save_barrier(root, "UploadTimer")?;
                 let delay = delay.min(std::time::Duration::from_secs(60));
-                let Ok(result) = runtime
-                    .block_on(async { tokio::time::timeout(delay, inbox.listener.accept()).await })
+                let Ok(result) =
+                    runtime.block_on(async { tokio::time::timeout(delay, inbox.request()).await })
                 else {
                     continue;
                 };
-                result?
+                result
             } else {
-                runtime.block_on(inbox.listener.accept())?
-            };
-            read_request(accepted.0)
+                runtime.block_on(inbox.request())
+            }
         };
         let mut dispatch = |command, response: &mut Responder| {
             #[cfg(feature = "drop-persistence")]
@@ -198,7 +200,15 @@ fn serve(
                 }
                 _ => None,
             };
-            let pending = owner.glance(&profile).map_err(|error| error.to_string());
+            let pending = owner
+                .glance(&profile)
+                .map(|mut snapshot| {
+                    snapshot.warning.get_or_insert_with(|| {
+                        "Another command is running. This is the last known state.".into()
+                    });
+                    snapshot
+                })
+                .map_err(|error| error.to_string());
             let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
                 .block_on(attend(&inbox, Some(response), &pending, work))
@@ -233,6 +243,7 @@ fn read_request(stream: tokio::net::UnixStream) -> io::Result<(Command, Responde
 struct Inbox {
     listener: tokio::net::UnixListener,
     deferred: RefCell<VecDeque<(Command, Responder)>>,
+    reading: RefCell<JoinSet<io::Result<(Command, Responder)>>>,
 }
 
 impl Inbox {
@@ -282,7 +293,36 @@ impl Inbox {
         Self {
             listener,
             deferred: RefCell::default(),
+            reading: RefCell::default(),
         }
+    }
+
+    fn poll_request(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Command, Responder)>> {
+        let mut reading = self.reading.borrow_mut();
+        while reading.len() < READERS
+            && let Poll::Ready(accepted) = self.listener.poll_accept(cx)
+        {
+            match accepted {
+                Ok((stream, _)) => {
+                    reading.spawn_blocking(|| read_request(stream));
+                }
+                Err(error) => {
+                    reading.spawn(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Err(error)
+                    });
+                    break;
+                }
+            }
+        }
+        match reading.poll_join_next(cx) {
+            Poll::Ready(Some(request)) => Poll::Ready(request.map_err(io::Error::other)?),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+    }
+
+    async fn request(&self) -> io::Result<(Command, Responder)> {
+        std::future::poll_fn(|cx| self.poll_request(cx)).await
     }
 
     fn pop(&self) -> Option<(Command, Responder)> {
@@ -336,7 +376,6 @@ impl UploadIo<'_> {
     ) -> T {
         use std::future::poll_fn;
         use std::ops::ControlFlow;
-        use std::task::Poll;
 
         self.runtime.block_on(async {
             let Some(inbox) = self.inbox else {
@@ -348,18 +387,14 @@ impl UploadIo<'_> {
                     if let Poll::Ready(result) = pending.as_mut().poll(cx) {
                         return Poll::Ready(ControlFlow::Break(result));
                     }
-                    inbox.listener.poll_accept(cx).map(ControlFlow::Continue)
+                    inbox.poll_request(cx).map(ControlFlow::Continue)
                 })
                 .await;
-                let accepted = match accepted {
+                let request = match accepted {
                     ControlFlow::Break(result) => return result,
-                    ControlFlow::Continue(Ok((stream, _))) => stream,
-                    ControlFlow::Continue(Err(error)) => {
-                        eprintln!("Cannot accept upload controls: {}", error.kind());
-                        return pending.await;
-                    }
+                    ControlFlow::Continue(request) => request,
                 };
-                let result = read_request(accepted).and_then(|(command, response)| {
+                let result = request.and_then(|(command, response)| {
                     match self.control(inbox, active, &mut control, &command) {
                         Ok(None) => inbox.defer(command, response),
                         Ok(Some(snapshot)) => response.reply(Ok(snapshot)),
@@ -436,8 +471,6 @@ impl UploadIo<'_> {
     }
 }
 
-/// Finish `work` while other clients read `pending` or queue their commands.
-/// Stop and Logout drop `work` and run next.
 async fn attend<T>(
     inbox: &Inbox,
     mut client: Option<&mut Responder>,
@@ -445,11 +478,10 @@ async fn attend<T>(
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
     use std::future::poll_fn;
-    use std::task::Poll;
 
     enum Event<T> {
         Done(T),
-        Client(tokio::net::UnixStream),
+        Client(io::Result<(Command, Responder)>),
         Beat,
     }
 
@@ -464,28 +496,21 @@ async fn attend<T>(
             if beat.poll_tick(cx).is_ready() {
                 return Poll::Ready(Event::Beat);
             }
-            match inbox.listener.poll_accept(cx) {
-                Poll::Ready(Ok((stream, _))) => Poll::Ready(Event::Client(stream)),
-                Poll::Ready(Err(error)) => {
-                    eprintln!("Cannot accept clients: {}", error.kind());
-                    Poll::Pending
-                }
-                Poll::Pending => Poll::Pending,
-            }
+            inbox.poll_request(cx).map(Event::Client)
         })
         .await;
-        let stream = match event {
+        let request = match event {
             Event::Done(result) => return Ok(result),
-            Event::Client(stream) => stream,
+            Event::Client(request) => request,
             Event::Beat => {
-                if let Some(client) = &mut client {
-                    let _ = client.beat();
-                }
                 inbox.beat();
+                if client.as_mut().is_some_and(|client| client.beat().is_err()) {
+                    return Err("Cancelled because the client left.");
+                }
                 continue;
             }
         };
-        let result = read_request(stream).and_then(|(command, response)| {
+        let result = request.and_then(|(command, response)| {
             let cancelled = match command {
                 Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
                 Command::Stop => "Cancelled by stop.",

@@ -104,6 +104,7 @@ fn status_and_stop_answer_while_a_request_hangs() -> io::Result<()> {
             let queued = scope.spawn(|| shows.daemon.call(Command::Folders));
             let status = shows.prompt(Command::Snapshot)?;
             assert_eq!(status.account, Some(ACCOUNT));
+            assert!(status.warning.unwrap().contains("Another command"));
             assert_eq!(status.folders.unwrap().pairs.len(), 1);
 
             let stopping = matches!(control, Command::Stop);
@@ -128,7 +129,7 @@ fn status_and_stop_answer_while_a_request_hangs() -> io::Result<()> {
 }
 
 #[test]
-fn a_command_sent_during_a_scan_runs_after_it() -> io::Result<()> {
+fn a_command_sent_during_a_scan_still_runs() -> io::Result<()> {
     let shows = Shows::new(20, 100)?;
     shows.lab.cloud.set_link(Link {
         delay: Duration::from_millis(100),
@@ -219,4 +220,99 @@ fn the_folder_limit_plans_and_one_more_is_refused() -> io::Result<()> {
     let error = shows.daemon.plan("shows").unwrap_err().to_string();
     assert!(error.contains("Select a smaller folder"), "{error}");
     Ok(())
+}
+
+#[test]
+fn moving_a_pair_up_the_tree_reviews_every_folder() -> io::Result<()> {
+    for newer_parent in [false, true] {
+        let mut library = Library::new(226);
+        let (top, middle) = if newer_parent {
+            let middle = library.folder(0, "Middle");
+            let top = library.folder(0, "Top");
+            library.move_to(middle, top)?;
+            (top, middle)
+        } else {
+            let top = library.folder(0, "Top");
+            (top, library.folder(top, "Middle"))
+        };
+        for index in 0..1_001 {
+            library.file(top, format!("{index:04}.mkv"), 1);
+        }
+        let deep = library.folder(middle, "Deep");
+        library.grow(deep, 3, 20);
+        library.grow(middle, 3, 20);
+        let lab = Lab::new(DAEMON, library)?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        let local = lab.local("top")?;
+        let review = || -> io::Result<u64> {
+            let current = daemon.call(Command::Snapshot)?;
+            let config = format!(
+                "download_limit_kib = 1048576\n[folders.{ACCOUNT}.pairs.top]\nlocal = {local:?}\nremote = {top}\nmode = 'download'\n"
+            );
+            let preview = daemon.call(Command::Preview {
+                account: ACCOUNT,
+                revision: current.revision,
+                config,
+            })?;
+            Ok(preview.folders.unwrap().preview.unwrap().total)
+        };
+        let expected = lab.cloud.library(|library| library.tree(top)).len() as u64;
+        assert_eq!(review()?, expected);
+        daemon.pair("deep", &lab.local("deep")?, deep)?;
+        assert_eq!(review()?, expected, "newer parent: {newer_parent}");
+    }
+    Ok(())
+}
+
+#[test]
+fn silent_clients_cannot_hold_up_a_scan_or_status() -> io::Result<()> {
+    let shows = Shows::new(60, 100)?;
+    shows.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(100),
+        pace: Duration::ZERO,
+    });
+    let start = Instant::now();
+    shows.assert_plans()?;
+    let usual = start.elapsed();
+    shows.lab.cloud.take_requests();
+    thread::scope(|scope| {
+        let plan = scope.spawn(|| -> io::Result<Duration> {
+            let start = Instant::now();
+            shows.assert_plans()?;
+            Ok(start.elapsed())
+        });
+        shows.wait_for_requests(2);
+        let silent: Vec<_> = (0..12)
+            .map(|_| UnixStream::connect(shows.lab.profile().join(SOCKET)))
+            .collect::<io::Result<_>>()?;
+        shows.prompt(Command::Snapshot)?;
+        let busy = plan.join().unwrap()?;
+        assert!(busy < usual * 3, "{busy:?}, usually {usual:?}");
+        drop(silent);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_scan_ends_when_its_client_leaves() -> io::Result<()> {
+    let shows = Shows::new(100, 100)?;
+    shows.lab.cloud.set_link(Link {
+        delay: Duration::from_secs(1),
+        pace: Duration::ZERO,
+    });
+    let client = UnixStream::connect(shows.lab.profile().join(SOCKET))?;
+    wire::send(
+        &client,
+        Command::Plan {
+            account: ACCOUNT,
+            name: "shows".into(),
+        },
+    )?;
+    shows.wait_for_requests(2);
+    drop(client);
+    thread::sleep(Duration::from_secs(6));
+    shows.lab.cloud.take_requests();
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(shows.lab.cloud.take_requests(), [""; 0]);
+    shows.prompt(Command::Snapshot).map(drop)
 }

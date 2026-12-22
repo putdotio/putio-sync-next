@@ -136,6 +136,8 @@ fn a_failed_request_never_saves_half_a_folder_pair() -> io::Result<()> {
             films.lab.cloud.fail(at, fault);
             let error = films.pair().unwrap_err().to_string();
             assert!(error.contains(message), "{fault:?} at {at}: {error}");
+            let sent = films.lab.cloud.take_requests().len();
+            assert!((at + 1..=at + LANES).contains(&sent), "{fault:?}: {sent}");
             films.daemon.call(Command::Folders)?;
             films.lab.cloud.take_requests();
             assert_eq!(fs::read_to_string(&config)?, saved);

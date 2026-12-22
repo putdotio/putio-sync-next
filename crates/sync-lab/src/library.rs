@@ -125,6 +125,15 @@ impl Library {
         Ok(())
     }
 
+    pub fn move_to(&mut self, id: u64, parent: u64) -> io::Result<()> {
+        self.clock += 1;
+        let clock = self.clock;
+        let node = self.nodes.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        node.parent = parent;
+        node.updated = clock;
+        Ok(())
+    }
+
     /// Remove one item and everything inside it.
     pub fn remove(&mut self, id: u64) -> io::Result<()> {
         self.nodes.remove(&id).ok_or(io::ErrorKind::NotFound)?;

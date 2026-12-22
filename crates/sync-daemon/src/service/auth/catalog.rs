@@ -154,6 +154,8 @@ impl Auth {
         let mut visited = HashSet::new();
         let mut lanes = JoinSet::new();
         let mut idle = Vec::new();
+        let mut narrow = HashMap::new();
+        let mut widened = Vec::new();
         loop {
             if queue.is_empty() && lanes.is_empty() {
                 queue.extend(std::mem::take(&mut trees));
@@ -162,6 +164,7 @@ impl Auth {
                 && let Some(parent) = queue.pop_front()
             {
                 if !visited.insert(parent) {
+                    widened.extend(narrow.remove(&parent).map(|files| (parent, files)));
                     continue;
                 }
                 if visited.len() > MAX_DIRECTORIES {
@@ -174,22 +177,29 @@ impl Auth {
                     (client, parent, files)
                 });
             }
-            let Some(listed) = lanes.join_next().await else {
-                break;
-            };
-            let (client, parent, files) = listed.map_err(io::Error::other)?;
-            idle.push(client);
-            let files = match files {
-                Ok(files) => files,
-                Err(error) => {
-                    if error.kind == ErrorKind::Transport {
-                        self.ready()?;
+            let (parent, files) = if let Some(kept) = widened.pop() {
+                kept
+            } else {
+                let Some(listed) = lanes.join_next().await else {
+                    break;
+                };
+                let (client, parent, files) = listed.map_err(io::Error::other)?;
+                idle.push(client);
+                match files {
+                    Ok(files) => (parent, files),
+                    Err(error) => {
+                        if error.kind == ErrorKind::Transport {
+                            self.ready()?;
+                        }
+                        return Err(self.failure(error));
                     }
-                    return Err(self.failure(error));
                 }
             };
             let mut children = required.remove(&parent.get()).unwrap_or_default();
             let listing = expand.contains(&parent);
+            if review && !listing {
+                narrow.insert(parent, files.clone());
+            }
             for file in files {
                 if listing && file.folder && review {
                     expand.insert(file.id);
@@ -203,6 +213,7 @@ impl Auth {
                 return Err(incomplete());
             }
         }
+        self.ready()?;
         self.verify().await?;
         Ok(tree.entries)
     }
