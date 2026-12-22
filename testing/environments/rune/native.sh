@@ -28,6 +28,7 @@ if [[ "$RUNNER_OS" == macOS ]]; then
     app='target/native/Sync Rune Probe.app'
     plutil -lint "$app/Contents/Info.plist"
     codesign --verify --strict "$app"
+    cargo test --frozen --test macos_floor -- --ignored --nocapture
     executable="$app/Contents/MacOS/$bin"
 else
     executable="target/native/sync-rune-probe-windows-x86_64/$bin"
