@@ -494,7 +494,7 @@ fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
     limit(1_048_576)?;
     case.synced()?;
     assert!(
-        start.elapsed() < Duration::from_secs(20),
+        start.elapsed() < Duration::from_secs(12),
         "{:?}",
         start.elapsed()
     );
