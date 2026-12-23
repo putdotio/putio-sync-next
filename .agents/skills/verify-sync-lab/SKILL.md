@@ -76,7 +76,7 @@ Keep it that way. A shared helper would share its bugs.
 | Keychain and Secret Service | use `verify-native-vault` |
 | Windows, power loss, live put.io | untested |
 
-A pass says nothing about live put.io. That needs an approved check with a test account.
+A pass says nothing about live put.io. That needs `verify-sync-live` with a test account.
 The hunt uses one folder pair, few items and eight names. It never sends Stop, links a device, hits a rate limit or sets exclusions.
 `lab time` misses a slowdown of 3% or less, and a scan that is only sometimes slow.
 
