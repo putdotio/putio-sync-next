@@ -4,7 +4,7 @@ use super::{HUNT_SEED, target, tear};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
-use std::{env, fs};
+use std::{env, fs, thread};
 
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
@@ -354,28 +354,38 @@ impl Copy {
         command
             .env("RUSTFLAGS", "")
             .env("CARGO_BUILD_WARNINGS", "allow")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_TARGET_DIR", &self.target)
             .current_dir(&self.root)
             .stderr(Stdio::piped());
         command
     }
 
-    /// Run a check. Returns whether it passed, and what it printed.
-    fn run(&self, catch: &Catch) -> Result<(bool, String), String> {
-        let build = ["build", "--frozen", "-p", "sync-lab", "--bins", "--tests"];
-        let built = self.cargo(&build).output();
+    /// Build only what the check runs.
+    fn build(&self, catch: &Catch) -> Result<(), String> {
+        let mut command = match catch {
+            Catch::Hunt(_) => self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"]),
+            Catch::Test(file, _) => self.cargo(&["test", "--no-run", "--test", file]),
+            Catch::Core(_) => self.cargo(&["test", "--no-run", "--lib"]),
+        };
+        let built = command.args(["--frozen", "-p", catch.package()]).output();
         let built = built.map_err(|error| error.to_string())?;
         if !built.status.success() {
             eprintln!("{}", String::from_utf8_lossy(&built.stderr));
             return Err("it does not build".into());
         }
+        Ok(())
+    }
+
+    /// Run a check that is built. Returns whether it passed, and what it printed.
+    fn run(&self, catch: &Catch) -> Result<(bool, String), String> {
         let output = match catch {
             Catch::Test(file, name) => self
-                .cargo(&["test", "--frozen", "-p", "sync-lab", "--test", file])
+                .cargo(&["test", "--frozen", "-p", catch.package(), "--test", file])
                 .args(["--", "--exact", name])
                 .output(),
             Catch::Core(name) => self
-                .cargo(&["test", "--frozen", "-p", "sync-core", "--lib"])
+                .cargo(&["test", "--frozen", "-p", catch.package(), "--lib"])
                 .args(["--", "--exact", name])
                 .output(),
             Catch::Hunt(_) => {
@@ -383,7 +393,7 @@ impl Copy {
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
                 Command::new("tear")
                     .args(["test", "--host", &format!("'{host}'")])
-                    .args(["--runs", "300", "--seed", HUNT_SEED])
+                    .args(["--runs", "300", "--seed", HUNT_SEED, "--no-shrink"])
                     .output()
             }
         };
@@ -394,6 +404,21 @@ impl Copy {
 }
 
 impl Catch {
+    fn package(&self) -> &'static str {
+        match self {
+            Self::Core(_) => "sync-core",
+            Self::Test(..) | Self::Hunt(_) => "sync-lab",
+        }
+    }
+
+    /// The hunt is one check, whatever it has to find.
+    fn check(&self) -> &'static str {
+        match self {
+            Self::Test(_, name) | Self::Core(name) => name,
+            Self::Hunt(_) => "hunt",
+        }
+    }
+
     /// Whether the output shows that this check failed. A failure elsewhere proves nothing.
     fn failed_in(&self, text: &str) -> bool {
         match self {
@@ -424,32 +449,63 @@ impl Catch {
     }
 }
 
+/// One part of the bugs, as in `2/4`. Bugs with the same kind of check stay together, because
+/// each part first runs its checks without a bug.
+fn part<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
+    let (index, count) = shard.split_once('/')?;
+    let (index, count): (usize, usize) = (index.parse().ok()?, count.parse().ok()?);
+    if index == 0 || index > count || count > bugs.len() {
+        return None;
+    }
+    bugs.sort_by_key(|bug| !matches!(bug.catch, Catch::Hunt(_)));
+    let edge = |part: usize| part * bugs.len() / count;
+    Some(bugs[edge(index - 1)..edge(index)].to_vec())
+}
+
+/// Every check must pass on the unchanged copy. They run side by side.
+fn passes_clean(copy: &Copy, bugs: &[&Bug]) -> Result<bool, String> {
+    let mut checks: Vec<&Catch> = Vec::new();
+    for bug in bugs {
+        if checks.iter().all(|seen| seen.check() != bug.catch.check()) {
+            copy.build(&bug.catch)?;
+            checks.push(&bug.catch);
+        }
+    }
+    let results: Vec<_> = thread::scope(|scope| {
+        let running: Vec<_> = checks
+            .iter()
+            .map(|catch| scope.spawn(|| copy.run(catch)))
+            .collect();
+        running.into_iter().map(|check| check.join()).collect()
+    });
+    let mut clean = true;
+    for (catch, result) in checks.iter().zip(results) {
+        let (passed, text) = result.map_err(|_| "A check stopped early.")??;
+        let name = catch.check();
+        if passed && catch.passed_in(&text) {
+            println!("passes without a bug: {name}");
+        } else {
+            println!("{text}\nFAILED without a planted bug: {name}");
+            clean = false;
+        }
+    }
+    Ok(clean)
+}
+
 /// First every check must pass on the unchanged copy. Then each must fail on its bug.
-/// `only` picks the bugs with that text in their name.
-pub fn check(only: &str) -> Result<ExitCode, String> {
+/// `only` picks the bugs with that text in their name, and `shard` one part of those.
+pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
     tear()?;
     let bugs: Vec<_> = BUGS.iter().filter(|bug| bug.name.contains(only)).collect();
     if bugs.is_empty() {
         return Err(format!("No planted bug has {only:?} in its name."));
     }
+    let count = bugs.len();
+    let bugs = part(bugs, shard)
+        .ok_or_else(|| format!("Use --shard 1/N to N/N, with N up to {count}."))?;
     let copy = Copy::new()?;
-    let mut clean = Vec::new();
-    for bug in &bugs {
-        let name = match bug.catch {
-            Catch::Test(_, name) | Catch::Core(name) => name,
-            Catch::Hunt(_) => "hunt",
-        };
-        if clean.contains(&name) {
-            continue;
-        }
-        clean.push(name);
-        let (passed, text) = copy.run(&bug.catch)?;
-        if !passed || !bug.catch.passed_in(&text) {
-            println!("{text}");
-            println!("FAILED without a planted bug: {name}");
-            return Ok(ExitCode::FAILURE);
-        }
-        println!("passes without a bug: {name}");
+    if !passes_clean(&copy, &bugs)? {
+        return Ok(ExitCode::FAILURE);
     }
     let mut missed = 0;
     for bug in &bugs {
@@ -457,7 +513,7 @@ pub fn check(only: &str) -> Result<ExitCode, String> {
         let path = copy.root.join(bug.file);
         let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
         fs::write(&path, bug.plant(&text)?).map_err(|error| error.to_string())?;
-        let result = copy.run(&bug.catch);
+        let result = copy.build(&bug.catch).and_then(|()| copy.run(&bug.catch));
         fs::write(&path, text).map_err(|error| error.to_string())?;
         let (passed, output) =
             result.map_err(|error| format!("Cannot test {:?}: {error}.", bug.name))?;
@@ -500,6 +556,24 @@ mod tests {
         for bug in &BUGS {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn the_shards_cover_every_bug_once() {
+        let all = || BUGS.iter().collect::<Vec<_>>();
+        for count in 1..=BUGS.len() {
+            let mut names: Vec<_> = (1..=count)
+                .flat_map(|index| part(all(), &format!("{index}/{count}")).unwrap())
+                .map(|bug| bug.name)
+                .collect();
+            names.sort_unstable();
+            let mut expected: Vec<_> = BUGS.iter().map(|bug| bug.name).collect();
+            expected.sort_unstable();
+            assert_eq!(names, expected);
+        }
+        for wrong in ["", "1", "0/4", "5/4", "1/0", "1/1000", "a/b"] {
+            assert!(part(all(), wrong).is_none(), "{wrong}");
         }
     }
 

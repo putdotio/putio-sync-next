@@ -49,12 +49,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   apfs:
     runs-on: macos-15
     timeout-minutes: 15
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       APFS_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -79,9 +83,16 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal
-          cargo test --frozen -p sync-daemon --features fixture --test recovery
-          cargo test --frozen -p sync-core --lib --test folders --test planner
+          cargo test --frozen -p sync-core --lib --test folders --test planner --no-run
+          cargo test --frozen -p sync-daemon --features fixture --test recovery --no-run
+          cargo test --frozen -p sync-core --lib --test folders --test planner > "$RUNNER_TEMP/core.log" 2>&1 & core=$!
+          cargo test --frozen -p sync-daemon --features fixture --test recovery > "$RUNNER_TEMP/recovery.log" 2>&1 & recovery=$!
+          failed=0
+          cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal || failed=1
+          wait "$core" || failed=1
+          wait "$recovery" || failed=1
+          cat "$RUNNER_TEMP/core.log" "$RUNNER_TEMP/recovery.log"
+          exit "$failed"
       - name: Exercise disposable APFS images and negative controls
         env:
           CARGO_NET_OFFLINE: 'true'
