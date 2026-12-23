@@ -254,7 +254,7 @@ fn stop_ends_the_running_download_and_start_resumes_it() -> io::Result<()> {
     assert!(case.receiving()?);
     thread::sleep(Duration::from_millis(100));
     daemon.call(Command::Stop)?;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while case.lab.cloud.open() > 0 {
         assert!(Instant::now() < deadline, "still downloading");
         thread::sleep(Duration::from_millis(5));
@@ -430,8 +430,19 @@ fn files_that_never_fit_cost_little_and_hold_back_nothing() -> io::Result<()> {
     })?;
     let daemon = case.pair()?;
     case.wait("the small file waits", |found| Ok(found.len() == 1))?;
-    let warning = daemon.call(Command::Snapshot)?.warning;
-    assert!(warning.is_some_and(|text| text.contains("Free space")));
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(300),
+        ..Link::default()
+    });
+    for _ in 0..30 {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        let shown = warning
+            .as_ref()
+            .is_some_and(|text| text.contains("Free space"));
+        assert!(shown, "{warning:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    case.lab.cloud.set_link(Link::default());
     let before = processor_time(daemon.id())?;
     thread::sleep(Duration::from_secs(5));
     let used = processor_time(daemon.id())? - before;

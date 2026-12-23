@@ -1833,7 +1833,9 @@ fn locked_or_newer_database_and_incompatible_client_fail_closed() -> io::Result<
     let mut stream = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.write_all(b"[5,{\"SetLimit\":{\"revision\":7,\"kib\":123}}]\n")?;
-    assert_eq!(stream.read(&mut [0])?, 0);
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    assert!(reply.contains("different versions"), "{reply}");
     assert_eq!(case.call(Command::Snapshot)?.revision, 7);
     assert_eq!(fs::read_to_string(case.root.join("config.toml"))?, INITIAL);
     Ok(())

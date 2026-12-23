@@ -233,7 +233,6 @@ mod unix {
     use super::{Command, Reply, Snapshot, wire};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::unistd::geteuid;
-    use serde::de::DeserializeOwned;
     use std::fs;
     use std::io::{self, Read};
     use std::os::fd::AsFd;
@@ -288,14 +287,6 @@ mod unix {
         }
     }
 
-    fn receive<T: DeserializeOwned>(stream: &UnixStream, timeout: Duration) -> io::Result<T> {
-        wire::receive(TimedStream {
-            stream,
-            deadline: Instant::now() + timeout,
-            idle: None,
-        })
-    }
-
     pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
         check_profile(profile)?;
         let mut stream = UnixStream::connect(profile.join(SOCKET))?;
@@ -325,15 +316,33 @@ mod unix {
 
     pub fn request(stream: UnixStream) -> io::Result<(Command, Responder)> {
         check_peer(&stream)?;
-        let command = receive(&stream, Duration::from_secs(1))?;
-        Ok((command, Responder(stream)))
+        let command = wire::command(TimedStream {
+            stream: &stream,
+            deadline: Instant::now() + Duration::from_secs(1),
+            idle: None,
+        })?;
+        accept(stream, command)
     }
 
     /// Decode a request whose bytes were already read from `stream`.
     pub fn received(stream: UnixStream, frame: &[u8]) -> io::Result<(Command, Responder)> {
         check_peer(&stream)?;
-        let command = wire::receive(frame)?;
-        Ok((command, Responder(stream)))
+        let command = wire::command(frame)?;
+        accept(stream, command)
+    }
+
+    fn accept(
+        stream: UnixStream,
+        command: Result<Command, Reply>,
+    ) -> io::Result<(Command, Responder)> {
+        let response = Responder(stream);
+        match command {
+            Ok(command) => Ok((command, response)),
+            Err(reply) => {
+                response.reply(reply)?;
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
     }
 
     pub fn respond(stream: UnixStream, handle: impl FnOnce(Command) -> Reply) -> io::Result<()> {
@@ -351,6 +360,9 @@ mod unix {
             let (mut caller, server) = UnixStream::pair()?;
             caller.write_all(b"[1,\"Snapshot\"]\n")?;
             assert!(respond(server, |_| panic!("dispatched")).is_err());
+            let mut reply = String::new();
+            caller.read_to_string(&mut reply)?;
+            assert!(reply.contains("different versions"), "{reply}");
             Ok(())
         }
 
@@ -384,8 +396,7 @@ mod unix {
             check_peer(&caller)?;
             check_peer(&server)?;
             let text = "#".repeat(8192);
-            let reader =
-                std::thread::spawn(move || receive::<Command>(&server, Duration::from_secs(3)));
+            let reader = std::thread::spawn(move || request(server));
             send(
                 &mut caller,
                 Command::Preview {
@@ -394,7 +405,8 @@ mod unix {
                     config: text.clone(),
                 },
             )?;
-            let Command::Preview { config, .. } = reader.join().expect("reader")? else {
+            let (Command::Preview { config, .. }, _response) = reader.join().expect("reader")?
+            else {
                 panic!("expected preview");
             };
             assert_eq!(text, config);
