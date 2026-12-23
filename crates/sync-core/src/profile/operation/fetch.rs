@@ -1,0 +1,166 @@
+//! A download between two visits to the profile. The profile starts and finishes it. In
+//! between, any thread can fetch the bytes while the profile serves other work.
+
+#[cfg(test)]
+mod tests;
+
+use super::stage::{Stage, failed_write};
+use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
+use crate::profile::Deadlines;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::sync::{Arc, Weak};
+use std::time::SystemTime;
+
+/// A worker can write to its staged file until it ends, so it also keeps the profile locked.
+type Lease = Arc<Deadlines>;
+
+/// The downloads handed out and not returned yet. A dropped download returns by itself.
+#[derive(Default)]
+pub(in crate::profile) struct Running(BTreeMap<String, Weak<Deadlines>>);
+
+impl Running {
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.0.get(id).is_some_and(|lease| lease.strong_count() > 0)
+    }
+
+    pub(super) fn check(&self, id: &str) -> io::Result<()> {
+        if self.contains(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "This download is running. Wait until it stops.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
+        let lease = Arc::new(profile);
+        self.0.retain(|_, other| other.strong_count() > 0);
+        self.0.insert(id.to_owned(), Arc::downgrade(&lease));
+        lease
+    }
+}
+
+pub enum Started {
+    Fetch(Fetch),
+    /// Nothing is left to fetch.
+    Settled(Operation),
+}
+
+/// One staged file that waits for its missing bytes.
+#[must_use]
+pub struct Fetch {
+    op: Operation,
+    offset: u64,
+    stage: File,
+    lease: Lease,
+}
+
+/// Return this to `Profile::finish_fetch`.
+#[must_use]
+pub struct Fetched {
+    op: Operation,
+    result: io::Result<()>,
+    lease: Lease,
+}
+
+impl Fetch {
+    pub fn operation(&self) -> &Operation {
+        &self.op
+    }
+
+    /// Append the missing bytes and sync them to disk. The adapter gets the saved size and must
+    /// request only the bytes after it.
+    pub fn run(
+        mut self,
+        write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
+    ) -> Fetched {
+        let missing = self.op.content.size - self.offset;
+        let mut stage = Stage::new(&mut self.stage, missing);
+        let written = write(&self.op, self.offset, &mut stage);
+        let synced = self.stage.sync_all();
+        Fetched {
+            op: self.op,
+            result: match written {
+                Ok(()) => synced,
+                Err(error) => Err(failed_write(error, synced)),
+            },
+            lease: self.lease,
+        }
+    }
+}
+
+impl Fetched {
+    pub fn operation(&self) -> &Operation {
+        &self.op
+    }
+}
+
+impl Profile {
+    /// Reserve space and open the staged file of one download.
+    pub fn start_fetch(
+        &mut self,
+        account: u64,
+        id: &str,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Started> {
+        let mut op = self.operation(account, id)?;
+        if matches!(op.change, Change::Rename { .. }) {
+            let op = self.advance_local(op, Goal::Stage, now, read, observe)?;
+            return Ok(Started::Settled(op));
+        }
+        if !self.admit(&mut op, Goal::Stage, now, &mut observe)? {
+            return Ok(Started::Settled(op));
+        }
+        self.journal.check_stage_claims(&op)?;
+        let scratch = self.scratch(&op)?;
+        let (source, poll) = self.inspect_local(&mut op, &scratch, now, &read, &mut observe)?;
+        op.original(&poll)?;
+        let (stage, prefix) = self.open_stage(&mut op, &scratch, &source, true, &mut observe)?;
+        op.check_prefix(prefix, &source)?;
+        let offset = prefix.content.version.size;
+        self.journal.check_space(&op, &scratch, offset)?;
+        let lease = self.running.lease(id, self.deadlines());
+        Ok(Started::Fetch(Fetch {
+            op,
+            offset,
+            stage,
+            lease,
+        }))
+    }
+
+    /// Record how a download ended. Verification and commit remain separate.
+    pub fn finish_fetch(
+        &mut self,
+        fetched: Fetched,
+        now: SystemTime,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        let Fetched { op, result, lease } = fetched;
+        drop(lease);
+        let mut current = self.operation(op.directory.account, &op.id)?;
+        if current != op {
+            return Err(stale());
+        }
+        if let Err(error) = result {
+            let failed = error.get_ref();
+            if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
+                return self.defer_read(&mut current, now, error, &mut observe);
+            }
+            return Err(error);
+        }
+        let scratch = self.scratch(&current)?;
+        scratch.sync_all()?;
+        observe(Boundary::StageWritten)?;
+        self.check_scratch(&current)?;
+        current.outcome = Outcome::Staged(current.staged_copy(&scratch)?);
+        current.retry = None;
+        self.journal.save(&current, &mut observe)?;
+        observe(Boundary::Staged)?;
+        Ok(current)
+    }
+}
