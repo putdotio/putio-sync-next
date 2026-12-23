@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,8 +48,22 @@ pub enum Boundary {
 
 struct Database {
     connection: Mutex<Connection>,
+    refusals: Mutex<Refusals>,
     ownership: Ownership,
 }
+
+/// Download refusals without a wait time.
+#[derive(Default)]
+struct Refusals {
+    /// Pauses since the profile opened.
+    pauses: u32,
+    /// Pauses since a download was last accepted.
+    in_a_row: u32,
+}
+
+/// Tells which pause a download request was sent after.
+#[derive(Clone, Copy, Debug)]
+pub struct MediaTicket(u32);
 
 struct Ownership {
     owner: File,
@@ -396,6 +410,7 @@ impl Journal {
         Ok(Self {
             db: Arc::new(Database {
                 connection: Mutex::new(db),
+                refusals: Mutex::default(),
                 ownership: Ownership { owner, directory },
             }),
             downloads,
@@ -914,25 +929,62 @@ impl Deadlines {
     }
 
     pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
-        self.record("api", deadline)
+        Self::record(&*self.0.lock()?, "api", deadline)
     }
 
     pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
-        self.record("media", deadline)
+        Self::record(&*self.0.lock()?, "media", deadline)
     }
 
-    fn record(&self, scope: &str, deadline: SystemTime) -> io::Result<()> {
+    /// Take this before checking whether a download request may be sent.
+    pub fn media_ticket(&self) -> MediaTicket {
+        MediaTicket(self.refusals().pauses)
+    }
+
+    /// Pause the downloads of the whole account after a refusal without a wait time, and return
+    /// when to ask again. The pause doubles up to one minute. An active pause stays as it is, and
+    /// a request sent before the latest pause does not double the next one.
+    pub fn refuse_media(&self, ticket: MediaTicket, now: SystemTime) -> io::Result<SystemTime> {
+        let db = self.0.lock()?;
+        let mut refusals = self.refusals();
+        let late = ticket.0 != refusals.pauses;
+        if let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
+            return Ok(at);
+        }
+        let doubled = if late { 0 } else { refusals.in_a_row.min(6) };
+        let pause = Duration::from_secs(1 << doubled).min(Duration::from_secs(60));
+        let at = now.checked_add(pause).ok_or_else(invalid)?;
+        Self::record(&db, "media", at)?;
+        if !late {
+            refusals.pauses += 1;
+            refusals.in_a_row += 1;
+        }
+        Ok(at)
+    }
+
+    /// Start over with a short pause. A request sent before the latest pause proves nothing.
+    pub fn accept_media(&self, ticket: MediaTicket) {
+        let mut refusals = self.refusals();
+        if ticket.0 == refusals.pauses {
+            refusals.in_a_row = 0;
+        }
+    }
+
+    fn refusals(&self) -> MutexGuard<'_, Refusals> {
+        let refusals = self.0.refusals.lock();
+        refusals.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(db: &Connection, scope: &str, deadline: SystemTime) -> io::Result<()> {
         let delay = deadline
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
-        self.0
-            .lock()?
-            .execute(
-                "INSERT INTO deadlines VALUES (?3,?1,?2) ON CONFLICT(scope) DO UPDATE
+        db.execute(
+            "INSERT INTO deadlines VALUES (?3,?1,?2) ON CONFLICT(scope) DO UPDATE
              SET seconds=?1,nanos=?2 WHERE (seconds,nanos)<(?1,?2)",
-                params![delay.as_secs(), delay.subsec_nanos(), scope],
-            )
-            .map_err(sql)?;
+            params![delay.as_secs(), delay.subsec_nanos(), scope],
+        )
+        .map_err(sql)?;
         Ok(())
     }
 

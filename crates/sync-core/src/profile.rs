@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 mod journal;
 mod operation;
 mod reads;
-pub use journal::{Boundary, Deadlines};
+pub use journal::{Boundary, Deadlines, MediaTicket};
 pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, upload};
 pub(crate) use reads::Unread;
 

@@ -364,6 +364,29 @@ fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
 }
 
 #[test]
+fn only_a_wait_for_the_account_uses_no_attempt() -> io::Result<()> {
+    let pair = Pair::prepare()?;
+    pair.interrupt()?;
+    let now = pair.now.get();
+    let ask = |now| {
+        let mut profile = pair.open()?;
+        let read = || Err(ErrorKind::WouldBlock.into());
+        let error = profile
+            .advance(7, REQUEST, Goal::Stage, now, read, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        Ok::<_, io::Error>(profile.operation(7, REQUEST)?.retry.unwrap().attempts)
+    };
+    let due = now + Duration::from_secs(60);
+    pair.open()?.deadlines().record_api(due)?;
+    for _ in 0..5 {
+        assert_eq!(ask(now)?, 1);
+    }
+    assert_eq!(ask(due)?, 2);
+    Ok(())
+}
+
+#[test]
 fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
     let pair = Pair::prepare()?;
     let interrupted = pair.stage_observed(
