@@ -45,13 +45,16 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 
 - Start `sync-daemon PROFILE` with a private directory (mode `0700`).
   Run `putio-sync --profile PROFILE login` in a terminal. Enter the code at [put.io](https://app.put.io/link).
-  After a restart, use `restore` to validate the saved credential from Keychain or Secret Service.
+  After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
+  It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
+  These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
+  After a sign-out or a refused credential, run `login`. While Sync is stopped, it signs in after `start`.
   If a link expires or polling fails, start a fresh `login` after any rate limit.
   A lost response can consume the code.
 - For headless use, pipe a single API token from a secret manager to `sync-daemon PROFILE --token-stdin`.
   Close the input. Only that daemon process uses the token. Never pass it as an argument.
-  Malformed input stops startup before any request. Failed validation leaves the daemon signed out.
-  Check `status` before restarting with a credential. Respect any server wait.
+  Malformed input stops startup before any request. A refused token leaves the daemon signed out.
+  Check `status` before restarting with a credential. Without an answer from put.io, the daemon tries again.
   After validation, `status` and `logout` work during the initial folder scan.
   If the scan fails, folders stay paused. Run `folders` to retry after the server wait.
 - Use `folders` to list the root. `folders list ACCOUNT PARENT` opens a folder.

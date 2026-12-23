@@ -49,8 +49,7 @@ impl super::Auth {
         ready(self)?;
         let identity = self.client.account().await.map_err(|e| self.failure(e))?;
         if identity.user_id != account {
-            self.reset();
-            return Err(super::changed());
+            return Err(self.refuse(super::changed()));
         }
         ready(self)?;
         let mut bytes = Vec::new();

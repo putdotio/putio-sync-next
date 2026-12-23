@@ -69,11 +69,7 @@ fn isolated_owner() -> io::Result<()> {
         .enable_all()
         .build()?;
     let owner = if std::env::var_os("SYNC_TEST_HEADLESS").is_some() {
-        runtime.block_on(Owner::headless(
-            io::stdin().lock(),
-            transport,
-            state.runtime()?.1,
-        ))?
+        Owner::headless(io::stdin().lock(), transport)?
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
@@ -335,14 +331,24 @@ fn stop_joins_the_scan_and_restart_needs_explicit_start() -> io::Result<()> {
 fn start_headless(path: &Path, api: &Server) -> io::Result<Daemon> {
     let mut child = spawn_headless(path, api, TOKEN.as_bytes())?;
     child.wait_for_ipc(path)?;
+    while shows(
+        &sync_client::call(path, sync_client::Command::Snapshot)?,
+        "Signing in.",
+    ) {
+        thread::sleep(Duration::from_millis(5));
+    }
     Ok(child)
+}
+
+fn shows(status: &sync_client::Snapshot, text: &str) -> bool {
+    status.warning.as_deref() == Some(text)
 }
 
 fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = sync_client::call(path, sync_client::Command::Snapshot)?;
-        if status.warning.as_deref() != Some("Verifying remote folders.") {
+        if !shows(&status, "Verifying remote folders.") && !shows(&status, "Signing in.") {
             return Ok(status);
         }
         assert!(Instant::now() < deadline);
@@ -405,7 +411,11 @@ fn logout_cancels_in_flight_startup_without_followup_requests() -> io::Result<()
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(call(&path, Command::Logout)?.account, None);
     let status = call(&path, Command::Snapshot)?;
-    assert!(status.account.is_none() && status.folders.is_none() && status.warning.is_none());
+    assert!(status.account.is_none() && status.folders.is_none());
+    assert!(shows(
+        &status,
+        "Not signed in. Restart the daemon to supply a credential."
+    ));
     assert!(call(&path, Command::Folders).is_err());
     assert!(Instant::now() < deadline);
     drop(daemon);

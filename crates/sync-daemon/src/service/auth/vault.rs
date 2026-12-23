@@ -1,6 +1,9 @@
 use putio_sdk::{AccessToken, Session};
-use std::path::Path;
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -27,7 +30,10 @@ impl From<keyring::Error> for Failure {
 }
 
 pub(super) trait Vault {
+    /// The system can ask the user for a password.
     fn load(&self) -> Result<(Session, AccessToken), Failure>;
+    /// Fails instead of asking the user for a password.
+    fn load_quietly(&self) -> Result<(Session, AccessToken), Failure>;
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure>;
     fn remove(&self) -> Result<(), Failure>;
 }
@@ -74,6 +80,14 @@ impl Vault for OsVault {
         decode(self.0.get_password()?)
     }
 
+    fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
+        #[cfg(target_os = "macos")]
+        let _quiet = macos::quiet()?;
+        #[cfg(target_os = "linux")]
+        linux::require_unlocked(&self.0)?;
+        self.load()
+    }
+
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
         self.0.set_password(&encode(session, token))?;
         Ok(())
@@ -84,6 +98,47 @@ impl Vault for OsVault {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// The entry of one profile. It opens at first use, so that a missing service cannot stop the daemon.
+pub(super) struct ProfileVault {
+    profile: PathBuf,
+    entry: OnceCell<OsVault>,
+}
+
+impl ProfileVault {
+    pub(super) fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            entry: OnceCell::new(),
+        }
+    }
+
+    fn entry(&self) -> Result<&OsVault, Failure> {
+        if let Some(entry) = self.entry.get() {
+            return Ok(entry);
+        }
+        let entry = OsVault::open(&self.profile)?;
+        Ok(self.entry.get_or_init(|| entry))
+    }
+}
+
+impl Vault for ProfileVault {
+    fn load(&self) -> Result<(Session, AccessToken), Failure> {
+        self.entry()?.load()
+    }
+
+    fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
+        self.entry()?.load_quietly()
+    }
+
+    fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
+        self.entry()?.save(session, token)
+    }
+
+    fn remove(&self) -> Result<(), Failure> {
+        self.entry()?.remove()
     }
 }
 

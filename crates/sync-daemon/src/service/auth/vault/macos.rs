@@ -1,10 +1,24 @@
+use super::Failure;
 use core_foundation::base::{CFTypeRef, TCFType};
 use security_framework::base::Error;
-use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+use security_framework::os::macos::keychain::{
+    KeychainUserInteractionLock, SecKeychain, SecPreferencesDomain,
+};
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
+}
+
+/// The Keychain opens no dialog while the result lives. `None` when dialogs are already off.
+pub(super) fn quiet() -> Result<Option<KeychainUserInteractionLock>, Failure> {
+    SecKeychain::user_interaction_allowed()
+        .and_then(|allowed| {
+            allowed
+                .then(SecKeychain::disable_user_interaction)
+                .transpose()
+        })
+        .map_err(|_| Failure::Unavailable)
 }
 
 pub(super) fn user_status() -> Option<u32> {

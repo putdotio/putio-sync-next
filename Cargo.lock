@@ -1984,6 +1984,7 @@ version = "0.0.0"
 dependencies = [
  "core-foundation 0.10.1",
  "crc32fast",
+ "dbus-secret-service",
  "getrandom 0.4.3",
  "hyper",
  "keyring",
