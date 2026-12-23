@@ -316,8 +316,12 @@ impl Owner {
     /// List one put.io folder in full, and get a credential for its downloads.
     pub(in crate::service) async fn listing(
         &mut self,
+        profile: &mut Profile,
         remote: u64,
     ) -> io::Result<(Catalog, super::Route)> {
+        if self.listing.catalog().is_none() {
+            self.verify_folders(profile).await?;
+        }
         let account = self.account().ok_or_else(signed_out)?;
         let scope = Scope::Review {
             existing: Vec::new(),
@@ -331,9 +335,6 @@ impl Owner {
             },
             Err(error) => return Err(auth.failure(error)),
         };
-        if self.listing.catalog().is_none() {
-            self.listing = Listing::Verified(catalog.clone());
-        }
         Ok((catalog, route))
     }
 

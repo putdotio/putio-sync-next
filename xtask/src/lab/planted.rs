@@ -223,7 +223,7 @@ const BUGS: [Bug; 24] = [
         breaks: WAIT,
         name: "a lost network uses up the attempts of a file",
         file: MEDIA,
-        from: "if authorized && error.is_connect()",
+        from: "if self.shared_wait",
         to: "if false",
         catch: Catch::Test("downloads", "a_lost_network_uses_no_attempts"),
     },

@@ -64,6 +64,8 @@ pub struct Fetch {
 #[must_use]
 pub struct Fetched {
     op: Operation,
+    /// New bytes arrived and stayed.
+    grew: bool,
     result: io::Result<Option<Reading>>,
     lease: Lease,
 }
@@ -88,8 +90,13 @@ impl Fetch {
             Ok(()) => synced.and_then(|()| self.check(cancelled)),
             Err(error) => Err(failed_write(error, synced)),
         };
+        let grew = self
+            .stage
+            .metadata()
+            .is_ok_and(|meta| meta.len() > self.offset);
         Fetched {
             op: self.op,
+            grew,
             result,
             lease: self.lease,
         }
@@ -160,7 +167,12 @@ impl Profile {
         now: SystemTime,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        let Fetched { op, result, lease } = fetched;
+        let Fetched {
+            op,
+            grew,
+            result,
+            lease,
+        } = fetched;
         drop(lease);
         let mut current = self.operation(op.directory.account, &op.id)?;
         if current != op {
@@ -171,6 +183,9 @@ impl Profile {
             Err(error) => {
                 let failed = error.get_ref();
                 if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
+                    if grew && current.retry.is_some_and(|retry| !retry.damaged()) {
+                        current.retry = None;
+                    }
                     return self.defer_read(&mut current, now, error, &mut observe);
                 }
                 return Err(error);

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use sync_core::folders::destination_was_missing;
+use sync_core::folders::{self, destination_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -51,7 +51,7 @@ impl Backoff {
 }
 
 struct Pair {
-    remote: u64,
+    settings: folders::Pair,
     source: Option<Source>,
     check: Instant,
     checks: Backoff,
@@ -66,9 +66,9 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(remote: u64) -> Self {
+    fn new(settings: folders::Pair) -> Self {
         Self {
-            remote,
+            settings,
             source: None,
             check: Instant::now(),
             checks: Backoff::default(),
@@ -81,9 +81,23 @@ impl Pair {
         }
     }
 
+    /// Whether both settings name the same two folders.
+    fn connects(&self, other: &folders::Pair) -> bool {
+        self.settings.local == other.local && self.settings.remote == other.remote
+    }
+
     fn trouble(&mut self, action: &str, error: &io::Error) {
         eprintln!("Cannot {action}: {error}");
         self.trouble = Some(format!("Cannot {action}: {error}"));
+    }
+
+    fn next_check(&self, quiet: Instant) -> Instant {
+        let at = self
+            .checks
+            .until
+            .map_or(self.check, |at| at.max(self.check));
+        let first = self.source.is_none() && self.checks.failures == 0;
+        if first { at } else { at.max(quiet) }
     }
 
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
@@ -117,6 +131,7 @@ impl Pair {
 
 struct Worker {
     pair: String,
+    settings: folders::Pair,
     request: String,
     cancel: watch::Sender<bool>,
 }
@@ -131,6 +146,8 @@ pub(super) struct Downloads {
     running: HashMap<Id, Worker>,
     ended: VecDeque<Result<(Id, Fetched), JoinError>>,
     offline: Backoff,
+    /// Checks wait until downloads had as much time as the last check.
+    quiet: Instant,
     /// The pair whose file started last. Others go first.
     last: String,
 }
@@ -149,11 +166,15 @@ impl Downloads {
             running: HashMap::new(),
             ended: VecDeque::new(),
             offline: Backoff::default(),
+            quiet: Instant::now(),
             last: String::new(),
         }
     }
 
     pub(super) fn warning(&self) -> Option<String> {
+        if self.offline.failures > 0 {
+            return Some("Downloads wait. put.io does not answer.".into());
+        }
         let mut found = self.pairs.iter().filter_map(|(name, pair)| {
             let trouble = pair.trouble.as_ref()?;
             Some(format!("{name}: {trouble}"))
@@ -194,7 +215,7 @@ impl Downloads {
             return Ok(None);
         };
         self.reload(profile, account)?;
-        let due = |pair: &Pair| pair.check <= Instant::now() && !pair.checks.waits();
+        let due = |pair: &Pair| pair.next_check(self.quiet) <= Instant::now();
         let check = self.pairs.iter().find(|(_, pair)| due(pair));
         if let Some(name) = check.map(|(name, _)| name.clone()) {
             self.check(&name, schedule, owner, profile, runtime, inbox)?;
@@ -225,10 +246,10 @@ impl Downloads {
         }
         let reads = self.pairs.values().any(|pair| pair.reading);
         let reads = reads.then_some(Duration::from_secs(1));
-        let pairs = self.pairs.values().flat_map(|pair| {
-            let check = pair.checks.until.max(Some(pair.check));
-            [check, pair.survey]
-        });
+        let pairs = self
+            .pairs
+            .values()
+            .flat_map(|pair| [Some(pair.next_check(self.quiet)), pair.survey]);
         let pairs = pairs.flatten().map(remaining);
         Ok(pairs.chain(reads).chain(wait).min())
     }
@@ -256,14 +277,17 @@ impl Downloads {
         }
         let wanted = profile.download_pairs(account)?;
         let mut old = std::mem::take(&mut self.pairs);
-        for (name, remote) in wanted {
-            let kept = old.remove(&name).filter(|pair| pair.remote == remote);
-            let mut pair = kept.unwrap_or_else(|| Pair::new(remote));
+        for (name, settings) in wanted {
+            let kept = old.remove(&name).filter(|pair| pair.connects(&settings));
+            let mut pair = kept.unwrap_or_else(|| Pair::new(settings));
             pair.check = Instant::now();
             pair.checks = Backoff::default();
             self.pairs.insert(name, pair);
         }
-        self.cancel(|worker| !self.pairs.contains_key(&worker.pair));
+        self.cancel(|worker| {
+            let pair = self.pairs.get(&worker.pair);
+            pair.is_none_or(|pair| !pair.connects(&worker.settings))
+        });
         profile.drop_orphans(account)?;
         self.current = current;
         Ok(())
@@ -274,7 +298,7 @@ impl Downloads {
         name: &str,
         schedule: Schedule,
         owner: &mut Owner,
-        profile: &Profile,
+        profile: &mut Profile,
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<()> {
@@ -285,7 +309,8 @@ impl Downloads {
         pending
             .warning
             .get_or_insert_with(|| "Looking for changes on put.io.".into());
-        let listing = owner.listing(pair.remote);
+        let start = Instant::now();
+        let listing = owner.listing(profile, pair.settings.remote);
         match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
             Ok(Ok((catalog, route))) => {
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
@@ -304,6 +329,7 @@ impl Downloads {
             }
             Err(_) => (),
         }
+        self.quiet = Instant::now() + start.elapsed();
         Ok(())
     }
 
@@ -358,6 +384,7 @@ impl Downloads {
                 self.running.insert(
                     worker_id,
                     Worker {
+                        settings: pair.settings.clone(),
                         pair: name,
                         request,
                         cancel,
@@ -369,8 +396,9 @@ impl Downloads {
                 pair.later.remove(&key);
             }
             Err(error) => {
-                let full = error.kind() == io::ErrorKind::StorageFull;
-                if full || destination_was_missing(&error) {
+                if limited(profile, &error) {
+                    pair.next.push_back(key);
+                } else if destination_was_missing(&error) {
                     pair.pause("download", &error);
                 } else {
                     pair.fail(profile, account, key, &error);
@@ -418,12 +446,16 @@ impl Downloads {
                     pair.trouble = None;
                 }
             }
-            Err(_) if cancelled => pair.next.push_front(next),
+            Err(_) if cancelled => {
+                profile.drop_orphans(account)?;
+                pair.survey = Some(Instant::now());
+            }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
                 self.offline.fail(OFFLINE);
-                pair.trouble("reach put.io", &error);
-                pair.next.push_front(next);
+                eprintln!("Downloads wait: {error}");
+                pair.next.push_back(next);
             }
+            Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) => pair.fail(profile, account, next, &error),
         }
         Ok(())
@@ -432,6 +464,15 @@ impl Downloads {
 
 fn remaining(at: Instant) -> Duration {
     at.saturating_duration_since(Instant::now())
+}
+
+/// The deadline of the account already delays every download.
+fn limited(profile: &Profile, error: &io::Error) -> bool {
+    let limits = profile.deadlines();
+    let active = |at: io::Result<Option<SystemTime>>| {
+        at.is_ok_and(|at| at.is_some_and(|at| at > SystemTime::now()))
+    };
+    error.kind() == io::ErrorKind::WouldBlock && (active(limits.api()) || active(limits.media()))
 }
 
 fn stopped(profile: &Profile) -> bool {
@@ -454,6 +495,14 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             pair.later.retain(|next, _| offered.contains(next));
             pair.next
                 .retain(|next| !pair.later.get(next).is_some_and(Backoff::waits));
+            let (failed, fresh): (Vec<_>, Vec<_>) = pair
+                .next
+                .drain(..)
+                .partition(|next| pair.later.contains_key(next));
+            pair.next = fresh.into_iter().chain(failed).collect();
+            if pair.later.is_empty() && pair.checks.failures == 0 {
+                pair.trouble = None;
+            }
             let waiting = pair.later.values().filter(|later| later.waits());
             pair.survey = waiting.filter_map(|later| later.until).min();
         }

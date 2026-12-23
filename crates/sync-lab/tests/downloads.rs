@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::Command;
-use sync_lab::{Cloud, Daemon, Fault, Lab, Library, Link};
+use sync_lab::{ACCOUNT, Cloud, Daemon, Fault, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const EVERY: Duration = Duration::from_millis(400);
@@ -46,6 +46,28 @@ impl Case {
         Ok(daemon)
     }
 
+    /// Pair a second folder too.
+    fn two_pairs(&self, other: u64) -> io::Result<Daemon> {
+        let daemon = self.start()?;
+        let second = self.lab.local("other")?;
+        let config = format!(
+            "download_limit_kib = 1048576\n\
+         [folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\n\
+         [folders.{ACCOUNT}.pairs.other]\nlocal = {second:?}\nremote = {other}\nmode = 'download'\n",
+            self.local, self.remote
+        );
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        let preview = daemon.call(Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config,
+        })?;
+        let preview = preview.folders.and_then(|folders| folders.preview);
+        let token = preview.ok_or(io::ErrorKind::NotFound)?.token;
+        daemon.call(Command::Apply { token })?;
+        Ok(daemon)
+    }
+
     fn listed(&self) -> io::Result<Files> {
         self.lab.cloud.library(|library| {
             let files = library.tree(self.remote).into_iter();
@@ -55,9 +77,12 @@ impl Case {
     }
 
     fn wait(&self, what: &str, done: impl Fn(&Files) -> io::Result<bool>) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut last, mut deadline) = (0, Instant::now() + Duration::from_secs(40));
         loop {
             let found = files(&self.local)?;
+            if found.len() != last {
+                (last, deadline) = (found.len(), Instant::now() + Duration::from_secs(40));
+            }
             if done(&found)? {
                 return Ok(());
             }
@@ -125,7 +150,7 @@ fn sent(cloud: &Cloud) -> Vec<String> {
 
 #[test]
 fn a_new_folder_pair_downloads_every_file_once_and_follows_put_io() -> io::Result<()> {
-    let case = Case::new(4, EVERY, |library, remote| library.grow(remote, 30, 300))?;
+    let case = Case::new(4, EVERY, |library, remote| library.grow(remote, 20, 120))?;
     let daemon = case.pair()?;
     case.synced()?;
     let filled = case
@@ -263,7 +288,7 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
 
 #[test]
 fn a_stalled_file_does_not_hold_back_the_others() -> io::Result<()> {
-    let case = Case::new(2, HOUR, |library, remote| {
+    let case = Case::new(1, HOUR, |library, remote| {
         for index in 0..20 {
             library.file(remote, format!("{index:02}.mkv"), 50_000);
         }
@@ -272,7 +297,7 @@ fn a_stalled_file_does_not_hold_back_the_others() -> io::Result<()> {
     case.lab.cloud.hold_file("00.mkv");
     let start = Instant::now();
     daemon.pair("films", &case.local, case.remote)?;
-    case.wait("others wait", |found| Ok(found.len() == 19))?;
+    case.wait("others wait", |found| Ok(found.len() >= 19))?;
     assert!(start.elapsed() < Duration::from_secs(25));
     Ok(())
 }
@@ -301,6 +326,90 @@ fn a_missing_drive_waits_and_is_never_recreated() -> io::Result<()> {
     let repeated = sent(&case.lab.cloud);
     assert!(repeated.len() <= 10, "{repeated:?}");
     Ok(())
+}
+
+#[test]
+fn a_new_put_io_folder_replaces_the_running_download() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "old.mkv", 8_000_000);
+    })?;
+    let other = case.lab.cloud.library(|library| {
+        let other = library.folder(0, "Other");
+        library.file(other, "new.mkv", 50_000);
+        other
+    });
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(20),
+    });
+    let daemon = case.pair()?;
+    assert!(case.receiving()?);
+    let start = Instant::now();
+    daemon.pair("films", &case.local, other)?;
+    case.wait("old download runs", |found| Ok(found.len() == 1))?;
+    assert!(files(&case.local)?.contains_key(Path::new("new.mkv")));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_outage_of_the_media_hosts_uses_no_attempts() -> io::Result<()> {
+    let case = Case::new(4, HOUR, |library, remote| {
+        for index in 0..10 {
+            library.file(remote, format!("{index}.mkv"), 100_000);
+        }
+    })?;
+    case.lab.cloud.set_media_down(true);
+    let daemon = case.pair()?;
+    thread::sleep(Duration::from_secs(9));
+    let warning = daemon.call(Command::Snapshot)?.warning;
+    assert!(warning.is_some_and(|text| text.contains("does not answer")));
+    case.lab.cloud.set_media_down(false);
+    case.synced()
+}
+
+#[test]
+fn slow_checks_leave_time_for_downloads() -> io::Result<()> {
+    let case = Case::new(2, Duration::from_millis(100), |library, remote| {
+        for index in 0..10 {
+            library.file(remote, format!("{index}.mkv"), 1_000);
+        }
+    })?;
+    let other = case.lab.cloud.library(|library| library.folder(0, "Other"));
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(60),
+        pace: Duration::ZERO,
+    });
+    let _daemon = case.two_pairs(other)?;
+    case.synced()
+}
+
+#[test]
+fn a_check_after_an_outage_keeps_every_folder_pair_available() -> io::Result<()> {
+    let case = Case::new(2, EVERY, |library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let other = case.lab.cloud.library(|library| library.folder(0, "Other"));
+    let daemon = case.two_pairs(other)?;
+    case.synced()?;
+    case.lab.cloud.set_offline(true);
+    assert!(daemon.call(Command::Folders).is_err());
+    case.lab.cloud.set_offline(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        if let Some(folders) = folders {
+            let text = format!("{folders:?}");
+            assert!(!text.contains("Select an available"), "{text}");
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "no check");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

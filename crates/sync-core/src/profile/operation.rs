@@ -131,6 +131,10 @@ impl Retry {
         io::Error::new(kind, StreamFailure(error))
     }
 
+    fn damaged(&self) -> bool {
+        self.reason == ReadFailure::Damaged
+    }
+
     pub fn automatic_after(&self) -> Option<SystemTime> {
         (self.attempts < Self::LIMIT).then_some(self.after)
     }

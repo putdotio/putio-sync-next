@@ -116,6 +116,7 @@ struct State {
     refused: usize,
     shortened: bool,
     offline: bool,
+    media_down: bool,
     stuck: Option<String>,
     hiding: bool,
     page: usize,
@@ -178,6 +179,7 @@ impl Cloud {
             refused: 0,
             shortened: false,
             offline: false,
+            media_down: false,
             stuck: None,
             hiding: false,
             page: 1000,
@@ -267,6 +269,11 @@ impl Cloud {
     /// Drop every connection and refuse new ones, as when the machine has no network.
     pub fn set_offline(&self, offline: bool) {
         lock(&self.state).offline = offline;
+    }
+
+    /// Close every request for file bytes without a reply.
+    pub fn set_media_down(&self, down: bool) {
+        lock(&self.state).media_down = down;
     }
 
     pub fn set_link(&self, link: Link) {
@@ -476,6 +483,9 @@ async fn answer(
         headers: head.headers,
         body: Bytes::new(),
     };
+    if call.host == MEDIA && lock(&state).media_down {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
     let line = match call.host.as_str() {
         API => format!("{} {}", call.method, head.uri),
         host => {

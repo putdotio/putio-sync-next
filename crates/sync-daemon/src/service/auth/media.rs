@@ -44,6 +44,8 @@ pub(super) struct Media<C = fn() -> SystemTime> {
     limit: Option<RateLimit>,
     origin_limit: Option<SystemTime>,
     deadlines: Deadlines,
+    /// A request without any answer is a problem of the network, not of the file.
+    shared_wait: bool,
     clock: C,
 }
 
@@ -109,6 +111,7 @@ impl Route {
     ) -> io::Result<()> {
         use std::task::Poll;
         let mut media = self.transport.media(deadlines);
+        media.shared_wait = true;
         let file = FileId::new(file);
         let mut work = std::pin::pin!(media.stream(&self.account, file, offset, size, stage));
         let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
@@ -215,6 +218,7 @@ impl Media {
             limit: None,
             origin_limit: None,
             deadlines,
+            shared_wait: false,
             clock: SystemTime::now,
         })
     }
@@ -225,6 +229,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         Self {
             client,
             deadlines,
+            shared_wait: false,
             clock,
             limit: None,
             origin_limit: None,
@@ -281,13 +286,12 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
-        let authorized = authorization.is_some();
-        if !authorized {
+        if authorization.is_none() {
             request = request.timeout(LONGEST);
         }
         let reply = request.send().await.map_err(|error| {
-            if authorized && error.is_connect() {
-                return io::Error::new(ErrorKind::NotConnected, "put.io cannot be reached.");
+            if self.shared_wait {
+                return io::Error::new(ErrorKind::NotConnected, "put.io does not answer.");
             }
             request_failure(error)
         })?;
