@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 774,
+      "allocations": 858,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 774,
+      "allocations": 858,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
