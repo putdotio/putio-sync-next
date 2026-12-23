@@ -185,16 +185,29 @@ impl Library {
     }
 
     /// Save finished upload bytes, or refuse as put.io does. It decodes percent codes in the
-    /// name, and adds a suffix when another item has that name in any letter case.
-    pub(crate) fn upload(&mut self, parent: u64, name: &str, bytes: Bytes) -> Option<(u64, u32)> {
+    /// name. When another item has that name in any letter case, it adds a suffix, or deletes that
+    /// item for `overwrite`.
+    pub(crate) fn upload(
+        &mut self,
+        parent: u64,
+        name: &str,
+        bytes: Bytes,
+        overwrite: bool,
+    ) -> Option<(u64, u32)> {
         let folder = self.node(parent).is_some_and(|node| node.file.is_none());
         let name = percent_decode_str(name).decode_utf8_lossy().into_owned();
         let valid = !name.trim().is_empty() && !name.contains('/') && name.chars().count() <= 255;
         if !valid || (parent != ROOT && !folder) {
             return None;
         }
-        let same = |node: &Node| node.name.to_lowercase() == name.to_lowercase();
-        let name = if self.children(parent).any(|(_, node)| same(node)) {
+        let same = self
+            .children(parent)
+            .filter(|(_, node)| node.name.to_lowercase() == name.to_lowercase());
+        let same: Vec<_> = same.map(|(id, _)| id).collect();
+        let name = if overwrite {
+            same.into_iter().try_for_each(|id| self.remove(id)).ok()?;
+            name
+        } else if !same.is_empty() {
             match name.rsplit_once('.') {
                 Some((stem, extension))
                     if !stem.is_empty()

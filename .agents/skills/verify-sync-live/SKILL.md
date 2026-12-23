@@ -1,6 +1,6 @@
 ---
 name: verify-sync-live
-description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, and resumes. Use before downloads are turned on or released, and after changes to media requests, redirects, resume or staging that already pass in the offline lab.
+description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before downloads are turned on or released, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
 ---
 
 # Verify downloads with a real account
@@ -9,16 +9,17 @@ This changes files on a real account. Get the account owner's approval for each 
 Pass `verify-sync-lab` first. Commands and exit codes are in
 [CONTRIBUTING](../../../CONTRIBUTING.md#check-downloads-with-a-real-account).
 
-synced-at: `6707d939580b2bed04d54aa6acc48bebc6e0b3de`
+synced-at: `4006f40287cf8543d97e1b085cb6607354250c0b`
 
-Last green run, 23 December 2026, 87 seconds:
+Last green run, 23 December 2026, 85 seconds:
 
 | Step | Result |
 | --- | --- |
-| Killed | resumed at 6.01 of 16 MiB within 0.7 s |
-| Stopped | resumed at 4.54 of 12 MiB within 0.6 s |
-| Files | 3 of 3 match by SHA-256 |
-| put.io folder | unchanged, then deleted |
+| Killed | resumed at 6.01 of 16 MiB within 0.6 s |
+| Stopped | resumed at 4.60 of 12 MiB within 0.5 s |
+| Overwritten on put.io | new ID, and the local copy was updated within 2.0 s |
+| Files | 3 of 3 match by SHA-256, no second copy |
+| put.io folder | unchanged by Sync, then deleted |
 
 ## Run
 
@@ -33,12 +34,13 @@ Last green run, 23 December 2026, 87 seconds:
 - Run one check at a time.
 - The run changes only the folder that it created. Never widen that.
 - Never empty the Trash, change account settings or delete by name.
-- Never send a create, upload or delete again after an unclear answer. Look for the unique name.
+- Never send a create, upload, overwrite or delete again after an unclear answer. Look for the unique name.
 
 ## Proves
 
 - Real redirects, media hosts and Range replies work with the shipped rules.
 - A killed daemon and a stopped one continue from the saved bytes.
+- A new version of a synced file replaces the local one, without a second copy or a new download of the other files.
 - Every SHA-256 matches, and the put.io folder is unchanged after each download.
 
 ## Does not prove
@@ -46,7 +48,8 @@ Last green run, 23 December 2026, 87 seconds:
 | Boundary | Here |
 | --- | --- |
 | Shipped settings | downloads are on, and secrets go to the run directory |
-| A new version of a synced file | not run. put.io gives it a new ID |
+| A new version of a file that was edited here or is still downloading | use `verify-sync-lab` |
+| A folder that was created again with a new ID | use `verify-sync-lab` |
 | Sign-in and the system credential store | use `verify-native-vault` |
 | Uploads by Sync, two-way folders, a second drive | not run |
 | Other files on the account | not compared |
@@ -61,6 +64,11 @@ Last green run, 23 December 2026, 87 seconds:
 | `nothing proves that the daemon resumed` | It started over, or put.io was slow. Read `daemon.log`, then run once more |
 | `Only a modification time changed` | put.io can cause this. Compare with a folder that Sync does not use |
 | `Something changed in the put.io folder` | Treat it as a remote write by Sync until you know the cause |
+| `put.io kept ID` | Not a failure. The run did not show that Sync follows a new ID. Report it |
+| `was not replaced` | The check before the overwrite found something unexpected. Nothing was overwritten. Look at the folder by hand |
+| `did not finish the new version` | The old bytes stayed, or the download was slow. Read `daemon.log` |
+| `can be a second copy` | The new version can be a second copy, as before Sync followed new IDs |
+| `another file again` | The new version caused a download that is not needed |
 | `No clear answer` | A reply was lost. The run looks for the result and does not repeat the change |
 
 A failed run keeps its directory. `daemon.log` can contain local paths, so do not publish it.

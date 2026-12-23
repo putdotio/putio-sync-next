@@ -116,6 +116,28 @@ impl<T: Transport> Client<T> {
         parent: FileId,
         length: u64,
     ) -> Result<Upload> {
+        self.create(name, parent, length, false).await
+    }
+
+    /// Create a fixed-length upload that replaces. When its last byte arrives, put.io deletes every
+    /// item with this name in `parent` and gives the new file its own ID. If `parent` disappears,
+    /// this can happen in the root folder. The rules of `create_upload` apply.
+    pub async fn create_overwrite(
+        &mut self,
+        name: &str,
+        parent: FileId,
+        length: u64,
+    ) -> Result<Upload> {
+        self.create(name, parent, length, true).await
+    }
+
+    async fn create(
+        &mut self,
+        name: &str,
+        parent: FileId,
+        length: u64,
+        overwrite: bool,
+    ) -> Result<Upload> {
         if name.is_empty() || i64::try_from(parent.get()).is_err() || i64::try_from(length).is_err()
         {
             return Err(Error::invalid());
@@ -126,7 +148,7 @@ impl<T: Transport> Client<T> {
             STANDARD.encode(name),
             STANDARD.encode(parent.get().to_string()),
             STANDARD.encode("true"),
-            STANDARD.encode("false")
+            STANDARD.encode(overwrite.to_string())
         );
         req.headers.extend([
             ("Upload-Length", length.to_string()),

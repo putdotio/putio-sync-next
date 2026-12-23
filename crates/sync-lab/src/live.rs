@@ -30,6 +30,8 @@ const PAIR: &str = "live";
 const RECORD: &str = "folder.json";
 const LOG: &str = "daemon.log";
 const SMALL: u64 = 64 * 1024;
+/// The new version of the small file has another size.
+const REPLACED: u64 = 96 * 1024;
 const CLEANUP: Duration = Duration::from_secs(300);
 /// How long an interruption can wait for the answer that names the new folder.
 const CREATE: Duration = Duration::from_secs(120);
@@ -57,6 +59,9 @@ pub enum Step {
     /// The daemon is stopped and holds part of a file.
     Stopped,
     Resumed,
+    Replace,
+    /// put.io lists the new version, and the daemon has not looked yet.
+    Replaced,
     /// A file is in the folder, and its bytes are not compared yet.
     Arrived,
     Checked,
@@ -84,6 +89,8 @@ pub struct Live {
     pub stopped: u64,
     /// Download speed limit of the daemon.
     pub kib: u32,
+    /// Time for the daemon to download the new version of the small file.
+    pub update: Duration,
     /// Time for everything except the cleanup.
     pub limit: Duration,
     /// Set this to end the run early. It still cleans up.
@@ -124,6 +131,18 @@ impl Record {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(record)
+    }
+
+    /// The folder of the run, if `name` can belong only to this run. An overwrite deletes what has
+    /// the same name, and can do so in the root folder when this folder is gone.
+    fn owns(&self, name: &str) -> Option<FileId> {
+        let rest = name.strip_prefix(&self.name)?.strip_prefix('-')?;
+        match self.folder {
+            Folder::Id(id) if id != 0 && self.name.len() > PREFIX.len() && !rest.is_empty() => {
+                self.name.starts_with(PREFIX).then(|| FileId::new(id))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -229,6 +248,7 @@ impl Live {
             killed: 16 << 20,
             stopped: 12 << 20,
             kib: 512,
+            update: Duration::from_secs(120),
             limit: Duration::from_secs(600),
             stop: Arc::default(),
         }
@@ -509,6 +529,27 @@ impl Run<'_, '_> {
         self.call(&daemon, Command::Start)?;
         self.resumed(&daemon, 2, proof)?;
         self.compare(start)?;
+        self.unchanged(folder, &listed)?;
+
+        let before = self.identities()?;
+        let listed = self.replace(1, REPLACED, &listed)?;
+        let start = Instant::now();
+        self.call(
+            &daemon,
+            Command::Retry {
+                account: self.record.account,
+                name: PAIR.into(),
+            },
+        )?;
+        self.updated(&daemon, 1)?;
+        self.compare(start)?;
+        let mut after = self.identities()?;
+        after.insert(self.samples[1].name.clone(), before[&self.samples[1].name]);
+        if after != before {
+            return Err(fault("The daemon wrote another file again."));
+        }
+        let text = "Only the replaced file was written again. No second copy exists.";
+        (self.say)(Step::Checked, text);
         self.unchanged(folder, &listed)
     }
 
@@ -651,6 +692,91 @@ impl Run<'_, '_> {
             content,
         });
         Ok(())
+    }
+
+    /// Upload other bytes over one file of this run, as a user does. Return the folder as put.io
+    /// lists it then.
+    fn replace(&mut self, sample: usize, size: u64, before: &[File]) -> io::Result<Vec<File>> {
+        let name = self.samples[sample].name.clone();
+        let refuse = |why: &str| fault(format!("{why} {name} was not replaced."));
+        let folder = self
+            .record
+            .owns(&name)
+            .ok_or_else(|| refuse("The name or the folder is not of this run."))?;
+        let old = before.iter().find(|file| file.name == name);
+        let old = old.ok_or_else(|| refuse("The file is not listed."))?.id;
+        (self.say)(
+            Step::Replace,
+            &format!("Uploading a new version over {name}, {}.", mib(size)),
+        );
+        let content = Content::Seeded {
+            seed: random()?,
+            size,
+        };
+        let mut bytes = vec![0; usize::try_from(size).map_err(io::Error::other)?];
+        content.read_at(0, &mut bytes);
+        let unique = &self.record.name;
+        let sent = self.remote.overwrite(folder, &name, bytes, |remote| {
+            let root = remote.named(FileId::ROOT, unique)?;
+            let ours = |file: &File| file.folder && file.id == folder && file.name == *unique;
+            if root.len() != 1 || !root.iter().all(ours) {
+                return Err(refuse("The root folder does not hold exactly this folder."));
+            }
+            let inside = remote.named(folder, &name)?;
+            let same = |file: &File| {
+                !file.folder && file.id == old && file.name == name && file.parent == Some(folder)
+            };
+            if inside.len() != 1 || !inside.iter().all(same) {
+                return Err(refuse("The folder does not hold exactly this file."));
+            }
+            Ok(())
+        });
+        match sent {
+            Ok(()) => (),
+            Err(Trouble::Refused(why)) => return Err(fault(why)),
+            Err(Trouble::Unclear(why)) => {
+                let text = format!("No clear answer: {why} Looking, without sending it again.");
+                (self.say)(Step::Problem, &text);
+            }
+        }
+        let found = self.remote.look(LOOKS, |remote| {
+            let mut found = remote.named(folder, &name)?;
+            let new = found.pop().filter(|file| file.size == size);
+            Ok(new.filter(|_| found.is_empty()))
+        });
+        let new = found
+            .and_then(|new| new.ok_or_else(|| fault("put.io does not list only the new version.")))
+            .map_err(|error| {
+                fault(format!(
+                    "{error} It is unclear if put.io replaced {name}. Look for it in the root folder later."
+                ))
+            })?;
+        self.samples[sample] = Sample {
+            sha256: digest(&content),
+            name: name.clone(),
+            content,
+        };
+        let listed = self.listed(folder)?;
+        let others = |files: &[File]| {
+            let files = files.iter().filter(|file| file.name != name);
+            files
+                .map(|file| (file.id.get(), file.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if others(before) != others(&listed) {
+            return Err(fault("The overwrite changed another file on put.io."));
+        }
+        let (old, new) = (old.get(), new.id.get());
+        let text = if old == new {
+            format!(
+                "put.io kept ID {new} for the new version, so this run cannot show that Sync follows a new ID. That is not a failure of Sync."
+            )
+        } else {
+            format!("put.io replaced ID {old} with ID {new} for the new version.")
+        };
+        (self.say)(Step::Replaced, &text);
+        self.summary.push(text);
+        Ok(listed)
     }
 
     /// The folder once put.io lists every upload with its size and checksum.
@@ -810,6 +936,69 @@ impl Run<'_, '_> {
         Ok(())
     }
 
+    /// The files in the local folder, without the private ones of Sync.
+    fn local(&self) -> io::Result<BTreeMap<String, PathBuf>> {
+        let mut found = BTreeMap::new();
+        for entry in fs::read_dir(self.home.join("local"))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(".putio-sync") {
+                found.insert(name, entry.path());
+            }
+        }
+        Ok(found)
+    }
+
+    /// What changes when a local file is written again.
+    fn identities(&self) -> io::Result<BTreeMap<String, (u64, i64, i64)>> {
+        let files = self.local()?.into_iter();
+        files
+            .map(|(name, path)| {
+                let meta = fs::metadata(path)?;
+                Ok((name, (meta.ino(), meta.mtime(), meta.mtime_nsec())))
+            })
+            .collect()
+    }
+
+    /// Wait until the daemon has the new version of a file and nothing else to download.
+    fn updated(&self, daemon: &Daemon, sample: usize) -> io::Result<()> {
+        let end = Instant::now() + self.live.update;
+        let Sample {
+            name,
+            content,
+            sha256,
+        } = &self.samples[sample];
+        loop {
+            let local = self.local()?;
+            let ours = |name: &String| self.samples.iter().any(|sample| sample.name == *name);
+            if !local.keys().all(ours) {
+                return Err(fault(
+                    "An unexpected file is in the local folder. It can be a second copy.",
+                ));
+            }
+            if self.part()?.is_some_and(|part| part.size > content.size()) {
+                return Err(fault("The daemon downloads another file again."));
+            }
+            // The daemon can remove the old version just before the new one appears.
+            let bytes = match local.get(name).map(fs::read) {
+                Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                Some(Ok(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            if <[u8; 32]>::from(Sha256::digest(bytes)) == *sha256 && self.idle(daemon)? {
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                return Err(fault(format!(
+                    "The daemon did not finish the new version within {} s.",
+                    self.live.update.as_secs()
+                )));
+            }
+            self.late()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Require exactly the uploaded files, with the same bytes.
     fn compare(&mut self, since: Instant) -> io::Result<()> {
         while !(0..self.samples.len())
@@ -824,15 +1013,8 @@ impl Run<'_, '_> {
         (self.say)(Step::Arrived, &text);
         self.summary.push(text);
         let mut found = BTreeMap::new();
-        for entry in fs::read_dir(self.home.join("local"))? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(".putio-sync") {
-                found.insert(
-                    name,
-                    <[u8; 32]>::from(Sha256::digest(fs::read(entry.path())?)),
-                );
-            }
+        for (name, path) in self.local()? {
+            found.insert(name, <[u8; 32]>::from(Sha256::digest(fs::read(path)?)));
         }
         let expected = self.samples.iter().map(|s| (s.name.clone(), s.sha256));
         if found != expected.collect::<BTreeMap<_, _>>() {
@@ -884,6 +1066,35 @@ mod tests {
         let late = later + proof.again;
         assert!(proof.see(grown(SAVED.size + 1), late).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_a_unique_name_in_the_recorded_folder_can_be_replaced() {
+        let owns = |unique: &str, folder, name: &str| {
+            let record = Record {
+                name: unique.into(),
+                account: 7,
+                folder,
+            };
+            record.owns(name).map(FileId::get)
+        };
+        let (unique, ours) = ("sync-live-1-ab", Folder::Id(5));
+        assert_eq!(owns(unique, ours, "sync-live-1-ab-small.bin"), Some(5));
+        for name in [
+            "small.bin",
+            "sync-live-1-ab",
+            "sync-live-1-ab-",
+            "sync-live-1-abc",
+            "",
+        ] {
+            assert_eq!(owns(unique, ours, name), None, "{name}");
+        }
+        for folder in [Folder::Id(0), Folder::None, Folder::Unknown] {
+            assert_eq!(owns(unique, folder, "sync-live-1-ab-small.bin"), None);
+        }
+        for unique in ["", PREFIX, "films"] {
+            assert_eq!(owns(unique, ours, &format!("{unique}-small.bin")), None);
+        }
     }
 
     #[test]

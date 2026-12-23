@@ -88,6 +88,16 @@ async fn the_shipped_route_refuses_every_upload_request() {
         let error = transport.send(request).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{method}");
     }
+    let mut sdk = client(transport);
+    let refused = [
+        sdk.create_upload("test", FileId::ROOT, 9).await.err(),
+        sdk.create_overwrite("test", FileId::ROOT, 9).await.err(),
+    ];
+    for error in refused {
+        assert!(
+            matches!(error.unwrap().cause, Some(Cause::Transport(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
 }
 
 enum Reply {
