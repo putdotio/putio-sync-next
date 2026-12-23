@@ -467,6 +467,42 @@ fn processor_time(process: u32) -> io::Result<f64> {
 }
 
 #[test]
+fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
+    let case = Case::new(4, HOUR, |library, remote| {
+        for index in 0..4 {
+            library.file(remote, format!("{index}.mkv"), 2_048_000);
+        }
+    })?;
+    let daemon = case.start()?;
+    let limit = |kib| {
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        daemon.call(Command::SetLimit { revision, kib })
+    };
+    limit(1000)?;
+    daemon.pair("films", &case.local, case.remote)?;
+    assert!(case.receiving()?);
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(files(&case.local)?.len(), 0);
+    limit(500)?;
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(files(&case.local)?.len(), 0);
+    limit(1_048_576)?;
+    case.synced()?;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    let requests = sent(&case.lab.cloud);
+    assert!(
+        requests.iter().all(|line| line.ends_with("bytes=0-")),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn a_full_drive_waits_for_space() -> io::Result<()> {
     let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;

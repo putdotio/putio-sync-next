@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::service::pace::Pace;
 use putio_sdk::{Account, FileId, RateLimit, Response};
 #[cfg(test)]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -46,6 +47,8 @@ pub(super) struct Media<C = fn() -> SystemTime> {
     deadlines: Deadlines,
     /// A request without any answer is a problem of the network, not of the file.
     shared_wait: bool,
+    /// Every limit holds.
+    paces: Vec<Pace>,
     clock: C,
 }
 
@@ -107,11 +110,13 @@ impl Route {
         file: u64,
         (offset, size): (u64, u64),
         stage: &mut impl Write,
+        paces: [Pace; 2],
         mut cancelled: watch::Receiver<bool>,
     ) -> io::Result<()> {
         use std::task::Poll;
         let mut media = self.transport.media(deadlines);
         media.shared_wait = true;
+        media.paces = paces.into();
         let file = FileId::new(file);
         let mut work = std::pin::pin!(media.stream(&self.account, file, offset, size, stage));
         let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
@@ -219,6 +224,7 @@ impl Media {
             origin_limit: None,
             deadlines,
             shared_wait: false,
+            paces: Vec::new(),
             clock: SystemTime::now,
         })
     }
@@ -230,6 +236,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
             client,
             deadlines,
             shared_wait: false,
+            paces: Vec::new(),
             clock,
             limit: None,
             origin_limit: None,
@@ -405,6 +412,9 @@ impl<C: Fn() -> SystemTime> Media<C> {
             .map_err(sync_core::profile::Retry::stream_error)?
         {
             for bytes in body.chunk(&chunk).map_err(|_| invalid())?.chunks(BLOCK) {
+                for pace in &self.paces {
+                    pace.spend(bytes.len()).await;
+                }
                 stage.write_all(bytes)?;
             }
         }
