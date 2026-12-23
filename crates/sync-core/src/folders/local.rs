@@ -232,6 +232,9 @@ pub(crate) struct Stamp {
     pub changed: i64,
 }
 
+/// File times on common drives are never coarser than this.
+pub(super) const TICK: Duration = Duration::from_millis(50);
+
 impl Stamp {
     /// Only an ordinary file with a single name can match.
     pub(crate) fn of(stat: &Stat) -> Option<Self> {
@@ -246,18 +249,14 @@ impl Stamp {
         })
     }
 
-    pub(super) fn settled(&self) -> bool {
-        self.unsettled().is_zero()
-    }
-
     /// How long until a further change must get another stamp. Some drives keep only
     /// every second second.
-    fn unsettled(&self) -> Duration {
+    pub(super) fn unsettled(&self) -> Duration {
         let whole = |time: i64| time % 1_000_000_000 == 0;
         let step = if whole(self.modified) && whole(self.changed) {
             Duration::from_secs(2)
         } else {
-            Duration::from_millis(50)
+            TICK
         };
         let latest = u64::try_from(self.changed.max(self.modified)).unwrap_or_default();
         let age = SystemTime::now().duration_since(UNIX_EPOCH + Duration::from_nanos(latest));
@@ -329,7 +328,7 @@ pub(super) fn read_through(
         }
         let wait = stamp.unsettled();
         if !wait.is_zero() {
-            std::thread::sleep(wait.min(Duration::from_millis(50)));
+            std::thread::sleep(wait.min(TICK));
             continue;
         }
         let count = match source.read(&mut buffer) {

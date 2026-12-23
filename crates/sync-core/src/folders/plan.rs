@@ -358,8 +358,10 @@ impl Settings {
                         item.kind = Kind::File(content);
                         observed.kind = item.kind;
                     } else if pair.mode == Mode::Download && file.is_none() {
-                        if let Some(stamp) = stamp.filter(|at| at.size == old.content.version.size)
-                        {
+                        let listed = catalog.version(entry.id).map(|version| version.size);
+                        let may_match =
+                            |size| size == old.content.version.size || Some(size) == listed;
+                        if let Some(stamp) = stamp.filter(|at| may_match(at.size)) {
                             unread.push_back(Unread {
                                 path: prefix.join(&item.name),
                                 inode: old.identity,

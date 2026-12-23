@@ -19,6 +19,12 @@ const SAVE_ATTEMPTS: u32 = 5;
 const SAVE_PAUSE: Duration = Duration::from_millis(50);
 const SAVE_AGAIN: Duration = Duration::from_secs(5);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// A file that could not be read is tried again by the first plan after this.
+const READ_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Unread {
@@ -58,7 +64,7 @@ struct State {
     unsaved: bool,
     /// Finished, not saved yet.
     done: Vec<Digest>,
-    failed: BTreeMap<(Vec<u8>, u64), Stamp>,
+    failed: BTreeMap<(Vec<u8>, u64), (Stamp, Instant)>,
     /// Finished since the last plan of their folder pair, which may still list them.
     finished: BTreeMap<Key, BTreeSet<(u64, Stamp)>>,
 }
@@ -173,7 +179,8 @@ impl Shared {
                     }
                 }
                 (Outcome::Unreadable, Some(scope)) if !dropped => {
-                    state.failed.insert((scope, file.inode), file.stamp);
+                    let failed = (file.stamp, Instant::now());
+                    state.failed.insert((scope, file.inode), failed);
                 }
                 _ => (),
             }
@@ -285,8 +292,8 @@ impl Reads {
         let failed: Vec<_> = state
             .failed
             .iter()
-            .filter(|((at, _), _)| at == scope)
-            .map(|((_, inode), stamp)| (*inode, (*stamp, None)))
+            .filter(|((at, _), (_, since))| at == scope && since.elapsed() < READ_AGAIN)
+            .map(|((_, inode), (stamp, _))| (*inode, (*stamp, None)))
             .collect();
         drop(state);
         let mut known = self.shared.digests.load(scope)?;

@@ -206,6 +206,10 @@ fn a_downloaded_file_is_read_again_only_after_an_edit() -> io::Result<()> {
     assert_eq!(settled(&profile, &catalog)?, None);
     std::fs::write(&file, b"longer")?;
     assert_eq!(action()?, Some(Action::Conflict));
+
+    let mut newer = catalog.clone();
+    newer.verify_bytes(42, b"longer")?;
+    assert_eq!(settled(&profile, &newer)?, None);
     Ok(())
 }
 
@@ -273,5 +277,37 @@ fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
     assert!(result.is_err());
     assert_eq!(backups, 1);
     assert_eq!(std::fs::read(&file)?, b"xyz");
+    Ok(())
+}
+
+#[test]
+fn a_downloaded_file_that_could_not_be_read_is_tried_again() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, b"abc")?;
+    let file = base.join("films/fixture.bin");
+    let access = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+    access(0o000)?;
+    if std::fs::File::open(&file).is_ok() {
+        return Ok(());
+    }
+    assert_eq!(settled(&profile, &catalog)?, Some(Action::Conflict));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while profile.plan(&catalog, "films")?.first().map(|i| i.action) != Some(Action::Checking) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_published_right_after_it_was_written_is_not_read_again() -> io::Result<()> {
+    let (_dir, _base, mut profile, catalog) = prepared(b"abc")?;
+    let source = || Source::new(catalog.clone(), [(42, b"abc".to_vec())].into());
+    let now = SystemTime::now();
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        profile.advance(7, REQUEST, goal, now, source, |_| Ok(()))?;
+    }
+    assert!(profile.plan(&catalog, "films")?.is_empty());
     Ok(())
 }

@@ -1,4 +1,4 @@
-use super::local::{Outcome, Stamp, capture, read_through};
+use super::local::{Outcome, Stamp, TICK, capture, read_through};
 use crate::planner::{Receipt, Verified};
 use rustix::fs::{AtFlags, fstat, statat};
 use std::cell::RefCell;
@@ -79,7 +79,15 @@ impl Seen {
                 content: reading.content,
             }));
         }
-        let before = look(dir, name)?.filter(|(_, stamp)| stamp.settled());
+        let mut before = look(dir, name)?;
+        if let Some((_, stamp)) = before {
+            let wait = stamp.unsettled();
+            if wait <= TICK {
+                std::thread::sleep(wait);
+                before = look(dir, name)?;
+            }
+        }
+        let before = before.filter(|(_, stamp)| stamp.unsettled().is_zero());
         let receipt = capture(dir, name, 0, &mut [])?;
         if let (Some((key, stamp)), Some(found)) = (before, receipt)
             && key.1 == found.identity
