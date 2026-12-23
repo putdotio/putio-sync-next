@@ -590,9 +590,11 @@ impl Operation {
             _ => receipt(scratch, &self.stage())?,
         }
         .ok_or_else(stale)?;
-        if file.content.version != self.content
-            || self.receipt().is_some_and(|staged| staged != file)
-        {
+        let recorded = match self.outcome {
+            Outcome::Allocated(identity) => identity == file.identity,
+            _ => self.receipt().is_none_or(|staged| staged == file),
+        };
+        if file.content.version != self.content || !recorded {
             return Err(stale());
         }
         Ok(file)

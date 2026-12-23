@@ -274,3 +274,67 @@ fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
     assert!(!error.to_string().contains("private path"));
     assert!(!format!("{error:?}").contains("private path"));
 }
+
+#[test]
+fn a_stage_replaced_before_it_is_recorded_is_refused() -> io::Result<()> {
+    use super::{Boundary, Outcome, Source};
+    use crate::folders::{Catalog, Entry};
+    use crate::planner::Version;
+    use putio_sdk::FileId;
+    use std::fs;
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    let catalog = Catalog::new(
+        7,
+        [Entry {
+            id: FileId::new(42),
+            parent: FileId::ROOT,
+            name: "fixture.bin".into(),
+            directory: false,
+            version: Some(Version::of(b"abc")),
+        }],
+    )?
+    .with_complete_trees(&[FileId::ROOT])?;
+    let mut profile = Profile::open(&root)?;
+    let config = format!(
+        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+    );
+    let token = profile.preview(&catalog, 1, config)?.token.clone();
+    profile.apply(&catalog, &token, |_| Ok(()))?;
+    let read = || Source::new(catalog.clone(), Default::default());
+    let request = "0123456789abcdef0123456789abcdef";
+    profile.prepare_local(&read()?, profile.current()?.0, "films", 42, request, |_| {
+        Ok(())
+    })?;
+    let stage = root.join(format!("{request}.stage"));
+    let original = base.join("original");
+    let result = profile.stage_with(
+        7,
+        request,
+        SystemTime::now(),
+        read,
+        |_, _, stage| stage.write_all(b"abc"),
+        |boundary| {
+            if boundary == Boundary::StageWritten {
+                fs::rename(&stage, &original)?;
+                fs::write(&stage, b"abc")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        profile.operation(7, request)?.outcome,
+        Outcome::Allocated(original.metadata()?.ino())
+    );
+    assert_eq!(fs::read(&stage)?, b"abc");
+    assert!(!local.join("fixture.bin").try_exists()?);
+    Ok(())
+}
