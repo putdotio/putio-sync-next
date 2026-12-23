@@ -562,10 +562,15 @@ fn a_file_that_fails_three_times_waits_for_retry() -> io::Result<()> {
         name: "other".into(),
     });
     assert!(other.is_err());
-    daemon.call(Command::Retry {
+    let reply = daemon.call(Command::Retry {
         account: ACCOUNT,
         name: "films".into(),
     })?;
+    assert!(
+        !reply
+            .warning
+            .is_some_and(|text| text.contains("folders retry"))
+    );
     case.synced()?;
     assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
