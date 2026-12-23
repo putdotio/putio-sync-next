@@ -97,7 +97,7 @@ impl Trace {
         };
         let calls = CALLS.map(|(call, _)| call).join(",");
         let script = format!(
-            "#!/bin/sh\nexec strace -D -f -qq -o {:?} -e trace={calls} {daemon:?} \"$@\"\n",
+            "#!/bin/sh\nexec strace -D -f -qq --seccomp-bpf -o {:?} -e trace={calls} {daemon:?} \"$@\"\n",
             trace.log()
         );
         fs::write(trace.program(), script)?;
