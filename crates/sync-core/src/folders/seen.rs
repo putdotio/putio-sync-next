@@ -21,6 +21,18 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    pub(crate) fn receipt(&self) -> Receipt {
+        Receipt {
+            identity: self.key.1,
+            content: self.content,
+        }
+    }
+
+    /// Whether this file still has the inode, size and times that it had when it was read.
+    pub(crate) fn describes(&self, dir: &File, name: &str) -> io::Result<bool> {
+        Ok(look(dir, name)? == Some((self.key, self.stamp)))
+    }
+
     /// Read a file from its first byte. `None` means that it changed meanwhile.
     pub(crate) fn of(file: &mut File, cancelled: impl Fn() -> bool) -> io::Result<Option<Self>> {
         let Some(stamp) = Stamp::of(&fstat(&*file)?) else {
@@ -72,12 +84,45 @@ impl Seen {
         Ok(seen.filter(|reading| reading.stamp == stamp))
     }
 
+    /// What is known about a file, without reading it. A file that was not read yet is an error.
+    pub(crate) fn known(&self, dir: &File, name: &str) -> io::Result<Option<Receipt>> {
+        if let Some(reading) = self.reading(dir, name)? {
+            return Ok(Some(reading.receipt()));
+        }
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "A local file changed. Wait until Sync has read it.",
+            )),
+        }
+    }
+
+    /// Use a saved digest, as long as the file keeps the stamp that belongs to it.
+    pub(crate) fn recall(
+        &self,
+        dir: &File,
+        name: &str,
+        saved: impl FnOnce(u64) -> io::Result<Option<(Stamp, Verified)>>,
+    ) -> io::Result<()> {
+        if self.reading(dir, name)?.is_none()
+            && let Some((key, stamp)) = look(dir, name)?
+            && let Some((at, content)) = saved(key.1)?
+            && at == stamp
+        {
+            self.learn(Reading {
+                key,
+                stamp,
+                content,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn receipt(&self, dir: &File, name: &str) -> io::Result<Option<Receipt>> {
         if let Some(reading) = self.reading(dir, name)? {
-            return Ok(Some(Receipt {
-                identity: reading.key.1,
-                content: reading.content,
-            }));
+            return Ok(Some(reading.receipt()));
         }
         let mut before = look(dir, name)?;
         if let Some((_, stamp)) = before {

@@ -316,6 +316,18 @@ impl Reads {
         }
     }
 
+    /// The digest of one file that was read before.
+    pub(super) fn saved(&self, scope: &[u8], inode: u64) -> io::Result<Option<(Stamp, Verified)>> {
+        let state = self.shared.lock();
+        let mut done = state.done.iter().rev();
+        let found = done.find(|digest| digest.inode == inode && digest.scope == scope);
+        if let Some(digest) = found {
+            return Ok(Some((digest.stamp, digest.content)));
+        }
+        drop(state);
+        self.shared.digests.one(scope, inode)
+    }
+
     /// Everything known about the files of one folder. `None` marks a file that cannot be read.
     pub(super) fn known(
         &self,

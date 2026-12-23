@@ -453,3 +453,109 @@ fn a_cut_download_that_moves_forward_never_runs_out_of_attempts() -> io::Result<
     assert_eq!(retry.map(|retry| retry.attempts), Some(3));
     Ok(())
 }
+
+impl Pair {
+    fn reopen(self) -> io::Result<Self> {
+        let root = self.local.with_file_name("profile");
+        drop(self.profile);
+        Ok(Self {
+            profile: Profile::open(&root)?,
+            ..self
+        })
+    }
+
+    /// Let another thread do the long work, as the daemon does.
+    fn fetch_apart(&mut self, request: &str, bytes: &'static [u8]) -> io::Result<Fetched> {
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let now = SystemTime::now();
+        let started = self
+            .profile
+            .start_fetch(7, request, now, read, |_| Ok(()))?;
+        let Started::Fetch(fetch) = started else {
+            panic!("nothing to fetch");
+        };
+        let run = move || fetch.run(|| false, |_, _, stage| stage.write_all(bytes));
+        Ok(std::thread::spawn(run).join().expect("a worker"))
+    }
+
+    /// Publish the first version of one file, restart, and request the next version.
+    fn updated(old: &'static [u8], new: &'static [u8]) -> io::Result<(Self, String)> {
+        let mut pair = Self::new(&[(2, "a", old)])?;
+        let request = pair.request(2)?;
+        let fetched = pair.fetch(&request, old)?;
+        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+        pair.catalog = listing(&[(2, "a", new)])?;
+        let mut pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, [Next::Download(2)]);
+        let request = pair.request(2)?;
+        Ok((pair, request))
+    }
+}
+
+#[test]
+fn only_workers_read_whole_files() -> io::Result<()> {
+    let reads = || crate::folders::READS.get();
+    for restart in [false, true] {
+        let (mut pair, request) = Pair::updated(b"old bytes", b"new")?;
+        let before = reads();
+        let mut fetched = pair.fetch_apart(&request, b"new")?;
+        if restart {
+            let now = SystemTime::now();
+            pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+            pair = pair.reopen()?;
+            assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+            fetched = pair.fetch_apart(&request, b"more")?;
+        }
+        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+        assert_eq!(reads(), before, "restart: {restart}");
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        assert_eq!(pair.survey()?, []);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edit_during_an_update_is_never_replaced() -> io::Result<()> {
+    for late in [false, true] {
+        let (mut pair, request) = Pair::updated(b"old", b"new")?;
+        let file = pair.local.join("a");
+        if late {
+            let fetched = pair.fetch_apart(&request, b"new")?;
+            std::fs::write(&file, b"mine")?;
+            assert!(pair.publish(fetched).is_err());
+        } else {
+            std::fs::write(&file, b"mine")?;
+            assert!(pair.fetch_apart(&request, b"new").is_err());
+        }
+        assert_eq!(std::fs::read(&file)?, b"mine");
+    }
+    Ok(())
+}
+
+/// A program that maps a file into memory can change its bytes before its times change.
+#[test]
+fn the_worker_finds_an_edit_that_kept_the_file_times() -> io::Result<()> {
+    use crate::folders::Reading;
+    let (pair, _) = Pair::updated(b"old", b"new")?;
+    let file = pair.local.join("a");
+    std::fs::write(&file, b"own")?;
+    let hidden = Reading::of(&mut std::fs::File::open(&file)?, || false)?.expect("a reading");
+    let scopes = pair.profile.bindings.scopes()?;
+    pair.profile
+        .journal
+        .digests()
+        .save(&[crate::profile::reads::Digest {
+            scope: scopes.into_iter().next().expect("a folder"),
+            inode: hidden.receipt().identity,
+            stamp: hidden.stamp,
+            content: crate::planner::Verified::of(b"old"),
+        }])?;
+    let mut pair = pair.reopen()?;
+    let Some(Next::Resume(request)) = pair.survey()?.pop() else {
+        panic!("no request");
+    };
+    let fetched = pair.fetch_apart(&request, b"new")?;
+    assert!(pair.publish(fetched).is_err());
+    assert_eq!(std::fs::read(&file)?, b"own");
+    Ok(())
+}

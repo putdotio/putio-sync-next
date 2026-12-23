@@ -8,7 +8,8 @@ use super::stage::{Stage, failed_write};
 use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
 use crate::folders::Reading;
 use crate::profile::Deadlines;
-use std::collections::BTreeMap;
+use rustix::fs::{Mode, OFlags, openat};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -20,11 +21,16 @@ type Lease = Arc<Deadlines>;
 
 /// The downloads handed out and not returned yet. A dropped download returns by itself.
 #[derive(Default)]
-pub(in crate::profile) struct Running(BTreeMap<String, Weak<Deadlines>>);
+pub(in crate::profile) struct Running {
+    leases: BTreeMap<String, Weak<Deadlines>>,
+    /// What each worker found when it read the file that its download replaces.
+    replaced: BTreeMap<String, Reading>,
+}
 
 impl Running {
     pub(super) fn contains(&self, id: &str) -> bool {
-        self.0.get(id).is_some_and(|lease| lease.strong_count() > 0)
+        let lease = self.leases.get(id);
+        lease.is_some_and(|lease| lease.strong_count() > 0)
     }
 
     pub(super) fn check(&self, id: &str) -> io::Result<()> {
@@ -37,10 +43,15 @@ impl Running {
         Ok(())
     }
 
+    /// Take what the worker found in the file that this download replaces.
+    pub(super) fn take_replaced(&mut self, id: &str) -> Option<Reading> {
+        self.replaced.remove(id)
+    }
+
     fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
         let lease = Arc::new(profile);
-        self.0.retain(|_, other| other.strong_count() > 0);
-        self.0.insert(id.to_owned(), Arc::downgrade(&lease));
+        self.leases.retain(|_, other| other.strong_count() > 0);
+        self.leases.insert(id.to_owned(), Arc::downgrade(&lease));
         lease
     }
 }
@@ -57,6 +68,10 @@ pub struct Fetch {
     op: Operation,
     offset: u64,
     stage: File,
+    /// The staged file is complete, and only has to be read again after a restart.
+    complete: bool,
+    /// The local file that this download replaces.
+    old: Option<File>,
     lease: Lease,
 }
 
@@ -67,6 +82,7 @@ pub struct Fetched {
     /// New bytes arrived and stayed.
     grew: bool,
     result: io::Result<Option<Reading>>,
+    old: Option<Reading>,
     lease: Lease,
 }
 
@@ -76,20 +92,27 @@ impl Fetch {
     }
 
     /// Append the missing bytes, sync them and read the whole file back. The adapter gets the
-    /// saved size and must request only the bytes after it.
+    /// saved size and must request only the bytes after it. Then read the local file that this
+    /// download replaces.
     pub fn run(
         mut self,
         cancelled: impl Fn() -> bool,
         write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
     ) -> Fetched {
-        let missing = self.op.content.size - self.offset;
-        let mut stage = Stage::new(&mut self.stage, missing);
-        let written = write(&self.op, self.offset, &mut stage);
-        let synced = self.stage.sync_all();
-        let result = match written {
-            Ok(()) => synced.and_then(|()| self.check(cancelled)),
-            Err(error) => Err(failed_write(error, synced)),
+        let mut result = if self.complete {
+            Reading::of(&mut self.stage, &cancelled)
+        } else {
+            self.append(&cancelled, write)
         };
+        let mut old = None;
+        if result.is_ok()
+            && let Some(file) = &mut self.old
+        {
+            match Reading::of(file, &cancelled) {
+                Ok(reading) => old = reading,
+                Err(error) => result = Err(error),
+            }
+        }
         let grew = self
             .stage
             .metadata()
@@ -98,12 +121,28 @@ impl Fetch {
             op: self.op,
             grew,
             result,
+            old,
             lease: self.lease,
         }
     }
 }
 
 impl Fetch {
+    fn append(
+        &mut self,
+        cancelled: impl Fn() -> bool,
+        write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
+    ) -> io::Result<Option<Reading>> {
+        let missing = self.op.content.size - self.offset;
+        let mut stage = Stage::new(&mut self.stage, missing);
+        let written = write(&self.op, self.offset, &mut stage);
+        let synced = self.stage.sync_all();
+        match written {
+            Ok(()) => synced.and_then(|()| self.check(cancelled)),
+            Err(error) => Err(failed_write(error, synced)),
+        }
+    }
+
     /// Wrong bytes never become right by resuming, so an automatic download starts over.
     fn check(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Option<Reading>> {
         let reading = Reading::of(&mut self.stage, cancelled)?;
@@ -140,7 +179,7 @@ impl Profile {
             return Ok(Started::Settled(op));
         }
         if !self.admit(&mut op, Goal::Stage, now, &mut observe)? {
-            return Ok(Started::Settled(op));
+            return self.start_reading(op, now, read, observe);
         }
         self.journal.check_stage_claims(&op)?;
         let scratch = self.scratch(&op)?;
@@ -151,11 +190,48 @@ impl Profile {
         let offset = meta.len();
         op.check_prefix(meta.ino(), offset, &source)?;
         self.check_space(&op, &scratch, offset)?;
+        let old = op.replaced(&poll.dir)?;
         let lease = self.running.lease(id, self.deadlines());
         Ok(Started::Fetch(Fetch {
             op,
             offset,
             stage,
+            complete: false,
+            old,
+            lease,
+        }))
+    }
+
+    /// Publishing needs the bytes of the staged file and of the file that it replaces. After a
+    /// restart, a worker reads both again.
+    fn start_reading(
+        &mut self,
+        mut op: Operation,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Started> {
+        if !op.automatic() || !matches!(op.outcome, Outcome::Staged(_) | Outcome::Verified(_)) {
+            return Ok(Started::Settled(op));
+        }
+        self.running()?;
+        let scratch = self.scratch(&op)?;
+        let seen = self.seen.reading(&scratch, &op.stage())?.is_some();
+        let replaces = matches!(op.change, Change::Replace(_));
+        if seen && (!replaces || self.running.replaced.contains_key(&op.id)) {
+            return Ok(Started::Settled(op));
+        }
+        let (_, poll) = self.inspect_local(&mut op, &scratch, now, &read, &mut observe)?;
+        op.original(&self.seen, &poll)?;
+        let stage = open_file(&scratch, &op.stage())?;
+        let old = op.replaced(&poll.dir)?;
+        let lease = self.running.lease(&op.id, self.deadlines());
+        Ok(Started::Fetch(Fetch {
+            offset: op.content.size,
+            op,
+            stage,
+            complete: true,
+            old,
             lease,
         }))
     }
@@ -171,6 +247,7 @@ impl Profile {
             op,
             grew,
             result,
+            old,
             lease,
         } = fetched;
         drop(lease);
@@ -194,6 +271,15 @@ impl Profile {
         if let Some(reading) = reading {
             self.seen.learn(reading);
         }
+        let pending: BTreeSet<_> = self.journal.pending_requests().collect();
+        self.running.replaced.retain(|id, _| pending.contains(id));
+        if let Some(old) = old {
+            self.seen.learn(old);
+            self.running.replaced.insert(current.id.clone(), old);
+        }
+        if !matches!(current.outcome, Outcome::Allocated(_)) {
+            return Ok(current);
+        }
         let scratch = self.scratch(&current)?;
         scratch.sync_all()?;
         observe(Boundary::StageWritten)?;
@@ -204,4 +290,18 @@ impl Profile {
         observe(Boundary::Staged)?;
         Ok(current)
     }
+}
+
+impl Operation {
+    fn replaced(&self, dir: &File) -> io::Result<Option<File>> {
+        match self.change {
+            Change::Replace(_) if self.automatic() => open_file(dir, &self.mapping.local).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn open_file(dir: &File, name: &str) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(openat(dir, name, flags, Mode::empty())?.into())
 }

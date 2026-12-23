@@ -65,8 +65,14 @@ pub(crate) struct Request<'a> {
     pub file: Option<u64>,
     /// Look only at the folder of this file.
     pub alone: bool,
+    /// Read this file when nothing is known about it.
+    pub read: bool,
     pub seen: &'a Seen,
+    pub saved: &'a SavedDigest<'a>,
 }
+
+/// The saved digest of one inode in a paired folder.
+pub(crate) type SavedDigest<'a> = dyn Fn(&[u8], u64) -> io::Result<Option<(Stamp, Verified)>> + 'a;
 
 #[derive(Default)]
 pub(crate) struct PairHistory {
@@ -192,7 +198,9 @@ impl Settings {
             revision,
             file,
             alone,
+            read,
             seen,
+            saved: digest,
         } = request;
         let pair = &self.pairs[name];
         let focus = match file {
@@ -403,7 +411,17 @@ impl Settings {
                         && (!alone || file == Some(entry.id))
                     {
                         let dir = handle.as_ref().ok_or_else(incomplete)?;
-                        let found = match seen.receipt(dir, &item.name) {
+                        let found = if alone && pair.mode == Mode::Download {
+                            seen.recall(dir, &item.name, |inode| digest(&scope, inode))?;
+                            if read {
+                                seen.receipt(dir, &item.name)
+                            } else {
+                                seen.known(dir, &item.name)
+                            }
+                        } else {
+                            seen.receipt(dir, &item.name)
+                        };
+                        let found = match found {
                             Err(_) if pair.mode == Mode::Download && file != Some(entry.id) => None,
                             found => found?,
                         };
@@ -546,10 +564,12 @@ mod tests {
         let seen = Seen::default();
         let request = || Request {
             seen: &seen,
+            saved: &|_, _| Ok(None),
             name: "films",
             revision: 1,
             file: None,
             alone: false,
+            read: true,
         };
         let result = settings.poll(
             &catalog,

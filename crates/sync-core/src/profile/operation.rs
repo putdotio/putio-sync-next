@@ -602,7 +602,11 @@ impl Operation {
         {
             return Err(stale());
         }
-        let target = seen.receipt(&poll.dir, &self.mapping.local)?;
+        let target = if self.automatic() {
+            seen.known(&poll.dir, &self.mapping.local)?
+        } else {
+            seen.receipt(&poll.dir, &self.mapping.local)?
+        };
         let valid = match &self.change {
             Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => false,
             Change::Create => target.is_none(),
@@ -882,7 +886,7 @@ impl Profile {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         let alone = download == Download::Rescan;
-        let poll = self.poll_file(&source.catalog, pair, Some(remote), alone)?;
+        let poll = self.poll_file(&source.catalog, pair, Some(remote), (alone, !alone))?;
         let content = source.catalog.version(remote).ok_or_else(stale)?;
         let mapping = poll.plan.proposed.get(remote).cloned().ok_or_else(stale)?;
         let saved = &poll.baseline;
@@ -1245,7 +1249,9 @@ impl Profile {
         if !self.admit(&mut op, goal, now, &mut observe)? {
             return Ok(op);
         }
+        let mut replaced = None;
         if goal == Goal::Commit {
+            replaced = self.running.take_replaced(&op.id);
             self.check_download_overlap(&op)?;
         }
         if matches!(op.outcome, Outcome::Intent | Outcome::Allocated(_)) {
@@ -1319,7 +1325,14 @@ impl Profile {
                                 let (_, poll) = inspect(&mut op, &mut observe)?;
                                 op.staged(&self.seen, &scratch, &poll)?;
                                 op.original(&self.seen, &poll)?;
-                                if receipt(&poll.dir, &target)? != Some(old) {
+                                let current = match replaced {
+                                    Some(reading) if reading.describes(&poll.dir, &target)? => {
+                                        Some(reading.receipt())
+                                    }
+                                    Some(_) => return Err(stale()),
+                                    None => receipt(&poll.dir, &target)?,
+                                };
+                                if current != Some(old) {
                                     return Err(stale());
                                 }
                                 move_exclusive(&poll.dir, &target, &scratch, &op.backup())?;
@@ -1427,11 +1440,12 @@ impl Profile {
         {
             return Err(stale());
         }
+        let recovering = matches!(op.outcome, Outcome::Ambiguous(_));
         let poll = self.poll_file(
             &source.catalog,
             &op.directory.pair,
             Some(op.mapping.id),
-            op.automatic(),
+            (op.automatic(), recovering || !op.automatic()),
         )?;
         op.check(&poll)?;
         self.check_scratch(op)?;

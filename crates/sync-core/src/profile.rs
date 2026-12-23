@@ -434,7 +434,7 @@ impl Profile {
 
     /// Compare a whole folder pair, and read the files that need it in the background.
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
-        let mut poll = self.poll_file(catalog, name, None, false)?;
+        let mut poll = self.poll_file(catalog, name, None, (false, true))?;
         self.journal
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
@@ -460,7 +460,7 @@ impl Profile {
         catalog: &Catalog,
         name: &str,
         file: Option<u64>,
-        alone: bool,
+        (alone, read): (bool, bool),
     ) -> io::Result<folders::Poll> {
         self.plan_root(catalog.account(), name)?;
         let (settings, statuses) = self.folder_status(catalog)?;
@@ -480,7 +480,9 @@ impl Profile {
                 revision: self.revision,
                 file,
                 alone,
+                read,
                 seen: &self.seen,
+                saved: &|scope, inode| self.reads.saved(scope, inode),
             },
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| {
