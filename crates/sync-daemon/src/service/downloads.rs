@@ -401,13 +401,13 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<()> {
+        let warning = self.warning(profile);
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
         let mut pending = owner.glance(profile)?;
-        pending
-            .warning
-            .get_or_insert_with(|| "Looking for changes on put.io.".into());
+        let looking = || Some("Looking for changes on put.io.".into());
+        pending.warning = pending.warning.or(warning).or_else(looking);
         let start = Instant::now();
         let listing = owner.listing(profile, pair.settings.remote);
         match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {

@@ -430,8 +430,19 @@ fn files_that_never_fit_cost_little_and_hold_back_nothing() -> io::Result<()> {
     })?;
     let daemon = case.pair()?;
     case.wait("the small file waits", |found| Ok(found.len() == 1))?;
-    let warning = daemon.call(Command::Snapshot)?.warning;
-    assert!(warning.is_some_and(|text| text.contains("Free space")));
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(300),
+        ..Link::default()
+    });
+    for _ in 0..30 {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        let shown = warning
+            .as_ref()
+            .is_some_and(|text| text.contains("Free space"));
+        assert!(shown, "{warning:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    case.lab.cloud.set_link(Link::default());
     let before = processor_time(daemon.id())?;
     thread::sleep(Duration::from_secs(5));
     let used = processor_time(daemon.id())? - before;
