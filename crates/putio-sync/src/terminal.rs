@@ -56,18 +56,33 @@ fn render_pair(text: &mut String, pair: &Pair) {
     }
 }
 
-/// The part of a snapshot that a displayed preview or plan depends on.
-fn baseline(mut snapshot: Snapshot) -> Snapshot {
-    if let Some(folders) = snapshot.folders.as_mut() {
-        folders.preview = None;
-        folders.plan = None;
-        folders.choices.clear();
-        folders.next = None;
-        for pair in &mut folders.pairs {
-            pair.downloads = None;
+/// The current state with the preview, plan and choices of an earlier reply. `None` once anything
+/// changed except progress. The service checks a preview again before it applies it.
+fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
+    let settled = |snapshot: &Snapshot| {
+        let mut snapshot = snapshot.clone();
+        snapshot.cursor = 0;
+        if let Some(folders) = snapshot.folders.as_mut() {
+            folders.preview = None;
+            folders.plan = None;
+            folders.choices.clear();
+            folders.next = None;
+            for pair in &mut folders.pairs {
+                pair.downloads = None;
+            }
         }
+        snapshot
+    };
+    if settled(shown) != settled(&current) {
+        return None;
     }
-    snapshot
+    let old = shown.folders.clone()?;
+    let folders = current.folders.as_mut()?;
+    folders.preview = old.preview;
+    folders.plan = old.plan;
+    folders.choices = old.choices;
+    folders.next = old.next;
+    Some(current)
 }
 
 fn render(snapshot: Snapshot) -> String {
@@ -220,14 +235,13 @@ fn watch(profile: &Path) -> io::Result<()> {
     });
     let mut previous = String::new();
     let mut message = String::new();
-    let mut proposal: Option<(Snapshot, String)> = None;
+    let mut proposal: Option<Snapshot> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
-                if let Some((shown, preview)) = &proposal
-                    && *shown == baseline(snapshot.clone())
-                {
-                    preview.clone()
+                let shown = proposal.as_ref();
+                if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
+                    render(shown)
                 } else {
                     proposal = None;
                     format!("{}{message}", render(snapshot))
@@ -251,10 +265,7 @@ fn watch(profile: &Path) -> io::Result<()> {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
                         Ok(snapshot) => {
-                            if snapshot.folders.is_some() {
-                                let text = render(snapshot.clone());
-                                proposal = Some((baseline(snapshot), text));
-                            }
+                            proposal = snapshot.folders.is_some().then_some(snapshot);
                         }
                         Err(err) => message = format!("\n{err}"),
                     }
@@ -452,9 +463,9 @@ fn a_folder_pair_shows_only_the_downloads_it_has() {
 }
 
 #[test]
-fn a_displayed_preview_stays_while_files_download() {
-    let snapshot = |received| Snapshot {
-        cursor: 0,
+fn a_displayed_preview_stays_and_shows_current_progress() {
+    let snapshot = |cursor, received| Snapshot {
+        cursor,
         stopped: false,
         operation: None,
         account: Some(7),
@@ -480,7 +491,7 @@ fn a_displayed_preview_stays_while_files_download() {
                 downloads: Some(Downloads {
                     running: 1,
                     received,
-                    total: 10,
+                    total: 10_485_760,
                     ..Downloads::default()
                 }),
             }],
@@ -488,5 +499,44 @@ fn a_displayed_preview_stays_while_files_download() {
             plan: None,
         }),
     };
-    assert_eq!(baseline(snapshot(1)), baseline(snapshot(2)));
+    let mut shown = snapshot(1, 0);
+    let folders = shown.folders.as_mut().expect("folders");
+    folders.choices = vec![(5, "Extras".into())];
+    folders.next = Some((0, 5));
+    folders.preview = Some(sync_client::Preview {
+        token: "preview-token".into(),
+        exclude: Vec::new(),
+        pairs: Vec::new(),
+        removed: Vec::new(),
+        total: 0,
+        observations: Vec::new(),
+        next: None,
+    });
+    folders.plan = Some(sync_client::Plan {
+        name: "films".into(),
+        token: "plan-token".into(),
+        total: 0,
+        items: Vec::new(),
+        next: Some(3),
+    });
+    let text = render(kept(&shown, snapshot(2, 5_242_880)).expect("still shown"));
+    for part in [
+        "(5.0 of 10.0 MiB)",
+        "folders apply preview-token",
+        "folders more plan-token 3",
+        "Extras",
+        "folders list 7 0 5",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let changes: [fn(&mut Snapshot); 3] = [
+        |snapshot| snapshot.revision = 2,
+        |snapshot| snapshot.stopped = true,
+        |snapshot| snapshot.folders = None,
+    ];
+    for change in changes {
+        let mut current = snapshot(2, 0);
+        change(&mut current);
+        assert_eq!(kept(&shown, current), None);
+    }
 }

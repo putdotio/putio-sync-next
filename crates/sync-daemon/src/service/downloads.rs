@@ -179,6 +179,17 @@ impl Pair {
         self.trouble("download", error);
     }
 
+    /// A new download got its request. It keeps the wait after earlier failures.
+    fn requested(&mut self, file: &Next, request: &Next) {
+        self.aside.remove(file);
+        self.aside.remove(request);
+        if file != request
+            && let Some(later) = self.later.remove(file)
+        {
+            self.later.entry(request.clone()).or_insert(later);
+        }
+    }
+
     fn has_space(&mut self) {
         self.full = None;
         self.space = Backoff::default();
@@ -522,7 +533,9 @@ impl Downloads {
         };
         let missing = profile.missing_bytes(source, &next).unwrap_or(0);
         let mut key = next.clone();
-        match begin(profile, account, &name, &mut key, source) {
+        let begun = begin(profile, account, &name, &mut key, source);
+        pair.requested(&next, &key);
+        match begun {
             Ok(Some(fetch)) => {
                 if pair.full.is_some_and(|full| missing >= full) {
                     pair.has_space();
@@ -577,7 +590,6 @@ impl Downloads {
                 );
             }
             Ok(None) => {
-                pair.later.remove(&next);
                 pair.later.remove(&key);
             }
             Err(error) => {
@@ -775,4 +787,29 @@ fn downloads_that_fail_together_wait_once() {
     offline.fail(SHORT);
     let wait = remaining(offline.until.expect("a wait"));
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
+}
+
+#[test]
+fn a_new_request_keeps_the_wait_after_earlier_failures() {
+    let mut pair = Pair::new(folders::Pair {
+        local: "/films".into(),
+        remote: 1,
+        mode: folders::Mode::Download,
+        download_limit_kib: None,
+        exclude: Vec::new(),
+    });
+    let (file, request) = (Next::Download(5), Next::Resume("request".into()));
+    let failed = Backoff {
+        failures: 3,
+        until: None,
+    };
+    pair.later.insert(file.clone(), failed);
+    pair.aside.insert(file.clone());
+    pair.requested(&file, &request);
+    assert!(pair.aside.is_empty());
+    assert_eq!(pair.later.keys().collect::<Vec<_>>(), [&request]);
+    let later = pair.later.get_mut(&request).expect("a wait");
+    later.fail(LONGEST);
+    let wait = remaining(later.until.expect("a wait"));
+    assert!(wait > Duration::from_secs(7) && wait <= Duration::from_secs(8));
 }

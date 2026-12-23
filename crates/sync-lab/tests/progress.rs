@@ -1,15 +1,18 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Downloads, Snapshot};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const HOUR: Duration = Duration::from_secs(3600);
+/// What one held transfer sends.
+const BLOCK: u64 = 16 * 1024;
 
 struct Case {
     lab: Lab,
@@ -79,20 +82,17 @@ fn a_slow_download_shows_files_and_bytes_until_it_ends() -> io::Result<()> {
             library.file(remote, format!("{index}.mkv"), SIZE);
         }
     })?;
-    case.lab.cloud.set_link(Link {
-        delay: Duration::ZERO,
-        pace: Duration::from_millis(20),
-    });
+    case.lab.cloud.hold();
     let daemon = case.pair()?;
-    let first = wait(&daemon, "two files", |found| counts(found) == (2, 4, 0))?;
-    let first = first.expect("downloads");
-    assert_eq!(first.total, 2 * SIZE);
-    let more = wait(&daemon, "more bytes", |found| {
-        found.is_some_and(|found| found.received > first.received + 200_000)
-    })?;
-    let more = more.expect("downloads");
-    assert_eq!((more.running, more.waiting, more.total), (2, 4, 2 * SIZE));
-    assert!(more.received <= more.total);
+    let held = Downloads {
+        running: 2,
+        waiting: 4,
+        held: 0,
+        received: 2 * BLOCK,
+        total: 2 * SIZE,
+    };
+    wait(&daemon, "two files", |found| found == Some(held))?;
+    case.lab.cloud.release();
 
     let mut left = 6;
     while let Some(found) = shown(daemon.call(Command::Snapshot)?) {
@@ -109,25 +109,56 @@ fn a_slow_download_shows_files_and_bytes_until_it_ends() -> io::Result<()> {
 
 #[test]
 fn a_resumed_file_counts_the_saved_bytes() -> io::Result<()> {
-    const SIZE: u64 = 3_200_000;
     let case = Case::new(1, |library, remote| {
-        library.file(remote, "film.mkv", SIZE);
+        library.file(remote, "film.mkv", 1_600_000);
     })?;
-    case.lab.cloud.set_link(Link {
-        delay: Duration::ZERO,
-        pace: Duration::from_millis(20),
-    });
+    case.lab.cloud.hold();
     let daemon = case.pair()?;
-    let half = |found: Option<Downloads>| found.is_some_and(|found| found.received > SIZE / 2);
-    wait(&daemon, "half of the file", half)?;
+    let blocks = |count| {
+        move |found: Option<Downloads>| found.is_some_and(|found| found.received == count * BLOCK)
+    };
+    wait(&daemon, "no first block", blocks(1))?;
     let stopped = daemon.call(Command::Stop)?;
     assert_eq!(shown(stopped), None);
     daemon.call(Command::Start)?;
-    let running = |found: Option<Downloads>| counts(found).0 == 1;
-    let again = wait(&daemon, "no resume", running)?;
-    assert!(half(again), "{again:?}");
+    wait(&daemon, "no second block", blocks(2))?;
+    case.lab.cloud.release();
     wait(&daemon, "not idle", |found| found.is_none())?;
     assert_eq!(case.arrived()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_file_counts_once_after_its_folder_was_read_only() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        let extras = library.folder(remote, "Extras");
+        let deep = library.folder(extras, "Deep");
+        library.file(deep, "a.mkv", 100_000);
+    })?;
+    let extras = case.local.join("Extras");
+    fs::create_dir(&extras)?;
+    fs::set_permissions(&extras, Permissions::from_mode(0o555))?;
+    case.lab.cloud.hold();
+    let daemon = case.pair()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        let warning = snapshot.warning.clone().unwrap_or_default();
+        if warning.contains("Cannot download a file") {
+            assert_eq!(counts(shown(snapshot)), (0, 1, 0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failure: {warning}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::set_permissions(&extras, Permissions::from_mode(0o755))?;
+    let running = wait(&daemon, "no start", |found| counts(found).0 == 1)?;
+    assert_eq!(counts(running), (1, 0, 0));
+    case.lab.cloud.release();
+    let ended = wait(&daemon, "still running", |found| counts(found).0 == 0)?;
+    assert_eq!(ended, None);
+    assert!(extras.join("Deep/a.mkv").try_exists()?);
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
 }
 
