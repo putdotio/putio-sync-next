@@ -569,7 +569,7 @@ impl Run<'_, '_> {
             &["--token-stdin"],
         )?
         .enter(self.token)
-        .and_then(|daemon| daemon.ready_unless(|| self.remote.check().is_err()))
+        .and_then(|daemon| daemon.ready_unless(crate::POLL, || self.remote.check().is_err()))
         .map_err(|error| self.private("start", &error))
     }
 
