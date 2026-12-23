@@ -35,7 +35,11 @@ struct Backoff {
 }
 
 impl Backoff {
+    /// Failures during a wait belong to the same problem.
     fn fail(&mut self, longest: Duration) {
+        if self.waits() {
+            return;
+        }
         let wait = Duration::from_secs(1 << self.failures.min(16)).min(longest);
         self.failures += 1;
         self.until = Some(Instant::now() + wait);
@@ -490,4 +494,18 @@ fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) 
         profile.advance(account, request, goal, SystemTime::now(), read, |_| Ok(()))?;
     }
     Ok(())
+}
+
+#[test]
+fn downloads_that_fail_together_wait_once() {
+    let mut offline = Backoff::default();
+    for _ in 0..4 {
+        offline.fail(OFFLINE);
+    }
+    let wait = remaining(offline.until.expect("a wait"));
+    assert!(wait <= Duration::from_secs(1));
+    offline.until = Some(Instant::now());
+    offline.fail(OFFLINE);
+    let wait = remaining(offline.until.expect("a wait"));
+    assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
 }
