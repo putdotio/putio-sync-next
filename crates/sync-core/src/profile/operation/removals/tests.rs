@@ -290,6 +290,7 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
     assert!(!pair.local.join("Shows").try_exists()?);
 
     std::fs::create_dir_all(&folder)?;
+    assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
     let request = pair.request(3)?;
     let fetched = pair.fetch(&request, b"two")?;
     assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
