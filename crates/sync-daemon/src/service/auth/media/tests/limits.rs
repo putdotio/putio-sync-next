@@ -263,3 +263,54 @@ fn parallel_refusals_pause_once() -> io::Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn a_pause_that_starts_while_a_request_leaves_is_not_doubled_by_its_reply() -> io::Result<()> {
+    let root = profile_root()?;
+    let deadlines = Profile::open(root.path())?.deadlines();
+    let at = |millis: u64| now() + Duration::from_millis(millis);
+    deadlines.record_api(at(0))?;
+    deadlines.record_media(at(0))?;
+    let other = deadlines.media_ticket();
+    let refused = || (Some(0), reply(429, "Content-Length: 0", ""));
+    serve_at(
+        deadlines.clone(),
+        ORIGIN,
+        [refused(), refused()],
+        |runtime, media, account| {
+            let calls = std::cell::Cell::new(0);
+            let mut media = Media::new(media.client.clone(), deadlines.clone(), || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 => at(0),
+                    2 => {
+                        assert_eq!(deadlines.refuse_media(other, at(0)).unwrap(), at(1_000));
+                        at(0)
+                    }
+                    3 => at(1_500),
+                    _ => at(3_000),
+                }
+            });
+            for pause in [2_500, 5_000] {
+                let error = runtime
+                    .block_on(media.stream(account, FILE, 0, 3, &mut Vec::new()))
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                assert_eq!(deadlines.media().unwrap(), Some(at(pause)));
+            }
+        },
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refusal_during_a_server_wait_leaves_the_next_pause_short() -> io::Result<()> {
+    let root = profile_root()?;
+    let deadlines = Profile::open(root.path())?.deadlines();
+    let at = |seconds: u64| now() + Duration::from_secs(seconds);
+    let ticket = deadlines.media_ticket();
+    deadlines.record_media(at(600))?;
+    assert_eq!(deadlines.refuse_media(ticket, at(1))?, at(600));
+    assert_eq!(deadlines.refuse_media(ticket, at(601))?, at(602));
+    Ok(())
+}

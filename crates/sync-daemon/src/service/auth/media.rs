@@ -236,6 +236,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         authorization: Option<&str>,
         range: Option<&str>,
     ) -> io::Result<(Response, reqwest::Response)> {
+        let ticket = self.deadlines.media_ticket();
         self.ready()?;
         check_destination(&url, authorization.is_some())?;
         let mut request = self.client.get(url).header(ACCEPT_ENCODING, "identity");
@@ -245,7 +246,6 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
-        let ticket = self.deadlines.media_ticket();
         let reply = request.send().await.map_err(request_failure)?;
         let mut invalid_header = false;
         let head = Response {

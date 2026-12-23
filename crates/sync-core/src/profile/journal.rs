@@ -936,19 +936,19 @@ impl Deadlines {
         Self::record(&*self.0.lock()?, "media", deadline)
     }
 
-    /// Take this before sending a download request.
+    /// Take this before checking whether a download request may be sent.
     pub fn media_ticket(&self) -> MediaTicket {
         MediaTicket(self.refusals().pauses)
     }
 
     /// Pause the downloads of the whole account after a refusal without a wait time, and return
-    /// when to ask again. The pause doubles up to one minute. A request sent before the latest
-    /// pause does not double it.
+    /// when to ask again. The pause doubles up to one minute. An active pause stays as it is, and
+    /// a request sent before the latest pause does not double the next one.
     pub fn refuse_media(&self, ticket: MediaTicket, now: SystemTime) -> io::Result<SystemTime> {
         let db = self.0.lock()?;
         let mut refusals = self.refusals();
         let late = ticket.0 != refusals.pauses;
-        if late && let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
+        if let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
             return Ok(at);
         }
         let doubled = if late { 0 } else { refusals.in_a_row.min(6) };
