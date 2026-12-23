@@ -119,6 +119,7 @@ struct State {
     media_down: bool,
     media_limit: Option<u64>,
     stuck: Option<String>,
+    damaged: Option<String>,
     hiding: bool,
     page: usize,
 }
@@ -183,6 +184,7 @@ impl Cloud {
             media_down: false,
             media_limit: None,
             stuck: None,
+            damaged: None,
             hiding: false,
             page: 1000,
         }));
@@ -261,6 +263,11 @@ impl Cloud {
     /// Send only the first block of files with this name.
     pub fn hold_file(&self, name: &str) {
         lock(&self.state).stuck = Some(name.into());
+    }
+
+    /// Flip one bit in every reply with the bytes of files with this name.
+    pub fn damage_file(&self, name: Option<&str>) {
+        lock(&self.state).damaged = name.map(Into::into);
     }
 
     /// The number of requests being answered now.
@@ -596,7 +603,13 @@ async fn answer(
     }
     let (mut sender, channel) = Channel::new(1);
     let media = call.host == MEDIA;
-    let stuck = media && lock(&state).is_stuck(&call);
+    let (stuck, damaged) = {
+        let state = lock(&state);
+        let named =
+            |name: &Option<String>| media && name.is_some() && state.asked_name(&call) == *name;
+        (named(&state.stuck), named(&state.damaged))
+    };
+    let corrupt = damaged || fault == Some(Fault::Corrupt);
     tokio::spawn(async move {
         let _open = open;
         let cut = fault == Some(Fault::CutReply);
@@ -613,7 +626,7 @@ async fn answer(
                 wait(link.pace).await;
             }
             let mut block = reply.body.read(at, (next - at) as usize);
-            if fault == Some(Fault::Corrupt) && (at..next).contains(&(length / 2)) {
+            if corrupt && (at..next).contains(&(length / 2)) {
                 block[(length / 2 - at) as usize] ^= 1;
             }
             if sender.send_data(block.into()).await.is_err() {
@@ -716,7 +729,7 @@ fn describe(id: u64, node: &Node) -> Value {
         "name": node.name,
         "file_type": if node.file.is_some() { "VIDEO" } else { "FOLDER" },
         "size": node.file.as_ref().map_or(0, |(content, _)| content.size()),
-        "crc32": node.file.as_ref().map(|(_, crc)| format!("{crc:08x}")),
+        "crc32": node.file.as_ref().filter(|_| !node.unlisted).map(|(_, crc)| format!("{crc:08x}")),
         "updated_at": timestamp(node.updated),
     })
 }
@@ -918,10 +931,9 @@ impl State {
         reply
     }
 
-    fn is_stuck(&self, call: &Call) -> bool {
-        let id = call.path.strip_prefix("/download/");
-        let node = id.and_then(|id| self.library.node(id.parse().ok()?));
-        node.is_some_and(|node| self.stuck.as_ref() == Some(&node.name))
+    fn asked_name(&self, call: &Call) -> Option<String> {
+        let id = call.path.strip_prefix("/download/")?;
+        Some(self.library.node(id.parse().ok()?)?.name.clone())
     }
 
     fn media(&self, call: &Call) -> Option<Reply> {

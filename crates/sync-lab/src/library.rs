@@ -72,6 +72,8 @@ pub(crate) struct Node {
     pub name: String,
     pub updated: u64,
     pub file: Option<(Content, u32)>,
+    /// The checksum is not listed yet.
+    pub unlisted: bool,
 }
 
 /// One file or folder. Names may repeat inside a folder.
@@ -111,6 +113,7 @@ impl Library {
                 name,
                 updated: self.clock,
                 file,
+                unlisted: false,
             },
         );
         id
@@ -128,6 +131,13 @@ impl Library {
         };
         let crc32 = content.crc32();
         self.insert(parent, name.into(), Some((content, crc32)))
+    }
+
+    /// Leave out the checksum of a file, as put.io does until it has read a new file.
+    pub fn hide_checksum(&mut self, id: u64, hidden: bool) -> io::Result<()> {
+        let node = self.nodes.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        node.unlisted = hidden;
+        Ok(())
     }
 
     /// List a file of any size, for a daemon that must not ask for its bytes.

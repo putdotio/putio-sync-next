@@ -656,7 +656,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
             .split_once("Read-only plan for films. No files changed.\n")
             .unwrap()
             .1,
-        "Changes proposed: 3.\nDownload | \"HIDDEN-3.tmp\" | remote 3\nConflict: keep both copies | \"Northbound (2019).mkv\" | remote 2\nDownload | \"link-4\" | remote 4\n"
+        "Changes proposed: 3.\nWaiting for a checksum from put.io | \"HIDDEN-3.tmp\" | remote 3\nConflict: keep both copies | \"Northbound (2019).mkv\" | remote 2\nWaiting for a checksum from put.io | \"link-4\" | remote 4\n"
     );
     plan("7", false)?;
     fs::write(local.join("new"), "new")?;

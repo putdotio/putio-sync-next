@@ -111,7 +111,7 @@ fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> 
     let expected = [PlanItem {
         path: "Extras/cache-8".into(),
         remote: Some(8),
-        action: Action::Download,
+        action: Action::Unlisted,
     }];
     assert_eq!(profile.plan(&remote, "films")?, expected);
     assert_eq!(profile.plan(&remote, "films")?, expected);

@@ -461,6 +461,14 @@ impl Settings {
                 if excluded(&filters, &path, folder) {
                     continue;
                 }
+                if change.action == Action::Download
+                    && !folder
+                    && change
+                        .remote
+                        .is_some_and(|id| catalog.version(id).is_none())
+                {
+                    change.action = Action::Unlisted;
+                }
                 if folder
                     && only.is_none()
                     && matches!(
@@ -596,7 +604,7 @@ mod tests {
                 PlanItem {
                     path: "extras".into(),
                     remote: Some(3),
-                    action: Action::Download
+                    action: Action::Unlisted
                 },
                 PlanItem {
                     path: "film".into(),

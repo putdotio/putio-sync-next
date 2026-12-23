@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::Command;
+use sync_client::{Action, Command};
 use sync_lab::{ACCOUNT, Cloud, Daemon, Fault, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -527,6 +527,72 @@ fn a_folder_pair_can_have_its_own_lower_limit() -> io::Result<()> {
     case.synced()?;
     assert!(start.elapsed() > Duration::from_secs(5));
     Ok(())
+}
+
+#[test]
+fn a_file_that_fails_three_times_waits_for_retry() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "bad.mkv", 100_000);
+        library.file(remote, "good.mkv", 100_000);
+    })?;
+    case.lab.cloud.damage_file(Some("bad.mkv"));
+    let daemon = case.pair()?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let held = |daemon: &Daemon| -> io::Result<bool> {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        Ok(warning.is_some_and(|text| {
+            text.contains("bad.mkv waits after three failed attempts")
+                && text.contains("folders retry")
+        }))
+    };
+    while !held(&daemon)? {
+        assert!(Instant::now() < deadline, "never held");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(files(&case.local)?.len(), 1);
+    case.lab.cloud.damage_file(None);
+    drop(daemon);
+    case.lab.cloud.take_requests();
+    let daemon = case.start()?;
+    thread::sleep(Duration::from_secs(3));
+    assert!(held(&daemon)?);
+    assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    let other = daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "other".into(),
+    });
+    assert!(other.is_err());
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    case.synced()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
+#[test]
+fn a_file_without_a_checksum_waits_and_says_why() -> io::Result<()> {
+    let mut new = 0;
+    let case = Case::new(2, EVERY, |library, remote| {
+        new = library.file(remote, "new.mkv", 1_000);
+        library.file(remote, "old.mkv", 1_000);
+    })?;
+    let hide = |hidden| {
+        case.lab
+            .cloud
+            .library(|library| library.hide_checksum(new, hidden))
+    };
+    hide(true)?;
+    let daemon = case.pair()?;
+    case.wait("the other file waits", |found| Ok(found.len() == 1))?;
+    let plan = daemon.plan("films")?;
+    let items: Vec<_> = plan.iter().map(|item| (item.remote, item.action)).collect();
+    assert_eq!(items, [(Some(new), Action::Unlisted)]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(files(&case.local)?.len(), 1);
+    hide(false)?;
+    case.synced()
 }
 
 #[test]

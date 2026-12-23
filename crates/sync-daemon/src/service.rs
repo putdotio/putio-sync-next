@@ -225,11 +225,18 @@ fn serve(
                     snapshot
                 })
                 .map_err(|error| error.to_string());
+            let again = match &command {
+                Command::Retry { name, .. } => Some(name.clone()),
+                _ => None,
+            };
             let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
                 .block_on(attend(&inbox, Some(response), &pending, work))
                 .map_err(str::to_owned)
                 .and_then(|result| result.map_err(|error| error.to_string()));
+            if let (Ok(_), Some(name)) = (&result, &again) {
+                fetches.retry(name);
+            }
             let result = result.map(|mut snapshot| {
                 if !snapshot.stopped {
                     snapshot.warning = snapshot.warning.or_else(|| fetches.warning(&profile));
@@ -765,6 +772,10 @@ fn handle(
             let catalog = require()?;
             folders::check_account(catalog, account)?;
             profile.pause(catalog, revision, &name, paused)?;
+            None
+        }
+        Command::Retry { account, name } => {
+            profile.retry_downloads(account, &name)?;
             None
         }
         Command::SetLimit { revision, kib } => {

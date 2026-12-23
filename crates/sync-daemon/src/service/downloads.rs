@@ -123,7 +123,13 @@ impl Pair {
         };
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
-        if let Some(retry) = saved.and_then(|op| op.retry) {
+        if let Some((name, retry)) = saved.and_then(|op| Some((op.mapping.local, op.retry?))) {
+            if retry.automatic_after().is_none() {
+                let cause = retry.cause();
+                self.trouble = Some(format!(
+                    "{name} waits after three failed attempts. {cause} Run folders retry."
+                ));
+            }
             let wait = match retry.automatic_after() {
                 Some(at) => at.duration_since(SystemTime::now()).unwrap_or_default(),
                 None => WEEK,
@@ -236,6 +242,17 @@ impl Downloads {
             Some(format!("{name}: {trouble}"))
         });
         found.next()
+    }
+
+    /// Look at put.io again, and try every file of this folder pair.
+    pub(super) fn retry(&mut self, name: &str) {
+        if let Some(pair) = self.pairs.get_mut(name) {
+            pair.later.clear();
+            pair.has_space();
+            pair.surveys = Backoff::default();
+            pair.checks = Backoff::default();
+            pair.check = Instant::now();
+        }
     }
 
     /// Ready once a worker ended.

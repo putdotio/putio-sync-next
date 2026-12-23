@@ -438,9 +438,6 @@ impl Owner {
                 active()?;
                 command
             }
-            Command::Snapshot | Command::SetLimit { .. } | Command::Stop | Command::Start => {
-                command
-            }
             Command::PrepareLocal { .. }
             | Command::Operation { .. }
             | Command::RescanLocal { .. } => {
@@ -452,10 +449,16 @@ impl Owner {
             | Command::Plan { account, .. }
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
+            | Command::Retry { account, .. }
                 if *account != active()? =>
             {
                 return Err(super::changed());
             }
+            Command::Snapshot
+            | Command::SetLimit { .. }
+            | Command::Stop
+            | Command::Start
+            | Command::Retry { .. } => command,
             Command::Plan { account, name } => {
                 refresh = Some((
                     *account,
