@@ -140,7 +140,9 @@ fn an_edit_during_a_move_is_read_again() -> io::Result<()> {
     for (edit, known) in [(None, true), (Some(b"new"), false)] {
         std::fs::write(&path, b"old")?;
         let seen = Seen::default();
-        seen.receipt(&dir, "film")?;
+        while seen.reading(&dir, "film")?.is_none() {
+            seen.receipt(&dir, "film")?;
+        }
         if let Some(bytes) = edit {
             std::fs::write(&path, bytes)?;
         }

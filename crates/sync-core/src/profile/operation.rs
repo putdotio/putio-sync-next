@@ -1255,8 +1255,11 @@ impl Profile {
                         Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => {
                             return Err(stale());
                         }
-                        Change::Rename { from, .. } => {
+                        Change::Rename { from, receipt: old } => {
                             op.original(&self.seen, &poll)?;
+                            if receipt(&poll.dir, from)? != Some(*old) {
+                                return Err(stale());
+                            }
                             move_exclusive(&poll.dir, from, &poll.dir, &target)?;
                             self.seen.moved(&poll.dir, &target)?;
                         }

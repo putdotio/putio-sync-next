@@ -1,8 +1,8 @@
 use super::super::stage::{REQUEST, paired, prepared};
 use super::super::{Goal, Outcome, Retry};
 use super::{Boundary, Fetch, Source, Started};
-use crate::folders::{Catalog, Reading};
-use crate::planner::{Action, Verified};
+use crate::folders::{Catalog, Entry, FileId, Reading};
+use crate::planner::{Action, Verified, Version};
 use crate::profile::reads::Digest;
 use crate::profile::{Profile, Rescan};
 use std::io::{self, Write};
@@ -165,6 +165,16 @@ fn a_running_download_is_neither_resumed_nor_scanned_again() -> io::Result<()> {
     Ok(())
 }
 
+fn listed(id: u64, name: &str, bytes: &[u8]) -> Entry {
+    Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: false,
+        version: Some(Version::of(bytes)),
+    }
+}
+
 fn publish(profile: &mut Profile, catalog: &Catalog, bytes: &[u8]) -> io::Result<()> {
     let read = || Source::new(catalog.clone(), Default::default());
     let now = SystemTime::now();
@@ -240,9 +250,24 @@ fn a_staged_file_that_changed_after_the_worker_read_it_is_refused() -> io::Resul
 }
 
 /// A program that maps a file into memory can change its bytes before its times change.
+fn hide_edit(profile: &Profile, file: &std::path::Path, old: &[u8], new: &[u8]) -> io::Result<()> {
+    std::fs::write(file, new)?;
+    let mut hidden = Reading::of(&mut std::fs::File::open(file)?, || false)?.expect("a reading");
+    hidden.content = Verified::of(old);
+    profile.seen.learn(hidden);
+    let scopes = profile.bindings.scopes()?;
+    profile.journal.digests().save(&[Digest {
+        scope: scopes.into_iter().next().expect("a folder"),
+        inode: file.metadata()?.ino(),
+        stamp: hidden.stamp,
+        content: hidden.content,
+    }])
+}
+
+const NEXT: &str = "fedcba9876543210fedcba9876543210";
+
 #[test]
 fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
-    const NEXT: &str = "fedcba9876543210fedcba9876543210";
     let (_dir, base, mut profile, mut catalog) = prepared(b"abc")?;
     publish(&mut profile, &catalog, b"abc")?;
     catalog.verify_bytes(42, b"next")?;
@@ -253,22 +278,7 @@ fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
         profile.advance(7, NEXT, goal, now, next, |_| Ok(()))?;
     }
     let file = base.join("films/fixture.bin");
-    std::fs::write(&file, b"xyz")?;
-    let mut hidden = Reading::of(&mut std::fs::File::open(&file)?, || false)?.expect("a reading");
-    hidden.content = Verified::of(b"abc");
-    profile.seen.learn(hidden);
-    let digest = Digest {
-        scope: profile
-            .bindings
-            .scopes()?
-            .into_iter()
-            .next()
-            .expect("a folder"),
-        inode: file.metadata()?.ino(),
-        stamp: hidden.stamp,
-        content: hidden.content,
-    };
-    profile.journal.digests().save(&[digest])?;
+    hide_edit(&profile, &file, b"abc", b"xyz")?;
     let mut backups = 0;
     let result = profile.advance(7, NEXT, Goal::Commit, now, next, |boundary| {
         backups += usize::from(boundary == Boundary::BeforeBackup);
@@ -277,6 +287,32 @@ fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
     assert!(result.is_err());
     assert_eq!(backups, 1);
     assert_eq!(std::fs::read(&file)?, b"xyz");
+    Ok(())
+}
+
+#[test]
+fn a_renamed_file_is_read_again_before_it_moves() -> io::Result<()> {
+    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, b"abc")?;
+    let renamed = Catalog::new(7, [listed(42, "renamed.bin", b"abc")])?;
+    let renamed = renamed.with_complete_trees(&[FileId::ROOT])?;
+    let next = || Source::new(renamed.clone(), Default::default());
+    let (revision, now) = (profile.current()?.0, SystemTime::now());
+    profile.prepare_local(&next()?, revision, "films", 42, NEXT, |_| Ok(()))?;
+    for goal in [Goal::Stage, Goal::Verify] {
+        profile.advance(7, NEXT, goal, now, next, |_| Ok(()))?;
+    }
+    let file = base.join("films/fixture.bin");
+    hide_edit(&profile, &file, b"abc", b"xyz")?;
+    let mut claims = 0;
+    let result = profile.advance(7, NEXT, Goal::Commit, now, next, |boundary| {
+        claims += usize::from(boundary == Boundary::Ambiguous);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(claims, 1);
+    assert_eq!(std::fs::read(&file)?, b"xyz");
+    assert!(!base.join("films/renamed.bin").try_exists()?);
     Ok(())
 }
 
@@ -291,12 +327,33 @@ fn a_downloaded_file_that_could_not_be_read_is_tried_again() -> io::Result<()> {
     if std::fs::File::open(&file).is_ok() {
         return Ok(());
     }
-    assert_eq!(settled(&profile, &catalog)?, Some(Action::Conflict));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while profile.plan(&catalog, "films")?.first().map(|i| i.action) != Some(Action::Checking) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
+    let action =
+        || -> io::Result<_> { Ok(profile.plan(&catalog, "films")?.first().map(|i| i.action)) };
+    assert_eq!(action()?, Some(Action::Checking));
+    profile.reads.wait_idle();
+    let attempts = profile.reads.attempts();
+    for retries in [0, 1, 2] {
+        assert_eq!(action()?, Some(Action::Conflict));
+        profile.reads.wait_idle();
+        assert_eq!(profile.reads.attempts(), attempts + retries);
+        std::thread::sleep(Duration::from_millis(250));
     }
+
+    let both = Catalog::new(
+        7,
+        [listed(42, "fixture.bin", b"abc"), listed(43, "b", b"two")],
+    )?;
+    let both = both.with_complete_trees(&[FileId::ROOT])?;
+    let source = || Source::new(both.clone(), [(43, b"two".to_vec())].into());
+    let (revision, now) = (profile.current()?.0, SystemTime::now());
+    profile.prepare_local(&source()?, revision, "films", 43, NEXT, |_| Ok(()))?;
+    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
+        std::thread::sleep(Duration::from_millis(250));
+        profile.advance(7, NEXT, goal, now, source, |_| Ok(()))?;
+    }
+
+    access(0o600)?;
+    assert_eq!(settled(&profile, &both)?, None);
     Ok(())
 }
 
@@ -314,16 +371,9 @@ fn a_file_published_right_after_it_was_written_is_not_read_again() -> io::Result
 
 #[test]
 fn an_unread_file_waits_when_put_io_renames_or_removes_it() -> io::Result<()> {
-    use crate::folders::{Entry, FileId};
-    use crate::planner::{Side, Version};
+    use crate::planner::Side;
     let named = |name: Option<&str>| {
-        let entry = name.map(|name| Entry {
-            id: FileId::new(42),
-            parent: FileId::ROOT,
-            name: name.into(),
-            directory: false,
-            version: Some(Version::of(b"abc")),
-        });
+        let entry = name.map(|name| listed(42, name, b"abc"));
         Catalog::new(7, entry)?.with_complete_trees(&[FileId::ROOT])
     };
     let (_dir, base, mut profile, catalog) = prepared(b"abc")?;

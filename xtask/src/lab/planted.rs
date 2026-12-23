@@ -203,8 +203,8 @@ const BUGS: [Bug; 21] = [
         breaks: FILES,
         name: "an edited file keeps its old result",
         file: PLAN,
-        from: "Some((at, content)) if *at == stamp =>",
-        to: "Some((at, content)) if at.size == stamp.size =>",
+        from: "get(&inode).filter(|(at, _)| *at == stamp)",
+        to: "get(&inode).filter(|(at, _)| at.size == stamp.size)",
         catch: Catch::Test("reads", READS),
     },
     Bug {

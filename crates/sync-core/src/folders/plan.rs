@@ -334,17 +334,15 @@ impl Settings {
                     && let Some(&stamp) = stamps.get(&inode)
                     && stamp.size == size
                 {
-                    observed.kind = match history.known.get(&inode) {
-                        Some((at, content)) if *at == stamp => Kind::File(*content),
-                        _ => {
-                            unread.push_back(Unread {
-                                path: prefix.join(&item.name),
-                                inode,
-                                stamp,
-                            });
-                            Kind::Unread
-                        }
-                    };
+                    let known = history.known.get(&inode).filter(|(at, _)| *at == stamp);
+                    observed.kind = known.map_or(Kind::Unread, |(_, content)| Kind::File(*content));
+                    if !matches!(observed.kind, Kind::File(Some(_))) {
+                        unread.push_back(Unread {
+                            path: prefix.join(&item.name),
+                            inode,
+                            stamp,
+                        });
+                    }
                     continue;
                 }
                 if let Some(entry) = saved.names.reverse(&item.name)
@@ -354,10 +352,15 @@ impl Settings {
                 {
                     let stamp = stamps.get(&old.identity).copied();
                     let known = history.known.get(&old.identity);
-                    if let Some(&(_, content)) = known.filter(|(at, _)| Some(*at) == stamp) {
+                    let known = known.filter(|(at, _)| Some(*at) == stamp);
+                    if let Some(&(_, content)) = known {
                         item.kind = Kind::File(content);
                         observed.kind = item.kind;
-                    } else if pair.mode == Mode::Download && file.is_none() {
+                    }
+                    if matches!(known, Some((_, Some(_)))) {
+                        continue;
+                    }
+                    if pair.mode == Mode::Download && file.is_none() {
                         let listed = catalog.version(entry.id).map(|version| version.size);
                         let may_match =
                             |size| size == old.content.version.size || Some(size) == listed;
@@ -367,14 +370,20 @@ impl Settings {
                                 inode: old.identity,
                                 stamp,
                             });
-                            observed.kind = Kind::Unread;
+                            if known.is_none() {
+                                observed.kind = Kind::Unread;
+                            }
                         }
-                    } else if let Some(file) =
-                        seen.receipt(handle.as_ref().ok_or_else(incomplete)?, &item.name)?
-                        && file.identity == old.identity
-                    {
-                        item.kind = Kind::File(Some(file.content));
-                        observed.kind = item.kind;
+                    } else if known.is_none() {
+                        let dir = handle.as_ref().ok_or_else(incomplete)?;
+                        let found = match seen.receipt(dir, &item.name) {
+                            Err(_) if pair.mode == Mode::Download && file != Some(entry.id) => None,
+                            found => found?,
+                        };
+                        if let Some(found) = found.filter(|found| found.identity == old.identity) {
+                            item.kind = Kind::File(Some(found.content));
+                            observed.kind = item.kind;
+                        }
                     }
                 }
             }
