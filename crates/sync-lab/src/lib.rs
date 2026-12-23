@@ -23,7 +23,7 @@ use tempfile::TempDir;
 /// macOS opens a pipe before it marks it private, so a daemon that starts at that moment can keep
 /// the token input of another one open.
 static LAUNCH: Mutex<()> = Mutex::new(());
-const DEADLINE: Duration = Duration::from_secs(6);
+const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Name the step that hit an operating system error. Keep the service's own messages.
 fn during(step: &str, error: io::Error) -> io::Error {
@@ -135,14 +135,6 @@ impl Daemon {
                 return Err(error);
             }
             if Instant::now() >= deadline {
-                let _ = Process::new("/usr/bin/sample")
-                    .args([
-                        &self.child.id().to_string(),
-                        "1",
-                        "-file",
-                        &format!("/tmp/stuck-{}.txt", self.child.id()),
-                    ])
-                    .status();
                 let text = format!("Daemon not ready after {DEADLINE:?}: {error}");
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }

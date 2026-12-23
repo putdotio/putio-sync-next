@@ -6,6 +6,8 @@ use tokio::time::{Instant, sleep};
 
 /// A changed limit applies to a waiting download after at most this long.
 const NAP: Duration = Duration::from_millis(250);
+/// Timers are no finer than this.
+const TICK: Duration = Duration::from_millis(1);
 /// Bytes that may pass at once, as time at full speed. It hides coarse timers.
 const BURST: Duration = Duration::from_millis(100);
 
@@ -44,7 +46,7 @@ impl Pace {
     /// Wait until these bytes fit the limit.
     pub(super) async fn spend(&self, bytes: usize) {
         while let Some(wait) = self.take(bytes) {
-            sleep(wait.min(NAP)).await;
+            sleep(wait.clamp(TICK, NAP)).await;
         }
     }
 

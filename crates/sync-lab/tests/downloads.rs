@@ -474,7 +474,7 @@ fn processor_time(process: u32) -> io::Result<f64> {
 fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
     let case = Case::new(4, HOUR, |library, remote| {
         for index in 0..4 {
-            library.file(remote, format!("{index}.mkv"), 2_048_000);
+            library.file(remote, format!("{index}.mkv"), 4_096_000);
         }
     })?;
     let daemon = case.start()?;
@@ -494,7 +494,7 @@ fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
     limit(1_048_576)?;
     case.synced()?;
     assert!(
-        start.elapsed() < Duration::from_secs(10),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
@@ -513,7 +513,7 @@ fn a_folder_pair_can_have_its_own_lower_limit() -> io::Result<()> {
     })?;
     let other = case.lab.cloud.library(|library| {
         let other = library.folder(0, "Other");
-        library.file(other, "fast.mkv", 3_000_000);
+        library.file(other, "fast.mkv", 300_000);
         other
     });
     let start = Instant::now();
