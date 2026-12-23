@@ -530,7 +530,7 @@ impl Run {
         let paths: Vec<_> = now.iter().map(|index| &self.entries[*index].path).collect();
         let text = format!(", away {paths:?}");
         self.note(&text);
-        let waited = !matches!(moment, Moment::Any(_));
+        let waited = !matches!(moment, Moment::Any(_) | Moment::Back);
         let new = now.iter().any(|index| waited || !away.contains(index));
         self.tally.kills += 1;
         self.tally.between += usize::from(new);
