@@ -177,10 +177,7 @@ impl NameMap {
                 continue;
             }
             let local = match previous {
-                Some(old)
-                    if old.remote == remote
-                        || key(&sanitize(&old.remote)) == key(&sanitize(remote)) =>
-                {
+                Some(old) if keeps_name(&old.remote, remote) => {
                     (old.local.len() <= limit).then(|| old.local.clone())
                 }
                 _ => allocate(remote, id, limit, previous, &mut taken),
@@ -206,6 +203,17 @@ pub(crate) fn key(name: &str) -> String {
         .flat_map(char::to_uppercase)
         .nfd()
         .collect()
+}
+
+/// Whether a file keeps its local name when its name on put.io changes like this.
+pub(crate) fn keeps_name(old: &str, new: &str) -> bool {
+    old == new || key(&sanitize(old)) == key(&sanitize(new))
+}
+
+/// The local name of a file that no other file stands in the way of.
+pub(crate) fn local_name(remote: &str) -> Option<String> {
+    let name = sanitize(remote);
+    (name.len() <= MAX_BYTES && key(&name) != key(MARKER)).then_some(name)
 }
 
 fn device(name: &str) -> bool {

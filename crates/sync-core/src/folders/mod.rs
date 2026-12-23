@@ -1,6 +1,7 @@
 mod catalog;
 mod config;
 mod local;
+mod moves;
 mod plan;
 mod seen;
 
@@ -15,6 +16,7 @@ pub(crate) use local::{
 #[cfg(test)]
 pub(crate) use local::{READS, REUSED};
 pub use local::{destination_was_missing, root_was_missing};
+pub(crate) use moves::Installed;
 pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};

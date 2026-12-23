@@ -8,7 +8,7 @@ use crate::profile::journal::scope;
 
 type Listed = (u64, &'static str, &'static [u8]);
 
-fn entry(id: u64, parent: u64, name: &str, bytes: Option<&[u8]>) -> Entry {
+pub(super) fn entry(id: u64, parent: u64, name: &str, bytes: Option<&[u8]>) -> Entry {
     Entry {
         id: FileId::new(id),
         parent: FileId::new(parent),
@@ -18,7 +18,7 @@ fn entry(id: u64, parent: u64, name: &str, bytes: Option<&[u8]>) -> Entry {
     }
 }
 
-fn complete(entries: impl IntoIterator<Item = Entry>) -> io::Result<Catalog> {
+pub(super) fn complete(entries: impl IntoIterator<Item = Entry>) -> io::Result<Catalog> {
     Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])
 }
 
@@ -661,14 +661,12 @@ fn a_wrong_record_of_a_new_id_is_refused() -> io::Result<()> {
     ];
     let folder = scope(&right.directory, &right.identity)?;
     let journal = &mut pair.profile.journal;
-    let baseline = journal.baseline(old.directory.clone(), &old.identity)?;
     for op in refused {
         let known = journal.downloads(&key).expect("downloads");
         assert!(known.check_successor(&op, &folder).is_err(), "{op:?}");
-        let wrong = vec![(vec![op], baseline.clone())];
-        assert!(journal.follow(wrong, |_| Ok(())).is_err());
+        assert!(journal.follow(vec![op], |_| Ok(())).is_err());
     }
-    journal.follow(vec![(vec![right], baseline)], |_| Ok(()))?;
+    journal.follow(vec![right], |_| Ok(()))?;
     pair.reopen()?;
     Ok(())
 }

@@ -291,6 +291,14 @@ const BUGS: [Bug; 43] = [
         catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
     },
     Bug {
+        breaks: FILES,
+        name: "another file with the same inode counts as the moved file",
+        file: PLAN,
+        from: "self.contents.get(&file.identity) == Some(&Some(file.content))",
+        to: "self.contents.contains_key(&file.identity)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::only_the_saved_bytes_at_the_listed_place_move_a_record"),
+    },
+    Bug {
         breaks: "a new version replaces the old file",
         name: "a file that was overwritten on put.io becomes a conflict",
         file: SUCCESSORS,

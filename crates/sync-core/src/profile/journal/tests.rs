@@ -142,7 +142,7 @@ fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
         downgrade(&db, earlier);
         drop(db);
         drop(Profile::open(dir.path())?);
-        assert_eq!(version(dir.path()), 7);
+        assert_eq!(version(dir.path()), 8);
         let count =
             database(dir.path()).query_row("SELECT COUNT(*) FROM restores", [], |row| row.get(0));
         assert_eq!(count, Ok(0), "{earlier}");
@@ -186,7 +186,7 @@ fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<
     assert_eq!(open.operation(7, FIRST)?.id, FIRST);
     drop(open);
     let (version, _, record) = saved();
-    assert_eq!((version, record), (7, data));
+    assert_eq!((version, record), (8, data));
     let again = Profile::open_with(dir.path(), |step| {
         assert_ne!(step, Boundary::Migrating);
         Ok(())

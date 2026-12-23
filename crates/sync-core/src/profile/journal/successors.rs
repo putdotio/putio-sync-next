@@ -115,9 +115,12 @@ impl Downloads {
                         ..op.directory.clone()
                     },
                     identity: op.identity.clone(),
+                    subfolder: op.subfolder.clone(),
                     mapping,
                     file,
                     removed: removed(op),
+                    over: None,
+                    joined: false,
                 });
             }
         }
@@ -132,7 +135,8 @@ impl Downloads {
         })
     }
 
-    /// A new ID keeps the file, its local name and its folder on this computer.
+    /// A new ID keeps the file, its local name and its folder on this computer. A file that keeps
+    /// its ID has a new place.
     pub(in crate::profile) fn check_successor(
         &self,
         op: &Operation,
@@ -144,18 +148,41 @@ impl Downloads {
             parent: op.directory.parent,
             ..known.directory.clone()
         };
-        if self.files.contains_key(&op.mapping.id)
+        let old = super::scope(&known.directory, &known.identity)?;
+        let place = if id == op.mapping.id {
+            old != scope || known.mapping != op.mapping
+        } else {
+            !self.files.contains_key(&op.mapping.id)
+                && known.identity == op.identity
+                && known.mapping.local == op.mapping.local
+        };
+        if !place
             || known.receipt() != Some(file)
             || removed(known) != removed(op)
-            || known.identity != op.identity
-            || known.mapping.local != op.mapping.local
             || directory != op.directory
         {
             return Err(invalid());
         }
-        let old = super::scope(&known.directory, &known.identity)?;
         let moved = (old != scope).then_some(old);
         Ok(Left { id, moved })
+    }
+}
+
+impl Downloads {
+    /// A file that is gone releases its name.
+    fn check_release(&self, op: &Operation) -> io::Result<Left> {
+        let id = op.mapping.id;
+        let known = self.files.get(&id).ok_or_else(invalid)?;
+        if !removed(op)
+            || removed(known)
+            || known.receipt() != op.receipt()
+            || known.mapping != op.mapping
+            || known.directory != op.directory
+            || known.identity != op.identity
+        {
+            return Err(invalid());
+        }
+        Ok(Left { id, moved: None })
     }
 }
 
@@ -226,80 +253,93 @@ impl Journal {
         Ok(marks.len() < renewed.marks.len())
     }
 
-    /// Record new IDs, each group in its folder, all or none. The folder that had the old IDs
-    /// forgets them in the same step.
+    /// Record new IDs and new places, all or none. Each folder forgets what left it before another
+    /// file takes a name, so files can trade names. A file that is gone releases its name with a
+    /// removal, which comes first.
     pub(in crate::profile) fn follow(
         &mut self,
-        groups: Vec<(Vec<Operation>, Baseline)>,
+        mut ops: Vec<Operation>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut moved = Vec::new();
         let mut db = self.db.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        for (mut ops, mut baseline) in groups {
-            let first = ops.first().ok_or_else(invalid)?;
-            let key = scope(&first.directory, &first.identity)?;
-            let revision = baseline.revision;
-            let mut left = BTreeMap::<_, (Directory, Vec<_>)>::new();
-            for op in &mut ops {
-                op.baseline = baseline.revision;
-                op.validate(&op.id)?;
-                let pair = self.downloads.get(&op.pair_key()?).ok_or_else(invalid)?;
-                let old = pair.check_successor(op, &key)?;
-                if pair.restoring.contains_key(&old.id) {
-                    tx.execute(
-                        "UPDATE OR REPLACE restores SET id=?3 WHERE scope=?1 AND id=?2",
-                        params![op.pair_key()?, old.id, op.mapping.id],
-                    )
-                    .map_err(sql)?;
-                }
-                let file = op.receipt().ok_or_else(invalid)?;
-                if op.directory != baseline.directory || scope(&op.directory, &op.identity)? != key
-                {
-                    return Err(invalid());
-                }
-                if !removed(op) {
-                    if !baseline.rebind(old.id, &op.mapping, file) {
-                        return Err(invalid());
-                    }
-                    if let Some(scope) = old.moved {
-                        let directory = pair.files[&old.id].directory.clone();
-                        let (_, files) = left.entry(scope).or_insert((directory, Vec::new()));
-                        files.push(old.id);
-                    }
-                }
-                baseline.revision += 1;
-                let (data, account) = (serde_json::to_vec(op)?, op.directory.account.to_string());
+        let mut folders = BTreeMap::<Vec<u8>, (u64, Baseline)>::new();
+        let mut open = |directory: &Directory, key: &[u8]| -> io::Result<()> {
+            if !folders.contains_key(key) {
+                let saved = Self::load_baseline(&tx, directory.clone(), key)?;
+                folders.insert(key.to_owned(), (saved.revision, saved));
+            }
+            Ok(())
+        };
+        let mut places = Vec::new();
+        for op in &ops {
+            op.validate(&op.id)?;
+            let key = scope(&op.directory, &op.identity)?;
+            open(&op.directory, &key)?;
+            let pair = self.downloads.get(&op.pair_key()?).ok_or_else(invalid)?;
+            let left = match op.follows() {
+                Some(_) => pair.check_successor(op, &key)?,
+                None => pair.check_release(op)?,
+            };
+            if let Some(old) = &left.moved {
+                open(&pair.files[&left.id].directory, old)?;
+            }
+            places.push((key, left));
+        }
+        for (op, (key, left)) in ops.iter().zip(&places) {
+            if removed(op) && op.follows().is_some() {
+                continue;
+            }
+            let old = left.moved.as_ref().unwrap_or(key);
+            let (_, saved) = folders.get_mut(old).ok_or_else(invalid)?;
+            if saved.files.remove(&left.id) != op.receipt() {
+                return Err(invalid());
+            }
+            saved.names.forget(left.id);
+        }
+        for (op, (key, left)) in ops.iter_mut().zip(&places) {
+            if let Some(old) = left.moved.as_ref().filter(|_| !removed(op)) {
+                folders.get_mut(old).ok_or_else(invalid)?.1.revision += 1;
+            }
+            let (_, saved) = folders.get_mut(key).ok_or_else(invalid)?;
+            op.baseline = saved.revision;
+            saved.revision += 1;
+            let file = op.receipt().ok_or_else(invalid)?;
+            if !removed(op) && !saved.rebind(left.id, &op.mapping, file) {
+                return Err(invalid());
+            }
+            let pair = op.pair_key()?;
+            if left.id != op.mapping.id
+                && self
+                    .downloads
+                    .get(&pair)
+                    .is_some_and(|known| known.restoring.contains_key(&left.id))
+            {
                 tx.execute(
-                    "INSERT INTO operations SELECT ?1,?2,?3,0,0,?4,cursor+1 FROM runtime",
-                    params![op.id, key, data, account],
+                    "UPDATE OR REPLACE restores SET id=?3 WHERE scope=?1 AND id=?2",
+                    params![pair, left.id, op.mapping.id],
                 )
                 .map_err(sql)?;
-                tx.execute("UPDATE runtime SET cursor=cursor+1", [])
-                    .map_err(sql)?;
             }
-            Self::save_baseline(&tx, &key, revision, baseline)?;
-            for (scope, (directory, files)) in left {
-                let mut old = Self::load_baseline(&tx, directory, &scope)?;
-                let revision = old.revision;
-                for id in files {
-                    if old.files.remove(&id).is_none() {
-                        return Err(invalid());
-                    }
-                    old.names.forget(id);
-                    old.revision += 1;
-                }
-                Self::save_baseline(&tx, &scope, revision, old)?;
-            }
-            observe(Boundary::Recording)?;
-            moved.append(&mut ops);
+            let (data, account) = (serde_json::to_vec(op)?, op.directory.account.to_string());
+            tx.execute(
+                "INSERT INTO operations SELECT ?1,?2,?3,0,0,?4,cursor+1 FROM runtime",
+                params![op.id, key, data, account],
+            )
+            .map_err(sql)?;
+            tx.execute("UPDATE runtime SET cursor=cursor+1", [])
+                .map_err(sql)?;
         }
+        for (key, (revision, saved)) in folders {
+            Self::save_baseline(&tx, &key, revision, saved)?;
+        }
+        observe(Boundary::Recording)?;
         let written = tx.commit().map_err(sql);
         drop(db);
-        if written.is_ok() || self.saved(moved.last()) {
-            for op in &moved {
+        if written.is_ok() || self.saved(ops.last()) {
+            for op in &ops {
                 self.downloads.entry(op.pair_key()?).or_default().record(op);
             }
         }

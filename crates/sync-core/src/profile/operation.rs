@@ -314,7 +314,7 @@ pub struct Operation {
     #[serde(default)]
     download: Option<Download>,
     #[serde(default)]
-    subfolder: Option<Subfolder>,
+    pub(super) subfolder: Option<Subfolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<Staging>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -505,7 +505,7 @@ impl Operation {
         }
     }
 
-    /// The old ID of a downloaded file that somebody overwrote on put.io, and its local copy.
+    /// The old ID of a downloaded file that somebody overwrote or moved, and its local copy.
     pub(super) fn follows(&self) -> Option<(u64, Receipt)> {
         match self.change {
             Change::Rebind { from, previous } if self.download_only() => Some((from, previous)),
@@ -574,10 +574,9 @@ impl Operation {
     }
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
-        if let Some((from, previous)) = self.follows() {
+        if let Some((_, previous)) = self.follows() {
             if !matches!(self.outcome, Outcome::Recovered(_) | Outcome::Removed(_))
                 || self.receipt() != Some(previous)
-                || from == self.mapping.id
                 || self.upload.is_some()
             {
                 return Err(stale());
