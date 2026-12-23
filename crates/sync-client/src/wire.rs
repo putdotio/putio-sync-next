@@ -1,5 +1,6 @@
 //! One versioned message per direction. The transport owns peer checks and deadlines.
 
+#[cfg(any(unix, feature = "fixture-pipe"))]
 use crate::{Command, Reply};
 use serde::{
     Serialize,
@@ -53,6 +54,7 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
     Ok(message)
 }
 
+#[cfg(any(unix, feature = "fixture-pipe"))]
 /// Decode a command. Return the reply for a client with another version as the inner error.
 pub(crate) fn command(stream: impl Read) -> io::Result<Result<Command, Reply>> {
     match receive(stream) {
