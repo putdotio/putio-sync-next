@@ -224,6 +224,7 @@ impl Profile {
             };
             let op = self.journal.download(&key, id)?;
             let request = match op {
+                Some(op) if self.running.contains(&op.id) => continue,
                 Some(op) if op.resumable_download() && self.journal.can_resume(&key, &op.id) => {
                     op.id
                 }

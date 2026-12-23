@@ -278,9 +278,9 @@ fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
 #[cfg(test)]
 pub(super) const REQUEST: &str = "0123456789abcdef0123456789abcdef";
 
-/// A download-only folder with one prepared request for a file listed with these bytes.
+/// A download-only folder for one file listed with these bytes.
 #[cfg(test)]
-pub(super) fn prepared(
+pub(super) fn paired(
     listed: &[u8],
 ) -> io::Result<(
     tempfile::TempDir,
@@ -312,6 +312,20 @@ pub(super) fn prepared(
     );
     let token = profile.preview(&catalog, 1, config)?.token.clone();
     profile.apply(&catalog, &token, |_| Ok(()))?;
+    Ok((dir, base, profile, catalog))
+}
+
+/// The same folder with one prepared request.
+#[cfg(test)]
+pub(super) fn prepared(
+    listed: &[u8],
+) -> io::Result<(
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Profile,
+    crate::folders::Catalog,
+)> {
+    let (dir, base, mut profile, catalog) = paired(listed)?;
     let source = super::Source::new(catalog.clone(), Default::default())?;
     let revision = profile.current()?.0;
     profile.prepare_local(&source, revision, "films", 42, REQUEST, |_| Ok(()))?;

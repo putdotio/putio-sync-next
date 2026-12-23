@@ -6,15 +6,19 @@ mod tests;
 
 use super::stage::{Stage, failed_write};
 use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
+use crate::profile::Deadlines;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
+/// A worker can write to its staged file until it ends, so it also keeps the profile locked.
+type Lease = Arc<Deadlines>;
+
 /// The downloads handed out and not returned yet. A dropped download returns by itself.
 #[derive(Default)]
-pub(in crate::profile) struct Running(BTreeMap<String, Weak<()>>);
+pub(in crate::profile) struct Running(BTreeMap<String, Weak<Deadlines>>);
 
 impl Running {
     pub(super) fn contains(&self, id: &str) -> bool {
@@ -31,8 +35,8 @@ impl Running {
         Ok(())
     }
 
-    fn lease(&mut self, id: &str) -> Arc<()> {
-        let lease = Arc::new(());
+    fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
+        let lease = Arc::new(profile);
         self.0.retain(|_, other| other.strong_count() > 0);
         self.0.insert(id.to_owned(), Arc::downgrade(&lease));
         lease
@@ -51,7 +55,7 @@ pub struct Fetch {
     op: Operation,
     offset: u64,
     stage: File,
-    lease: Arc<()>,
+    lease: Lease,
 }
 
 /// Return this to `Profile::finish_fetch`.
@@ -59,7 +63,7 @@ pub struct Fetch {
 pub struct Fetched {
     op: Operation,
     result: io::Result<()>,
-    lease: Arc<()>,
+    lease: Lease,
 }
 
 impl Fetch {
@@ -120,7 +124,7 @@ impl Profile {
         op.check_prefix(prefix, &source)?;
         let offset = prefix.content.version.size;
         self.journal.check_space(&op, &scratch, offset)?;
-        let lease = self.running.lease(id);
+        let lease = self.running.lease(id, self.deadlines());
         Ok(Started::Fetch(Fetch {
             op,
             offset,
