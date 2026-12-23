@@ -500,6 +500,15 @@ impl Journal {
             .flat_map(|pair| pair.pending.values().flatten())
     }
 
+    /// Whether a finished download ever lived in this folder.
+    pub(super) fn held(&self, key: &[u8], folder: &Path) -> bool {
+        let pair = self.downloads.get(key);
+        pair.is_some_and(|pair| {
+            let mut files = pair.files.values();
+            files.any(|op| op.local_path().starts_with(folder))
+        })
+    }
+
     pub(super) fn is_pending(&self, key: &[u8], id: u64) -> bool {
         let pair = self.downloads.get(key);
         pair.is_some_and(|pair| pair.pending.contains_key(&id))

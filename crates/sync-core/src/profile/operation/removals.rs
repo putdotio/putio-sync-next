@@ -7,8 +7,8 @@ use super::{
     Stage, Stream, stale,
 };
 use crate::folders::{
-    Bindings, Catalog, Mode, PlanItem, Poll, Settings, destination_parent, destination_was_missing,
-    nonce,
+    Bindings, Catalog, Mode, PlanItem, Poll, Settings, create_folders, destination_parent,
+    destination_was_missing, first_missing, nonce,
 };
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
@@ -81,7 +81,7 @@ impl Profile {
     ) -> io::Result<Operation> {
         observe(Boundary::ConfirmingRemoval)?;
         let id = op.mapping.id;
-        let poll = self.poll_file(catalog, &op.directory.pair, Some(id))?;
+        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), false)?;
         if op.directory != poll.baseline.directory
             || op.identity != poll.identity
             || op.subfolder != poll.subfolder
@@ -316,9 +316,8 @@ impl Profile {
                             _ => false,
                         },
                     };
-                    let parent = item.path.parent();
-                    let missing = parent.is_some_and(|at| scan.missing_parents.contains(at));
-                    if eligible && !missing {
+                    let folder = catalog.folder_of(scan.baseline.directory.parent, id);
+                    if eligible && folder.is_some() && folder == item.path.parent() {
                         survey.next.push_back(Next::Download(id));
                     }
                 }
@@ -337,9 +336,39 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
         self.running()?;
+        if !self.open_destination(source, pair, id)? {
+            return Ok(None);
+        }
         let request = nonce()?;
         self.prepare(source, pair, id, &request, Download::Rescan, observe)?;
         Ok(Some(request))
+    }
+
+    /// Create the folder of a new download. A missing folder that held downloads before was removed
+    /// by the user and stays removed.
+    fn open_destination(&self, source: &Source, pair: &str, id: u64) -> io::Result<bool> {
+        let account = source.catalog.account();
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
+        let remote = settings.pairs[pair].remote;
+        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
+        let Some(missing) = first_missing(&dir, folder)? else {
+            return Ok(true);
+        };
+        let directory = Directory {
+            account,
+            pair: pair.into(),
+            parent: remote,
+            root_marker: root.marker.clone().ok_or_else(stale)?,
+        };
+        if self
+            .journal
+            .held(&scope(&directory, &root.key()?)?, &missing)
+        {
+            return Ok(false);
+        }
+        create_folders(&dir, folder)?;
+        Ok(true)
     }
 
     fn drop_unfit(

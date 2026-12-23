@@ -871,7 +871,8 @@ impl Profile {
         download: Download,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        let poll = self.poll_file(&source.catalog, pair, Some(remote))?;
+        let alone = download == Download::Rescan;
+        let poll = self.poll_file(&source.catalog, pair, Some(remote), alone)?;
         let content = source.catalog.version(remote).ok_or_else(stale)?;
         let mapping = poll.plan.proposed.get(remote).cloned().ok_or_else(stale)?;
         let saved = &poll.baseline;
@@ -1414,7 +1415,12 @@ impl Profile {
         {
             return Err(stale());
         }
-        let poll = self.poll_file(&source.catalog, &op.directory.pair, Some(op.mapping.id))?;
+        let poll = self.poll_file(
+            &source.catalog,
+            &op.directory.pair,
+            Some(op.mapping.id),
+            op.automatic(),
+        )?;
         op.check(&poll)?;
         self.check_scratch(op)?;
         if poll.dir.metadata()?.dev() != scratch.metadata()?.dev() {

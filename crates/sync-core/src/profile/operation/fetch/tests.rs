@@ -332,12 +332,19 @@ fn a_downloaded_file_that_could_not_be_read_is_tried_again() -> io::Result<()> {
     assert_eq!(action()?, Some(Action::Checking));
     profile.reads.wait_idle();
     let attempts = profile.reads.attempts();
-    for retries in [0, 1, 2] {
+    for retries in 1..=2 {
+        std::thread::sleep(Duration::from_millis(250));
         assert_eq!(action()?, Some(Action::Conflict));
         profile.reads.wait_idle();
         assert_eq!(profile.reads.attempts(), attempts + retries);
-        std::thread::sleep(Duration::from_millis(250));
     }
+    let (start, attempts) = (Instant::now(), profile.reads.attempts());
+    for _ in 0..20 {
+        action()?;
+        profile.reads.wait_idle();
+    }
+    let most = start.elapsed().as_millis() / 200 + 1;
+    assert!(((profile.reads.attempts() - attempts) as u128) <= most);
 
     let both = Catalog::new(
         7,

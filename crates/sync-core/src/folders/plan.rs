@@ -38,7 +38,6 @@ pub(crate) struct Poll {
     pub mode: Mode,
     pub subfolder: Option<Subfolder>,
     pub observed: BTreeSet<u64>,
-    pub missing_parents: BTreeSet<PathBuf>,
     /// Identity of the paired folder, which its saved digests belong to.
     pub scope: Vec<u8>,
     pub unread: VecDeque<Unread>,
@@ -64,6 +63,8 @@ pub(crate) struct Request<'a> {
     pub name: &'a str,
     pub revision: u64,
     pub file: Option<u64>,
+    /// Look only at the folder of this file.
+    pub alone: bool,
     pub seen: &'a Seen,
 }
 
@@ -89,17 +90,23 @@ fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
 
 fn scan(
     dir: &File,
+    only: Option<&Path>,
     filters: &Filters,
     staging: Option<&local::Staging>,
     mut stamps: Option<&mut BTreeMap<u64, Stamp>>,
 ) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut budget = local::Budget::default();
     let mut entries = BTreeMap::new();
+    let folder = match only {
+        Some(path) => local::open_folder(dir, path)?,
+        None => dir.try_clone()?,
+    };
     local::walk(
-        dir,
-        Path::new(""),
+        &folder,
+        only.unwrap_or(Path::new("")),
         filters,
         staging,
+        only.is_none(),
         &mut |path, kind, stat| {
             let identity = stat.st_ino;
             if let Some(stamps) = &mut stamps
@@ -184,6 +191,7 @@ impl Settings {
             name,
             revision,
             file,
+            alone,
             seen,
         } = request;
         let pair = &self.pairs[name];
@@ -213,7 +221,17 @@ impl Settings {
             Mode::Download => history.removed,
             Mode::TwoWay => BTreeMap::new(),
         };
-        let local = scan(&dir, &filters, staging, Some(&mut stamps))?;
+        let only = match file {
+            Some(id) if alone => {
+                let folder = catalog.folder_of(pair.remote, id).ok_or_else(incomplete)?;
+                if filters.excluded_directory(folder) {
+                    return Err(incomplete());
+                }
+                Some(folder)
+            }
+            _ => None,
+        };
+        let local = scan(&dir, only, &filters, staging, Some(&mut stamps))?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -229,6 +247,9 @@ impl Settings {
             }
             let path = node.path.strip_prefix(base).map_err(io::Error::other)?;
             let parent = *node.ancestors.last().ok_or_else(incomplete)?;
+            if only.is_some() && parent != focus {
+                continue;
+            }
             let kind = if excluded(&filters, path, node.directory) {
                 Kind::Reserved
             } else if node.directory {
@@ -250,7 +271,10 @@ impl Settings {
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
         let mut missing_parents = BTreeSet::new();
-        let mut queue = VecDeque::from([(PathBuf::new(), Some(pair.remote))]);
+        let mut queue = VecDeque::from([match only {
+            Some(folder) => (folder.to_owned(), Some(focus)),
+            None => (PathBuf::new(), Some(pair.remote)),
+        }]);
         let epoch = getrandom::u64().map_err(|_| incomplete())?;
         while let Some((prefix, parent)) = queue.pop_front() {
             let directory = Directory {
@@ -261,16 +285,17 @@ impl Settings {
                 (Some(dir.try_clone()?), identity.clone(), None)
             } else if pair.mode == Mode::Download
                 && parent.is_some()
-                && local
-                    .get(&prefix)
-                    .is_some_and(|item| item.kind == Kind::Directory)
+                && (only.is_some()
+                    || local
+                        .get(&prefix)
+                        .is_some_and(|item| item.kind == Kind::Directory))
             {
                 let handle = if parent == Some(focus) {
                     local::destination_parent(&dir, &prefix)?
                 } else {
                     local::descendant(&dir, &prefix)?
                 };
-                if Some(handle.metadata()?.ino()) != local[&prefix].identity {
+                if only.is_none() && Some(handle.metadata()?.ino()) != local[&prefix].identity {
                     return Err(incomplete());
                 }
                 let folder = Subfolder {
@@ -374,7 +399,9 @@ impl Settings {
                                 observed.kind = Kind::Unread;
                             }
                         }
-                    } else if known.is_none() {
+                    } else if (known.is_none() || pair.mode == Mode::TwoWay)
+                        && (!alone || file == Some(entry.id))
+                    {
                         let dir = handle.as_ref().ok_or_else(incomplete)?;
                         let found = match seen.receipt(dir, &item.name) {
                             Err(_) if pair.mode == Mode::Download && file != Some(entry.id) => None,
@@ -417,6 +444,7 @@ impl Settings {
                     continue;
                 }
                 if folder
+                    && only.is_none()
                     && matches!(
                         change.action,
                         Action::Matched | Action::Download | Action::Upload
@@ -446,7 +474,7 @@ impl Settings {
                 ));
             }
         }
-        if scan(&inspect()?.1, &filters, staging, None)? != local {
+        if scan(&inspect()?.1, only, &filters, staging, None)? != local {
             return Err(incomplete());
         }
         inspect()?;
@@ -466,7 +494,6 @@ impl Settings {
             mode: pair.mode,
             subfolder,
             observed,
-            missing_parents,
             scope,
             unread,
             forgotten,
@@ -522,6 +549,7 @@ mod tests {
             name: "films",
             revision: 1,
             file: None,
+            alone: false,
         };
         let result = settings.poll(
             &catalog,

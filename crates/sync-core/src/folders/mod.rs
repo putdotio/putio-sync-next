@@ -8,8 +8,8 @@ pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 pub(crate) use local::{
-    Outcome, Root, Staging, Stamp, Volume, capture, destination_parent, directory_key,
-    read_existing, receipt, volume,
+    Outcome, Root, Staging, Stamp, Volume, capture, create_folders, destination_parent,
+    directory_key, first_missing, read_existing, receipt, volume,
 };
 pub use local::{destination_was_missing, root_was_missing};
 pub use plan::PlanItem;
@@ -93,6 +93,23 @@ impl Bindings {
     pub(crate) fn active(&self, account: u64, name: &str) -> Option<&Root> {
         let binding = self.0.get(&account)?.get(name)?;
         (!binding.paused).then_some(&binding.root)
+    }
+
+    /// Open the folder of a pair, as long as it is still the same folder.
+    pub(crate) fn open(
+        &self,
+        profile: &Path,
+        settings: &Settings,
+        account: u64,
+        name: &str,
+    ) -> io::Result<(Root, File)> {
+        let changed = || io::Error::other("Reconnect the original folder pair before continuing.");
+        let pair = settings.pairs.get(name).ok_or_else(changed)?;
+        Root::inspect(
+            &pair.local,
+            profile,
+            Some(self.active(account, name).ok_or_else(changed)?),
+        )
     }
 
     /// The identity of every paired folder.
@@ -465,6 +482,7 @@ impl Preview {
                 Path::new(""),
                 &filters,
                 saved[name].staging.as_ref(),
+                true,
                 &mut |path, kind, _| {
                     use rustix::fs::FileType;
                     if !matches!(kind, FileType::Directory | FileType::RegularFile)

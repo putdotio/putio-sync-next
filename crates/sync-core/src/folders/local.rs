@@ -501,6 +501,52 @@ pub(crate) fn destination_parent(root: &File, path: &Path) -> io::Result<File> {
     })
 }
 
+/// Open one folder below the paired folder, with the checks that a full scan makes on the way.
+pub(super) fn open_folder(root: &File, path: &Path) -> io::Result<File> {
+    let mut seen = std::path::PathBuf::new();
+    for part in path.components() {
+        seen.push(part);
+        if marker(&destination_parent(root, &seen)?)?.is_some() {
+            return Err(nested_marker());
+        }
+    }
+    destination_parent(root, path)
+}
+
+fn nested_marker() -> io::Error {
+    io::Error::other("Move the nested Sync folder or restore private staging before scanning.")
+}
+
+/// The first part of a path that does not exist below the paired folder.
+pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    let mut seen = std::path::PathBuf::new();
+    for part in path.components() {
+        seen.push(part);
+        match destination_parent(root, &seen) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(seen)),
+            result => drop(result?),
+        }
+    }
+    Ok(None)
+}
+
+/// Create the missing parts of a folder path. An existing folder stays as it is.
+pub(crate) fn create_folders(root: &File, path: &Path) -> io::Result<()> {
+    let mut dir = root.try_clone()?;
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        match rustix::fs::mkdirat(&dir, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+            Ok(()) => dir.sync_all()?,
+            Err(rustix::io::Errno::EXIST) => (),
+            Err(error) => return Err(super::write_error(error)),
+        }
+        dir = child(&dir, name)?;
+    }
+    Ok(())
+}
+
 pub fn destination_was_missing(error: &io::Error) -> bool {
     root_was_missing(error) || error.get_ref().is_some_and(|e| e.is::<MissingParent>())
 }
@@ -680,6 +726,7 @@ pub(super) fn walk(
     prefix: &Path,
     filters: &super::Filters,
     staging: Option<&Staging>,
+    deep: bool,
     visit: &mut impl FnMut(&Path, FileType, &Stat) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
@@ -717,7 +764,7 @@ pub(super) fn walk(
             ));
         }
         visit(&path, kind, &stat)?;
-        if kind == FileType::Directory && !filters.excluded_directory(&path) {
+        if deep && kind == FileType::Directory && !filters.excluded_directory(&path) {
             let sub = child(dir, name)?;
             let opened = sub.metadata()?;
             if opened.dev() != dir.metadata()?.dev() {
@@ -727,11 +774,9 @@ pub(super) fn walk(
                 return Err(io::Error::other("Folder changed. Preview again."));
             }
             if marker(&sub)?.is_some() {
-                return Err(io::Error::other(
-                    "Move the nested Sync folder or restore private staging before scanning.",
-                ));
+                return Err(nested_marker());
             }
-            walk(&sub, &path, filters, staging, visit)?;
+            walk(&sub, &path, filters, staging, deep, visit)?;
         }
     }
     Ok(())
@@ -757,6 +802,7 @@ fn reused_staging_inode_allows_ordinary_files_but_never_private_payloads() -> io
             Path::new(""),
             &filters,
             Some(&staging),
+            true,
             &mut |_, _, _| Ok(()),
         )
     };
@@ -787,6 +833,7 @@ fn refuse_a_directory_swapped_between_stat_and_open() -> io::Result<()> {
         Path::new(""),
         &super::Filters::new(&[], &[])?,
         None,
+        true,
         &mut |path, _, _| {
             assert_eq!(path, Path::new("child"));
             fs::rename(&child, base.join("saved"))?;

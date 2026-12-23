@@ -14,6 +14,26 @@ struct Pair {
     catalog: Catalog,
 }
 
+/// Files in the folder `Shows/Old`.
+fn nested(files: &[(u64, &str, &[u8])]) -> io::Result<Catalog> {
+    let folder = |id, parent, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let mut entries = vec![folder(90, 0, "Shows"), folder(91, 90, "Old")];
+    entries.extend(files.iter().map(|&(id, name, bytes)| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(91),
+        name: name.into(),
+        directory: false,
+        version: Some(Version::of(bytes)),
+    }));
+    Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])
+}
+
 fn listing(files: &[(u64, &str, &[u8])]) -> io::Result<Catalog> {
     let entries = files.iter().map(|&(id, name, bytes)| Entry {
         id: FileId::new(id),
@@ -243,5 +263,76 @@ fn a_removed_folder_pair_frees_its_requests() -> io::Result<()> {
         pair.profile.operation(7, &request)?.outcome,
         Outcome::Dropped
     );
+    Ok(())
+}
+
+#[test]
+fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&FILES[..1])?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    let fetched = pair.fetch(&request, b"one")?;
+    assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+    let folder = pair.local.join("Shows/Old");
+    assert_eq!(std::fs::read(folder.join("a"))?, b"one");
+
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
+    pair.catalog = nested(&FILES)?;
+    for id in [3, 4] {
+        let source = pair.source()?;
+        let request = pair
+            .profile
+            .request_download(&source, "films", id, |_| Ok(()))?;
+        assert_eq!(request, None);
+    }
+    assert!(!pair.local.join("Shows").try_exists()?);
+
+    std::fs::create_dir_all(&folder)?;
+    let request = pair.request(3)?;
+    let fetched = pair.fetch(&request, b"two")?;
+    assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+    assert_eq!(std::fs::read(folder.join("b"))?, b"two");
+    Ok(())
+}
+
+#[test]
+fn a_download_never_follows_a_link_or_enters_another_sync_folder() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&FILES[..1])?;
+    let outside = pair.local.with_file_name("outside");
+    std::fs::create_dir_all(outside.join("Old"))?;
+    let shows = pair.local.join("Shows");
+    std::os::unix::fs::symlink(&outside, &shows)?;
+    let source = pair.source()?;
+    let request = |pair: &mut Pair| {
+        let profile = &mut pair.profile;
+        profile.request_download(&source, "films", 2, |_| Ok(()))
+    };
+    assert!(request(&mut pair).is_err());
+    assert_eq!(std::fs::read_dir(outside.join("Old"))?.count(), 0);
+
+    std::fs::remove_file(&shows)?;
+    std::fs::create_dir_all(shows.join("Old"))?;
+    std::fs::write(shows.join(".putio-sync-root"), "0".repeat(32))?;
+    assert!(request(&mut pair).is_err());
+    std::fs::remove_file(shows.join(".putio-sync-root"))?;
+    assert!(request(&mut pair)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_download_ignores_what_happens_in_other_folders() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&FILES[..1])?;
+    let request = pair.request(2)?;
+    let other = pair.local.join("Private");
+    std::fs::create_dir(&other)?;
+    std::fs::set_permissions(&other, PermissionsExt::from_mode(0o000))?;
+    let fetched = pair.fetch(&request, b"one")?;
+    let published = pair.publish(fetched);
+    std::fs::set_permissions(&other, PermissionsExt::from_mode(0o700))?;
+    assert!(matches!(published?, Outcome::Committed(_)));
     Ok(())
 }

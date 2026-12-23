@@ -91,6 +91,19 @@ impl Catalog {
         Ok(())
     }
 
+    /// The folder that holds this file, below the given folder.
+    pub(crate) fn folder_of(&self, root: u64, id: u64) -> Option<&std::path::Path> {
+        let entry = self.entries.get(&id)?;
+        let base = &self.entries.get(&root)?.path;
+        let inside = !entry.directory && entry.ancestors.contains(&root);
+        entry
+            .path
+            .strip_prefix(base)
+            .ok()?
+            .parent()
+            .filter(|_| inside)
+    }
+
     pub(crate) fn version(&self, id: u64) -> Option<Version> {
         self.entries.get(&id)?.version
     }
