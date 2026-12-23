@@ -4,6 +4,7 @@ use crate::filenames::{Directory, Mapping};
 use crate::folders::Stamp;
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -11,6 +12,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+mod tests;
+
+const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
+const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Boundary {
@@ -203,6 +210,43 @@ fn decode(id: &str, data: &[u8], key: &[u8], ambiguous: bool) -> io::Result<Oper
     Ok(op)
 }
 
+/// The parts of a record that show its shape before put.io checksums were saved.
+#[derive(Deserialize)]
+struct Earlier {
+    id: String,
+    directory: Directory,
+    identity: Vec<u8>,
+    content: BTreeMap<String, serde_json::Value>,
+}
+
+impl Earlier {
+    fn matches(id: &str, data: &[u8], key: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(data).is_ok_and(|saved| {
+            saved.id == id
+                && saved.content.keys().eq(["sha256", "size"])
+                && scope(&saved.directory, &saved.identity).is_ok_and(|scope| scope == key)
+        })
+    }
+
+    /// Whether an earlier build wrote every record. One other record means damage.
+    fn wrote_all(db: &Connection) -> io::Result<bool> {
+        let mut operations = db
+            .prepare("SELECT id,data,scope FROM operations")
+            .map_err(sql)?;
+        let mut rows = operations.query([]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            if !Self::matches(
+                &row.get::<_, String>(0).map_err(sql)?,
+                &row.get::<_, Vec<u8>>(1).map_err(sql)?,
+                &row.get::<_, Vec<u8>>(2).map_err(sql)?,
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn check_replacement(
     op: &Operation,
     names: &BTreeMap<u64, Mapping>,
@@ -236,7 +280,12 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
             &row.get::<_, Vec<u8>>(1).map_err(sql)?,
             &key,
             row.get(3).map_err(sql)?,
-        )?;
+        );
+        let op = match op {
+            Ok(op) => op,
+            Err(_) if Earlier::wrote_all(db)? => return Err(io::Error::other(EARLIER)),
+            Err(error) => return Err(error),
+        };
         if op.claimed()
             && op
                 .resources()
@@ -373,25 +422,9 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1 => {
-                tx.execute_batch(
-                    "DROP INDEX committing;
-                     CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;",
-                )
-                .map_err(sql)?;
-            }
-            2 | 3 => (),
+            1..=3 => (),
+            4.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
-        }
-        if version < 3 {
-            tx.execute_batch(
-                "CREATE TABLE digests (scope BLOB NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,
-                    modified INTEGER NOT NULL, changed INTEGER NOT NULL, crc32 INTEGER NOT NULL,
-                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=3;",
-            )
-            .map_err(sql)?;
-            observe(Boundary::Migrating)?;
         }
         let id: String = tx
             .query_row(
@@ -406,6 +439,23 @@ impl Journal {
             return Err(invalid());
         }
         let downloads = verify_checkpoints(&tx)?;
+        if version == 1 {
+            tx.execute_batch(
+                "DROP INDEX committing;
+                 CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;",
+            )
+            .map_err(sql)?;
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE digests (scope BLOB NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,
+                    modified INTEGER NOT NULL, changed INTEGER NOT NULL, crc32 INTEGER NOT NULL,
+                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;
+                 PRAGMA user_version=3;",
+            )
+            .map_err(sql)?;
+            observe(Boundary::Migrating)?;
+        }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;

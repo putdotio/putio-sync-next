@@ -1,0 +1,202 @@
+use super::{Boundary, EARLIER, NEWER};
+use crate::profile::Profile;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::SystemTime;
+
+const FIRST: &str = "0123456789abcdef0123456789abcdef";
+const SECOND: &str = "123456789abcdef0123456789abcdef0";
+
+fn profile() -> io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    drop(Profile::open(dir.path())?);
+    fs::write(dir.path().join(format!("{FIRST}.stage")), "partial")?;
+    Ok(dir)
+}
+
+fn database(dir: &Path) -> Connection {
+    Connection::open(dir.join("runtime.sqlite")).unwrap()
+}
+
+fn files(dir: &Path) -> io::Result<BTreeMap<OsString, (Vec<u8>, SystemTime)>> {
+    fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            let saved = (fs::read(entry.path())?, entry.metadata()?.modified()?);
+            Ok((entry.file_name(), saved))
+        })
+        .collect()
+}
+
+fn refusal(dir: &Path) -> io::Result<String> {
+    let before = files(dir)?;
+    let error = Profile::open_with(dir, |step| {
+        assert_ne!(step, Boundary::Migrating);
+        Ok(())
+    })
+    .err()
+    .expect("refused profile");
+    assert_eq!(files(dir)?, before, "{error}");
+    Ok(error.to_string())
+}
+
+fn receipt() -> Value {
+    json!({"identity": 9, "content": {"size": 3, "sha256": vec![7; 32]}})
+}
+
+/// A record as the first builds saved it.
+fn earlier(id: &str, outcome: &Value) -> Value {
+    json!({
+        "id": id,
+        "directory": {"account": 7, "pair": "films", "root_marker": "marker", "parent": 1},
+        "mapping": {"id": 2, "remote": "fixture.bin", "local": "fixture.bin"},
+        "outcome": outcome,
+        "retry": null,
+        "identity": [1, 2, 3],
+        "revision": 2,
+        "baseline": 0,
+        "local": vec![4; 32],
+        "remote": vec![5; 32],
+        "content": {"size": 3, "sha256": vec![7; 32]},
+        "change": "Create",
+    })
+}
+
+/// A record as the last build before the listed checksum saved it.
+fn later(id: &str, outcome: &Value) -> Value {
+    let mut record = earlier(id, outcome);
+    record["download"] = json!("Rescan");
+    record["subfolder"] = Value::Null;
+    record["streamed"] = json!(true);
+    record
+}
+
+fn insert(db: &Connection, id: &str, record: &Value, data: &[u8]) {
+    let directory = r#"{"account":7,"pair":"films","root_marker":"marker","parent":1}"#;
+    let scope = format!("[{directory},{}]", record["identity"]).into_bytes();
+    let claimed = record["outcome"].get("Ambiguous").is_some();
+    db.execute(
+        "INSERT INTO operations SELECT ?1,?2,?3,?4,0,'7',COUNT(*)+1 FROM operations",
+        params![id, scope, data, claimed],
+    )
+    .unwrap();
+}
+
+fn downgrade(db: &Connection, version: u32) {
+    db.execute_batch(&format!(
+        "DROP TABLE digests; PRAGMA user_version={version}"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
+    let outcomes = [
+        json!("Intent"),
+        json!("Cancelled"),
+        json!({"Allocated": receipt()}),
+        json!({"Ambiguous": receipt()}),
+        json!({"Committed": receipt()}),
+        json!({"CleanupPending": {"file": receipt(), "partial": true}}),
+    ];
+    for version in [1, 2] {
+        for outcome in &outcomes {
+            for shape in [earlier, later] {
+                let dir = profile()?;
+                let db = database(dir.path());
+                downgrade(&db, version);
+                for id in [FIRST, SECOND] {
+                    let record = shape(id, outcome);
+                    insert(&db, id, &record, &serde_json::to_vec(&record)?);
+                }
+                drop(db);
+                assert_eq!(refusal(dir.path())?, EARLIER, "{version} {outcome}");
+                assert_eq!(refusal(dir.path())?, EARLIER, "{version} {outcome}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
+    let dir = profile()?;
+    downgrade(&database(dir.path()), 2);
+    drop(Profile::open(dir.path())?);
+    let version = database(dir.path())
+        .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+        .unwrap();
+    assert_eq!(version, 3);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
+    let good = earlier(FIRST, &json!("Intent"));
+    let other = earlier(SECOND, &json!("Intent"));
+    let bytes = serde_json::to_vec(&other)?;
+    let mut current = other.clone();
+    current["content"] = json!({"size": 3, "crc32": 1});
+    let mut moved = other.clone();
+    moved["identity"] = json!([3, 2, 1]);
+    let mut unknown = other.clone();
+    unknown["content"] = json!({"size": 3});
+    for (case, data) in [
+        ("truncated", bytes[..bytes.len() / 2].to_vec()),
+        ("empty", Vec::new()),
+        ("other request", serde_json::to_vec(&good)?),
+        ("current", serde_json::to_vec(&current)?),
+        ("other folder", serde_json::to_vec(&moved)?),
+        ("no digest", serde_json::to_vec(&unknown)?),
+    ] {
+        for damaged_first in [false, true] {
+            let dir = profile()?;
+            let db = database(dir.path());
+            let mut records = [
+                (FIRST, &good, serde_json::to_vec(&good)?),
+                (SECOND, &other, data.clone()),
+            ];
+            if damaged_first {
+                records.reverse();
+            }
+            for (id, record, data) in &records {
+                insert(&db, id, record, data);
+            }
+            drop(db);
+            let error = refusal(dir.path())?;
+            assert!(![EARLIER, NEWER].contains(&error.as_str()), "{case}");
+        }
+    }
+
+    let dir = profile()?;
+    fs::write(dir.path().join("runtime.sqlite"), [b'x'; 8192])?;
+    let error = refusal(dir.path())?;
+    assert!(![EARLIER, NEWER].contains(&error.as_str()), "{error}");
+
+    let dir = profile()?;
+    database(dir.path())
+        .execute_batch("PRAGMA user_version=-1")
+        .unwrap();
+    assert_eq!(refusal(dir.path())?, super::invalid().to_string());
+    Ok(())
+}
+
+#[test]
+fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
+    for version in [4, 99] {
+        let dir = profile()?;
+        let db = database(dir.path());
+        db.execute_batch(&format!("PRAGMA user_version={version}"))
+            .unwrap();
+        insert(&db, FIRST, &earlier(FIRST, &json!("Intent")), b"unreadable");
+        drop(db);
+        assert_eq!(refusal(dir.path())?, NEWER);
+    }
+    Ok(())
+}
