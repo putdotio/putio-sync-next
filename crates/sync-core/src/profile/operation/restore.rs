@@ -124,7 +124,7 @@ impl Profile {
             let id = item.remote.filter(|_| item.action == MISSING)?;
             let place = scan.tracked.get(&id)?;
             let version = catalog.version(id)?;
-            let removed = !scan.observed.holds(&place.file)
+            let removed = !scan.observed.holds(id, &place.file)
                 && !self.journal.is_pending(key, id)
                 && (version == place.file.content.version
                     || self.journal.can_download(key, id, version, catalog, gone));
@@ -151,7 +151,7 @@ impl Profile {
             else {
                 continue;
             };
-            if missing.get(&Some(id)) != Some(&item) || again.observed.holds(&place.file) {
+            if missing.get(&Some(id)) != Some(&item) || again.observed.holds(id, &place.file) {
                 continue;
             }
             op.id = nonce()?;

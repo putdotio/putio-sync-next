@@ -109,7 +109,7 @@ impl Pair {
         Ok(request.expect("a request"))
     }
 
-    fn fetch(&mut self, request: &str, bytes: &[u8]) -> io::Result<Fetched> {
+    pub fn fetch(&mut self, request: &str, bytes: &[u8]) -> io::Result<Fetched> {
         let read = || Source::new(self.catalog.clone(), Default::default());
         let now = SystemTime::now();
         match self
@@ -1220,6 +1220,14 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
 /// The file of an old folder, with a newer download in another folder that had its place.
 #[test]
 fn a_file_that_leaves_a_folder_put_back_is_recorded_there() -> io::Result<()> {
+    for same in [false, true] {
+        leaves_a_folder_put_back(same)?;
+    }
+    Ok(())
+}
+
+/// `same` gives the new folder the inode of the deleted one.
+fn leaves_a_folder_put_back(same: bool) -> io::Result<()> {
     let mut pair = Pair::new(&[])?;
     pair.catalog = nested(&[(2, "a", b"one"), (3, "b", b"two")])?;
     for (id, bytes) in [(2, b"one"), (3, b"two")] {
@@ -1233,15 +1241,24 @@ fn a_file_that_leaves_a_folder_put_back_is_recorded_there() -> io::Result<()> {
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     let request = pair.request(2)?;
     pair.complete(&request, b"newer")?;
-    std::fs::remove_dir_all(&old)?;
+    let deleted = pair.local.with_file_name("deleted");
+    std::fs::rename(&old, &deleted)?;
     std::fs::rename(&kept, &old)?;
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     let request = pair.request(2)?;
     pair.complete(&request, b"newer")?;
     assert_eq!(std::fs::read(old.join("a"))?, b"newer");
     std::fs::rename(&old, &kept)?;
-    std::fs::create_dir(&old)?;
+    if same {
+        std::fs::remove_file(deleted.join("a"))?;
+        std::fs::rename(&deleted, &old)?;
+    } else {
+        std::fs::create_dir(&old)?;
+    }
     pair.catalog = nested(&[(2, "a", b"newest"), (3, "b", b"two")])?;
+    if same {
+        assert_eq!(pair.survey()?, []);
+    }
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     let request = pair.request(2)?;
     pair.complete(&request, b"newest")?;

@@ -90,9 +90,13 @@ impl Pair {
     }
 
     fn reread(&mut self) -> io::Result<Vec<Next>> {
+        let reads = || crate::folders::READS.get();
+        let before = reads();
         self.survey()?;
         self.profile.reads.wait_idle();
-        self.survey()
+        let next = self.survey();
+        assert_eq!(reads(), before, "only the worker reads whole files");
+        next
     }
 }
 
@@ -981,6 +985,37 @@ fn a_deleted_file_is_known_although_another_item_has_its_inode() -> io::Result<(
     Ok(())
 }
 
+/// The deleted file's inode belongs to a file that another program put in place of a synced one.
+#[test]
+fn a_deleted_file_returns_although_a_replaced_file_has_its_inode() -> io::Result<()> {
+    for bytes in [&b"longer"[..], b"six"] {
+        let mut pair = synced()?;
+        pair.delete("Show/02.mkv")?;
+        fs::write(pair.private("copy"), bytes)?;
+        fs::rename(pair.private("copy"), pair.local.join("Show/01.mkv"))?;
+        let inode = pair.inode("Show/01.mkv")?;
+        let mut pair = pair.reuse(3, inode)?;
+        for _ in 0..3 {
+            assert_eq!(pair.reread()?, []);
+        }
+        assert_eq!(pair.listed()?, (vec![2], vec![3]));
+        pair.restore(3)?;
+        pair.arrives(3, b"two")?;
+        assert_eq!(pair.reread()?, []);
+        assert_eq!(pair.read("Show/01.mkv"), Some(bytes.to_vec()));
+    }
+    let mut pair = synced()?;
+    fs::rename(
+        pair.local.join("Show/02.mkv"),
+        pair.local.join("Show/01.mkv"),
+    )?;
+    for _ in 0..3 {
+        assert_eq!(pair.reread()?, []);
+        assert_eq!(pair.listed()?, (vec![2, 3], vec![]));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_moved_file_that_sync_has_to_read_again_is_not_deleted() -> io::Result<()> {
     for target in ["Show/moved", "Other/moved"] {
@@ -997,35 +1032,156 @@ fn a_moved_file_that_sync_has_to_read_again_is_not_deleted() -> io::Result<()> {
     Ok(())
 }
 
-/// The new file gets the inode while the deleted one still waits for its record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Deleted,
+    /// Deleted on put.io first, then here.
+    DeletedTwice,
+    /// A program wrote a copy and renamed it over the file.
+    Saved(&'static [u8]),
+}
+
+/// A download gets the inode that Sync still has in the record of another file.
 #[test]
-fn a_restore_finishes_with_the_inode_of_a_file_that_was_just_deleted() -> io::Result<()> {
-    let mut pair = synced()?;
-    pair.delete("Show/01.mkv")?;
-    pair.survey()?;
-    pair.restore(2)?;
-    let request = pair.request(2)?;
-    let source = Source::new(pair.catalog.clone(), Default::default())?;
-    let (now, read) = (SystemTime::now(), || Ok(source.clone()));
-    let started = pair
-        .profile
-        .start_fetch(7, &request, now, read, |_| Ok(()))?;
-    drop(started);
-    let Outcome::Allocated(inode) = pair.profile.operation(7, &request)?.outcome else {
-        panic!("no staged file");
-    };
-    pair.delete("Show/02.mkv")?;
-    let mut pair = pair.reuse(3, inode)?;
-    let error = pair.complete(&request, b"one").expect_err("a known inode");
-    assert!(error.to_string().contains("compares the folders again"));
-    assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
-    pair.complete(&request, b"one")?;
-    assert_eq!(pair.reread()?, []);
-    assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()));
-    assert_eq!(pair.listed()?, (vec![], vec![3]));
-    pair.restore(3)?;
-    pair.arrives(3, b"two")?;
-    assert_eq!(pair.reread()?, []);
-    assert_eq!(pair.listed()?, (vec![], vec![]));
+fn a_download_finishes_with_the_saved_inode_of_another_file() -> io::Result<()> {
+    for left in [
+        Left::Deleted,
+        Left::DeletedTwice,
+        Left::Saved(b"longer"),
+        Left::Saved(b"six"),
+        Left::Saved(b"two"),
+    ] {
+        for verified in [false, true] {
+            let case = format!("{left:?} {verified}");
+            let mut pair = synced()?;
+            let mut files = FILES.to_vec();
+            files[0].3 = b"newer";
+            pair.catalog = library(&files)?;
+            assert_eq!(pair.survey()?, [Next::Download(2)], "{case}");
+            let request = pair.request(2)?;
+            let fetched = pair.fetch(&request, b"newer")?;
+            let inode = match fetched.operation().outcome {
+                Outcome::Allocated(inode) => inode,
+                outcome => panic!("{outcome:?}"),
+            };
+            if verified {
+                let now = SystemTime::now();
+                pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+            } else {
+                drop(fetched);
+            }
+            match left {
+                Left::Saved(bytes) => {
+                    fs::write(pair.private("copy"), bytes)?;
+                    fs::rename(pair.private("copy"), pair.local.join("Show/02.mkv"))?;
+                }
+                _ => pair.delete("Show/02.mkv")?,
+            }
+            if left == Left::DeletedTwice {
+                files.remove(1);
+                pair.catalog = library(&files)?;
+            }
+            let mut pair = pair.reuse(3, inode)?;
+            pair.profile.reads.wait_idle();
+            pair.reread()?;
+            pair.complete(&request, b"newer")?;
+            assert_eq!(pair.read("Show/01.mkv"), Some(b"newer".to_vec()), "{case}");
+            assert_eq!(pair.inode("Show/01.mkv")?, inode, "{case}");
+            for _ in 0..2 {
+                assert_eq!(pair.reread()?, [], "{case}");
+                pair = pair.reopen()?;
+            }
+            match left {
+                Left::Deleted => {
+                    assert_eq!(pair.listed()?, (vec![], vec![3]), "{case}");
+                    pair.restore(3)?;
+                    pair.arrives(3, b"two")?;
+                }
+                Left::DeletedTwice => assert_eq!(pair.listed()?, (vec![], vec![]), "{case}"),
+                Left::Saved(bytes) => {
+                    assert_eq!(pair.read("Show/02.mkv"), Some(bytes.to_vec()), "{case}");
+                    assert_eq!(pair.listed()?.1, [0; 0], "{case}");
+                }
+            }
+            files[0].3 = b"newest";
+            pair.catalog = library(&files)?;
+            pair.reread()?;
+            pair.arrives(2, b"newest")?;
+            assert_eq!(pair.reread()?, [], "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Equal bytes do not make another synced file the deleted one.
+#[test]
+fn a_deleted_file_is_known_although_its_twin_has_its_inode() -> io::Result<()> {
+    for folder in [SHOW, OTHER] {
+        let mut pair = synced()?;
+        let mut files = FILES.to_vec();
+        files.push((6, folder, "twin.mkv", b"two"));
+        pair.catalog = library(&files)?;
+        pair.arrives(6, b"two")?;
+        pair.delete("Show/02.mkv")?;
+        let name = if folder == SHOW { "Show" } else { "Other" };
+        let inode = pair.inode(&format!("{name}/twin.mkv"))?;
+        let mut pair = pair.reuse(3, inode)?;
+        for _ in 0..2 {
+            assert_eq!(pair.reread()?, []);
+        }
+        assert_eq!(pair.listed()?, (vec![], vec![3]));
+        pair.restore(3)?;
+        pair.arrives(3, b"two")?;
+        assert_eq!(pair.reread()?, []);
+        assert_eq!(pair.listed()?, (vec![], vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_file_with_a_second_link_is_not_deleted() -> io::Result<()> {
+    for link in ["profile/link", "films/link"] {
+        for target in ["Show/moved", "Other/moved"] {
+            let mut pair = synced()?;
+            let film = pair.local.join("Show/02.mkv");
+            fs::hard_link(&film, pair.local.with_file_name("").join(link))?;
+            fs::rename(&film, pair.local.join(target))?;
+            for _ in 0..3 {
+                assert_eq!(pair.reread()?, [], "{link} {target}");
+                assert_eq!(pair.listed()?, (vec![3], vec![]), "{link} {target}");
+                pair = pair.reopen()?;
+            }
+            let latest = pair.profile.latest(7)?.expect("a download");
+            assert!(matches!(latest.outcome, Outcome::Committed(_)));
+        }
+    }
+    Ok(())
+}
+
+/// Another program's file has the saved inode of a file that is still in its place.
+#[test]
+fn a_file_with_a_stale_saved_inode_is_compared_by_its_bytes() -> io::Result<()> {
+    for (bytes, action) in [(&b"six"[..], None), (b"new", Some(Action::Conflict))] {
+        let mut pair = synced()?;
+        fs::write(pair.private("copy"), b"own")?;
+        fs::rename(pair.private("copy"), pair.local.join("Show/02.mkv"))?;
+        fs::write(pair.local.join("Show/06.mkv"), bytes)?;
+        let mut files = FILES.to_vec();
+        files.push((6, SHOW, "06.mkv", b"six"));
+        pair.catalog = library(&files)?;
+        let inode = pair.inode("Show/06.mkv")?;
+        let mut pair = pair.reuse(3, inode)?;
+        let shown = |pair: &Pair| -> io::Result<_> {
+            let plan = pair.profile.plan(&pair.catalog, "films")?;
+            let found = plan.iter().find(|item| item.remote == Some(6));
+            Ok(found.map(|item| item.action))
+        };
+        assert_eq!(shown(&pair)?, Some(Action::Checking));
+        for _ in 0..3 {
+            assert_eq!(pair.reread()?, []);
+        }
+        assert_eq!(shown(&pair)?, action);
+        assert_eq!(pair.read("Show/06.mkv"), Some(bytes.to_vec()));
+    }
     Ok(())
 }

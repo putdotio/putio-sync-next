@@ -688,12 +688,13 @@ fn a_record_moves_only_to_a_free_name_with_its_own_file() -> io::Result<()> {
     free.local = "c".into();
     let before = saved.clone();
     assert!(!saved.rebind(2, &taken, mine));
-    assert!(!saved.rebind(9, &free, others));
     assert_eq!(saved.files, before.files);
     assert_eq!(saved.names.entries(), before.names.entries());
     assert!(saved.rebind(2, &mapping, mine));
     assert_eq!(saved.names.get(2), None);
     assert_eq!(saved.files.get(&3), Some(&mine));
+    assert!(saved.rebind(9, &free, others));
+    assert_eq!(saved.files.get(&5), Some(&others));
     Ok(())
 }
 

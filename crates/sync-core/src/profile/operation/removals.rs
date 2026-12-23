@@ -417,7 +417,7 @@ impl Profile {
                     let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
                     let follows = |file: Receipt, parent, name: &str| {
                         version != file.content.version
-                            && scan.observed.holds(&file)
+                            && scan.observed.holds(id, &file)
                             && catalog.matches_file(id, parent, name)
                             && allowed()
                     };

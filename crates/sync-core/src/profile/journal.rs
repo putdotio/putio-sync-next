@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -612,13 +612,15 @@ impl Journal {
         Ok(removed)
     }
 
-    /// Files whose last download is still recorded as present.
-    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, Receipt> {
+    /// Files whose last download is still recorded as present, and where it went.
+    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, (Receipt, PathBuf)> {
         let files = self.downloads.get(key).into_iter();
         let files = files.flat_map(|pair| &pair.files);
         files
             .filter_map(|(&id, op)| match op.outcome {
-                Outcome::Committed(file) | Outcome::Recovered(file) => Some((id, file)),
+                Outcome::Committed(file) | Outcome::Recovered(file) => {
+                    Some((id, (file, op.local_path())))
+                }
                 _ => None,
             })
             .collect()
