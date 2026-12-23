@@ -788,7 +788,7 @@ fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
 }
 
 #[test]
-fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()> {
+fn deleting_the_previous_copy_during_refresh_downloads_the_new_version() -> io::Result<()> {
     for phase in ["Verified", "BeforeBackup"] {
         let case = Case::new()?;
         let owner = case.pair()?;
@@ -801,27 +801,18 @@ fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()>
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
         assert_ne!(request, FIRST);
-        case.call(rescan(2))?;
+        assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
             Outcome::Cancelled
         );
         assert!(!path.try_exists()?);
-        assert_eq!(
-            fs::read(case.root.join(format!("{request}.stage")))?,
-            b"new"
-        );
-        let result = case.call(op(&request, Step::Cancel))?;
         drop(owner);
         let _owner = case.start()?;
+        let result = case.call(rescan(2))?;
+        assert_eq!(result.operation.unwrap().outcome, Outcome::Committed);
+        assert_eq!(fs::read(&path)?, b"new");
         assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
-        assert!(!path.try_exists()?);
-        assert_eq!(case.plan()?[0].action, Action::Conflict);
-        case.files(&[(2, MOVIE, b"old")])?;
-        assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
-        case.files(&[(2, MOVIE, b"xyz")])?;
-        assert_eq!(case.status(rescan(2))?, Outcome::Committed);
-        assert_eq!(fs::read(&path)?, b"xyz");
         assert!(case.plan()?.is_empty());
     }
     Ok(())

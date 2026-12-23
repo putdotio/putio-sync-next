@@ -254,9 +254,10 @@ impl Baseline {
             return Action::Conflict;
         };
         let Some(item) = local else {
-            return if remote.kind == Kind::File(Some(file.content.version))
-                && old.remote == remote.name
-            {
+            let unchanged =
+                remote.kind == Kind::File(Some(file.content.version)) && old.remote == remote.name;
+            let follows = mode == Mode::Download && matches!(remote.kind, Kind::File(Some(_)));
+            return if unchanged || follows {
                 Action::ReviewMissing(Side::Local)
             } else {
                 Action::Conflict
