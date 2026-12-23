@@ -208,6 +208,15 @@ enum Download {
     Rescan,
 }
 
+/// Which staged file of an automatic download never had a name in the folder pair. No other
+/// program can have it open, so Sync may delete it once the request is dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Unpublished {
+    Inode(u64),
+    /// A crash hid the inode, so only an empty file is safe to delete.
+    Empty,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum RemoteDecision<T = Receipt> {
     SubmitOnce(T),
@@ -234,6 +243,8 @@ pub struct Operation {
     staging: Option<Staging>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpublished: Option<Unpublished>,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -325,6 +336,25 @@ impl Operation {
 
     pub(super) fn automatic(&self) -> bool {
         self.download == Some(Download::Rescan)
+    }
+
+    /// Whether a dropped request still has to delete its staged file.
+    pub(super) fn reclaimable(&self) -> bool {
+        self.outcome == Outcome::Dropped && self.unpublished.is_some()
+    }
+
+    fn unpublished_fits(&self) -> bool {
+        match (self.unpublished, self.outcome) {
+            (None, _) => true,
+            (Some(_), Outcome::Dropped) => self.automatic(),
+            (Some(Unpublished::Inode(inode)), Outcome::Allocated(identity)) => {
+                self.automatic() && inode == identity
+            }
+            (Some(Unpublished::Inode(inode)), Outcome::Staged(file) | Outcome::Verified(file)) => {
+                self.automatic() && inode == file.identity
+            }
+            _ => false,
+        }
     }
 
     fn resumable_download(&self) -> bool {
@@ -443,6 +473,7 @@ impl Operation {
             return Err(stale());
         }
         if self.id != id
+            || !self.unpublished_fits()
             || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
@@ -873,6 +904,7 @@ impl Profile {
             subfolder: None,
             staging: None,
             streamed: false,
+            unpublished: None,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -953,6 +985,7 @@ impl Profile {
             subfolder: poll.subfolder.clone(),
             staging: None,
             streamed: false,
+            unpublished: None,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -1110,6 +1143,9 @@ impl Profile {
             return Ok(op);
         }
         op.retry = None;
+        if op.outcome != Outcome::Dropped {
+            op.unpublished = None;
+        }
         match op.outcome {
             Outcome::Ambiguous(_) | Outcome::RollingBack(_) => {
                 return Err(io::Error::other(if op.remote_update() {
@@ -1348,6 +1384,7 @@ impl Profile {
                     op.original(&self.seen, &poll)?;
                     op.staged(&self.seen, &scratch, &poll)?;
                     op.outcome = Outcome::Ambiguous(file);
+                    op.unpublished = None;
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::Ambiguous)?;
                 }
@@ -1561,6 +1598,7 @@ impl Profile {
             observe(Boundary::Created)?;
             op.streamed = streamed;
             op.outcome = Outcome::Allocated(identity);
+            op.unpublished = op.automatic().then_some(Unpublished::Inode(identity));
             self.journal.save(op, &mut *observe)?;
             observe(Boundary::Allocated)?;
         }

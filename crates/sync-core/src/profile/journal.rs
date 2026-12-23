@@ -93,6 +93,8 @@ struct Downloads {
     pending: BTreeMap<u64, BTreeSet<String>>,
     /// Pending requests that somebody made by hand. Each one holds back the whole folder pair.
     manual: BTreeSet<String>,
+    /// Dropped requests that still have to delete their staged file.
+    reclaimable: BTreeSet<String>,
 }
 
 impl Downloads {
@@ -114,7 +116,12 @@ impl Downloads {
             Outcome::Cancelled | Outcome::RolledBack => {
                 self.cancelled.insert(id, op.content);
             }
-            Outcome::Dropped => (),
+            Outcome::Dropped if op.reclaimable() => {
+                self.reclaimable.insert(op.id.clone());
+            }
+            Outcome::Dropped => {
+                self.reclaimable.remove(&op.id);
+            }
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
                 if !op.automatic() {
@@ -423,8 +430,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=3 => (),
-            4.. => return Err(io::Error::other(NEWER)),
+            1..=4 => (),
+            5.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -451,10 +458,12 @@ impl Journal {
             tx.execute_batch(
                 "CREATE TABLE digests (scope BLOB NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,
                     modified INTEGER NOT NULL, changed INTEGER NOT NULL, crc32 INTEGER NOT NULL,
-                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=3;",
+                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;",
             )
             .map_err(sql)?;
+        }
+        if version < 4 {
+            tx.execute_batch("PRAGMA user_version=4;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         tx.commit().map_err(sql)?;
@@ -549,6 +558,14 @@ impl Journal {
             .get(key)
             .into_iter()
             .flat_map(|pair| pair.pending.values().flatten())
+    }
+
+    /// Dropped requests of one folder pair, or of all, that still have to delete their staged file.
+    pub(super) fn reclaimable(&self, key: Option<&[u8]>) -> Vec<String> {
+        let pairs = self.downloads.iter();
+        let pairs = pairs.filter(|(pair, _)| key.is_none_or(|key| key == pair.as_slice()));
+        let requests = pairs.flat_map(|(_, pair)| pair.reclaimable.iter().cloned());
+        requests.collect()
     }
 
     /// Whether a finished download ever lived in this folder.

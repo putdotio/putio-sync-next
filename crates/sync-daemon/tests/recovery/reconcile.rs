@@ -614,28 +614,36 @@ fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io:
 }
 
 #[test]
-fn version_one_claim_migrates_atomically() -> io::Result<()> {
-    let case = Case::new()?;
-    drop(interrupted(&case, "Backup")?);
-    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-    db.execute_batch("DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; PRAGMA user_version=1").unwrap();
-    drop(db);
-    case.hold("Migrating")?;
-    let owner = case.spawn()?;
-    case.paused("Migrating")?;
-    drop(owner);
-    case.release()?;
-    let version = || {
-        Connection::open(case.root.join("runtime.sqlite"))
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .unwrap()
-    };
-    assert_eq!(version(), 1);
-    let _next = case.start()?;
-    assert_eq!(version(), 3);
-    other(&case)?;
-    assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
-    assert!(case.plan()?.is_empty());
+fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
+    for (earlier, downgrade) in [
+        (
+            1,
+            "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; PRAGMA user_version=1",
+        ),
+        (3, "PRAGMA user_version=3"),
+    ] {
+        let case = Case::new()?;
+        drop(interrupted(&case, "Backup")?);
+        let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+        db.execute_batch(downgrade).unwrap();
+        drop(db);
+        case.hold("Migrating")?;
+        let owner = case.spawn()?;
+        case.paused("Migrating")?;
+        drop(owner);
+        case.release()?;
+        let version = || {
+            Connection::open(case.root.join("runtime.sqlite"))
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .unwrap()
+        };
+        assert_eq!(version(), earlier);
+        let _next = case.start()?;
+        assert_eq!(version(), 4);
+        other(&case)?;
+        assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
+        assert!(case.plan()?.is_empty());
+    }
     Ok(())
 }

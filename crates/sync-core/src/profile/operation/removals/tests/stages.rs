@@ -164,7 +164,8 @@ fn a_missing_or_damaged_stage_starts_a_new_download() -> io::Result<()> {
                 }
                 let outcome = pair.profile.operation(7, &request)?.outcome;
                 assert_eq!(outcome, Outcome::Dropped, "{case}");
-                assert_eq!(fs::read(&stage).ok(), left, "{case}");
+                let kept = left.filter(|_| damage == Replaced);
+                assert_eq!(fs::read(&stage).ok(), kept, "{case}");
             }
         }
     }
@@ -235,6 +236,189 @@ fn errors_of_automatic_downloads_never_advise_an_operation_command() -> io::Resu
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("Restore write access"));
         assert!(!error.to_string().contains("operation"), "{error}");
+    }
+    Ok(())
+}
+
+impl Pair {
+    fn survey_until(&mut self, step: Boundary) -> io::Result<()> {
+        let source = self.source()?;
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let stop = |at| match at == step {
+            true => Err(io::Error::other("crash")),
+            false => Ok(()),
+        };
+        let survey = self.profile.survey(7, "films", &source, read, stop);
+        assert_eq!(survey.unwrap_err().to_string(), "crash");
+        Ok(())
+    }
+
+    fn leftovers(&self) -> usize {
+        self.profile.journal.reclaimable(None).len()
+    }
+
+    fn assert_dropped(&self, request: &str, case: &str) -> io::Result<()> {
+        let op = self.profile.operation(7, request)?;
+        assert_eq!(op.outcome, Outcome::Dropped, "{case}");
+        assert_eq!(op.unpublished, None, "{case}");
+        assert_eq!(self.leftovers(), 0, "{case}");
+        Ok(())
+    }
+}
+
+#[test]
+fn a_dropped_request_frees_its_space_even_after_a_crash() -> io::Result<()> {
+    for state in STATES {
+        for apart in [false, true] {
+            for step in [
+                None,
+                Some(Boundary::CleanupPending),
+                Some(Boundary::Cleaned),
+            ] {
+                let case = format!("{state:?} apart: {apart} crash: {step:?}");
+                let (mut pair, request, stage) = Pair::stopped(state, apart)?;
+                let open = fs::File::open(&stage)?;
+                pair.catalog = listing(&[(2, "a", b"newest")])?;
+                if let Some(step) = step {
+                    pair.survey_until(step)?;
+                    let saved = pair.profile.operation(7, &request)?;
+                    assert_eq!(saved.outcome, Outcome::Dropped, "{case}");
+                    let deleted = step == Boundary::Cleaned;
+                    assert_eq!(stage.try_exists()?, !deleted, "{case}");
+                    pair = pair.reopen()?;
+                    assert_eq!(pair.leftovers(), 1, "{case}");
+                }
+                assert_eq!(pair.survey()?, [Next::Download(2)], "{case}");
+                assert_eq!(open.metadata()?.nlink(), 0, "{case}");
+                pair.assert_dropped(&request, &case)?;
+                pair.reopen()?.assert_dropped(&request, &case)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_staged_file_on_a_missing_drive_is_deleted_when_the_drive_returns() -> io::Result<()> {
+    let (mut pair, request, stage) = Pair::stopped(State::Verified, true)?;
+    pair.catalog = listing(&[(2, "a", b"newest")])?;
+    pair.survey_until(Boundary::CleanupPending)?;
+    let away = pair.local.with_file_name("away");
+    fs::rename(&pair.local, &away)?;
+    let mut pair = pair.reopen()?;
+    for replaced in [false, true] {
+        if replaced {
+            fs::create_dir(&pair.local)?;
+        }
+        assert!(pair.survey().is_err());
+        pair.profile.drop_orphans(7)?;
+        assert_eq!(pair.leftovers(), 1);
+    }
+    fs::remove_dir(&pair.local)?;
+    fs::rename(&away, &pair.local)?;
+    assert_eq!(fs::read(&stage)?, NEW);
+    pair.survey()?;
+    assert!(!stage.try_exists()?);
+    pair.assert_dropped(&request, "returned")
+}
+
+#[test]
+fn a_removed_folder_pair_deletes_its_staged_file() -> io::Result<()> {
+    for state in STATES {
+        let (mut pair, request, stage) = Pair::stopped(state, false)?;
+        pair.configure("")?;
+        let mut pair = pair.reopen()?;
+        pair.profile.drop_orphans(7)?;
+        assert!(!stage.try_exists()?);
+        pair.assert_dropped(&request, "removed")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_was_ever_published_is_never_deleted() -> io::Result<()> {
+    for (replaces, step) in [
+        (false, Boundary::Ambiguous),
+        (false, Boundary::Installed),
+        (true, Boundary::Ambiguous),
+        (true, Boundary::Backup),
+        (true, Boundary::Installed),
+    ] {
+        let case = format!("{replaces} {step:?}");
+        let (mut pair, request) = Pair::interrupted(replaces, step)?;
+        let stage = pair.private(&format!("{request}.stage"));
+        let published = if step == Boundary::Installed {
+            pair.local.join("a")
+        } else {
+            stage.clone()
+        };
+        let mut program = fs::File::options().append(true).open(published)?;
+        assert_eq!(pair.survey()?, [Next::Resume(request.clone())], "{case}");
+        program.write_all(b" and an edit")?;
+        pair.catalog = listing(&[(2, "a", b"newest")])?;
+        for _ in 0..2 {
+            pair.survey()?;
+            pair = pair.reopen()?;
+        }
+        pair.assert_dropped(&request, &case)?;
+        assert_eq!(fs::read(&stage)?, b"new and an edit", "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unrecorded_stage_is_deleted_only_while_it_is_empty() -> io::Result<()> {
+    for (bytes, apart) in [(&b""[..], false), (b"", true), (b"mine", false)] {
+        let mut pair = Pair::new(&[(2, "a", NEW)])?;
+        OTHER_DEVICE.set(apart);
+        let request = pair.request(2);
+        OTHER_DEVICE.set(false);
+        let request = request?;
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let crash = |at| match at {
+            Boundary::Created => Err(io::Error::other("crash")),
+            _ => Ok(()),
+        };
+        let now = SystemTime::now();
+        let started = pair.profile.start_fetch(7, &request, now, read, crash);
+        assert!(started.is_err());
+        let op = pair.profile.operation(7, &request)?;
+        assert_eq!(op.outcome, Outcome::Intent);
+        let folder = pair.profile.private_folder(&op)?.expect("a folder");
+        let present = |folder: &fs::File| {
+            rustix::fs::statat(folder, op.stage(), rustix::fs::AtFlags::empty()).is_ok()
+        };
+        assert!(present(&folder));
+        if !bytes.is_empty() {
+            fs::write(pair.private(&op.stage()), bytes)?;
+        }
+        pair.survey_until(Boundary::CleanupPending)?;
+        let mut pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, [Next::Download(2)]);
+        assert_eq!(present(&folder), !bytes.is_empty());
+        pair.assert_dropped(&request, "unrecorded")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_from_an_older_version_keeps_its_staged_file() -> io::Result<()> {
+    for state in STATES {
+        let (pair, request, stage) = Pair::stopped(state, false)?;
+        let mut old = pair.profile.operation(7, &request)?;
+        assert!(serde_json::to_string(&old)?.contains("unpublished"));
+        old.unpublished = None;
+        assert!(!serde_json::to_string(&old)?.contains("unpublished"));
+        pair.profile.journal.save(&old, |_| Ok(()))?;
+        let bytes = fs::read(&stage)?;
+        let mut pair = pair.reopen()?;
+        pair.catalog = listing(&[(2, "a", b"newest")])?;
+        for _ in 0..2 {
+            assert_eq!(pair.survey()?, [Next::Download(2)]);
+            pair = pair.reopen()?;
+        }
+        pair.assert_dropped(&request, "old")?;
+        assert_eq!(fs::read(&stage)?, bytes);
     }
     Ok(())
 }

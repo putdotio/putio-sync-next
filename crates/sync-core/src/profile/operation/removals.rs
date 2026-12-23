@@ -4,7 +4,7 @@ mod tests;
 use super::super::journal::scope;
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
-    Stage, Stream, move_exclusive, stale, unattended,
+    Stage, Stream, Unpublished, move_exclusive, stale, unattended,
 };
 use crate::folders::{
     Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, create_folders,
@@ -299,6 +299,7 @@ impl Profile {
             scan = self.poll(catalog, pair)?;
         }
         self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        self.reclaim(account, Some(&key), &mut observe)?;
         let mut survey = Survey {
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
@@ -509,9 +510,45 @@ impl Profile {
         mut op: Operation,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
+        if op.outcome == Outcome::Intent
+            && !matches!(self.find_stage(&op), Ok(None | Some((_, None))))
+        {
+            op.unpublished = Some(Unpublished::Empty);
+        }
         op.outcome = Outcome::Dropped;
         op.retry = None;
         self.journal.finish(&op, None, observe)
+    }
+
+    /// Delete the staged files of dropped requests that never had a name in their folder pair. A
+    /// file out of reach waits until its drive returns.
+    fn reclaim(
+        &mut self,
+        account: u64,
+        key: Option<&[u8]>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for request in self.journal.reclaimable(key) {
+            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account != account || self.running.contains(&request) {
+                continue;
+            }
+            observe(Boundary::CleanupPending)?;
+            if let Err(error) = self.delete_unpublished(&op) {
+                if self.private_folder(&op).is_ok() {
+                    let path = op.local_path();
+                    eprintln!(
+                        "Cannot delete an unfinished download of {}: {error}",
+                        path.display()
+                    );
+                }
+                continue;
+            }
+            observe(Boundary::Cleaned)?;
+            op.unpublished = None;
+            self.journal.finish(&op, None, &mut observe)?;
+        }
+        Ok(())
     }
 
     /// Give the waiting downloads of one folder pair new attempts.
@@ -559,7 +596,7 @@ impl Profile {
                 self.drop_download(op, |_| Ok(()))?;
             }
         }
-        Ok(())
+        self.reclaim(account, None, |_| Ok(()))
     }
 
     /// Undo interrupted updates while their folder pair is still configured, unless the new file

@@ -1,5 +1,5 @@
-use super::{Operation, Poll, Profile, stale};
-use rustix::fs::{AtFlags, Stat, statat};
+use super::{Operation, Poll, Profile, Unpublished, stale};
+use rustix::fs::{AtFlags, FileType, Stat, statat, unlinkat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -109,6 +109,23 @@ impl Profile {
             Some((folder, Some(entry))) => Ok(Some((folder, Some(entry)))),
             _ => look(),
         }
+    }
+
+    /// Delete the staged file of a dropped request, unless another file has its name.
+    pub(super) fn delete_unpublished(&self, op: &Operation) -> io::Result<()> {
+        let (Some(kind), Some((folder, Some(entry)))) = (op.unpublished, self.find_stage(op)?)
+        else {
+            return Ok(());
+        };
+        let ours = match kind {
+            Unpublished::Inode(inode) => entry.st_ino == inode,
+            Unpublished::Empty => entry.st_size == 0,
+        };
+        if ours && FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile {
+            unlinkat(&folder, op.stage(), AtFlags::empty())?;
+            folder.sync_all()?;
+        }
+        Ok(())
     }
 
     pub(super) fn cancellation_scratch(&self, op: &Operation) -> io::Result<Option<File>> {
