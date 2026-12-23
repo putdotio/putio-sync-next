@@ -1,6 +1,6 @@
 use super::super::stage::volume::OTHER_DEVICE;
 use super::super::{Boundary, Fetched, Goal, Operation, Outcome, Retry, Source, Stage, Started};
-use super::Next;
+use super::{Next, Survey};
 use crate::folders::{Catalog, Entry, FileId};
 use crate::planner::Version;
 use crate::profile::Profile;
@@ -88,11 +88,36 @@ impl Pair {
     }
 
     pub fn survey(&mut self) -> io::Result<Vec<Next>> {
-        let source = self.source()?;
-        let read = || Source::new(self.catalog.clone(), Default::default());
-        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let survey = self.survey_apart()?;
         self.clean()?;
         Ok(survey.next.into())
+    }
+
+    fn survey_once(&mut self) -> io::Result<Survey> {
+        let source = self.source()?;
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        self.profile.survey(7, "films", &source, read, |_| Ok(()))
+    }
+
+    /// Survey like the daemon: when updates were interrupted, let a worker read their files, undo
+    /// them and survey again.
+    fn survey_apart(&mut self) -> io::Result<Survey> {
+        let survey = self.survey_once()?;
+        if !survey.undoing {
+            return Ok(survey);
+        }
+        for next in survey.next {
+            let Next::Resume(request) = next else {
+                panic!("{next:?} before an undo");
+            };
+            let fetched = self.fetch_apart(&request, b"unused")?;
+            // The next survey reports why an update is stuck.
+            let now = SystemTime::now();
+            let _ = self.profile.finish_fetch(fetched, now, |_| Ok(()));
+        }
+        let survey = self.survey_once()?;
+        assert!(!survey.undoing);
+        Ok(survey)
     }
 
     /// Delete staged files like the daemon, one step after the other.
@@ -578,6 +603,35 @@ fn only_workers_read_whole_files() -> io::Result<()> {
     Ok(())
 }
 
+/// A daemon first drops orphans, then surveys. Neither may read a film on the main loop.
+#[test]
+fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::Result<()> {
+    let reads = || crate::folders::READS.get();
+    for (replaces, step) in [
+        (false, Boundary::Ambiguous),
+        (false, Boundary::Installed),
+        (true, Boundary::Ambiguous),
+        (true, Boundary::Backup),
+        (true, Boundary::Installed),
+    ] {
+        let (mut pair, request) = Pair::interrupted(replaces, step)?;
+        let before = reads();
+        pair.profile.drop_orphans(7)?;
+        let survey = pair.survey_once()?;
+        assert!(survey.undoing);
+        assert_eq!(survey.next, [Next::Resume(request.clone())], "{step:?}");
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        let survey = pair.survey_once()?;
+        assert!(survey.undoing && survey.removed.is_none());
+        assert!(survey.next.is_empty(), "{step:?}");
+        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+        assert_eq!(reads(), before, "{replaces} {step:?}");
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        assert_eq!(pair.survey()?, [], "{step:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn an_edit_during_an_update_is_never_replaced() -> io::Result<()> {
     for late in [false, true] {
@@ -698,9 +752,7 @@ impl Pair {
     }
 
     fn stuck(&mut self) -> io::Result<Vec<String>> {
-        let source = self.source()?;
-        let read = || Source::new(self.catalog.clone(), Default::default());
-        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let survey = self.survey_apart()?;
         let stuck = survey.stuck.into_iter();
         Ok(stuck.map(|(_, error)| error.to_string()).collect())
     }
@@ -756,6 +808,9 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     }
     let old = replaces.then(|| b"old".to_vec());
     pair.profile.drop_orphans(7)?;
+    if pair.profile.operation(7, &request)?.claimed() {
+        pair.survey_apart()?;
+    }
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
     if matches!(then, TwoWay | Unpaired | PausedFirst | ConfigEdited) {

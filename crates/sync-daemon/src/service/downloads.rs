@@ -66,6 +66,8 @@ struct Pair {
     surveys: Backoff,
     /// Survey again once every existing file has been read.
     reading: bool,
+    /// Survey again after each finished file, because interrupted updates come first.
+    undoing: bool,
     next: VecDeque<Next>,
     later: BTreeMap<Next, Backoff>,
     /// Files that wait for the user, and why.
@@ -89,6 +91,7 @@ impl Pair {
             survey: None,
             surveys: Backoff::default(),
             reading: false,
+            undoing: false,
             next: VecDeque::new(),
             later: BTreeMap::new(),
             held: BTreeMap::new(),
@@ -191,6 +194,13 @@ impl Pair {
     fn has_space(&mut self) {
         self.full = None;
         self.space = Backoff::default();
+    }
+
+    /// One interrupted update has ended. Survey again, because the rest of the pair waits.
+    fn undone(&mut self) {
+        if std::mem::take(&mut self.undoing) {
+            self.survey = Some(Instant::now());
+        }
     }
 
     fn recovered(&mut self) {
@@ -635,6 +645,7 @@ impl Downloads {
                 );
             }
             Ok(None) => {
+                pair.undone();
                 pair.later.remove(&key);
             }
             Err(error) => {
@@ -687,6 +698,7 @@ impl Downloads {
         match result {
             Ok(()) => {
                 self.offline = Backoff::default();
+                pair.undone();
                 pair.later.remove(&next);
                 pair.aside.remove(&next);
                 pair.recovered();
@@ -739,6 +751,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
         Ok(survey) => {
             pair.surveys = Backoff::default();
             pair.reading = survey.checking;
+            pair.undoing = survey.undoing;
             let again = survey.again || survey.dropping || survey.removed.is_some();
             pair.next = survey.next;
             pair.aside.clear();

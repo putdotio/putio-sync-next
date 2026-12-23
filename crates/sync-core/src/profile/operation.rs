@@ -1303,6 +1303,10 @@ impl Profile {
         write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
+        let op = self.operation(account, id)?;
+        if op.claimed() {
+            return Ok(op);
+        }
         match self.start_fetch(account, id, now, read, &mut observe)? {
             Started::Settled(op) => Ok(op),
             Started::Fetch(fetch) => self.finish_fetch(fetch.run(|| false, write), now, observe),

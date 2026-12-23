@@ -101,6 +101,11 @@ impl Seen {
         Ok(seen.filter(|reading| reading.stamp == stamp))
     }
 
+    /// Whether a receipt of this file needs all its bytes first.
+    pub(crate) fn unread(&self, dir: &File, name: &str) -> io::Result<bool> {
+        Ok(look(dir, name)?.is_some() && self.reading(dir, name)?.is_none())
+    }
+
     /// What is known about a file, without reading it. A file that was not read yet is an error.
     pub(crate) fn known(&self, dir: &File, name: &str) -> io::Result<Option<Receipt>> {
         if let Some(reading) = self.reading(dir, name)? {
