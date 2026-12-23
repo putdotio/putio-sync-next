@@ -24,6 +24,8 @@ use tokio::sync::watch;
 pub(super) const ORIGIN: &str = "api.put.io";
 #[cfg(test)]
 pub(super) const MEDIA: &str = "s1.put.io";
+#[cfg(test)]
+const OTHER_MEDIA: &str = "s2.put.io";
 const BLOCK: usize = 8192;
 /// A file can take days. A stalled transfer still ends by its read timeout.
 const LONGEST: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -34,7 +36,7 @@ struct Loopback(SocketAddr);
 #[cfg(test)]
 impl Resolve for Loopback {
     fn resolve(&self, name: Name) -> Resolving {
-        let addr = matches!(name.as_str(), ORIGIN | MEDIA).then_some(self.0);
+        let addr = matches!(name.as_str(), ORIGIN | MEDIA | OTHER_MEDIA).then_some(self.0);
         let addrs: Addrs = Box::new(addr.into_iter());
         Box::pin(std::future::ready(Ok(addrs)))
     }
@@ -165,6 +167,8 @@ fn request_failure(error: reqwest::Error) -> io::Error {
     interrupted(error)
 }
 
+const REDIRECTS: usize = 3;
+
 /// Whether the host sits directly under `put.io` and is not the API.
 fn serves_media(host: &str) -> bool {
     host != ORIGIN
@@ -173,8 +177,8 @@ fn serves_media(host: &str) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains('.'))
 }
 
-/// The API answers a download with a redirect to a media host. The
-/// `Authorization` header goes only to the API.
+/// The API answers a download with a redirect to a media host, which can redirect to another
+/// one. The `Authorization` header goes only to the API.
 fn check_destination(url: &Url, authorized: bool) -> io::Result<()> {
     let allowed = |host| {
         if authorized {
@@ -394,7 +398,10 @@ impl<C: Fn() -> SystemTime> Media<C> {
         };
         let range = (size != 0).then_some(range.as_str());
         let (mut head, mut reply) = self.send(source, Some(token), range).await?;
-        if matches!(head.status, 302 | 307 | 308) {
+        for _ in 0..REDIRECTS {
+            if !matches!(head.status, 302 | 307 | 308) {
+                break;
+            }
             let mut locations = reply.headers().get_all(LOCATION).iter();
             let location = locations.next().ok_or_else(invalid)?;
             if locations.next().is_some() {
