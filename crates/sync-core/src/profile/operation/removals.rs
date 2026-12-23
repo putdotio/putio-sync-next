@@ -338,8 +338,7 @@ impl Profile {
                             _ => false,
                         },
                     };
-                    let folder = catalog.folder_of(scan.baseline.directory.parent, id);
-                    if eligible && folder.is_some() && folder == item.path.parent() {
+                    if eligible {
                         survey.next.push_back(Next::Download(id));
                     }
                 }

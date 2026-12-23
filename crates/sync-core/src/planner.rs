@@ -151,6 +151,8 @@ pub enum Action {
     Checking,
     /// Wait until put.io lists a checksum.
     Unlisted,
+    /// Wait until the folder has the same name on both sides.
+    FolderName,
     RenameLocal,
     Conflict,
     ReviewMissing(Side),

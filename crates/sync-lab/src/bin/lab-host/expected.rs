@@ -66,7 +66,7 @@ pub struct Expected {
 impl Folders<'_> {
     pub fn plan(&self, root: u64) -> Expected {
         let mut expected = Expected::default();
-        self.level(Path::new(""), Some(root), &mut expected);
+        self.level(Path::new(""), Some(root), true, &mut expected);
         expected
     }
 
@@ -102,7 +102,8 @@ impl Folders<'_> {
         seen
     }
 
-    fn level(&self, at: &Path, parent: Option<u64>, expected: &mut Expected) {
+    /// `named` means that every folder down to here has its put.io name.
+    fn level(&self, at: &Path, parent: Option<u64>, named: bool, expected: &mut Expected) {
         let local: BTreeMap<_, _> = self
             .local
             .iter()
@@ -132,7 +133,7 @@ impl Folders<'_> {
                 }
                 let bytes = self.local.get(&path).and_then(Option::as_ref);
                 if alone && *folder && item.folder {
-                    self.level(&path, Some(item.id), expected);
+                    self.level(&path, Some(item.id), named, expected);
                 } else if unread && self.bytes.get(&item.id) == bytes {
                     expected.matched += 1;
                 } else {
@@ -148,13 +149,17 @@ impl Folders<'_> {
             } else {
                 numbered(plain, item.id)
             };
+            let same = named && name == item.name;
             let path = at.join(name);
             if item.folder {
-                self.level(&path, Some(item.id), expected);
+                self.level(&path, Some(item.id), same, expected);
             }
-            expected
-                .plan
-                .insert((path, Some(item.id)), Action::Download);
+            let action = if named || item.folder || self.two_way {
+                Action::Download
+            } else {
+                Action::FolderName
+            };
+            expected.plan.insert((path, Some(item.id)), action);
         }
         if !self.two_way {
             return;
@@ -165,7 +170,7 @@ impl Folders<'_> {
             }
             let path = at.join(name);
             if folder {
-                self.level(&path, None, expected);
+                self.level(&path, None, named, expected);
             }
             expected.plan.insert((path, None), Action::Upload);
         }
