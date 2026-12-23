@@ -147,12 +147,18 @@ fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
             films.lab.daemon()?
         };
         assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
+        // A failed check shows the same reason alone, so require the whole sentence.
+        let reason = if headless {
+            "Token validation failed: Credential refused. Sign in again."
+        } else {
+            "Not signed in. Credential refused. Sign in again."
+        };
         films.lab.cloud.revoke();
-        shows(&daemon, "Credential refused. Sign in again.")?;
+        shows(&daemon, reason)?;
         films.lab.cloud.take_requests();
         thread::sleep(QUIET);
         assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
-        shows(&daemon, "Credential refused. Sign in again.")?;
+        shows(&daemon, reason)?;
         assert!(!warning(&daemon)?.contains(&films.lab.cloud.token()));
         daemon.kill()?;
     }
