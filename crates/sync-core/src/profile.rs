@@ -591,6 +591,7 @@ impl Profile {
         if proposal.text == self.active {
             return Ok(());
         }
+        self.return_files()?;
         let bindings = proposal.preview.bind(&self.root)?;
         if proposal.observed == proposal.text {
             if self.config()? != proposal.text {

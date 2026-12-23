@@ -680,7 +680,11 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     let file = pair.local.join("a");
     match then {
         Nothing => (),
-        Unpaired => pair.configure("")?,
+        Unpaired => {
+            pair.profile.stop(true)?;
+            pair.configure("")?;
+            pair.profile.stop(false)?;
+        }
         NewVersion => pair.catalog = listing(&[(2, "a", b"newest")])?,
         Gone => pair.catalog = listing(&[])?,
         Edited => std::fs::write(&file, b"mine")?,
@@ -698,6 +702,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
     if then == Then::Unpaired {
+        assert_eq!(found, old, "{case}");
         let outcome = pair.profile.operation(7, &request)?.outcome;
         assert_eq!(outcome, Outcome::Dropped, "{case}");
         return Ok(());

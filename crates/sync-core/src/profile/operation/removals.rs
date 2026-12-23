@@ -499,13 +499,29 @@ impl Profile {
                 continue;
             }
             let (path, claimed) = (op.local_path(), op.claimed());
-            if claimed && let Err(error) = self.undo(op) {
+            if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
                 eprintln!("Cannot undo the update of {}: {error}", path.display());
                 continue;
             }
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.resumable_download() && self.bound(&op, &settings)? != Some(Mode::Download) {
                 self.drop_download(op, |_| Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo every interrupted update while its folder pair is still configured. This moves the
+    /// user's own files back, so it also works while Sync is stopped.
+    pub(in crate::profile) fn return_files(&mut self) -> io::Result<()> {
+        let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
+        for request in requests {
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.resumable_download() && op.claimed() {
+                let path = op.local_path();
+                if let Err(error) = self.undo(op) {
+                    eprintln!("Cannot undo the update of {}: {error}", path.display());
+                }
             }
         }
         Ok(())
@@ -542,9 +558,16 @@ impl Profile {
     /// Undo an interrupted update without asking put.io. The request can publish its file again,
     /// or ends when the user changed the file in the meantime.
     fn undo(&mut self, mut op: Operation) -> io::Result<()> {
-        self.running()?;
         let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
         if self.bound(&op, &settings)?.is_none() {
+            if self.holds_backup(&op) {
+                eprintln!(
+                    "The previous version of {} can be {} in {}.",
+                    op.local_path().display(),
+                    op.backup(),
+                    op.private_place()
+                );
+            }
             return self.drop_download(op, |_| Ok(()));
         }
         let (root, identity) = op.root();
