@@ -47,7 +47,7 @@ Last green run, 23 December 2026, 85 seconds:
 
 | Boundary | Here |
 | --- | --- |
-| Shipped settings | downloads are on, and secrets go to the run directory |
+| Shipped credential store | secrets go to the run directory |
 | A new version of a file that was edited here or is still downloading | use `verify-sync-lab` |
 | A folder that was created again with a new ID | use `verify-sync-lab` |
 | Sign-in and the system credential store | use `verify-native-vault` |
