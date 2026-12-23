@@ -2,7 +2,9 @@
 
 use super::fault;
 use crate::Https;
-use putio_sdk::{AccessToken, Append, Client, Error, ErrorKind, File, FileId, Result as Reply};
+use putio_sdk::{
+    AccessToken, Append, Client, Error, ErrorKind, File, FileId, Result as Reply, Upload,
+};
 use reqwest::ClientBuilder;
 use std::io;
 use std::sync::Arc;
@@ -210,7 +212,27 @@ impl Remote {
     pub fn upload(&mut self, folder: FileId, name: &str, bytes: Vec<u8>) -> Result<(), Trouble> {
         let size = bytes.len() as u64;
         let upload = self.change(async |client| client.create_upload(name, folder, size).await)?;
-        match self.change(async |client| client.append(&upload, 0, bytes).await)? {
+        self.send(&upload, bytes)
+    }
+
+    /// Upload over a file. `check` runs after everything else and right before the only request
+    /// that can delete something.
+    pub fn overwrite(
+        &mut self,
+        folder: FileId,
+        name: &str,
+        bytes: Vec<u8>,
+        check: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> Result<(), Trouble> {
+        let size = bytes.len() as u64;
+        let upload =
+            self.change(async |client| client.create_overwrite(name, folder, size).await)?;
+        check(self).map_err(|error| Trouble::Refused(error.to_string()))?;
+        self.send(&upload, bytes)
+    }
+
+    fn send(&mut self, upload: &Upload, bytes: Vec<u8>) -> Result<(), Trouble> {
+        match self.change(async |client| client.append(upload, 0, bytes).await)? {
             Append::File(..) => Ok(()),
             _ => Err(Trouble::Unclear("put.io reported no new file.".into())),
         }

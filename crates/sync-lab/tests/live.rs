@@ -58,10 +58,12 @@ impl Case {
         library.file(films, "Film.mkv", 5_000);
         library.file(0, "sync-live-notes.txt", 50);
         let cloud = Cloud::start(library)?;
+        cloud.allow_overwrites();
         let mut live = Live::new(env!("CARGO_BIN_EXE_lab-daemon").into(), "c0ffee".into());
         live.stand_in = Some((cloud.address(), cloud.certificate().to_vec()));
         (live.killed, live.stopped, live.kib) = (4 << 20, 4 << 20, 384);
         live.limit = Duration::from_secs(120);
+        live.update = Duration::from_secs(10);
         Ok(Self {
             before: items(&cloud),
             cloud,
@@ -149,6 +151,14 @@ impl Case {
         changes
     }
 
+    /// Path of the small file on this computer.
+    fn small(&self) -> io::Result<PathBuf> {
+        let mut local = files(&self.home()?.join("local"))?.into_iter();
+        local
+            .find(|path| path.to_string_lossy().ends_with("small.bin"))
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
     fn untouched(&self) -> bool {
         items(&self.cloud) == self.before
     }
@@ -157,15 +167,24 @@ impl Case {
 #[test]
 fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let case = Case::new()?;
-    assert_eq!(case.run(|_| ())?, End::Passed);
-    assert_eq!(case.changes(), [1, 3, 3, 1]);
+    let sizes = RefCell::new(Vec::new());
+    let end = case.run(|step| {
+        if matches!(step, Step::Replaced | Step::Delete) {
+            let size = fs::metadata(case.small().unwrap()).unwrap().len();
+            sizes.borrow_mut().push(size);
+        }
+    })?;
+    assert_eq!(end, End::Passed);
+    assert_eq!(*sizes.borrow(), [64 * 1024, 96 * 1024]);
+    assert_eq!(case.changes(), [1, 4, 4, 1]);
     assert!(case.untouched());
     assert!(case.said("Revision c0ffee"));
+    assert!(case.said("put.io replaced ID ") && case.said("No second copy exists."));
     assert_eq!(fs::read_dir(case.base.path())?.count(), 0);
     let requests = case.requests();
     let media = requests.iter().filter(|r| r.contains("s1.put.io"));
     let (whole, rest): (Vec<_>, Vec<_>) = media.partition(|r| r.ends_with(" bytes=0-"));
-    assert_eq!((whole.len(), rest.len()), (3, 2), "{requests:?}");
+    assert_eq!((whole.len(), rest.len()), (4, 2), "{requests:?}");
     Ok(())
 }
 
@@ -219,10 +238,8 @@ fn wrong_bytes_fail() -> io::Result<()> {
     let case = Case::new()?;
     let end = case.run(|step| {
         if step == Step::Arrived {
-            let local = files(&case.home().unwrap().join("local")).unwrap();
-            let small = |path: &&PathBuf| path.to_string_lossy().ends_with("small.bin");
-            let path = local.iter().find(small).unwrap();
-            let mut bytes = fs::read(path).unwrap();
+            let path = case.small().unwrap();
+            let mut bytes = fs::read(&path).unwrap();
             bytes[40_000] ^= 1;
             fs::write(path, bytes).unwrap();
         }
@@ -272,15 +289,139 @@ fn lost_replies_cause_no_second_submission() -> io::Result<()> {
     let end = case.run(|step| match step {
         Step::CreateFolder | Step::Delete => case.cloud.fail(0, Fault::LostReply),
         Step::Upload => case.cloud.fail(1, Fault::LostReply),
+        Step::Replace => case.cloud.fail(3, Fault::LostReply),
         _ => (),
     })?;
     assert_eq!(end, End::Passed);
-    assert_eq!(case.changes(), [1, 3, 3, 1]);
+    assert_eq!(case.changes(), [1, 4, 4, 1]);
     assert!(case.untouched());
     let lines = case.lines.borrow();
     let unclear = lines.iter().filter(|line| line.contains("No clear answer"));
-    assert_eq!(unclear.count(), 5);
+    assert_eq!(unclear.count(), 6);
     Ok(())
+}
+
+/// Run until put.io lists the new version, and then do `action` once.
+fn replaced(case: &Case, action: impl Fn()) -> io::Result<()> {
+    let end = case.run(|step| {
+        if step == Step::Replaced {
+            action();
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert_eq!(case.changes(), [1, 4, 4, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_keeps_the_old_bytes_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    replaced(&case, || case.cloud.set_media_down(true))?;
+    assert!(case.said("did not finish the new version"));
+    assert_eq!(fs::metadata(case.small()?)?.len(), 64 * 1024);
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_creates_a_second_copy_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    replaced(&case, || {
+        let small = case.small().unwrap();
+        let second = small.to_string_lossy().replace("small.bin", "small-2.bin");
+        fs::copy(&small, second).unwrap();
+    })?;
+    assert!(case.said("can be a second copy"));
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_writes_another_file_again_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    replaced(&case, || {
+        let small = case.small().unwrap();
+        let other = small.to_string_lossy().replace("small.bin", "killed.bin");
+        let copy = case.base.path().join("copy");
+        fs::copy(&other, &copy).unwrap();
+        fs::rename(copy, other).unwrap();
+    })?;
+    assert!(case.said("wrote another file again"));
+    Ok(())
+}
+
+/// Lose the request after `skip` others of the overwrite.
+fn unclear_overwrite(skip: usize, sent: usize) -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Replace {
+            case.cloud.fail(skip, Fault::Unavailable);
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("No clear answer") && case.said("unclear if put.io replaced"));
+    assert_eq!(case.changes(), [1, 4, sent, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn an_unclear_start_of_the_overwrite_stops_the_run() -> io::Result<()> {
+    unclear_overwrite(0, 3)
+}
+
+#[test]
+fn an_unclear_overwrite_stops_the_run() -> io::Result<()> {
+    unclear_overwrite(3, 4)
+}
+
+/// Make a change just before the overwrite. The check must refuse and leave everything as it is.
+fn refused_overwrite(
+    change: impl Fn(&mut Library, (u64, u64, String)) -> io::Result<()>,
+) -> io::Result<()> {
+    let case = Case::new()?;
+    let expected = RefCell::new(None);
+    let end = case.run(|step| {
+        if step == Step::Replace {
+            let mut found = items(&case.cloud).into_iter().rev();
+            let small = found.find(|item| item.2.ends_with("small.bin")).unwrap();
+            case.cloud
+                .library(|library| change(library, small))
+                .unwrap();
+            *expected.borrow_mut() = Some(items(&case.cloud));
+        } else if step == Step::Problem
+            && let Some(expected) = expected.borrow_mut().take()
+        {
+            assert_eq!(items(&case.cloud), expected);
+        }
+    })?;
+    assert!(expected.borrow().is_none());
+    assert_eq!(end, End::Failed);
+    assert!(case.said("was not replaced"));
+    assert_eq!(case.changes()[..3], [1, 4, 3]);
+    Ok(())
+}
+
+#[test]
+fn no_overwrite_while_the_root_folder_has_the_same_name() -> io::Result<()> {
+    refused_overwrite(|library, (_, _, name)| {
+        library.file(0, name, 10);
+        Ok(())
+    })
+}
+
+#[test]
+fn no_overwrite_in_a_renamed_folder() -> io::Result<()> {
+    refused_overwrite(|library, (_, folder, _)| library.rename(folder, "Holiday"))
+}
+
+#[test]
+fn no_overwrite_after_the_folder_is_gone() -> io::Result<()> {
+    refused_overwrite(|library, (_, folder, _)| library.remove(folder))
+}
+
+#[test]
+fn no_overwrite_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
+    refused_overwrite(|library, (id, ..)| library.overwrite(id, 10).map(drop))
 }
 
 #[test]

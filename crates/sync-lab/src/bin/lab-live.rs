@@ -104,7 +104,7 @@ mod command {
             SCHEDULE.1.as_secs() / 60
         );
         println!(
-            "Not checked: a new version of a file that is already on this computer, two-way folders, uploads by Sync and sign-in."
+            "Not checked: a new version of a file that was edited on this computer or is still downloading, a folder that was created again, two-way folders, uploads by Sync and sign-in."
         );
         Ok(live.run(&env::temp_dir(), &token, say))
     }

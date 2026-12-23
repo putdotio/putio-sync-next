@@ -75,6 +75,7 @@ struct Session {
     name: String,
     parent: u64,
     length: usize,
+    overwrite: bool,
     /// Bytes in storage. `None` before the first chunk and after a cancel.
     stored: Option<Vec<u8>>,
     /// The offset storage reports. It moves when a chunk ends, even in a cut.
@@ -126,6 +127,7 @@ struct State {
     stuck: Option<String>,
     damaged: Option<String>,
     hiding: bool,
+    overwrites: bool,
     page: usize,
 }
 
@@ -191,6 +193,7 @@ impl Cloud {
             stuck: None,
             damaged: None,
             hiding: false,
+            overwrites: false,
             page: 1000,
         }));
         let (stop, stopped) = oneshot::channel();
@@ -263,6 +266,11 @@ impl Cloud {
     /// Leave the last item out of every listing and its total. A harness must notice.
     pub fn hide_last_item(&self, hide: bool) {
         lock(&self.state).hiding = hide;
+    }
+
+    /// Accept uploads that replace a file. Sync must never send one, so any other run fails on it.
+    pub fn allow_overwrites(&self) {
+        lock(&self.state).overwrites = true;
     }
 
     /// Send only the first block of files with this name.
@@ -1085,7 +1093,8 @@ impl State {
             fields.insert(key, String::from_utf8(STANDARD.decode(value).ok()?).ok()?);
         }
         let enabled = |key| fields.get(key).map(String::as_str) == Some("true");
-        if !enabled("no-torrent") || enabled("overwrite") {
+        let overwrite = enabled("overwrite");
+        if !enabled("no-torrent") || (overwrite && !self.overwrites) {
             return None;
         }
         let location = format!("https://{UPLOADED}/files/{:032x}", self.uploads.len());
@@ -1093,6 +1102,7 @@ impl State {
             name: fields.remove("name")?,
             parent: fields.get("parent_id")?.parse().ok()?,
             length: call.header("Upload-Length")?.parse().ok()?,
+            overwrite,
             stored: None,
             saved: 0,
             recorded: 0,
@@ -1167,7 +1177,10 @@ impl State {
         session.recorded = end;
         if let Some(done) = slot.take_if(|session| session.length == end) {
             let bytes = done.stored.unwrap_or_default().into();
-            let Some((id, crc32)) = self.library.upload(done.parent, &done.name, bytes) else {
+            let saved = self
+                .library
+                .upload(done.parent, &done.name, bytes, done.overwrite);
+            let Some((id, crc32)) = saved else {
                 return tus(StatusCode::INTERNAL_SERVER_ERROR, vec![]);
             };
             headers.push(("Putio-File-Id", id.to_string()));

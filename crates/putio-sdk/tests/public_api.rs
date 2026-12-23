@@ -739,6 +739,29 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
 }
 
 #[test]
+fn tus_replaces_only_on_request() {
+    use putio_sdk::FileId;
+    let net = Network::default();
+    let mut client = net.client();
+    let parent = FileId::new(5);
+    net.reply(201, &[TUS, ("Location", LOCATION)], "");
+    ready(client.create_upload("test", parent, 3)).unwrap();
+    net.reply(201, &[TUS, ("Location", LOCATION)], "");
+    ready(client.create_overwrite("test", parent, 3)).unwrap();
+    let sent = net.take();
+    let metadata = sent
+        .iter()
+        .map(|sent| header(sent, "Upload-Metadata").unwrap());
+    assert_eq!(
+        metadata.collect::<Vec<_>>(),
+        [
+            "name dGVzdA==,parent_id NQ==,no-torrent dHJ1ZQ==,overwrite ZmFsc2U=",
+            "name dGVzdA==,parent_id NQ==,no-torrent dHJ1ZQ==,overwrite dHJ1ZQ==",
+        ]
+    );
+}
+
+#[test]
 fn tus_rejects_invalid_input_before_sending() {
     use putio_sdk::FileId;
     let net = Network::default();
