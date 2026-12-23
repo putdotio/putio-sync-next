@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use rusqlite::Connection;
 use std::fs;
 use std::io;
 use std::thread;
@@ -69,7 +70,18 @@ fn existing_files_are_read_once_while_commands_still_answer() -> io::Result<()> 
     };
     check(daemon.settled_plan("films")?);
     daemon.call(Command::Stop)?;
-    thread::sleep(Duration::from_millis(300));
+    let db = Connection::open(lab.profile().join("runtime.sqlite")).map_err(io::Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let query = "SELECT count(*) FROM digests";
+        let saved = db.query_row(query, [], |row| row.get::<_, u64>(0));
+        if saved.as_ref().is_ok_and(|saved| *saved == SMALL + 1) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{saved:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(db);
     daemon.kill()?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.call(Command::Start)?;

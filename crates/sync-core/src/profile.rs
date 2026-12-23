@@ -300,9 +300,10 @@ impl Profile {
             .ok_or_else(|| io::Error::other("Revision exhausted."))?;
         bindings.check(&parse(&text)?.2)?;
         self.persist(revision, &text, &bindings, None)?;
-        if self.bindings != bindings {
-            self.reads.clear();
-        }
+        self.reads.retain(|account, name| {
+            let root = bindings.root(account, name);
+            root.is_some() && root == self.bindings.root(account, name)
+        });
         self.bindings = bindings;
         self.active = text;
         self.revision = revision;
@@ -317,7 +318,7 @@ impl Profile {
 
     /// Forget which files still need reading. The next plan finds them again.
     pub fn discard_reads(&self) {
-        self.reads.clear();
+        self.reads.retain(|_, _| false);
     }
 
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {

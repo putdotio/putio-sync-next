@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use rusqlite::Connection;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_core::folders::{Catalog, Entry, FileId, Mode, PlanItem};
-use sync_core::planner::Action;
+use sync_core::planner::{Action, Version};
 use sync_core::profile::{Profile, SavePhase};
 use tempfile::TempDir;
 
@@ -135,6 +136,69 @@ fn settled(profile: &Profile, full: &Catalog, pair: &str) -> io::Result<Vec<Plan
     }
 }
 
+/// Wait until the database holds the results of `count` files.
+fn saved(disk: &Disk, count: u64) -> io::Result<()> {
+    let db = Connection::open(disk.root.join("runtime.sqlite")).map_err(io::Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let query = "SELECT count(*) FROM digests";
+        let found = db.query_row(query, [], |row| row.get::<_, u64>(0));
+        if found.as_ref().is_ok_and(|found| *found == count) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "{found:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_finished_file_is_saved_before_a_large_one_is_read() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let size = 1 << 40;
+    let mut full = Catalog::new(
+        7,
+        [
+            entry(1, 0, "Films", true),
+            entry(2, 0, "Music", true),
+            entry(6, 2, "Static Bloom.flac", false),
+            Entry {
+                version: Some(Version { size, crc32: 0 }),
+                ..entry(8, 2, "large", false)
+            },
+        ],
+    )?
+    .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    fs::File::create(disk.music.join("large"))?.set_len(size)?;
+    let profile = disk.configured(&full)?;
+    let plan = profile.plan(&full, "music")?;
+    assert!(plan.iter().all(|item| item.action == Action::Checking));
+    saved(&disk, 1)?;
+    let start = Instant::now();
+    drop(profile);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn changing_one_folder_pair_keeps_the_reads_of_another() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let mut profile = disk.configured(&full)?;
+    profile.stop(true)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    let moved = disk.films.with_file_name("Moved");
+    fs::create_dir(&moved)?;
+    let config = disk
+        .config()
+        .replace(&format!("{:?}", disk.films), &format!("{moved:?}"));
+    let token = profile.preview(&full, 2, config)?.token.clone();
+    profile.apply(&full, &token, |_| Ok(()))?;
+    profile.stop(false)?;
+    saved(&disk, 1)
+}
+
 #[test]
 fn an_existing_file_is_synced_only_when_its_bytes_match_the_listed_version() -> io::Result<()> {
     let disk = Disk::new()?;
@@ -191,7 +255,7 @@ fn stop_holds_reading_and_a_restart_keeps_what_was_read() -> io::Result<()> {
 }
 
 #[test]
-fn a_file_that_cannot_be_read_is_a_conflict_until_start() -> io::Result<()> {
+fn a_file_that_cannot_be_read_is_a_conflict_until_it_changes_or_start() -> io::Result<()> {
     let disk = Disk::new()?;
     let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
     full.verify_bytes(6, b"music")?;
@@ -205,8 +269,17 @@ fn a_file_that_cannot_be_read_is_a_conflict_until_start() -> io::Result<()> {
         settled(&profile, &full, "music")?[0].action,
         Action::Conflict
     );
+    profile.stop(true)?;
+    profile.stop(false)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    assert_eq!(
+        settled(&profile, &full, "music")?[0].action,
+        Action::Conflict
+    );
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-    assert_eq!(settled(&profile, &full, "music")?, []);
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    saved(&disk, 1)?;
+    assert_eq!(profile.plan(&full, "music")?, []);
     Ok(())
 }
 

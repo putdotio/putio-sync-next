@@ -12,6 +12,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BATCH: usize = 256;
+/// Reading a file this large may take minutes, so earlier results are saved first.
+const LARGE: u64 = 64 * 1024 * 1024;
+/// Another reader of the database makes a save fail at once.
+const SAVE_ATTEMPTS: u32 = 5;
+const SAVE_PAUSE: Duration = Duration::from_millis(50);
+const SAVE_AGAIN: Duration = Duration::from_secs(5);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,9 +54,11 @@ struct State {
     dropped: bool,
     held: bool,
     closed: bool,
+    /// The last save failed.
+    unsaved: bool,
     /// Finished, not saved yet.
     done: Vec<Digest>,
-    failed: BTreeSet<(Vec<u8>, u64, Stamp)>,
+    failed: BTreeMap<(Vec<u8>, u64), Stamp>,
     /// Finished since the last plan of their folder pair, which may still list them.
     finished: BTreeMap<Key, BTreeSet<(u64, Stamp)>>,
 }
@@ -70,10 +78,19 @@ impl Shared {
 
     fn save(&self) -> bool {
         let done = self.lock().done.clone();
-        let saved = self.digests.save(&done).is_ok();
+        let saved = (0..SAVE_ATTEMPTS).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(SAVE_PAUSE);
+            }
+            self.digests.save(&done).is_ok()
+        });
+        let mut state = self.lock();
         if saved {
-            self.lock().done.drain(..done.len());
+            state.done.drain(..done.len());
+        } else if !state.unsaved {
+            eprintln!("Cannot save which files were read. A restart reads them again.");
         }
+        state.unsaved = !saved;
         saved
     }
 
@@ -87,6 +104,17 @@ impl Shared {
                 self.save();
                 return None;
             }
+            let first = state
+                .folders
+                .values()
+                .find_map(|folder| folder.files.front());
+            let waits = state.held || first.is_none_or(|file| file.stamp.size >= LARGE);
+            if saved && waits && !state.done.is_empty() {
+                drop(state);
+                saved = self.save();
+                state = self.lock();
+                continue;
+            }
             if !state.held {
                 let next = state.folders.iter_mut().find_map(|(key, folder)| {
                     let file = folder.files.pop_front()?;
@@ -99,16 +127,13 @@ impl Shared {
                     return next;
                 }
             }
-            if saved && !state.done.is_empty() {
-                drop(state);
-                saved = self.save();
-                state = self.lock();
-                continue;
-            }
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = if saved {
+                let wait = self.wake.wait(state);
+                wait.unwrap_or_else(PoisonError::into_inner)
+            } else {
+                let wait = self.wake.wait_timeout(state, SAVE_AGAIN);
+                wait.unwrap_or_else(PoisonError::into_inner).0
+            };
             saved = true;
         }
     }
@@ -130,6 +155,7 @@ impl Shared {
                     if state.done.is_empty() {
                         last_save = Instant::now();
                     }
+                    state.failed.remove(&(scope.clone(), file.inode));
                     state.done.push(Digest {
                         scope,
                         inode: file.inode,
@@ -143,7 +169,7 @@ impl Shared {
                     }
                 }
                 (Outcome::Unreadable, Some(scope)) if !dropped => {
-                    state.failed.insert((scope, file.inode, file.stamp));
+                    state.failed.insert((scope, file.inode), file.stamp);
                 }
                 _ => (),
             }
@@ -227,13 +253,16 @@ impl Reads {
         self.shared.wake.notify_one();
     }
 
-    pub(super) fn clear(&self) {
+    /// Drop the unread files of every other folder pair.
+    pub(super) fn retain(&self, keep: impl Fn(u64, &str) -> bool) {
         let mut state = self.shared.lock();
-        state.folders.clear();
-        state.finished.clear();
-        state.failed.clear();
-        state.dropped = true;
-        self.shared.cancel.store(true, Ordering::Relaxed);
+        let keep = |key: &Key| keep(key.0, &key.1);
+        state.folders.retain(|key, _| keep(key));
+        state.finished.retain(|key, _| keep(key));
+        if state.current.as_ref().is_some_and(|(key, _)| !keep(key)) {
+            state.dropped = true;
+            self.shared.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Everything known about the files of one folder. `None` marks a file that cannot be read.
@@ -251,8 +280,8 @@ impl Reads {
         let failed: Vec<_> = state
             .failed
             .iter()
-            .filter(|(at, ..)| at == scope)
-            .map(|(_, inode, stamp)| (*inode, (*stamp, None)))
+            .filter(|((at, _), _)| at == scope)
+            .map(|((_, inode), stamp)| (*inode, (*stamp, None)))
             .collect();
         drop(state);
         let mut known = self.shared.digests.load(scope)?;

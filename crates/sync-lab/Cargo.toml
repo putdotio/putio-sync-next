@@ -25,3 +25,4 @@ unicode-normalization = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 putio-sdk = { path = "../putio-sdk" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }

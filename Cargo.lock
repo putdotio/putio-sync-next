@@ -2021,6 +2021,7 @@ dependencies = [
  "putio-sdk",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sync-client",

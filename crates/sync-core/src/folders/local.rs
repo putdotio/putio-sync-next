@@ -223,7 +223,8 @@ pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planne
     capture(dir, name, 0, &mut [])
 }
 
-/// A file with an unchanged stamp has unchanged bytes. Times are in nanoseconds.
+/// A saved write changes the stamp. A program that maps the file into memory can change bytes
+/// before that, so read again before replacing or deleting anything. Times are in nanoseconds.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Stamp {
     pub size: u64,
