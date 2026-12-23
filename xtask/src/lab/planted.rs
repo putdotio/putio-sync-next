@@ -393,7 +393,7 @@ impl Copy {
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
                 Command::new("tear")
                     .args(["test", "--host", &format!("'{host}'")])
-                    .args(["--runs", "300", "--seed", HUNT_SEED, "--no-shrink"])
+                    .args(["--runs", "300", "--seed", HUNT_SEED])
                     .output()
             }
         };

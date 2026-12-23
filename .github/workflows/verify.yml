@@ -23,20 +23,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Set up locked workspace and verify offline
-        run: |
-          unset RUSTUP_TOOLCHAIN
-          rustup toolchain install --no-self-update
-          CARGO_HOME="$(mktemp -d)"
-          export CARGO_HOME
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          cargo fetch --locked
-          tools="$(dirname "$(rustup which cargo)")"
-          sudo unshare --net bash -ec 'ip link set lo up; exec "$@"' bash \
-            setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
-            env -i HOME="$(mktemp -d)" CARGO_HOME="$CARGO_HOME" PATH="$tools:/usr/bin:/bin" \
-            CARGO_PROFILE_DEV_DEBUG="$CARGO_PROFILE_DEV_DEBUG" \
-            bash -ec 'cargo xtask doctor && cargo xtask verify --json'
+      - name: Verify offline, except the lab
+        run: bash testing/environments/ci.sh 'cargo xtask doctor && cargo xtask verify --without-lab --json'
+
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: target
+          key: lab-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: lab-
+      - name: Test the daemon in the lab offline
+        run: bash testing/environments/ci.sh 'cargo xtask lab test'
       - name: Fill a small drive
         env:
           SYNC_LAB_SMALL_DRIVE: ${{ runner.temp }}/small
@@ -46,7 +50,12 @@ jobs:
           unset RUSTUP_TOOLCHAIN
           mkdir "$SYNC_LAB_SMALL_DRIVE"
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
-          cargo test --frozen --workspace --test downloads -- --ignored --test-threads 1
+          cargo test --frozen -p sync-lab --test downloads -- --ignored --test-threads 1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   work:
     runs-on: ubuntu-24.04
@@ -55,6 +64,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: target
+          key: work-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: work-
       - name: Compare the work of the daemon with its budget
         run: |
           unset RUSTUP_TOOLCHAIN
@@ -62,12 +77,17 @@ jobs:
           command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
           cargo fetch --locked
           cargo xtask lab bench
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   bugs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1/4, 2/4, 3/4, 4/4]
+        shard: [1/6, 2/6, 3/6, 4/6, 5/6, 6/6]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -84,9 +104,20 @@ jobs:
           echo "$SHA256  $NAME.tar.gz" | sha256sum -c -
           tar -xzf "$NAME.tar.gz"
           echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: target/lab-planted/target
+          key: bugs-${{ strategy.job-index }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: bugs-${{ strategy.job-index }}-
       - name: Check that the lab catches every planted bug
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
           cargo fetch --locked
           cargo xtask lab check --shard ${{ matrix.shard }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target/lab-planted/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

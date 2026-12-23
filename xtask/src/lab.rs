@@ -10,7 +10,7 @@ const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
-const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
+const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -187,6 +187,9 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         [command] if command == "check" => planted::check("", "1/1"),
         [command, only] if command == "check" => planted::check(only, "1/1"),
+        [command] if command == "test" => super::programs::run(&[&["-p", "sync-lab"]])
+            .map(|passed| ExitCode::from(u8::from(!passed)))
+            .map_err(|error| error.to_string()),
         [command, rest @ ..] if command == "bench" => bench(rest),
         [command, rest @ ..] if command == "time" => time(rest),
         [command, rest @ ..] if command == "live" => live(rest),

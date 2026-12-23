@@ -1,10 +1,12 @@
-//! Runs the test programs of the workspace side by side. Most of them wait more than they work.
+//! Runs test programs side by side. Most of them wait more than they work, but some have deadlines,
+//! so half of the processors stay free.
 
 use super::cargo;
 use serde_json::Value;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -75,18 +77,26 @@ fn passes(program: &Program) -> bool {
     }
 }
 
-/// Build each selection of tests, then run all of their programs at once.
+/// Build each selection of tests, then run all of their programs. Every program runs, even after
+/// one fails.
 pub fn run(selections: &[&[&str]]) -> io::Result<bool> {
     let mut all = Vec::new();
     for selection in selections {
         all.extend(build(selection)?);
     }
+    let lanes = thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
+    let waiting = Mutex::new(all);
+    let next = || waiting.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    let lane = || {
+        let mut passed = true;
+        while let Some(program) = next() {
+            passed &= passes(&program);
+        }
+        passed
+    };
     Ok(thread::scope(|scope| {
-        let running: Vec<_> = all
-            .iter()
-            .map(|program| scope.spawn(move || passes(program)))
-            .collect();
-        let results = running.into_iter().map(|test| test.join().unwrap_or(false));
+        let lanes: Vec<_> = (0..lanes).map(|_| scope.spawn(lane)).collect();
+        let results = lanes.into_iter().map(|lane| lane.join().unwrap_or(false));
         results.fold(true, |all, passed| all & passed)
     }))
 }
