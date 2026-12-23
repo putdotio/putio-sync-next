@@ -79,6 +79,11 @@ impl Lab {
         store.save(&self.root.path().join("secrets.json"))
     }
 
+    /// Let this time pass for downloads that wait. A daemon notices it at its next check.
+    pub fn pass(&self, time: Duration) -> io::Result<()> {
+        host::pass(&self.root.path().join("secrets.json"), time)
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);

@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 mod journal;
 mod operation;
@@ -100,6 +101,7 @@ pub struct Profile {
     bindings: Bindings,
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
+    clock: fn() -> SystemTime,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +136,16 @@ pub enum SavePhase {
 impl Profile {
     pub fn open(root: &Path) -> io::Result<Self> {
         Self::open_with(root, |_| Ok(()))
+    }
+
+    /// Use this clock for the waits of downloads.
+    #[must_use]
+    pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
+        Self { clock, ..self }
+    }
+
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
     }
 
     pub fn open_with(
@@ -195,6 +207,7 @@ impl Profile {
             bindings,
             proposals: Default::default(),
             planned: None,
+            clock: SystemTime::now,
         };
         let pending = root.join("config.pending");
         if pending.try_exists()? {
