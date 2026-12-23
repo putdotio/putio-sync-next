@@ -83,7 +83,7 @@ impl Listener {
     async fn exchange(&mut self, dispatch: impl FnOnce(Command) -> Reply) -> io::Result<()> {
         let bytes = timeout(Duration::from_secs(1), read(&mut self.pipe)).await??;
         identity::client(&self.pipe, &self.user)?;
-        let result = dispatch(wire::receive(bytes.as_slice())?);
+        let result = wire::command(bytes.as_slice())?.map_or_else(|reply| reply, dispatch);
         timeout(Duration::from_secs(3), async {
             send(&mut self.pipe, result).await?;
             if self.pipe.read_u8().await? != b'\n' {

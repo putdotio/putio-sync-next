@@ -1,6 +1,10 @@
 //! One versioned message per direction. The transport owns peer checks and deadlines.
 
-use serde::{Serialize, de::DeserializeOwned};
+use crate::{Command, Reply};
+use serde::{
+    Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use std::io::{self, Read, Write};
 
 pub const VERSION: u16 = 9;
@@ -38,17 +42,29 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
         }
         bytes.extend_from_slice(&buf[..n]);
     }
-    let (version, message): (u16, T) = serde_json::from_slice(&bytes)?;
+    let (version, _): (u16, IgnoredAny) = serde_json::from_slice(&bytes)?;
     if version != VERSION {
-        return Err(io::Error::other("Incompatible service version."));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The app and the Sync service have different versions. Restart the service.",
+        ));
     }
+    let (_, message): (u16, T) = serde_json::from_slice(&bytes)?;
     Ok(message)
+}
+
+/// Decode a command. Return the reply for a client with another version as the inner error.
+pub(crate) fn command(stream: impl Read) -> io::Result<Result<Command, Reply>> {
+    match receive(stream) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(Err(Err(error.to_string()))),
+        result => result.map(Ok),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Command, Reply, Snapshot};
+    use crate::Snapshot;
 
     #[test]
     fn native_pipes_carry_large_commands_and_replies() -> io::Result<()> {
@@ -101,11 +117,17 @@ mod tests {
         let mut encoded = Vec::new();
         send(&mut encoded, Command::Snapshot)?;
         assert_eq!(encoded, b"[9,\"Snapshot\"]\n");
-        for input in [b"[8,\"Snapshot\"]\n".as_slice(), b"[9,\"Snapshot\"]"] {
+        for input in [
+            b"[8,\"Snapshot\"]\n".as_slice(),
+            b"[10,{\"Later\":1}]\n",
+            b"[9,\"Snapshot\"]",
+        ] {
             let (reader, mut writer) = io::pipe()?;
             writer.write_all(input)?;
             drop(writer);
-            assert!(receive::<Command>(reader).is_err());
+            let error = receive::<Command>(reader).unwrap_err();
+            let other_version = !input.starts_with(b"[9,");
+            assert_eq!(error.kind() == io::ErrorKind::Unsupported, other_version);
         }
         let mut padded = vec![b' '; MAX_FRAME - encoded.len()];
         padded.extend(encoded);
