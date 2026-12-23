@@ -2,6 +2,7 @@
 //! time. Workers fetch and check bytes, and write only private staged files.
 
 use super::auth::{Owner, Route};
+use super::pace::Pace;
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -17,6 +18,8 @@ const LONGEST: Duration = Duration::from_secs(900);
 /// A check forgets this wait.
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 const SHORT: Duration = Duration::from_secs(60);
+/// The highest limit that the settings accept.
+const FULL: u32 = 1_048_576;
 
 /// When the service downloads.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +55,7 @@ impl Backoff {
 
 struct Pair {
     settings: folders::Pair,
+    pace: Pace,
     source: Option<Source>,
     check: Instant,
     checks: Backoff,
@@ -72,6 +76,7 @@ impl Pair {
     fn new(settings: folders::Pair) -> Self {
         Self {
             settings,
+            pace: Pace::new(FULL),
             source: None,
             check: Instant::now(),
             checks: Backoff::default(),
@@ -130,12 +135,15 @@ impl Pair {
 
     /// Set aside every file that needs as much space. The smallest of the others goes next, so
     /// that a second failure ends the round.
-    fn no_space(&mut self, profile: &Profile, next: &Next, error: &io::Error) {
+    fn no_space(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
         let Some(source) = &self.source else {
             return;
         };
         let missing = |next: &Next| profile.missing_bytes(source, next).unwrap_or(0);
-        let full = missing(next);
+        let full = missing(&next);
+        if full == 0 {
+            return self.fail(profile, account, next, error);
+        }
         let others = std::mem::take(&mut self.next).into_iter();
         let mut others: Vec<_> = others.map(|next| (missing(&next), next)).collect();
         others.retain(|(size, _)| *size < full);
@@ -179,6 +187,7 @@ pub(super) struct Downloads {
     /// The account and settings revision that `pairs` belongs to.
     current: Option<(u64, u64)>,
     route: Option<Route>,
+    pace: Pace,
     pairs: BTreeMap<String, Pair>,
     workers: JoinSet<Fetched>,
     running: HashMap<Id, Worker>,
@@ -199,6 +208,7 @@ impl Downloads {
             schedule: schedule.filter(|schedule| schedule.at_once > 0),
             current: None,
             route: None,
+            pace: Pace::new(FULL),
             pairs: BTreeMap::new(),
             workers: JoinSet::new(),
             running: HashMap::new(),
@@ -213,7 +223,7 @@ impl Downloads {
         let limit = profile.deadlines().media().ok().flatten();
         let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
         if let Some(wait) = limit.filter(|_| !self.pairs.is_empty()) {
-            let minutes = wait.as_secs().div_ceil(60);
+            let minutes = wait.as_secs().div_ceil(60).max(1);
             return Some(format!(
                 "Downloads wait. put.io asked for a pause of {minutes} min."
             ));
@@ -326,12 +336,19 @@ impl Downloads {
             return Ok(());
         }
         let wanted = profile.download_pairs(account)?;
+        self.pace.set(profile.current()?.1);
         let mut old = std::mem::take(&mut self.pairs);
-        for (name, settings) in wanted {
+        for (name, mut settings) in wanted {
+            let limit = settings.download_limit_kib.take();
             let kept = old.remove(&name).filter(|pair| pair.connects(&settings));
-            let mut pair = kept.unwrap_or_else(|| Pair::new(settings));
-            pair.check = Instant::now();
-            pair.checks = Backoff::default();
+            let mut pair = kept.unwrap_or_else(|| Pair::new(settings.clone()));
+            if pair.settings != settings {
+                pair.settings = settings;
+                pair.check = Instant::now();
+                pair.checks = Backoff::default();
+            }
+            pair.pace.set(limit.unwrap_or(FULL));
+            pair.survey = Some(Instant::now());
             self.pairs.insert(name, pair);
         }
         self.cancel(|worker| {
@@ -414,9 +431,11 @@ impl Downloads {
             Ok(Some(fetch)) => {
                 if pair.full.is_some_and(|full| missing >= full) {
                     pair.has_space();
+                    pair.recovered();
                 }
                 let (cancel, cancelled) = watch::channel(false);
                 let (route, limits) = (route.clone(), profile.deadlines());
+                let paces = [self.pace.clone(), pair.pace.clone()];
                 let request = fetch.operation().id.clone();
                 let handle = runtime.handle().clone();
                 let worker = self.workers.spawn_blocking_on(
@@ -428,8 +447,14 @@ impl Downloads {
                                 return Ok(());
                             }
                             let file = op.mapping.id;
-                            let fetched =
-                                route.fetch(limits, file, (offset, size), stage, cancelled.clone());
+                            let fetched = route.fetch(
+                                limits,
+                                file,
+                                (offset, size),
+                                stage,
+                                paces,
+                                cancelled.clone(),
+                            );
                             handle.block_on(fetched)
                         })
                     },
@@ -454,7 +479,7 @@ impl Downloads {
                 if limited(profile, &error) {
                     pair.next.push_back(key);
                 } else if error.kind() == io::ErrorKind::StorageFull {
-                    pair.no_space(profile, &key, &error);
+                    pair.no_space(profile, account, key, &error);
                 } else if destination_was_missing(&error) {
                     pair.pause("download", &error);
                 } else {
@@ -513,7 +538,7 @@ impl Downloads {
             }
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) if error.kind() == io::ErrorKind::StorageFull => {
-                pair.no_space(profile, &next, &error);
+                pair.no_space(profile, account, next, &error);
             }
             Err(error) => pair.fail(profile, account, next, &error),
         }

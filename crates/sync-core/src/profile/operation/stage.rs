@@ -1,4 +1,5 @@
 use super::{Operation, Poll, Profile, stale};
+use rustix::fs::{AtFlags, statat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -44,6 +45,25 @@ impl Profile {
         }
         op.staging = Some(staging);
         Ok(scratch)
+    }
+
+    /// Bytes that this request already saved.
+    pub(super) fn staged_bytes(&self, op: &Operation) -> io::Result<u64> {
+        match statat(self.scratch(op)?, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(0),
+            entry => u64::try_from(entry?.st_size).map_err(io::Error::other),
+        }
+    }
+
+    /// Whether the missing bytes of this request fit next to those of every other request.
+    pub(super) fn check_space(
+        &self,
+        op: &Operation,
+        scratch: &File,
+        prefix: u64,
+    ) -> io::Result<()> {
+        let staged = |other: &Operation| self.staged_bytes(other).unwrap_or(0);
+        self.journal.check_space(op, scratch, prefix, staged)
     }
 
     pub(super) fn scratch(&self, op: &Operation) -> io::Result<File> {

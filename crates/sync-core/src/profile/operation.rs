@@ -918,7 +918,7 @@ impl Profile {
         op.original(&self.seen, &poll)?;
         self.check_download_overlap(&op)?;
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
-        self.journal.check_space(&op, &scratch, 0)?;
+        self.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
         observe(Boundary::Intent)?;
         Ok(op)
@@ -1463,7 +1463,7 @@ impl Profile {
         };
         let access = match op.outcome {
             Outcome::Intent => {
-                self.journal.check_space(op, scratch, 0)?;
+                self.check_space(op, scratch, 0)?;
                 OFlags::CREATE | OFlags::EXCL
             }
             _ => OFlags::APPEND,
@@ -1509,8 +1509,7 @@ impl Profile {
         let mut stage = self.open_stage(op, scratch, source, false, observe)?;
         let prefix = self.seen.receipt(scratch, &op.stage())?.ok_or_else(stale)?;
         let suffix = op.suffix(prefix, source)?;
-        self.journal
-            .check_space(op, scratch, prefix.content.version.size)?;
+        self.check_space(op, scratch, prefix.content.version.size)?;
         stage.write_all(suffix)?;
         stage.sync_all()?;
         scratch.sync_all()?;

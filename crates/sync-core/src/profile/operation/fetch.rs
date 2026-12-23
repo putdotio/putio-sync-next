@@ -150,7 +150,7 @@ impl Profile {
         let meta = stage.metadata()?;
         let offset = meta.len();
         op.check_prefix(meta.ino(), offset, &source)?;
-        self.journal.check_space(&op, &scratch, offset)?;
+        self.check_space(&op, &scratch, offset)?;
         let lease = self.running.lease(id, self.deadlines());
         Ok(Started::Fetch(Fetch {
             op,

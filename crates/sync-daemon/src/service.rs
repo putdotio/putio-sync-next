@@ -25,6 +25,7 @@ pub use auth::Network;
 mod downloads;
 pub use downloads::Schedule;
 mod folders;
+mod pace;
 #[cfg(feature = "fixture")]
 mod recovery;
 #[cfg(test)]

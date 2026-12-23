@@ -46,13 +46,17 @@ impl Case {
         Ok(daemon)
     }
 
-    /// Pair a second folder too.
     fn two_pairs(&self, other: u64) -> io::Result<Daemon> {
+        self.limited_pair(1_048_576, other)
+    }
+
+    /// Pair `Films` with its own limit, and a second folder.
+    fn limited_pair(&self, kib: u32, other: u64) -> io::Result<Daemon> {
         let daemon = self.start()?;
         let second = self.lab.local("other")?;
         let config = format!(
             "download_limit_kib = 1048576\n\
-         [folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\n\
+         [folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\ndownload_limit_kib = {kib}\n\
          [folders.{ACCOUNT}.pairs.other]\nlocal = {second:?}\nremote = {other}\nmode = 'download'\n",
             self.local, self.remote
         );
@@ -467,15 +471,124 @@ fn processor_time(process: u32) -> io::Result<f64> {
 }
 
 #[test]
+fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
+    let case = Case::new(4, HOUR, |library, remote| {
+        for index in 0..4 {
+            library.file(remote, format!("{index}.mkv"), 4_096_000);
+        }
+    })?;
+    let daemon = case.start()?;
+    let limit = |kib| {
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        daemon.call(Command::SetLimit { revision, kib })
+    };
+    limit(1000)?;
+    daemon.pair("films", &case.local, case.remote)?;
+    assert!(case.receiving()?);
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(files(&case.local)?.len(), 0);
+    limit(500)?;
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(files(&case.local)?.len(), 0);
+    limit(1_048_576)?;
+    case.synced()?;
+    assert!(
+        start.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        start.elapsed()
+    );
+    let requests = sent(&case.lab.cloud);
+    assert!(
+        requests.iter().all(|line| line.ends_with("bytes=0-")),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_folder_pair_can_have_its_own_lower_limit() -> io::Result<()> {
+    let case = Case::new(2, HOUR, |library, remote| {
+        library.file(remote, "slow.mkv", 3_000_000);
+    })?;
+    let other = case.lab.cloud.library(|library| {
+        let other = library.folder(0, "Other");
+        library.file(other, "fast.mkv", 300_000);
+        other
+    });
+    let start = Instant::now();
+    let _daemon = case.limited_pair(500, other)?;
+    let fast = case.local.with_file_name("other").join("fast.mkv");
+    while !fast.try_exists()? {
+        assert_eq!(files(&case.local)?.len(), 0, "the limit does not hold");
+        assert!(start.elapsed() < Duration::from_secs(30), "no download");
+        thread::sleep(Duration::from_millis(5));
+    }
+    case.synced()?;
+    assert!(start.elapsed() > Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn interrupted_files_that_fit_together_all_finish() -> io::Result<()> {
+    let mut case = Case::new(3, HOUR, |library, remote| {
+        for index in 0..3 {
+            library.file(remote, format!("{index}.mkv"), 1_000_000);
+        }
+    })?;
+    let drive = small_drive()?;
+    case.local = drive.join("films");
+    fs::create_dir(&case.local)?;
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(100),
+    });
+    let daemon = case.pair()?;
+    let used = || -> io::Result<u64> {
+        let (mut total, mut pending) = (0, vec![drive.clone()]);
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                }
+                total += if meta.is_file() { meta.len() } else { 0 };
+            }
+        }
+        Ok(total)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while used()? < 2_000_000 {
+        assert!(Instant::now() < deadline, "too slow");
+        thread::sleep(Duration::from_millis(5));
+    }
+    daemon.call(Command::Stop)?;
+    let filler = drive.join("filler");
+    fs::write(&filler, vec![1; 700_000])?;
+    case.lab.cloud.set_link(Link::default());
+    daemon.call(Command::Start)?;
+    case.synced()?;
+    fs::remove_file(filler)?;
+    drop(daemon);
+    fs::remove_dir_all(&case.local)
+}
+
+fn small_drive() -> io::Result<PathBuf> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    Ok(drive.into())
+}
+
+#[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn a_full_drive_waits_for_space() -> io::Result<()> {
-    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
     let mut case = Case::new(4, HOUR, |library, remote| {
         for index in 0..6 {
             library.file(remote, format!("{index}.mkv"), 500_000);
         }
     })?;
-    case.local = PathBuf::from(drive).join("films");
+    case.local = small_drive()?.join("films");
     fs::create_dir(&case.local)?;
     let filler = case.local.with_file_name("filler");
     fs::write(&filler, vec![1; 2_500_000])?;
@@ -499,5 +612,7 @@ fn a_full_drive_waits_for_space() -> io::Result<()> {
             .all(|(path, bytes)| listed.get(path) == Some(bytes))
     );
     fs::remove_file(filler)?;
-    case.synced()
+    case.synced()?;
+    drop(daemon);
+    fs::remove_dir_all(&case.local)
 }

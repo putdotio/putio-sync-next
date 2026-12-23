@@ -14,11 +14,15 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Action, Command, Snapshot};
 use tempfile::TempDir;
 
+/// macOS opens a pipe before it marks it private, so a daemon that starts at that moment can keep
+/// the token input of another one open.
+static LAUNCH: Mutex<()> = Mutex::new(());
 const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Name the step that hit an operating system error. Keep the service's own messages.
@@ -74,6 +78,7 @@ impl Lab {
             let every = every.as_millis();
             format!("{at_once} {every}")
         });
+        let alone = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner);
         let child = Process::new(&self.program)
             .arg(self.profile())
             .args(args)
@@ -87,6 +92,7 @@ impl Lab {
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|error| during("start the daemon", error))?;
+        drop(alone);
         Ok(Daemon {
             child,
             profile: self.profile(),
