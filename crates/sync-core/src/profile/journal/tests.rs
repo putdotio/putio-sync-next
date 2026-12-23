@@ -200,3 +200,25 @@ fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
     }
     Ok(())
 }
+
+impl super::Journal {
+    /// Compare the reserved space of the pending requests with every row of the table. Return it
+    /// with the outcome of every saved request.
+    pub(in crate::profile) fn audit(&self) -> io::Result<(u64, Vec<super::Outcome>)> {
+        let pending = self.reservations("")?.into_iter();
+        let pending: BTreeMap<_, _> = pending.map(|(op, size)| (op.id, size)).collect();
+        let rows: Vec<(String, u64)> = {
+            let db = self.db.lock()?;
+            let mut select = db.prepare("SELECT id,reserved FROM operations").unwrap();
+            let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+            rows.unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        let mut outcomes = Vec::new();
+        for (id, _) in &rows {
+            outcomes.push(self.get(id)?.expect("a saved request").outcome);
+        }
+        let saved: BTreeMap<_, _> = rows.into_iter().filter(|(_, size)| *size > 0).collect();
+        assert_eq!(pending, saved, "{outcomes:?}");
+        Ok((saved.values().sum(), outcomes))
+    }
+}

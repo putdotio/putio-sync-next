@@ -719,6 +719,30 @@ impl Journal {
             .map_err(sql)
     }
 
+    /// The space that every request except one still reserves. Only pending requests reserve
+    /// any, so the history of finished ones costs nothing.
+    fn reservations(&self, except: &str) -> io::Result<Vec<(Operation, u64)>> {
+        let db = self.db.lock()?;
+        let mut select = db
+            .prepare(
+                "SELECT data,scope,ambiguous,reserved FROM operations WHERE id=?1 AND reserved>0",
+            )
+            .map_err(sql)?;
+        let mut found = Vec::new();
+        for id in self.pending_requests().filter(|id| *id != except) {
+            let row: Option<(Vec<u8>, Vec<u8>, bool, u64)> = select
+                .query_row([id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .optional()
+                .map_err(sql)?;
+            if let Some((data, key, ambiguous, reserved)) = row {
+                found.push((decode(id, &data, &key, ambiguous)?, reserved));
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) fn check_space(
         &self,
         op: &Operation,
@@ -729,27 +753,14 @@ impl Journal {
         let current = crate::folders::volume(scratch)?;
         let profile = crate::folders::volume(&self.db.ownership.directory)?;
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
-        let db = self.db.lock()?;
-        let mut reservations = db.prepare(
-            "SELECT id,data,scope,ambiguous,reserved FROM operations WHERE id<>?1 AND reserved>0",
-        ).map_err(sql)?;
-        let mut rows = reservations.query([&op.id]).map_err(sql)?;
         let mut others = 0_u64;
-        while let Some(row) = rows.next().map_err(sql)? {
-            let other = decode(
-                &row.get::<_, String>(0).map_err(sql)?,
-                &row.get::<_, Vec<u8>>(1).map_err(sql)?,
-                &row.get::<_, Vec<u8>>(2).map_err(sql)?,
-                row.get(3).map_err(sql)?,
-            )?;
-            if current
+        for (other, reserved) in self.reservations(&op.id)? {
+            let elsewhere = current
                 .zip(other.reservation_volume(profile))
-                .is_some_and(|(a, b)| a != b)
-            {
-                continue;
+                .is_some_and(|(a, b)| a != b);
+            if !elsewhere {
+                others = others.saturating_add(reserved.saturating_sub(staged(&other)));
             }
-            let reserved: u64 = row.get(4).map_err(sql)?;
-            others = others.saturating_add(reserved.saturating_sub(staged(&other)));
         }
         let volume = rustix::fs::fstatvfs(scratch)?;
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
