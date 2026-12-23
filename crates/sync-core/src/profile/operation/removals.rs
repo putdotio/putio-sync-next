@@ -7,8 +7,8 @@ use super::{
     Stage, Stream, stale,
 };
 use crate::folders::{
-    Bindings, Catalog, Mode, PlanItem, Poll, Settings, create_folders, destination_parent,
-    destination_was_missing, first_missing, nonce,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Settings, create_folders, destination_parent,
+    first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
@@ -350,7 +350,10 @@ impl Profile {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
-        let remote = settings.pairs[pair].remote;
+        let Pair { remote, mode, .. } = settings.pairs[pair];
+        if mode != Mode::Download {
+            return Err(stale());
+        }
         let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
         let Some(missing) = first_missing(&dir, folder)? else {
             return Ok(true);
@@ -394,6 +397,10 @@ impl Profile {
 
     fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {
         let id = op.mapping.id;
+        let started = |scratch| statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        if op.outcome == Outcome::Intent && self.scratch(op).is_ok_and(started) {
+            return Ok(false);
+        }
         if catalog.version(id) != Some(op.content)
             || !catalog.matches_file(id, op.directory.parent, &op.mapping.remote)
         {
@@ -409,7 +416,7 @@ impl Profile {
         }
         let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
         match op.destination(&self.root, &self.bindings, &settings) {
-            Err(error) if error.raw_os_error().is_none() => Ok(destination_was_missing(&error)),
+            Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
             _ => Ok(true),
         }
     }

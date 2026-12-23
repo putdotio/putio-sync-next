@@ -1,4 +1,4 @@
-use super::super::{Fetched, Goal, Outcome, Retry, Source, Started};
+use super::super::{Boundary, Fetched, Goal, Outcome, Retry, Source, Started};
 use super::Next;
 use crate::folders::{Catalog, Entry, FileId};
 use crate::planner::Version;
@@ -279,6 +279,7 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
 
     std::fs::remove_dir_all(pair.local.join("Shows"))?;
     pair.catalog = nested(&FILES)?;
+    assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
     for id in [3, 4] {
         let source = pair.source()?;
         let request = pair
@@ -316,6 +317,9 @@ fn a_download_never_follows_a_link_or_enters_another_sync_folder() -> io::Result
     std::fs::create_dir_all(shows.join("Old"))?;
     std::fs::write(shows.join(".putio-sync-root"), "0".repeat(32))?;
     assert!(request(&mut pair).is_err());
+    std::fs::remove_dir(shows.join("Old"))?;
+    assert!(request(&mut pair).is_err());
+    assert!(!shows.join("Old").try_exists()?);
     std::fs::remove_file(shows.join(".putio-sync-root"))?;
     assert!(request(&mut pair)?.is_some());
     Ok(())
@@ -334,5 +338,84 @@ fn a_download_ignores_what_happens_in_other_folders() -> io::Result<()> {
     let published = pair.publish(fetched);
     std::fs::set_permissions(&other, PermissionsExt::from_mode(0o700))?;
     assert!(matches!(published?, Outcome::Committed(_)));
+    Ok(())
+}
+
+#[test]
+fn a_two_way_folder_pair_never_gets_an_automatic_download() -> io::Result<()> {
+    let mut pair = Pair::new(&FILES)?;
+    let request = pair.request(2)?;
+    let fetched = pair.fetch(&request, b"one")?;
+    let two_way = format!(
+        "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'two-way'\n",
+        pair.local
+    );
+    pair.configure(&two_way)?;
+    assert!(pair.publish(fetched).is_err());
+    assert!(!pair.local.join("a").try_exists()?);
+    let source = pair.source()?;
+    let profile = &mut pair.profile;
+    assert!(
+        profile
+            .request_download(&source, "films", 3, |_| Ok(()))
+            .is_err()
+    );
+    profile.drop_orphans(7)?;
+    assert_eq!(profile.operation(7, &request)?.outcome, Outcome::Dropped);
+    Ok(())
+}
+
+#[test]
+fn the_same_name_in_two_folders_downloads_at_once() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    let folder = |id, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let file = |id, parent| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: "poster.jpg".into(),
+        directory: false,
+        version: Some(Version::of(b"one")),
+    };
+    let entries = [folder(90, "A"), folder(91, "B"), file(2, 90), file(3, 91)];
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    let requests = [pair.request(2)?, pair.request(3)?];
+    for request in requests {
+        let fetched = pair.fetch(&request, b"one")?;
+        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+    }
+    assert_eq!(std::fs::read(pair.local.join("B/poster.jpg"))?, b"one");
+    Ok(())
+}
+
+#[test]
+fn an_unrecorded_stage_or_a_deleted_folder_starts_a_new_request() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&FILES[..1])?;
+    let request = pair.request(2)?;
+    assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let crashed = |phase| match phase {
+        Boundary::Created => Err(io::Error::other("crash")),
+        _ => Ok(()),
+    };
+    let now = SystemTime::now();
+    let started = pair.profile.start_fetch(7, &request, now, read, crashed);
+    assert!(started.is_err());
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+
+    let request = pair.request(2)?;
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let outcome = pair.profile.operation(7, &request)?.outcome;
+    assert_eq!(outcome, Outcome::Dropped);
+    let request = pair.request(2)?;
+    let fetched = pair.fetch(&request, b"one")?;
+    assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
     Ok(())
 }

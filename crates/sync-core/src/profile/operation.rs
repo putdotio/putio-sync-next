@@ -510,6 +510,7 @@ impl Operation {
         self.check_baseline(&poll.baseline)?;
         if self.identity != poll.identity
             || self.subfolder != poll.subfolder
+            || (self.automatic() && !self.claimed() && poll.mode != crate::folders::Mode::Download)
             || (!self.automatic()
                 && !self.claimed()
                 && (self.baseline != poll.baseline.revision
@@ -1150,7 +1151,9 @@ impl Profile {
             let other = self.journal.get(id)?.ok_or_else(stale)?;
             let shared = || {
                 let names = other.resources();
-                op.resources().iter().any(|name| names.contains(name))
+                let together = op.directory == other.directory && op.identity == other.identity;
+                op.mapping.id == other.mapping.id
+                    || (together && op.resources().iter().any(|name| names.contains(name)))
             };
             if (op.automatic() && other.automatic() && shared())
                 || op.automatic() != other.automatic()

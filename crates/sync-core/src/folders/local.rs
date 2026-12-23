@@ -524,7 +524,11 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
         seen.push(part);
         match destination_parent(root, &seen) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(seen)),
-            result => drop(result?),
+            result => {
+                if marker(&result?)?.is_some() {
+                    return Err(nested_marker());
+                }
+            }
         }
     }
     Ok(None)
