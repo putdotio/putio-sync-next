@@ -66,6 +66,7 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     for item in page {
         let action = match item.action {
             Core::Matched => continue,
+            Core::Checking => Action::Checking,
             Core::Upload => Action::Upload,
             Core::Download => Action::Download,
             Core::Conflict => Action::Conflict,

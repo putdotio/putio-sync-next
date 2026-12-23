@@ -551,9 +551,21 @@ impl App {
     }
 
     fn plan(&self, fault: Plant) -> Result<Reply, Failure> {
-        let items = match self.call(fault, &self.problems(), |daemon| daemon.plan(PAIR))? {
+        let first = match self.call(fault, &self.problems(), |daemon| daemon.plan(PAIR))? {
             Ok(items) => items,
             Err(refused) => return Ok(refused),
+        };
+        self.check_safety(&first)?;
+        let checking = first
+            .iter()
+            .filter(|item| item.action == Action::Checking)
+            .map(|item| (item.path.clone(), item.remote))
+            .collect::<BTreeSet<_>>();
+        let items = if checking.is_empty() {
+            first
+        } else {
+            let settled = self.daemon()?.settled_plan(PAIR);
+            settled.map_err(broken("existing-files-are-read"))?
         };
         self.check_safety(&items)?;
         let count = |action| items.iter().filter(|item| item.action == action).count();
@@ -570,6 +582,10 @@ impl App {
             two_way: self.two_way,
         };
         let expected = folders.plan(self.remote);
+        if !checking.is_subset(&expected.unread) {
+            let message = format!("checked {checking:?}, expected {:?}", expected.unread);
+            return Err(Failure::assert("checking-has-a-reason", message));
+        }
         let (matched, expected) = (expected.matched, expected.plan);
         if found != expected {
             let only = |a: &Plan, b: &Plan| -> Vec<_> {

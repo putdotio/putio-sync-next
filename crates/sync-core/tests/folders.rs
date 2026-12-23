@@ -1,11 +1,15 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use rusqlite::Connection;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use sync_core::folders::{Catalog, Entry, FileId, Mode};
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_core::folders::{Catalog, Entry, FileId, Mode, PlanItem};
+use sync_core::planner::{Action, Version};
 use sync_core::profile::{Profile, SavePhase};
 use tempfile::TempDir;
 
@@ -92,8 +96,6 @@ impl Disk {
 
 #[test]
 fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> {
-    use sync_core::folders::PlanItem;
-    use sync_core::planner::Action;
     let disk = Disk::new()?;
     let profile = disk.configured(&catalog(7)?)?;
     let remote = Catalog::new(
@@ -121,65 +123,205 @@ fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> 
     Ok(())
 }
 
-#[test]
-fn first_plan_skips_a_file_only_when_its_listed_version_matches() -> io::Result<()> {
-    use sync_core::planner::Action;
-    let disk = Disk::new()?;
-    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
-    let profile = disk.configured(&full)?;
-    let target = disk.music.join("Static Bloom.flac");
-    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
-    full.verify_bytes(6, b"music")?;
-    assert!(profile.plan(&full, "music")?.is_empty());
-    drop(profile);
-    let profile = Profile::open(&disk.root)?;
-    assert!(profile.plan(&full, "music")?.is_empty());
-    fs::write(&target, b"other")?;
-    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
-    assert_eq!(fs::read(target)?, b"other");
-    Ok(())
+/// Plan again until every existing file has been read.
+fn settled(profile: &Profile, full: &Catalog, pair: &str) -> io::Result<Vec<PlanItem>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let plan = profile.plan(full, pair)?;
+        if plan.iter().all(|item| item.action != Action::Checking) {
+            return Ok(plan);
+        }
+        assert!(Instant::now() < deadline, "{} items", plan.len());
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait until the database holds the results of `count` files.
+fn saved(disk: &Disk, count: u64) -> io::Result<()> {
+    let db = Connection::open(disk.root.join("runtime.sqlite")).map_err(io::Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let query = "SELECT count(*) FROM digests";
+        let found = db.query_row(query, [], |row| row.get::<_, u64>(0));
+        if found.as_ref().is_ok_and(|found| *found == count) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "{found:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
-fn first_matches_share_one_hash_budget_across_directories() -> io::Result<()> {
-    use sync_core::planner::Action;
+fn a_finished_file_is_saved_before_a_large_one_is_read() -> io::Result<()> {
     let disk = Disk::new()?;
+    let size = 1 << 40;
     let mut full = Catalog::new(
         7,
         [
             entry(1, 0, "Films", true),
             entry(2, 0, "Music", true),
             entry(6, 2, "Static Bloom.flac", false),
-            entry(8, 2, "live", true),
-            entry(9, 8, "movie", false),
+            Entry {
+                version: Some(Version { size, crc32: 0 }),
+                ..entry(8, 2, "large", false)
+            },
         ],
     )?
     .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    fs::File::create(disk.music.join("large"))?.set_len(size)?;
     let profile = disk.configured(&full)?;
-    let data = vec![42; 8 * 1024 * 1024];
-    full.verify_bytes(6, &data)?;
-    full.verify_bytes(9, b"a")?;
-    fs::write(disk.music.join("Static Bloom.flac"), data)?;
-    fs::create_dir(disk.music.join("live"))?;
-    fs::write(disk.music.join("live/movie"), b"a")?;
     let plan = profile.plan(&full, "music")?;
-    assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].remote, Some(9));
-    assert_eq!(plan[0].action, Action::Conflict);
-    let track = disk.music.join("Static Bloom.flac");
-    fs::rename(track, disk.music.join("temporary"))?;
-    fs::rename(
-        disk.music.join("temporary"),
-        disk.music.join("static bloom.flac"),
-    )?;
-    let plan = profile.plan(&full, "music")?;
-    assert!(plan.iter().all(|item| item.remote != Some(9)), "{plan:?}");
+    assert!(plan.iter().all(|item| item.action == Action::Checking));
+    saved(&disk, 1)?;
+    let start = Instant::now();
+    drop(profile);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn changing_one_folder_pair_keeps_the_reads_of_another() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let mut profile = disk.configured(&full)?;
+    profile.stop(true)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    let moved = disk.films.with_file_name("Moved");
+    fs::create_dir(&moved)?;
+    let config = disk
+        .config()
+        .replace(&format!("{:?}", disk.films), &format!("{moved:?}"));
+    let token = profile.preview(&full, 2, config)?.token.clone();
+    profile.apply(&full, &token, |_| Ok(()))?;
+    profile.stop(false)?;
+    saved(&disk, 1)
+}
+
+#[test]
+fn failing_saves_do_not_slow_reading() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let files = 1_000;
+    let listed = (0..files).map(|index| entry(100 + index, 2, &format!("{index}.srt"), false));
+    let folders = [entry(1, 0, "Films", true), entry(2, 0, "Music", true)];
+    let mut full = Catalog::new(7, folders.into_iter().chain(listed))?
+        .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    for index in 0..files {
+        full.verify_bytes(100 + index, b"text")?;
+        fs::write(disk.music.join(format!("{index}.srt")), b"text")?;
+    }
+    let profile = disk.configured(&full)?;
+    let db = Connection::open(disk.root.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.execute_batch("BEGIN; SELECT count(*) FROM digests;")
+        .map_err(io::Error::other)?;
+    settled(&profile, &full, "music")?;
+    db.execute_batch("COMMIT").map_err(io::Error::other)?;
+    saved(&disk, files)
+}
+
+#[test]
+fn pausing_a_folder_pair_drops_its_reads_until_the_next_plan() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let mut profile = disk.configured(&full)?;
+    profile.stop(true)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    profile.pause(&full, 2, "music", true)?;
+    profile.stop(false)?;
+    thread::sleep(Duration::from_millis(300));
+    profile.pause(&full, 3, "music", false)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    saved(&disk, 1)
+}
+
+#[test]
+fn an_existing_file_is_synced_only_when_its_bytes_match_the_listed_version() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let profile = disk.configured(&full)?;
+    let target = disk.music.join("Static Bloom.flac");
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
+    full.verify_bytes(6, b"music")?;
+    assert_eq!(settled(&profile, &full, "music")?, []);
+    fs::write(&target, b"other")?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    assert_eq!(
+        settled(&profile, &full, "music")?[0].action,
+        Action::Conflict
+    );
+    fs::write(&target, b"longer")?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Conflict);
+    assert_eq!(fs::read(target)?, b"longer");
+    Ok(())
+}
+
+#[test]
+fn stop_holds_reading_and_a_restart_keeps_what_was_read() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let profile = disk.configured(&full)?;
+    profile.stop(true)?;
+    let checking = |profile: &Profile| -> io::Result<bool> {
+        let plan = profile.plan(&full, "music")?;
+        Ok(plan.iter().any(|item| item.action == Action::Checking))
+    };
+    assert!(checking(&profile)?);
+    drop(profile);
+    let profile = Profile::open(&disk.root)?;
+    assert!(checking(&profile)?);
+    thread::sleep(Duration::from_millis(300));
+    assert!(checking(&profile)?);
+    profile.stop(false)?;
+    assert_eq!(settled(&profile, &full, "music")?, []);
+    profile.stop(true)?;
+    drop(profile);
+    let profile = Profile::open(&disk.root)?;
+    assert_eq!(profile.plan(&full, "music")?, []);
+    let target = disk.music.join("Static Bloom.flac");
+    let before = fs::metadata(&target)?.modified()?;
+    fs::write(&target, b"other")?;
+    fs::File::options()
+        .write(true)
+        .open(&target)?
+        .set_modified(before)?;
+    assert!(checking(&profile)?);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_a_conflict_until_it_changes_or_start() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let profile = disk.configured(&full)?;
+    let target = disk.music.join("Static Bloom.flac");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000))?;
+    if fs::read(&target).is_ok() {
+        return Ok(());
+    }
+    assert_eq!(
+        settled(&profile, &full, "music")?[0].action,
+        Action::Conflict
+    );
+    profile.stop(true)?;
+    profile.stop(false)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    assert_eq!(
+        settled(&profile, &full, "music")?[0].action,
+        Action::Conflict
+    );
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    saved(&disk, 1)?;
+    assert_eq!(profile.plan(&full, "music")?, []);
     Ok(())
 }
 
 #[test]
 fn matching_requires_a_unique_local_file_and_remote_name() -> io::Result<()> {
-    use sync_core::planner::Action;
     let disk = Disk::new()?;
     let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
     let profile = disk.configured(&full)?;
@@ -208,7 +350,6 @@ fn matching_requires_a_unique_local_file_and_remote_name() -> io::Result<()> {
 
 #[test]
 fn nested_first_match_checks_the_correct_directory() -> io::Result<()> {
-    use sync_core::planner::Action;
     let disk = Disk::new()?;
     let mut full = Catalog::new(
         7,
@@ -233,17 +374,15 @@ fn nested_first_match_checks_the_correct_directory() -> io::Result<()> {
         full.verify_bytes(id, b"match")?;
         let path = folder.join("movie");
         fs::write(&path, b"match")?;
-        assert!(profile.plan(&full, pair)?.is_empty());
-        fs::write(&path, b"changed")?;
-        assert_eq!(profile.plan(&full, pair)?[0].action, Action::Conflict);
+        assert_eq!(settled(&profile, &full, pair)?, []);
+        fs::write(&path, b"moved")?;
+        assert_eq!(settled(&profile, &full, pair)?[0].action, Action::Conflict);
     }
     Ok(())
 }
 
 #[test]
 fn plan_needs_a_complete_tree_and_the_bound_root_for_just_this_pair() -> io::Result<()> {
-    use sync_core::folders::PlanItem;
-    use sync_core::planner::Action;
     let disk = Disk::new()?;
     let partial = catalog(7)?;
     let mut profile = disk.configured(&partial)?;

@@ -14,6 +14,7 @@ const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
+const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
 /// The check that must fail, and no other.
@@ -35,15 +36,17 @@ struct Bug {
     catch: Catch,
 }
 
+const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
 const FILES: &str = "local files are never lost";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
 const REMOTE: &str = "download-only never changes put.io";
 const DELETION: &str = "a failed listing never counts as a deletion";
 const STOP: &str = "Stop holds across a restart";
 const REVIEW: &str = "a preview shows what will happen";
+const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 18] = [
+const BUGS: [Bug; 21] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -187,6 +190,30 @@ const BUGS: [Bug; 18] = [
         from: "|| self.inspect(catalog, &proposal.text)? != proposal.preview\n",
         to: "|| self.inspect(catalog, &proposal.text)?.observations.len() != proposal.preview.observations.len()\n",
         catch: Catch::Hunt(&["problem-is-refused"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an unread file counts as synced",
+        file: PLANNER,
+        from: "(Kind::Unread, Kind::File(Some(_))) => Action::Checking,",
+        to: "(Kind::Unread, Kind::File(Some(_))) => Action::Matched,",
+        catch: Catch::Hunt(&["plan-matches-both-folders"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an edited file keeps its old result",
+        file: PLAN,
+        from: "Some((at, content)) if *at == stamp =>",
+        to: "Some((at, content)) if at.size == stamp.size =>",
+        catch: Catch::Test("reads", READS),
+    },
+    Bug {
+        breaks: ONCE,
+        name: "a restart reads every file again",
+        file: JOURNAL,
+        from: "filter(|scope| !scopes.contains(*scope))",
+        to: "filter(|scope| !scopes.contains(*scope) || true)",
+        catch: Catch::Test("reads", READS),
     },
 ];
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
-use sync_client::Command;
+use sync_client::{Action, Command};
 use sync_lab::meter;
 use sync_lab::{Daemon, Lab, Library, Link, WINDOW};
 use tempfile::TempDir;
@@ -29,7 +29,7 @@ const FOLDERS: &str = "new folders";
 const CUTS: &str = "truncations";
 /// Varies while the daemon works, so only the idle step keeps it.
 const WAKEUPS: &str = "wakeups";
-const IDLE_STEP: &str = "7 idle";
+const IDLE_STEP: &str = "9 idle";
 const CALLS: [(&str, &str); 16] = [
     ("openat", OPENS),
     ("fsync", SYNCS),
@@ -54,6 +54,8 @@ pub struct Workload {
     folders: u64,
     files: u64,
     local: u64,
+    /// put.io files that already have a local copy.
+    copies: usize,
     /// Timed scans per process, and the pause before each one. The small library stays below the
     /// request limit. The large one pauses until the limit resets.
     pub scans: usize,
@@ -66,6 +68,7 @@ pub const WORKLOADS: [Workload; 2] = [
         folders: 40,
         files: 5_000,
         local: 1_000,
+        copies: 300,
         scans: 15,
         pause: Duration::ZERO,
     },
@@ -74,6 +77,7 @@ pub const WORKLOADS: [Workload; 2] = [
         folders: 700,
         files: 32_000,
         local: 0,
+        copies: 0,
         scans: 3,
         pause: WINDOW,
     },
@@ -207,7 +211,13 @@ pub fn check_plan(found: usize, expected: usize) -> io::Result<()> {
 
 fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, Counts>, u64)> {
     let (library, films) = prepare(workload);
-    let expected = library.tree(films).len();
+    let tree = library.tree(films);
+    let expected = tree.len();
+    let copies = tree
+        .iter()
+        .filter_map(|(path, id)| Some((path.clone(), library.bytes(*id).ok()?)))
+        .take(workload.copies)
+        .collect::<Vec<_>>();
     let trace = Trace::new(daemon)?;
     let lab = Lab::new(trace.program(), library)?;
     let local = lab.local("films")?;
@@ -239,6 +249,21 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         }
         daemon.plan("films")?;
         steps.end("6 scan local files")?;
+    }
+    if !copies.is_empty() {
+        for (path, bytes) in &copies {
+            let path = local.join(path);
+            fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+            fs::write(path, bytes)?;
+        }
+        thread::sleep(QUIET);
+        daemon.plan("films")?;
+        steps.end("7 read existing files")?;
+        let checking = |item: &sync_client::PlanItem| item.action == Action::Checking;
+        if daemon.plan("films")?.iter().any(checking) {
+            return Err(io::Error::other("A file was not read, or was read twice."));
+        }
+        steps.end("8 scan read files")?;
     }
     thread::sleep(IDLE);
     steps.end(IDLE_STEP)?;

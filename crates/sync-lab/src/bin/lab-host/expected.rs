@@ -59,6 +59,8 @@ pub struct Expected {
     pub plan: Plan,
     /// Files that need nothing, because the local copy has the same bytes.
     pub matched: usize,
+    /// Items whose local copy has the same size, so only its bytes can tell.
+    pub unread: BTreeSet<(PathBuf, Option<u64>)>,
 }
 
 impl Folders<'_> {
@@ -68,11 +70,14 @@ impl Folders<'_> {
         expected
     }
 
-    fn same_file(&self, item: &Item, siblings: &[&Item], path: &Path) -> bool {
+    fn same_size(&self, item: &Item, siblings: &[&Item], path: &Path) -> bool {
         let clash = |other: &&&Item| key(&other.name) == key(&item.name);
         let local = self.local.get(path).and_then(Option::as_ref);
         siblings.iter().filter(clash).count() == 1
-            && local.is_some_and(|local| self.bytes.get(&item.id) == Some(local))
+            && local.is_some_and(|local| {
+                let remote = self.bytes.get(&item.id);
+                remote.is_some_and(|remote| remote.len() == local.len())
+            })
     }
 
     /// Every item a settings preview lists, with its original name.
@@ -121,9 +126,14 @@ impl Folders<'_> {
                 == 1;
             if let Some(folder) = local.get(item.name.as_str()) {
                 let path = at.join(&item.name);
+                let unread = self.same_size(item, &remote, &path);
+                if unread {
+                    expected.unread.insert((path.clone(), Some(item.id)));
+                }
+                let bytes = self.local.get(&path).and_then(Option::as_ref);
                 if alone && *folder && item.folder {
                     self.level(&path, Some(item.id), expected);
-                } else if self.same_file(item, &remote, &path) {
+                } else if unread && self.bytes.get(&item.id) == bytes {
                     expected.matched += 1;
                 } else {
                     expected

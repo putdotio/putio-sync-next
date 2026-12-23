@@ -87,6 +87,7 @@ fn render(snapshot: Snapshot) -> String {
             }
             for item in plan.items {
                 let action = match item.action {
+                    Action::Checking => "Checking existing file",
                     Action::Download => "Download",
                     Action::Upload => "Upload",
                     Action::Conflict => "Conflict: keep both copies",

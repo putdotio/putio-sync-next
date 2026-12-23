@@ -618,7 +618,7 @@ fn version_one_claim_migrates_atomically() -> io::Result<()> {
     let case = Case::new()?;
     drop(interrupted(&case, "Backup")?);
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-    db.execute_batch("DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; PRAGMA user_version=1").unwrap();
+    db.execute_batch("DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; PRAGMA user_version=1").unwrap();
     drop(db);
     case.hold("Migrating")?;
     let owner = case.spawn()?;
@@ -633,7 +633,7 @@ fn version_one_claim_migrates_atomically() -> io::Result<()> {
     };
     assert_eq!(version(), 1);
     let _next = case.start()?;
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 3);
     other(&case)?;
     assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
     assert!(case.plan()?.is_empty());

@@ -405,6 +405,7 @@ impl Owner {
                 self.deferred = None;
                 self.listing = Listing::Unverified;
                 profile.discard_previews();
+                profile.discard_reads();
                 auth.logout()?;
                 Command::Snapshot
             }

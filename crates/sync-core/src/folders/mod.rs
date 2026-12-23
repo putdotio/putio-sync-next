@@ -6,9 +6,9 @@ mod plan;
 pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
-use local::Root;
 pub(crate) use local::{
-    Staging, Volume, capture, destination_parent, directory_key, receipt, volume,
+    Outcome, Root, Staging, Stamp, Volume, capture, destination_parent, directory_key,
+    read_existing, receipt, volume,
 };
 pub use local::{destination_was_missing, root_was_missing};
 pub use plan::PlanItem;
@@ -80,6 +80,24 @@ struct Binding {
     paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<Staging>,
+}
+
+impl Bindings {
+    pub(crate) fn root(&self, account: u64, name: &str) -> Option<&Root> {
+        Some(&self.0.get(&account)?.get(name)?.root)
+    }
+
+    /// The folder of a pair that is not paused.
+    pub(crate) fn active(&self, account: u64, name: &str) -> Option<&Root> {
+        let binding = self.0.get(&account)?.get(name)?;
+        (!binding.paused).then_some(&binding.root)
+    }
+
+    /// The identity of every paired folder.
+    pub(crate) fn scopes(&self) -> io::Result<BTreeSet<Vec<u8>>> {
+        let bindings = self.0.values().flat_map(BTreeMap::values);
+        bindings.map(|binding| binding.root.key()).collect()
+    }
 }
 
 impl Binding {
