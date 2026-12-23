@@ -91,7 +91,6 @@ impl Profile {
             || op.subfolder != poll.subfolder
             || poll.observed.contains(&file.identity)
             || !poll.items.contains(item)
-            || catalog.version(id) != Some(file.content.version)
         {
             return Err(stale());
         }
@@ -306,7 +305,11 @@ impl Profile {
                 Some(op)
                     if item.action == Action::ReviewMissing(Side::Local)
                         && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
-                        && !scan.observed.contains(&file.identity) =>
+                        && !scan.observed.contains(&file.identity)
+                        && catalog.version(id).is_some_and(|version| {
+                            version == file.content.version
+                                || self.journal.can_download(&key, id, version, catalog)
+                        }) =>
                 {
                     let removed =
                         self.confirm_removal(op, file, item, catalog, &read, &mut observe)?;
