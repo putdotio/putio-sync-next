@@ -338,6 +338,14 @@ impl Downloads {
         (found != sync_client::Downloads::default()).then_some(found)
     }
 
+    /// Look at put.io again.
+    pub(super) fn check_now(&mut self, name: &str) {
+        if let Some(pair) = self.pairs.get_mut(name) {
+            pair.checks = Backoff::default();
+            pair.check = Instant::now();
+        }
+    }
+
     /// Look at put.io again, and try every file of this folder pair.
     pub(super) fn retry(&mut self, name: &str) {
         if let Some(pair) = self.pairs.get_mut(name) {
@@ -347,9 +355,8 @@ impl Downloads {
             pair.trouble = None;
             pair.has_space();
             pair.surveys = Backoff::default();
-            pair.checks = Backoff::default();
-            pair.check = Instant::now();
         }
+        self.check_now(name);
     }
 
     /// Ready once a worker ended.

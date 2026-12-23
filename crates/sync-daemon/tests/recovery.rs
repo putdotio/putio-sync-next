@@ -181,7 +181,21 @@ impl Case {
         Ok(())
     }
 
+    /// The proposed changes.
     fn plan(&self) -> io::Result<Vec<sync_client::PlanItem>> {
+        let mut items = self.listed()?;
+        items.retain(|item| !matches!(item.action, Action::Deleted | Action::DeletedInside));
+        Ok(items)
+    }
+
+    /// Files that were deleted here and are still on put.io.
+    fn deleted(&self) -> io::Result<Vec<PathBuf>> {
+        let mut items = self.listed()?;
+        items.retain(|item| item.action == Action::Deleted);
+        Ok(items.into_iter().map(|item| item.path).collect())
+    }
+
+    fn listed(&self) -> io::Result<Vec<sync_client::PlanItem>> {
         Ok(self
             .call(Command::Plan {
                 account: 7,
@@ -414,7 +428,7 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
         assert!(output.status.success(), "{:?}", output.stderr);
         Ok(String::from_utf8(output.stdout).unwrap())
     };
-    assert!(cli(&["plan", "7", "films"])?.contains("Review missing local copy"));
+    assert!(cli(&["plan", "7", "films"])?.contains("\nDeleted here, kept on put.io | "));
     let rescan = ["operation", "rescan", "7", "2", "films"];
     assert!(cli(&rescan)?.contains("RemovedLocally"));
     assert!(cli(&["plan", "7", "films"])?.contains("No changes proposed."));

@@ -63,7 +63,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 40] = [
+const BUGS: [Bug; 41] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -383,6 +383,14 @@ const BUGS: [Bug; 40] = [
         from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
         to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
+    },
+    Bug {
+        breaks: "a deleted file returns when the user asks for it",
+        name: "a restart forgets which files to restore",
+        file: JOURNAL,
+        from: "        load_restores(&tx, &mut downloads)?;\n",
+        to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
+        catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
     },
 ];
 

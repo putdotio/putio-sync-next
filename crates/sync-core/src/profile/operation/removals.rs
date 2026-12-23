@@ -11,7 +11,7 @@ use crate::folders::{
     Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Successor,
     create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
-use crate::planner::{Action, Baseline, Receipt, Side};
+use crate::planner::{Action, Baseline, Receipt};
 use rustix::fs::{AtFlags, statat};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -49,7 +49,7 @@ pub struct Survey {
     pub checking: bool,
     /// More requests no longer fit, and `next` leaves them out. Survey again at once.
     pub dropping: bool,
-    /// The last removal by the user that this survey recorded.
+    /// The last removal by the user that this survey recorded. A later survey can find more.
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
     pub stuck: Vec<(String, io::Error)>,
@@ -110,53 +110,6 @@ impl Operation {
 }
 
 impl Profile {
-    fn confirm_removal(
-        &mut self,
-        mut op: Operation,
-        file: Receipt,
-        item: &PlanItem,
-        catalog: &Catalog,
-        read: &impl Fn() -> io::Result<Source>,
-        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<Operation> {
-        observe(Boundary::ConfirmingRemoval)?;
-        let id = op.mapping.id;
-        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), (false, true))?;
-        if op.directory != poll.baseline.directory
-            || op.identity != poll.identity
-            || op.subfolder != poll.subfolder
-            || poll.observed.contains(&file.identity)
-            || !poll.items.contains(item)
-        {
-            return Err(stale());
-        }
-        op.id = nonce()?;
-        op.revision = self.revision;
-        op.baseline = poll.baseline.revision;
-        op.change = Change::Remove;
-        op.replaced_at = None;
-        op.streamed = false;
-        op.overtaken = false;
-        op.outcome = Outcome::Removed(file);
-        op.remote = poll.remote;
-        op.local = super::generation(&poll.local, &op.mapping.local, &op.change)?;
-        self.journal.finish(&op, Some(poll.baseline), |phase| {
-            observe(phase)?;
-            if *read()?.catalog != *catalog {
-                return Err(stale());
-            }
-            let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
-            let dir = op.destination(&self.root, &self.bindings, &settings)?;
-            match statat(&dir, &op.mapping.local, AtFlags::SYMLINK_NOFOLLOW) {
-                Err(rustix::io::Errno::NOENT) => Ok(()),
-                Err(error) => Err(error.into()),
-                Ok(_) => Err(stale()),
-            }
-        })?;
-        observe(Boundary::Removed)?;
-        Ok(op)
-    }
-
     /// Record the new IDs of overwritten files, each group in its folder. Return the new IDs that
     /// still wait, and whether another survey can record more.
     fn follow(
@@ -417,21 +370,25 @@ impl Profile {
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let successors = renewed.successors;
+        let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
         let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
+        self.end_restores(&key, &scan, catalog, &moving)?;
+        let gone = self.journal.gone(&key, catalog);
+        let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let mut survey = Survey {
             again: again || more,
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
             dropping: !unfit.left.is_empty(),
+            removed,
             ..Survey::default()
         };
-        let gone = self.journal.gone(&key, catalog);
         let ending = |item: &PlanItem| {
             let mut ending = unfit.running.values().chain(unfit.left.values());
             ending.any(|path| *path == item.path)
@@ -453,38 +410,25 @@ impl Profile {
                     survey.next.push_back(Next::Resume(op.id));
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
-                Some(op)
-                    if item.action == Action::ReviewMissing(Side::Local)
-                        && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
-                        && !scan.observed.contains(&file.identity)
-                        && catalog.version(id).is_some_and(|version| {
-                            version == file.content.version
-                                || self.journal.can_download(&key, id, version, catalog, &gone)
-                        }) =>
-                {
-                    let removed =
-                        self.confirm_removal(op, file, item, catalog, &read, &mut observe)?;
-                    survey.removed = Some(removed);
-                }
                 previous if item.action == Action::Download => {
                     let Some(version) = catalog.version(id) else {
                         continue;
                     };
                     let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
+                    let follows = |file: Receipt, parent, name: &str| {
+                        version != file.content.version
+                            && scan.observed.contains(file.identity)
+                            && catalog.matches_file(id, parent, name)
+                            && allowed()
+                    };
                     let eligible = match previous {
+                        Some(_) if self.journal.is_restoring(&key, id) => true,
                         None => allowed(),
                         Some(op) => match op.outcome {
                             Outcome::Removed(file) => version != file.content.version && allowed(),
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
-                                version != file.content.version
-                                    && item.path == op.local_path()
-                                    && scan.observed.contains(&file.identity)
-                                    && catalog.matches_file(
-                                        id,
-                                        op.directory.parent,
-                                        &op.mapping.remote,
-                                    )
-                                    && allowed()
+                                item.path == op.local_path()
+                                    && follows(file, op.directory.parent, &op.mapping.remote)
                             }
                             _ => false,
                         },
@@ -534,7 +478,7 @@ impl Profile {
     }
 
     /// Create the folder of a new download. A missing folder that held downloads before was removed
-    /// by the user and stays removed.
+    /// by the user and stays removed, unless the user wants this file back.
     fn open_destination(&self, source: &Source, pair: &str, id: u64) -> io::Result<bool> {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
@@ -553,10 +497,8 @@ impl Profile {
             parent: remote,
             root_marker: root.marker.clone().ok_or_else(stale)?,
         };
-        if self
-            .journal
-            .held(&scope(&directory, &root.key()?)?, &missing)
-        {
+        let key = scope(&directory, &root.key()?)?;
+        if !self.journal.is_restoring(&key, id) && self.journal.held(&key, &missing) {
             return Ok(false);
         }
         create_folders(&dir, folder)?;
@@ -879,11 +821,27 @@ impl Profile {
             // Something is missing. The drive can have disappeared in the meantime.
             present()?;
             self.keep_attempts(&op, true)?;
+            if self.left_stage(&op) {
+                self.journal
+                    .end_restores(&op.pair_key()?, &[op.mapping.id])?;
+            }
             return self.drop_download(op, |_| Ok(()));
         }
         op.outcome = Outcome::Verified(op.receipt().ok_or_else(stale)?);
         op.retry = None;
         self.journal.save(&op, |_| Ok(()))
+    }
+
+    /// Whether the new file already left private storage. Then the user saw it in the folder.
+    fn left_stage(&self, op: &Operation) -> bool {
+        match self.cancellation_scratch(op) {
+            Ok(Some(scratch)) => {
+                let entry = statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW);
+                matches!(entry, Err(rustix::io::Errno::NOENT))
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// Whether the only copy of the previous version can be in private storage.

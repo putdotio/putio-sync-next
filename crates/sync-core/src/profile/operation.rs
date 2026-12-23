@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 mod fetch;
 mod previous;
 mod removals;
+mod restore;
 mod rollback;
 mod stage;
 pub mod upload;

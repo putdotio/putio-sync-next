@@ -50,7 +50,7 @@ pub(in crate::profile::operation) fn listing(files: &[(u64, &str, &[u8])]) -> io
 }
 
 impl Pair {
-    fn new(files: &[(u64, &str, &[u8])]) -> io::Result<Self> {
+    pub fn new(files: &[(u64, &str, &[u8])]) -> io::Result<Self> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
         let (root, local) = (base.join("profile"), base.join("films"));

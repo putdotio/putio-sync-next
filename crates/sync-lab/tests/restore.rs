@@ -1,0 +1,337 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_client::{Action, Command, Snapshot};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const HOUR: Duration = Duration::from_secs(3600);
+const LIMIT: Duration = Duration::from_secs(60);
+
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+struct Case {
+    lab: Lab,
+    local: PathBuf,
+    remote: u64,
+}
+
+impl Case {
+    fn new(at_once: usize, fill: impl FnOnce(&mut Library, u64)) -> io::Result<Self> {
+        let mut library = Library::new(19);
+        let remote = library.folder(0, "Films");
+        fill(&mut library, remote);
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((at_once, HOUR));
+        let local = lab.local("films")?;
+        Ok(Self { lab, local, remote })
+    }
+
+    fn start(&self) -> io::Result<Daemon> {
+        self.lab.headless(&self.lab.cloud.token())
+    }
+
+    /// The put.io files with these IDs, by their local path.
+    fn listed(&self, ids: &[u64]) -> io::Result<Files> {
+        self.lab.cloud.library(|library| {
+            let files = library.tree(self.remote).into_iter();
+            let files = files.filter(|(_, id)| ids.contains(id));
+            files
+                .map(|(path, id)| Ok((path, library.bytes(id)?)))
+                .collect()
+        })
+    }
+
+    /// Wait as long as more files arrive.
+    fn wait(&self, expected: &Files) -> io::Result<()> {
+        let (mut last, mut deadline) = (0, Instant::now() + LIMIT);
+        loop {
+            let found = files(&self.local)?;
+            if found == *expected {
+                return Ok(());
+            }
+            if found.len() != last {
+                (last, deadline) = (found.len(), Instant::now() + LIMIT);
+            }
+            assert!(Instant::now() < deadline, "{last} files do not match");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Take the requests for file bytes. Any request that changes put.io fails the test.
+    fn sent(&self) -> Vec<String> {
+        let mut requests = self.lab.cloud.take_requests();
+        for line in &requests {
+            let read =
+                line.starts_with("GET ") || line.starts_with("POST /v2/files/list/continue?");
+            assert!(read, "{line}");
+        }
+        requests.retain(|line| line.starts_with("GET https://s1.put.io/"));
+        requests
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    let deadline = Instant::now() + LIMIT;
+    while !done()? {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn restore(daemon: &Daemon, remote: u64) -> io::Result<Snapshot> {
+    daemon.call(Command::RestoreDeleted {
+        account: ACCOUNT,
+        name: "films".into(),
+        remote,
+    })
+}
+
+/// Look at both folders again, and wait until that is done.
+fn look_again(daemon: &Daemon) -> io::Result<()> {
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    thread::sleep(Duration::from_secs(1));
+    until("still busy", || {
+        let folders = daemon.call(Command::Folders)?.folders;
+        Ok(folders.is_some_and(|folders| folders.pairs[0].downloads.is_none()))
+    })
+}
+
+/// The IDs of the deleted files. Nothing else may be in the plan.
+fn deleted(daemon: &Daemon) -> io::Result<Vec<u64>> {
+    let plan = daemon.plan("films")?;
+    let files = plan.iter();
+    let files = files.filter(|item| item.action != Action::DeletedInside);
+    let ids = files.map(|item| {
+        assert_eq!(item.action, Action::Deleted, "{item:?}");
+        item.remote.expect("an ID")
+    });
+    Ok(ids.collect())
+}
+
+fn files(root: &Path) -> io::Result<Files> {
+    let (mut found, mut pending) = (Files::new(), vec![root.to_owned()]);
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let (name, path) = (entry.file_name(), entry.path());
+            if name.to_string_lossy().starts_with(".putio-sync") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.strip_prefix(root).map_err(io::Error::other)?;
+                found.insert(name.to_owned(), fs::read(&path)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[test]
+fn restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards() -> io::Result<()> {
+    let mut ids = Vec::new();
+    let case = Case::new(1, |library, remote| {
+        let show = library.folder(remote, "Show");
+        ids.push(library.file(show, "01.mkv", 1_500_000));
+        ids.push(library.file(show, "02.mkv", 1_000));
+        ids.push(library.file(remote, "deleted.mkv", 1_000));
+        ids.push(library.file(remote, "kept.mkv", 1_000));
+    })?;
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    case.wait(&case.listed(&ids)?)?;
+    fs::remove_dir_all(case.local.join("Show"))?;
+    fs::remove_file(case.local.join("deleted.mkv"))?;
+    daemon.kill()?;
+
+    let daemon = case.start()?;
+    look_again(&daemon)?;
+    assert_eq!(deleted(&daemon)?, ids[..3]);
+    assert!(restore(&daemon, ids[3]).is_err());
+    assert!(restore(&daemon, case.remote).is_err());
+    case.wait(&case.listed(&ids[3..])?)?;
+    case.sent();
+
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(10),
+    });
+    restore(&daemon, ids[0])?;
+    until("no download", || Ok(!case.sent().is_empty()))?;
+    thread::sleep(Duration::from_millis(100));
+    restore(&daemon, ids[1])?;
+    assert_eq!(files(&case.local)?.len(), 1);
+    assert_eq!(case.sent(), [""; 0]);
+    daemon.kill()?;
+    let daemon = case.start()?;
+    let expected = case.listed(&[ids[0], ids[1], ids[3]])?;
+    case.wait(&expected)?;
+    let requests = case.sent();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let resumed = requests.iter().filter(|line| !line.ends_with("bytes=0-"));
+    assert_eq!(resumed.count(), 1, "{requests:?}");
+    look_again(&daemon)?;
+    assert_eq!(files(&case.local)?, expected);
+    assert_eq!(deleted(&daemon)?, ids[2..3]);
+
+    fs::remove_dir_all(case.local.join("Show"))?;
+    look_again(&daemon)?;
+    daemon.kill()?;
+    let daemon = case.start()?;
+    look_again(&daemon)?;
+    assert_eq!(deleted(&daemon)?, ids[..3]);
+    assert_eq!(files(&case.local)?, case.listed(&ids[3..])?);
+    assert_eq!(case.sent(), [""; 0]);
+    assert_eq!(case.lab.cloud.take_unexpected(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<()> {
+    const COUNT: u64 = 300;
+    let long = "long name ".repeat(20);
+    let mut show = 0;
+    let mut other = 0;
+    let case = Case::new(4, |library, remote| {
+        show = library.folder(remote, "Show");
+        for season in 0..COUNT / 30 {
+            let season = library.folder(show, format!("Season {season:03} {long}end"));
+            for index in 0..30 {
+                library.file(season, format!("Episode {index:02} {long}end.mkv"), 10);
+            }
+        }
+        other = library.file(remote, "other.mkv", 10);
+    })?;
+    let ids: Vec<_> = case.lab.cloud.library(|library| {
+        let files = library.items(case.remote).into_iter();
+        files
+            .filter(|item| !item.folder)
+            .map(|item| item.id)
+            .collect()
+    });
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    let all = case.listed(&ids)?;
+    let step = |name: &str, start: Instant| println!("{name}: {:?}", start.elapsed());
+    let start = Instant::now();
+    case.wait(&all)?;
+    step("downloaded", start);
+    for path in all.keys() {
+        fs::remove_file(case.local.join(path))?;
+    }
+    let start = Instant::now();
+    look_again(&daemon)?;
+    step("removals recorded", start);
+
+    let start = Instant::now();
+    let reply = daemon.call(Command::Plan {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    step("plan", start);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let plan = reply.folders.and_then(|folders| folders.plan);
+    let plan = plan.expect("a plan");
+    assert_eq!(plan.total, 0);
+    assert!(plan.next.is_some() && plan.items.len() < ids.len());
+    assert_eq!(deleted(&daemon)?.len(), ids.len());
+
+    let start = Instant::now();
+    restore(&daemon, show)?;
+    step("restore", start);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    until("nothing returns", || Ok(files(&case.local)?.len() > 5))?;
+    let start = Instant::now();
+    let plan = daemon.plan("films")?;
+    step("plan during the downloads", start);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let left = plan.iter().filter(|item| item.action == Action::Deleted);
+    let left: Vec<_> = left.map(|item| item.remote).collect();
+    assert_eq!(left, [Some(other)]);
+    let restored: Vec<_> = ids.iter().copied().filter(|id| *id != other).collect();
+    case.wait(&case.listed(&restored)?)?;
+    look_again(&daemon)?;
+    assert_eq!(deleted(&daemon)?, [other]);
+    assert_eq!(files(&case.local)?.len(), restored.len());
+    Ok(())
+}
+
+/// Removals are recorded in turns, so commands and other downloads do not wait for all of them.
+/// `RESTORE_COUNT` changes the number of files for a measurement.
+#[test]
+fn many_removals_leave_time_for_commands_and_other_downloads() -> io::Result<()> {
+    let count = std::env::var("RESTORE_COUNT").ok();
+    let count: usize = count
+        .map_or(Ok(200), |text| text.parse())
+        .map_err(io::Error::other)?;
+    let case = Case::new(4, |library, remote| {
+        for index in 0..count {
+            library.file(remote, format!("Episode {index:04}.mkv"), 10);
+        }
+    })?;
+    let ids = || -> Vec<u64> {
+        case.lab.cloud.library(|library| {
+            let files = library.items(case.remote).into_iter();
+            files
+                .filter(|item| !item.folder)
+                .map(|item| item.id)
+                .collect()
+        })
+    };
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    let all = case.listed(&ids())?;
+    case.wait(&all)?;
+    look_again(&daemon)?;
+    for path in all.keys() {
+        fs::remove_file(case.local.join(path))?;
+    }
+    let new = case
+        .lab
+        .cloud
+        .library(|library| library.file(case.remote, "new.mkv", 10));
+    case.sent();
+    let cursor = daemon.call(Command::Snapshot)?.cursor;
+    let start = Instant::now();
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    let (mut longest, mut started) = (Duration::ZERO, None);
+    let (mut last, mut changed) = (0, start);
+    while changed.elapsed() < Duration::from_secs(1) || last < count as u64 {
+        let call = Instant::now();
+        let steps = daemon.call(Command::Snapshot)?.cursor - cursor;
+        longest = longest.max(call.elapsed());
+        if steps != last {
+            (last, changed) = (steps, Instant::now());
+        }
+        if started.is_none() && !case.sent().is_empty() {
+            started = Some((start.elapsed(), steps));
+        }
+        assert!(start.elapsed() < LIMIT * 5, "removals are not recorded");
+    }
+    let (started, before) = started.expect("a download");
+    println!(
+        "{count}: longest answer {longest:?}, other file after {started:?} and {before} steps, total {:?}",
+        changed - start
+    );
+    assert!(
+        before < count as u64,
+        "the new file waited for every removal"
+    );
+    case.wait(&case.listed(&[new])?)?;
+    assert_eq!(deleted(&daemon)?.len(), count);
+    Ok(())
+}

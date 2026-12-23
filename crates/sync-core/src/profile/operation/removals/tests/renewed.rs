@@ -746,7 +746,9 @@ fn many_new_ids_are_recorded_in_steps() -> io::Result<()> {
             for name in &names {
                 std::fs::remove_file(pair.local.join(name))?;
             }
-            pair.survey()?;
+            for _ in 0..2 {
+                pair.survey()?;
+            }
         }
         pair.catalog = files(200, if deleted { b"new" } else { b"same" })?;
         let mut found = Vec::new();

@@ -481,6 +481,7 @@ impl Owner {
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
             | Command::Retry { account, .. }
+            | Command::RestoreDeleted { account, .. }
                 if *account != active()? =>
             {
                 return Err(super::changed());
@@ -490,7 +491,7 @@ impl Owner {
             | Command::Stop
             | Command::Start
             | Command::Retry { .. } => command,
-            Command::Plan { account, name } => {
+            Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {
                 refresh = Some((
                     *account,
                     vec![profile.plan_root(*account, name)?],

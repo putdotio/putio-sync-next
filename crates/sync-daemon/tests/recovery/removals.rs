@@ -2297,16 +2297,17 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
         fs::write(&marker, b"")?;
     }
     let before = case.call(Command::Snapshot)?.cursor;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(Command::Snapshot)?.cursor, before);
     drop(owner);
     let owner = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     let event = case.call(rescan(2))?;
     assert_eq!(event.operation.unwrap().outcome, Outcome::RemovedLocally);
     let mut removed = event.cursor;
     assert_eq!(removed, before + 1);
     assert!(case.plan()?.is_empty());
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(rescan(2))?.cursor, removed);
     drop(owner);
     let owner = case.start()?;
@@ -2405,13 +2406,8 @@ fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
         remote: Some(2),
         action: Action::Download,
     };
-    let plan = case.plan()?;
-    assert!(plan.contains(&download));
-    assert!(plan.contains(&sync_client::PlanItem {
-        path: other.into(),
-        remote: Some(3),
-        action: Action::ReviewMissingLocal,
-    }));
+    assert!(case.plan()?.contains(&download));
+    assert_eq!(case.deleted()?, [Path::new(other)]);
     let result = case.call(rescan(2))?;
     assert_eq!(result.operation.unwrap().local, moved);
     assert_eq!(fs::read(case.local.join(moved))?, b"new");
@@ -2522,7 +2518,7 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     }
     drop(profile);
     let _restart = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
     for name in [MOVIE, "MOVIE.MP4"] {
         case.files(&[(3, name, b"old")])?;
@@ -2897,7 +2893,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
                 case.files(&[(2, MOVIE, b"new")])?;
             }
             case.release()?;
-            assert!(reply.join().unwrap().is_err());
+            assert_eq!(reply.join().unwrap().is_err(), !local);
             Ok(())
         })?;
         assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
@@ -2910,7 +2906,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
     }
     case.crash(owner, "Recording", rescan(2))?;
     let owner = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
     case.crash(owner, "Removed", rescan(2))?;
     let _owner = case.start()?;

@@ -4,6 +4,7 @@ mod local;
 mod plan;
 mod seen;
 
+pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};

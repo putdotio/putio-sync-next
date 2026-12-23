@@ -264,8 +264,9 @@ fn a_replaced_folder_downloads_only_new_bytes() -> io::Result<()> {
     expected.insert("Show/edited.mkv".into(), b"mine".to_vec());
     case.wait("no new version", |found| Ok(*found == expected))?;
     let plan = daemon.settled_plan("films")?;
-    assert_eq!(plan.len(), 1, "{plan:?}");
-    assert_eq!(plan[0].action, Action::Conflict);
+    let actions: Vec<_> = plan.iter().map(|item| item.action).collect();
+    let deleted = [Action::DeletedInside, Action::Deleted];
+    assert_eq!(actions, [&[Action::Conflict][..], &deleted].concat());
     assert_eq!(sent(&case.lab.cloud).len(), 1);
     Ok(())
 }
