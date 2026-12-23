@@ -167,3 +167,52 @@ fn journal_failure_stops_before_body_and_keeps_the_client_blocked() -> io::Resul
     assert_eq!(profile.deadlines().media()?, None);
     Ok(())
 }
+
+#[test]
+fn refusals_without_a_wait_time_pause_only_downloads_for_longer_each_time() -> io::Result<()> {
+    for host in [ORIGIN, MEDIA] {
+        let root = profile_root()?;
+        let profile = Profile::open(root.path())?;
+        let deadlines = profile.deadlines();
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+        let refused = || (Some(0), reply(429, "Content-Length: 0", ""));
+        let pauses = [1, 2, 4, 8, 16, 32, 60, 60];
+        let script = pauses
+            .iter()
+            .map(|_| refused())
+            .chain([(Some(0), success()), refused()]);
+        serve_at(
+            deadlines.clone(),
+            host,
+            script,
+            |runtime, media, account| {
+                let at = |second: u64| UNIX_EPOCH + Duration::from_secs(100 + second);
+                let mut media = Media::new(media.client.clone(), deadlines.clone(), {
+                    let clock = clock.clone();
+                    move || at(clock.get())
+                });
+                let mut ask = |kind: Option<ErrorKind>| {
+                    let mut stage = Vec::new();
+                    let result = runtime.block_on(media.stream(account, FILE, 0, 3, &mut stage));
+                    assert_eq!(result.err().map(|error| error.kind()), kind);
+                };
+                let busy = Some(ErrorKind::WouldBlock);
+                for pause in pauses {
+                    ask(busy);
+                    let due = clock.get() + pause;
+                    assert_eq!(deadlines.media().unwrap(), Some(at(due)));
+                    assert_eq!(deadlines.api().unwrap(), None);
+                    let late = deadlines.refused_media(at(clock.get())).unwrap();
+                    assert_eq!(late, at(due), "a late refusal extended the pause");
+                    clock.set(due - 1);
+                    ask(busy);
+                    clock.set(due);
+                }
+                ask(None);
+                ask(busy);
+                assert_eq!(deadlines.media().unwrap(), Some(at(clock.get() + 1)));
+            },
+        );
+    }
+    Ok(())
+}

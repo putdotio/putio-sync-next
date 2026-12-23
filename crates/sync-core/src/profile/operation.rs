@@ -1335,6 +1335,12 @@ impl Profile {
         }
         let source = match read() {
             Ok(source) => source,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && self.deadlines().api()?.is_some_and(|at| at > now) =>
+            {
+                return Err(error);
+            }
             Err(error) => return self.defer_read(op, now, error, observe),
         };
         if source.catalog.account() != op.directory.account

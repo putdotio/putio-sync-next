@@ -262,9 +262,14 @@ impl<C: Fn() -> SystemTime> Media<C> {
                 .collect(),
             body: Vec::new(),
         };
-        self.limit = head.rate_limit((self.clock)());
-        if let Some(limit) = self.limit {
-            if authorization.is_some() {
+        let now = (self.clock)();
+        self.limit = head.rate_limit(now);
+        let refused = head.status == 429;
+        if let Some(limit) = &mut self.limit {
+            if refused && limit.unspecified(now) {
+                limit.retry_at = self.deadlines.refused_media(now)?;
+                self.deadlines.record_media(limit.retry_at)?;
+            } else if authorization.is_some() {
                 self.origin_limit = Some(limit.retry_at);
                 self.deadlines.record_api(limit.retry_at)?;
             } else {
@@ -274,8 +279,11 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if invalid_header {
             return Err(invalid());
         }
-        if head.status == 429 {
+        if refused {
             return Err(ErrorKind::WouldBlock.into());
+        }
+        if matches!(head.status, 200 | 206) {
+            self.deadlines.accepted_media();
         }
         Ok((head, reply))
     }

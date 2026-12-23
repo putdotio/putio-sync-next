@@ -59,6 +59,14 @@ pub struct RateLimit {
     pub limit: Option<u64>,
 }
 
+impl RateLimit {
+    /// Whether the server gave no usable time, so `retry_at` is only a default.
+    pub fn unspecified(&self, now: SystemTime) -> bool {
+        !self.reset.is_some_and(|reset| reset > now)
+            && !self.retry_after.is_some_and(|wait| !wait.is_zero())
+    }
+}
+
 /// Underlying failure. Display and Debug omit raw input and transport details.
 pub enum Cause {
     /// Original transport error. Its message may contain private data.

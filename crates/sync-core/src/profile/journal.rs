@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,8 @@ pub enum Boundary {
 
 struct Database {
     connection: Mutex<Connection>,
+    /// Download refusals without a wait time since a download was last accepted.
+    refusals: AtomicU32,
     ownership: Ownership,
 }
 
@@ -396,6 +399,7 @@ impl Journal {
         Ok(Self {
             db: Arc::new(Database {
                 connection: Mutex::new(db),
+                refusals: AtomicU32::new(0),
                 ownership: Ownership { owner, directory },
             }),
             downloads,
@@ -919,6 +923,21 @@ impl Deadlines {
 
     pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
         self.record("media", deadline)
+    }
+
+    /// When to ask again after a refusal without a wait time. The pause covers the whole account
+    /// and doubles up to one minute. Refusals of requests sent before the pause do not extend it.
+    pub fn refused_media(&self, now: SystemTime) -> io::Result<SystemTime> {
+        if let Some(at) = self.media()?.filter(|at| *at > now) {
+            return Ok(at);
+        }
+        let refusals = self.0.refusals.fetch_add(1, Ordering::Relaxed);
+        let pause = Duration::from_secs(1 << refusals.min(6)).min(Duration::from_secs(60));
+        now.checked_add(pause).ok_or_else(invalid)
+    }
+
+    pub fn accepted_media(&self) {
+        self.0.refusals.store(0, Ordering::Relaxed);
     }
 
     fn record(&self, scope: &str, deadline: SystemTime) -> io::Result<()> {
