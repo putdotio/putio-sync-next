@@ -421,10 +421,13 @@ impl Profile {
                             && catalog.matches_file(id, parent, name)
                             && allowed()
                     };
-                    let eligible = match previous {
-                        Some(_) if self.journal.is_restoring(&key, id) => true,
-                        None => allowed(),
-                        Some(op) => match op.outcome {
+                    let eligible = match (scan.tracked.get(&id), previous) {
+                        (_, Some(_)) if self.journal.is_restoring(&key, id) => true,
+                        (Some(own), Some(_)) => {
+                            follows(own.file, own.directory.parent, &own.mapping.remote)
+                        }
+                        (_, None) => allowed(),
+                        (None, Some(op)) => match op.outcome {
                             Outcome::Removed(file) => version != file.content.version && allowed(),
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
                                 item.path == op.local_path()

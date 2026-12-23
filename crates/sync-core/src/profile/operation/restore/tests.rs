@@ -442,6 +442,39 @@ fn a_profile_from_before_restores_keeps_its_deleted_files() -> io::Result<()> {
     Ok(())
 }
 
+/// The user puts an old folder back after a file was restored into a new one with its name.
+#[test]
+fn a_file_deleted_from_a_folder_put_back_stays_deleted() -> io::Result<()> {
+    for recorded in [false, true] {
+        let mut pair = synced()?;
+        let (show, away) = (pair.local.join("Show"), pair.private("away"));
+        fs::rename(&show, &away)?;
+        pair.survey()?;
+        pair.restore(2)?;
+        pair.arrives(2, b"one")?;
+        if recorded {
+            pair.delete("Show/01.mkv")?;
+            pair.survey()?;
+        }
+        pair.delete("Show")?;
+        fs::rename(&away, &show)?;
+        assert_eq!(pair.reread()?, []);
+        assert_eq!(pair.listed()?, (vec![], vec![]));
+        pair.delete("Show/01.mkv")?;
+        pair.delete("04.mkv")?;
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.survey()?, []);
+        let mut pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.profile.plan(&pair.catalog, "films")?, []);
+        assert_eq!(pair.listed()?, (vec![], vec![5, 2]));
+        pair.restore(2)?;
+        pair.arrives(2, b"one")?;
+        assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()));
+    }
+    Ok(())
+}
+
 /// The user writes another file into the deleted one and moves it, so both have the same number.
 #[test]
 fn a_file_returns_although_another_file_has_its_number() -> io::Result<()> {

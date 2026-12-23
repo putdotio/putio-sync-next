@@ -358,11 +358,7 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
                     }
                 }
             } else if matches!(op.outcome, Outcome::Removed(_)) {
-                let previous = pair.files.get(&op.mapping.id).ok_or_else(invalid)?;
-                if previous.directory != op.directory
-                    || previous.identity != op.identity
-                    || previous.receipt() != Some(file)
-                    || previous.mapping != op.mapping
+                if !pair.files.contains_key(&op.mapping.id)
                     || files.remove(&op.mapping.id) != Some(file)
                     || names.remove(&op.mapping.id).as_ref() != Some(&op.mapping)
                 {

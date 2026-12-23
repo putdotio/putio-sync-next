@@ -1216,3 +1216,44 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     assert!(audit.0.contains("removed"), "{:?}", audit.0);
     Ok(())
 }
+
+/// The file of an old folder, with a newer download in another folder that had its place.
+#[test]
+fn a_file_that_leaves_a_folder_put_back_is_recorded_there() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&[(2, "a", b"one"), (3, "b", b"two")])?;
+    for (id, bytes) in [(2, b"one"), (3, b"two")] {
+        let request = pair.request(id)?;
+        pair.complete(&request, bytes)?;
+    }
+    let (old, kept) = (pair.local.join("Shows/Old"), pair.local.join("Kept"));
+    std::fs::rename(&old, &kept)?;
+    std::fs::create_dir(&old)?;
+    pair.catalog = nested(&[(2, "a", b"newer"), (3, "b", b"two")])?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newer")?;
+    std::fs::remove_dir_all(&old)?;
+    std::fs::rename(&kept, &old)?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newer")?;
+    assert_eq!(std::fs::read(old.join("a"))?, b"newer");
+    std::fs::rename(&old, &kept)?;
+    std::fs::create_dir(&old)?;
+    pair.catalog = nested(&[(2, "a", b"newest"), (3, "b", b"two")])?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newest")?;
+    std::fs::remove_dir_all(&old)?;
+    std::fs::rename(&kept, &old)?;
+    for name in ["a", "b"] {
+        std::fs::remove_file(old.join(name))?;
+    }
+    assert_eq!(pair.survey()?, []);
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let left = pair.profile.plan(&pair.catalog, "films")?;
+    assert!(left.iter().all(|item| item.remote != Some(3)));
+    Ok(())
+}

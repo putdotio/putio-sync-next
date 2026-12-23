@@ -151,13 +151,6 @@ impl Profile {
             else {
                 continue;
             };
-            if op.directory != place.directory
-                || op.identity != place.identity
-                || op.mapping != place.mapping
-                || op.receipt() != Some(place.file)
-            {
-                continue;
-            }
             if missing.get(&Some(id)) != Some(&item) || again.observed.holds(&place.file) {
                 continue;
             }
