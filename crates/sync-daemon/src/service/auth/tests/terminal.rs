@@ -69,11 +69,7 @@ fn isolated_owner() -> io::Result<()> {
         .enable_all()
         .build()?;
     let owner = if std::env::var_os("SYNC_TEST_HEADLESS").is_some() {
-        runtime.block_on(Owner::headless(
-            io::stdin().lock(),
-            transport,
-            state.runtime()?.1,
-        ))?
+        Owner::headless(io::stdin().lock(), transport)?
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
@@ -170,20 +166,13 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
     let blocked = settled(&path)?;
     assert!(blocked.warning.unwrap().contains("Rate limited"));
     assert!(blocked.account.is_none());
-    for command in [Command::Folders, Command::Start] {
-        assert!(
-            call(&path, command)
-                .unwrap_err()
-                .to_string()
-                .contains("Rate limited")
-        );
-    }
-    let stopped = call(&path, Command::Stop)?;
-    assert!(stopped.stopped);
-    assert!(call(&path, Command::Start).is_err());
-    let failed = call(&path, Command::Snapshot)?;
-    assert!(failed.stopped, "a failed start cleared the durable stop");
-    assert_eq!(failed.cursor, stopped.cursor);
+    let refused = call(&path, Command::Folders).unwrap_err().to_string();
+    assert!(refused.contains("Rate limited"));
+    assert!(call(&path, Command::Stop)?.stopped);
+    let started = call(&path, Command::Start)?;
+    assert!(!started.stopped && started.account.is_none());
+    assert!(started.warning.unwrap().contains("Rate limited"));
+    assert!(call(&path, Command::Stop)?.stopped);
     let other = tempfile::tempdir()?;
     let other_path = configured(&other.path().canonicalize()?, &[])?;
     let fresh = Server::new([ok(VALIDATE, USER)]);
@@ -335,14 +324,24 @@ fn stop_joins_the_scan_and_restart_needs_explicit_start() -> io::Result<()> {
 fn start_headless(path: &Path, api: &Server) -> io::Result<Daemon> {
     let mut child = spawn_headless(path, api, TOKEN.as_bytes())?;
     child.wait_for_ipc(path)?;
+    while shows(
+        &sync_client::call(path, sync_client::Command::Snapshot)?,
+        "Signing in.",
+    ) {
+        thread::sleep(Duration::from_millis(5));
+    }
     Ok(child)
+}
+
+fn shows(status: &sync_client::Snapshot, text: &str) -> bool {
+    status.warning.as_deref() == Some(text)
 }
 
 fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = sync_client::call(path, sync_client::Command::Snapshot)?;
-        if status.warning.as_deref() != Some("Verifying remote folders.") {
+        if !shows(&status, "Verifying remote folders.") && !shows(&status, "Signing in.") {
             return Ok(status);
         }
         assert!(Instant::now() < deadline);
@@ -405,7 +404,11 @@ fn logout_cancels_in_flight_startup_without_followup_requests() -> io::Result<()
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(call(&path, Command::Logout)?.account, None);
     let status = call(&path, Command::Snapshot)?;
-    assert!(status.account.is_none() && status.folders.is_none() && status.warning.is_none());
+    assert!(status.account.is_none() && status.folders.is_none());
+    assert!(shows(
+        &status,
+        "Not signed in. Restart the daemon to supply a credential."
+    ));
     assert!(call(&path, Command::Folders).is_err());
     assert!(Instant::now() < deadline);
     drop(daemon);

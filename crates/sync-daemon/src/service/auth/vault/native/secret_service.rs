@@ -139,8 +139,60 @@ fn locked_restore(root: &Path, pid: u32) -> Check {
         &format!("aoo 1 \"{LOGIN}\" \"/\""),
     )?;
     expect_locked(root, true)?;
-    phase(root, "locked")?;
+    let quiet = calls(root, || phase(root, "quiet").map(drop))?;
+    if !quiet.contains("Member=SearchItems") {
+        return Err("the monitor missed the quiet read".into());
+    }
+    if ASKS.iter().any(|call| quiet.contains(call)) {
+        return Err("a quiet read asked for a password".into());
+    }
+    let loud = calls(root, || phase(root, "locked").map(drop))?;
+    if !loud.contains(ASKS[0]) {
+        return Err("the monitor missed the unlock of a read by the user".into());
+    }
     expect_locked(root, true)
+}
+
+/// Calls that can open a password dialog.
+const ASKS: [&str; 2] = ["Member=Unlock", "Member=Prompt"];
+
+/// The messages of the Secret Service while `body` runs.
+fn calls(root: &Path, body: impl FnOnce() -> Check) -> Check<String> {
+    const LAST: &str = "LastCall";
+    let path = root.join("calls");
+    let log = std::fs::File::create(&path).map_err(|_| "create call log")?;
+    let mut child = command(root, "busctl")
+        .arg(format!("--address=unix:path={}/bus", root.display()))
+        .args(["monitor", SERVICE])
+        .stdout(log.try_clone().map_err(|_| "capture calls")?)
+        .stderr(log)
+        .spawn()
+        .map_err(|_| "start the bus monitor")?;
+    let shown = |text: &str| -> Check<String> {
+        for _ in 0..400 {
+            let log = std::fs::read(&path).map_err(|_| "read call log")?;
+            let log = String::from_utf8_lossy(&log).into_owned();
+            if log.contains(text) {
+                return Ok(log);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!("the bus monitor never showed {text:?}"))
+    };
+    let result = shown("Monitoring bus message stream")
+        .and_then(|_| body())
+        .and_then(|()| {
+            // The service refuses this call. It only marks the end of the log.
+            run(
+                root,
+                "end of the call log",
+                command(root, "busctl")
+                    .arg(format!("--address=unix:path={}/bus", root.display()))
+                    .args(["call", SERVICE, SERVICE_PATH, INTERFACE, LAST]),
+            )?;
+            shown(&format!("Member={LAST}"))
+        });
+    finish(result, stop(&mut child))
 }
 
 fn keyring(root: &Path, body: impl FnOnce(u32) -> Check) -> Check<u32> {

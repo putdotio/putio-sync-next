@@ -298,9 +298,16 @@ fn profiles() {
             store.expect_item(&profile, true);
             store.expect_denial(open(&profile), Failure::Unavailable);
         }
+        "quiet" => {
+            #[cfg(target_os = "macos")]
+            keychain::expect_quiet_reads();
+            #[cfg(target_os = "linux")]
+            assert_eq!(a.load_quietly().err(), Some(Failure::Locked));
+        }
         "locked" => {
             uploads::locked(&first, &second);
             assert!(matches!(upload_slot().load(), Err(Failure::Locked)));
+            assert!(matches!(a.load_quietly(), Err(Failure::Locked)));
             #[cfg(target_os = "macos")]
             store.expect_denial(a, Failure::Locked);
             #[cfg(target_os = "linux")]
@@ -315,6 +322,7 @@ fn profiles() {
         "reload" => {
             verify(&a, &ALICE, ONE);
             verify(&b, &BOB, TWO);
+            assert!(a.load_quietly().is_ok());
             sign_in(a, SignIn::Restore(ONE, &ALICE));
             sign_in(b, SignIn::Restore(TWO, &BOB));
             uploads::reload_and_remove_first(&first, &second);

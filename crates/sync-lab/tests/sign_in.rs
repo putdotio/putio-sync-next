@@ -1,0 +1,347 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use std::{io, thread};
+use sync_client::{Command, Snapshot};
+use sync_lab::host::Store;
+use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library, Link};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const LATE: Duration = Duration::from_secs(20);
+/// Longer than the first waits between automatic tries.
+const QUIET: Duration = Duration::from_secs(4);
+const LOCKED: &str = if cfg!(target_os = "macos") {
+    "Secure storage unavailable."
+} else {
+    "Unlock secure storage"
+};
+
+struct Films {
+    lab: Lab,
+    remote: u64,
+    local: PathBuf,
+}
+
+impl Films {
+    /// One folder pair with one downloaded file, and no running daemon.
+    fn new() -> io::Result<Self> {
+        let mut library = Library::new(19);
+        let remote = library.folder(0, "Films");
+        library.file(remote, "first.mkv", 100);
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((2, Duration::from_millis(500)));
+        let local = lab.local("films")?;
+        let films = Self { lab, remote, local };
+        let daemon = films.lab.daemon()?;
+        assert!(warning(&daemon)?.contains("Not signed in. Run login."));
+        daemon.sign_in(&films.lab.cloud)?;
+        daemon.pair("films", &films.local, films.remote)?;
+        films.downloads("first.mkv");
+        daemon.kill()?;
+        films.lab.cloud.take_requests();
+        Ok(films)
+    }
+
+    fn add(&self, name: &str) {
+        self.lab.cloud.library(|library| {
+            library.file(self.remote, name, 100);
+        });
+    }
+
+    fn downloads(&self, name: &str) {
+        let end = Instant::now() + LATE;
+        while !self.local.join(name).exists() {
+            assert!(Instant::now() < end, "{name} did not arrive");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn warning(daemon: &Daemon) -> io::Result<String> {
+    Ok(daemon.call(Command::Snapshot)?.warning.unwrap_or_default())
+}
+
+fn shows(daemon: &Daemon, text: &str) -> io::Result<Snapshot> {
+    let end = Instant::now() + LATE;
+    loop {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        let shown = snapshot.warning.as_deref().unwrap_or_default();
+        if snapshot.account.is_none() && shown.contains(text) {
+            return Ok(snapshot);
+        }
+        assert!(Instant::now() < end, "status says {shown:?}, not {text:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_restart_continues_downloads_without_a_client() -> io::Result<()> {
+    let films = Films::new()?;
+    films.add("second.mkv");
+    let _daemon = films.lab.daemon()?;
+    films.downloads("second.mkv");
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_starts_offline_signs_in_once_put_io_answers() -> io::Result<()> {
+    let films = Films::new()?;
+    films.add("second.mkv");
+    films.lab.cloud.set_offline(true);
+    let daemon = films.lab.daemon()?;
+    let shown = shows(&daemon, "The connection to put.io failed.")?;
+    assert!(shown.warning.unwrap().contains("tries again by itself"));
+    films.lab.cloud.set_offline(false);
+    films.downloads("second.mkv");
+    daemon.kill()?;
+
+    films.add("third.mkv");
+    films.lab.cloud.set_offline(true);
+    let daemon = films.lab.headless(&films.lab.cloud.token())?;
+    shows(&daemon, "The connection to put.io failed.")?;
+    films.lab.cloud.set_offline(false);
+    films.downloads("third.mkv");
+    Ok(())
+}
+
+#[test]
+fn a_closed_store_delays_the_sign_in_and_never_ends_the_daemon() -> io::Result<()> {
+    let films = Films::new()?;
+    for (store, name) in [(Store::Locked, "second.mkv"), (Store::Missing, "third.mkv")] {
+        films.add(name);
+        films.lab.set_store(store)?;
+        let daemon = films.lab.daemon()?;
+        shows(&daemon, LOCKED)?;
+        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+        films.lab.set_store(Store::Open)?;
+        films.downloads(name);
+        daemon.kill()?;
+        films.lab.cloud.take_requests();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_sign_in_ends_the_tries_and_asks_for_a_new_one() -> io::Result<()> {
+    let films = Films::new()?;
+    films.lab.cloud.revoke();
+    let daemon = films.lab.daemon()?;
+    shows(&daemon, "Credential refused. Sign in again.")?;
+    assert_eq!(films.lab.cloud.take_requests().len(), 1);
+    thread::sleep(QUIET);
+    assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+    films.add("second.mkv");
+    daemon.sign_in(&films.lab.cloud)?;
+    films.downloads("second.mkv");
+    Ok(())
+}
+
+#[test]
+fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
+    let films = Films::new()?;
+    for headless in [false, true] {
+        let daemon = if headless {
+            films.lab.headless(&films.lab.cloud.token())?
+        } else {
+            films.lab.daemon()?
+        };
+        assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
+        films.lab.cloud.revoke();
+        shows(&daemon, "Credential refused. Sign in again.")?;
+        films.lab.cloud.take_requests();
+        thread::sleep(QUIET);
+        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+        shows(&daemon, "Credential refused. Sign in again.")?;
+        assert!(!warning(&daemon)?.contains(&films.lab.cloud.token()));
+        daemon.kill()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_ends_the_tries() -> io::Result<()> {
+    let films = Films::new()?;
+    for headless in [true, false] {
+        films.lab.cloud.set_offline(true);
+        let daemon = if headless {
+            films.lab.headless(&films.lab.cloud.token())?
+        } else {
+            films.lab.daemon()?
+        };
+        shows(&daemon, "tries again by itself")?;
+        daemon.call(Command::Logout)?;
+        films.lab.cloud.set_offline(false);
+        films.lab.cloud.take_requests();
+        thread::sleep(QUIET);
+        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+        shows(&daemon, "Not signed in.")?;
+        daemon.kill()?;
+    }
+    let daemon = films.lab.daemon()?;
+    shows(&daemon, "Not signed in. Run login.")?;
+    Ok(())
+}
+
+#[test]
+fn a_command_goes_before_a_running_try() -> io::Result<()> {
+    let slow = Link {
+        delay: Duration::from_secs(3),
+        pace: Duration::ZERO,
+    };
+    for login in [false, true] {
+        let films = Films::new()?;
+        films.lab.cloud.set_offline(true);
+        let daemon = films.lab.daemon()?;
+        shows(&daemon, "tries again by itself")?;
+        films.lab.cloud.take_requests();
+        films.lab.cloud.set_link(slow);
+        films.lab.cloud.set_offline(false);
+        shows(&daemon, "Signing in.")?;
+        films.lab.cloud.set_link(Link::default());
+        let started = Instant::now();
+        let reply = daemon.call(if login {
+            Command::Login
+        } else {
+            Command::Logout
+        })?;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(reply.account, None);
+        assert_eq!(reply.link.is_some(), login);
+        thread::sleep(QUIET);
+        assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn commands_work_at_once_during_a_wait() -> io::Result<()> {
+    for restore in [true, false] {
+        let command = || {
+            if restore {
+                Command::Restore
+            } else {
+                Command::Folders
+            }
+        };
+        let films = Films::new()?;
+        films.lab.cloud.set_offline(true);
+        let daemon = films.lab.daemon()?;
+        // After three failures, the next automatic try is four seconds away.
+        thread::sleep(Duration::from_millis(3_500));
+        shows(&daemon, "tries again by itself")?;
+        assert!(daemon.call(command()).is_err());
+        films.lab.cloud.set_offline(false);
+        if restore {
+            thread::sleep(Duration::from_millis(2_000));
+        }
+        let reply = daemon.call(command())?;
+        assert_eq!(reply.account, Some(ACCOUNT));
+        assert_eq!(daemon.call(Command::Restore)?.account, Some(ACCOUNT));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_before_the_restart_still_holds() -> io::Result<()> {
+    let films = Films::new()?;
+    let daemon = films.lab.daemon()?;
+    daemon.call(Command::Stop)?;
+    daemon.kill()?;
+    films.add("second.mkv");
+    films.lab.cloud.take_requests();
+    let daemon = films.lab.daemon()?;
+    shows(&daemon, "Not signed in. Sync signs in after start.")?;
+    thread::sleep(QUIET);
+    assert!(!films.local.join("second.mkv").exists());
+    assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+    daemon.call(Command::Start)?;
+    films.downloads("second.mkv");
+    Ok(())
+}
+
+#[test]
+fn a_start_without_a_sign_in_still_ends_the_stop() -> io::Result<()> {
+    let films = Films::new()?;
+    for (offline, name) in [(true, "second.mkv"), (false, "third.mkv")] {
+        let daemon = films.lab.daemon()?;
+        daemon.call(Command::Stop)?;
+        daemon.kill()?;
+        films.add(name);
+        films.lab.cloud.set_offline(offline);
+        if !offline {
+            films.lab.set_store(Store::Locked)?;
+        }
+        let daemon = films.lab.daemon()?;
+        let started = daemon.call(Command::Start)?;
+        assert!(!started.stopped);
+        assert!(started.warning.unwrap().contains("tries again by itself"));
+        films.lab.cloud.set_offline(false);
+        films.lab.set_store(Store::Open)?;
+        films.downloads(name);
+        daemon.kill()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_start_of_a_signed_in_service_can_be_repeated() -> io::Result<()> {
+    let films = Films::new()?;
+    let daemon = films.lab.daemon()?;
+    daemon.call(Command::Stop)?;
+    films.add("second.mkv");
+    films.lab.cloud.set_offline(true);
+    assert!(daemon.call(Command::Start).is_err());
+    assert!(daemon.call(Command::Snapshot)?.stopped);
+    films.lab.cloud.set_offline(false);
+    assert!(!daemon.call(Command::Start)?.stopped);
+    films.downloads("second.mkv");
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_holds_after_a_restart_when_the_store_was_closed() -> io::Result<()> {
+    let films = Films::new()?;
+    let daemon = films.lab.daemon()?;
+    films.lab.set_store(Store::Locked)?;
+    let error = daemon.call(Command::Logout).unwrap_err().to_string();
+    assert!(error.contains("Could not remove the saved credential."));
+    daemon.kill()?;
+    films.lab.set_store(Store::Open)?;
+    films.lab.cloud.take_requests();
+    for _ in 0..2 {
+        let daemon = films.lab.daemon()?;
+        shows(&daemon, "Not signed in. Run login.")?;
+        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+        daemon.kill()?;
+    }
+    let daemon = films.lab.daemon()?;
+    assert_eq!(daemon.call(Command::Restore)?.account, Some(ACCOUNT));
+    daemon.kill()?;
+    let daemon = films.lab.daemon()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
+    daemon.call(Command::Logout)?;
+    daemon.sign_in(&films.lab.cloud)?;
+    daemon.kill()?;
+    let daemon = films.lab.daemon()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
+    Ok(())
+}
+
+#[test]
+fn a_refusal_from_a_server_in_between_does_not_end_the_tries() -> io::Result<()> {
+    let films = Films::new()?;
+    for (headless, name) in [(false, "second.mkv"), (true, "third.mkv")] {
+        films.add(name);
+        films.lab.cloud.fail(0, Fault::Blocked);
+        let daemon = if headless {
+            films.lab.headless(&films.lab.cloud.token())?
+        } else {
+            films.lab.daemon()?
+        };
+        shows(&daemon, "put.io refused the request (HTTP 403).")?;
+        films.downloads(name);
+        daemon.kill()?;
+    }
+    Ok(())
+}

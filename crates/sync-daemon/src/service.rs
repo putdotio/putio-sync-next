@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 #[cfg(feature = "fixture")]
 use sync_client::request;
@@ -67,9 +67,7 @@ pub fn run(network: Network) -> io::Result<()> {
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let owner = runtime.block_on(auth::Owner::open(
-        root, headless, catalog, &profile, network,
-    ))?;
+    let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
     serve(root, profile, owner, runtime, schedule)
 }
 
@@ -102,15 +100,18 @@ fn serve(
     let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
     let mut fetches = downloads::Downloads::new(schedule);
-    if owner.account().is_some() {
-        let mut pending = owner.glance(&profile)?;
-        pending.warning = Some("Verifying remote folders.".into());
-        let scan = owner.resume(&mut profile);
-        if let Ok(Err(error)) = runtime.block_on(attend(&inbox, None, &Ok(pending), scan)) {
-            eprintln!("Folders paused: {error}");
-        }
-    }
+    let mut told = String::new();
     loop {
+        if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
+            if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
+                let text = error.to_string();
+                if text != told {
+                    eprintln!("{text}");
+                    told = text;
+                }
+            }
+            continue;
+        }
         let delay = if inbox.is_idle() {
             #[cfg(feature = "fixture")]
             let download = owner
@@ -146,7 +147,8 @@ fn serve(
             } else {
                 None
             };
-            delay.into_iter().chain(fetch).min()
+            let sign_in = owner.next_sign_in(&profile, Instant::now());
+            delay.into_iter().chain(fetch).chain(sign_in).min()
         } else {
             None
         };
@@ -262,6 +264,33 @@ fn serve(
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
+    }
+}
+
+/// Sign in without a client, then look at the folder pairs. A command goes before the sign-in.
+fn sign_in(
+    owner: &mut auth::Owner,
+    profile: &mut Profile,
+    runtime: &tokio::runtime::Runtime,
+    inbox: &Inbox,
+) -> io::Result<()> {
+    let pending = Ok(owner.glance(profile)?);
+    match runtime.block_on(attend_or_yield(
+        inbox,
+        None,
+        &pending,
+        true,
+        owner.sign_in(),
+    )) {
+        Ok(result) => result?,
+        Err(_) => return Ok(()),
+    }
+    let mut pending = owner.glance(profile)?;
+    pending.warning = Some("Verifying remote folders.".into());
+    let scan = owner.resume(profile);
+    match runtime.block_on(attend(inbox, None, &Ok(pending), scan)) {
+        Ok(Err(error)) => Err(io::Error::other(format!("Folders paused: {error}"))),
+        _ => Ok(()),
     }
 }
 
@@ -566,8 +595,19 @@ impl UploadIo<'_> {
 
 async fn attend<T>(
     inbox: &Inbox,
+    client: Option<&mut Responder>,
+    pending: &sync_client::Reply,
+    work: impl Future<Output = T>,
+) -> Result<T, &'static str> {
+    attend_or_yield(inbox, client, pending, false, work).await
+}
+
+/// Like [`attend`]. With `yields`, every command that needs the service cancels the work.
+async fn attend_or_yield<T>(
+    inbox: &Inbox,
     mut client: Option<&mut Responder>,
     pending: &sync_client::Reply,
+    yields: bool,
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
     use std::future::poll_fn;
@@ -608,7 +648,10 @@ async fn attend<T>(
                 Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
                 Command::Stop => "Cancelled by stop.",
                 Command::Logout => "Cancelled by sign-out.",
-                _ => return inbox.defer(command, response).map(|()| None),
+                _ => {
+                    let deferred = inbox.defer(command, response);
+                    return deferred.map(|()| yields.then_some("Cancelled by a command."));
+                }
             };
             if matches!(command, Command::Stop) {
                 inbox.supersede(
