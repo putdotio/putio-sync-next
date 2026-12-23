@@ -178,16 +178,14 @@ fn files_without_space_or_without_their_drive_still_wait() -> io::Result<()> {
 #[test]
 fn status_stays_fast_with_five_thousand_waiting_files() -> io::Result<()> {
     let case = Case::new(1, |library, remote| {
-        library.file(remote, "0000.mkv", 100_000);
-        for index in 1..=5_000 {
-            library.file(remote, format!("{index:04}.mkv"), 100_000);
+        for index in 0..=5_000 {
+            library.file(remote, format!("{index:04}.mkv"), 1_000_000);
         }
     })?;
-    case.lab.cloud.set_link(Link {
-        delay: Duration::ZERO,
-        pace: Duration::from_secs(20),
-    });
-    let daemon = case.pair()?;
+    let daemon = case.lab.headless(&case.lab.cloud.token())?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 1 })?;
+    daemon.pair("films", &case.local, case.remote)?;
     let all = |found| counts(found) == (1, 5_000, 0);
     wait(&daemon, "not every file waits", all)?;
     let mut times = Vec::new();
