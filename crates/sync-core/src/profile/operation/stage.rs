@@ -18,7 +18,7 @@ fn profile_device(owner: &File) -> io::Result<u64> {
 
 impl Profile {
     fn staging_root(&self, op: &Operation) -> io::Result<File> {
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let dir = op.destination(&self.root, &self.bindings, &settings)?;
         let Some(folder) = &op.subfolder else {
             return Ok(dir);

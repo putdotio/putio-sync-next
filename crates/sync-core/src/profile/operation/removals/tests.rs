@@ -669,12 +669,16 @@ enum Then {
     Gone,
     TwoWay,
     Unpaired,
+    PausedFirst,
+    ConfigEdited,
     Edited,
     Deleted,
 }
 
 fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
-    use Then::{Deleted, Edited, Gone, NewVersion, Nothing, TwoWay, Unpaired};
+    use Then::{
+        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+    };
     let case = format!("{replaces} {step:?} {then:?}");
     let (mut pair, request) = Pair::interrupted(replaces, step)?;
     let file = pair.local.join("a");
@@ -684,6 +688,15 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
             pair.profile.stop(true)?;
             pair.configure("")?;
             pair.profile.stop(false)?;
+        }
+        PausedFirst => {
+            let revision = pair.profile.current()?.0;
+            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+            pair.configure("")?;
+        }
+        ConfigEdited => {
+            std::fs::write(pair.private("config.toml"), "download_limit_kib = 100\n")?;
+            pair.configure("")?;
         }
         NewVersion => pair.catalog = listing(&[(2, "a", b"newest")])?,
         Gone => pair.catalog = listing(&[])?,
@@ -701,7 +714,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     pair.profile.drop_orphans(7)?;
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
-    if then == Then::Unpaired {
+    if matches!(then, Unpaired | PausedFirst | ConfigEdited) {
         assert_eq!(found, old, "{case}");
         let outcome = pair.profile.operation(7, &request)?.outcome;
         assert_eq!(outcome, Outcome::Dropped, "{case}");
@@ -758,7 +771,9 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
 /// name, and nothing waits for the user.
 #[test]
 fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
-    use Then::{Deleted, Edited, Gone, NewVersion, Nothing, TwoWay, Unpaired};
+    use Then::{
+        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+    };
     let steps = [
         (false, Boundary::Ambiguous),
         (false, Boundary::Installed),
@@ -769,7 +784,17 @@ fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
     std::thread::scope(|scope| {
         for (replaces, step) in steps {
             scope.spawn(move || {
-                for then in [Nothing, NewVersion, Gone, TwoWay, Unpaired, Edited, Deleted] {
+                for then in [
+                    Nothing,
+                    NewVersion,
+                    Gone,
+                    TwoWay,
+                    Unpaired,
+                    PausedFirst,
+                    ConfigEdited,
+                    Edited,
+                    Deleted,
+                ] {
                     // Deleting the old version first is an ordinary conflict.
                     if (step, then) == (Boundary::Ambiguous, Deleted) {
                         continue;

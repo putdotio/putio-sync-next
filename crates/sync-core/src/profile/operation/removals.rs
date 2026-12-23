@@ -558,7 +558,7 @@ impl Profile {
     /// Undo an interrupted update without asking put.io. The request can publish its file again,
     /// or ends when the user changed the file in the meantime.
     fn undo(&mut self, mut op: Operation) -> io::Result<()> {
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         if self.bound(&op, &settings)?.is_none() {
             if self.holds_backup(&op) {
                 eprintln!(
