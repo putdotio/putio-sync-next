@@ -11,10 +11,19 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// Restore an upload from private state. Only accept the HTTPS upload origin.
+    /// Restore an upload from private state. put.io keeps each upload on one of its servers, so
+    /// accept any HTTPS host directly under `put.io` except the API.
     pub fn restore(url: &str, length: u64) -> Result<Self> {
-        let id = url.strip_prefix(ENDPOINT).ok_or_else(Error::invalid)?;
-        if id.is_empty()
+        let (server, id) = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split_once(".put.io/files/"))
+            .ok_or_else(Error::invalid)?;
+        if server.is_empty()
+            || server == "api"
+            || !server
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || id.is_empty()
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))

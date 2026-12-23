@@ -644,6 +644,17 @@ fn tus_rejects_unsafe_locations_and_ambiguous_successes() {
     let tus = ("Tus-Resumable", "1.0.0");
     for location in [
         "https://upload.put.io.evil.invalid/files/123",
+        "https://s98.put.io.evil.invalid/files/123",
+        "https://evil.invalid/s98.put.io/files/123",
+        "https://evil.invalid#s98.put.io/files/123",
+        "https://a.b.put.io/files/1",
+        "https://.put.io/files/1",
+        "https://put.io/files/1",
+        "https://notput.io/files/1",
+        "https://api.put.io/files/1",
+        "https://API.put.io/files/1",
+        "https://s98.put.io:443/files/1",
+        "https://user@s98.put.io/files/1",
         "https://upload.put.io/files/../evil",
         "http://upload.put.io/files/1",
         "https://upload.put.io/files/1?secret",
@@ -873,7 +884,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const API: &str = "fixture-api";
 const MEDIA: &str = "fixture-media";
-const LOCATION: &str = "https://upload.put.io/files/fixture-private";
+const LOCATION: &str = "https://s98.put.io/files/fixture-private";
 const FILE: &str = r#"{"id":2,"parent_id":0,"file_type":"VIDEO","name":"Northbound (2019).mkv","size":12,"crc32":"cbf43926","updated_at":"2026-01-01T12:00:00"}"#;
 
 enum Reply {

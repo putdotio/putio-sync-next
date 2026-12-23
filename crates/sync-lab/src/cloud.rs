@@ -23,6 +23,8 @@ const TOKEN_ID: u64 = 42;
 const API: &str = "api.put.io";
 const UPLOAD: &str = "upload.put.io";
 const MEDIA: &str = "s1.put.io";
+/// The server that put.io names for each upload.
+const UPLOADED: &str = "s98.put.io";
 const DOWNLOAD_TOKEN: &str = "lab-download-token";
 const MAX_REQUEST: usize = 64 * 1024;
 const LISTINGS: usize = 1_000;
@@ -140,7 +142,7 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 impl Cloud {
     pub fn start(library: Library) -> io::Result<Self> {
-        let hosts = [API, UPLOAD, MEDIA].map(String::from).to_vec();
+        let hosts = [API, UPLOAD, MEDIA, UPLOADED].map(String::from).to_vec();
         let signed = rcgen::generate_simple_self_signed(hosts).map_err(io::Error::other)?;
         let certificate = signed.cert.der().to_vec();
         let key = PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der());
@@ -557,7 +559,7 @@ async fn answer(
     let reply = if let Some(reply) = refusal {
         drain(body).await;
         Some(reply)
-    } else if call.host == UPLOAD && call.method == Method::PATCH {
+    } else if call.host == UPLOADED && call.method == Method::PATCH {
         receive(&state, &call, body, fault, link).await?
     } else {
         if let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await {
@@ -566,7 +568,7 @@ async fn answer(
         let mut state = lock(&state);
         match call.host.as_str() {
             API => state.route(&call, fault == Some(Fault::ShortListing)),
-            UPLOAD => state.upload(&call),
+            UPLOAD | UPLOADED => state.upload(&call),
             MEDIA => state.media(&call),
             _ => None,
         }
@@ -1001,8 +1003,9 @@ impl State {
         if call.header("Tus-Resumable") != Some("1.0.0") {
             return None;
         }
-        if call.method == Method::POST && call.path == "/files/" {
-            return self.create(call);
+        if call.host == UPLOAD {
+            let creates = call.method == Method::POST && call.path == "/files/";
+            return creates.then(|| self.create(call)).flatten();
         }
         let session = match self.session(call) {
             Ok(session) => session.as_mut()?,
@@ -1043,7 +1046,7 @@ impl State {
         if !enabled("no-torrent") || enabled("overwrite") {
             return None;
         }
-        let location = format!("https://{UPLOAD}/files/{:032x}", self.uploads.len());
+        let location = format!("https://{UPLOADED}/files/{:032x}", self.uploads.len());
         self.uploads.push(Some(Session {
             name: fields.remove("name")?,
             parent: fields.get("parent_id")?.parse().ok()?,
