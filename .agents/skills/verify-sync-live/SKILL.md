@@ -23,8 +23,8 @@ Last green run, 23 December 2026, 87 seconds:
 ## Run
 
 1. Use a test account, never a personal one.
-2. Run `cargo test --frozen -p sync-lab --test live`. Every test must pass.
-3. Pipe one API token from a secret manager into the command. Never put it in an argument, a file or a chat.
+2. Run the offline controls first: `cargo test --frozen -p sync-lab --test live`. Every test must pass.
+3. Pipe one API token from a secret manager into `cargo xtask lab live --change-files-on-this-account`. Never put it in an argument, a file or a chat.
 4. Keep the printed run directory name until the run ends.
 5. Require exit 0 and `The folder is gone from put.io.`
 
