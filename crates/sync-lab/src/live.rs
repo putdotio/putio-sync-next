@@ -31,6 +31,8 @@ const RECORD: &str = "folder.json";
 const LOG: &str = "daemon.log";
 const SMALL: u64 = 64 * 1024;
 const CLEANUP: Duration = Duration::from_secs(300);
+/// How long an interruption can wait for the answer that names the new folder.
+const CREATE: Duration = Duration::from_secs(120);
 /// The daemon may pass a tenth of a second of bytes ahead of its speed limit.
 const AHEAD: Duration = Duration::from_millis(250);
 
@@ -569,10 +571,14 @@ impl Run<'_, '_> {
         );
         self.remote.wait()?;
         self.record.folder = Folder::Unknown;
-        self.record.save(self.home)?;
-        let stop = self.remote.stop.take();
+        if let Err(error) = self.record.save(self.home) {
+            self.record.folder = Folder::None;
+            return Err(during("save the run record", error));
+        }
+        let (stop, until) = (self.remote.stop.take(), self.remote.until);
+        self.remote.until = until.min(Instant::now() + CREATE);
         let created = self.created(&name);
-        self.remote.stop = stop;
+        (self.remote.stop, self.remote.until) = (stop, until);
         let unclear =
             |why: &str| fault(format!("It is unclear if put.io created the folder. {why}"));
         let folder = match created {

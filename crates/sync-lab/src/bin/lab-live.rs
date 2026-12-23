@@ -69,7 +69,7 @@ mod command {
             }
             let _ = writeln!(
                 io::stderr(),
-                "Interrupted. Cleaning up, which can take 5 minutes. Interrupt again to skip that, and use --clean RUN-DIRECTORY later."
+                "Interrupted. Cleaning up, which can take 7 minutes. Interrupt again to skip that, and use --clean RUN-DIRECTORY later."
             );
         });
         Ok(())

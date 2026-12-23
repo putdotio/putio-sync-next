@@ -567,3 +567,22 @@ fn an_interrupted_cleanup_finishes() -> io::Result<()> {
     assert!(case.untouched());
     Ok(())
 }
+
+#[test]
+fn a_run_that_cannot_save_its_record_creates_nothing() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::CreateFolder
+            && let Ok(home) = case.home()
+        {
+            let record = home.join("folder.json");
+            fs::remove_file(&record).expect("a saved record");
+            fs::create_dir(record).expect("a directory in its place");
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("The run created no folder on put.io."));
+    assert_eq!(case.changes(), [0; 4]);
+    assert!(case.untouched());
+    Ok(())
+}
