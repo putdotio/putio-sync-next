@@ -94,7 +94,8 @@ impl Operation {
 
 enum Found {
     Missing,
-    /// Too young, or out of reach.
+    Unreachable,
+    /// Too young.
     Kept,
     /// Seen for the first time.
     New,
@@ -132,8 +133,12 @@ impl Profile {
             };
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
             match self.find_previous(&op, now) {
-                Ok(Found::Kept) => (),
+                Ok(Found::Unreachable) => (),
+                Ok(Found::Kept) => {
+                    self.cleaning.edited.remove(&request);
+                }
                 Ok(Found::New) => {
+                    self.cleaning.edited.remove(&request);
                     op.replaced_at = Some(now);
                     self.journal.annotate(&op)?;
                     saves += 1;
@@ -179,17 +184,17 @@ impl Profile {
 
     fn find_previous(&self, op: &Operation, now: SystemTime) -> io::Result<Found> {
         let Some((old, at)) = op.replaced_version() else {
-            return Ok(Found::Kept);
+            return Ok(Found::Unreachable);
         };
         let Ok(Some(folder)) = self.private_folder(op) else {
-            return Ok(Found::Kept);
+            return Ok(Found::Unreachable);
         };
         let name = op.backup();
         let entry = match statat(&folder, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) if matches!(self.private_folder(op), Ok(Some(_))) => {
                 return Ok(Found::Missing);
             }
-            Err(rustix::io::Errno::NOENT) => return Ok(Found::Kept),
+            Err(rustix::io::Errno::NOENT) => return Ok(Found::Unreachable),
             entry => entry?,
         };
         let stamp = Stamp::of(&entry);
@@ -236,6 +241,7 @@ impl Profile {
         if reading.receipt() != old {
             return self.keep_edited(&op, Some(reading.stamp));
         }
+        self.cleaning.edited.remove(&request);
         let deleted = match self.private_folder(&op) {
             Ok(Some(folder)) if expired(at, now) => {
                 delete_unchanged(&folder, &op.backup(), &reading)

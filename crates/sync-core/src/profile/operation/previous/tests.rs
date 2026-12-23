@@ -134,6 +134,27 @@ fn an_edited_copy_is_kept_and_named() -> io::Result<()> {
 }
 
 #[test]
+fn an_unchanged_copy_is_no_longer_named_after_a_short_link() -> io::Result<()> {
+    for seen in [false, true] {
+        let (mut pair, request, copy, at) = updated(false)?;
+        if !seen {
+            let mut op = pair.profile.operation(7, &request)?;
+            op.replaced_at = None;
+            pair.profile.journal.annotate(&op)?;
+        }
+        let link = pair.local.with_file_name("link");
+        fs::hard_link(&copy, &link)?;
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile).len(), 1);
+        fs::remove_file(&link)?;
+        pass(&mut pair.profile, at + 2 * DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+        assert_eq!(fs::read(&copy)?, OLD);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_substituted_copy_is_kept() -> io::Result<()> {
     let (mut pair, _, copy, at) = updated(false)?;
     let original = copy.with_extension("original");

@@ -50,7 +50,7 @@ pub(super) struct Https {
     sent: Arc<Mutex<[VecDeque<Instant>; 2]>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
-    time: ServerTime,
+    pub(super) time: ServerTime,
     #[cfg(test)]
     clock: Arc<Mutex<SystemTime>>,
 }

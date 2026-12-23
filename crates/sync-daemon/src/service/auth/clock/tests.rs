@@ -1,5 +1,8 @@
 use super::*;
-use putio_sdk::FileId;
+use crate::service::Inbox;
+use crate::service::auth::{Auth, Owner, State, transport::Https};
+use crate::service::downloads::{Downloads, Schedule};
+use putio_sdk::{FileId, Session};
 use std::path::PathBuf;
 use std::{fs, io};
 use sync_core::folders::{Catalog, Entry};
@@ -136,6 +139,56 @@ fn a_wrong_local_clock_never_deletes_an_old_version_early() -> io::Result<()> {
         time.heard(start + 30 * DAY, now);
         pair.clean(&time, start + 30 * DAY, now)?;
         assert!(!pair.kept()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result<()> {
+    let now = SystemTime::now();
+    let mut pair = Pair::updated(now)?;
+    let revision = pair.profile.current()?.0;
+    let catalog = Pair::catalog(b"new")?;
+    pair.profile.pause(&catalog, revision, "films", true)?;
+    assert!(!pair.profile.clean_previous(now - 40 * DAY)?);
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let inbox = {
+        let _guard = runtime.enter();
+        let socket = pair.root.with_file_name("socket");
+        Inbox::new(tokio::net::UnixListener::bind(socket)?)
+    };
+    let transport = Https::new(reqwest::Client::builder())?;
+    let time = transport.time.clone();
+    let mut auth = Auth::new(transport, None);
+    auth.state = State::Active(Session {
+        user_id: 7,
+        token_id: 1,
+    });
+    let mut owner = Owner::new(auth);
+    let mut downloads = Downloads::new(Some(Schedule {
+        at_once: 1,
+        every: HOUR,
+    }));
+    for (date, kept) in [
+        (None, true),
+        (Some(now - 2 * DAY), true),
+        (Some(now + 2 * DAY), true),
+        (Some(now), false),
+    ] {
+        if let Some(date) = date {
+            time.heard(date, Instant::now());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let profile = &mut pair.profile;
+        while downloads
+            .step(&mut owner, profile, &runtime, &inbox)?
+            .is_some()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pair.kept()?, kept, "{date:?}");
     }
     Ok(())
 }
