@@ -84,14 +84,30 @@ impl Fetch {
         let mut stage = Stage::new(&mut self.stage, missing);
         let written = write(&self.op, self.offset, &mut stage);
         let synced = self.stage.sync_all();
+        let result = match written {
+            Ok(()) => synced.and_then(|()| self.check(cancelled)),
+            Err(error) => Err(failed_write(error, synced)),
+        };
         Fetched {
             op: self.op,
-            result: match written {
-                Ok(()) => synced.and_then(|()| Reading::of(&mut self.stage, cancelled)),
-                Err(error) => Err(failed_write(error, synced)),
-            },
+            result,
             lease: self.lease,
         }
+    }
+}
+
+impl Fetch {
+    /// Wrong bytes never become right by resuming, so an automatic download starts over.
+    fn check(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Option<Reading>> {
+        let reading = Reading::of(&mut self.stage, cancelled)?;
+        let damaged = |reading: Reading| reading.content.version != self.op.content;
+        if self.op.automatic() && reading.is_some_and(damaged) {
+            self.stage.set_len(0)?;
+            self.stage.sync_all()?;
+            let kind = io::ErrorKind::InvalidData;
+            return Err(io::Error::new(kind, StreamFailure(kind.into())));
+        }
+        Ok(reading)
     }
 }
 

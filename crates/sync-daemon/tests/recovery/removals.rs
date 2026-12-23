@@ -735,11 +735,7 @@ fn verified_first_match_survives_rescan_without_claiming_the_local_file() -> io:
 fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.files(&[
-        (2, MOVIE, b"old"),
-        (3, "other", b"new"),
-        (4, "Extras/file", b"skip"),
-    ])?;
+    case.files(&[(2, MOVIE, b"old"), (3, "other", b"new")])?;
     case.verify(FIRST, 2)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     drop(owner);
@@ -755,7 +751,6 @@ fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()
     let other = case.local.join("other");
     assert_eq!(fs::read(&other)?, b"new");
     let inode = other.metadata()?.ino();
-    assert!(!case.local.join("Extras").try_exists()?);
     assert!(!case.local.join(MOVIE).try_exists()?);
     let cursor = case.call(Command::Snapshot)?.cursor;
     drop(owner);
@@ -763,7 +758,6 @@ fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     assert_eq!(other.metadata()?.ino(), inode);
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert!(!case.local.join("Extras").try_exists()?);
     drop(owner);
     case.checkpoint(1, &[(3, "other", "other")])?;
     let record = case._fixture.finish()?;
@@ -807,8 +801,16 @@ fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()>
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
         assert_ne!(request, FIRST);
-        assert!(case.call(rescan(2)).is_err());
-        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        if phase == "Verified" {
+            case.call(rescan(2))?;
+            assert_eq!(
+                case.status(op(&request, Step::Inspect))?,
+                Outcome::Cancelled
+            );
+        } else {
+            assert!(case.call(rescan(2)).is_err());
+            assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        }
         assert!(!path.try_exists()?);
         assert_eq!(
             fs::read(case.root.join(format!("{request}.stage")))?,
@@ -2410,7 +2412,7 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
 }
 
 #[test]
-fn a_missing_download_parent_does_not_block_an_unrelated_removal() -> io::Result<()> {
+fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
     let case = Case::new()?;
     let _owner = case.pair()?;
     let other = "b.mp4";
@@ -2435,14 +2437,9 @@ fn a_missing_download_parent_does_not_block_an_unrelated_removal() -> io::Result
         action: Action::ReviewMissingLocal,
     }));
     let result = case.call(rescan(2))?;
-    let removal = result.operation.unwrap();
-    assert_eq!(removal.outcome, Outcome::RemovedLocally);
-    assert_eq!(removal.local, other);
-    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
-    assert!(case.plan()?.contains(&download));
-    fs::create_dir(case.local.join("Extras"))?;
-    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    assert_eq!(result.operation.unwrap().local, moved);
     assert_eq!(fs::read(case.local.join(moved))?, b"new");
+    assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
     assert!(!case.local.join(other).try_exists()?);
     assert!(case.plan()?.is_empty());
     Ok(())

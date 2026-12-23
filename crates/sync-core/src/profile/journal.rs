@@ -83,6 +83,8 @@ struct Downloads {
     cancelled: BTreeMap<u64, Version>,
     files: BTreeMap<u64, Operation>,
     pending: BTreeMap<u64, BTreeSet<String>>,
+    /// Pending requests that somebody made by hand. Each one holds back the whole folder pair.
+    manual: BTreeSet<String>,
 }
 
 impl Downloads {
@@ -104,11 +106,16 @@ impl Downloads {
             Outcome::Cancelled | Outcome::RolledBack => {
                 self.cancelled.insert(id, op.content);
             }
+            Outcome::Dropped => (),
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
+                if !op.automatic() {
+                    self.manual.insert(op.id.clone());
+                }
                 return;
             }
         }
+        self.manual.remove(&op.id);
         if let Some(requests) = self.pending.get_mut(&id) {
             requests.remove(&op.id);
             if requests.is_empty() {
@@ -493,14 +500,31 @@ impl Journal {
             .flat_map(|pair| pair.pending.values().flatten())
     }
 
+    /// Whether a finished download ever lived in this folder.
+    pub(super) fn held(&self, key: &[u8], folder: &Path) -> bool {
+        let pair = self.downloads.get(key);
+        pair.is_some_and(|pair| {
+            let mut files = pair.files.values();
+            files.any(|op| op.local_path().starts_with(folder))
+        })
+    }
+
+    pub(super) fn is_pending(&self, key: &[u8], id: u64) -> bool {
+        let pair = self.downloads.get(key);
+        pair.is_some_and(|pair| pair.pending.contains_key(&id))
+    }
+
     pub(super) fn pending_files(&self, key: &[u8]) -> BTreeSet<u64> {
         let pair = self.downloads.get(key);
         pair.map(|pair| pair.pending.keys().copied().collect())
             .unwrap_or_default()
     }
 
-    pub(super) fn can_resume(&self, key: &[u8], request: &str) -> bool {
-        self.pending_in(key).all(|id| id == request)
+    /// Whether an automatic download may run next to everything else in its folder pair.
+    pub(super) fn can_resume(&self, key: &[u8]) -> bool {
+        self.downloads
+            .get(key)
+            .is_none_or(|pair| pair.manual.is_empty())
     }
 
     pub(super) fn can_download(

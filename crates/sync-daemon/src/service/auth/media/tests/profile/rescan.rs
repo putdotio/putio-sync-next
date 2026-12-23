@@ -156,13 +156,6 @@ fn automatic_stream_resumes_first_download_and_replacement() -> io::Result<()> {
         assert_eq!(pair.open()?.runtime()?, cursor);
         assert_eq!(fs::read(stage.path())?, &bytes[..3]);
         pair.now.set(retry.after);
-        let changed = b"CHANGED!";
-        pair.catalog.verify_bytes(FILE.get(), changed)?;
-        let error = scan(&pair, changed, []).err().unwrap();
-        assert!(error.to_string().contains("Operation changed"), "{error}");
-        assert_eq!(pair.open()?.runtime()?, cursor);
-        assert_eq!(fs::read(stage.path())?, &bytes[..3]);
-        pair.catalog.verify_bytes(FILE.get(), bytes)?;
         let replica = || Source::new(pair.catalog.clone(), [(FILE.get(), bytes.to_vec())].into());
         assert!(
             pair.open()?

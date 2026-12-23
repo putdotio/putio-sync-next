@@ -1,15 +1,36 @@
+#[cfg(test)]
+mod tests;
+
 use super::super::journal::scope;
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
     Stage, Stream, stale,
 };
-use crate::folders::{Bindings, Catalog, Mode, PlanItem, Settings, destination_parent, nonce};
+use crate::folders::{
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Settings, create_folders, destination_parent,
+    first_missing, nonce, root_was_missing,
+};
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
+
+/// What to do next in one folder pair, in the order of the paths.
+#[derive(Debug, Default)]
+pub struct Survey {
+    pub next: VecDeque<Next>,
+    /// The last removal by the user that this survey recorded.
+    pub removed: Option<Operation>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Next {
+    Resume(String),
+    Download(u64),
+}
 
 impl Operation {
     fn root(&self) -> (Directory, &[u8]) {
@@ -60,7 +81,7 @@ impl Profile {
     ) -> io::Result<Operation> {
         observe(Boundary::ConfirmingRemoval)?;
         let id = op.mapping.id;
-        let poll = self.poll_file(catalog, &op.directory.pair, Some(id))?;
+        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), false)?;
         if op.directory != poll.baseline.directory
             || op.identity != poll.identity
             || op.subfolder != poll.subfolder
@@ -141,12 +162,11 @@ impl Profile {
         for request in self.journal.pending_requests() {
             let op = self.journal.get(request)?.ok_or_else(stale)?;
             if op.directory.account == account
-                && op.revision == self.revision
                 && op.streamed
                 && op.resumable_download()
                 && op.outcome != Outcome::Intent
                 && !self.running.contains(request)
-                && self.journal.can_resume(&op.pair_key()?, request)
+                && self.journal.can_resume(&op.pair_key()?)
             {
                 requests.push(op.id);
             }
@@ -204,87 +224,22 @@ impl Profile {
         mut write: Option<&mut Stream<'_>>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<Operation>> {
-        self.running()?;
         if revision != self.revision {
             return Err(stale());
         }
         let source = read()?;
-        if source.catalog.account() != account {
-            return Err(stale());
-        }
-        let scan = self.poll(&source.catalog, pair)?;
-        if scan.mode != Mode::Download {
-            return Err(io::Error::other("Choose a download-only folder pair."));
-        }
-        let key = scope(&scan.baseline.directory, &scan.identity)?;
-        let mut last = None;
-        for item in &scan.items {
-            let Some(id) = item.remote else {
-                continue;
-            };
-            let op = self.journal.download(&key, id)?;
-            let request = match op {
-                Some(op) if self.running.contains(&op.id) => continue,
-                Some(op) if op.resumable_download() && self.journal.can_resume(&key, &op.id) => {
-                    op.id
-                }
-                _ if self.journal.pending_in(&key).next().is_some() => continue,
-                Some(op)
-                    if item.action == Action::ReviewMissing(Side::Local)
-                        && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
-                        && !scan.observed.contains(&file.identity) =>
-                {
-                    last = Some(self.confirm_removal(
-                        op,
-                        file,
-                        item,
-                        &source.catalog,
-                        &read,
-                        &mut observe,
-                    )?);
-                    continue;
-                }
-                previous if item.action == Action::Download => {
-                    let Some(version) = source.catalog.version(id) else {
-                        continue;
-                    };
-                    let allowed = || {
-                        self.journal
-                            .can_download(&key, id, version, &source.catalog)
-                    };
-                    let eligible = match previous {
-                        None => allowed(),
-                        Some(op) => match op.outcome {
-                            Outcome::Removed(file) => version != file.content.version,
-                            Outcome::Committed(file) | Outcome::Recovered(file) => {
-                                version != file.content.version
-                                    && item.path == op.local_path()
-                                    && scan.observed.contains(&file.identity)
-                                    && source.catalog.matches_file(
-                                        id,
-                                        op.directory.parent,
-                                        &op.mapping.remote,
-                                    )
-                                    && allowed()
-                            }
-                            _ => false,
-                        },
-                    };
-                    if !eligible {
-                        continue;
+        let survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        let mut last = survey.removed;
+        for next in survey.next {
+            let request = match next {
+                Next::Resume(request) => request,
+                Next::Download(id) => {
+                    let request = self.request_download(&source, pair, id, &mut observe)?;
+                    match request {
+                        Some(request) => request,
+                        None => continue,
                     }
-                    if item
-                        .path
-                        .parent()
-                        .is_some_and(|parent| scan.missing_parents.contains(parent))
-                    {
-                        continue;
-                    }
-                    let request = nonce()?;
-                    self.prepare(&source, pair, id, &request, Download::Rescan, &mut observe)?;
-                    request
                 }
-                _ => continue,
             };
             if let Some(write) = write.as_deref_mut() {
                 self.stage_with(account, &request, now, &read, write, &mut observe)?;
@@ -295,5 +250,211 @@ impl Profile {
             last = Some(self.advance(account, &request, Goal::Commit, now, &read, &mut observe)?);
         }
         Ok(last)
+    }
+
+    /// Compare one download-only folder pair with put.io. Confirm files removed by the user, drop
+    /// automatic downloads that no longer fit, and return what is left to download.
+    pub fn survey(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        read: impl Fn() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Survey> {
+        self.running()?;
+        let catalog = &source.catalog;
+        if catalog.account() != account {
+            return Err(stale());
+        }
+        let scan = self.poll(catalog, pair)?;
+        if scan.mode != Mode::Download {
+            return Err(io::Error::other("Choose a download-only folder pair."));
+        }
+        let key = scope(&scan.baseline.directory, &scan.identity)?;
+        self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        let mut survey = Survey::default();
+        for item in &scan.items {
+            let Some(id) = item.remote else {
+                continue;
+            };
+            match self.journal.download(&key, id)? {
+                Some(op) if self.running.contains(&op.id) => (),
+                Some(op) if op.resumable_download() && self.journal.can_resume(&key) => {
+                    survey.next.push_back(Next::Resume(op.id));
+                }
+                _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
+                Some(op)
+                    if item.action == Action::ReviewMissing(Side::Local)
+                        && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
+                        && !scan.observed.contains(&file.identity) =>
+                {
+                    let removed =
+                        self.confirm_removal(op, file, item, catalog, &read, &mut observe)?;
+                    survey.removed = Some(removed);
+                }
+                previous if item.action == Action::Download => {
+                    let Some(version) = catalog.version(id) else {
+                        continue;
+                    };
+                    let allowed = || self.journal.can_download(&key, id, version, catalog);
+                    let eligible = match previous {
+                        None => allowed(),
+                        Some(op) => match op.outcome {
+                            Outcome::Removed(file) => version != file.content.version,
+                            Outcome::Committed(file) | Outcome::Recovered(file) => {
+                                version != file.content.version
+                                    && item.path == op.local_path()
+                                    && scan.observed.contains(&file.identity)
+                                    && catalog.matches_file(
+                                        id,
+                                        op.directory.parent,
+                                        &op.mapping.remote,
+                                    )
+                                    && allowed()
+                            }
+                            _ => false,
+                        },
+                    };
+                    let folder = catalog.folder_of(scan.baseline.directory.parent, id);
+                    if eligible && folder.is_some() && folder == item.path.parent() {
+                        survey.next.push_back(Next::Download(id));
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(survey)
+    }
+
+    /// Record one download that a survey found. `None` means that another survey must decide.
+    pub fn request_download(
+        &mut self,
+        source: &Source,
+        pair: &str,
+        id: u64,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Option<String>> {
+        self.running()?;
+        if !self.open_destination(source, pair, id)? {
+            return Ok(None);
+        }
+        let request = nonce()?;
+        self.prepare(source, pair, id, &request, Download::Rescan, observe)?;
+        Ok(Some(request))
+    }
+
+    /// Create the folder of a new download. A missing folder that held downloads before was removed
+    /// by the user and stays removed.
+    fn open_destination(&self, source: &Source, pair: &str, id: u64) -> io::Result<bool> {
+        let account = source.catalog.account();
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
+        let Pair { remote, mode, .. } = settings.pairs[pair];
+        if mode != Mode::Download {
+            return Err(stale());
+        }
+        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
+        let Some(missing) = first_missing(&dir, folder)? else {
+            return Ok(true);
+        };
+        let directory = Directory {
+            account,
+            pair: pair.into(),
+            parent: remote,
+            root_marker: root.marker.clone().ok_or_else(stale)?,
+        };
+        if self
+            .journal
+            .held(&scope(&directory, &root.key()?)?, &missing)
+        {
+            return Ok(false);
+        }
+        create_folders(&dir, folder)?;
+        Ok(true)
+    }
+
+    fn drop_unfit(
+        &mut self,
+        key: &[u8],
+        scan: &Poll,
+        catalog: &Catalog,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
+        for id in pending {
+            let op = self.journal.get(&id)?.ok_or_else(stale)?;
+            if op.resumable_download()
+                && !op.claimed()
+                && !self.running.contains(&id)
+                && !self.fits(&op, scan, catalog)?
+            {
+                self.drop_download(op, &mut *observe)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {
+        let id = op.mapping.id;
+        let started = |scratch| statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        if op.outcome == Outcome::Intent && self.scratch(op).is_ok_and(started) {
+            return Ok(false);
+        }
+        if catalog.version(id) != Some(op.content)
+            || !catalog.matches_file(id, op.directory.parent, &op.mapping.remote)
+        {
+            return Ok(false);
+        }
+        let planned = scan.items.iter().any(|item| {
+            item.remote == Some(id)
+                && item.path == op.local_path()
+                && matches!(item.action, Action::Download | Action::Checking)
+        });
+        if !planned {
+            return Ok(false);
+        }
+        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        match op.destination(&self.root, &self.bindings, &settings) {
+            Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
+            _ => Ok(true),
+        }
+    }
+
+    fn drop_download(
+        &mut self,
+        mut op: Operation,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        op.outcome = Outcome::Dropped;
+        op.retry = None;
+        self.journal.finish(&op, None, observe)
+    }
+
+    /// Drop automatic downloads of folder pairs that are no longer configured.
+    pub fn drop_orphans(&mut self, account: u64) -> io::Result<()> {
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
+        for request in requests {
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            let (directory, identity) = op.root();
+            let name = &directory.pair;
+            let bound =
+                settings.pairs.get(name).is_some_and(|pair| {
+                    pair.mode == Mode::Download && pair.remote == directory.parent
+                }) && match self.bindings.root(account, name) {
+                    Some(root) => root.key()? == identity,
+                    None => false,
+                };
+            if directory.account == account
+                && !bound
+                && op.resumable_download()
+                && !op.claimed()
+                && !self.running.contains(&request)
+            {
+                self.drop_download(op, |_| Ok(()))?;
+            }
+        }
+        Ok(())
     }
 }

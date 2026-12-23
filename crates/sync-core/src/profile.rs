@@ -13,8 +13,8 @@ mod operation;
 mod reads;
 pub use journal::{Boundary, Deadlines, MediaTicket};
 pub use operation::{
-    Fetch, Fetched, Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
-    upload,
+    Fetch, Fetched, Goal, Next, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
+    Survey, upload,
 };
 pub(crate) use reads::Unread;
 
@@ -420,7 +420,7 @@ impl Profile {
 
     /// Compare a whole folder pair, and read the files that need it in the background.
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
-        let mut poll = self.poll_file(catalog, name, None)?;
+        let mut poll = self.poll_file(catalog, name, None, false)?;
         self.journal
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
@@ -446,6 +446,7 @@ impl Profile {
         catalog: &Catalog,
         name: &str,
         file: Option<u64>,
+        alone: bool,
     ) -> io::Result<folders::Poll> {
         self.plan_root(catalog.account(), name)?;
         let (settings, statuses) = self.folder_status(catalog)?;
@@ -464,13 +465,18 @@ impl Profile {
                 name,
                 revision: self.revision,
                 file,
+                alone,
                 seen: &self.seen,
             },
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| {
                 Ok(folders::PairHistory {
                     pending: self.journal.pending_files(&journal::scope(root, identity)?),
-                    known: self.reads.known(identity)?,
+                    known: if alone {
+                        Default::default()
+                    } else {
+                        self.reads.known(identity)?
+                    },
                     removed: self.journal.removals(root, identity)?,
                 })
             },
