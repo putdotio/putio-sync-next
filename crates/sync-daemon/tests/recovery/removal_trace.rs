@@ -176,7 +176,7 @@ fn replay_removal() -> io::Result<()> {
     let owner = trace.restart(&case)?;
     let finished = case.call(scan())?;
     let op = finished.operation.unwrap();
-    assert_eq!(op.outcome, Outcome::Recovered);
+    assert_eq!(op.outcome, Outcome::Committed);
     assert!(trace.requests.contains(&op.request));
     trace.observe(&case, "Finish")?;
     drop(owner);
