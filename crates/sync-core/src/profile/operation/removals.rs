@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::super::journal::scope;
 use super::{
@@ -101,6 +101,7 @@ impl Profile {
         op.revision = self.revision;
         op.baseline = poll.baseline.revision;
         op.change = Change::Remove;
+        op.replaced_at = None;
         op.streamed = false;
         op.outcome = Outcome::Removed(file);
         op.remote = poll.remote;

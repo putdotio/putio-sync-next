@@ -74,7 +74,8 @@ impl Profile {
         }
     }
 
-    /// The private folder of a request, even if the folder of its file is gone. `None` means that
+    /// The private folder of a request, even if the pair is paused or the folder of its
+    /// file is gone. `None` means that
     /// the private folder was removed from a connected drive.
     pub(super) fn private_folder(&self, op: &Operation) -> io::Result<Option<File>> {
         let owner = self.journal.scratch(&self.root)?;
@@ -85,7 +86,7 @@ impl Profile {
         let (directory, identity) = op.root();
         let root = self
             .bindings
-            .recovery_root(&self.root, &settings, &directory, identity)?;
+            .recorded_root(&self.root, &settings, &directory, identity)?;
         if !staging.present(&root, &owner)? {
             return Ok(None);
         }

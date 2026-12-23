@@ -13,8 +13,8 @@ mod operation;
 mod reads;
 pub use journal::{Boundary, Deadlines, MediaTicket};
 pub use operation::{
-    Fetch, Fetched, Goal, Next, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
-    Survey, upload,
+    EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, RemoteDecision, Rescan, Retry,
+    Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
 
@@ -93,6 +93,7 @@ pub struct Profile {
     root: PathBuf,
     journal: journal::Journal,
     running: operation::Running,
+    cleaning: operation::Cleaning,
     seen: folders::Seen,
     active: String,
     revision: u64,
@@ -187,6 +188,7 @@ impl Profile {
             root: root.to_owned(),
             journal,
             running: Default::default(),
+            cleaning: Default::default(),
             seen: Default::default(),
             active,
             revision,
@@ -235,6 +237,9 @@ impl Profile {
     pub fn stop(&self, stopped: bool) -> io::Result<()> {
         self.journal.stop(stopped)?;
         self.reads.hold(stopped);
+        if stopped {
+            self.cleaning.cancel();
+        }
         Ok(())
     }
 

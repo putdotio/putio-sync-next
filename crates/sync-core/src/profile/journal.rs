@@ -95,6 +95,8 @@ struct Downloads {
     manual: BTreeSet<String>,
     /// Dropped requests that still have to delete their staged file.
     reclaimable: BTreeSet<String>,
+    /// Finished updates that can still hold the version that they replaced.
+    previous: BTreeSet<String>,
 }
 
 impl Downloads {
@@ -102,6 +104,9 @@ impl Downloads {
         let id = op.original_id();
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
+                if op.replaced_version().is_some() {
+                    self.previous.insert(op.id.clone());
+                }
                 self.settled.insert(id);
                 self.settled.insert(op.mapping.id);
                 if op.download_only() {
@@ -571,6 +576,20 @@ impl Journal {
         pairs.flat_map(|pair| pair.reclaimable.iter().cloned())
     }
 
+    /// Finished updates that can still hold the version that they replaced.
+    pub(super) fn previous(&self) -> Vec<String> {
+        let pairs = self.downloads.values();
+        pairs
+            .flat_map(|pair| pair.previous.iter().cloned())
+            .collect()
+    }
+
+    pub(super) fn forget_previous(&mut self, id: &str) {
+        for pair in self.downloads.values_mut() {
+            pair.previous.remove(id);
+        }
+    }
+
     /// Whether a finished download ever lived in this folder.
     pub(super) fn held(&self, key: &[u8], folder: &Path) -> bool {
         let pair = self.downloads.get(key);
@@ -804,6 +823,21 @@ impl Journal {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         self.write(op, Mutation::Update, None, None, observe)
+    }
+
+    /// Save a detail of a finished operation. It keeps its place in the history.
+    pub(super) fn annotate(&self, op: &Operation) -> io::Result<()> {
+        op.validate(&op.id)?;
+        let key = scope(&op.directory, &op.identity)?;
+        let data = serde_json::to_vec(op)?;
+        let changed = self.db.lock()?.execute(
+            "UPDATE operations SET data=?3 WHERE id=?1 AND scope=?2",
+            params![op.id, key, data],
+        );
+        if changed.map_err(sql)? != 1 {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     pub(super) fn save_readback(&self, previous: &Operation, op: &Operation) -> io::Result<()> {

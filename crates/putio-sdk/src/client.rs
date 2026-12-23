@@ -82,6 +82,11 @@ impl Response {
             .transpose()
     }
 
+    /// When the server sent this response, by its own clock. `None` without one valid `Date`.
+    pub fn date(&self) -> Option<SystemTime> {
+        httpdate::parse_http_date(self.header("date").ok().flatten()?).ok()
+    }
+
     /// Derive the retry deadline from status and headers, even before reading the body.
     pub fn rate_limit(&self, now: SystemTime) -> Option<RateLimit> {
         let number = |name| self.number(name).ok().flatten();

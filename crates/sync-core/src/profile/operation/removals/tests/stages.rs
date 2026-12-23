@@ -1,4 +1,3 @@
-use super::super::super::stage::volume::OTHER_DEVICE;
 use super::*;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

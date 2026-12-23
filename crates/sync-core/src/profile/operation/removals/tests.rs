@@ -1,3 +1,4 @@
+use super::super::stage::volume::OTHER_DEVICE;
 use super::super::{Boundary, Fetched, Goal, Operation, Outcome, Retry, Source, Stage, Started};
 use super::Next;
 use crate::folders::{Catalog, Entry, FileId};
@@ -9,11 +10,11 @@ use std::time::SystemTime;
 
 mod stages;
 
-struct Pair {
-    _temp: tempfile::TempDir,
-    local: PathBuf,
-    profile: Profile,
-    catalog: Catalog,
+pub(in crate::profile::operation) struct Pair {
+    pub _temp: tempfile::TempDir,
+    pub local: PathBuf,
+    pub profile: Profile,
+    pub catalog: Catalog,
 }
 
 /// Files in the folder `Shows/Old`.
@@ -66,14 +67,14 @@ impl Pair {
         Ok(pair)
     }
 
-    fn films(&self) -> String {
+    pub fn films(&self) -> String {
         format!(
             "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'download'\n",
             self.local
         )
     }
 
-    fn configure(&mut self, folders: &str) -> io::Result<()> {
+    pub fn configure(&mut self, folders: &str) -> io::Result<()> {
         let (revision, limit) = self.profile.current()?;
         let config = format!("download_limit_kib = {limit}\n{folders}");
         let proposal = self.profile.preview(&self.catalog, revision, config)?;
@@ -85,7 +86,7 @@ impl Pair {
         Source::new(self.catalog.clone(), Default::default())
     }
 
-    fn survey(&mut self) -> io::Result<Vec<Next>> {
+    pub fn survey(&mut self) -> io::Result<Vec<Next>> {
         let source = self.source()?;
         let read = || Source::new(self.catalog.clone(), Default::default());
         let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
@@ -126,7 +127,7 @@ impl Pair {
         Ok(SystemTime::now().max(after.unwrap_or(SystemTime::UNIX_EPOCH)))
     }
 
-    fn publish(&mut self, fetched: Fetched) -> io::Result<Outcome> {
+    pub fn publish(&mut self, fetched: Fetched) -> io::Result<Outcome> {
         let request = fetched.operation().id.clone();
         let now = self.ready(&request)?;
         self.profile.finish_fetch(fetched, now, |_| Ok(()))?;
@@ -495,7 +496,7 @@ fn a_cut_download_that_moves_forward_never_runs_out_of_attempts() -> io::Result<
 }
 
 impl Pair {
-    fn reopen(self) -> io::Result<Self> {
+    pub fn reopen(self) -> io::Result<Self> {
         let root = self.local.with_file_name("profile");
         drop(self.profile);
         Ok(Self {
@@ -505,7 +506,7 @@ impl Pair {
     }
 
     /// Let another thread do the long work, as the daemon does.
-    fn fetch_apart(&mut self, request: &str, bytes: &'static [u8]) -> io::Result<Fetched> {
+    pub fn fetch_apart(&mut self, request: &str, bytes: &'static [u8]) -> io::Result<Fetched> {
         let read = || Source::new(self.catalog.clone(), Default::default());
         let now = SystemTime::now();
         let started = self
@@ -518,8 +519,24 @@ impl Pair {
         Ok(std::thread::spawn(run).join().expect("a worker"))
     }
 
+    /// Request the next version of the file.
+    pub fn update(&mut self, bytes: &[u8]) -> io::Result<String> {
+        self.catalog = listing(&[(2, "a", bytes)])?;
+        assert_eq!(self.survey()?, [Next::Download(2)]);
+        self.request(2)
+    }
+
     /// Publish the first version of one file, restart, and request the next version.
     fn updated(old: &'static [u8], new: &'static [u8]) -> io::Result<(Self, String)> {
+        Self::updated_in(false, old, new)
+    }
+
+    /// The same, with private storage on another volume than the profile.
+    pub fn updated_in(
+        apart: bool,
+        old: &'static [u8],
+        new: &'static [u8],
+    ) -> io::Result<(Self, String)> {
         let mut pair = Self::new(&[(2, "a", old)])?;
         let request = pair.request(2)?;
         let fetched = pair.fetch(&request, old)?;
@@ -527,8 +544,10 @@ impl Pair {
         pair.catalog = listing(&[(2, "a", new)])?;
         let mut pair = pair.reopen()?;
         assert_eq!(pair.survey()?, [Next::Download(2)]);
-        let request = pair.request(2)?;
-        Ok((pair, request))
+        OTHER_DEVICE.set(apart);
+        let request = pair.request(2);
+        OTHER_DEVICE.set(false);
+        Ok((pair, request?))
     }
 }
 
@@ -644,7 +663,7 @@ fn a_file_touched_after_the_worker_read_it_never_blocks_its_update() -> io::Resu
 
 impl Pair {
     /// Restart after a crash at this step of an update, or of a first download.
-    fn interrupted(replaces: bool, step: Boundary) -> io::Result<(Self, String)> {
+    pub fn interrupted(replaces: bool, step: Boundary) -> io::Result<(Self, String)> {
         let (mut pair, request) = if replaces {
             Pair::updated(b"old", b"new")?
         } else {
@@ -669,7 +688,7 @@ impl Pair {
         Ok((pair, request))
     }
 
-    fn private(&self, name: &str) -> PathBuf {
+    pub fn private(&self, name: &str) -> PathBuf {
         self.local.with_file_name("profile").join(name)
     }
 

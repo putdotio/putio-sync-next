@@ -289,7 +289,16 @@ impl Downloads {
             let trouble = pair.trouble.as_ref().or(pair.held.values().next())?;
             Some(format!("{name}: {trouble}"))
         });
-        found.next()
+        found.next().or_else(|| {
+            let (account, _) = self.current?;
+            let edited = profile.edited_versions(account).next()?;
+            Some(format!(
+                "{}: A program edited the old version of {} after an update, so Sync keeps it as {} until you move or delete it.",
+                edited.pair,
+                edited.path.display(),
+                edited.copy.display()
+            ))
+        })
     }
 
     /// Add what each folder pair downloads.
@@ -416,7 +425,10 @@ impl Downloads {
             .values()
             .flat_map(|pair| [Some(pair.next_check(self.quiet)), pair.survey]);
         let pairs = pairs.flatten().map(remaining);
-        Ok(pairs.chain(reads).chain(wait).min())
+        let time = owner.trusted_time();
+        let cleaning = time.map_or(Ok(false), |now| profile.clean_previous(now))?;
+        let cleaning = cleaning.then_some(Duration::from_secs(1));
+        Ok(pairs.chain(reads).chain(wait).chain(cleaning).min())
     }
 
     /// Stop every worker and forget the queues. The journal keeps every download.

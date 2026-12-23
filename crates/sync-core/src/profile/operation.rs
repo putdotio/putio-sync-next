@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
+mod previous;
 mod removals;
 mod rollback;
 mod stage;
@@ -21,6 +22,8 @@ pub mod upload;
 
 pub(in crate::profile) use fetch::Running;
 pub use fetch::{Fetch, Fetched, Started};
+pub(in crate::profile) use previous::Cleaning;
+pub use previous::EditedVersion;
 pub use removals::{Next, Survey};
 use stage::{Stage, Stream};
 
@@ -257,6 +260,10 @@ pub struct Operation {
     streamed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unpublished: Option<Unpublished>,
+    /// When Sync first saw the version that this finished automatic update replaced. Its 30 days
+    /// begin here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_at: Option<SystemTime>,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -486,6 +493,7 @@ impl Operation {
         }
         if self.id != id
             || !self.unpublished_fits()
+            || (self.replaced_at.is_some() && self.replaced_version().is_none())
             || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
@@ -917,6 +925,7 @@ impl Profile {
             staging: None,
             streamed: false,
             unpublished: None,
+            replaced_at: None,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -998,6 +1007,7 @@ impl Profile {
             staging: None,
             streamed: false,
             unpublished: None,
+            replaced_at: None,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,

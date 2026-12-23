@@ -13,10 +13,14 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const SIZE: u64 = 6_000_000;
 
 fn staged(profile: &Path) -> io::Result<Vec<PathBuf>> {
+    files(profile, "stage")
+}
+
+fn files(profile: &Path, kind: &str) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(profile)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|kind| kind == "stage") {
+        if path.extension().is_some_and(|found| found == kind) {
             found.push(path);
         }
     }
@@ -133,5 +137,51 @@ fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> 
     let listed = lab.cloud.library(|library| library.bytes(film))?;
     assert!(fs::read(target)? == listed);
     assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
+#[test]
+fn the_status_names_an_edited_old_version_after_more_urgent_warnings() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let remote = library.folder(0, "Films");
+    let film = library.file(remote, "film.mkv", 1_000);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, Duration::from_millis(200)));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, remote)?;
+    let size = |name: &str| local.join(name).metadata().map_or(0, |file| file.len());
+    wait("the film is missing", || Ok(size("film.mkv") == 1_000))?;
+    lab.cloud.library(|library| library.rewrite(film, 2_000))?;
+    wait("no update", || Ok(size("film.mkv") == 2_000))?;
+    daemon.call(Command::Stop)?;
+    daemon.kill()?;
+    let old = files(&lab.profile(), "previous")?;
+    assert_eq!(old.len(), 1);
+    fs::write(&old[0], b"my own notes")?;
+
+    lab.cloud.damage_file(Some("bad.mkv"));
+    lab.cloud
+        .library(|library| library.file(remote, "bad.mkv", 1_000));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.call(Command::Start)?;
+    let warning = || Ok::<_, io::Error>(daemon.call(Command::Snapshot)?.warning);
+    let names = |text: &str| Ok(warning()?.is_some_and(|warning| warning.contains(text)));
+    wait("never held", || names("bad.mkv waits after three"))?;
+    thread::sleep(Duration::from_secs(1));
+    assert!(names("bad.mkv waits after three")?);
+    lab.cloud.damage_file(None);
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    let place = old[0].display();
+    let expected = format!(
+        "films: A program edited the old version of film.mkv after an update, so Sync keeps it as {place} until you move or delete it."
+    );
+    wait("never named", || Ok(warning()? == Some(expected.clone())))?;
+    assert_eq!(fs::read(&old[0])?, b"my own notes");
+    fs::remove_file(&old[0])?;
+    wait("still named", || Ok(warning()?.is_none()))?;
     Ok(())
 }

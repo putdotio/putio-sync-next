@@ -1,4 +1,5 @@
 mod catalog;
+mod clock;
 mod dispatch;
 mod transport;
 mod upload;
