@@ -18,6 +18,9 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
+/// How many staged files one step deletes. Each one syncs a folder and the journal.
+const DELETIONS: usize = 4;
+
 /// What to do next in one folder pair, in the order of the paths.
 #[derive(Debug, Default)]
 pub struct Survey {
@@ -232,6 +235,7 @@ impl Profile {
         }
         let source = read()?;
         let survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        while self.clean_stages(account, &mut observe)? {}
         let mut last = survey.removed;
         for next in survey.next {
             let request = match next {
@@ -299,7 +303,9 @@ impl Profile {
             scan = self.poll(catalog, pair)?;
         }
         self.drop_unfit(&key, &scan, catalog, &mut observe)?;
-        self.reclaim(account, Some(&key), &mut observe)?;
+        self.running
+            .leftovers
+            .extend(self.journal.reclaimable(&key));
         let mut survey = Survey {
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
@@ -537,22 +543,28 @@ impl Profile {
         self.journal.finish(&op, None, observe)
     }
 
-    /// Delete the staged files of dropped requests that never had a name in their folder pair. A
-    /// file out of reach waits until its drive returns.
-    fn reclaim(
+    /// Take one short step towards deleting the staged files of dropped requests that never had a
+    /// name in their folder pair. Return whether more are left. A file that cannot be deleted now
+    /// waits for the next survey.
+    pub fn clean_stages(
         &mut self,
         account: u64,
-        key: Option<&[u8]>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<()> {
-        for request in self.journal.reclaimable(key) {
+    ) -> io::Result<bool> {
+        if self.runtime()?.1 {
+            return Ok(false);
+        }
+        for _ in 0..DELETIONS {
+            let Some(request) = self.running.leftovers.pop_first() else {
+                return Ok(false);
+            };
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.directory.account != account || self.running.contains(&request) {
                 continue;
             }
             observe(Boundary::CleanupPending)?;
             if let Err(error) = self.delete_unpublished(&op) {
-                if self.private_folder(&op).is_ok() {
+                if self.private_folder(&op).is_ok() && self.running.reported.insert(request) {
                     let path = op.local_path();
                     eprintln!(
                         "Cannot delete an unfinished download of {}: {error}",
@@ -565,7 +577,7 @@ impl Profile {
             op.unpublished = None;
             self.journal.finish(&op, None, &mut observe)?;
         }
-        Ok(())
+        Ok(!self.running.leftovers.is_empty())
     }
 
     /// Give the waiting downloads of one folder pair new attempts.
@@ -614,7 +626,10 @@ impl Profile {
                 self.drop_download(op, |_| Ok(()))?;
             }
         }
-        self.reclaim(account, None, |_| Ok(()))
+        self.running
+            .leftovers
+            .extend(self.journal.all_reclaimable());
+        Ok(())
     }
 
     /// Undo interrupted updates while their folder pair is still configured, unless the new file

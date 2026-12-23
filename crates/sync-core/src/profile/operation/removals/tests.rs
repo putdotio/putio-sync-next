@@ -89,7 +89,14 @@ impl Pair {
         let source = self.source()?;
         let read = || Source::new(self.catalog.clone(), Default::default());
         let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        self.clean()?;
         Ok(survey.next.into())
+    }
+
+    /// Delete staged files like the daemon, one step after the other.
+    fn clean(&mut self) -> io::Result<()> {
+        while self.profile.clean_stages(7, |_| Ok(()))? {}
+        Ok(())
     }
 
     fn request(&mut self, id: u64) -> io::Result<String> {

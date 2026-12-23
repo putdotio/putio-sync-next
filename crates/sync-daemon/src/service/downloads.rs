@@ -393,6 +393,9 @@ impl Downloads {
                 return Ok(NOW);
             }
         }
+        if profile.clean_stages(account, |_| Ok(()))? {
+            return Ok(NOW);
+        }
         let mut wait = None;
         if self.running.len() < schedule.at_once {
             let limits = profile.deadlines();

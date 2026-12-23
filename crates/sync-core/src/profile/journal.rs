@@ -560,12 +560,15 @@ impl Journal {
             .flat_map(|pair| pair.pending.values().flatten())
     }
 
-    /// Dropped requests of one folder pair, or of all, that still have to delete their staged file.
-    pub(super) fn reclaimable(&self, key: Option<&[u8]>) -> Vec<String> {
-        let pairs = self.downloads.iter();
-        let pairs = pairs.filter(|(pair, _)| key.is_none_or(|key| key == pair.as_slice()));
-        let requests = pairs.flat_map(|(_, pair)| pair.reclaimable.iter().cloned());
-        requests.collect()
+    /// Dropped requests of one folder pair that still have to delete their staged file.
+    pub(super) fn reclaimable(&self, key: &[u8]) -> impl Iterator<Item = String> {
+        let pair = self.downloads.get(key).into_iter();
+        pair.flat_map(|pair| pair.reclaimable.iter().cloned())
+    }
+
+    pub(super) fn all_reclaimable(&self) -> impl Iterator<Item = String> {
+        let pairs = self.downloads.values();
+        pairs.flat_map(|pair| pair.reclaimable.iter().cloned())
     }
 
     /// Whether a finished download ever lived in this folder.

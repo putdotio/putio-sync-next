@@ -263,13 +263,14 @@ impl Pair {
             true => Err(io::Error::other("crash")),
             false => Ok(()),
         };
-        let survey = self.profile.survey(7, "films", &source, read, stop);
-        assert_eq!(survey.unwrap_err().to_string(), "crash");
+        self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let cleaned = self.profile.clean_stages(7, stop);
+        assert_eq!(cleaned.unwrap_err().to_string(), "crash");
         Ok(())
     }
 
     fn leftovers(&self) -> usize {
-        self.profile.journal.reclaimable(None).len()
+        self.profile.journal.all_reclaimable().count()
     }
 
     fn assert_dropped(&self, request: &str, case: &str) -> io::Result<()> {
@@ -327,6 +328,7 @@ fn a_staged_file_on_a_missing_drive_is_deleted_when_the_drive_returns() -> io::R
         }
         assert!(pair.survey().is_err());
         pair.profile.drop_orphans(7)?;
+        pair.clean()?;
         assert_eq!(pair.leftovers(), 1);
     }
     fs::remove_dir(&pair.local)?;
@@ -344,6 +346,7 @@ fn a_removed_folder_pair_deletes_its_staged_file() -> io::Result<()> {
         pair.configure("")?;
         let mut pair = pair.reopen()?;
         pair.profile.drop_orphans(7)?;
+        pair.clean()?;
         assert!(!stage.try_exists()?);
         pair.assert_dropped(&request, "removed")?;
     }
@@ -493,4 +496,65 @@ fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
     let retry = pair.profile.operation(7, &next)?.retry;
     assert_eq!(retry.map(|retry| retry.attempts), Some(1));
     Ok(())
+}
+
+#[test]
+fn many_dropped_requests_are_cleaned_up_in_short_steps() -> io::Result<()> {
+    const COUNT: usize = 30;
+    let names: Vec<_> = (0..COUNT).map(|n| format!("{n:02}")).collect();
+    let files = |bytes: &'static [u8]| -> io::Result<Catalog> {
+        let files = names.iter().zip(2..);
+        let files: Vec<_> = files.map(|(name, id)| (id, name.as_str(), bytes)).collect();
+        listing(&files)
+    };
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = files(NEW)?;
+    let mut stages = Vec::new();
+    for id in (2..).take(COUNT) {
+        let request = pair.request(id)?;
+        let fetched = pair.fetch(&request, NEW)?;
+        pair.profile
+            .finish_fetch(fetched, SystemTime::now(), |_| Ok(()))?;
+        stages.push(pair.private(&format!("{request}.stage")));
+    }
+    let left = || stages.iter().filter(|stage| stage.exists()).count();
+    pair.catalog = files(b"newest")?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    assert_eq!(survey.next.len(), COUNT);
+    assert_eq!(left(), COUNT);
+    let mut more = true;
+    while more {
+        let before = left();
+        more = pair.profile.clean_stages(7, |_| Ok(()))?;
+        assert!(before - left() <= 4, "{before} {}", left());
+    }
+    assert_eq!(left(), 0);
+    assert_eq!(pair.leftovers(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_stage_that_cannot_be_deleted_is_reported_once_and_tried_again() -> io::Result<()> {
+    let (mut pair, request, stage) = Pair::stopped(State::Verified, false)?;
+    let folder = pair.private("");
+    let access = |mode| fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+    pair.catalog = listing(&[(2, "a", b"newest")])?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    access(0o500)?;
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        pair.survey()?;
+        reports.push(pair.profile.running.reported.len());
+        assert_eq!(pair.leftovers(), 1);
+    }
+    access(0o700)?;
+    assert!(stage.try_exists()?);
+    assert_eq!(reports, [1; 3]);
+    pair.survey()?;
+    assert!(!stage.try_exists()?);
+    pair.assert_dropped(&request, "retried")
 }

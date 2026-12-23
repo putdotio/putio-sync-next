@@ -31,6 +31,10 @@ pub(in crate::profile) struct Running {
     replaced: BTreeMap<String, Reading>,
     /// The attempts of dropped downloads. The next request for the same version continues them.
     dropped: BTreeMap<(Vec<u8>, u64), (Version, Retry)>,
+    /// Dropped requests whose staged file the next steps delete.
+    pub(super) leftovers: BTreeSet<String>,
+    /// Dropped requests whose staged file could not be deleted. The log names each one once.
+    pub(super) reported: BTreeSet<String>,
 }
 
 impl Running {
