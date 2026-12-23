@@ -53,6 +53,8 @@ pub enum Fault {
     Unavailable,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
+    /// Reply as usual, and report that no more requests are allowed for some seconds.
+    Last(u64),
     /// Refuse every folder listing for some seconds, as when the quota is spent.
     /// The reported reset time is `early` seconds too soon.
     Spent { seconds: u64, early: u64 },
@@ -578,6 +580,13 @@ async fn answer(
         lock(&state).unexpected.push(line);
         refuse(StatusCode::NOT_FOUND, "NotFound")
     });
+    let mut reply = reply;
+    if let Some(Fault::Last(seconds)) = fault {
+        reply.headers.extend([
+            ("X-RateLimit-Remaining", "0".into()),
+            ("Retry-After", seconds.to_string()),
+        ]);
+    }
     let length = reply.body.len();
     let void = match fault {
         Some(Fault::CutUpload) => true,

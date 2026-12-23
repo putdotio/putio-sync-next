@@ -1,12 +1,14 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_lab::live::{End, Live, Step};
@@ -433,12 +435,15 @@ fn an_upload_without_an_answer_keeps_its_warning_when_time_is_over() -> io::Resu
 }
 
 /// The command itself, in the middle of the first download.
-fn downloading(case: &Case) -> io::Result<(Child, Lines<BufReader<ChildStdout>>)> {
+type Running = (Child, Lines<BufReader<ChildStdout>>);
+
+fn command(case: &Case, args: &[&OsStr]) -> io::Result<Running> {
     let files = TempDir::new()?;
     let certificate = files.path().join("ca.der");
     fs::write(&certificate, case.cloud.certificate())?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_lab-live"))
         .arg("--change-files-on-this-account")
+        .args(args)
         .env_clear()
         .env("TMPDIR", case.base.path())
         .env(host::ROUTE, case.cloud.address().to_string())
@@ -451,6 +456,12 @@ fn downloading(case: &Case) -> io::Result<(Child, Lines<BufReader<ChildStdout>>)
     drop(input);
     let output = child.stdout.take().ok_or(io::ErrorKind::NotFound)?;
     let mut lines = BufReader::new(output).lines();
+    case.say(&lines.next().ok_or(io::ErrorKind::UnexpectedEof)??);
+    Ok((child, lines))
+}
+
+fn downloading(case: &Case) -> io::Result<Running> {
+    let (child, mut lines) = command(case, &[])?;
     while !case.said("put.io lists 2 files") {
         case.say(&lines.next().ok_or(io::ErrorKind::UnexpectedEof)??);
     }
@@ -507,6 +518,51 @@ fn a_killed_command_ends_its_daemon_and_can_be_cleaned_up() -> io::Result<()> {
     }
     assert!(!case.untouched());
     assert_eq!(case.clean()?, End::Passed);
+    assert_eq!(case.changes(), [1, 2, 2, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn an_interruption_while_put_io_asks_to_wait_creates_nothing() -> io::Result<()> {
+    let case = Case::new()?;
+    case.cloud.fail(0, Fault::Last(60));
+    let end = case.run(|step| {
+        if step == Step::CreateFolder {
+            let stop = case.live.stop.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            });
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("The run created no folder on put.io."));
+    assert_eq!(case.changes(), [0; 4]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_cleanup_finishes() -> io::Result<()> {
+    let case = Case::new()?;
+    let (mut child, _lines) = downloading(&case)?;
+    signal(&child, "KILL")?;
+    child.wait()?;
+    let delay = Duration::from_millis(500);
+    case.cloud.set_link(Link {
+        delay,
+        ..Link::default()
+    });
+    let home = case.home()?;
+    let name = home.file_name().ok_or(io::ErrorKind::NotFound)?;
+    let (mut child, lines) = command(&case, &["--clean".as_ref(), name])?;
+    assert!(case.said("Deleting folder"));
+    signal(&child, "INT")?;
+    for line in lines {
+        case.say(&line?);
+    }
+    assert_eq!(child.wait()?.code(), Some(0));
     assert_eq!(case.changes(), [1, 2, 2, 1]);
     assert!(case.untouched());
     Ok(())

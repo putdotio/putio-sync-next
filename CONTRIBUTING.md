@@ -94,7 +94,8 @@ Everything on this computer is in a private temporary directory. The run does no
 Exit `0` means that it passed and cleaned up. Exit `1` means that a check or the cleanup failed, and keeps the run directory.
 Exit `3` means that it did not run and changed nothing on put.io.
 
-Ctrl-C and SIGTERM end the run early and still clean up, within five minutes. A second one skips the cleanup. If the folder is still on put.io, finish the cleanup:
+Ctrl-C and SIGTERM end the run early and still clean up, within five minutes. A second one skips the cleanup. If the folder is still on put.io, finish the cleanup with the command below.
+After a skipped cleanup, look in the root folder too: put.io can still save the last upload there.
 
 ```sh
 YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clean RUN-DIRECTORY

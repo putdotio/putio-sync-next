@@ -96,18 +96,23 @@ impl Remote {
         Ok(())
     }
 
+    /// Wait until put.io allows another request.
+    pub fn wait(&self) -> io::Result<()> {
+        if let Some(limit) = self.client.rate_limit() {
+            let wait = limit.retry_at.duration_since(SystemTime::now());
+            self.sleep(wait.unwrap_or_default())?;
+        }
+        self.check()
+    }
+
     /// Send one request when put.io allows it. An error means that it was not sent. `None` means
     /// that the run had to give up during the request.
     fn once<T>(
         &mut self,
         call: impl AsyncFnOnce(&mut Client<Https>) -> Reply<T>,
     ) -> io::Result<Option<Reply<T>>> {
-        if let Some(limit) = self.client.rate_limit() {
-            let wait = limit.retry_at.duration_since(SystemTime::now());
-            self.sleep(wait.unwrap_or_default())?;
-        }
+        self.wait()?;
         let left = self.until.saturating_duration_since(Instant::now());
-        self.check()?;
         let (client, stop) = (&mut self.client, self.stop.clone());
         let stopped = async {
             while stop

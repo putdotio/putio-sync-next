@@ -302,8 +302,6 @@ impl Live {
         if let Err(error) = &journey {
             say(Step::Problem, &format!("Failed: {error}"));
         }
-        remote.until = Instant::now() + CLEANUP;
-        remote.stop = None;
         let cleanup = clean(&mut remote, &record, say).and_then(|()| match &journey {
             Ok(()) => remove(&home),
             Err(_) => Ok(()),
@@ -367,8 +365,11 @@ fn remove(home: &Path) -> io::Result<()> {
     fs::remove_dir_all(home).map_err(|error| during("remove the run directory", error))
 }
 
-/// Delete exactly the recorded folder, once, and confirm that it is gone.
+/// Delete exactly the recorded folder, once, and confirm that it is gone. An interruption does
+/// not end this.
 fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> {
+    remote.until = Instant::now() + CLEANUP;
+    remote.stop = None;
     let name = &record.name;
     let id = match record.folder {
         Folder::Id(id) => id,
@@ -566,7 +567,7 @@ impl Run<'_, '_> {
             Step::CreateFolder,
             &format!("Creating folder {name} in the root folder."),
         );
-        self.remote.check()?;
+        self.remote.wait()?;
         self.record.folder = Folder::Unknown;
         self.record.save(self.home)?;
         let stop = self.remote.stop.take();
