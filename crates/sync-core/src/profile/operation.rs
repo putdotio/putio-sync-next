@@ -11,11 +11,14 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
+mod fetch;
 mod removals;
 mod rollback;
 mod stage;
 pub mod upload;
 
+pub(in crate::profile) use fetch::Running;
+pub use fetch::{Fetch, Fetched, Started};
 use stage::{Stage, Stream};
 
 pub struct Rescan<'a> {
@@ -585,11 +588,18 @@ impl Operation {
     }
 
     fn staged(&self, scratch: &File, poll: &Poll) -> io::Result<Receipt> {
-        let file = match &self.change {
-            Change::Rename { from, .. } => receipt(&poll.dir, from)?,
-            _ => receipt(scratch, &self.stage())?,
+        match &self.change {
+            Change::Rename { from, .. } => self.accept(receipt(&poll.dir, from)?),
+            _ => self.staged_copy(scratch),
         }
-        .ok_or_else(stale)?;
+    }
+
+    fn staged_copy(&self, scratch: &File) -> io::Result<Receipt> {
+        self.accept(receipt(scratch, &self.stage())?)
+    }
+
+    fn accept(&self, file: Option<Receipt>) -> io::Result<Receipt> {
+        let file = file.ok_or_else(stale)?;
         let recorded = match self.outcome {
             Outcome::Allocated(identity) => identity == file.identity,
             _ => self.receipt().is_none_or(|staged| staged == file),
@@ -1003,6 +1013,7 @@ impl Profile {
         read: impl FnOnce() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
+        self.running.check(id)?;
         let mut op = self.operation(account, id)?;
         if let Some(progress) = op.upload.as_mut()
             && progress.phase() == upload::Phase::Bound
@@ -1080,7 +1091,7 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        self.advance_local(self.operation(account, id)?, goal, now, read, observe, None)
+        self.advance_local(self.operation(account, id)?, goal, now, read, observe)
     }
 
     /// Append to an allocated download. The adapter must verify the existing
@@ -1091,17 +1102,13 @@ impl Profile {
         id: &str,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
-        mut write: impl FnMut(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
-        observe: impl FnMut(Boundary) -> io::Result<()>,
+        write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        self.advance_local(
-            self.operation(account, id)?,
-            Goal::Stage,
-            now,
-            read,
-            observe,
-            Some(&mut write),
-        )
+        match self.start_fetch(account, id, now, read, &mut observe)? {
+            Started::Settled(op) => Ok(op),
+            Started::Fetch(fetch) => self.finish_fetch(fetch.run(write), now, observe),
+        }
     }
 
     fn check_download_overlap(&self, op: &Operation) -> io::Result<()> {
@@ -1131,15 +1138,15 @@ impl Profile {
         Ok(())
     }
 
-    fn advance_local(
-        &mut self,
-        mut op: Operation,
+    /// Whether this step still has work to do.
+    fn admit(
+        &self,
+        op: &mut Operation,
         goal: Goal,
         now: SystemTime,
-        read: impl Fn() -> io::Result<Source>,
-        mut observe: impl FnMut(Boundary) -> io::Result<()>,
-        write: Option<&mut Stream<'_>>,
-    ) -> io::Result<Operation> {
+        observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        self.running.check(&op.id)?;
         if op.remote_update() {
             return Err(io::Error::other(
                 "Reconcile the remote update before retrying.",
@@ -1157,14 +1164,14 @@ impl Profile {
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
                 op.retry = None;
-                self.journal.save(&op, &mut observe)?;
-                return Ok(op);
+                self.journal.save(op, observe)?;
+                return Ok(false);
             }
             if retry.attempts >= Retry::LIMIT {
                 return Err(io::Error::other(retry.message()));
             }
         } else if goal == Goal::Retry {
-            return Ok(op);
+            return Ok(false);
         }
         match (goal, op.outcome) {
             (Goal::Stage, Outcome::Intent | Outcome::Allocated(_))
@@ -1175,9 +1182,23 @@ impl Profile {
                     "Stage and verify the operation before committing.",
                 ));
             }
-            _ => return Ok(op),
+            _ => return Ok(false),
         }
         self.running()?;
+        Ok(true)
+    }
+
+    fn advance_local(
+        &mut self,
+        mut op: Operation,
+        goal: Goal,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        if !self.admit(&mut op, goal, now, &mut observe)? {
+            return Ok(op);
+        }
         if goal == Goal::Commit {
             self.check_download_overlap(&op)?;
         }
@@ -1192,17 +1213,8 @@ impl Profile {
         let phase = match op.outcome {
             Outcome::Intent | Outcome::Allocated(_) => {
                 op.original(&poll)?;
-                if !matches!(op.change, Change::Rename { .. })
-                    && let Err(error) =
-                        self.write_stage(&mut op, &scratch, &source, write, &mut observe)
-                {
-                    if error
-                        .get_ref()
-                        .is_some_and(|inner| inner.is::<StreamFailure>())
-                    {
-                        return self.defer_read(&mut op, now, error, &mut observe);
-                    }
-                    return Err(error);
+                if !matches!(op.change, Change::Rename { .. }) {
+                    self.write_stage(&mut op, &scratch, &source, &mut observe)?;
                 }
                 op.outcome = Outcome::Staged(op.staged(&scratch, &poll)?);
                 Boundary::Staged
@@ -1362,21 +1374,23 @@ impl Profile {
         Ok((source, poll))
     }
 
-    fn write_stage(
+    fn open_stage(
         &self,
         op: &mut Operation,
         scratch: &File,
         source: &Source,
-        write: Option<&mut Stream<'_>>,
-        mut observe: impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if op.outcome != Outcome::Intent && op.streamed != write.is_some() {
+        streamed: bool,
+        observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<(File, Receipt)> {
+        if op.outcome != Outcome::Intent && op.streamed != streamed {
             return Err(stale());
         }
-        let mode = match write {
-            Some(_) => OFlags::RDWR | OFlags::APPEND,
-            None if source.bytes.contains_key(&op.mapping.id) => OFlags::WRONLY,
-            None => return Err(stale()),
+        let mode = if streamed {
+            OFlags::RDWR | OFlags::APPEND
+        } else if source.bytes.contains_key(&op.mapping.id) {
+            OFlags::WRONLY
+        } else {
+            return Err(stale());
         };
         let access = match op.outcome {
             Outcome::Intent => {
@@ -1385,7 +1399,7 @@ impl Profile {
             }
             _ => OFlags::APPEND,
         };
-        let mut stage = match openat(
+        let stage = match openat(
             scratch,
             op.stage(),
             mode | access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -1403,9 +1417,9 @@ impl Profile {
         if op.outcome == Outcome::Intent {
             scratch.sync_all()?;
             observe(Boundary::Created)?;
-            op.streamed = write.is_some();
+            op.streamed = streamed;
             op.outcome = Outcome::Allocated(identity);
-            self.journal.save(op, &mut observe)?;
+            self.journal.save(op, &mut *observe)?;
             observe(Boundary::Allocated)?;
         }
         self.check_scratch(op)?;
@@ -1413,19 +1427,21 @@ impl Profile {
         if prefix.identity != identity {
             return Err(stale());
         }
-        let size = prefix.content.version.size;
-        if let Some(write) = write {
-            op.check_prefix(prefix, source)?;
-            self.journal.check_space(op, scratch, size)?;
-            let mut stream = Stage::new(&mut stage, op.content.size - size);
-            if let Err(error) = write(op, size, &mut stream) {
-                return Err(stage::failed_write(error, stage.sync_all()));
-            }
-        } else {
-            let suffix = op.suffix(prefix, source)?;
-            self.journal.check_space(op, scratch, size)?;
-            stage.write_all(suffix)?;
-        }
+        Ok((stage, prefix))
+    }
+
+    fn write_stage(
+        &self,
+        op: &mut Operation,
+        scratch: &File,
+        source: &Source,
+        observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut stage, prefix) = self.open_stage(op, scratch, source, false, observe)?;
+        let suffix = op.suffix(prefix, source)?;
+        self.journal
+            .check_space(op, scratch, prefix.content.version.size)?;
+        stage.write_all(suffix)?;
         stage.sync_all()?;
         scratch.sync_all()?;
         observe(Boundary::StageWritten)?;

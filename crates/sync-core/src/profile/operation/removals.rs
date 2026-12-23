@@ -145,6 +145,7 @@ impl Profile {
                 && op.streamed
                 && op.resumable_download()
                 && op.outcome != Outcome::Intent
+                && !self.running.contains(request)
                 && self.journal.can_resume(&op.pair_key()?, request)
             {
                 requests.push(op.id);
@@ -284,14 +285,11 @@ impl Profile {
                 }
                 _ => continue,
             };
-            self.advance_local(
-                self.operation(account, &request)?,
-                Goal::Stage,
-                now,
-                &read,
-                &mut observe,
-                write.as_deref_mut(),
-            )?;
+            if let Some(write) = write.as_deref_mut() {
+                self.stage_with(account, &request, now, &read, write, &mut observe)?;
+            } else {
+                self.advance(account, &request, Goal::Stage, now, &read, &mut observe)?;
+            }
             self.advance(account, &request, Goal::Verify, now, &read, &mut observe)?;
             last = Some(self.advance(account, &request, Goal::Commit, now, &read, &mut observe)?);
         }

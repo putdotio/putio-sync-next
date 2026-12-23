@@ -12,7 +12,10 @@ mod journal;
 mod operation;
 mod reads;
 pub use journal::{Boundary, Deadlines, MediaTicket};
-pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, upload};
+pub use operation::{
+    Fetch, Fetched, Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
+    upload,
+};
 pub(crate) use reads::Unread;
 
 const CONFLICT: &str =
@@ -89,6 +92,7 @@ pub struct Profile {
     reads: reads::Reads,
     root: PathBuf,
     journal: journal::Journal,
+    running: operation::Running,
     active: String,
     revision: u64,
     bindings: Bindings,
@@ -181,6 +185,7 @@ impl Profile {
             reads: reads::Reads::new(root.to_owned(), journal.digests(), held),
             root: root.to_owned(),
             journal,
+            running: Default::default(),
             active,
             revision,
             bindings,

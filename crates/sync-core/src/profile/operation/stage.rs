@@ -276,11 +276,11 @@ fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
 }
 
 #[cfg(test)]
-const REQUEST: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const REQUEST: &str = "0123456789abcdef0123456789abcdef";
 
 /// A download-only folder with one prepared request for a file listed with these bytes.
 #[cfg(test)]
-fn prepared(
+pub(super) fn prepared(
     listed: &[u8],
 ) -> io::Result<(
     tempfile::TempDir,
