@@ -246,6 +246,24 @@ pub(crate) fn capture(
     read_receipt(dir, name, offset, bytes, None)
 }
 
+#[derive(Default)]
+struct Digests {
+    sha256: Sha256,
+    crc32: crc32fast::Hasher,
+}
+
+impl Write for Digests {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.sha256.update(bytes);
+        self.crc32.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn read_receipt(
     dir: &File,
     name: &str,
@@ -253,7 +271,7 @@ fn read_receipt(
     bytes: &mut [u8],
     limit: Option<u64>,
 ) -> io::Result<Option<crate::planner::Receipt>> {
-    use crate::planner::{Receipt, Verified};
+    use crate::planner::{Receipt, Verified, Version};
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -267,7 +285,7 @@ fn read_receipt(
     if !before.is_file() || before.nlink() != 1 || before.dev() != dir.metadata()?.dev() {
         return Err(changed());
     }
-    let mut hash = Sha256::new();
+    let mut hash = Digests::default();
     if offset > before.len() || bytes.len() as u64 > before.len() - offset {
         return Err(changed());
     }
@@ -275,7 +293,7 @@ fn read_receipt(
         return Err(changed());
     }
     file.read_exact(bytes)?;
-    hash.update(&*bytes);
+    hash.write_all(bytes)?;
     let size = offset
         + bytes.len() as u64
         + io::copy(
@@ -296,8 +314,11 @@ fn read_receipt(
     Ok(Some(Receipt {
         identity: after.ino(),
         content: Verified {
-            size,
-            sha256: hash.finalize().into(),
+            version: Version {
+                size,
+                crc32: hash.crc32.finalize(),
+            },
+            sha256: hash.sha256.finalize().into(),
         },
     }))
 }
@@ -425,14 +446,15 @@ fn marker(dir: &File) -> io::Result<Option<String>> {
     };
     let file = File::from(fd);
     let meta = file.metadata()?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     if meta.is_file() && meta.nlink() == 1 {
-        file.take(33).read_to_string(&mut text)?;
+        file.take(33).read_to_end(&mut bytes)?;
     }
-    if text.len() != 32 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(io::Error::other("Check the folder marker."));
-    }
-    Ok(Some(text))
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| text.len() == 32 && text.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(Some)
+        .ok_or_else(|| io::Error::other("Check the folder marker."))
 }
 
 fn create_marker(dir: &File) -> io::Result<String> {

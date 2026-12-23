@@ -1,6 +1,5 @@
-use crate::planner::Verified;
+use crate::planner::Version;
 pub use putio_sdk::FileId;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
@@ -11,6 +10,7 @@ pub struct Entry {
     pub parent: FileId,
     pub name: String,
     pub directory: bool,
+    pub version: Option<Version>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,7 +18,6 @@ pub struct Catalog {
     pub(super) account: u64,
     pub(super) entries: BTreeMap<u64, Node>,
     pub(super) complete: BTreeSet<u64>,
-    verified: BTreeMap<u64, Verified>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +25,7 @@ pub(super) struct Node {
     pub ancestors: Vec<u64>,
     pub path: PathBuf,
     pub directory: bool,
+    pub version: Option<Version>,
 }
 
 impl Catalog {
@@ -39,7 +39,6 @@ impl Catalog {
             account,
             entries: BTreeMap::new(),
             complete: BTreeSet::new(),
-            verified: BTreeMap::new(),
         };
         catalog.entries.insert(
             FileId::ROOT.get(),
@@ -47,6 +46,7 @@ impl Catalog {
                 ancestors: vec![],
                 path: PathBuf::from("/"),
                 directory: true,
+                version: None,
             },
         );
         for entry in entries {
@@ -70,6 +70,7 @@ impl Catalog {
                     ancestors,
                     path,
                     directory: entry.directory,
+                    version: entry.version.filter(|_| !entry.directory),
                 },
             );
         }
@@ -81,21 +82,17 @@ impl Catalog {
     }
 
     pub fn verify_bytes(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
-        if self.entries.get(&id).is_none_or(|node| node.directory) {
-            return Err(io::Error::other("Verify a listed file."));
-        }
-        self.verified.insert(
-            id,
-            Verified {
-                size: bytes.len() as u64,
-                sha256: Sha256::digest(bytes).into(),
-            },
-        );
+        let node = self
+            .entries
+            .get_mut(&id)
+            .filter(|node| !node.directory)
+            .ok_or_else(|| io::Error::other("Verify a listed file."))?;
+        node.version = Some(Version::of(bytes));
         Ok(())
     }
 
-    pub(crate) fn verified(&self, id: u64) -> Option<Verified> {
-        self.verified.get(&id).copied()
+    pub(crate) fn version(&self, id: u64) -> Option<Version> {
+        self.entries.get(&id)?.version
     }
 
     pub(crate) fn occupies_name(&self, id: u64, parent: u64, name: &str) -> bool {

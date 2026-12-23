@@ -173,7 +173,7 @@ pub(in crate::service) fn dispatch(
         profile,
         root,
         &op.id,
-        file.content.size,
+        file.content.version.size,
         Trigger::Deadline(io),
     )?;
     fs::File::create_new(root.join(format!("upload-advanced-{}", op.id)))?;

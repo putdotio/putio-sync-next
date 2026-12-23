@@ -99,6 +99,7 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
             parent,
             name: name.into(),
             directory: id != FILE,
+            version: None,
         }),
     )?
     .with_complete_trees(&[FileId::ROOT])?;

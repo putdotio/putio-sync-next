@@ -196,6 +196,7 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
             parent: FileId::ROOT,
             name: "fixture.bin".into(),
             directory: false,
+            version: None,
         }],
     )?
     .with_complete_trees(&[FileId::ROOT])?;

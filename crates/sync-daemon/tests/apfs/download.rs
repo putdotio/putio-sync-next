@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::SystemTime;
 use sync_client::{Command, Outcome, Step, call};
 use sync_core::folders::{Catalog, Entry, FileId};
-use sync_core::planner::Receipt;
+use sync_core::planner::{Receipt, Verified};
 use sync_core::profile::{Boundary, Outcome as State, Profile, Source};
 use sync_testkit::api::{Client, Fixture, NAME, RANGE, VALIDATE};
 
@@ -34,6 +34,7 @@ fn catalog(extra: Option<&str>) -> io::Result<Catalog> {
             parent: FileId::new(parent),
             name: name.into(),
             directory,
+            version: None,
         }),
     )?
     .with_complete_trees(&[FileId::new(1), FileId::new(3)])
@@ -95,13 +96,16 @@ impl<'a> Partial<'a> {
             )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-        let State::Allocated(receipt) = owner.operation(7, REQUEST)?.outcome else {
+        let State::Allocated(identity) = owner.operation(7, REQUEST)?.outcome else {
             panic!("missing partial download receipt")
         };
         Ok(Self {
             profile,
             fixture,
-            receipt,
+            receipt: Receipt {
+                identity,
+                content: Verified::of(DATA),
+            },
         })
     }
 
@@ -132,7 +136,7 @@ impl<'a> Partial<'a> {
         assert!(scan.to_string().contains(problem));
         assert_eq!(
             owner.operation(7, REQUEST)?.outcome,
-            State::Allocated(self.receipt)
+            State::Allocated(self.receipt.identity)
         );
         assert_eq!(owner.runtime()?, before);
         Ok(())
@@ -287,7 +291,7 @@ fn automatic_return(
     assert_eq!(op.outcome, Outcome::Allocated);
     drop(daemon);
     fs::remove_file(profile.join("interrupt-range"))?;
-    let State::Allocated(receipt) = Profile::open(profile)?.operation(7, &op.request)?.outcome
+    let State::Allocated(identity) = Profile::open(profile)?.operation(7, &op.request)?.outcome
     else {
         panic!("missing automatic stage")
     };
@@ -327,7 +331,7 @@ fn automatic_return(
     let finished = call(profile, Command::Snapshot)?.operation.unwrap();
     assert_eq!(finished.request, op.request);
     assert_eq!(finished.outcome, Outcome::Committed);
-    assert_eq!(target.metadata()?.ino(), receipt.identity);
+    assert_eq!(target.metadata()?.ino(), identity);
     assert_eq!(fs::read(target)?, DATA);
     drop(daemon);
     let record = fixture.finish()?;

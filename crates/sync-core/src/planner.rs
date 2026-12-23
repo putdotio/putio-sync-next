@@ -3,6 +3,7 @@
 use crate::filenames::{Blocked, Directory, Mapping, NameMap};
 use crate::folders::Mode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -70,16 +71,41 @@ impl<T> Observation<T> {
     }
 }
 
-/// Only a digest obtained from verified bytes can establish file equality.
+/// What put.io lists for the content of a file. Files that share a version count as equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Version {
+    pub size: u64,
+    pub crc32: u32,
+}
+
+impl Version {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            size: bytes.len() as u64,
+            crc32: crc32fast::hash(bytes),
+        }
+    }
+}
+
+/// Digests of bytes read from disk. They decide whether a local file changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Verified {
-    pub size: u64,
+    pub version: Version,
     pub sha256: [u8; 32],
 }
 
+impl Verified {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            version: Version::of(bytes),
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub enum Kind {
-    File(Option<Verified>),
+pub enum Kind<Content> {
+    File(Option<Content>),
     Directory,
     /// Excluded items, links, metadata and other occupied names.
     Reserved,
@@ -89,14 +115,14 @@ pub enum Kind {
 pub struct Local {
     pub name: String,
     pub identity: Option<u64>,
-    pub kind: Kind,
+    pub kind: Kind<Verified>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Remote {
     pub id: u64,
     pub name: String,
-    pub kind: Kind,
+    pub kind: Kind<Version>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -222,7 +248,9 @@ impl Baseline {
             return Action::Conflict;
         };
         let Some(item) = local else {
-            return if remote.kind == Kind::File(Some(file.content)) && old.remote == remote.name {
+            return if remote.kind == Kind::File(Some(file.content.version))
+                && old.remote == remote.name
+            {
                 Action::ReviewMissing(Side::Local)
             } else {
                 Action::Conflict
@@ -385,15 +413,20 @@ impl Baseline {
     }
 }
 
-fn compare(local: Kind, remote: Kind, baseline: Option<Verified>, mode: Mode) -> Action {
+fn compare(
+    local: Kind<Verified>,
+    remote: Kind<Version>,
+    baseline: Option<Verified>,
+    mode: Mode,
+) -> Action {
     match (local, remote) {
         (Kind::Directory, Kind::Directory) if baseline.is_none() => Action::Matched,
         (Kind::File(Some(a)), Kind::File(Some(b))) => {
-            if a == b {
+            if a.version == b {
                 Action::Matched
             } else if Some(a) == baseline {
                 Action::Download
-            } else if Some(b) == baseline && mode == Mode::TwoWay {
+            } else if Some(b) == baseline.map(|old| old.version) && mode == Mode::TwoWay {
                 Action::Upload
             } else {
                 Action::Conflict

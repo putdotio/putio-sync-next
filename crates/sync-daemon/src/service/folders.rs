@@ -26,6 +26,7 @@ pub(super) fn fixture() -> io::Result<Catalog> {
                 parent: FileId::new(parent),
                 name: name.into(),
                 directory,
+                version: None,
             }),
     )?
     .with_complete_trees(&[

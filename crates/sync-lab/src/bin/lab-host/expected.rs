@@ -48,15 +48,31 @@ fn numbered(name: &str, id: u64) -> String {
 
 pub struct Folders<'a> {
     pub remote: &'a [Item],
+    /// The bytes of each put.io file.
+    pub bytes: &'a BTreeMap<u64, Vec<u8>>,
     pub local: &'a Tree,
     pub two_way: bool,
 }
 
+#[derive(Default)]
+pub struct Expected {
+    pub plan: Plan,
+    /// Files that need nothing, because the local copy has the same bytes.
+    pub matched: usize,
+}
+
 impl Folders<'_> {
-    pub fn plan(&self, root: u64) -> Plan {
-        let mut plan = Plan::new();
-        self.level(Path::new(""), Some(root), &mut plan);
-        plan
+    pub fn plan(&self, root: u64) -> Expected {
+        let mut expected = Expected::default();
+        self.level(Path::new(""), Some(root), &mut expected);
+        expected
+    }
+
+    fn same_file(&self, item: &Item, siblings: &[&Item], path: &Path) -> bool {
+        let clash = |other: &&&Item| key(&other.name) == key(&item.name);
+        let local = self.local.get(path).and_then(Option::as_ref);
+        siblings.iter().filter(clash).count() == 1
+            && local.is_some_and(|local| self.bytes.get(&item.id) == Some(local))
     }
 
     /// Every item a settings preview lists, with its original name.
@@ -81,7 +97,7 @@ impl Folders<'_> {
         seen
     }
 
-    fn level(&self, at: &Path, parent: Option<u64>, plan: &mut Plan) {
+    fn level(&self, at: &Path, parent: Option<u64>, expected: &mut Expected) {
         let local: BTreeMap<_, _> = self
             .local
             .iter()
@@ -106,9 +122,13 @@ impl Folders<'_> {
             if let Some(folder) = local.get(item.name.as_str()) {
                 let path = at.join(&item.name);
                 if alone && *folder && item.folder {
-                    self.level(&path, Some(item.id), plan);
+                    self.level(&path, Some(item.id), expected);
+                } else if self.same_file(item, &remote, &path) {
+                    expected.matched += 1;
                 } else {
-                    plan.insert((path, Some(item.id)), Action::Conflict);
+                    expected
+                        .plan
+                        .insert((path, Some(item.id)), Action::Conflict);
                 }
                 continue;
             }
@@ -120,9 +140,11 @@ impl Folders<'_> {
             };
             let path = at.join(name);
             if item.folder {
-                self.level(&path, Some(item.id), plan);
+                self.level(&path, Some(item.id), expected);
             }
-            plan.insert((path, Some(item.id)), Action::Download);
+            expected
+                .plan
+                .insert((path, Some(item.id)), Action::Download);
         }
         if !self.two_way {
             return;
@@ -133,9 +155,9 @@ impl Folders<'_> {
             }
             let path = at.join(name);
             if folder {
-                self.level(&path, None, plan);
+                self.level(&path, None, expected);
             }
-            plan.insert((path, None), Action::Upload);
+            expected.plan.insert((path, None), Action::Upload);
         }
     }
 }

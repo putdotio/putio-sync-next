@@ -474,6 +474,7 @@ fn resolve_original(root: &Path) -> io::Result<()> {
                 parent: FileId::ROOT,
                 name: NAME.into(),
                 directory: false,
+                version: None,
             }],
         )?
         .with_complete_trees(&[FileId::ROOT])?;

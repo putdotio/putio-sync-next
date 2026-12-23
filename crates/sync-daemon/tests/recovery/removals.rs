@@ -2520,12 +2520,14 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
                         parent: FileId::ROOT,
                         name: "Films".into(),
                         directory: true,
+                        version: None,
                     },
                     Entry {
                         id: FileId::new(2),
                         parent: FileId::new(1),
                         name: MOVIE.into(),
                         directory: false,
+                        version: None,
                     },
                 ],
             )?;

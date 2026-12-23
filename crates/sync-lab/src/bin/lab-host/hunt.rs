@@ -3,11 +3,11 @@
 use crate::expected::{Folders, MARKER, NAMES, Plan, Seen, Tree, key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 use sync_client::{Action, Command, Mode, PlanItem, Preview};
-use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Fault, Item, Lab, Library};
 use tear_host::{
     Choice, CoverRequirement, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World,
     expect_eq, g, serve_tests,
@@ -80,6 +80,8 @@ enum Step {
     Move { item: usize, parent: usize },
     Remove { item: usize },
     WriteLocal { parent: usize, name: usize },
+    /// Save a put.io file in its place, with one byte changed or none.
+    CopyLocal { item: usize, changed: bool },
     MakeLocalFolder { parent: usize, name: usize },
     RemoveLocal { item: usize },
     SetMarker { to: Marker },
@@ -104,8 +106,11 @@ enum Reply {
     Planned {
         uploads: usize,
         conflicts: usize,
+        matched: usize,
     },
 }
+
+type Contents = BTreeMap<u64, Vec<u8>>;
 
 struct App {
     lab: Lab,
@@ -186,6 +191,51 @@ impl App {
         let mut marker = self.marker.clone();
         marker[0] = if marker[0] == b'0' { b'1' } else { b'0' };
         marker
+    }
+
+    /// Everything in the put.io folder, with the bytes of each file.
+    fn remote(&self) -> Result<(Vec<Item>, Contents), Failure> {
+        let found = self.lab.cloud.library(|library| {
+            let items = library.items(self.remote);
+            let files = items.iter().filter(|item| !item.folder);
+            let bytes = files
+                .map(|item| Ok((item.id, library.bytes(item.id)?)))
+                .collect::<io::Result<_>>()?;
+            Ok((items, bytes))
+        });
+        found.map_err(broken("lab-reads-put-io"))
+    }
+
+    fn copy(&mut self, item: usize, changed: bool) -> Result<Reply, Failure> {
+        let (items, files) = self.remote()?;
+        let Some((id, bytes)) = files.iter().nth(item % files.len().max(1)) else {
+            return Ok(Reply::Skipped);
+        };
+        let mut path = PathBuf::new();
+        let mut at = *id;
+        while let Some(item) = items.iter().find(|item| item.id == at) {
+            path = if path.as_os_str().is_empty() {
+                PathBuf::from(&item.name)
+            } else {
+                Path::new(&item.name).join(path)
+            };
+            at = item.parent;
+        }
+        let path = self.local.join(path);
+        let vacant = path.parent().is_some_and(Path::is_dir) && !path.is_dir();
+        if !vacant || path == self.local.join(MARKER) {
+            return Ok(Reply::Skipped);
+        }
+        let mut bytes = bytes.clone();
+        if let Some(byte) = bytes.first_mut().filter(|_| changed) {
+            *byte ^= 1;
+        }
+        let write = || -> io::Result<Tree> {
+            fs::write(path, bytes)?;
+            walk(&self.local)
+        };
+        self.tree = write().map_err(broken("local-edit"))?;
+        Ok(Reply::Done)
     }
 
     fn edit(&mut self, step: &Step) -> io::Result<Reply> {
@@ -484,9 +534,10 @@ impl App {
             found.len() as u64,
             preview.total
         );
-        let remote = self.lab.cloud.library(|library| library.items(self.remote));
+        let (remote, bytes) = self.remote()?;
         let folders = Folders {
             remote: &remote,
+            bytes: &bytes,
             local: &self.tree,
             two_way: self.two_way,
         };
@@ -506,21 +557,20 @@ impl App {
         };
         self.check_safety(&items)?;
         let count = |action| items.iter().filter(|item| item.action == action).count();
-        let reply = Reply::Planned {
-            uploads: count(Action::Upload),
-            conflicts: count(Action::Conflict),
-        };
+        let (uploads, conflicts) = (count(Action::Upload), count(Action::Conflict));
         let found: Plan = items
             .into_iter()
             .map(|item| ((item.path, item.remote), item.action))
             .collect();
-        let remote = self.lab.cloud.library(|library| library.items(self.remote));
+        let (remote, bytes) = self.remote()?;
         let folders = Folders {
             remote: &remote,
+            bytes: &bytes,
             local: &self.tree,
             two_way: self.two_way,
         };
         let expected = folders.plan(self.remote);
+        let (matched, expected) = (expected.matched, expected.plan);
         if found != expected {
             let only = |a: &Plan, b: &Plan| -> Vec<_> {
                 let differs = |(at, action): &(&_, &_)| b.get(*at) != Some(*action);
@@ -533,7 +583,11 @@ impl App {
             let message = format!("planned {extra:?}, expected {missing:?}");
             return Err(Failure::assert("plan-matches-both-folders", message));
         }
-        Ok(reply)
+        Ok(Reply::Planned {
+            uploads,
+            conflicts,
+            matched,
+        })
     }
 
     /// Rules that hold for any plan, whatever the expected one says.
@@ -609,6 +663,7 @@ impl Host for LabHost {
                 fault,
             } => app.set_mode(two_way, None, between, fault)?,
             Step::Kill => app.restart()?,
+            Step::CopyLocal { item, changed } => app.copy(item, changed)?,
             Step::WriteLocal { .. }
             | Step::MakeLocalFolder { .. }
             | Step::RemoveLocal { .. }
@@ -657,6 +712,7 @@ impl Test for Plans {
                     ("planned", 60.0),
                     ("planned uploads", 5.0),
                     ("planned conflicts", 5.0),
+                    ("planned around a copy", 5.0),
                     ("refused a fault", 50.0),
                     ("refused a marker", 10.0),
                     ("refused an old preview", 5.0),
@@ -695,6 +751,7 @@ impl Test for Plans {
             step("Move", vec![("item", at()), ("parent", at())]).weight(2),
             step("Remove", vec![("item", at())]).weight(2),
             step("WriteLocal", vec![("parent", at()), ("name", name())]).weight(4),
+            step("CopyLocal", vec![("item", at()), ("changed", g::boolean())]).weight(4),
             step("MakeLocalFolder", vec![("parent", at()), ("name", name())]).weight(4),
             step("RemoveLocal", vec![("item", at())]).weight(2),
             step("SetMarker", vec![("to", marker())]).weight(2),
@@ -720,10 +777,15 @@ impl Test for Plans {
 
     fn check(&self, w: &World<'_, Self::State>) -> Result<(), Failure> {
         let seen = match &*w.state {
-            Some(Reply::Planned { uploads, conflicts }) => vec![
+            Some(Reply::Planned {
+                uploads,
+                conflicts,
+                matched,
+            }) => vec![
                 (true, "planned"),
                 (*uploads > 0, "planned uploads"),
                 (*conflicts > 0, "planned conflicts"),
+                (*matched > 0, "planned around a copy"),
             ],
             Some(Reply::Refused {
                 fault,

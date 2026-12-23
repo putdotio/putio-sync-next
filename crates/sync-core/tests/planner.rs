@@ -5,14 +5,24 @@ use sync_core::filenames::{Blocked, Directory, NameMap};
 use sync_core::folders::Mode;
 use sync_core::planner::{
     Action, Baseline, Change, Generation, Interruption, Kind, Local, Observation, Pause, Plan,
-    Receipt, Remote, Side, Verified,
+    Receipt, Remote, Side, Verified, Version,
 };
 
 const NAME: &str = "Northbound (2019).mkv";
 const ORIGINAL: Verified = Verified {
-    size: 8,
+    version: Version { size: 8, crc32: 3 },
     sha256: [3; 32],
 };
+
+const fn content(id: u8) -> Verified {
+    Verified {
+        version: Version {
+            size: 8,
+            crc32: id as u32,
+        },
+        sha256: [id; 32],
+    }
+}
 
 fn generation() -> Generation {
     Generation {
@@ -49,7 +59,7 @@ fn saved(name: &str) -> (Generation, Vec<u8>, Baseline) {
     (g, checkpoint, baseline)
 }
 
-fn local(name: &str, kind: Kind) -> Local {
+fn local(name: &str, kind: Kind<Verified>) -> Local {
     Local {
         name: name.into(),
         kind,
@@ -57,11 +67,15 @@ fn local(name: &str, kind: Kind) -> Local {
     }
 }
 
-fn remote(id: u64, name: &str, kind: Kind) -> Remote {
+fn remote(id: u64, name: &str, kind: Kind<Verified>) -> Remote {
     Remote {
         id,
         name: name.into(),
-        kind,
+        kind: match kind {
+            Kind::File(content) => Kind::File(content.map(|content| content.version)),
+            Kind::Directory => Kind::Directory,
+            Kind::Reserved => Kind::Reserved,
+        },
     }
 }
 
@@ -86,7 +100,10 @@ fn go_v214_seed_42_preserves_different_eight_byte_files() {
     let g = generation();
     let baseline = Baseline::empty(g.directory.clone()).unwrap();
     let digest = |hex: &str| Verified {
-        size: 8,
+        version: Version {
+            size: 8,
+            crc32: u32::from_str_radix(&hex[..8], 16).unwrap(),
+        },
         sha256: std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()),
     };
     let left = digest("bb116f71880ae230b0459b43beca422bcafc422c5baecfc7e7e1accbf9be6038");
@@ -123,14 +140,8 @@ fn generated_edits_match_the_three_way_decision_table() {
     let (mut g, _, baseline) = saved(NAME);
     let states = [
         Some(Kind::File(Some(ORIGINAL))),
-        Some(Kind::File(Some(Verified {
-            sha256: [4; 32],
-            ..ORIGINAL
-        }))),
-        Some(Kind::File(Some(Verified {
-            sha256: [5; 32],
-            ..ORIGINAL
-        }))),
+        Some(Kind::File(Some(content(4)))),
+        Some(Kind::File(Some(content(5)))),
         Some(Kind::File(None)),
         None,
     ];

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 use sync_client::{Command, DeviceLink, Snapshot};
 use sync_core::folders::{Catalog, Entry};
+use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
 pub(in crate::service) struct Owner {
@@ -176,7 +177,7 @@ impl Owner {
                     profile,
                     root,
                     request,
-                    file.content.size,
+                    file.content.version.size,
                     upload::Trigger::Client(io),
                 )?;
                 *step = Step::Inspect;
@@ -333,6 +334,10 @@ impl Owner {
                         .ok_or_else(|| io::Error::other("Missing remote parent."))?,
                     name: file.name,
                     directory: file.folder,
+                    version: file.crc32.map(|crc32| Version {
+                        size: file.size,
+                        crc32,
+                    }),
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;

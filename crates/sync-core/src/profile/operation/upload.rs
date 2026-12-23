@@ -143,7 +143,7 @@ impl TryFrom<Record> for Progress {
     type Error = io::Error;
 
     fn try_from(record: Record) -> io::Result<Self> {
-        let size = record.source.content.size;
+        let size = record.source.content.version.size;
         let full = record.lower == size;
         let valid_phase = match record.phase {
             Phase::Bound | Phase::Review => !full || size == 0,
@@ -202,7 +202,7 @@ impl Progress {
     }
 
     pub fn matches_session(&self, session: &Upload) -> bool {
-        self.source().content.size == session.length()
+        self.source().content.version.size == session.length()
             && self.0.location_sha256
                 == <[u8; 32]>::from(Sha256::digest(session.location().as_bytes()))
     }
@@ -252,7 +252,7 @@ impl Progress {
         if let Some(offset) = offset
             && (self.0.lower..=self.0.upper).contains(&offset)
         {
-            let size = self.source().content.size;
+            let size = self.source().content.version.size;
             self.0.lower = offset;
             if let Some(chunk) = chunk {
                 self.0.upper = offset + chunk.min(size - offset);
@@ -281,7 +281,7 @@ impl Patch {
     ) -> io::Result<Progress> {
         self.intent.check(current)?;
         let mut record = self.intent.0;
-        let full = record.upper == record.source.content.size;
+        let full = record.upper == record.source.content.version.size;
         if let Some(reply) = session_reply(send(record.lower..record.upper))?
             && reply.offset == record.upper
             && (full || reply.receipt.is_none())
@@ -375,7 +375,7 @@ impl Profile {
         };
         if !catalog.unique_file(id, op.directory.parent, &op.mapping.remote, remote)
             || catalog
-                .verified(id)
+                .version(id)
                 .is_some_and(|content| content != op.content)
             || (id != remote && !self.journal.can_reconcile_upload(&op, id)?)
         {
@@ -524,7 +524,7 @@ impl Profile {
         F: FnOnce(Creation<'_>) -> io::Result<Upload>,
     {
         let decision = self.reserve_remote(source, revision, pair, remote, request, |file| {
-            Ok((file, prepare(file.content.size)?))
+            Ok((file, prepare(file.content.version.size)?))
         })?;
         match decision {
             RemoteDecision::Inspect => Ok(RemoteDecision::Inspect),
@@ -534,9 +534,9 @@ impl Profile {
                 let session = create_and_store(Creation {
                     name: &op.mapping.remote,
                     parent: putio_sdk::FileId::new(op.directory.parent),
-                    length: file.content.size,
+                    length: file.content.version.size,
                 })?;
-                if session.length() != file.content.size {
+                if session.length() != file.content.version.size {
                     return Err(invalid());
                 }
                 op.upload = Some(Progress::bind(Current::new(

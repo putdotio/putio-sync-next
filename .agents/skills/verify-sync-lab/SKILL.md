@@ -65,7 +65,7 @@ Keep it that way. A shared helper would share its bugs.
 | --- | --- |
 | Local IPC, storage, folders, TLS, scan and plan | exercised |
 | `putio-sync` CLI and TUI | not run. Use the `shared-state` scenario |
-| Folders that synced before: saved baselines, renames, missing files, matching content | not reached. Use the `sync-core` tests |
+| Folders that synced before: saved baselines, renames, missing files | not reached. Use the `sync-core` tests |
 | put.io | [stand-in](../../../crates/sync-lab/src/cloud.rs) built from the SDK contracts |
 | DNS, certificates, system credential store | [replaced](../../../crates/sync-lab/src/host.rs) |
 | Request limit window | two seconds instead of one minute |

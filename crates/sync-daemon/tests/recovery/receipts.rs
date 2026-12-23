@@ -470,6 +470,7 @@ fn wrong_scope_and_missing_or_inconsistent_bytes_keep_the_original_claim() -> io
                     parent: FileId::new(parent),
                     name: name.into(),
                     directory: id != 9,
+                    version: None,
                 }
             }),
         )?
@@ -872,7 +873,7 @@ fn failed_operation_write_rolls_back_the_mapping_and_receipt_together() -> io::R
     for pointer in [
         "/upload/phase/Confirmed/File",
         "/change/Rebind/from",
-        "/change/Rebind/previous/content/size",
+        "/change/Rebind/previous/content/version/size",
     ] {
         let mut record: serde_json::Value = serde_json::from_slice(&data)?;
         *record.pointer_mut(pointer).unwrap() = 8.into();
