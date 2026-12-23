@@ -280,6 +280,11 @@ impl Cloud {
         lock(&self.state).open
     }
 
+    /// Refuse the current token from now on, as when the user removes the app on put.io.
+    pub fn revoke(&self) {
+        lock(&self.state).token.push_str("-new");
+    }
+
     /// Drop every connection and refuse new ones, as when the machine has no network.
     pub fn set_offline(&self, offline: bool) {
         lock(&self.state).offline = offline;

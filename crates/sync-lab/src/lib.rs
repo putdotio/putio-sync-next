@@ -28,6 +28,8 @@ use tempfile::TempDir;
 /// macOS opens a pipe before it marks it private, so a daemon that starts at that moment can keep
 /// the token input of another one open.
 static LAUNCH: Mutex<()> = Mutex::new(());
+/// What `status` says during the first automatic sign-in.
+const SIGNING_IN: &str = "Signing in.";
 const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Name the step that hit an operating system error. Keep the service's own messages.
@@ -69,6 +71,11 @@ impl Lab {
     /// The socket that reports the memory use of the running daemon.
     pub fn meter(&self) -> PathBuf {
         self.root.path().join("meter")
+    }
+
+    /// Change how the credential store answers, also for a running daemon.
+    pub fn set_store(&self, store: host::Store) -> io::Result<()> {
+        store.save(&self.root.path().join("secrets.json"))
     }
 
     /// Create a local folder outside the profile.
@@ -179,7 +186,12 @@ impl Daemon {
 
     fn ready_unless(mut self, late: impl Fn() -> bool) -> io::Result<Self> {
         let start = Instant::now();
-        while let Err(error) = self.call(Command::Snapshot) {
+        loop {
+            let error = match self.call(Command::Snapshot) {
+                Ok(snapshot) if snapshot.warning.as_deref() != Some(SIGNING_IN) => break,
+                Ok(_) => io::Error::new(io::ErrorKind::NotFound, SIGNING_IN),
+                Err(error) => error,
+            };
             let starting = matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
