@@ -165,6 +165,8 @@ fn request_failure(error: reqwest::Error) -> io::Error {
     interrupted(error)
 }
 
+const REDIRECTS: usize = 3;
+
 /// Whether the host sits directly under `put.io` and is not the API.
 fn serves_media(host: &str) -> bool {
     host != ORIGIN
@@ -173,8 +175,8 @@ fn serves_media(host: &str) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains('.'))
 }
 
-/// The API answers a download with a redirect to a media host. The
-/// `Authorization` header goes only to the API.
+/// The API answers a download with a redirect to a media host, which can redirect to another
+/// one. The `Authorization` header goes only to the API.
 fn check_destination(url: &Url, authorized: bool) -> io::Result<()> {
     let allowed = |host| {
         if authorized {
@@ -394,7 +396,10 @@ impl<C: Fn() -> SystemTime> Media<C> {
         };
         let range = (size != 0).then_some(range.as_str());
         let (mut head, mut reply) = self.send(source, Some(token), range).await?;
-        if matches!(head.status, 302 | 307 | 308) {
+        for _ in 0..REDIRECTS {
+            if !matches!(head.status, 302 | 307 | 308) {
+                break;
+            }
             let mut locations = reply.headers().get_all(LOCATION).iter();
             let location = locations.next().ok_or_else(invalid)?;
             if locations.next().is_some() {

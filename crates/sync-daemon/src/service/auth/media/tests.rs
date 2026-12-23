@@ -231,13 +231,17 @@ fn serve_at<T>(
             let redirect = format!(
                 "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=put.io; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
+            let mut moved = false;
             for (offset, response) in script {
                 if host == ORIGIN {
                     exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, &response);
                     continue;
                 }
-                exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, redirect.as_bytes());
+                if !moved {
+                    exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, redirect.as_bytes());
+                }
                 exchange(listener, &config, MEDIA, SIGNED, offset, &response);
+                moved = response.starts_with(b"HTTP/1.1 302");
             }
             let (end, _) = listener.accept().unwrap();
             end.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -472,7 +476,40 @@ fn a_redirect_to_another_host_is_never_requested() {
     }
 }
 
+fn moved() -> (Option<u64>, Vec<u8>) {
+    let headers = format!("Location: https://{MEDIA}{SIGNED}\r\nContent-Length: 0");
+    (Some(3), reply(302, &headers, ""))
+}
+
 #[test]
-fn a_media_host_cannot_redirect_again() {
-    refuse_redirect(MEDIA, &format!("https://{MEDIA}{SIGNED}"));
+fn a_media_host_can_redirect_to_another_one() {
+    let headers = "Content-Range: bytes 3-7/8\r\nContent-Length: 5";
+    let suffix = (Some(3), reply(206, headers, "defgh"));
+    run([moved(), moved(), suffix], async |media, account, stage| {
+        stage.write_all(b"abc").unwrap();
+        media.stream(account, FILE, 3, 8, stage).await.unwrap();
+        stage.verify(b"abcdefgh").unwrap();
+    });
+}
+
+#[test]
+fn redirects_end_after_three() {
+    run(
+        [moved(), moved(), moved()],
+        async |media, account, stage| {
+            let error = media.stream(account, FILE, 3, 8, stage).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            stage.verify(b"").unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_media_host_cannot_redirect_to_another_host() {
+    for location in [
+        "https://media.other.test/object",
+        "https://api.put.io/object",
+    ] {
+        refuse_redirect(MEDIA, location);
+    }
 }
