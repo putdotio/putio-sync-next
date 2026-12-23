@@ -6,6 +6,7 @@ use putio_sdk::Session;
 use std::io;
 use std::time::{Duration, Instant};
 
+pub(super) const LEFT: &str = "The saved credential is still in secure storage.";
 pub(super) const LONGEST: Duration = Duration::from_secs(60);
 
 pub(super) struct Wait {
@@ -23,6 +24,9 @@ pub(super) enum State {
     Active(Session),
     /// put.io refused the credential, or it is not usable. Only the user can continue.
     Refused(String),
+    /// The user signed out before this start, but the credential can still be in the store. One
+    /// quiet removal is due.
+    Removing,
     /// Signed out, with what is left to do for a complete sign-out.
     Out(Option<String>),
 }
@@ -41,8 +45,9 @@ impl State {
         *self = Self::Linking(pending, Box::new(before));
     }
 
-    pub(super) fn linking(&self) -> bool {
-        matches!(self, Self::Linking(..))
+    /// Whether its next step needs no put.io.
+    pub(super) fn runs_while_stopped(&self) -> bool {
+        matches!(self, Self::Linking(..) | Self::Removing)
     }
 
     /// Forget a link code that nobody used in time.
@@ -60,7 +65,7 @@ impl State {
     /// How long until the next automatic try or the end of a link code. `None` waits for the user.
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
         match self {
-            Self::Trying(_) => Some(Duration::ZERO),
+            Self::Trying(_) | Self::Removing => Some(Duration::ZERO),
             Self::Waiting(wait) => Some(wait.until.saturating_duration_since(now)),
             Self::Linking(pending, _) => Some(pending.expires.saturating_duration_since(now)),
             Self::Active(_) | Self::Refused(_) | Self::Out(_) => None,
@@ -116,6 +121,7 @@ impl State {
                 "Token validation failed: {reason} Restart the daemon to supply a credential."
             ),
             Self::Refused(reason) => format!("Not signed in. {reason}"),
+            Self::Removing => format!("Not signed in. {LEFT} Retry logout."),
             Self::Out(Some(rest)) => format!("Not signed in. {rest}"),
             Self::Out(None) if piped => {
                 "Not signed in. Restart the daemon to supply a credential.".into()

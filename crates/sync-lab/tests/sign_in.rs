@@ -291,42 +291,67 @@ fn a_start_without_a_sign_in_still_ends_the_stop() -> io::Result<()> {
 }
 
 #[test]
-fn a_failed_start_of_a_signed_in_service_can_be_repeated() -> io::Result<()> {
+fn a_start_without_put_io_ends_the_stop_and_continues_later() -> io::Result<()> {
     let films = Films::new()?;
     let daemon = films.lab.daemon()?;
     daemon.call(Command::Stop)?;
     films.add("second.mkv");
     films.lab.cloud.set_offline(true);
-    assert!(daemon.call(Command::Start).is_err());
-    assert!(daemon.call(Command::Snapshot)?.stopped);
+    let started = daemon.call(Command::Start)?;
+    assert!(!started.stopped);
+    assert_eq!(started.account, Some(ACCOUNT));
+    let warning = started.warning.unwrap_or_default();
+    assert!(
+        warning.contains("The connection to put.io failed."),
+        "{warning}"
+    );
     films.lab.cloud.set_offline(false);
-    assert!(!daemon.call(Command::Start)?.stopped);
     films.downloads("second.mkv");
     Ok(())
 }
 
 #[test]
-fn a_sign_out_holds_after_a_restart_when_the_store_was_closed() -> io::Result<()> {
+fn a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start() -> io::Result<()> {
+    const LEFT: &str = "The saved credential is still in secure storage.";
     let films = Films::new()?;
     let daemon = films.lab.daemon()?;
-    films.lab.set_store(Store::Locked)?;
-    let error = daemon.call(Command::Logout).unwrap_err().to_string();
-    assert!(error.contains("Could not remove the saved credential."));
-    daemon.kill()?;
+    let sign_out = |daemon: &Daemon| -> io::Result<()> {
+        films.lab.set_store(Store::Locked)?;
+        let error = daemon.call(Command::Logout).unwrap_err().to_string();
+        assert!(error.contains(LEFT), "{error}");
+        Ok(())
+    };
+    sign_out(&daemon)?;
     films.lab.set_store(Store::Open)?;
-    films.lab.cloud.take_requests();
-    for _ in 0..2 {
-        let daemon = films.lab.daemon()?;
-        shows(&daemon, "Not signed in. Run login.")?;
-        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
-        daemon.kill()?;
-    }
-    let daemon = films.lab.daemon()?;
     assert_eq!(daemon.call(Command::Restore)?.account, Some(ACCOUNT));
     daemon.kill()?;
     let daemon = films.lab.daemon()?;
     assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
-    daemon.call(Command::Logout)?;
+
+    sign_out(&daemon)?;
+    films.lab.cloud.take_requests();
+    daemon.kill()?;
+    let daemon = films.lab.daemon()?;
+    let shown = shows(&daemon, LEFT)?.warning.unwrap();
+    assert!(shown.contains("Retry logout."), "{shown}");
+    daemon.call(Command::Stop)?;
+    daemon.kill()?;
+    let daemon = films.lab.daemon()?;
+    assert!(shows(&daemon, LEFT)?.stopped);
+    daemon.kill()?;
+    films.lab.set_store(Store::Open)?;
+    for _ in 0..2 {
+        let daemon = films.lab.daemon()?;
+        shows(&daemon, "Not signed in. Run login.")?;
+        daemon.kill()?;
+    }
+    assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+    let daemon = films.lab.daemon()?;
+    daemon.call(Command::Start)?;
+    let error = daemon.call(Command::Restore).unwrap_err().to_string();
+    assert!(error.contains("No saved sign-in."), "{error}");
+    // The user can start one sign-in every two seconds.
+    thread::sleep(Duration::from_millis(2_100));
     daemon.sign_in(&films.lab.cloud)?;
     daemon.kill()?;
     let daemon = films.lab.daemon()?;

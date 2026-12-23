@@ -146,6 +146,31 @@ fn stop_holds_automatic_tries_and_status_says_so() {
 }
 
 #[test]
+fn a_start_removes_a_leftover_credential_once_without_a_dialog() {
+    run(async {
+        for (asks, stopped) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (_dir, profile) = profile();
+            profile.stop(stopped).unwrap();
+            let api = Server::new([]);
+            let vault = saved();
+            vault.asks.set(asks);
+            let mut owner = Owner::new(api.auth(&vault));
+            owner.auth.as_mut().unwrap().state = State::Removing;
+            let now = Instant::now();
+            assert!(owner.begin_sign_in(&profile, now));
+            assert_eq!(owner.sign_in().await.is_err(), asks);
+            assert_eq!(owner.next_sign_in(&profile, now), None);
+            assert_eq!(vault.saved.borrow().is_some(), asks);
+            assert_eq!(vault.dialogs.get(), 0);
+            let status = owner.glance(&profile).unwrap().warning.unwrap();
+            assert_eq!(status.contains("still in secure storage"), asks, "{status}");
+            assert_eq!(status.contains("Run login."), !asks, "{status}");
+            api.done();
+        }
+    });
+}
+
+#[test]
 fn an_expired_link_code_shows_the_earlier_reason_again() {
     run(async {
         for stopped in [false, true] {
@@ -174,9 +199,10 @@ enum At {
     Linking,
     Active,
     Refused,
+    Removing,
     Out,
 }
-use At::{Active, Linking, Out, Refused, Trying, Waiting};
+use At::{Active, Linking, Out, Refused, Removing, Trying, Waiting};
 
 fn at(owner: &Owner) -> At {
     match owner.auth.as_ref().unwrap().state {
@@ -185,6 +211,7 @@ fn at(owner: &Owner) -> At {
         State::Linking(..) => Linking,
         State::Active(_) => Active,
         State::Refused(_) => Refused,
+        State::Removing => Removing,
         State::Out(_) => Out,
     }
 }
@@ -205,21 +232,22 @@ fn command(name: &str) -> Command {
 /// What each command does while Sync runs and only a password dialog opens the store: whether it
 /// succeeds, and the next state. `folders` stands for every command that needs an account.
 #[rustfmt::skip]
-const TABLE: [(At, [(bool, At); 6]); 6] = [
+const TABLE: [(At, [(bool, At); 6]); 7] = [
     //          stop             start            login            restore         logout       folders
     (Trying,  [(true, Trying),  (true, Waiting), (true, Linking), (true, Active), (true, Out), (false, Waiting)]),
     (Waiting, [(true, Waiting), (true, Waiting), (true, Linking), (true, Active), (true, Out), (false, Waiting)]),
     (Linking, [(true, Linking), (true, Linking), (true, Linking), (true, Active), (true, Out), (false, Linking)]),
     (Active,  [(true, Active),  (true, Active),  (false, Active), (true, Active), (true, Out), (true, Active)]),
     (Refused, [(true, Refused), (true, Refused), (true, Linking), (true, Active), (true, Out), (false, Refused)]),
+    (Removing,[(true, Removing),(true, Out),     (true, Linking), (true, Active), (true, Out), (false, Out)]),
     (Out,     [(true, Out),     (true, Out),     (true, Linking), (false, Out),   (true, Out), (false, Out)]),
 ];
 
 /// The requests of a command that succeeds.
 fn requests(name: &str, from: At) -> Vec<Reply> {
     match (name, from) {
-        ("login", Trying | Waiting | Linking | Refused | Out) => vec![ok(START, CODE)],
-        ("restore", Trying | Waiting | Linking | Refused) => vec![ok(VALIDATE, USER)],
+        ("login", Trying | Waiting | Linking | Refused | Removing | Out) => vec![ok(START, CODE)],
+        ("restore", Trying | Waiting | Linking | Refused | Removing) => vec![ok(VALIDATE, USER)],
         ("folders", Active) => vec![ok(VALIDATE, USER), root(), ok(VALIDATE, USER)],
         _ => Vec::new(),
     }
@@ -231,7 +259,7 @@ fn way_out(from: At, stopped: bool) -> Vec<&'static str> {
     let sign_in = match from {
         Active => None,
         Trying | Waiting => Some("restore"),
-        Linking | Refused | Out => Some("login"),
+        Linking | Refused | Removing | Out => Some("login"),
     };
     start.into_iter().chain(sign_in).collect()
 }
@@ -251,7 +279,7 @@ fn no_state_and_command_leave_the_user_without_a_way_to_sign_in() {
                     let stops = name == "stop" || stopped && name != "start";
                     let way = way_out(next, stops);
                     let setup = match from {
-                        Trying | Waiting | Out => Vec::new(),
+                        Trying | Waiting | Removing | Out => Vec::new(),
                         Linking => vec![ok(START, CODE)],
                         Active => vec![ok(VALIDATE, USER)],
                         Refused => vec![reply(VALIDATE, 401, TOKEN)],
@@ -268,7 +296,9 @@ fn no_state_and_command_leave_the_user_without_a_way_to_sign_in() {
                     let vault = saved();
                     let mut owner = Owner::new(api.auth(&vault));
                     vault.asks.set(!matches!(from, Active | Refused));
-                    if !matches!(from, Trying | Out) {
+                    if from == Removing {
+                        owner.auth.as_mut().unwrap().state = State::Removing;
+                    } else if !matches!(from, Trying | Out) {
                         assert_eq!(owner.sign_in().await.is_ok(), from == Active, "{case}");
                     }
                     let first = match from {

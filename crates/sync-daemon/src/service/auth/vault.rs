@@ -37,6 +37,8 @@ pub(super) trait Vault {
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure>;
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure>;
     fn remove(&self) -> Result<(), Failure>;
+    /// Fails instead of asking the user for a password.
+    fn remove_quietly(&self) -> Result<(), Failure>;
 }
 
 pub(in super::super) struct OsVault(keyring::Entry);
@@ -46,6 +48,14 @@ impl OsVault {
         let path = profile.canonicalize().map_err(|_| Failure::Unavailable)?;
         let key = path.to_str().ok_or(Failure::Unavailable)?;
         Ok(Self(keyring::Entry::new("io.put.sync", key)?))
+    }
+
+    fn quietly<T>(&self, action: impl FnOnce(&Self) -> Result<T, Failure>) -> Result<T, Failure> {
+        #[cfg(target_os = "macos")]
+        let _quiet = macos::quiet()?;
+        #[cfg(target_os = "linux")]
+        linux::require_unlocked(&self.0)?;
+        action(self)
     }
 }
 
@@ -82,11 +92,7 @@ impl Vault for OsVault {
     }
 
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
-        #[cfg(target_os = "macos")]
-        let _quiet = macos::quiet()?;
-        #[cfg(target_os = "linux")]
-        linux::require_unlocked(&self.0)?;
-        self.load()
+        self.quietly(Self::load)
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
@@ -99,6 +105,10 @@ impl Vault for OsVault {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        self.quietly(Self::remove)
     }
 }
 
@@ -117,6 +127,18 @@ impl ProfileVault {
         }
     }
 
+    /// `Some` after a sign-out, and whether the credential is gone. An unreadable profile fails
+    /// again, with its reason, at the first read.
+    pub(super) fn signed_out(&self) -> Option<bool> {
+        mark::read(&self.profile).ok().flatten()
+    }
+
+    /// Without this note, the next start only removes the credential again.
+    fn removed(&self) -> Result<(), Failure> {
+        let _ = mark::set(&self.profile, true);
+        Ok(())
+    }
+
     fn entry(&self) -> Result<&OsVault, Failure> {
         if let Some(entry) = self.entry.get() {
             return Ok(entry);
@@ -133,7 +155,7 @@ impl Vault for ProfileVault {
     }
 
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
-        if mark::is_set(&self.profile)? {
+        if mark::read(&self.profile)?.is_some() {
             return Err(Failure::Missing);
         }
         self.entry()?.load_quietly()
@@ -145,9 +167,15 @@ impl Vault for ProfileVault {
     }
 
     fn remove(&self) -> Result<(), Failure> {
-        let marked = mark::set(&self.profile);
+        let marked = mark::set(&self.profile, false);
         self.entry()?.remove()?;
-        marked
+        marked?;
+        self.removed()
+    }
+
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        self.entry()?.remove_quietly()?;
+        self.removed()
     }
 }
 
