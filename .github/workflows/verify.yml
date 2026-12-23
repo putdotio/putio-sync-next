@@ -32,6 +32,7 @@ jobs:
       - name: Verify offline, except the lab
         run: bash testing/environments/ci.sh 'cargo xtask doctor && cargo xtask verify --without-lab --json'
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
         with:
           path: target
           key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
@@ -67,7 +68,7 @@ jobs:
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
           cargo test --frozen -p sync-lab --test downloads -- --ignored --test-threads 1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: target
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -93,7 +94,7 @@ jobs:
           cargo fetch --locked
           cargo xtask lab bench
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: target
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -102,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1/6, 2/6, 3/6, 4/6, 5/6, 6/6]
+        shard: [1/5, 2/5, 3/5, 4/5, 5/5]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -132,7 +133,7 @@ jobs:
           cargo fetch --locked
           cargo xtask lab check --shard ${{ matrix.shard }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: target/lab-planted/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
