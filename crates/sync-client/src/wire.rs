@@ -66,7 +66,7 @@ pub(crate) fn command(stream: impl Read) -> io::Result<Result<Command, Reply>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Snapshot;
+    use crate::{Command, Reply, Snapshot};
 
     #[test]
     fn native_pipes_carry_large_commands_and_replies() -> io::Result<()> {
