@@ -1,5 +1,6 @@
 use super::super::Boundary;
-use super::super::removals::tests::Pair;
+use super::super::removals::Next;
+use super::super::removals::tests::{Pair, listing};
 use super::*;
 use crate::profile::Goal;
 use std::fs;
@@ -89,6 +90,48 @@ fn a_replaced_version_is_deleted_after_30_days() -> io::Result<()> {
         pass(&mut pair.profile, at + DAYS_30)?;
         assert_eq!(pair.survey()?, []);
         assert_eq!(edited(&pair.profile), []);
+    }
+    Ok(())
+}
+
+/// The file moves to a new ID on put.io, or another file gets its name. The replaced version keeps
+/// its own time.
+#[test]
+fn a_replaced_version_keeps_its_time_when_the_file_gets_a_new_id() -> io::Result<()> {
+    for apart in [false, true] {
+        for (overtaken, edit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut pair, request, copy, at) = updated(apart)?;
+            pair = pair.reopen()?;
+            let id = pair.profile.operation(7, &request)?.mapping.id;
+            let next: (u64, &str, &[u8]) = (50, "a", b"new");
+            if overtaken {
+                pair.catalog = listing(&[(id, "a", b"new"), next])?;
+                let [Next::Download(50)] = pair.survey()?[..] else {
+                    panic!("no second file");
+                };
+                let second = pair.request(50)?;
+                pair.complete(&second, b"new")?;
+            }
+            pair.catalog = listing(&[next])?;
+            assert_eq!(pair.survey()?, []);
+            let old = pair.profile.operation(7, &request)?;
+            assert_eq!((old.replaced_at, old.overtaken), (Some(at), overtaken));
+            let latest = pair.profile.latest(7)?.expect("a request");
+            assert_eq!((latest.mapping.id, latest.replaced_at), (50, None));
+            if edit {
+                fs::write(&copy, b"own")?;
+            }
+            let mut pair = pair.reopen()?;
+            pass(&mut pair.profile, at + DAYS_30 - SECOND)?;
+            assert!(copy.try_exists()?);
+            pair.profile.cleaning.last = None;
+            pass(&mut pair.profile, at + DAYS_30)?;
+            assert_eq!(copy.try_exists()?, edit);
+            let named = edited(&pair.profile);
+            assert_eq!(named.len(), usize::from(edit));
+            assert!(named.iter().all(|named| named.copy == copy));
+            assert_eq!(fs::read(pair.local.join("a"))?, b"new");
+        }
     }
     Ok(())
 }

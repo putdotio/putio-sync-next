@@ -138,7 +138,25 @@ impl Library {
         self.insert(parent, name.into(), Some((content, crc32)))
     }
 
-    /// Give a file new bytes, under the same name.
+    /// Upload new bytes over a file. put.io deletes the old file, so the new one has another ID.
+    pub fn overwrite(&mut self, id: u64, size: u64) -> io::Result<u64> {
+        let node = self.nodes.remove(&id).ok_or(io::ErrorKind::NotFound)?;
+        Ok(self.file(node.parent, node.name, size))
+    }
+
+    /// Replace an item with a copy of itself. The copy and everything inside it have new IDs.
+    pub fn renew(&mut self, id: u64) -> io::Result<u64> {
+        let node = self.nodes.remove(&id).ok_or(io::ErrorKind::NotFound)?;
+        let copy = self.insert(node.parent, node.name, node.file);
+        let children: Vec<_> = self.children(id).map(|(id, _)| id).collect();
+        for child in children {
+            let child = self.renew(child)?;
+            self.move_to(child, copy)?;
+        }
+        Ok(copy)
+    }
+
+    /// Give a file new bytes and keep its ID. No known put.io call does this.
     pub fn rewrite(&mut self, id: u64, size: u64) -> io::Result<()> {
         self.next += 1;
         self.clock += 1;

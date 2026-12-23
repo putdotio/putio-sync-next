@@ -5,9 +5,10 @@
 //! separator and terminator, and a 255-byte maximum per component.
 
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
-use crate::filenames::Directory;
+use crate::filenames::{Directory, Mapping};
 use crate::planner::{
-    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Verified, Version,
+    Action, Baseline, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Verified,
+    Version,
 };
 use crate::profile::Unread;
 use rustix::fs::FileType;
@@ -79,7 +80,19 @@ pub(crate) struct PairHistory {
     /// Files with an unfinished request. A local copy may be its own unrecorded result.
     pub pending: BTreeSet<u64>,
     pub removed: BTreeMap<u64, Version>,
+    /// New IDs that the journal has not recorded yet.
+    pub successors: Vec<Successor>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
+}
+
+/// A file that put.io lists under a new ID, because somebody overwrote it.
+pub(crate) struct Successor {
+    pub from: u64,
+    pub directory: Directory,
+    pub identity: Vec<u8>,
+    pub mapping: Mapping,
+    pub file: Receipt,
+    pub removed: bool,
 }
 
 fn incomplete() -> io::Error {
@@ -225,10 +238,18 @@ impl Settings {
         let history = history(&root, &identity)?;
         let mut stamps = BTreeMap::new();
         let mut unread = VecDeque::new();
-        let removed = match pair.mode {
-            Mode::Download => history.removed,
-            Mode::TwoWay => BTreeMap::new(),
+        let (mut removed, successors) = match pair.mode {
+            Mode::Download => (history.removed, history.successors),
+            Mode::TwoWay => Default::default(),
         };
+        let mut renewed = BTreeMap::<_, Vec<_>>::new();
+        for next in successors {
+            if next.removed {
+                removed.insert(next.mapping.id, next.file.content.version);
+            } else {
+                renewed.entry(next.directory.parent).or_default().push(next);
+            }
+        }
         let only = match file {
             Some(id) if alone => {
                 let folder = catalog.folder_of(pair.remote, id).ok_or_else(incomplete)?;
@@ -319,11 +340,16 @@ impl Settings {
                 }
                 (None, Vec::new(), None)
             };
-            let saved = if handle.is_some() {
+            let mut saved = if handle.is_some() {
                 load(directory.clone(), &key)?
             } else {
                 Baseline::empty(directory.clone())?
             };
+            for next in renewed.remove(&directory.parent).into_iter().flatten() {
+                if next.directory == directory && next.identity == key {
+                    saved.rebind(next.from, &next.mapping, next.file);
+                }
+            }
             let generation = Generation {
                 directory: directory.clone(),
                 revision,

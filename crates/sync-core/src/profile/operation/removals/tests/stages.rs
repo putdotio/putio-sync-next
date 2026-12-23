@@ -598,9 +598,11 @@ fn many_requests_are_dropped_and_cleaned_up_in_short_steps() -> io::Result<()> {
         ..Survey::default()
     };
     while survey.dropping {
-        assert!(survey.next.is_empty());
         let before = waiting(&pair);
         survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let new = |next: &Next| matches!(next, Next::Download(_));
+        assert!(survey.next.iter().all(new), "{:?}", survey.next);
+        assert_eq!(survey.next.len(), COUNT - waiting(&pair));
         let dropped = before - waiting(&pair);
         assert!((1..=4).contains(&dropped), "{dropped} of {before}");
     }

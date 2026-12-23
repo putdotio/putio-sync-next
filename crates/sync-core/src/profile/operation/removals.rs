@@ -1,21 +1,23 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use super::super::journal::scope;
+use super::super::journal::{RECORDS, scope};
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
     Retry, Source, Stage, Stream, Unpublished, move_exclusive, stale, unattended,
 };
+use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, create_folders,
-    destination_parent, first_missing, nonce, root_was_missing,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Successor,
+    create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
-use crate::planner::{Action, Receipt, Side};
+use crate::planner::{Action, Baseline, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
-use std::collections::VecDeque;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// How many staged files one step deletes. Each one syncs a folder and the journal.
@@ -45,12 +47,23 @@ pub struct Survey {
     pub next: VecDeque<Next>,
     /// Some existing files have not been read yet. A later survey can find more.
     pub checking: bool,
-    /// More requests no longer fit. Survey again at once, because `next` is still empty.
+    /// More requests no longer fit, and `next` leaves them out. Survey again at once.
     pub dropping: bool,
     /// The last removal by the user that this survey recorded.
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
     pub stuck: Vec<(String, io::Error)>,
+    /// Running downloads of versions that put.io no longer has.
+    pub outdated: Vec<String>,
+    /// More files have new IDs than one survey records. Survey again.
+    pub again: bool,
+}
+
+/// Requests that no longer fit and are not dropped yet, with their paths.
+#[derive(Default)]
+struct Unfit {
+    running: BTreeMap<String, PathBuf>,
+    left: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -123,6 +136,7 @@ impl Profile {
         op.change = Change::Remove;
         op.replaced_at = None;
         op.streamed = false;
+        op.overtaken = false;
         op.outcome = Outcome::Removed(file);
         op.remote = poll.remote;
         op.local = super::generation(&poll.local, &op.mapping.local, &op.change)?;
@@ -141,6 +155,80 @@ impl Profile {
         })?;
         observe(Boundary::Removed)?;
         Ok(op)
+    }
+
+    /// Record the new IDs of overwritten files, each group in its folder. Return the new IDs that
+    /// still wait, and whether another survey can record more.
+    fn follow(
+        &mut self,
+        key: &[u8],
+        successors: Vec<Successor>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<(BTreeSet<u64>, bool)> {
+        let mut waiting: BTreeSet<_> = successors.iter().map(|next| next.mapping.id).collect();
+        if waiting.is_empty() || !self.journal.can_resume(key) {
+            return Ok((waiting, false));
+        }
+        let mut folders = BTreeMap::<_, (Vec<Operation>, Baseline, Baseline, _)>::new();
+        let (mut count, mut again) = (0, false);
+        for next in successors {
+            let (from, to) = (next.from, next.mapping.id);
+            if self.journal.is_pending(key, from) || self.journal.is_pending(key, to) {
+                continue;
+            }
+            if count == RECORDS {
+                again = true;
+                break;
+            }
+            let folder = match folders.entry(scope(&next.directory, &next.identity)?) {
+                Entry::Occupied(folder) => folder.into_mut(),
+                Entry::Vacant(folder) => {
+                    let saved = self
+                        .journal
+                        .baseline(next.directory.clone(), &next.identity)?;
+                    let names = saved.names.entries().iter();
+                    let names = names.map(|(&id, name)| (filenames::key(&name.local), id));
+                    let names: BTreeMap<_, _> = names.collect();
+                    folder.insert((Vec::new(), saved.clone(), saved, names))
+                }
+            };
+            let (ops, _, moved, names) = folder;
+            if !next.removed {
+                let name = filenames::key(&next.mapping.local);
+                let taken = names.get(&name).is_some_and(|&other| other != from);
+                if taken || !moved.rebind(from, &next.mapping, next.file) {
+                    continue;
+                }
+                names.insert(name, to);
+            }
+            let mut op = self.journal.download(key, from)?.ok_or_else(stale)?;
+            op.id = nonce()?;
+            op.revision = self.revision;
+            op.directory = next.directory;
+            op.mapping = next.mapping;
+            op.download = Some(Download::Rescan);
+            op.change = Change::Rebind {
+                from,
+                previous: next.file,
+            };
+            op.staging = None;
+            op.streamed = false;
+            op.replaced_at = None;
+            op.overtaken = false;
+            if !next.removed {
+                op.outcome = Outcome::Recovered(next.file);
+            }
+            ops.push(op);
+            waiting.remove(&to);
+            count += 1;
+        }
+        let groups = folders.into_values();
+        let groups = groups.filter(|(ops, ..)| !ops.is_empty());
+        let groups: Vec<_> = groups.map(|(ops, saved, ..)| (ops, saved)).collect();
+        if !groups.is_empty() {
+            self.journal.follow(groups, observe)?;
+        }
+        Ok((waiting, again))
     }
 
     pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
@@ -326,25 +414,37 @@ impl Profile {
         if undone {
             scan = self.poll(catalog, pair)?;
         }
-        let dropping = self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        let renewed = self.journal.renewed(&key, catalog);
+        let more = self.journal.mark(&key, &renewed)?;
+        let successors = renewed.successors;
+        let new = successors.iter().map(|next| next.mapping.id).collect();
+        let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
+        let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         let mut survey = Survey {
+            again: again || more,
+            outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
-            dropping,
+            dropping: !unfit.left.is_empty(),
             ..Survey::default()
         };
-        if dropping {
-            return Ok(survey);
-        }
+        let gone = self.journal.gone(&key, catalog);
+        let ending = |item: &PlanItem| {
+            let mut ending = unfit.running.values().chain(unfit.left.values());
+            ending.any(|path| *path == item.path)
+        };
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
             };
+            if waiting.contains(&id) || ending(item) {
+                continue;
+            }
             match self.journal.download(&key, id)? {
-                Some(op) if self.running.contains(&op.id) => (),
+                Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
                 Some(op)
                     if op.resumable_download()
                         && !op.claimed()
@@ -359,7 +459,7 @@ impl Profile {
                         && !scan.observed.contains(&file.identity)
                         && catalog.version(id).is_some_and(|version| {
                             version == file.content.version
-                                || self.journal.can_download(&key, id, version, catalog)
+                                || self.journal.can_download(&key, id, version, catalog, &gone)
                         }) =>
                 {
                     let removed =
@@ -370,11 +470,11 @@ impl Profile {
                     let Some(version) = catalog.version(id) else {
                         continue;
                     };
-                    let allowed = || self.journal.can_download(&key, id, version, catalog);
+                    let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
                     let eligible = match previous {
                         None => allowed(),
                         Some(op) => match op.outcome {
-                            Outcome::Removed(file) => version != file.content.version,
+                            Outcome::Removed(file) => version != file.content.version && allowed(),
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
                                 version != file.content.version
                                     && item.path == op.local_path()
@@ -463,25 +563,31 @@ impl Profile {
         Ok(true)
     }
 
-    /// Drop some requests that no longer fit. Return whether more are left.
+    /// Drop some requests that no longer fit, or that got the name of an overwritten file.
     fn drop_unfit(
         &mut self,
         key: &[u8],
         scan: &Poll,
         catalog: &Catalog,
+        renewed: &BTreeSet<u64>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let mut dropped = 0;
+    ) -> io::Result<Unfit> {
+        let (mut dropped, mut unfit) = (0, Unfit::default());
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
-            if op.resumable_download()
+            let renewed = renewed.contains(&op.mapping.id);
+            let current = catalog.version(op.mapping.id) == Some(op.content) && !renewed;
+            if self.running.contains(&id) && !current {
+                unfit.running.insert(id, op.local_path());
+            } else if op.resumable_download()
                 && !op.claimed()
                 && !self.running.contains(&id)
-                && !self.fits(&op, scan, catalog)?
+                && (renewed || !self.fits(&op, scan, catalog)?)
             {
                 if dropped == DROPS {
-                    return Ok(true);
+                    unfit.left.insert(id, op.local_path());
+                    continue;
                 }
                 let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
                 self.keep_attempts(&op, lost)?;
@@ -489,7 +595,7 @@ impl Profile {
                 dropped += 1;
             }
         }
-        Ok(false)
+        Ok(unfit)
     }
 
     fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {

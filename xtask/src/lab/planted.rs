@@ -16,6 +16,7 @@ const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
+const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
@@ -54,7 +55,7 @@ const REVIEW: &str = "a preview shows what will happen";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 27] = [
+const BUGS: [Bug; 28] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -270,6 +271,14 @@ const BUGS: [Bug; 27] = [
         from: "if reading.receipt() != old {",
         to: "if false {",
         catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
+    },
+    Bug {
+        breaks: "a new version replaces the old file",
+        name: "a file that was overwritten on put.io becomes a conflict",
+        file: SUCCESSORS,
+        from: "partition(|(id, _)| catalog.contains(**id))",
+        to: "partition(|_| true)",
+        catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
     },
 ];
 

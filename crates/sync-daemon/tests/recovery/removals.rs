@@ -2304,7 +2304,7 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
     assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
     let event = case.call(rescan(2))?;
     assert_eq!(event.operation.unwrap().outcome, Outcome::RemovedLocally);
-    let removed = event.cursor;
+    let mut removed = event.cursor;
     assert_eq!(removed, before + 1);
     assert!(case.plan()?.is_empty());
     assert_eq!(case.call(rescan(2))?.cursor, removed);
@@ -2315,10 +2315,12 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
     let moved = "Extras/renamed.mp4";
     let remote = case.root.join("replica.json");
     if !streamed {
-        case.files(&[(3, MOVIE, old)])?;
-        assert_eq!(case.plan()?[0].remote, Some(3));
-        assert_eq!(case.plan()?[0].action, Action::Download);
-        assert_eq!(case.call(rescan(2))?.cursor, removed);
+        for id in [3, 2] {
+            case.files(&[(id, MOVIE, old)])?;
+            assert!(case.plan()?.is_empty());
+            removed += 1;
+            assert_eq!(case.call(rescan(2))?.cursor, removed);
+        }
     }
     for name in [MOVIE, renamed, moved] {
         case.files(&[(2, name, old)])?;
@@ -2370,7 +2372,7 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
     let count: u64 = db
         .query_row("SELECT count(*) FROM operations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, if streamed { 3 } else { 5 });
     let record = case._fixture.finish()?;
     assert!(record.uploaded.is_empty());
     if streamed {
@@ -2465,11 +2467,6 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     fs::write(&path, original)?;
     case.files(&[])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
-    case.files(&[(3, MOVIE, b"old")])?;
-    assert_eq!(case.call(rescan(2))?.cursor, cursor);
-    assert!(!case.local.join("movie-3.mp4").try_exists()?);
-    case.files(&[(3, "MOVIE.MP4", b"old")])?;
-    assert_eq!(case.call(rescan(2))?.cursor, cursor);
     case.files(&[(2, MOVIE, b"old")])?;
     let deep = case.local.join("too-deep");
     fs::create_dir_all(deep.join("a/".repeat(64)))?;
@@ -2527,6 +2524,12 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     let _restart = case.start()?;
     assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
     assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
+    for name in [MOVIE, "MOVIE.MP4"] {
+        case.files(&[(3, name, b"old")])?;
+        assert_eq!(case.call(rescan(2))?.cursor, cursor + 2);
+        assert!(case.plan()?.is_empty());
+        assert!(!movie.try_exists()? && !case.local.join("movie-3.mp4").try_exists()?);
+    }
     Ok(())
 }
 
@@ -2973,6 +2976,8 @@ fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
         assert_eq!(case.call(rescan(2))?.cursor, cursor);
         assert!(!target.try_exists()?);
         assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+        assert_eq!(case.call(rescan(2))?.operation, None);
+        case.files(&[(2, MOVIE, b"newer")])?;
         case.crash(owner, phase, rescan(2))?;
         let owner = case.start()?;
         let pending = case.call(Command::Snapshot)?.operation.unwrap();
@@ -3001,7 +3006,7 @@ fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
         }
         drop(owner);
         let _restart = case.start()?;
-        assert_eq!(fs::read(&target)?, b"new");
+        assert_eq!(fs::read(&target)?, b"newer");
         assert_eq!(case.call(rescan(2))?.cursor, finished.cursor);
         assert!(case.plan()?.is_empty());
     }

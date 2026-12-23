@@ -1,0 +1,313 @@
+//! put.io deletes an overwritten file and lists the new version under a new ID. These rules find
+//! the new ID of each file that Sync knows, and never guess.
+
+use super::{Boundary, Downloads, Journal, invalid, scope, sql};
+use crate::filenames::{Directory, key};
+use crate::folders::{Catalog, Successor};
+use crate::planner::{Baseline, Version};
+use crate::profile::operation::{Operation, Outcome};
+use rusqlite::{Connection, TransactionBehavior, params};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+
+/// How many files one survey records at most, so that commands and other work get their turn.
+pub(in crate::profile) const RECORDS: usize = 64;
+
+fn removed(op: &Operation) -> bool {
+    matches!(op.outcome, Outcome::Removed(_))
+}
+
+/// Where the folder of each file is now. A folder that is gone can have a new ID at its old path.
+fn folders<'a>(
+    files: impl Iterator<Item = &'a Operation>,
+    catalog: &Catalog,
+) -> Vec<(u64, &'a Operation)> {
+    let files: Vec<_> = files.collect();
+    let gone = |op: &&&Operation| !catalog.contains(op.directory.parent);
+    let places: Vec<_> = files
+        .iter()
+        .filter(gone)
+        .filter_map(|op| op.place())
+        .collect();
+    let root = places.first().map_or(0, |(root, _)| *root);
+    let paths: BTreeSet<&Path> = places.into_iter().map(|(_, path)| path).collect();
+    let found = catalog.folders_at(root, &paths);
+    let folder = |op: &Operation| match catalog.contains(op.directory.parent) {
+        true => Some(op.directory.parent),
+        false => found.get(op.place()?.1).copied(),
+    };
+    let files = files.into_iter();
+    files.filter_map(|op| Some((folder(op)?, op))).collect()
+}
+
+/// Whether a listed file has the folder and the name that this file had. A folder that is gone can
+/// have a new ID at its old path.
+pub(super) fn held_place(op: &Operation, id: u64, catalog: &Catalog) -> bool {
+    let parent = op.directory.parent;
+    match op.place() {
+        Some((root, path)) if !catalog.contains(parent) => {
+            catalog.folder_of(root, id) == Some(path) && catalog.has_name(id, &op.mapping.remote)
+        }
+        _ => catalog.occupies_name(id, parent, &op.mapping.remote),
+    }
+}
+
+/// What a listing says about the files that Sync knows.
+#[derive(Default)]
+pub(in crate::profile) struct Renewed {
+    pub successors: Vec<Successor>,
+    /// Files whose `overtaken` mark is wrong, with the right one.
+    marks: Vec<(u64, bool)>,
+}
+
+pub(in crate::profile) type Gone = BTreeMap<String, Vec<u64>>;
+
+/// The file that a record follows.
+pub(in crate::profile) struct Left {
+    pub id: u64,
+    /// The scope of its folder, when that folder had another ID.
+    pub moved: Option<Vec<u8>>,
+}
+
+impl Downloads {
+    fn renewed(&self, catalog: &Catalog) -> Renewed {
+        let files = self.files.iter();
+        let (listed, gone): (Vec<_>, Vec<_>) = files.partition(|(id, _)| catalog.contains(**id));
+        let listed = listed.into_iter().filter(|(_, op)| op.overtaken);
+        let mut marks: Vec<_> = listed.map(|(&id, _)| (id, false)).collect();
+        let gone = folders(gone.into_iter().map(|(_, op)| op), catalog);
+        if gone.is_empty() {
+            return Renewed {
+                marks,
+                ..Renewed::default()
+            };
+        }
+        let files = catalog.files_in(&gone.iter().map(|(folder, _)| *folder).collect());
+        let mut claims = BTreeMap::<u64, Vec<_>>::new();
+        for (folder, op) in gone {
+            let Some(&(id, name)) = files.get(&(folder, key(&op.mapping.remote))) else {
+                continue;
+            };
+            if !self.settled.contains(&id) {
+                claims.entry(id).or_default().push((folder, name, op));
+            } else if !op.overtaken
+                && let Some(other) = self.files.get(&id)
+                && catalog.occupies_name(id, other.directory.parent, &other.mapping.remote)
+            {
+                marks.push((op.mapping.id, true));
+            }
+        }
+        let mut successors = Vec::new();
+        for (id, mut claims) in claims {
+            let rank = |op: &Operation| (removed(op), op.overtaken);
+            let first = claims.iter().map(|(_, _, op)| rank(op)).min();
+            claims.retain(|(_, _, op)| Some(rank(op)) == first);
+            if let [(folder, name, op)] = claims[..]
+                && let Some(file) = op.receipt()
+            {
+                let mut mapping = op.mapping.clone();
+                (mapping.id, mapping.remote) = (id, name.to_owned());
+                successors.push(Successor {
+                    from: op.mapping.id,
+                    directory: Directory {
+                        parent: folder,
+                        ..op.directory.clone()
+                    },
+                    identity: op.identity.clone(),
+                    mapping,
+                    file,
+                    removed: removed(op),
+                });
+            }
+        }
+        Renewed { successors, marks }
+    }
+
+    /// Whether the user cancelled this version of the file, also when it had another ID.
+    pub(super) fn cancelled_before(&self, id: u64, version: Version, catalog: &Catalog) -> bool {
+        let mut same = self.cancelled.values().filter(|op| op.content == version);
+        same.any(|op| {
+            op.mapping.id == id || (!catalog.contains(op.mapping.id) && held_place(op, id, catalog))
+        })
+    }
+
+    /// A new ID keeps the file, its local name and its folder on this computer.
+    pub(in crate::profile) fn check_successor(
+        &self,
+        op: &Operation,
+        scope: &[u8],
+    ) -> io::Result<Left> {
+        let (id, file) = op.follows().ok_or_else(invalid)?;
+        let known = self.files.get(&id).ok_or_else(invalid)?;
+        let directory = Directory {
+            parent: op.directory.parent,
+            ..known.directory.clone()
+        };
+        if self.files.contains_key(&op.mapping.id)
+            || known.receipt() != Some(file)
+            || removed(known) != removed(op)
+            || known.identity != op.identity
+            || known.mapping.local != op.mapping.local
+            || directory != op.directory
+        {
+            return Err(invalid());
+        }
+        let old = super::scope(&known.directory, &known.identity)?;
+        let moved = (old != scope).then_some(old);
+        Ok(Left { id, moved })
+    }
+}
+
+impl Journal {
+    #[cfg(test)]
+    pub(in crate::profile) fn downloads(&self, key: &[u8]) -> Option<&Downloads> {
+        self.downloads.get(key)
+    }
+
+    /// Find the files of one folder pair that have a new ID on put.io. The catalog must be complete.
+    pub(in crate::profile) fn renewed(&self, key: &[u8], catalog: &Catalog) -> Renewed {
+        let pair = self.downloads.get(key);
+        pair.map_or_else(Renewed::default, |pair| pair.renewed(catalog))
+    }
+
+    /// The known files that put.io no longer lists, by folded name.
+    pub(in crate::profile) fn gone(&self, scope: &[u8], catalog: &Catalog) -> Gone {
+        let mut gone = Gone::new();
+        let files = self.downloads.get(scope).into_iter();
+        for (&id, op) in files.flat_map(|pair| &pair.files) {
+            if !catalog.contains(id) {
+                gone.entry(key(&op.mapping.remote)).or_default().push(id);
+            }
+        }
+        gone
+    }
+
+    /// Remember which files lost their name on put.io to another known file. Return whether more
+    /// are left.
+    pub(in crate::profile) fn mark(&mut self, key: &[u8], renewed: &Renewed) -> io::Result<bool> {
+        let marks = &renewed.marks[..renewed.marks.len().min(RECORDS)];
+        let Some(pair) = self.downloads.get_mut(key).filter(|_| !marks.is_empty()) else {
+            return Ok(false);
+        };
+        let mut db = self.db.lock()?;
+        let tx = db.transaction().map_err(sql)?;
+        for (id, overtaken) in marks {
+            let known = pair.files.get(id).ok_or_else(invalid)?;
+            let mut op = Self::read_operation(&tx, &known.id)?.ok_or_else(invalid)?;
+            op.overtaken = *overtaken;
+            let data = serde_json::to_vec(&op)?;
+            let saved = tx.execute(
+                "UPDATE operations SET data=?2 WHERE id=?1",
+                params![op.id, data],
+            );
+            if saved.map_err(sql)? != 1 {
+                return Err(invalid());
+            }
+        }
+        tx.commit().map_err(sql)?;
+        for (id, overtaken) in marks {
+            pair.files.get_mut(id).ok_or_else(invalid)?.overtaken = *overtaken;
+        }
+        Ok(marks.len() < renewed.marks.len())
+    }
+
+    /// Record new IDs, each group in its folder, all or none. The folder that had the old IDs
+    /// forgets them in the same step.
+    pub(in crate::profile) fn follow(
+        &mut self,
+        groups: Vec<(Vec<Operation>, Baseline)>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut moved = Vec::new();
+        let mut db = self.db.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        for (mut ops, mut baseline) in groups {
+            let first = ops.first().ok_or_else(invalid)?;
+            let key = scope(&first.directory, &first.identity)?;
+            let revision = baseline.revision;
+            let mut left = BTreeMap::<_, (Directory, Vec<_>)>::new();
+            for op in &mut ops {
+                op.baseline = baseline.revision;
+                op.validate(&op.id)?;
+                let pair = self.downloads.get(&op.pair_key()?).ok_or_else(invalid)?;
+                let old = pair.check_successor(op, &key)?;
+                let file = op.receipt().ok_or_else(invalid)?;
+                if op.directory != baseline.directory || scope(&op.directory, &op.identity)? != key
+                {
+                    return Err(invalid());
+                }
+                if !removed(op) {
+                    if !baseline.rebind(old.id, &op.mapping, file) {
+                        return Err(invalid());
+                    }
+                    if let Some(scope) = old.moved {
+                        let directory = pair.files[&old.id].directory.clone();
+                        let (_, files) = left.entry(scope).or_insert((directory, Vec::new()));
+                        files.push(old.id);
+                    }
+                }
+                baseline.revision += 1;
+                let (data, account) = (serde_json::to_vec(op)?, op.directory.account.to_string());
+                tx.execute(
+                    "INSERT INTO operations SELECT ?1,?2,?3,0,0,?4,cursor+1 FROM runtime",
+                    params![op.id, key, data, account],
+                )
+                .map_err(sql)?;
+                tx.execute("UPDATE runtime SET cursor=cursor+1", [])
+                    .map_err(sql)?;
+            }
+            Self::save_baseline(&tx, &key, revision, baseline)?;
+            for (scope, (directory, files)) in left {
+                let mut old = Self::load_baseline(&tx, directory, &scope)?;
+                let revision = old.revision;
+                for id in files {
+                    if old.files.remove(&id).is_none() {
+                        return Err(invalid());
+                    }
+                    old.names.forget(id);
+                    old.revision += 1;
+                }
+                Self::save_baseline(&tx, &scope, revision, old)?;
+            }
+            observe(Boundary::Recording)?;
+            moved.append(&mut ops);
+        }
+        let written = tx.commit().map_err(sql);
+        drop(db);
+        let last = |op: &Operation| {
+            self.get(&op.id)
+                .is_ok_and(|saved| saved.as_ref() == Some(op))
+        };
+        if written.is_ok() || moved.last().is_some_and(last) {
+            for op in &moved {
+                self.downloads.entry(op.pair_key()?).or_default().record(op);
+            }
+        }
+        written
+    }
+
+    fn save_baseline(
+        db: &Connection,
+        key: &[u8],
+        previous: u64,
+        baseline: Baseline,
+    ) -> io::Result<()> {
+        let names = baseline.names.checkpoint()?;
+        let files = serde_json::to_vec(&baseline.files)?;
+        let revision = baseline.revision;
+        Baseline::reopen(baseline.directory, revision, &names, baseline.files)?;
+        let saved = db.execute(
+            "INSERT INTO directories VALUES (?1,?2,?3,?4)
+             ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,names=excluded.names,files=excluded.files
+             WHERE revision=?5",
+            params![key, revision, names, files, previous],
+        );
+        if saved.map_err(sql)? != 1 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}

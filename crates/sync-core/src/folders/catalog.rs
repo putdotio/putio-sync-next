@@ -3,7 +3,7 @@ pub use putio_sdk::FileId;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Entry {
     pub id: FileId,
@@ -104,19 +104,74 @@ impl Catalog {
             .filter(|_| inside)
     }
 
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    /// The folders at these paths below `root`. When two items share a path, neither that path nor
+    /// anything below it names a folder.
+    pub(crate) fn folders_at<'a>(
+        &self,
+        root: u64,
+        paths: &BTreeSet<&'a Path>,
+    ) -> BTreeMap<&'a Path, u64> {
+        let above = paths.iter().flat_map(|path| path.ancestors());
+        let mut found: BTreeMap<&Path, Option<u64>> = above.map(|path| (path, None)).collect();
+        let mut shared = BTreeSet::new();
+        if let Some(base) = self.entries.get(&root).filter(|_| !paths.is_empty()) {
+            for (&id, node) in &self.entries {
+                let path = node.path.strip_prefix(&base.path).ok();
+                if let Some((&path, folder)) = path.and_then(|path| found.get_key_value(path)) {
+                    if folder.is_some() || !node.directory {
+                        shared.insert(path);
+                    }
+                    found.insert(path, Some(id));
+                }
+            }
+        }
+        let alone = |path: &Path| !path.ancestors().any(|path| shared.contains(path));
+        let paths = paths.iter().filter(|path| alone(path));
+        paths
+            .filter_map(|&path| Some((path, (*found.get(path)?)?)))
+            .collect()
+    }
+
+    /// The files in these folders, by folder and folded name. A name that two items share names
+    /// no file.
+    pub(crate) fn files_in(&self, folders: &BTreeSet<u64>) -> BTreeMap<(u64, String), (u64, &str)> {
+        let mut found = BTreeMap::new();
+        for (&id, node) in &self.entries {
+            let parent = node.ancestors.last().filter(|id| folders.contains(id));
+            let name = node.path.file_name().and_then(|name| name.to_str());
+            if let (Some(&parent), Some(name)) = (parent, name) {
+                let file = (!node.directory).then_some((id, name));
+                found
+                    .entry((parent, crate::filenames::key(name)))
+                    .and_modify(|other| *other = None)
+                    .or_insert(file);
+            }
+        }
+        let found = found.into_iter();
+        found.filter_map(|(at, file)| Some((at, file?))).collect()
+    }
+
     pub(crate) fn version(&self, id: u64) -> Option<Version> {
         self.entries.get(&id)?.version
     }
 
+    /// Whether an item has this name in any form.
+    pub(crate) fn has_name(&self, id: u64, name: &str) -> bool {
+        self.folded_name(id) == Some(crate::filenames::key(name))
+    }
+
+    pub(crate) fn folded_name(&self, id: u64) -> Option<String> {
+        let leaf = self.entries.get(&id)?.path.file_name()?.to_str()?;
+        Some(crate::filenames::key(leaf))
+    }
+
     pub(crate) fn occupies_name(&self, id: u64, parent: u64, name: &str) -> bool {
-        self.entries.get(&id).is_some_and(|node| {
-            node.ancestors.last() == Some(&parent)
-                && node
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|leaf| crate::filenames::key(leaf) == crate::filenames::key(name))
-        })
+        let node = self.entries.get(&id);
+        node.is_some_and(|node| node.ancestors.last() == Some(&parent)) && self.has_name(id, name)
     }
 
     pub(crate) fn matches_file(&self, id: u64, parent: u64, name: &str) -> bool {

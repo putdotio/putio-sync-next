@@ -251,6 +251,8 @@ pub(super) struct Downloads {
     quiet: Instant,
     /// The pair whose file started last. Others go first.
     last: String,
+    /// A survey can be followed by many others. A download may start between two of them.
+    surveyed: bool,
 }
 
 /// More work is ready.
@@ -270,6 +272,7 @@ impl Downloads {
             offline: Backoff::default(),
             quiet: Instant::now(),
             last: String::new(),
+            surveyed: false,
         }
     }
 
@@ -392,31 +395,32 @@ impl Downloads {
             self.check(&name, schedule, owner, profile, runtime, inbox)?;
             return Ok(NOW);
         }
+        if std::mem::take(&mut self.surveyed)
+            && self.start_next(schedule, profile, account, runtime)? == NOW
+        {
+            return Ok(NOW);
+        }
         let reading = profile.reading();
-        for (name, pair) in &mut self.pairs {
+        for pair in self.pairs.values_mut() {
             if pair.reading && !reading {
+                pair.reading = false;
                 pair.survey = Some(Instant::now());
             }
-            if pair.survey.is_some_and(|at| at <= Instant::now()) {
-                survey(name, pair, profile, account);
-                return Ok(NOW);
-            }
+        }
+        let due = self.pairs.iter_mut();
+        let due = due.filter(|(_, pair)| pair.survey.is_some_and(|at| at <= Instant::now()));
+        if let Some((name, pair)) = due.min_by_key(|(_, pair)| pair.survey) {
+            let outdated = survey(name, pair, profile, account);
+            self.cancel(|worker| outdated.contains(&worker.request));
+            self.surveyed = true;
+            return Ok(NOW);
         }
         if profile.clean_stages(account, |_| Ok(()))? {
             return Ok(NOW);
         }
-        let mut wait = None;
-        if self.running.len() < schedule.at_once {
-            let limits = profile.deadlines();
-            let now = SystemTime::now();
-            let limit = limits.api()?.max(limits.media()?);
-            wait = limit.and_then(|at| at.duration_since(now).ok());
-            if wait.is_none() && self.offline.waits() {
-                wait = self.offline.until.map(remaining);
-            }
-            if wait.is_none() && self.start(profile, account, runtime) {
-                return Ok(NOW);
-            }
+        let wait = self.start_next(schedule, profile, account, runtime)?;
+        if wait == NOW {
+            return Ok(NOW);
         }
         let reads = self.pairs.values().any(|pair| pair.reading);
         let reads = reads.then_some(Duration::from_secs(1));
@@ -429,6 +433,27 @@ impl Downloads {
         let cleaning = time.map_or(Ok(false), |now| profile.clean_previous(now))?;
         let cleaning = cleaning.then_some(Duration::from_secs(1));
         Ok(pairs.chain(reads).chain(wait).chain(cleaning).min())
+    }
+
+    /// Start a file if one may start now. Otherwise return how long to wait, if a limit says so.
+    fn start_next(
+        &mut self,
+        schedule: Schedule,
+        profile: &mut Profile,
+        account: u64,
+        runtime: &Runtime,
+    ) -> io::Result<Option<Duration>> {
+        if self.running.len() >= schedule.at_once {
+            return Ok(None);
+        }
+        let limits = profile.deadlines();
+        let limit = limits.api()?.max(limits.media()?);
+        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let offline = self.offline.until.filter(|_| self.offline.waits());
+        if let Some(wait) = limit.or_else(|| offline.map(remaining)) {
+            return Ok(Some(wait.max(Duration::from_millis(1))));
+        }
+        Ok(NOW.filter(|_| self.start(profile, account, runtime)))
     }
 
     /// Stop every worker and forget the queues. The journal keeps every download.
@@ -695,22 +720,19 @@ fn stopped(profile: &Profile) -> bool {
     profile.runtime().map_or(true, |(_, stopped)| stopped)
 }
 
-fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
+/// Compare the folders, and return the running downloads that put.io no longer lists.
+fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> Vec<String> {
     pair.survey = None;
     pair.reading = false;
     let Some(source) = &pair.source else {
-        return;
+        return Vec::new();
     };
     let read = || Ok(source.clone());
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
-            if survey.dropping {
-                pair.survey = Some(Instant::now());
-                return;
-            }
             pair.reading = survey.checking;
-            let removed = survey.removed.is_some();
+            let again = survey.again || survey.dropping || survey.removed.is_some();
             pair.next = survey.next;
             pair.aside.clear();
             let stuck = survey.stuck.into_iter();
@@ -744,7 +766,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             let waiting = pair.later.values().chain([&pair.space]);
             let waiting = waiting.filter(|later| later.waits());
             pair.survey = waiting.filter_map(|later| later.until).min();
-            if removed {
+            if again {
                 pair.survey = Some(Instant::now());
             }
             for (next, error) in stuck {
@@ -752,8 +774,12 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
                     pair.fail(profile, account, next, &error);
                 }
             }
+            survey.outdated
         }
-        Err(error) => pair.pause("compare the folders", &error),
+        Err(error) => {
+            pair.pause("compare the folders", &error);
+            Vec::new()
+        }
     }
 }
 

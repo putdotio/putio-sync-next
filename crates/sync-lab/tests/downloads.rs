@@ -46,6 +46,13 @@ impl Case {
         Ok(daemon)
     }
 
+    /// Let the daemon look at put.io now.
+    fn check(&self, daemon: &Daemon) -> io::Result<()> {
+        let name = "films".into();
+        let account = ACCOUNT;
+        daemon.call(Command::Retry { account, name }).map(drop)
+    }
+
     fn two_pairs(&self, other: u64) -> io::Result<Daemon> {
         self.limited_pair(1_048_576, other)
     }
@@ -184,29 +191,202 @@ fn a_new_folder_pair_downloads_every_file_once_and_follows_put_io() -> io::Resul
     Ok(())
 }
 
+/// Without a new ID the bytes of one file change, which no known put.io call does.
 #[test]
 fn a_new_version_replaces_the_old_file_and_returns_a_deleted_one() -> io::Result<()> {
-    let mut ids = Vec::new();
+    for new_id in [true, false] {
+        let mut ids = Vec::new();
+        let case = Case::new(2, HOUR, |library, remote| {
+            ids = ["changed.mkv", "deleted.mkv", "same.mkv"]
+                .map(|name| library.file(remote, name, 70_000))
+                .to_vec();
+        })?;
+        let daemon = case.pair()?;
+        case.synced()?;
+        sent(&case.lab.cloud);
+        fs::remove_file(case.local.join("deleted.mkv"))?;
+        case.lab.cloud.library(|library| {
+            for (id, size) in [(ids[0], 80_000), (ids[1], 70_000)] {
+                if new_id {
+                    library.overwrite(id, size)?;
+                } else {
+                    library.rewrite(id, size)?;
+                }
+            }
+            io::Result::Ok(())
+        })?;
+        case.check(&daemon)?;
+        case.synced()?;
+        assert_eq!(sent(&case.lab.cloud).len(), 2);
+        assert_eq!(daemon.plan("films")?.len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replaced_folder_downloads_only_new_bytes() -> io::Result<()> {
+    let (mut folder, mut changed) = (0, 0);
     let case = Case::new(2, HOUR, |library, remote| {
-        ids = ["changed.mkv", "deleted.mkv", "same.mkv"]
-            .map(|name| library.file(remote, name, 70_000))
-            .to_vec();
+        folder = library.folder(remote, "Show");
+        for name in ["edited.mkv", "deleted.mkv", "same.mkv"] {
+            library.file(folder, name, 70_000);
+        }
+        changed = library.file(folder, "changed.mkv", 70_000);
+        library.file(remote, "file.mkv", 70_000);
     })?;
     let daemon = case.pair()?;
     case.synced()?;
     sent(&case.lab.cloud);
-    fs::remove_file(case.local.join("deleted.mkv"))?;
-    case.lab.cloud.library(|library| {
-        library.rewrite(ids[0], 80_000)?;
-        library.rewrite(ids[1], 70_000)
+    let show = case.local.join("Show");
+    fs::write(show.join("edited.mkv"), "mine")?;
+    fs::remove_file(show.join("deleted.mkv"))?;
+    let before = files(&case.local)?;
+    let library = &case.lab.cloud;
+    library.library(|library| library.move_to(folder, 0))?;
+    case.check(&daemon)?;
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(files(&case.local)?, before);
+    let daemon = {
+        daemon.kill()?;
+        case.start()?
+    };
+    library.library(|library| {
+        library.overwrite(changed, 80_000)?;
+        library.renew(folder)?;
+        let items = library.items(0).into_iter();
+        let mut copies = items.filter(|item| item.folder && item.name == "Show");
+        let copy = copies.next().ok_or(io::ErrorKind::NotFound)?.id;
+        library.move_to(copy, case.remote)
     })?;
-    daemon.call(Command::Retry {
-        account: ACCOUNT,
-        name: "films".into(),
+    case.check(&daemon)?;
+    let mut expected = case.listed()?;
+    expected.remove(Path::new("Show/deleted.mkv"));
+    expected.insert("Show/edited.mkv".into(), b"mine".to_vec());
+    case.wait("no new version", |found| Ok(*found == expected))?;
+    let plan = daemon.settled_plan("films")?;
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert_eq!(plan[0].action, Action::Conflict);
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+    Ok(())
+}
+
+/// The file is overwritten again and again while the daemon is killed. The folder never holds a
+/// second name, and every file in it is a whole version.
+#[test]
+fn a_file_overwritten_during_its_update_survives_kills() -> io::Result<()> {
+    const SIZE: u64 = 1_500_000;
+    let mut id = 0;
+    let case = Case::new(2, HOUR, |library, remote| {
+        id = library.file(remote, "film.mkv", SIZE);
     })?;
+    let mut daemon = case.pair()?;
     case.synced()?;
-    assert_eq!(sent(&case.lab.cloud).len(), 2);
-    assert_eq!(daemon.plan("films")?.len(), 0);
+    let name = PathBuf::from("film.mkv");
+    let mut versions = vec![case.listed()?];
+    let whole = |versions: &[Files]| -> io::Result<()> {
+        let found = files(&case.local)?;
+        assert!(found.is_empty() || versions.contains(&found), "{found:?}");
+        Ok(())
+    };
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(4),
+    });
+    for round in 0..6 {
+        id = case
+            .lab
+            .cloud
+            .library(|library| library.overwrite(id, SIZE))?;
+        versions.push(case.listed()?);
+        case.check(&daemon)?;
+        assert!(case.receiving()?);
+        thread::sleep(Duration::from_millis(41 * round));
+        whole(&versions)?;
+        daemon.kill()?;
+        whole(&versions)?;
+        daemon = case.start()?;
+    }
+    case.lab.cloud.set_link(Link::default());
+    case.synced()?;
+    assert_eq!(files(&case.local)?.keys().collect::<Vec<_>>(), [&name]);
+    assert_eq!(daemon.settled_plan("films")?.len(), 0);
+    Ok(())
+}
+
+/// New IDs are recorded in turns, so commands and other downloads do not wait for all of them.
+/// `RENEW_COUNT` changes the number of files for a measurement.
+#[test]
+fn many_new_ids_leave_time_for_commands_and_other_downloads() -> io::Result<()> {
+    let count = std::env::var("RENEW_COUNT").ok();
+    let count = count.map_or(Ok(300), |text| text.parse::<u64>());
+    let count = count.map_err(io::Error::other)?;
+    let (mut show, mut second) = (0, 0);
+    let case = Case::new(4, HOUR, |library, remote| {
+        show = library.folder(remote, "Show");
+        for index in 0..count {
+            library.file(show, format!("Episode {index:04}.mkv"), 10);
+        }
+        second = library.folder(0, "Other");
+    })?;
+    let daemon = case.two_pairs(second)?;
+    case.synced()?;
+    let settled = |daemon: &Daemon| daemon.settled_plan("films").map(|plan| plan.is_empty());
+    while !settled(&daemon)? {
+        thread::sleep(Duration::from_millis(100));
+    }
+    case.lab.cloud.library(|library| {
+        library.file(second, "new.mkv", 10);
+        library.renew(show)
+    })?;
+    sent(&case.lab.cloud);
+    let cursor = daemon.call(Command::Snapshot)?.cursor;
+    let start = Instant::now();
+    for name in ["films", "other"] {
+        let (account, name) = (ACCOUNT, name.into());
+        daemon.call(Command::Retry { account, name })?;
+    }
+    let (mut longest, mut started, mut steps) = (Duration::ZERO, None, 0);
+    while steps < count || started.is_none() {
+        let call = Instant::now();
+        steps = daemon.call(Command::Snapshot)?.cursor - cursor;
+        longest = longest.max(call.elapsed());
+        if started.is_none() && !sent(&case.lab.cloud).is_empty() {
+            started = Some((start.elapsed(), steps));
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{steps}");
+    }
+    let total = start.elapsed();
+    let (after, before) = started.expect("a download");
+    println!(
+        "{count}: longest answer {longest:?}, other file after {after:?} and {before} steps, total {total:?}"
+    );
+    assert!(before < count, "the other file waited for every new ID");
+    case.synced()?;
+    assert!(settled(&daemon)?);
+    assert!(sent(&case.lab.cloud).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_id_ends_the_running_download_of_the_old_one() -> io::Result<()> {
+    let mut id = 0;
+    let case = Case::new(1, HOUR, |library, remote| {
+        id = library.file(remote, "film.mkv", 8_000_000);
+    })?;
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(100),
+    });
+    let daemon = case.pair()?;
+    assert!(case.receiving()?);
+    case.lab
+        .cloud
+        .library(|library| library.overwrite(id, 50_000))?;
+    case.check(&daemon)?;
+    let start = Instant::now();
+    case.synced()?;
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
 }
 

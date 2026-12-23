@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+mod renewed;
 mod stages;
 
 pub(in crate::profile::operation) struct Pair {
@@ -37,7 +38,7 @@ fn nested(files: &[(u64, &str, &[u8])]) -> io::Result<Catalog> {
     Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])
 }
 
-fn listing(files: &[(u64, &str, &[u8])]) -> io::Result<Catalog> {
+pub(in crate::profile::operation) fn listing(files: &[(u64, &str, &[u8])]) -> io::Result<Catalog> {
     let entries = files.iter().map(|&(id, name, bytes)| Entry {
         id: FileId::new(id),
         parent: FileId::ROOT,
@@ -100,7 +101,7 @@ impl Pair {
         Ok(())
     }
 
-    fn request(&mut self, id: u64) -> io::Result<String> {
+    pub(in crate::profile::operation) fn request(&mut self, id: u64) -> io::Result<String> {
         let source = self.source()?;
         let request = self
             .profile
@@ -144,7 +145,11 @@ impl Pair {
     }
 
     /// Fetch what is missing, if anything, and publish the file.
-    fn complete(&mut self, request: &str, bytes: &[u8]) -> io::Result<Outcome> {
+    pub(in crate::profile::operation) fn complete(
+        &mut self,
+        request: &str,
+        bytes: &[u8],
+    ) -> io::Result<Outcome> {
         let read = || Source::new(self.catalog.clone(), Default::default());
         let now = self.ready(request)?;
         let profile = &mut self.profile;
