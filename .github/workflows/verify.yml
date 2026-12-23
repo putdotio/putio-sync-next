@@ -52,7 +52,7 @@ jobs:
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
           cargo test --frozen -p sync-lab --test downloads -- --ignored --test-threads 1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           path: target
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -78,7 +78,7 @@ jobs:
           cargo fetch --locked
           cargo xtask lab bench
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           path: target
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -117,7 +117,7 @@ jobs:
           cargo fetch --locked
           cargo xtask lab check --shard ${{ matrix.shard }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           path: target/lab-planted/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
