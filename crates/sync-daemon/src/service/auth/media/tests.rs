@@ -210,7 +210,7 @@ fn serve_at<T>(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec![ORIGIN.into(), MEDIA.into()]).unwrap();
+        generate_simple_self_signed(vec![ORIGIN.into(), MEDIA.into(), OTHER_MEDIA.into()]).unwrap();
     let mut media = Media::loopback(addr, cert.der(), deadlines).unwrap();
     #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
     let provider = rustls::crypto::ring::default_provider();
@@ -231,17 +231,20 @@ fn serve_at<T>(
             let redirect = format!(
                 "HTTP/1.1 302 Found\r\nLocation: https://{MEDIA}{SIGNED}\r\nSet-Cookie: session=synthetic; Domain=put.io; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            let mut moved = false;
+            let mut moved = 0;
             for (offset, response) in script {
                 if host == ORIGIN {
                     exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, &response);
                     continue;
                 }
-                if !moved {
+                if moved == 0 {
                     exchange(listener, &config, ORIGIN, "/v2/files/42/download", offset, redirect.as_bytes());
+                    exchange(listener, &config, MEDIA, SIGNED, offset, &response);
+                } else {
+                    let path = format!("/moved/{moved}");
+                    exchange(listener, &config, OTHER_MEDIA, &path, offset, &response);
                 }
-                exchange(listener, &config, MEDIA, SIGNED, offset, &response);
-                moved = response.starts_with(b"HTTP/1.1 302");
+                moved = if response.starts_with(b"HTTP/1.1 302") { moved + 1 } else { 0 };
             }
             let (end, _) = listener.accept().unwrap();
             end.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -476,8 +479,8 @@ fn a_redirect_to_another_host_is_never_requested() {
     }
 }
 
-fn moved() -> (Option<u64>, Vec<u8>) {
-    let headers = format!("Location: https://{MEDIA}{SIGNED}\r\nContent-Length: 0");
+fn moved(hop: u8) -> (Option<u64>, Vec<u8>) {
+    let headers = format!("Location: https://{OTHER_MEDIA}/moved/{hop}\r\nContent-Length: 0");
     (Some(3), reply(302, &headers, ""))
 }
 
@@ -485,17 +488,20 @@ fn moved() -> (Option<u64>, Vec<u8>) {
 fn a_media_host_can_redirect_to_another_one() {
     let headers = "Content-Range: bytes 3-7/8\r\nContent-Length: 5";
     let suffix = (Some(3), reply(206, headers, "defgh"));
-    run([moved(), moved(), suffix], async |media, account, stage| {
-        stage.write_all(b"abc").unwrap();
-        media.stream(account, FILE, 3, 8, stage).await.unwrap();
-        stage.verify(b"abcdefgh").unwrap();
-    });
+    run(
+        [moved(1), moved(2), suffix],
+        async |media, account, stage| {
+            stage.write_all(b"abc").unwrap();
+            media.stream(account, FILE, 3, 8, stage).await.unwrap();
+            stage.verify(b"abcdefgh").unwrap();
+        },
+    );
 }
 
 #[test]
 fn redirects_end_after_three() {
     run(
-        [moved(), moved(), moved()],
+        [moved(1), moved(2), moved(3)],
         async |media, account, stage| {
             let error = media.stream(account, FILE, 3, 8, stage).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);

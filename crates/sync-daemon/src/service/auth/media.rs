@@ -24,6 +24,8 @@ use tokio::sync::watch;
 pub(super) const ORIGIN: &str = "api.put.io";
 #[cfg(test)]
 pub(super) const MEDIA: &str = "s1.put.io";
+#[cfg(test)]
+const OTHER_MEDIA: &str = "s2.put.io";
 const BLOCK: usize = 8192;
 /// A file can take days. A stalled transfer still ends by its read timeout.
 const LONGEST: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -34,7 +36,7 @@ struct Loopback(SocketAddr);
 #[cfg(test)]
 impl Resolve for Loopback {
     fn resolve(&self, name: Name) -> Resolving {
-        let addr = matches!(name.as_str(), ORIGIN | MEDIA).then_some(self.0);
+        let addr = matches!(name.as_str(), ORIGIN | MEDIA | OTHER_MEDIA).then_some(self.0);
         let addrs: Addrs = Box::new(addr.into_iter());
         Box::pin(std::future::ready(Ok(addrs)))
     }

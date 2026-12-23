@@ -71,30 +71,33 @@ fn restart_blocks_both_hops_until_the_exact_deadline() -> io::Result<()> {
 
 #[test]
 fn exhausted_redirect_cannot_start_the_next_request() -> io::Result<()> {
-    let root = profile_root()?;
-    let profile = Profile::open(root.path())?;
-    let response = reply(
-        302,
-        &format!(
-            "Location: https://{MEDIA}{SIGNED}\r\nContent-Length: 0\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 60"
-        ),
-        "",
-    );
-    serve_at(
-        profile.deadlines(),
-        ORIGIN,
-        [(Some(0), response)],
-        |runtime, media, account| {
-            media.clock = now;
-            let mut stage = Vec::new();
-            let error = runtime
-                .block_on(media.stream(account, FILE, 0, 3, &mut stage))
-                .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::WouldBlock);
-            assert!(stage.is_empty());
-        },
-    );
-    assert_eq!(profile.deadlines().api()?, Some(due()));
+    for host in [ORIGIN, MEDIA] {
+        let root = profile_root()?;
+        let profile = Profile::open(root.path())?;
+        let response = reply(
+            302,
+            &format!(
+                "Location: https://{OTHER_MEDIA}/moved/1\r\nContent-Length: 0\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 60"
+            ),
+            "",
+        );
+        serve_at(
+            profile.deadlines(),
+            host,
+            [(Some(0), response)],
+            |runtime, media, account| {
+                media.clock = now;
+                let mut stage = Vec::new();
+                let error = runtime
+                    .block_on(media.stream(account, FILE, 0, 3, &mut stage))
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                assert!(stage.is_empty());
+            },
+        );
+        assert_eq!(profile.deadlines().api()?, (host == ORIGIN).then(due));
+        assert_eq!(profile.deadlines().media()?, (host == MEDIA).then(due));
+    }
     Ok(())
 }
 
