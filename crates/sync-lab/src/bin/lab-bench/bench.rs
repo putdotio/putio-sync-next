@@ -29,6 +29,8 @@ const FOLDERS: &str = "new folders";
 const CUTS: &str = "truncations";
 /// Varies while the daemon works, so only the idle step keeps it.
 const WAKEUPS: &str = "wakeups";
+/// The C library reads this when it returns memory, which depends on thread timing.
+const ALLOCATOR: &str = "\"/proc/sys/vm/overcommit_memory\"";
 const IDLE_STEP: &str = "9 idle";
 const CALLS: [(&str, &str); 16] = [
     ("openat", OPENS),
@@ -117,6 +119,9 @@ impl Trace {
             .map(|(_, count)| ((*count).to_owned(), 0))
             .collect();
         for line in fs::read_to_string(self.log())?.lines() {
+            if line.contains(ALLOCATOR) {
+                continue;
+            }
             let call = line.split_whitespace().nth(1).unwrap_or_default();
             let name = call.split_once('(').map(|(name, _)| name);
             let known = CALLS.iter().find(|(call, _)| Some(*call) == name);
