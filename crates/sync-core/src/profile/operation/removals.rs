@@ -511,13 +511,13 @@ impl Profile {
         Ok(())
     }
 
-    /// Undo every interrupted update while its folder pair is still configured. This moves the
-    /// user's own files back, so it also works while Sync is stopped.
+    /// Undo interrupted updates while their folder pair is still configured, unless the new file
+    /// already arrived. This moves the user's own files back, so it also works while Sync is stopped.
     pub(in crate::profile) fn return_files(&mut self) -> io::Result<()> {
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
-            if op.resumable_download() && op.claimed() {
+            if op.resumable_download() && op.claimed() && !self.arrived(&op).unwrap_or(false) {
                 let path = op.local_path();
                 if let Err(error) = self.undo(op) {
                     eprintln!("Cannot undo the update of {}: {error}", path.display());
@@ -525,6 +525,13 @@ impl Profile {
             }
         }
         Ok(())
+    }
+
+    /// Whether the downloaded file has its name already.
+    fn arrived(&self, op: &Operation) -> io::Result<bool> {
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        Ok(self.seen.receipt(&dir, &op.mapping.local)? == op.receipt())
     }
 
     /// How the folder pair of a request works now, as long as it still has the same folders.
