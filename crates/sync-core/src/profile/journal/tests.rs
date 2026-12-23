@@ -202,9 +202,14 @@ fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
 }
 
 impl super::Journal {
-    /// Compare the reserved space of the pending requests with every row of the table. Return it
-    /// with the outcome of every saved request.
+    /// Compare what memory knows with what a restart would load, and the reserved space of the
+    /// pending requests with every row of the table. Return that space with the outcome of every
+    /// saved request.
     pub(in crate::profile) fn audit(&self) -> io::Result<(u64, Vec<super::Outcome>)> {
+        assert_eq!(
+            self.downloads,
+            super::verify_checkpoints(&*self.db.lock()?)?
+        );
         let pending = self.reservations("")?.into_iter();
         let pending: BTreeMap<_, _> = pending.map(|(op, size)| (op.id, size)).collect();
         let rows: Vec<(String, u64)> = {
@@ -220,5 +225,68 @@ impl super::Journal {
         let saved: BTreeMap<_, _> = rows.into_iter().filter(|(_, size)| *size > 0).collect();
         assert_eq!(pending, saved, "{outcomes:?}");
         Ok((saved.values().sum(), outcomes))
+    }
+}
+
+/// Makes SQLite fail to sync a directory on this thread. It has deleted the rollback journal by
+/// then, so the transaction is final although the commit returns an error.
+pub(in crate::profile) mod directory_sync {
+    use rusqlite::ffi;
+    use std::cell::Cell;
+    use std::ffi::{c_char, c_int};
+    use std::os::fd::IntoRawFd;
+    use std::sync::{Once, OnceLock};
+
+    type Open = unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int;
+
+    static ORIGINAL: OnceLock<Open> = OnceLock::new();
+    static INSTALLED: Once = Once::new();
+    thread_local!(static BROKEN: Cell<bool> = const { Cell::new(false) });
+
+    unsafe extern "C" fn open(path: *const c_char, fd: *mut c_int) -> c_int {
+        if !BROKEN.get() {
+            // SAFETY: SQLite passes the arguments that its own function expects.
+            return unsafe { ORIGINAL.get().expect("the original call")(path, fd) };
+        }
+        let Ok((pipe, _)) = std::io::pipe() else {
+            return ffi::SQLITE_NOMEM;
+        };
+        // SAFETY: SQLite passes a valid pointer and closes the descriptor. A pipe cannot sync.
+        unsafe { *fd = pipe.into_raw_fd() };
+        ffi::SQLITE_OK
+    }
+
+    pub(in crate::profile) fn fail<T>(work: impl FnOnce() -> T) -> T {
+        set_broken(true);
+        let result = work();
+        set_broken(false);
+        result
+    }
+
+    pub(in crate::profile) fn set_broken(broken: bool) {
+        let name = c"openDirectory".as_ptr();
+        INSTALLED.call_once(|| {
+            // SAFETY: The default VFS lives as long as the process, and `Open` is the signature
+            // that SQLite documents for this call. Other threads can use the new call at once,
+            // so the original is stored first.
+            unsafe {
+                let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+                let get = (*vfs).xGetSystemCall.expect("system calls");
+                let original = get(vfs, name).expect("openDirectory");
+                let original = std::mem::transmute::<unsafe extern "C" fn(), Open>(original);
+                ORIGINAL.set(original).expect("one installation");
+                let set = (*vfs).xSetSystemCall.expect("system calls");
+                let new = std::mem::transmute::<Open, unsafe extern "C" fn()>(open);
+                assert_eq!(set(vfs, name, Some(new)), ffi::SQLITE_OK);
+            }
+        });
+        BROKEN.set(broken);
+    }
+
+    /// The error of a commit that was final.
+    pub(in crate::profile) fn failed(error: &std::io::Error) -> bool {
+        let error = error.get_ref().and_then(|error| error.downcast_ref());
+        matches!(error, Some(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == ffi::SQLITE_IOERR_DIR_FSYNC)
     }
 }

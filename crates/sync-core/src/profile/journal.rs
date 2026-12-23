@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
 const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
@@ -85,6 +85,7 @@ impl Drop for Ownership {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Downloads {
     settled: BTreeSet<u64>,
     cancelled: BTreeMap<u64, Version>,
@@ -774,10 +775,7 @@ impl Journal {
     }
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
-        let key = op.pair_key()?;
-        self.write(op, Mutation::Insert, None, None, |_| Ok(()))?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        self.write_and_record(op, Mutation::Insert, None, None, |_| Ok(()))
     }
 
     pub(super) fn save(
@@ -798,7 +796,8 @@ impl Journal {
         op: &Operation,
         baseline: Baseline,
     ) -> io::Result<()> {
-        self.finish_with(op, Mutation::Readback(previous), Some(baseline), |_| Ok(()))
+        let mutation = Mutation::Readback(previous);
+        self.write_and_record(op, mutation, Some(baseline), None, |_| Ok(()))
     }
 
     pub(super) fn finish(
@@ -807,16 +806,12 @@ impl Journal {
         baseline: Option<Baseline>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.finish_with(
-            op,
-            if matches!(op.outcome, Outcome::Removed(_)) {
-                Mutation::Insert
-            } else {
-                Mutation::Update
-            },
-            baseline,
-            observe,
-        )
+        let mutation = if matches!(op.outcome, Outcome::Removed(_)) {
+            Mutation::Insert
+        } else {
+            Mutation::Update
+        };
+        self.write_and_record(op, mutation, baseline, None, observe)
     }
 
     /// Finish an operation and remember what its file looks like, so that no plan reads it.
@@ -827,23 +822,30 @@ impl Journal {
         digest: Option<Digest>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let key = op.pair_key()?;
-        self.write(op, Mutation::Update, Some(baseline), digest, observe)?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        self.write_and_record(op, Mutation::Update, Some(baseline), digest, observe)
     }
 
-    fn finish_with(
+    /// SQLite can save a request and still return an error, for example when only the sync of the
+    /// directory failed. So read the request back after an error. When that fails too, count the
+    /// space that the request may reserve.
+    fn write_and_record(
         &mut self,
         op: &Operation,
         mutation: Mutation<'_>,
         baseline: Option<Baseline>,
+        digest: Option<Digest>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         let key = op.pair_key()?;
-        self.write(op, mutation, baseline, None, observe)?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        let written = self.write(op, mutation, baseline, digest, observe);
+        let saved = written.is_ok()
+            || self
+                .get(&op.id)
+                .map_or(op.reserved() > 0, |saved| saved.as_ref() == Some(op));
+        if saved {
+            self.downloads.entry(key).or_default().record(op);
+        }
+        written
     }
 
     pub(super) fn check_stage_claims(&self, op: &Operation) -> io::Result<()> {

@@ -1116,3 +1116,63 @@ fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
     assert_eq!(audit.0.len(), 13, "{:?}", audit.0);
     Ok(())
 }
+
+/// SQLite can save a request and still return an error. Memory must then know the request too,
+/// or its space is not counted and the same file gets a second request.
+#[test]
+fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
+    use super::super::stage::REQUEST;
+    use crate::profile::journal::tests::directory_sync::{fail, failed, set_broken};
+    let mut audit = Audit::default();
+
+    let mut pair = Pair::new(&FILES)?;
+    let (source, revision) = (pair.source()?, pair.profile.current()?.0);
+    let profile = &mut pair.profile;
+    let mut prepare = || profile.prepare_local(&source, revision, "films", 2, REQUEST, |_| Ok(()));
+    assert!(failed(&fail(&mut prepare).unwrap_err()));
+    assert_eq!(prepare()?.outcome, Outcome::Intent);
+    assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    let cancelled = fail(|| {
+        pair.profile
+            .cancel(7, REQUEST, || Ok(source.clone()), |_| Ok(()))
+    });
+    assert!(failed(&cancelled.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, 0);
+
+    let mut pair = Pair::new(&FILES)?;
+    let requested = fail(|| pair.request(2));
+    assert!(failed(&requested.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    let next = pair.survey()?;
+    let [Next::Resume(request)] = &next[..1] else {
+        panic!("{next:?}");
+    };
+    let fetched = pair.fetch(request, FILES[0].2)?;
+    let now = SystemTime::now();
+    pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    let profile = &mut pair.profile;
+    profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
+    let committed = profile.advance(7, request, Goal::Commit, now, read, |step| {
+        if step == Boundary::Installed {
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(())
+    });
+    assert!(committed.is_err());
+    let recovered = fail(|| profile.advance(7, request, Goal::Commit, now, read, |_| Ok(())));
+    assert!(failed(&recovered.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, 0);
+
+    std::fs::remove_file(pair.local.join(FILES[0].1))?;
+    let survey = pair.profile.survey(7, "films", &source, read, |step| {
+        set_broken(step == Boundary::ConfirmingRemoval || step == Boundary::Recording);
+        Ok(())
+    });
+    set_broken(false);
+    assert!(failed(&survey.expect_err("a failed removal")));
+    audit.restart(pair)?;
+    assert!(audit.0.contains("removed"), "{:?}", audit.0);
+    Ok(())
+}
