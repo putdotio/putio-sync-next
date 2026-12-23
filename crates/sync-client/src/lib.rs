@@ -178,6 +178,8 @@ pub enum Action {
     Checking,
     /// put.io lists no checksum yet, so Sync cannot check a download.
     Unlisted,
+    /// The folder of the file cannot have its put.io name on this computer.
+    FolderName,
     Download,
     Upload,
     Conflict,
