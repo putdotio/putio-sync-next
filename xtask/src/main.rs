@@ -149,7 +149,7 @@ fn main() -> ExitCode {
         Some(command @ ("doctor" | "verify"))
             if args[1..]
                 .iter()
-                .all(|arg| matches!(arg.as_str(), "--json" | "--offline")) =>
+                .all(|arg| matches!(arg.as_str(), "--json" | "--offline" | "--without-lab")) =>
         {
             command == "verify"
         }
@@ -157,7 +157,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "usage",
-                "cargo xtask <doctor|verify|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
+                "cargo xtask <doctor|verify [--without-lab]|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|test|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
             );
             return ExitCode::from(2);
         }
@@ -245,11 +245,11 @@ fn main() -> ExitCode {
             ]),
             "Fix Cargo, compiler and Clippy diagnostics.",
         );
-        passed &= check(
-            "tests",
-            run(&["test", "--frozen", "--workspace"]),
-            "Fix workspace test failures.",
-        );
+        let mut tests = vec!["test", "--frozen", "--workspace"];
+        if args.iter().any(|arg| arg == "--without-lab") {
+            tests.extend(["--exclude", "sync-lab"]);
+        }
+        passed &= check("tests", run(&tests), "Fix workspace test failures.");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             passed &= check(

@@ -27,7 +27,9 @@ Diagnostics go to stderr. Exit codes: `0` passed, `1` failed, `2` invalid argume
 They report `blocked` and exit `3` when a prerequisite or bundle blocks execution.
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
-The [Linux job](.github/workflows/verify.yml) runs both commands with an empty home and only loopback networking.
+[CI](.github/workflows/verify.yml) runs both commands with an [empty home and only loopback networking](testing/environments/ci.sh).
+It splits the lab tests from `verify` with `--without-lab` and runs them in parts with `cargo xtask lab test --shard 1/4`.
+A push to `main` builds the Linux job from nothing. Other jobs, and pull requests, start from saved dependency builds.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline
@@ -127,7 +129,7 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Add part of a name to try one bug.
+Add part of a name to try one bug. Use `--shard 1/5` to run one of five parts, as CI does.
 Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 
