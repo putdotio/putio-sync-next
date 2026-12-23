@@ -52,7 +52,7 @@ impl Case {
         library.file(films, "Film.mkv", 5_000);
         library.file(0, "sync-live-notes.txt", 50);
         let cloud = Cloud::start(library)?;
-        let mut live = Live::new(env!("CARGO_BIN_EXE_lab-daemon").into());
+        let mut live = Live::new(env!("CARGO_BIN_EXE_lab-daemon").into(), "c0ffee".into());
         live.stand_in = Some((cloud.address(), cloud.certificate().to_vec()));
         (live.killed, live.stopped, live.kib) = (4 << 20, 4 << 20, 384);
         live.limit = Duration::from_secs(120);
@@ -154,6 +154,7 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     assert_eq!(case.run(|_| ())?, End::Passed);
     assert_eq!(case.changes(), [1, 3, 3, 1]);
     assert!(case.untouched());
+    assert!(case.said("Revision c0ffee"));
     assert_eq!(fs::read_dir(case.base.path())?.count(), 0);
     let requests = case.requests();
     let media = requests.iter().filter(|r| r.contains("s1.put.io"));
@@ -254,7 +255,7 @@ fn a_change_on_put_io_fails() -> io::Result<()> {
         }
     })?;
     assert_eq!(end, End::Failed);
-    assert!(case.said("Sync changed something"));
+    assert!(case.said("Something changed"));
     assert!(case.untouched());
     Ok(())
 }

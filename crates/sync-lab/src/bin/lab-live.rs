@@ -52,14 +52,13 @@ mod command {
         }
         let token = token(io::stdin().lock())?;
         let program = env::current_exe().map_err(|error| error.kind().to_string())?;
-        let live = Live::new(program.with_file_name("lab-daemon"));
+        let live = Live::new(program.with_file_name("lab-daemon"), options.revision);
         let say: &mut Say = &mut |_, text| {
             let _ = writeln!(io::stdout(), "{text}");
         };
         if let Some(home) = options.clean {
             return Ok(live.clean(&env::temp_dir().join(home), &token, say));
         }
-        println!("Revision: {}", options.revision);
         println!(
             "The daemon uses real put.io addresses and the shipped rules for redirects and tokens."
         );

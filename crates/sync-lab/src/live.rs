@@ -6,7 +6,7 @@ mod remote;
 use crate::library::Content;
 use crate::{Daemon, during, host, launch, pair};
 use putio_sdk::{File, FileId};
-use remote::{Remote, Trouble};
+use remote::{LONG_LOOKS, LOOKS, Remote, Trouble};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -59,6 +59,7 @@ pub enum Step {
     Delete,
     Deleted,
     Problem,
+    Summary,
     End,
 }
 
@@ -67,6 +68,8 @@ pub type Say<'a> = dyn FnMut(Step, &str) + 'a;
 
 /// Which put.io to use, and how much to transfer.
 pub struct Live {
+    /// The commit of the daemon, for the summary.
+    pub revision: String,
     /// The `lab-daemon` executable.
     pub program: PathBuf,
     /// Address and certificate of a stand-in. `None` is put.io itself.
@@ -150,8 +153,9 @@ fn mib(bytes: u64) -> String {
 impl Live {
     /// 16 MiB at 512 KiB/s, so a kill after 6 MiB leaves 12 seconds to tell a resumed download
     /// from one that starts over.
-    pub fn new(program: PathBuf) -> Self {
+    pub fn new(program: PathBuf, revision: String) -> Self {
         Self {
+            revision,
             program,
             stand_in: None,
             killed: 16 << 20,
@@ -219,9 +223,10 @@ impl Live {
             say,
             until: start + self.limit,
             samples: Vec::new(),
+            summary: Vec::new(),
         };
         let journey = run.journey();
-        let record = run.record;
+        let (record, summary) = (run.record, run.summary);
         if let Err(error) = &journey {
             say(Step::Problem, &format!("Failed: {error}"));
         }
@@ -231,6 +236,11 @@ impl Live {
             say(Step::Problem, &format!("Cleanup failed: {error}"));
         }
         let time = start.elapsed().as_secs();
+        say(Step::Summary, "Summary:");
+        say(Step::Summary, &format!("  Revision {}", self.revision));
+        for line in &summary {
+            say(Step::Summary, &format!("  {line}"));
+        }
         if journey.is_ok() && cleanup.is_ok() {
             say(Step::End, &format!("Passed in {time} s."));
             return End::Passed;
@@ -307,7 +317,7 @@ fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> 
         }
     }
     let gone = remote
-        .look(|remote| {
+        .look(LOOKS, |remote| {
             let left = remote.named(FileId::ROOT, name)?;
             Ok((!left.iter().any(|file| file.id.get() == id)).then_some(left))
         })
@@ -335,6 +345,7 @@ struct Run<'a, 'b> {
     say: &'a mut Say<'b>,
     until: Instant,
     samples: Vec<Sample>,
+    summary: Vec<String>,
 }
 
 impl Run<'_, '_> {
@@ -465,7 +476,7 @@ impl Run<'_, '_> {
             Err(Trouble::Unclear(why)) => {
                 let text = format!("No clear answer: {why} Looking, without sending it again.");
                 (self.say)(Step::Problem, &text);
-                self.remote.look(|remote| {
+                self.remote.look(LOOKS, |remote| {
                     let mut found = remote.named(FileId::ROOT, &name)?;
                     Ok(found.pop().filter(|_| found.is_empty()))
                 })?
@@ -498,7 +509,7 @@ impl Run<'_, '_> {
                 (self.say)(Step::Problem, &text);
                 let found = self
                     .remote
-                    .look(|remote| Ok(remote.named(folder, &name)?.pop()))?;
+                    .look(LOOKS, |remote| Ok(remote.named(folder, &name)?.pop()))?;
                 if found.is_none() {
                     return Err(fault(format!(
                         "It is unclear if put.io saved {name}. Look for it in the root folder later."
@@ -521,7 +532,7 @@ impl Run<'_, '_> {
             .iter()
             .map(|sample| (sample.name.clone(), sample.content.version()))
             .collect();
-        let listed = self.remote.look(|remote| {
+        let listed = self.remote.look(LONG_LOOKS, |remote| {
             let files = remote.list(folder)?;
             let known = files.iter().all(|file| file.crc32.is_some());
             Ok((known && files.len() == expected.len()).then_some(files))
@@ -553,8 +564,20 @@ impl Run<'_, '_> {
             let files = files.iter().map(|file| (file.id.get(), file.clone()));
             files.collect::<BTreeMap<_, _>>()
         };
-        if sorted(before) != sorted(&after) {
-            return Err(fault("Sync changed something in the put.io folder."));
+        let (before, after) = (sorted(before), sorted(&after));
+        if before != after {
+            let untimed = |files: BTreeMap<u64, File>| {
+                let files = files.into_values().map(|file| File {
+                    updated_at: None,
+                    ..file
+                });
+                files.collect::<Vec<_>>()
+            };
+            return Err(fault(if untimed(before) == untimed(after) {
+                "Only a modification time changed in the put.io folder."
+            } else {
+                "Something changed in the put.io folder."
+            }));
         }
         let text = "The put.io folder is unchanged: IDs, names, sizes, checksums and times.";
         (self.say)(Step::Checked, text);
@@ -635,7 +658,9 @@ impl Run<'_, '_> {
         while !self.arrived(sample)? {
             if let Some(part) = self.part()? {
                 if part.inode != saved.inode || part.size < saved.size {
-                    return Err(fault("The daemon started over and did not resume."));
+                    return Err(fault(
+                        "The daemon threw away the saved bytes and started over.",
+                    ));
                 }
                 if part.size > saved.size && grew.is_none() {
                     grew = Some(since.elapsed());
@@ -652,12 +677,14 @@ impl Run<'_, '_> {
         }
         let grew = grew.ok_or_else(|| fault("The file arrived without a visible resume."))?;
         let text = format!(
-            "Resumed from {} after {:.1} s. Fetching those bytes again takes at least {:.1} s.",
+            "Resumed at {} of {} after {:.2} s. Fetching the saved bytes again takes at least {:.1} s.",
             mib(saved.size),
+            mib(self.samples[sample].content.size()),
             grew.as_secs_f64(),
             again.as_secs_f64()
         );
         (self.say)(Step::Resumed, &text);
+        self.summary.push(text);
         Ok(())
     }
 
@@ -673,6 +700,7 @@ impl Run<'_, '_> {
         let count = self.samples.len();
         let text = format!("All {count} files are on this computer after {time:.1} s.");
         (self.say)(Step::Arrived, &text);
+        self.summary.push(text);
         let mut found = BTreeMap::new();
         for entry in fs::read_dir(self.home.join("local"))? {
             let entry = entry?;

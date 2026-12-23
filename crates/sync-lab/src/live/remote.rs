@@ -11,7 +11,9 @@ use tokio::runtime::Runtime;
 
 /// Pages of 1,000 items.
 const PAGES: usize = 100;
-const LOOKS: u32 = 5;
+pub(super) const LOOKS: u32 = 5;
+/// put.io can take a while to list the checksum of a new file.
+pub(super) const LONG_LOOKS: u32 = 40;
 const PAUSE: Duration = Duration::from_secs(3);
 
 /// Why a change may not have happened.
@@ -113,12 +115,13 @@ impl Remote {
         self.once(call)?.ok_or_else(|| fault("Out of time."))
     }
 
-    /// Look a few times for something that can appear late.
+    /// Look up to `looks` times for something that can appear late.
     pub fn look<T>(
         &mut self,
+        looks: u32,
         mut find: impl FnMut(&mut Self) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
-        for _ in 1..LOOKS {
+        for _ in 1..looks {
             if let Some(found) = find(self)? {
                 return Ok(Some(found));
             }
