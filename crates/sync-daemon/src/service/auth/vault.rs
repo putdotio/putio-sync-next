@@ -112,18 +112,31 @@ impl Vault for OsVault {
     }
 }
 
+type Open<V> = dyn Fn(&Path) -> Result<V, Failure>;
+
 /// The entry of one profile. It opens at first use, so that a missing service cannot stop the daemon.
 /// A sign-out holds across a restart, even when the credential could not be removed.
-pub(super) struct ProfileVault {
+pub(super) struct ProfileVault<V = OsVault> {
     profile: PathBuf,
-    entry: OnceCell<OsVault>,
+    entry: OnceCell<V>,
+    open: Box<Open<V>>,
 }
 
 impl ProfileVault {
     pub(super) fn new(profile: &Path) -> Self {
+        Self::with(profile, OsVault::open)
+    }
+}
+
+impl<V: Vault> ProfileVault<V> {
+    pub(super) fn with(
+        profile: &Path,
+        open: impl Fn(&Path) -> Result<V, Failure> + 'static,
+    ) -> Self {
         Self {
             profile: profile.to_owned(),
             entry: OnceCell::new(),
+            open: Box::new(open),
         }
     }
 
@@ -139,16 +152,16 @@ impl ProfileVault {
         Ok(())
     }
 
-    fn entry(&self) -> Result<&OsVault, Failure> {
+    fn entry(&self) -> Result<&V, Failure> {
         if let Some(entry) = self.entry.get() {
             return Ok(entry);
         }
-        let entry = OsVault::open(&self.profile)?;
+        let entry = (self.open)(&self.profile)?;
         Ok(self.entry.get_or_init(|| entry))
     }
 }
 
-impl Vault for ProfileVault {
+impl<V: Vault> Vault for ProfileVault<V> {
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
         mark::clear(&self.profile)?;
         self.entry()?.load()
@@ -162,7 +175,16 @@ impl Vault for ProfileVault {
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
-        self.entry()?.save(session, token)?;
+        // The next start must never remove the new credential, even after a crash in here.
+        let leftover = self.signed_out() == Some(false);
+        if leftover {
+            mark::set(&self.profile, true)?;
+        }
+        let saved = self.entry().and_then(|entry| entry.save(session, token));
+        if saved.is_err() && leftover {
+            let _ = mark::set(&self.profile, false);
+        }
+        saved?;
         mark::clear(&self.profile)
     }
 

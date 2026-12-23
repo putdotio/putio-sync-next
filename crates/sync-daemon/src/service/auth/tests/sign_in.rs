@@ -1,6 +1,7 @@
 use super::*;
 use crate::service::auth::Owner;
 use crate::service::auth::state::{LONGEST, State};
+use crate::service::auth::vault::ProfileVault;
 use sync_client::Command;
 use sync_core::profile::Profile;
 
@@ -335,6 +336,157 @@ fn no_state_and_command_leave_the_user_without_a_way_to_sign_in() {
                     api.done();
                 }
             }
+        }
+    });
+}
+
+/// The credential store of one profile.
+fn store<V: Vault + Clone + 'static>(dir: &tempfile::TempDir, vault: &V) -> ProfileVault<V> {
+    let vault = vault.clone();
+    ProfileVault::with(dir.path(), move |_| Ok(vault.clone()))
+}
+
+/// A sign-out of the first account that leaves its credential in the store.
+fn left_over(api: &Server) -> (tempfile::TempDir, Memory) {
+    let (dir, vault) = (tempfile::tempdir().unwrap(), saved());
+    vault.locked.set(true);
+    let mut auth = Auth::of_profile(api.transport.clone(), store(&dir, &vault));
+    assert!(auth.logout().is_err());
+    vault.locked.set(false);
+    assert_eq!(store(&dir, &vault).signed_out(), Some(false));
+    (dir, vault)
+}
+
+/// The first automatic step after a restart.
+async fn restarted(api: &Server, dir: &tempfile::TempDir, vault: &Memory) -> Owner {
+    let (_profile, profile) = profile();
+    let mut owner = Owner::new(Auth::of_profile(api.transport.clone(), store(dir, vault)));
+    if owner.begin_sign_in(&profile, Instant::now()) {
+        owner.sign_in().await.unwrap();
+    }
+    owner
+}
+
+#[test]
+fn a_login_after_a_failed_sign_out_survives_a_restart() {
+    run(async {
+        let api = Server::new([
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, OTHER),
+            ok(VALIDATE, OTHER),
+        ]);
+        let (dir, vault) = left_over(&api);
+        let mut auth = Auth::of_profile(api.transport.clone(), store(&dir, &vault));
+        let now = Instant::now();
+        let link = auth.begin(now).await.unwrap();
+        auth.poll(&link.ticket, now + POLL).await.unwrap();
+        assert_eq!(auth.account(), Some(8));
+        let owner = restarted(&api, &dir, &vault).await;
+        assert_eq!(owner.account(), Some(8));
+        api.done();
+    });
+}
+
+#[test]
+fn a_start_records_that_it_removed_the_leftover_credential() {
+    run(async {
+        let api = Server::new([]);
+        let (dir, vault) = left_over(&api);
+        restarted(&api, &dir, &vault).await;
+        assert_eq!(*vault.saved.borrow(), None);
+        assert_eq!(store(&dir, &vault).signed_out(), Some(true));
+        assert_eq!(at(&restarted(&api, &dir, &vault).await), Out);
+        api.done();
+    });
+}
+
+/// Shows what a restart would find at each step of a save.
+#[derive(Clone)]
+struct Steps {
+    vault: Memory,
+    dir: Rc<tempfile::TempDir>,
+    found: Rc<RefCell<Vec<Option<bool>>>>,
+    /// The mark can no longer be removed.
+    sticks: bool,
+}
+
+impl Vault for Steps {
+    fn load(&self) -> Result<(Session, AccessToken), Failure> {
+        self.vault.load()
+    }
+    fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
+        self.vault.load_quietly()
+    }
+    fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
+        let look = || {
+            let found = store(&self.dir, &self.vault).signed_out();
+            self.found.borrow_mut().push(found);
+        };
+        look();
+        self.vault.save(session, token)?;
+        look();
+        if self.sticks {
+            writable(&self.dir, false);
+        }
+        Ok(())
+    }
+    fn remove(&self) -> Result<(), Failure> {
+        self.vault.remove()
+    }
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        self.vault.remove_quietly()
+    }
+}
+
+fn writable(dir: &tempfile::TempDir, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o700 } else { 0o500 };
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn no_step_of_a_new_sign_in_lets_the_next_start_remove_it() {
+    run(async {
+        for (sticks, locked) in [(false, false), (true, false), (false, true)] {
+            let replies = if sticks { 1 } else { usize::from(!locked) };
+            let api = Server::new((0..replies).map(|_| ok(VALIDATE, OTHER)));
+            let (dir, vault) = left_over(&api);
+            vault.locked.set(locked);
+            let steps = Steps {
+                vault: vault.clone(),
+                dir: Rc::new(dir),
+                found: Rc::default(),
+                sticks,
+            };
+            let session = Session {
+                user_id: 8,
+                token_id: 52,
+            };
+            let token = AccessToken::new(TOKEN.into()).unwrap();
+            let result = store(&steps.dir, &steps).save(&session, &token);
+            writable(&steps.dir, true);
+            assert_eq!(result.is_err(), sticks || locked);
+            vault.locked.set(false);
+            assert!(
+                steps
+                    .found
+                    .borrow()
+                    .iter()
+                    .all(|found| *found == Some(true))
+            );
+            let mut owner = restarted(&api, &steps.dir, &vault).await;
+            if locked {
+                assert_eq!(*vault.saved.borrow(), None);
+                continue;
+            }
+            if sticks {
+                assert_eq!(at(&owner), Out);
+                let auth = owner.auth.as_mut().unwrap();
+                auth.restore(Instant::now()).await.unwrap();
+            }
+            assert_eq!(owner.account(), Some(8));
+            api.done();
         }
     });
 }

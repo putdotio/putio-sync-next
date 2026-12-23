@@ -147,15 +147,19 @@ impl Auth {
 
     pub(super) fn desktop(root: &Path, network: impl Into<Network>) -> io::Result<Self> {
         let vault = ProfileVault::new(root);
+        Ok(Self::of_profile(Https::new(network)?, vault))
+    }
+
+    fn of_profile(transport: Https, vault: ProfileVault<impl Vault + 'static>) -> Self {
         let state = match vault.signed_out() {
             Some(true) => State::Out(None),
             Some(false) => State::Removing,
             None => State::Trying(0),
         };
-        Ok(Self {
+        Self {
             state,
-            ..Self::new(Https::new(network)?, Some(Box::new(vault)))
-        })
+            ..Self::new(transport, Some(Box::new(vault)))
+        }
     }
 
     fn piped(transport: Https, token: AccessToken) -> Self {
