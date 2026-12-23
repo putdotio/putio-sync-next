@@ -15,6 +15,7 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
+const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
@@ -50,7 +51,7 @@ const REVIEW: &str = "a preview shows what will happen";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 25] = [
+const BUGS: [Bug; 26] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -250,6 +251,14 @@ const BUGS: [Bug; 25] = [
         from: "pair.requested(&next, &key);",
         to: "",
         catch: Catch::Test("progress", "a_file_counts_once_after_its_folder_was_read_only"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an interrupted update is never undone",
+        file: REMOVALS,
+        from: "fn undo(&mut self, mut op: Operation) -> io::Result<()> {",
+        to: "fn undo(&mut self, mut op: Operation) -> io::Result<()> {\n        if true { return Ok(()); }",
+        catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
 ];
 
