@@ -55,7 +55,7 @@ impl super::Auth {
         ready(self)?;
         let mut bytes = Vec::new();
         self.transport
-            .media(limits.clone())?
+            .media(limits.clone())
             .stream(&identity, target.id, 0, target.length, &mut bytes)
             .await?;
         if before

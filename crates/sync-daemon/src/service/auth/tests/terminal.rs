@@ -77,7 +77,7 @@ fn isolated_owner() -> io::Result<()> {
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
-    crate::service::serve(profile, state, owner, runtime)
+    crate::service::serve(profile, state, owner, runtime, None)
 }
 
 fn isolated(path: &Path, profile: &Path) -> Command {

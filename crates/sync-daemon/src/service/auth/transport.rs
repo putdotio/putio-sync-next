@@ -1,3 +1,4 @@
+use crate::service::downloads::Schedule;
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use std::collections::VecDeque;
@@ -26,6 +27,8 @@ pub struct Network {
     pub client: ClientBuilder,
     /// Period over which put.io counts folder listings.
     pub window: Duration,
+    /// When to download. `None` keeps folder pairs plan-only.
+    pub downloads: Option<Schedule>,
 }
 
 impl From<ClientBuilder> for Network {
@@ -33,6 +36,7 @@ impl From<ClientBuilder> for Network {
         Self {
             client,
             window: Duration::from_secs(60),
+            downloads: None,
         }
     }
 }
@@ -80,15 +84,8 @@ impl Https {
     pub(super) fn media(
         &self,
         deadlines: Deadlines,
-    ) -> io::Result<super::media::Media<impl Fn() -> SystemTime>> {
-        if !self.isolated {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(super::media::Media::new(
-            self.client.clone(),
-            deadlines,
-            || self.now(),
-        ))
+    ) -> super::media::Media<impl Fn() -> SystemTime> {
+        super::media::Media::new(self.client.clone(), deadlines, || self.now())
     }
 
     pub(super) fn uploads_allowed(&self) -> bool {
@@ -96,7 +93,7 @@ impl Https {
     }
 
     pub(super) fn new(network: impl Into<Network>) -> io::Result<Self> {
-        let Network { client, window } = network.into();
+        let Network { client, window, .. } = network.into();
         client
             .no_proxy()
             .https_only(true)

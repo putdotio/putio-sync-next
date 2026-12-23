@@ -313,6 +313,30 @@ impl Owner {
         }
     }
 
+    /// List one put.io folder in full, and get a credential for its downloads.
+    pub(in crate::service) async fn listing(
+        &mut self,
+        remote: u64,
+    ) -> io::Result<(Catalog, super::Route)> {
+        let account = self.account().ok_or_else(signed_out)?;
+        let scope = Scope::Review {
+            existing: Vec::new(),
+        };
+        let catalog = self.scan(account, &[FileId::new(remote)], scope).await?;
+        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
+        let route = match auth.client.account().await {
+            Ok(account) => super::Route {
+                transport: auth.transport.clone(),
+                account: account.into(),
+            },
+            Err(error) => return Err(auth.failure(error)),
+        };
+        if self.listing.catalog().is_none() {
+            self.listing = Listing::Verified(catalog.clone());
+        }
+        Ok((catalog, route))
+    }
+
     async fn finish_login(&mut self, profile: &mut Profile) -> io::Result<()> {
         match self.resume(profile).await {
             Err(error) if self.account().is_none() => Err(error),

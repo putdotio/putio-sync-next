@@ -15,6 +15,8 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
+const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
+const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
 /// The check that must fail, and no other.
@@ -42,11 +44,13 @@ const PLACE: &str = "nothing is written outside the folder or to another drive";
 const REMOTE: &str = "download-only never changes put.io";
 const DELETION: &str = "a failed listing never counts as a deletion";
 const STOP: &str = "Stop holds across a restart";
+const STOPS: &str = "Stop ends every transfer";
+const WAIT: &str = "downloads continue by themselves after a problem";
 const REVIEW: &str = "a preview shows what will happen";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 21] = [
+const BUGS: [Bug; 24] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -214,6 +218,30 @@ const BUGS: [Bug; 21] = [
         from: "filter(|scope| !scopes.contains(*scope))",
         to: "filter(|scope| !scopes.contains(*scope) || true)",
         catch: Catch::Test("reads", READS),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a lost network uses up the attempts of a file",
+        file: MEDIA,
+        from: "if authorized && error.is_connect()",
+        to: "if false",
+        catch: Catch::Test("downloads", "a_lost_network_uses_no_attempts"),
+    },
+    Bug {
+        breaks: STOPS,
+        name: "Stop leaves a download running",
+        file: DOWNLOADS,
+        from: "self.cancel(|_| true);",
+        to: "",
+        catch: Catch::Test("downloads", "stop_ends_the_running_download_and_start_resumes_it"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "downloads never continue after a drive returns",
+        file: DOWNLOADS,
+        from: "self.survey = self.surveys.until;",
+        to: "",
+        catch: Catch::Test("downloads", "a_missing_drive_waits_and_is_never_recreated"),
     },
 ];
 

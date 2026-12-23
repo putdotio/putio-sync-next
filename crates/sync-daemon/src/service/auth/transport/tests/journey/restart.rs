@@ -62,7 +62,7 @@ pub(in crate::service::auth) fn interrupt(
                     .is_err()
             );
             assert!(profile.operation(7, REQUEST).is_err());
-            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            owner.install(&mut profile, Ok((*listing(2, b"old")?.catalog).clone()))?;
             let command = if mock.is_some() {
                 owner.prepare_with(
                     &mut profile,
@@ -290,7 +290,7 @@ fn owner_refuses_creation_after_listing_failure_or_without_isolation() -> io::Re
             let mut transport = server.transport();
             transport.isolated = isolated;
             let mut owner = crate::service::auth::Owner::new(authenticated(transport));
-            owner.install(&mut profile, Ok(listing(2, b"old")?.catalog))?;
+            owner.install(&mut profile, Ok((*listing(2, b"old")?.catalog).clone()))?;
             if paused {
                 assert!(
                     owner

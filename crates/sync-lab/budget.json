@@ -98,7 +98,7 @@
       "renames": 0,
       "requests": 0,
       "truncations": 0,
-      "wakeups": 0
+      "wakeups": 1
     }
   },
   "near the item limit": {
@@ -167,7 +167,7 @@
       "renames": 0,
       "requests": 0,
       "truncations": 0,
-      "wakeups": 0
+      "wakeups": 1
     }
   }
 }

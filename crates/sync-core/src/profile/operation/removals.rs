@@ -22,11 +22,13 @@ use std::time::SystemTime;
 #[derive(Debug, Default)]
 pub struct Survey {
     pub next: VecDeque<Next>,
+    /// Some existing files have not been read yet. A later survey can find more.
+    pub checking: bool,
     /// The last removal by the user that this survey recorded.
     pub removed: Option<Operation>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Next {
     Resume(String),
     Download(u64),
@@ -101,7 +103,7 @@ impl Profile {
         op.local = super::generation(&poll.local, &op.mapping.local, &op.change)?;
         self.journal.finish(&op, Some(poll.baseline), |phase| {
             observe(phase)?;
-            if read()?.catalog != *catalog {
+            if *read()?.catalog != *catalog {
                 return Err(stale());
             }
             let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
@@ -273,7 +275,10 @@ impl Profile {
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
         self.drop_unfit(&key, &scan, catalog, &mut observe)?;
-        let mut survey = Survey::default();
+        let mut survey = Survey {
+            checking: scan.items.iter().any(|i| i.action == Action::Checking),
+            ..Survey::default()
+        };
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;

@@ -330,7 +330,7 @@ fn original_readback_requires_durable_bytes_before_private_retirement() -> io::R
     let source = upload_listing(&case, true)?;
     profile.confirm_original(
         SECOND,
-        &Source::new(source.catalog.clone(), Default::default())?,
+        &Source::new((*source.catalog).clone(), Default::default())?,
     )?;
     assert_eq!(profile.runtime()?, before);
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
@@ -482,7 +482,7 @@ fn wrong_scope_and_missing_or_inconsistent_bytes_keep_the_original_claim() -> io
     let nested = Source::new(listing(7, 5)?, bytes())?;
     let missing = Source::new(listing(7, 1)?, Default::default())?;
     let mut inconsistent = Source::new(listing(7, 1)?, [(9, b"bad".to_vec())].into())?;
-    inconsistent.catalog.verify_bytes(9, b"new")?;
+    std::sync::Arc::make_mut(&mut inconsistent.catalog).verify_bytes(9, b"new")?;
     for source in [nested, missing, inconsistent] {
         assert_eq!(retry(&case, &source)?, RemoteDecision::Inspect);
     }

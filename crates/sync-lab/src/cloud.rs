@@ -115,6 +115,8 @@ struct State {
     spent: [usize; 2],
     refused: usize,
     shortened: bool,
+    offline: bool,
+    stuck: Option<String>,
     hiding: bool,
     page: usize,
 }
@@ -175,6 +177,8 @@ impl Cloud {
             spent: [0; 2],
             refused: 0,
             shortened: false,
+            offline: false,
+            stuck: None,
             hiding: false,
             page: 1000,
         }));
@@ -248,6 +252,21 @@ impl Cloud {
     /// Leave the last item out of every listing and its total. A harness must notice.
     pub fn hide_last_item(&self, hide: bool) {
         lock(&self.state).hiding = hide;
+    }
+
+    /// Send only the first block of files with this name.
+    pub fn hold_file(&self, name: &str) {
+        lock(&self.state).stuck = Some(name.into());
+    }
+
+    /// The number of requests being answered now.
+    pub fn open(&self) -> usize {
+        lock(&self.state).open
+    }
+
+    /// Drop every connection and refuse new ones, as when the machine has no network.
+    pub fn set_offline(&self, offline: bool) {
+        lock(&self.state).offline = offline;
     }
 
     pub fn set_link(&self, link: Link) {
@@ -324,6 +343,9 @@ impl Drop for Cloud {
 
 async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>) {
     while let Ok((stream, _)) = listener.accept().await {
+        if lock(&state).offline {
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let (tls, state) = (tls.clone(), state.clone());
         tokio::spawn(async move {
@@ -435,6 +457,9 @@ async fn answer(
     state: Arc<Mutex<State>>,
     request: Request<Incoming>,
 ) -> io::Result<Response<Channel<Bytes, io::Error>>> {
+    if lock(&state).offline {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
     let open = Open::new(&state);
     let (head, body) = request.into_parts();
     let text = |name: &str| {
@@ -551,6 +576,7 @@ async fn answer(
     }
     let (mut sender, channel) = Channel::new(1);
     let media = call.host == MEDIA;
+    let stuck = media && lock(&state).is_stuck(&call);
     tokio::spawn(async move {
         let _open = open;
         let cut = fault == Some(Fault::CutReply);
@@ -558,6 +584,9 @@ async fn answer(
         let mut at = 0;
         while at < end {
             let next = end.min(at + BLOCK as u64);
+            if at > 0 && stuck {
+                return std::future::pending().await;
+            }
             if at > 0 && media {
                 flow(&state, link).await;
             } else if at > 0 {
@@ -867,6 +896,12 @@ impl State {
         let location = format!("https://{MEDIA}/download/{id}?u=lab&oauth_token={DOWNLOAD_TOKEN}");
         reply.headers.push(("Location", location));
         reply
+    }
+
+    fn is_stuck(&self, call: &Call) -> bool {
+        let id = call.path.strip_prefix("/download/");
+        let node = id.and_then(|id| self.library.node(id.parse().ok()?));
+        node.is_some_and(|node| self.stuck.as_ref() == Some(&node.name))
     }
 
     fn media(&self, call: &Call) -> Option<Reply> {

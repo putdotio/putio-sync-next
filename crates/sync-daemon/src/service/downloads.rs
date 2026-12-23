@@ -1,0 +1,493 @@
+//! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
+//! time. Workers fetch and check bytes, and write only private staged files.
+
+use super::auth::{Owner, Route};
+use super::{Inbox, attend};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+use sync_core::folders::destination_was_missing;
+use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
+use tokio::task::{Id, JoinError, JoinSet};
+
+const LONGEST: Duration = Duration::from_secs(900);
+/// A check forgets this wait.
+const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
+const OFFLINE: Duration = Duration::from_secs(60);
+
+/// When the service downloads.
+#[derive(Clone, Copy, Debug)]
+pub struct Schedule {
+    /// The most files to download at the same time.
+    pub at_once: usize,
+    /// How often to look for changes on put.io.
+    pub every: Duration,
+}
+
+/// Wait longer after each failure in a row.
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    fn fail(&mut self, longest: Duration) {
+        let wait = Duration::from_secs(1 << self.failures.min(16)).min(longest);
+        self.failures += 1;
+        self.until = Some(Instant::now() + wait);
+    }
+
+    fn waits(&self) -> bool {
+        self.until.is_some_and(|at| at > Instant::now())
+    }
+}
+
+struct Pair {
+    remote: u64,
+    source: Option<Source>,
+    check: Instant,
+    checks: Backoff,
+    /// Compare the folders again at this time.
+    survey: Option<Instant>,
+    surveys: Backoff,
+    /// Survey again once every existing file has been read.
+    reading: bool,
+    next: VecDeque<Next>,
+    later: BTreeMap<Next, Backoff>,
+    trouble: Option<String>,
+}
+
+impl Pair {
+    fn new(remote: u64) -> Self {
+        Self {
+            remote,
+            source: None,
+            check: Instant::now(),
+            checks: Backoff::default(),
+            survey: None,
+            surveys: Backoff::default(),
+            reading: false,
+            next: VecDeque::new(),
+            later: BTreeMap::new(),
+            trouble: None,
+        }
+    }
+
+    fn trouble(&mut self, action: &str, error: &io::Error) {
+        eprintln!("Cannot {action}: {error}");
+        self.trouble = Some(format!("Cannot {action}: {error}"));
+    }
+
+    /// Try one file again later, after a new look at the folder. Its journal entry can name the
+    /// time, or tell that the user must decide.
+    fn fail(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
+        self.trouble("download a file", error);
+        let saved = match &next {
+            Next::Resume(request) => profile.operation(account, request).ok(),
+            Next::Download(_) => None,
+        };
+        let later = self.later.entry(next).or_default();
+        later.fail(LONGEST);
+        if let Some(retry) = saved.and_then(|op| op.retry) {
+            let wait = match retry.automatic_after() {
+                Some(at) => at.duration_since(SystemTime::now()).unwrap_or_default(),
+                None => WEEK,
+            };
+            later.until = Some(Instant::now() + wait);
+        }
+        self.survey = self.survey.into_iter().chain(later.until).min();
+    }
+
+    /// Nothing in this folder can continue now, for example without space or without its drive.
+    fn pause(&mut self, action: &str, error: &io::Error) {
+        self.trouble(action, error);
+        self.next.clear();
+        self.surveys.fail(LONGEST);
+        self.survey = self.surveys.until;
+    }
+}
+
+struct Worker {
+    pair: String,
+    request: String,
+    cancel: watch::Sender<bool>,
+}
+
+pub(super) struct Downloads {
+    schedule: Option<Schedule>,
+    /// The account and settings revision that `pairs` belongs to.
+    current: Option<(u64, u64)>,
+    route: Option<Route>,
+    pairs: BTreeMap<String, Pair>,
+    workers: JoinSet<Fetched>,
+    running: HashMap<Id, Worker>,
+    ended: VecDeque<Result<(Id, Fetched), JoinError>>,
+    offline: Backoff,
+    /// The pair whose file started last. Others go first.
+    last: String,
+}
+
+/// More work is ready.
+const NOW: Option<Duration> = Some(Duration::ZERO);
+
+impl Downloads {
+    pub(super) fn new(schedule: Option<Schedule>) -> Self {
+        Self {
+            schedule: schedule.filter(|schedule| schedule.at_once > 0),
+            current: None,
+            route: None,
+            pairs: BTreeMap::new(),
+            workers: JoinSet::new(),
+            running: HashMap::new(),
+            ended: VecDeque::new(),
+            offline: Backoff::default(),
+            last: String::new(),
+        }
+    }
+
+    pub(super) fn warning(&self) -> Option<String> {
+        let mut found = self.pairs.iter().filter_map(|(name, pair)| {
+            let trouble = pair.trouble.as_ref()?;
+            Some(format!("{name}: {trouble}"))
+        });
+        found.next()
+    }
+
+    /// Ready once a worker ended.
+    pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self.workers.poll_join_next_with_id(cx) {
+            Poll::Ready(Some(ended)) => {
+                self.ended.push_back(ended);
+                Poll::Ready(())
+            }
+            _ => Poll::Pending,
+        }
+    }
+
+    /// Do one short piece of work, and return how long to wait before the next one. `None` waits
+    /// for a command or a worker.
+    pub(super) fn step(
+        &mut self,
+        owner: &mut Owner,
+        profile: &mut Profile,
+        runtime: &Runtime,
+        inbox: &Inbox,
+    ) -> io::Result<Option<Duration>> {
+        let Some(schedule) = self.schedule else {
+            return Ok(None);
+        };
+        let ended = self.ended.pop_front();
+        if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
+            self.settle(profile, ended)?;
+            return Ok(NOW);
+        }
+        let Some(account) = owner.account().filter(|_| !stopped(profile)) else {
+            self.pause();
+            return Ok(None);
+        };
+        self.reload(profile, account)?;
+        let due = |pair: &Pair| pair.check <= Instant::now() && !pair.checks.waits();
+        let check = self.pairs.iter().find(|(_, pair)| due(pair));
+        if let Some(name) = check.map(|(name, _)| name.clone()) {
+            self.check(&name, schedule, owner, profile, runtime, inbox)?;
+            return Ok(NOW);
+        }
+        let reading = profile.reading();
+        for (name, pair) in &mut self.pairs {
+            if pair.reading && !reading {
+                pair.survey = Some(Instant::now());
+            }
+            if pair.survey.is_some_and(|at| at <= Instant::now()) {
+                survey(name, pair, profile, account);
+                return Ok(NOW);
+            }
+        }
+        let mut wait = None;
+        if self.running.len() < schedule.at_once {
+            let limits = profile.deadlines();
+            let now = SystemTime::now();
+            let limit = limits.api()?.max(limits.media()?);
+            wait = limit.and_then(|at| at.duration_since(now).ok());
+            if wait.is_none() && self.offline.waits() {
+                wait = self.offline.until.map(remaining);
+            }
+            if wait.is_none() && self.start(profile, account, runtime) {
+                return Ok(NOW);
+            }
+        }
+        let reads = self.pairs.values().any(|pair| pair.reading);
+        let reads = reads.then_some(Duration::from_secs(1));
+        let pairs = self.pairs.values().flat_map(|pair| {
+            let check = pair.checks.until.max(Some(pair.check));
+            [check, pair.survey]
+        });
+        let pairs = pairs.flatten().map(remaining);
+        Ok(pairs.chain(reads).chain(wait).min())
+    }
+
+    /// Stop every worker and forget the queues. The journal keeps every download.
+    fn pause(&mut self) {
+        self.cancel(|_| true);
+        self.pairs.clear();
+        self.current = None;
+        self.route = None;
+        self.offline = Backoff::default();
+    }
+
+    fn cancel(&self, matches: impl Fn(&Worker) -> bool) {
+        for worker in self.running.values().filter(|worker| matches(worker)) {
+            worker.cancel.send_replace(true);
+        }
+    }
+
+    /// Follow a changed account or changed settings.
+    fn reload(&mut self, profile: &mut Profile, account: u64) -> io::Result<()> {
+        let current = Some((account, profile.current()?.0));
+        if self.current == current {
+            return Ok(());
+        }
+        let wanted = profile.download_pairs(account)?;
+        let mut old = std::mem::take(&mut self.pairs);
+        for (name, remote) in wanted {
+            let kept = old.remove(&name).filter(|pair| pair.remote == remote);
+            let mut pair = kept.unwrap_or_else(|| Pair::new(remote));
+            pair.check = Instant::now();
+            pair.checks = Backoff::default();
+            self.pairs.insert(name, pair);
+        }
+        self.cancel(|worker| !self.pairs.contains_key(&worker.pair));
+        profile.drop_orphans(account)?;
+        self.current = current;
+        Ok(())
+    }
+
+    fn check(
+        &mut self,
+        name: &str,
+        schedule: Schedule,
+        owner: &mut Owner,
+        profile: &Profile,
+        runtime: &Runtime,
+        inbox: &Inbox,
+    ) -> io::Result<()> {
+        let Some(pair) = self.pairs.get_mut(name) else {
+            return Ok(());
+        };
+        let mut pending = owner.glance(profile)?;
+        pending
+            .warning
+            .get_or_insert_with(|| "Looking for changes on put.io.".into());
+        let listing = owner.listing(pair.remote);
+        match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
+            Ok(Ok((catalog, route))) => {
+                pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+                pair.check = Instant::now() + schedule.every;
+                pair.checks = Backoff::default();
+                pair.survey = Some(Instant::now());
+                pair.surveys = Backoff::default();
+                pair.later.clear();
+                pair.trouble = None;
+                self.route = Some(route);
+                self.offline = Backoff::default();
+            }
+            Ok(Err(error)) => {
+                pair.trouble("check put.io", &error);
+                pair.checks.fail(LONGEST);
+            }
+            Err(_) => (),
+        }
+        Ok(())
+    }
+
+    /// Start the next file, folder pairs in turn. Return whether anything changed.
+    fn start(&mut self, profile: &mut Profile, account: u64, runtime: &Runtime) -> bool {
+        let after = self.pairs.range::<str, _>((
+            std::ops::Bound::Excluded(self.last.as_str()),
+            std::ops::Bound::Unbounded,
+        ));
+        let ready = |(_, pair): &(&String, &Pair)| !pair.next.is_empty();
+        let Some(name) = after
+            .chain(&self.pairs)
+            .find(ready)
+            .map(|(name, _)| name.clone())
+        else {
+            return false;
+        };
+        self.last.clone_from(&name);
+        let Some(pair) = self.pairs.get_mut(&name) else {
+            return false;
+        };
+        let (Some(next), Some(source), Some(route)) =
+            (pair.next.pop_front(), &pair.source, &self.route)
+        else {
+            pair.next.clear();
+            return false;
+        };
+        let mut key = next.clone();
+        match begin(profile, account, &name, &mut key, source) {
+            Ok(Some(fetch)) => {
+                let (cancel, cancelled) = watch::channel(false);
+                let (route, limits) = (route.clone(), profile.deadlines());
+                let request = fetch.operation().id.clone();
+                let handle = runtime.handle().clone();
+                let worker = self.workers.spawn_blocking_on(
+                    move || {
+                        let stop = || *cancelled.borrow();
+                        fetch.run(stop, |op, offset, stage| {
+                            let size = op.version().size;
+                            if offset == size {
+                                return Ok(());
+                            }
+                            let file = op.mapping.id;
+                            let fetched =
+                                route.fetch(limits, file, (offset, size), stage, cancelled.clone());
+                            handle.block_on(fetched)
+                        })
+                    },
+                    runtime.handle(),
+                );
+                let worker_id = worker.id();
+                self.running.insert(
+                    worker_id,
+                    Worker {
+                        pair: name,
+                        request,
+                        cancel,
+                    },
+                );
+            }
+            Ok(None) => {
+                pair.later.remove(&next);
+                pair.later.remove(&key);
+            }
+            Err(error) => {
+                let full = error.kind() == io::ErrorKind::StorageFull;
+                if full || destination_was_missing(&error) {
+                    pair.pause("download", &error);
+                } else {
+                    pair.fail(profile, account, key, &error);
+                }
+            }
+        }
+        true
+    }
+
+    /// Publish a finished file, or decide when to continue.
+    fn settle(
+        &mut self,
+        profile: &mut Profile,
+        ended: Result<(Id, Fetched), JoinError>,
+    ) -> io::Result<()> {
+        let id = match &ended {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let Some(worker) = self.running.remove(&id) else {
+            return Ok(());
+        };
+        let cancelled = *worker.cancel.borrow();
+        let next = Next::Resume(worker.request.clone());
+        let now = SystemTime::now();
+        let finished = match ended {
+            Ok((_, fetched)) => profile.finish_fetch(fetched, now, |_| Ok(())),
+            Err(error) => Err(io::Error::other(error)),
+        };
+        let Some((account, _)) = self.current else {
+            return Ok(());
+        };
+        let Some(pair) = self.pairs.get_mut(&worker.pair) else {
+            return profile.drop_orphans(account);
+        };
+        let result = match (&finished, &pair.source) {
+            (Ok(_), Some(source)) => publish(profile, account, &worker.request, source),
+            _ => finished.map(drop),
+        };
+        match result {
+            Ok(()) => {
+                self.offline = Backoff::default();
+                pair.later.remove(&next);
+                if pair.later.is_empty() {
+                    pair.trouble = None;
+                }
+            }
+            Err(_) if cancelled => pair.next.push_front(next),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                self.offline.fail(OFFLINE);
+                pair.trouble("reach put.io", &error);
+                pair.next.push_front(next);
+            }
+            Err(error) => pair.fail(profile, account, next, &error),
+        }
+        Ok(())
+    }
+}
+
+fn remaining(at: Instant) -> Duration {
+    at.saturating_duration_since(Instant::now())
+}
+
+fn stopped(profile: &Profile) -> bool {
+    profile.runtime().map_or(true, |(_, stopped)| stopped)
+}
+
+fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
+    pair.survey = None;
+    pair.reading = false;
+    let Some(source) = &pair.source else {
+        return;
+    };
+    let read = || Ok(source.clone());
+    match profile.survey(account, name, source, read, |_| Ok(())) {
+        Ok(survey) => {
+            pair.surveys = Backoff::default();
+            pair.reading = survey.checking;
+            pair.next = survey.next;
+            let offered: BTreeSet<_> = pair.next.iter().collect();
+            pair.later.retain(|next, _| offered.contains(next));
+            pair.next
+                .retain(|next| !pair.later.get(next).is_some_and(Backoff::waits));
+            let waiting = pair.later.values().filter(|later| later.waits());
+            pair.survey = waiting.filter_map(|later| later.until).min();
+        }
+        Err(error) => pair.pause("compare the folders", &error),
+    }
+}
+
+/// Record the request, reserve its space and open its staged file. `None` when nothing is left to
+/// fetch. `next` becomes the request.
+fn begin(
+    profile: &mut Profile,
+    account: u64,
+    pair: &str,
+    next: &mut Next,
+    source: &Source,
+) -> io::Result<Option<sync_core::profile::Fetch>> {
+    let request = match next {
+        Next::Resume(request) => request.clone(),
+        Next::Download(file) => {
+            let Some(request) = profile.request_download(source, pair, *file, |_| Ok(()))? else {
+                return Ok(None);
+            };
+            *next = Next::Resume(request.clone());
+            request
+        }
+    };
+    let now = SystemTime::now();
+    let read = || Ok(source.clone());
+    match profile.start_fetch(account, &request, now, read, |_| Ok(()))? {
+        Started::Fetch(fetch) => Ok(Some(fetch)),
+        Started::Settled(_) => publish(profile, account, &request, source).map(|()| None),
+    }
+}
+
+fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) -> io::Result<()> {
+    for goal in [Goal::Verify, Goal::Commit] {
+        let read = || Ok(source.clone());
+        profile.advance(account, request, goal, SystemTime::now(), read, |_| Ok(()))?;
+    }
+    Ok(())
+}
