@@ -113,23 +113,31 @@ impl Route {
         (offset, size): (u64, u64),
         stage: &mut impl Write,
         paces: [Pace; 2],
-        mut cancelled: watch::Receiver<bool>,
+        cancelled: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        use std::task::Poll;
         let mut media = self.transport.media(deadlines);
         media.shared_wait = true;
         media.paces = paces.into();
         let file = FileId::new(file);
-        let mut work = std::pin::pin!(media.stream(&self.account, file, offset, size, stage));
-        let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
-        std::future::poll_fn(|cx| {
-            if cancel.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(ErrorKind::Interrupted.into()));
-            }
-            work.as_mut().poll(cx)
-        })
-        .await
+        let work = media.stream(&self.account, file, offset, size, stage);
+        unless(cancelled, work).await
     }
+}
+
+async fn unless(
+    mut cancelled: watch::Receiver<bool>,
+    work: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    use std::task::Poll;
+    let mut work = std::pin::pin!(work);
+    let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
+    std::future::poll_fn(|cx| {
+        if cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(ErrorKind::Interrupted.into()));
+        }
+        work.as_mut().poll(cx)
+    })
+    .await
 }
 
 fn invalid() -> io::Error {
@@ -424,6 +432,8 @@ impl<C: Fn() -> SystemTime> Media<C> {
                 }
                 stage.write_all(bytes)?;
             }
+            // A cancel is only noticed between two polls, and a fast source never makes one wait.
+            tokio::task::yield_now().await;
         }
         body.finish().map_err(|_| invalid())
     }
