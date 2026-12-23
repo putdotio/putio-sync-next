@@ -469,6 +469,14 @@ impl Settings {
                 {
                     change.action = Action::Unlisted;
                 }
+                if change.action == Action::Download
+                    && !folder
+                    && pair.mode == Mode::Download
+                    && let Some(id) = change.remote
+                    && catalog.folder_of(pair.remote, id) != Some(&prefix)
+                {
+                    change.action = Action::FolderName;
+                }
                 if folder
                     && only.is_none()
                     && matches!(

@@ -89,6 +89,7 @@ fn render(snapshot: Snapshot) -> String {
                 let action = match item.action {
                     Action::Checking => "Checking existing file",
                     Action::Unlisted => "Waiting for a checksum from put.io",
+                    Action::FolderName => "Rename a folder in its path on put.io to download",
                     Action::Download => "Download",
                     Action::Upload => "Upload",
                     Action::Conflict => "Conflict: keep both copies",

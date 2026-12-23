@@ -638,6 +638,29 @@ fn a_file_without_a_checksum_waits_and_says_why() -> io::Result<()> {
 }
 
 #[test]
+fn a_file_waits_while_its_folder_cannot_keep_its_name() -> io::Result<()> {
+    let (mut second, mut hidden) = (0, 0);
+    let case = Case::new(2, EVERY, |library, remote| {
+        let first = library.folder(remote, "Show");
+        library.file(first, "one.mkv", 1_000);
+        second = library.folder(remote, "show");
+        hidden = library.file(second, "two.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    case.wait("the other file waits", |found| Ok(found.len() == 1))?;
+    let plan = daemon.plan("films")?;
+    let waits = |id| {
+        plan.iter()
+            .any(|item| item.remote == Some(id) && item.action == Action::FolderName)
+    };
+    assert!(waits(hidden), "{plan:?}");
+    case.lab
+        .cloud
+        .library(|library| library.rename(second, "Other"))?;
+    case.synced()
+}
+
+#[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn interrupted_files_that_fit_together_all_finish() -> io::Result<()> {
     let mut case = Case::new(3, HOUR, |library, remote| {
