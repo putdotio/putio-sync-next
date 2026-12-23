@@ -342,11 +342,7 @@ impl Profile {
             Next::Resume(request) => request,
         };
         let op = self.operation(source.catalog.account(), request)?;
-        let staged = match statat(self.scratch(&op)?, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
-            Err(rustix::io::Errno::NOENT) => 0,
-            entry => u64::try_from(entry?.st_size).map_err(io::Error::other)?,
-        };
-        Ok(op.content.size.saturating_sub(staged))
+        Ok(op.content.size.saturating_sub(self.staged_bytes(&op)?))
     }
 
     /// Record one download that a survey found. `None` means that another survey must decide.

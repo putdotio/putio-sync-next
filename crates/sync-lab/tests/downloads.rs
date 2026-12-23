@@ -504,14 +504,64 @@ fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
 
 #[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
-fn a_full_drive_waits_for_space() -> io::Result<()> {
+fn interrupted_files_that_fit_together_all_finish() -> io::Result<()> {
+    let mut case = Case::new(3, HOUR, |library, remote| {
+        for index in 0..3 {
+            library.file(remote, format!("{index}.mkv"), 1_000_000);
+        }
+    })?;
+    let drive = small_drive()?;
+    case.local = drive.join("films");
+    fs::create_dir(&case.local)?;
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(100),
+    });
+    let daemon = case.pair()?;
+    let used = || -> io::Result<u64> {
+        let (mut total, mut pending) = (0, vec![drive.clone()]);
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                }
+                total += if meta.is_file() { meta.len() } else { 0 };
+            }
+        }
+        Ok(total)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while used()? < 2_000_000 {
+        assert!(Instant::now() < deadline, "too slow");
+        thread::sleep(Duration::from_millis(5));
+    }
+    daemon.call(Command::Stop)?;
+    let filler = drive.join("filler");
+    fs::write(&filler, vec![1; 700_000])?;
+    case.lab.cloud.set_link(Link::default());
+    daemon.call(Command::Start)?;
+    case.synced()?;
+    fs::remove_file(filler)?;
+    drop(daemon);
+    fs::remove_dir_all(&case.local)
+}
+
+fn small_drive() -> io::Result<PathBuf> {
     let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    Ok(drive.into())
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn a_full_drive_waits_for_space() -> io::Result<()> {
     let mut case = Case::new(4, HOUR, |library, remote| {
         for index in 0..6 {
             library.file(remote, format!("{index}.mkv"), 500_000);
         }
     })?;
-    case.local = PathBuf::from(drive).join("films");
+    case.local = small_drive()?.join("films");
     fs::create_dir(&case.local)?;
     let filler = case.local.with_file_name("filler");
     fs::write(&filler, vec![1; 2_500_000])?;
@@ -535,5 +585,7 @@ fn a_full_drive_waits_for_space() -> io::Result<()> {
             .all(|(path, bytes)| listed.get(path) == Some(bytes))
     );
     fs::remove_file(filler)?;
-    case.synced()
+    case.synced()?;
+    drop(daemon);
+    fs::remove_dir_all(&case.local)
 }

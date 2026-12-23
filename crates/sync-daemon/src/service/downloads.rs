@@ -135,12 +135,15 @@ impl Pair {
 
     /// Set aside every file that needs as much space. The smallest of the others goes next, so
     /// that a second failure ends the round.
-    fn no_space(&mut self, profile: &Profile, next: &Next, error: &io::Error) {
+    fn no_space(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
         let Some(source) = &self.source else {
             return;
         };
         let missing = |next: &Next| profile.missing_bytes(source, next).unwrap_or(0);
-        let full = missing(next);
+        let full = missing(&next);
+        if full == 0 {
+            return self.fail(profile, account, next, error);
+        }
         let others = std::mem::take(&mut self.next).into_iter();
         let mut others: Vec<_> = others.map(|next| (missing(&next), next)).collect();
         others.retain(|(size, _)| *size < full);
@@ -220,7 +223,7 @@ impl Downloads {
         let limit = profile.deadlines().media().ok().flatten();
         let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
         if let Some(wait) = limit.filter(|_| !self.pairs.is_empty()) {
-            let minutes = wait.as_secs().div_ceil(60);
+            let minutes = wait.as_secs().div_ceil(60).max(1);
             return Some(format!(
                 "Downloads wait. put.io asked for a pause of {minutes} min."
             ));
@@ -428,6 +431,7 @@ impl Downloads {
             Ok(Some(fetch)) => {
                 if pair.full.is_some_and(|full| missing >= full) {
                     pair.has_space();
+                    pair.recovered();
                 }
                 let (cancel, cancelled) = watch::channel(false);
                 let (route, limits) = (route.clone(), profile.deadlines());
@@ -475,7 +479,7 @@ impl Downloads {
                 if limited(profile, &error) {
                     pair.next.push_back(key);
                 } else if error.kind() == io::ErrorKind::StorageFull {
-                    pair.no_space(profile, &key, &error);
+                    pair.no_space(profile, account, key, &error);
                 } else if destination_was_missing(&error) {
                     pair.pause("download", &error);
                 } else {
@@ -534,7 +538,7 @@ impl Downloads {
             }
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) if error.kind() == io::ErrorKind::StorageFull => {
-                pair.no_space(profile, &next, &error);
+                pair.no_space(profile, account, next, &error);
             }
             Err(error) => pair.fail(profile, account, next, &error),
         }

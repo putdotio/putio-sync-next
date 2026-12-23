@@ -674,11 +674,10 @@ impl Journal {
         op: &Operation,
         scratch: &File,
         prefix: u64,
+        staged: impl Fn(&Operation) -> u64,
     ) -> io::Result<()> {
         let current = crate::folders::volume(scratch)?;
         let profile = crate::folders::volume(&self.db.ownership.directory)?;
-        let volume = rustix::fs::fstatvfs(scratch)?;
-        let free = volume.f_bavail.saturating_mul(volume.f_frsize);
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
         let db = self.db.lock()?;
         let mut reservations = db.prepare(
@@ -699,8 +698,11 @@ impl Journal {
             {
                 continue;
             }
-            others = others.saturating_add(row.get(4).map_err(sql)?);
+            let reserved: u64 = row.get(4).map_err(sql)?;
+            others = others.saturating_add(reserved.saturating_sub(staged(&other)));
         }
+        let volume = rustix::fs::fstatvfs(scratch)?;
+        let free = volume.f_bavail.saturating_mul(volume.f_frsize);
         if required > free.saturating_sub(others) {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
