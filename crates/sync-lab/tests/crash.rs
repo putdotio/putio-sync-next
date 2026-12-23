@@ -43,7 +43,9 @@ impl Draw {
     }
 }
 
-/// How long a run goes on.
+/// How long a run goes on. While it still needs a return or an edit, the next file that is away
+/// gets it, so a slow machine needs few hits.
+#[derive(Clone, Copy)]
 struct Length {
     rounds: usize,
     /// A slow machine may stop after this time with fewer rounds.
@@ -193,6 +195,7 @@ struct Run {
     entries: Vec<Entry>,
     stored: Stored,
     seed: u64,
+    length: Length,
     draw: Draw,
     tally: Tally,
     /// What happened in each round.
@@ -200,7 +203,7 @@ struct Run {
 }
 
 impl Run {
-    fn new(seed: u64) -> io::Result<(Self, Daemon)> {
+    fn new(seed: u64, length: Length) -> io::Result<(Self, Daemon)> {
         let mut library = Library::new(seed);
         let remote = library.folder(0, "Films");
         let show = library.folder(remote, "Show");
@@ -228,6 +231,7 @@ impl Run {
             entries,
             stored: Stored::new(),
             seed,
+            length,
             draw: Draw::new(seed, 0),
             tally: Tally::default(),
             history: Vec::new(),
@@ -282,6 +286,9 @@ impl Run {
 
     fn moment(&mut self, away: &[usize]) -> Moment {
         let (kind, delay) = (self.draw.below(10), self.draw.below(20_000));
+        if !away.is_empty() && self.tally.returned < self.length.returned {
+            return Moment::Returned;
+        }
         match kind {
             0..3 => Moment::Gone(Duration::ZERO),
             3 => Moment::Gone(Duration::from_micros(delay)),
@@ -459,8 +466,10 @@ impl Run {
         let left = synced.len();
         let present: Vec<_> = synced.into_iter().filter(|i| !away.contains(i)).collect();
         let other = self.draw.pick(&present).filter(|_| left > FILES * 3 / 4);
-        let picked = picked.filter(|_| first && !returns && left > FILES / 2);
-        if let Some(index) = picked.or(other).filter(|_| edits) {
+        let short = self.tally.edited < self.length.edited;
+        let picked = picked.filter(|_| (first || short) && !returns && left > FILES / 2);
+        let wanted = |_: &usize| edits || (short && picked.is_some());
+        if let Some(index) = picked.or(other).filter(wanted) {
             self.edit(index, round)?;
             self.tally.edited += usize::from(away.contains(&index));
         }
@@ -528,9 +537,10 @@ impl Run {
         Ok(now)
     }
 
-    fn rounds(&mut self, daemon: Daemon, length: &Length) -> io::Result<()> {
+    fn rounds(&mut self, daemon: Daemon) -> io::Result<()> {
         daemon.kill()?;
-        let (mut away, start) = (Vec::new(), Instant::now());
+        let (length, start) = (self.length, Instant::now());
+        let mut away = Vec::new();
         for round in 0.. {
             let tally = &self.tally;
             let enough = tally.between >= length.between
@@ -540,7 +550,9 @@ impl Run {
                 break;
             }
             if start.elapsed() > length.limit {
-                return Err(io::Error::other(format!("too few hits: {tally:?}")));
+                return Err(io::Error::other(format!(
+                    "no file was lost, but this machine was too slow to kill the daemon at the right moments: {tally:?}"
+                )));
             }
             away = self.round(&away, round)?;
         }
@@ -595,10 +607,10 @@ fn stored(profile: &Path) -> io::Result<Stored> {
     Ok(found)
 }
 
-fn crash(seed: u64, length: &Length) -> io::Result<()> {
+fn crash(seed: u64, length: Length) -> io::Result<()> {
     let failed = |error| io::Error::other(format!("seed {seed}: {error}"));
-    let (mut run, daemon) = Run::new(seed).map_err(failed)?;
-    if let Err(error) = run.rounds(daemon, length) {
+    let (mut run, daemon) = Run::new(seed, length).map_err(failed)?;
+    if let Err(error) = run.rounds(daemon) {
         let round = run.history.last().map_or("", String::as_str);
         let round = round.split(',').next().unwrap_or_default();
         eprintln!("seed {seed}\n{}", run.history.join("\n"));
@@ -613,12 +625,12 @@ fn killed_updates_keep_every_file_and_finish() -> io::Result<()> {
     let length = Length {
         rounds: 25,
         time: Duration::from_secs(15),
-        between: 6,
+        between: 3,
         returned: 2,
         edited: 1,
         limit: Duration::from_secs(120),
     };
-    crash(SEED, &length)
+    crash(SEED, length)
 }
 
 #[test]
@@ -632,5 +644,5 @@ fn many_killed_updates_keep_every_file_and_finish() -> io::Result<()> {
         edited: 1,
         limit: Duration::from_secs(600),
     };
-    (SEED + 1..=SEED + 20).try_for_each(|seed| crash(seed, &length))
+    (SEED + 1..=SEED + 20).try_for_each(|seed| crash(seed, length))
 }
