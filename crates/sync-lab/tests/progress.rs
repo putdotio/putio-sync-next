@@ -1,0 +1,248 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_client::{Command, Downloads, Snapshot};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const HOUR: Duration = Duration::from_secs(3600);
+const FULL: u32 = 1_048_576;
+
+struct Case {
+    lab: Lab,
+    local: PathBuf,
+    remote: u64,
+}
+
+impl Case {
+    fn new(at_once: usize, fill: impl FnOnce(&mut Library, u64)) -> io::Result<Self> {
+        let mut library = Library::new(19);
+        let remote = library.folder(0, "Films");
+        fill(&mut library, remote);
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((at_once, HOUR));
+        let local = lab.local("films")?;
+        Ok(Self { lab, local, remote })
+    }
+
+    fn pair(&self) -> io::Result<Daemon> {
+        let daemon = self.lab.headless(&self.lab.cloud.token())?;
+        daemon.pair("films", &self.local, self.remote)?;
+        Ok(daemon)
+    }
+
+    /// Pair with a shared speed limit. A slow transfer never pauses long enough to time out.
+    fn slow(&self, kib: u32) -> io::Result<Daemon> {
+        let daemon = self.lab.headless(&self.lab.cloud.token())?;
+        limit(&daemon, kib)?;
+        daemon.pair("films", &self.local, self.remote)?;
+        Ok(daemon)
+    }
+
+    fn arrived(&self) -> io::Result<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(&self.local)? {
+            let name = entry?.file_name();
+            count += usize::from(!name.to_string_lossy().starts_with(".putio-sync"));
+        }
+        Ok(count)
+    }
+}
+
+fn limit(daemon: &Daemon, kib: u32) -> io::Result<()> {
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib }).map(drop)
+}
+
+fn shown(snapshot: Snapshot) -> Option<Downloads> {
+    let folders = snapshot.folders?;
+    folders.pairs.first()?.downloads
+}
+
+fn wait(
+    daemon: &Daemon,
+    what: &str,
+    done: impl Fn(Option<Downloads>) -> bool,
+) -> io::Result<Option<Downloads>> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = shown(daemon.call(Command::Snapshot)?);
+        if done(found) {
+            return Ok(found);
+        }
+        assert!(Instant::now() < deadline, "{what}: {found:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn counts(found: Option<Downloads>) -> (u64, u64, u64) {
+    found.map_or((0, 0, 0), |found| {
+        (found.running, found.waiting, found.held)
+    })
+}
+
+#[test]
+fn a_slow_download_shows_files_and_bytes_until_it_ends() -> io::Result<()> {
+    const SIZE: u64 = 1_600_000;
+    let case = Case::new(2, |library, remote| {
+        for index in 0..6 {
+            library.file(remote, format!("{index}.mkv"), SIZE);
+        }
+    })?;
+    let daemon = case.slow(16)?;
+    let found = wait(&daemon, "no bytes of two files", |found| {
+        counts(found) == (2, 4, 0) && found.is_some_and(|found| found.received >= 40_000)
+    })?;
+    assert_eq!(found.map(|found| found.total), Some(2 * SIZE));
+    let mut requests = case.lab.cloud.take_requests();
+    requests.retain(|line| line.starts_with("GET https://s1.put.io/"));
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests.iter().all(|line| line.ends_with("bytes=0-")));
+    limit(&daemon, FULL)?;
+
+    let mut left = 6;
+    while let Some(found) = shown(daemon.call(Command::Snapshot)?) {
+        let now = found.running + found.waiting;
+        assert!(now <= left && found.running <= 2, "{found:?} after {left}");
+        assert!(found.received <= found.total, "{found:?}");
+        assert_eq!(found.total, found.running * SIZE);
+        left = now;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(case.arrived()?, 6);
+    Ok(())
+}
+
+#[test]
+fn a_resumed_file_counts_the_saved_bytes() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        library.file(remote, "film.mkv", 1_600_000);
+    })?;
+    let daemon = case.slow(16)?;
+    let received = |found: Option<Downloads>| found.map_or(0, |found| found.received);
+    let before = wait(&daemon, "no bytes", |found| received(found) >= 40_000)?;
+    let stopped = daemon.call(Command::Stop)?;
+    assert_eq!(shown(stopped), None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while case.lab.cloud.open() > 0 {
+        assert!(Instant::now() < deadline, "still downloading");
+        thread::sleep(Duration::from_millis(5));
+    }
+    daemon.call(Command::Start)?;
+    let again = wait(&daemon, "no resume", |found| counts(found).0 == 1)?;
+    assert!(received(again) >= received(before), "{again:?} {before:?}");
+    limit(&daemon, FULL)?;
+    wait(&daemon, "not idle", |found| found.is_none())?;
+    assert_eq!(case.arrived()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_file_counts_once_after_its_folder_was_read_only() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        let extras = library.folder(remote, "Extras");
+        let deep = library.folder(extras, "Deep");
+        library.file(deep, "a.mkv", 160_000);
+    })?;
+    let extras = case.local.join("Extras");
+    fs::create_dir(&extras)?;
+    fs::set_permissions(&extras, Permissions::from_mode(0o555))?;
+    let daemon = case.slow(16)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        let warning = snapshot.warning.clone().unwrap_or_default();
+        if warning.contains("Cannot download a file") {
+            assert_eq!(counts(shown(snapshot)), (0, 1, 0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failure: {warning}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::set_permissions(&extras, Permissions::from_mode(0o755))?;
+    let running = wait(&daemon, "no start", |found| counts(found).0 == 1)?;
+    assert_eq!(counts(running), (1, 0, 0));
+    let ended = wait(&daemon, "still running", |found| counts(found).0 == 0)?;
+    assert_eq!(ended, None);
+    assert!(extras.join("Deep/a.mkv").try_exists()?);
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_failed_three_times_is_held_until_retry() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        library.file(remote, "bad.mkv", 100_000);
+        library.file(remote, "good.mkv", 100_000);
+    })?;
+    case.lab.cloud.damage_file(Some("bad.mkv"));
+    let daemon = case.pair()?;
+    wait(&daemon, "never held", |found| counts(found) == (0, 0, 1))?;
+    assert_eq!(case.arrived()?, 1);
+    case.lab.cloud.damage_file(None);
+    let reply = daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    assert_eq!(counts(shown(reply)), (0, 1, 0));
+    wait(&daemon, "not idle", |found| found.is_none())?;
+    assert_eq!(case.arrived()?, 2);
+    Ok(())
+}
+
+#[test]
+fn files_without_space_or_without_their_drive_still_wait() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        for index in 0..30 {
+            library.promise(remote, format!("{index:02}.mkv"), (1 << 50) - index);
+        }
+        library.file(remote, "small.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not set aside", |found| {
+        counts(found) == (0, 30, 0)
+    })?;
+    assert_eq!(case.arrived()?, 1);
+    let stays = || -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let found = shown(daemon.call(Command::Snapshot)?);
+            assert_eq!(counts(found), (0, 30, 0));
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    stays()?;
+    fs::rename(&case.local, case.local.with_file_name("away"))?;
+    stays()?;
+    Ok(())
+}
+
+#[test]
+fn status_stays_fast_with_five_thousand_waiting_files() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        for index in 0..=5_000 {
+            library.file(remote, format!("{index:04}.mkv"), 1_000_000);
+        }
+    })?;
+    let daemon = case.slow(1)?;
+    let all = |found| counts(found) == (1, 5_000, 0);
+    wait(&daemon, "not every file waits", all)?;
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let start = Instant::now();
+        let found = shown(daemon.call(Command::Snapshot)?);
+        times.push(start.elapsed());
+        assert!(all(found), "{found:?}");
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    println!("median {median:?}, slowest {:?}", times[times.len() - 1]);
+    assert!(median < Duration::from_millis(50), "{median:?}");
+    Ok(())
+}

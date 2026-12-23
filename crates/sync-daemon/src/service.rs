@@ -219,6 +219,7 @@ fn serve(
             let pending = owner
                 .glance(&profile)
                 .map(|mut snapshot| {
+                    fetches.show(&mut snapshot);
                     snapshot.warning.get_or_insert_with(|| {
                         "Another command is running. This is the last known state.".into()
                     });
@@ -238,6 +239,7 @@ fn serve(
                 fetches.retry(name);
             }
             let result = result.map(|mut snapshot| {
+                fetches.show(&mut snapshot);
                 if !snapshot.stopped {
                     snapshot.warning = snapshot.warning.or_else(|| fetches.warning(&profile));
                 }

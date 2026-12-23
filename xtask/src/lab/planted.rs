@@ -50,7 +50,7 @@ const REVIEW: &str = "a preview shows what will happen";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 24] = [
+const BUGS: [Bug; 25] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -242,6 +242,14 @@ const BUGS: [Bug; 24] = [
         from: "self.survey = self.surveys.until;",
         to: "",
         catch: Catch::Test("downloads", "a_missing_drive_waits_and_is_never_recreated"),
+    },
+    Bug {
+        breaks: "the status counts each file once",
+        name: "a file that starts after a failure still counts as waiting",
+        file: DOWNLOADS,
+        from: "pair.requested(&next, &key);",
+        to: "",
+        catch: Catch::Test("progress", "a_file_counts_once_after_its_folder_was_read_only"),
     },
 ];
 
