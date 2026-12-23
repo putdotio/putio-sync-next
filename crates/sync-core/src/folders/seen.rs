@@ -53,7 +53,14 @@ impl Reading {
 
 /// Files whose bytes were read before. A file with another stamp is read again.
 #[derive(Default)]
-pub(crate) struct Seen(RefCell<BTreeMap<Key, Reading>>);
+pub(crate) struct Seen(RefCell<Readings>);
+
+#[derive(Default)]
+struct Readings {
+    next: u64,
+    /// The oldest reading leaves first.
+    readings: BTreeMap<Key, (u64, Reading)>,
+}
 
 fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
     let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -70,17 +77,27 @@ fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
 impl Seen {
     pub(crate) fn learn(&self, reading: Reading) {
         let mut seen = self.0.borrow_mut();
-        if seen.len() >= LIMIT {
-            seen.clear();
+        let next = seen.next;
+        seen.next += 1;
+        seen.readings.insert(reading.key, (next, reading));
+        if seen.readings.len() > LIMIT {
+            let oldest = seen.readings.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(key) = oldest.map(|(key, _)| *key) {
+                seen.readings.remove(&key);
+            }
         }
-        seen.insert(reading.key, reading);
     }
 
     pub(crate) fn reading(&self, dir: &File, name: &str) -> io::Result<Option<Reading>> {
         let Some((key, stamp)) = look(dir, name)? else {
             return Ok(None);
         };
-        let seen = self.0.borrow().get(&key).copied();
+        let seen = self
+            .0
+            .borrow()
+            .readings
+            .get(&key)
+            .map(|(_, reading)| *reading);
         Ok(seen.filter(|reading| reading.stamp == stamp))
     }
 
@@ -150,7 +167,7 @@ impl Seen {
     /// Moving a file changes its stamp but not its bytes.
     pub(crate) fn moved(&self, dir: &File, name: &str) -> io::Result<()> {
         if let Some((key, stamp)) = look(dir, name)?
-            && let Some(reading) = self.0.borrow_mut().get_mut(&key)
+            && let Some((_, reading)) = self.0.borrow_mut().readings.get_mut(&key)
             && (reading.stamp.size, reading.stamp.modified) == (stamp.size, stamp.modified)
         {
             reading.stamp = stamp;
@@ -195,5 +212,31 @@ fn an_edit_during_a_move_is_read_again() -> io::Result<()> {
         seen.moved(&dir, "moved")?;
         assert_eq!(seen.reading(&dir, "moved")?.is_some(), known);
     }
+    Ok(())
+}
+
+#[test]
+fn a_full_cache_keeps_the_latest_readings() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = File::open(temp.path())?;
+    let seen = Seen::default();
+    let mut readings = Vec::new();
+    for name in ["first", "second"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, name)?;
+        readings.push(Reading::of(&mut File::open(path)?, || false)?.expect("a reading"));
+    }
+    for inode in 0..LIMIT as u64 - 1 {
+        seen.learn(Reading {
+            key: (0, inode),
+            ..readings[0]
+        });
+    }
+    for reading in readings {
+        seen.learn(reading);
+    }
+    assert!(seen.reading(&dir, "first")?.is_some());
+    assert!(seen.reading(&dir, "second")?.is_some());
+    assert_eq!(seen.0.borrow().readings.len(), LIMIT);
     Ok(())
 }

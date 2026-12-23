@@ -1286,6 +1286,11 @@ impl Profile {
                     }));
                 }
                 if !recovering {
+                    if let Some(reading) = &replaced
+                        && !reading.describes(&poll.dir, &op.mapping.local)?
+                    {
+                        return Err(stale());
+                    }
                     op.original(&self.seen, &poll)?;
                     op.staged(&self.seen, &scratch, &poll)?;
                     op.outcome = Outcome::Ambiguous(file);

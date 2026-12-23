@@ -559,3 +559,45 @@ fn the_worker_finds_an_edit_that_kept_the_file_times() -> io::Result<()> {
     assert_eq!(std::fs::read(&file)?, b"own");
     Ok(())
 }
+
+#[test]
+fn a_file_touched_after_the_worker_read_it_never_blocks_its_update() -> io::Result<()> {
+    for edited in [false, true] {
+        let (mut pair, request) = Pair::updated(b"old", b"new")?;
+        let file = pair.local.join("a");
+        let fetched = pair.fetch_apart(&request, b"new")?;
+        let touch = || {
+            let file = std::fs::File::options().write(true).open(&file)?;
+            file.set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+        };
+        touch()?;
+        assert!(pair.publish(fetched).is_err());
+        pair.survey()?;
+        pair.profile.reads.wait_idle();
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let now = SystemTime::now();
+        for goal in [Goal::Verify, Goal::Commit] {
+            let result = pair
+                .profile
+                .advance(7, &request, goal, now, read, |_| Ok(()));
+            assert_eq!(result.is_err(), goal == Goal::Commit);
+        }
+        let outcome = pair.profile.operation(7, &request)?.outcome;
+        assert!(matches!(outcome, Outcome::Verified(_)), "{outcome:?}");
+        if edited {
+            std::fs::write(&file, b"mine")?;
+            pair.survey()?;
+            pair.profile.reads.wait_idle();
+            assert_eq!(pair.survey()?, []);
+            let outcome = pair.profile.operation(7, &request)?.outcome;
+            assert_eq!(outcome, Outcome::Dropped);
+            assert_eq!(std::fs::read(&file)?, b"mine");
+        } else {
+            assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+            let fetched = pair.fetch_apart(&request, b"unused")?;
+            assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+            assert_eq!(std::fs::read(&file)?, b"new");
+        }
+    }
+    Ok(())
+}
