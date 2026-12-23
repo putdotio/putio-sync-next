@@ -715,7 +715,9 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
     if matches!(then, Unpaired | PausedFirst | ConfigEdited) {
-        assert_eq!(found, old, "{case}");
+        let arrived = step == Boundary::Installed;
+        let kept = if arrived { Some(b"new".to_vec()) } else { old };
+        assert_eq!(found, kept, "{case}");
         let outcome = pair.profile.operation(7, &request)?.outcome;
         assert_eq!(outcome, Outcome::Dropped, "{case}");
         return Ok(());
