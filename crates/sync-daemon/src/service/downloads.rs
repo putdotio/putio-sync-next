@@ -5,7 +5,9 @@ use super::auth::{Owner, Route};
 use super::pace::Pace;
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_core::folders::{self, destination_was_missing};
@@ -68,6 +70,8 @@ struct Pair {
     later: BTreeMap<Next, Backoff>,
     /// Files that wait for the user, and why.
     held: BTreeMap<Next, String>,
+    /// Files that a later survey offers again.
+    aside: BTreeSet<Next>,
     /// The drive has no space for files that miss this many bytes.
     full: Option<u64>,
     space: Backoff,
@@ -88,6 +92,7 @@ impl Pair {
             next: VecDeque::new(),
             later: BTreeMap::new(),
             held: BTreeMap::new(),
+            aside: BTreeSet::new(),
             full: None,
             space: Backoff::default(),
             trouble: None,
@@ -162,10 +167,12 @@ impl Pair {
             return self.fail(profile, account, next, error);
         }
         let others = std::mem::take(&mut self.next).into_iter();
-        let mut others: Vec<_> = others.map(|next| (missing(&next), next)).collect();
-        others.retain(|(size, _)| *size < full);
+        let others = others.map(|next| (missing(&next), next));
+        let (mut others, large): (Vec<_>, Vec<_>) = others.partition(|(size, _)| *size < full);
         others.sort();
         self.next = others.into_iter().map(|(_, next)| next).collect();
+        self.aside.extend(large.into_iter().map(|(_, next)| next));
+        self.aside.insert(next);
         self.full = Some(self.full.map_or(full, |old| old.min(full)));
         self.space.fail(SHORT);
         self.survey = self.survey.into_iter().chain(self.space.until).min();
@@ -187,13 +194,33 @@ impl Pair {
     /// Nothing in this folder can continue now, for example without space or without its drive.
     fn pause(&mut self, action: &str, error: &io::Error) {
         self.trouble(action, error);
-        self.next.clear();
+        self.aside.extend(self.next.drain(..));
         self.surveys.fail(LONGEST);
         self.survey = self.surveys.until;
     }
 }
 
+/// Counts the bytes that reach the staged file.
+struct Counted<'a, W> {
+    stage: &'a mut W,
+    received: &'a AtomicU64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.stage.write(bytes)?;
+        self.received.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stage.flush()
+    }
+}
+
 struct Worker {
+    received: Arc<AtomicU64>,
+    total: u64,
     pair: String,
     settings: folders::Pair,
     request: String,
@@ -256,10 +283,45 @@ impl Downloads {
         found.next()
     }
 
+    /// Add what each folder pair downloads.
+    pub(super) fn show(&self, snapshot: &mut sync_client::Snapshot) {
+        let Some(folders) = snapshot.folders.as_mut().filter(|_| !snapshot.stopped) else {
+            return;
+        };
+        if self.current.map(|(account, _)| account) != Some(folders.account) {
+            return;
+        }
+        for shown in folders.pairs.iter_mut().filter(|shown| !shown.paused) {
+            let pair = self.pairs.get(&shown.name).filter(|pair| {
+                pair.settings.local == shown.local && pair.settings.remote == shown.remote
+            });
+            shown.downloads = pair.and_then(|pair| self.progress(&shown.name, pair));
+        }
+    }
+
+    fn progress(&self, name: &str, pair: &Pair) -> Option<sync_client::Downloads> {
+        let mut found = sync_client::Downloads::default();
+        let waiting = pair.next.iter().chain(pair.later.keys()).chain(&pair.aside);
+        let mut waiting: BTreeSet<_> = waiting.collect();
+        waiting.retain(|next| !pair.held.contains_key(next));
+        for worker in self.running.values() {
+            if worker.pair == name && pair.connects(&worker.settings) {
+                waiting.remove(&Next::Resume(worker.request.clone()));
+                found.running += 1;
+                found.received += worker.received.load(Ordering::Relaxed).min(worker.total);
+                found.total += worker.total;
+            }
+        }
+        found.waiting = waiting.len() as u64;
+        found.held = pair.held.len() as u64;
+        (found != sync_client::Downloads::default()).then_some(found)
+    }
+
     /// Look at put.io again, and try every file of this folder pair.
     pub(super) fn retry(&mut self, name: &str) {
         if let Some(pair) = self.pairs.get_mut(name) {
-            pair.later.clear();
+            pair.aside
+                .extend(std::mem::take(&mut pair.later).into_keys());
             pair.held.clear();
             pair.trouble = None;
             pair.has_space();
@@ -402,10 +464,11 @@ impl Downloads {
         inbox: &Inbox,
     ) -> io::Result<()> {
         let warning = self.warning(profile);
+        let mut pending = owner.glance(profile)?;
+        self.show(&mut pending);
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let mut pending = owner.glance(profile)?;
         let looking = || Some("Looking for changes on put.io.".into());
         pending.warning = pending.warning.or(warning).or_else(looking);
         let start = Instant::now();
@@ -417,7 +480,8 @@ impl Downloads {
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
                 pair.surveys = Backoff::default();
-                pair.later.clear();
+                pair.aside
+                    .extend(std::mem::take(&mut pair.later).into_keys());
                 pair.recovered();
                 self.route = Some(route);
                 self.offline = Backoff::default();
@@ -468,11 +532,19 @@ impl Downloads {
                 let (route, limits) = (route.clone(), profile.deadlines());
                 let paces = [self.pace.clone(), pair.pace.clone()];
                 let request = fetch.operation().id.clone();
+                let total = fetch.operation().version().size;
+                let received = Arc::new(AtomicU64::new(total.saturating_sub(missing)));
+                let counter = Arc::clone(&received);
                 let handle = runtime.handle().clone();
                 let worker = self.workers.spawn_blocking_on(
                     move || {
                         let stop = || *cancelled.borrow();
                         fetch.run(stop, |op, offset, stage| {
+                            counter.store(offset, Ordering::Relaxed);
+                            let mut stage = Counted {
+                                stage,
+                                received: &counter,
+                            };
                             let size = op.version().size;
                             if offset == size {
                                 return Ok(());
@@ -482,7 +554,7 @@ impl Downloads {
                                 limits,
                                 file,
                                 (offset, size),
-                                stage,
+                                &mut stage,
                                 paces,
                                 cancelled.clone(),
                             );
@@ -495,6 +567,8 @@ impl Downloads {
                 self.running.insert(
                     worker_id,
                     Worker {
+                        received,
+                        total,
                         settings: pair.settings.clone(),
                         pair: name,
                         request,
@@ -512,6 +586,7 @@ impl Downloads {
                 } else if error.kind() == io::ErrorKind::StorageFull {
                     pair.no_space(profile, account, key, &error);
                 } else if destination_was_missing(&error) {
+                    pair.next.push_front(key);
                     pair.pause("download", &error);
                 } else {
                     pair.fail(profile, account, key, &error);
@@ -556,6 +631,7 @@ impl Downloads {
             Ok(()) => {
                 self.offline = Backoff::default();
                 pair.later.remove(&next);
+                pair.aside.remove(&next);
                 pair.recovered();
             }
             Err(_) if cancelled => {
@@ -607,6 +683,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             pair.reading = survey.checking;
             let removed = survey.removed.is_some();
             pair.next = survey.next;
+            pair.aside.clear();
             let stuck = survey.stuck.into_iter();
             let stuck: Vec<_> = stuck.map(|(id, error)| (Next::Resume(id), error)).collect();
             let offered = pair.next.iter().chain(stuck.iter().map(|(next, _)| next));
@@ -628,7 +705,10 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
                 if !pair.next.iter().any(too_large) {
                     pair.has_space();
                 } else if pair.space.waits() {
-                    pair.next.retain(|next| !too_large(next));
+                    let next = pair.next.drain(..);
+                    let (large, next): (Vec<_>, Vec<_>) = next.partition(too_large);
+                    pair.aside.extend(large);
+                    pair.next = next.into();
                 }
             }
             pair.recovered();

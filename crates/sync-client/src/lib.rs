@@ -206,6 +206,22 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// `None` when no file has to be downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<Downloads>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Downloads {
+    pub running: u64,
+    /// Files that start later without the user.
+    pub waiting: u64,
+    /// Files that failed three times and wait for Retry.
+    pub held: u64,
+    /// Bytes of the running files that are on this computer.
+    pub received: u64,
+    /// The full size of the running files.
+    pub total: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

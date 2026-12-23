@@ -113,6 +113,7 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
         exclude: spec.exclude.clone(),
         paused: false,
         unavailable: None,
+        downloads: None,
     }
 }
 

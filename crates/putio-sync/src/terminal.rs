@@ -3,7 +3,27 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
-use sync_client::{Action, Command, Mode, Pair, Snapshot, Step, call};
+use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
+
+fn progress(downloads: &Downloads) -> String {
+    let mut parts = Vec::new();
+    if downloads.running > 0 {
+        let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+        parts.push(format!(
+            "Downloading: {} ({:.1} of {:.1} MiB)",
+            downloads.running,
+            mib(downloads.received),
+            mib(downloads.total)
+        ));
+    }
+    if downloads.waiting > 0 {
+        parts.push(format!("Waiting: {}", downloads.waiting));
+    }
+    if downloads.held > 0 {
+        parts.push(format!("Failed three times: {}", downloads.held));
+    }
+    parts.join(" | ")
+}
 
 fn render_pair(text: &mut String, pair: &Pair) {
     let (mode, direction) = match pair.mode {
@@ -31,6 +51,23 @@ fn render_pair(text: &mut String, pair: &Pair) {
     if !pair.exclude.is_empty() {
         text.push_str(&format!("\n  Exclude: {:?}", pair.exclude));
     }
+    if let Some(downloads) = &pair.downloads {
+        text.push_str(&format!("\n  {}", progress(downloads)));
+    }
+}
+
+/// The part of a snapshot that a displayed preview or plan depends on.
+fn baseline(mut snapshot: Snapshot) -> Snapshot {
+    if let Some(folders) = snapshot.folders.as_mut() {
+        folders.preview = None;
+        folders.plan = None;
+        folders.choices.clear();
+        folders.next = None;
+        for pair in &mut folders.pairs {
+            pair.downloads = None;
+        }
+    }
+    snapshot
 }
 
 fn render(snapshot: Snapshot) -> String {
@@ -187,8 +224,8 @@ fn watch(profile: &Path) -> io::Result<()> {
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
-                if let Some((baseline, preview)) = &proposal
-                    && baseline == &snapshot
+                if let Some((shown, preview)) = &proposal
+                    && *shown == baseline(snapshot.clone())
                 {
                     preview.clone()
                 } else {
@@ -213,14 +250,10 @@ fn watch(profile: &Path) -> io::Result<()> {
                 if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
-                        Ok(mut snapshot) => {
-                            let text = render(snapshot.clone());
-                            if let Some(folders) = snapshot.folders.as_mut() {
-                                folders.preview = None;
-                                folders.plan = None;
-                                folders.choices.clear();
-                                folders.next = None;
-                                proposal = Some((snapshot, text));
+                        Ok(snapshot) => {
+                            if snapshot.folders.is_some() {
+                                let text = render(snapshot.clone());
+                                proposal = Some((baseline(snapshot), text));
                             }
                         }
                         Err(err) => message = format!("\n{err}"),
@@ -381,4 +414,79 @@ pub fn run() -> io::Result<()> {
     };
     println!("{}", render(call(profile, command)?));
     Ok(())
+}
+
+#[test]
+fn a_folder_pair_shows_only_the_downloads_it_has() {
+    let pair = |downloads| Pair {
+        name: "films".into(),
+        local: "/films".into(),
+        remote: 1,
+        remote_path: None,
+        mode: Mode::Download,
+        download_limit_kib: None,
+        exclude: Vec::new(),
+        paused: false,
+        unavailable: None,
+        downloads,
+    };
+    let shown = |downloads| {
+        let mut text = String::new();
+        render_pair(&mut text, &pair(downloads));
+        text.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(None), [""; 0]);
+    let mut downloads = Downloads {
+        running: 2,
+        waiting: 4998,
+        held: 1,
+        received: 1_572_864,
+        total: 10_485_760,
+    };
+    assert_eq!(
+        shown(Some(downloads)),
+        ["  Downloading: 2 (1.5 of 10.0 MiB) | Waiting: 4998 | Failed three times: 1"]
+    );
+    (downloads.running, downloads.held) = (0, 0);
+    assert_eq!(shown(Some(downloads)), ["  Waiting: 4998"]);
+}
+
+#[test]
+fn a_displayed_preview_stays_while_files_download() {
+    let snapshot = |received| Snapshot {
+        cursor: 0,
+        stopped: false,
+        operation: None,
+        account: Some(7),
+        link: None,
+        revision: 1,
+        download_limit_kib: 100,
+        warning: None,
+        folders: Some(sync_client::Folders {
+            account: 7,
+            choices: Vec::new(),
+            next: None,
+            exclude: Vec::new(),
+            pairs: vec![Pair {
+                name: "films".into(),
+                local: "/films".into(),
+                remote: 1,
+                remote_path: None,
+                mode: Mode::Download,
+                download_limit_kib: None,
+                exclude: Vec::new(),
+                paused: false,
+                unavailable: None,
+                downloads: Some(Downloads {
+                    running: 1,
+                    received,
+                    total: 10,
+                    ..Downloads::default()
+                }),
+            }],
+            preview: None,
+            plan: None,
+        }),
+    };
+    assert_eq!(baseline(snapshot(1)), baseline(snapshot(2)));
 }
