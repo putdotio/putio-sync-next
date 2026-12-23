@@ -1,5 +1,6 @@
 mod planted;
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
@@ -143,7 +144,8 @@ fn time(args: &[String]) -> Result<ExitCode, String> {
     status.map(code).map_err(|error| error.to_string())
 }
 
-/// The token arrives on standard input, which the program inherits.
+/// The token arrives on standard input, which the program inherits. It takes the place of this
+/// process, so that signals reach it and it can clean up.
 fn live(args: &[String]) -> Result<ExitCode, String> {
     let live = program("lab-live", true)?;
     let revision = Command::new("git")
@@ -156,12 +158,12 @@ fn live(args: &[String]) -> Result<ExitCode, String> {
         ])
         .output()
         .map_err(|error| error.to_string())?;
-    let status = Command::new(live)
+    let error = Command::new(live)
         .arg("--revision")
         .arg(String::from_utf8_lossy(&revision.stdout).trim())
         .args(args)
-        .status();
-    status.map(code).map_err(|error| error.to_string())
+        .exec();
+    Err(error.to_string())
 }
 
 fn hunt(options: &[String]) -> Result<ExitCode, String> {

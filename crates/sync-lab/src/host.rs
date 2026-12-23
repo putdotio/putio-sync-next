@@ -6,10 +6,12 @@ use reqwest::{Certificate, Client, ClientBuilder};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, io};
+use std::{env, fs, io, process, thread};
 use sync_daemon::{Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
@@ -19,6 +21,37 @@ pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
 pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
+
+/// Set when standard output is a socket that the parent holds.
+pub const LEASE: &str = "SYNC_LAB_LEASE";
+
+/// End this process as soon as its parent is gone, however the parent ended.
+pub fn end_with_parent() -> io::Result<()> {
+    if env::var_os(LEASE).is_none() {
+        return Ok(());
+    }
+    let mut parent = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    thread::spawn(move || {
+        let _ = io::copy(&mut parent, &mut io::sink());
+        process::exit(0);
+    });
+    Ok(())
+}
+
+/// The address and certificate of a stand-in on loopback. `None` when none is set.
+pub fn stand_in() -> io::Result<Option<(SocketAddr, Vec<u8>)>> {
+    if env::var_os(ROUTE).is_none() {
+        return Ok(None);
+    }
+    let route: SocketAddr = setting(ROUTE)?
+        .to_string_lossy()
+        .parse()
+        .map_err(io::Error::other)?;
+    if !route.ip().is_loopback() {
+        return Err(io::Error::other("Route the lab to loopback."));
+    }
+    Ok(Some((route, fs::read(setting(CERTIFICATE)?)?)))
+}
 
 fn setting(name: &str) -> io::Result<std::ffi::OsString> {
     env::var_os(name).ok_or_else(|| io::Error::other(format!("Set {name}.")))
@@ -36,20 +69,16 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
-    let route = setting(ROUTE)?;
     let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
     keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
-    if route == LIVE {
+    if setting(ROUTE)? == LIVE {
         return Ok(Network {
             downloads,
             ..Client::builder().into()
         });
     }
-    let route: SocketAddr = route.to_string_lossy().parse().map_err(io::Error::other)?;
-    if !route.ip().is_loopback() {
-        return Err(io::Error::other("Route the lab to loopback."));
-    }
-    let client = client(route, &fs::read(setting(CERTIFICATE)?)?)?;
+    let (route, certificate) = stand_in()?.ok_or(io::ErrorKind::NotFound)?;
+    let client = client(route, &certificate)?;
     Ok(Network {
         client,
         window: crate::WINDOW,

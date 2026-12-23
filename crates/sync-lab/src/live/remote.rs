@@ -5,6 +5,8 @@ use crate::Https;
 use putio_sdk::{AccessToken, Append, Client, Error, ErrorKind, File, FileId, Result as Reply};
 use reqwest::ClientBuilder;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Runtime;
@@ -14,6 +16,7 @@ const PAGES: usize = 100;
 pub(super) const LOOKS: u32 = 5;
 /// put.io can take a while to list the checksum of a new file.
 pub(super) const LONG_LOOKS: u32 = 40;
+const TICK: Duration = Duration::from_millis(100);
 const PAUSE: Duration = Duration::from_secs(3);
 
 /// Why a change may not have happened.
@@ -28,6 +31,8 @@ pub(super) struct Remote {
     runtime: Runtime,
     client: Client<Https>,
     pub until: Instant,
+    /// Give up when this turns true. `None` finishes what was started.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// Whether the failed request can have changed something.
@@ -50,7 +55,12 @@ impl From<Error> for Trouble {
 }
 
 impl Remote {
-    pub fn new(client: ClientBuilder, token: &str, until: Instant) -> io::Result<Self> {
+    pub fn new(
+        client: ClientBuilder,
+        token: &str,
+        until: Instant,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let token = AccessToken::new(token.into()).map_err(|_| fault("The token is not valid."))?;
         Ok(Self {
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -58,18 +68,36 @@ impl Remote {
                 .build()?,
             client: Client::new(Https::new(client)?, Some(token)),
             until,
+            stop: Some(stop),
         })
     }
 
-    fn sleep(&self, time: Duration) -> io::Result<()> {
-        if Instant::now() + time >= self.until {
-            return Err(fault("Out of time while waiting for put.io."));
+    /// Refuse to go on after an interruption or without time.
+    pub fn check(&self) -> io::Result<()> {
+        let stop = self.stop.as_ref();
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(fault("Interrupted."));
         }
-        thread::sleep(time);
+        if Instant::now() >= self.until {
+            return Err(fault("Out of time."));
+        }
         Ok(())
     }
 
-    /// Send one request when put.io allows it. `None` when time ran out during the request.
+    fn sleep(&self, time: Duration) -> io::Result<()> {
+        let end = Instant::now() + time;
+        if end >= self.until {
+            return Err(fault("Out of time while waiting for put.io."));
+        }
+        while Instant::now() < end {
+            self.check()?;
+            thread::sleep(TICK.min(end.saturating_duration_since(Instant::now())));
+        }
+        Ok(())
+    }
+
+    /// Send one request when put.io allows it. An error means that it was not sent. `None` means
+    /// that the run had to give up during the request.
     fn once<T>(
         &mut self,
         call: impl AsyncFnOnce(&mut Client<Https>) -> Reply<T>,
@@ -79,11 +107,22 @@ impl Remote {
             self.sleep(wait.unwrap_or_default())?;
         }
         let left = self.until.saturating_duration_since(Instant::now());
-        let client = &mut self.client;
-        let reply = self
-            .runtime
-            .block_on(async { tokio::time::timeout(left, call(client)).await });
-        Ok(reply.ok())
+        self.check()?;
+        let (client, stop) = (&mut self.client, self.stop.clone());
+        let stopped = async {
+            while stop
+                .as_ref()
+                .is_none_or(|stop| !stop.load(Ordering::Relaxed))
+            {
+                tokio::time::sleep(TICK).await;
+            }
+        };
+        Ok(self.runtime.block_on(async {
+            tokio::select! {
+                reply = tokio::time::timeout(left, call(client)) => reply.ok(),
+                () = stopped => None,
+            }
+        }))
     }
 
     /// Send one change, and never again.
@@ -93,7 +132,7 @@ impl Remote {
     ) -> Result<T, Trouble> {
         match self.once(call) {
             Ok(Some(reply)) => reply.map_err(Trouble::from),
-            Ok(None) => Err(Trouble::Unclear("Out of time.".into())),
+            Ok(None) => Err(Trouble::Unclear("The run gave up waiting.".into())),
             Err(error) => Err(Trouble::Refused(error.to_string())),
         }
     }
@@ -109,10 +148,14 @@ impl Remote {
                 Some(Err(error)) if error.kind == ErrorKind::Transport => self.sleep(PAUSE)?,
                 Some(Err(error)) if matches!(error.status, Some(500..=599)) => self.sleep(PAUSE)?,
                 Some(reply) => return Ok(reply),
-                None => return Err(fault("Out of time.")),
+                None => return Err(self.given_up()),
             }
         }
-        self.once(call)?.ok_or_else(|| fault("Out of time."))
+        self.once(call)?.ok_or_else(|| self.given_up())
+    }
+
+    fn given_up(&self) -> io::Error {
+        self.check().err().unwrap_or_else(|| fault("Out of time."))
     }
 
     /// Look up to `looks` times for something that can appear late.

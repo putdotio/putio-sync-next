@@ -3,10 +3,14 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io;
+use std::io::{BufRead, BufReader, Lines, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use sync_lab::live::{End, Live, Step};
-use sync_lab::{Cloud, Fault, Library};
+use sync_lab::{Cloud, Fault, Library, Link, host};
 use tempfile::TempDir;
 
 /// Requests that change something: folders created, uploads started, uploads sent, items deleted.
@@ -286,7 +290,7 @@ fn an_unclear_folder_stops_the_run() -> io::Result<()> {
         }
     })?;
     assert_eq!(end, End::Failed);
-    assert!(case.said("Look for sync-live-"));
+    assert!(case.said("Look for sync-live-") && case.said("unclear if put.io created"));
     assert_eq!(case.clean()?, End::Failed);
     assert_eq!(case.changes(), [1, 0, 0, 0]);
     assert!(case.untouched());
@@ -333,7 +337,10 @@ fn a_failed_cleanup_can_be_finished_for_the_recorded_folder_only() -> io::Result
     assert_eq!(case.clean()?, End::NotRun);
     fs::write(
         &record,
-        saved.replace(&format!("\"folder\":{id}"), "\"folder\":0"),
+        saved.replace(
+            &format!("\"folder\":{{\"Id\":{id}}}"),
+            "\"folder\":{\"Id\":0}",
+        ),
     )?;
     assert_eq!(case.clean()?, End::NotRun);
     assert_eq!(case.changes(), [1, 1, 0, 1]);
@@ -357,5 +364,150 @@ fn a_refused_token_changes_nothing() -> io::Result<()> {
     assert!(!case.said("other-token") && !case.said("two words"));
     assert_eq!(case.changes(), [0; 4]);
     assert_eq!(fs::read_dir(base)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_slow_sign_in_does_not_hide_a_resume() -> io::Result<()> {
+    let case = Case::new()?;
+    let slow = |delay| {
+        case.cloud.set_link(Link {
+            delay: Duration::from_millis(delay),
+            pace: Duration::ZERO,
+        });
+    };
+    let end = case.run(|step| match step {
+        Step::Killed | Step::Stopped => slow(900),
+        Step::Resumed => slow(0),
+        _ => (),
+    })?;
+    assert_eq!(end, End::Passed);
+    Ok(())
+}
+
+#[test]
+fn a_crash_of_the_check_still_cleans_up() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Uploaded {
+            panic!("planned");
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert_eq!(case.changes(), [1, 2, 2, 1]);
+    assert!(case.untouched());
+    assert!(case.home()?.join("folder.json").try_exists()?);
+    assert_eq!(case.clean()?, End::Passed);
+    assert_eq!(fs::read_dir(case.base.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_cannot_start_changes_nothing() -> io::Result<()> {
+    for program in ["/usr/bin/false", "/missing"] {
+        let mut case = Case::new()?;
+        case.live.program = program.into();
+        assert_eq!(case.run(|_| ())?, End::NotRun);
+        assert_eq!(case.changes(), [0; 4]);
+        assert!(case.said("Not run."));
+        assert_eq!(case.clean()?, End::Passed);
+        assert!(case.said("created no folder") && !case.said("is gone"));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_upload_without_an_answer_keeps_its_warning_when_time_is_over() -> io::Result<()> {
+    let mut case = Case::new()?;
+    case.live.limit = Duration::from_secs(8);
+    let end = case.run(|step| {
+        if step == Step::Upload {
+            case.cloud.fail(1, Fault::Stall);
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("Out of time.") && case.said("in the root folder later"));
+    assert_eq!(case.changes(), [1, 1, 1, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+/// The command itself, in the middle of the first download.
+fn downloading(case: &Case) -> io::Result<(Child, Lines<BufReader<ChildStdout>>)> {
+    let files = TempDir::new()?;
+    let certificate = files.path().join("ca.der");
+    fs::write(&certificate, case.cloud.certificate())?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lab-live"))
+        .arg("--change-files-on-this-account")
+        .env_clear()
+        .env("TMPDIR", case.base.path())
+        .env(host::ROUTE, case.cloud.address().to_string())
+        .env(host::CERTIFICATE, certificate)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or(io::ErrorKind::NotFound)?;
+    input.write_all(case.cloud.token().as_bytes())?;
+    drop(input);
+    let output = child.stdout.take().ok_or(io::ErrorKind::NotFound)?;
+    let mut lines = BufReader::new(output).lines();
+    while !case.said("put.io lists 2 files") {
+        case.say(&lines.next().ok_or(io::ErrorKind::UnexpectedEof)??);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while case.part().is_err() {
+        assert!(Instant::now() < deadline, "no download");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok((child, lines))
+}
+
+fn signal(child: &Child, name: &str) -> io::Result<()> {
+    let id = child.id().to_string();
+    let status = Command::new("kill").args(["-s", name, &id]).status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+fn serves(home: &Path) -> bool {
+    UnixStream::connect(home.join("p/owner.sock")).is_ok()
+}
+
+#[test]
+fn an_interrupted_command_cleans_up() -> io::Result<()> {
+    for name in ["INT", "TERM"] {
+        let case = Case::new()?;
+        let (mut child, lines) = downloading(&case)?;
+        signal(&child, name)?;
+        for line in lines {
+            case.say(&line?);
+        }
+        assert_eq!(child.wait()?.code(), Some(1), "{name}");
+        assert!(case.said("Interrupted.") && case.said("The folder is gone from put.io."));
+        assert_eq!(case.changes(), [1, 2, 2, 1]);
+        assert!(case.untouched());
+        assert!(!serves(&case.home()?));
+        case.check_secrets()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_killed_command_ends_its_daemon_and_can_be_cleaned_up() -> io::Result<()> {
+    let case = Case::new()?;
+    let (mut child, _lines) = downloading(&case)?;
+    let home = case.home()?;
+    assert!(serves(&home));
+    signal(&child, "KILL")?;
+    child.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while serves(&home) {
+        assert!(Instant::now() < deadline, "the daemon still runs");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!case.untouched());
+    assert_eq!(case.clean()?, End::Passed);
+    assert_eq!(case.changes(), [1, 2, 2, 1]);
+    assert!(case.untouched());
     Ok(())
 }

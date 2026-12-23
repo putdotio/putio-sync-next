@@ -39,7 +39,11 @@ impl Https {
     /// Send one request and leave the body to the caller.
     pub async fn start(&self, request: Request) -> io::Result<(Response, reqwest::Response)> {
         let method = request.method.parse().map_err(io::Error::other)?;
+        let upload = request.method == "PATCH";
         let mut outgoing = self.0.request(method, request.url).body(request.body);
+        if !upload {
+            outgoing = outgoing.timeout(Duration::from_secs(60));
+        }
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
         }

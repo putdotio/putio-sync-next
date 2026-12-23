@@ -14,7 +14,9 @@ pub use library::{Item, Library};
 
 use std::fs::{self, Permissions};
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -83,7 +85,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
-            Stdio::inherit(),
+            None,
             args,
         )
     }
@@ -99,13 +101,14 @@ impl Lab {
     }
 }
 
-/// Start `program` with only the private files below `home`.
+/// Start `program` with only the private files below `home`. A daemon with its own `log` ends when
+/// this process does.
 fn launch(
     program: &Path,
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
-    log: Stdio,
+    log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
     let downloads = downloads.map(|(at_once, every)| {
@@ -114,7 +117,8 @@ fn launch(
     });
     let profile = home.join("p");
     let alone = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner);
-    let child = Process::new(program)
+    let mut command = Process::new(program);
+    command
         .arg(&profile)
         .args(args)
         .env_clear()
@@ -124,31 +128,57 @@ fn launch(
         .env(host::SECRETS, home.join("secrets.json"))
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
-        .stdin(Stdio::piped())
-        .stderr(log)
+        .stdin(Stdio::piped());
+    let lease = match log {
+        Some(log) => {
+            let (ours, theirs) = UnixStream::pair()?;
+            command
+                .env(host::LEASE, "1")
+                .stdout(OwnedFd::from(theirs))
+                .stderr(log);
+            Some(ours)
+        }
+        None => None,
+    };
+    let child = command
         .spawn()
         .map_err(|error| during("start the daemon", error))?;
     drop(alone);
-    Ok(Daemon { child, profile })
+    Ok(Daemon {
+        child,
+        profile,
+        _lease: lease,
+    })
 }
 
 /// A running daemon process. Dropping it kills the process.
 pub struct Daemon {
     child: Child,
     profile: PathBuf,
+    /// The daemon ends when this closes.
+    _lease: Option<UnixStream>,
 }
 
 impl Daemon {
     /// Pass one API token on standard input and wait for local IPC.
-    fn authorize(mut self, token: &str) -> io::Result<Self> {
+    fn authorize(self, token: &str) -> io::Result<Self> {
+        self.enter(token)?.ready()
+    }
+
+    fn enter(mut self, token: &str) -> io::Result<Self> {
         if let Some(mut input) = self.child.stdin.take() {
             input.write_all(token.as_bytes())?;
         }
-        self.ready()
+        Ok(self)
     }
 
-    fn ready(mut self) -> io::Result<Self> {
+    fn ready(self) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
+        self.ready_unless(|| Instant::now() >= deadline)
+    }
+
+    fn ready_unless(mut self, late: impl Fn() -> bool) -> io::Result<Self> {
+        let start = Instant::now();
         while let Err(error) = self.call(Command::Snapshot) {
             let starting = matches!(
                 error.kind(),
@@ -160,8 +190,8 @@ impl Daemon {
             if !starting {
                 return Err(error);
             }
-            if Instant::now() >= deadline {
-                let text = format!("Daemon not ready after {DEADLINE:?}: {error}");
+            if late() {
+                let text = format!("Daemon not ready after {:?}: {error}", start.elapsed());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
             thread::sleep(Duration::from_millis(10));

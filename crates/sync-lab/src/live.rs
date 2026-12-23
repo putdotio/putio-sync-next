@@ -14,8 +14,10 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sync_client::{Command, Snapshot};
@@ -82,6 +84,18 @@ pub struct Live {
     pub kib: u32,
     /// Time for everything except the cleanup.
     pub limit: Duration,
+    /// Set this to end the run early. It still cleans up.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// What the run knows about its folder.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum Folder {
+    /// put.io was never asked, or refused.
+    None,
+    /// put.io was asked, and the answer is not known.
+    Unknown,
+    Id(u64),
 }
 
 /// The one folder a run may delete.
@@ -89,7 +103,7 @@ pub struct Live {
 struct Record {
     name: String,
     account: u64,
-    folder: Option<u64>,
+    folder: Folder,
 }
 
 impl Record {
@@ -104,7 +118,7 @@ impl Record {
 
     fn load(home: &Path) -> io::Result<Self> {
         let record: Self = serde_json::from_slice(&fs::read(home.join(RECORD))?)?;
-        if !record.name.starts_with(PREFIX) || record.folder == Some(0) {
+        if !record.name.starts_with(PREFIX) || matches!(record.folder, Folder::Id(0)) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(record)
@@ -122,6 +136,58 @@ struct Sample {
 struct Part {
     inode: u64,
     size: u64,
+}
+
+/// Requires new bytes behind the saved ones, sooner than the speed limit lets a daemon fetch the
+/// saved ones again.
+struct Proof {
+    saved: Part,
+    /// The least time to fetch the saved bytes again.
+    again: Duration,
+    /// The daemon had not asked for any byte at this time.
+    since: Instant,
+    grew: Option<Duration>,
+}
+
+impl Proof {
+    fn new(saved: Part, kib: u32) -> Self {
+        let rate = f64::from(kib) * 1024.0;
+        Self {
+            saved,
+            again: Duration::from_secs_f64(saved.size as f64 / rate).saturating_sub(AHEAD),
+            since: Instant::now(),
+            grew: None,
+        }
+    }
+
+    /// The daemon still had nothing to download when it was asked at `now`.
+    fn idle(&mut self, now: Instant) {
+        self.since = now;
+    }
+
+    /// Judge the unfinished file as it was just before `now`.
+    fn see(&mut self, part: Option<Part>, now: Instant) -> io::Result<()> {
+        let lost = |part: Part| part.inode != self.saved.inode || part.size < self.saved.size;
+        if part.is_some_and(lost) {
+            return Err(fault(
+                "The daemon threw away the saved bytes and started over.",
+            ));
+        }
+        if self.grew.is_some() {
+            return Ok(());
+        }
+        let time = now.saturating_duration_since(self.since);
+        if time >= self.again {
+            return Err(fault(format!(
+                "No new bytes within {:.1} s, so nothing proves that the daemon resumed.",
+                self.again.as_secs_f64()
+            )));
+        }
+        if part.is_some_and(|part| part.size > self.saved.size) {
+            self.grew = Some(time);
+        }
+        Ok(())
+    }
 }
 
 fn fault(text: impl Into<String>) -> io::Error {
@@ -162,6 +228,7 @@ impl Live {
             stopped: 12 << 20,
             kib: 512,
             limit: Duration::from_secs(600),
+            stop: Arc::default(),
         }
     }
 
@@ -170,7 +237,8 @@ impl Live {
             Some((address, certificate)) => host::client(*address, certificate)?,
             None => reqwest::Client::builder(),
         };
-        Remote::new(client, token, Instant::now() + self.limit)
+        let until = Instant::now() + self.limit;
+        Remote::new(client, token, until, self.stop.clone())
     }
 
     /// Run the whole check with a private directory below `base`.
@@ -193,10 +261,10 @@ impl Live {
             let record = Record {
                 name,
                 account,
-                folder: None,
+                folder: Folder::None,
             };
             record.save(home.path())?;
-            io::Result::Ok((remote, home, record))
+            io::Result::Ok((remote, home.keep(), record))
         };
         let (mut remote, home, record) = match begin() {
             Ok(ready) => ready,
@@ -205,11 +273,7 @@ impl Live {
                 return End::NotRun;
             }
         };
-        let directory = home
-            .path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let directory = home.file_name().unwrap_or_default().to_string_lossy();
         say(
             Step::Start,
             &format!("Private run directory in the temporary directory: {directory}"),
@@ -217,21 +281,33 @@ impl Live {
         let mut run = Run {
             live: self,
             token,
-            home: home.path(),
+            home: &home,
             remote: &mut remote,
             record,
             say,
-            until: start + self.limit,
             samples: Vec::new(),
             summary: Vec::new(),
         };
-        let journey = run.journey();
+        let daemon = match run.prepare() {
+            Ok(daemon) => daemon,
+            Err(error) => {
+                let text = format!("Not run. {error} The run directory {directory} is kept.");
+                say(Step::End, &text);
+                return End::NotRun;
+            }
+        };
+        let journey = panic::catch_unwind(AssertUnwindSafe(|| run.journey(daemon)))
+            .unwrap_or_else(|_| Err(fault("The check itself crashed.")));
         let (record, summary) = (run.record, run.summary);
         if let Err(error) = &journey {
             say(Step::Problem, &format!("Failed: {error}"));
         }
         remote.until = Instant::now() + CLEANUP;
-        let cleanup = clean(&mut remote, &record, say);
+        remote.stop = None;
+        let cleanup = clean(&mut remote, &record, say).and_then(|()| match &journey {
+            Ok(()) => remove(&home),
+            Err(_) => Ok(()),
+        });
         if let Err(error) = &cleanup {
             say(Step::Problem, &format!("Cleanup failed: {error}"));
         }
@@ -249,7 +325,6 @@ impl Live {
             Step::End,
             &format!("Failed after {time} s. The run directory {directory} is kept."),
         );
-        let _ = home.keep();
         End::Failed
     }
 
@@ -274,12 +349,10 @@ impl Live {
                 return End::NotRun;
             }
         };
-        let done = clean(&mut remote, &record, say).and_then(|()| {
-            fs::remove_dir_all(home).map_err(|e| during("remove the run directory", e))
-        });
+        let done = clean(&mut remote, &record, say).and_then(|()| remove(home));
         match done {
             Ok(()) => {
-                say(Step::End, "Passed. Nothing is left of this run.");
+                say(Step::End, "Passed. The run directory is removed.");
                 End::Passed
             }
             Err(error) => {
@@ -290,13 +363,24 @@ impl Live {
     }
 }
 
+fn remove(home: &Path) -> io::Result<()> {
+    fs::remove_dir_all(home).map_err(|error| during("remove the run directory", error))
+}
+
 /// Delete exactly the recorded folder, once, and confirm that it is gone.
 fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> {
     let name = &record.name;
-    let Some(id) = record.folder else {
-        return Err(fault(format!(
-            "The ID of the folder is unknown. Look for {name} in the root folder by hand."
-        )));
+    let id = match record.folder {
+        Folder::Id(id) => id,
+        Folder::None => {
+            say(Step::Checked, "The run created no folder on put.io.");
+            return Ok(());
+        }
+        Folder::Unknown => {
+            return Err(fault(format!(
+                "The ID of the folder is unknown. Look for {name} in the root folder by hand."
+            )));
+        }
     };
     let by_hand = |why: &str| fault(format!("{why} Check by hand: folder {name}, ID {id}."));
     let lost = |error: io::Error| by_hand(&error.to_string());
@@ -332,7 +416,10 @@ fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> 
             stray.id.get()
         )));
     }
-    say(Step::Deleted, "The folder is gone from put.io.");
+    say(
+        Step::Deleted,
+        "The folder is gone from put.io. It can still be in the Trash.",
+    );
     Ok(())
 }
 
@@ -343,13 +430,13 @@ struct Run<'a, 'b> {
     remote: &'a mut Remote,
     record: Record,
     say: &'a mut Say<'b>,
-    until: Instant,
     samples: Vec<Sample>,
     summary: Vec<String>,
 }
 
 impl Run<'_, '_> {
-    fn journey(&mut self) -> io::Result<()> {
+    /// Everything that can fail on this computer before put.io changes.
+    fn prepare(&self) -> io::Result<Daemon> {
         for name in ["p", "local"] {
             fs::create_dir(self.home.join(name))?;
             fs::set_permissions(self.home.join(name), Permissions::from_mode(0o700))?;
@@ -357,16 +444,23 @@ impl Run<'_, '_> {
         if let Some((_, certificate)) = &self.live.stand_in {
             fs::write(self.home.join("ca.der"), certificate)?;
         }
+        let daemon = self.start()?;
+        let current = self.call(&daemon, Command::Snapshot)?;
+        if current.account != Some(self.record.account) {
+            return Err(self.private("sign in", &fault(format!("{:?}", current.warning))));
+        }
+        let (revision, kib) = (current.revision, self.live.kib);
+        self.call(&daemon, Command::SetLimit { revision, kib })?;
+        Ok(daemon)
+    }
+
+    fn journey(&mut self, daemon: Daemon) -> io::Result<()> {
         let folder = self.create_folder()?;
         self.upload(folder, "killed.bin", self.live.killed)?;
         self.upload(folder, "small.bin", SMALL)?;
         let listed = self.listed(folder)?;
 
         let start = Instant::now();
-        let daemon = self.start()?;
-        let revision = self.call(&daemon, Command::Snapshot)?.revision;
-        let kib = self.live.kib;
-        self.call(&daemon, Command::SetLimit { revision, kib })?;
         let local = self.home.canonicalize()?.join("local");
         pair(
             |command| self.call(&daemon, command),
@@ -383,12 +477,12 @@ impl Run<'_, '_> {
         let size = self.live.killed;
         let text = format!("Killed the daemon at {} of {}.", mib(part.size), mib(size));
         (self.say)(Step::Killed, &text);
-        let restart = Instant::now();
+        let proof = Proof::new(part, self.live.kib);
         let daemon = self.start()?;
-        if self.call(&daemon, Command::Snapshot)?.download_limit_kib != kib {
+        if self.call(&daemon, Command::Snapshot)?.download_limit_kib != self.live.kib {
             return Err(fault("The daemon lost its speed limit."));
         }
-        self.resumed(0, part, restart)?;
+        self.resumed(&daemon, 0, proof)?;
         self.compare(start)?;
         self.unchanged(folder, &listed)?;
 
@@ -408,9 +502,9 @@ impl Run<'_, '_> {
         let size = self.live.stopped;
         let text = format!("Stopped Sync at {} of {}.", mib(part.size), mib(size));
         (self.say)(Step::Stopped, &text);
-        let restart = Instant::now();
+        let proof = Proof::new(part, self.live.kib);
         self.call(&daemon, Command::Start)?;
-        self.resumed(2, part, restart)?;
+        self.resumed(&daemon, 2, proof)?;
         self.compare(start)?;
         self.unchanged(folder, &listed)
     }
@@ -427,10 +521,11 @@ impl Run<'_, '_> {
             self.home,
             &route,
             Some(SCHEDULE),
-            log.into(),
+            Some(log),
             &["--token-stdin"],
         )?
-        .authorize(self.token)
+        .enter(self.token)
+        .and_then(|daemon| daemon.ready_unless(|| self.remote.check().is_err()))
         .map_err(|error| self.private("start", &error))
     }
 
@@ -457,11 +552,12 @@ impl Run<'_, '_> {
         let (sender, reply) = mpsc::channel();
         let profile = daemon.profile.clone();
         thread::spawn(move || sender.send(sync_client::call(&profile, command)).is_ok());
-        let left = self.until.saturating_duration_since(Instant::now());
-        reply
-            .recv_timeout(left)
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            .map_err(|error| self.private(name, &error))
+        loop {
+            match reply.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) => return reply.map_err(|error| self.private(name, &error)),
+                Err(_) => self.remote.check()?,
+            }
+        }
     }
 
     fn create_folder(&mut self) -> io::Result<FileId> {
@@ -470,24 +566,44 @@ impl Run<'_, '_> {
             Step::CreateFolder,
             &format!("Creating folder {name} in the root folder."),
         );
-        let created = match self.remote.create_folder(&name) {
-            Ok(folder) => Some(folder),
-            Err(Trouble::Refused(why)) => return Err(fault(why)),
+        self.remote.check()?;
+        self.record.folder = Folder::Unknown;
+        self.record.save(self.home)?;
+        let stop = self.remote.stop.take();
+        let created = self.created(&name);
+        self.remote.stop = stop;
+        let unclear =
+            |why: &str| fault(format!("It is unclear if put.io created the folder. {why}"));
+        let folder = match created {
+            Ok(folder) => folder.filter(|folder| folder.folder && folder.name == name),
+            Err(Trouble::Refused(why)) => {
+                self.record.folder = Folder::None;
+                self.record.save(self.home)?;
+                return Err(fault(why));
+            }
+            Err(Trouble::Unclear(why)) => return Err(unclear(&why)),
+        };
+        let folder = folder.ok_or_else(|| unclear("It is not listed."))?;
+        self.record.folder = Folder::Id(folder.id.get());
+        self.record.save(self.home)?;
+        Ok(folder.id)
+    }
+
+    /// An interruption waits for the answer, because only the answer names the folder to delete.
+    fn created(&mut self, name: &str) -> Result<Option<File>, Trouble> {
+        match self.remote.create_folder(name) {
+            Ok(folder) => Ok(Some(folder)),
+            Err(Trouble::Refused(why)) => Err(Trouble::Refused(why)),
             Err(Trouble::Unclear(why)) => {
                 let text = format!("No clear answer: {why} Looking, without sending it again.");
                 (self.say)(Step::Problem, &text);
-                self.remote.look(LOOKS, |remote| {
-                    let mut found = remote.named(FileId::ROOT, &name)?;
+                let found = self.remote.look(LOOKS, |remote| {
+                    let mut found = remote.named(FileId::ROOT, name)?;
                     Ok(found.pop().filter(|_| found.is_empty()))
-                })?
+                });
+                found.map_err(|error| Trouble::Unclear(error.to_string()))
             }
-        };
-        let Some(folder) = created.filter(|folder| folder.folder && folder.name == name) else {
-            return Err(fault("It is unclear if put.io created the folder."));
-        };
-        self.record.folder = Some(folder.id.get());
-        self.record.save(self.home)?;
-        Ok(folder.id)
+        }
     }
 
     /// Upload one new file. Its name is unique, because put.io saves a file in the root folder
@@ -509,10 +625,15 @@ impl Run<'_, '_> {
                 (self.say)(Step::Problem, &text);
                 let found = self
                     .remote
-                    .look(LOOKS, |remote| Ok(remote.named(folder, &name)?.pop()))?;
-                if found.is_none() {
+                    .look(LOOKS, |remote| Ok(remote.named(folder, &name)?.pop()));
+                let why = match found {
+                    Ok(Some(_)) => None,
+                    Ok(None) => Some("It is not listed.".into()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(why) = why {
                     return Err(fault(format!(
-                        "It is unclear if put.io saved {name}. Look for it in the root folder later."
+                        "{why} It is unclear if put.io saved {name}. Look for it in the root folder later."
                     )));
                 }
             }
@@ -585,12 +706,9 @@ impl Run<'_, '_> {
     }
 
     fn late(&self) -> io::Result<()> {
-        if Instant::now() >= self.until {
-            return Err(fault(format!(
-                "Out of time. See {LOG} in the run directory."
-            )));
-        }
-        Ok(())
+        self.remote
+            .check()
+            .map_err(|error| fault(format!("{error} See {LOG} in the run directory.")))
     }
 
     /// The largest unfinished file. The daemon keeps it in the profile until it is complete.
@@ -649,39 +767,36 @@ impl Run<'_, '_> {
         Err(fault("Stop did not end the download."))
     }
 
-    /// Require new bytes behind the saved ones, sooner than the speed limit lets a daemon fetch
-    /// the saved ones again. Then wait for the file.
-    fn resumed(&mut self, sample: usize, saved: Part, since: Instant) -> io::Result<()> {
-        let rate = f64::from(self.live.kib) * 1024.0;
-        let again = Duration::from_secs_f64(saved.size as f64 / rate).saturating_sub(AHEAD);
-        let mut grew = None;
+    /// Whether the daemon has no file to download yet. It cannot have asked for bytes before that.
+    fn idle(&self, daemon: &Daemon) -> io::Result<bool> {
+        let folders = self.call(daemon, Command::Snapshot)?.folders;
+        let mut pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+        Ok(pairs.all(|pair| pair.downloads.is_none()))
+    }
+
+    /// Wait for the proof, and then for the file.
+    fn resumed(&mut self, daemon: &Daemon, sample: usize, mut proof: Proof) -> io::Result<()> {
         while !self.arrived(sample)? {
-            if let Some(part) = self.part()? {
-                if part.inode != saved.inode || part.size < saved.size {
-                    return Err(fault(
-                        "The daemon threw away the saved bytes and started over.",
-                    ));
-                }
-                if part.size > saved.size && grew.is_none() {
-                    grew = Some(since.elapsed());
+            if proof.grew.is_none() {
+                let asked = Instant::now();
+                if self.idle(daemon)? {
+                    proof.idle(asked);
                 }
             }
-            if grew.is_none() && since.elapsed() >= again {
-                return Err(fault(format!(
-                    "No new bytes within {:.1} s, so nothing proves that the daemon resumed.",
-                    again.as_secs_f64()
-                )));
-            }
+            let part = self.part()?;
+            proof.see(part, Instant::now())?;
             self.late()?;
             thread::sleep(Duration::from_millis(20));
         }
-        let grew = grew.ok_or_else(|| fault("The file arrived without a visible resume."))?;
+        let grew = proof
+            .grew
+            .ok_or_else(|| fault("The file arrived without a visible resume."))?;
         let text = format!(
-            "Resumed at {} of {} after {:.2} s. Fetching the saved bytes again takes at least {:.1} s.",
-            mib(saved.size),
+            "Resumed at {} of {} within {:.2} s. Fetching the saved bytes again takes at least {:.1} s.",
+            mib(proof.saved.size),
             mib(self.samples[sample].content.size()),
             grew.as_secs_f64(),
-            again.as_secs_f64()
+            proof.again.as_secs_f64()
         );
         (self.say)(Step::Resumed, &text);
         self.summary.push(text);
@@ -717,6 +832,61 @@ impl Run<'_, '_> {
             return Err(fault("The local files differ from the uploaded ones."));
         }
         (self.say)(Step::Checked, "SHA-256 matches for every file.");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAVED: Part = Part {
+        inode: 1,
+        size: 4 << 20,
+    };
+
+    fn grown(size: u64) -> Option<Part> {
+        Some(Part { size, ..SAVED })
+    }
+
+    fn proof() -> (Proof, Instant) {
+        let proof = Proof::new(SAVED, 1024);
+        assert_eq!(proof.again, Duration::from_millis(3750));
+        let since = proof.since;
+        (proof, since)
+    }
+
+    #[test]
+    fn only_growth_before_the_limit_proves_a_resume() {
+        for (millis, proves) in [(3749, true), (3750, false), (9000, false)] {
+            let (mut proof, since) = proof();
+            let now = since + Duration::from_millis(millis);
+            let seen = proof.see(grown(SAVED.size + 1), now);
+            assert_eq!(seen.is_ok(), proves, "{millis}");
+            assert_eq!(proof.grew.is_some(), proves, "{millis}");
+        }
+    }
+
+    #[test]
+    fn the_clock_starts_when_the_daemon_has_something_to_download() -> io::Result<()> {
+        let (mut proof, since) = proof();
+        let later = since + Duration::from_secs(60);
+        proof.idle(later);
+        proof.see(Some(SAVED), later + Duration::from_secs(3))?;
+        assert!(proof.grew.is_none());
+        let late = later + proof.again;
+        assert!(proof.see(grown(SAVED.size + 1), late).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lost_bytes_fail_at_any_time() -> io::Result<()> {
+        let (mut proof, since) = proof();
+        proof.see(grown(SAVED.size + 1), since)?;
+        let other = Some(Part { inode: 2, ..SAVED });
+        for part in [grown(SAVED.size - 1), other] {
+            assert!(proof.see(part, since).is_err());
+        }
         Ok(())
     }
 }

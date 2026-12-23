@@ -88,11 +88,13 @@ YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account
 
 The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads three files (28 MiB) into it.
 It kills the daemon in one download, stops Sync in another, and requires that both resume and that every SHA-256 matches.
-Then it deletes that folder. It sends each change once. After a lost reply it looks for the unique name.
+Then it deletes that folder, which can stay in the Trash. It sends each change once. After a lost reply it looks for the unique name.
 Everything on this computer is in a private temporary directory. The run does not use your Sync profile or credential store.
 
 Exit `0` means that it passed and cleaned up. Exit `1` means that a check or the cleanup failed, and keeps the run directory.
-Exit `3` means that it did not run and changed nothing. If the folder is still on put.io, finish the cleanup:
+Exit `3` means that it did not run and changed nothing on put.io.
+
+Ctrl-C and SIGTERM end the run early and still clean up, within five minutes. A second one skips the cleanup. If the folder is still on put.io, finish the cleanup:
 
 ```sh
 YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clean RUN-DIRECTORY
