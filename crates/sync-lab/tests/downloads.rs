@@ -793,6 +793,103 @@ fn a_file_that_fails_three_times_waits_for_retry() -> io::Result<()> {
     Ok(())
 }
 
+/// One file that put.io lists but refuses, beside others. Checks follow each other quickly.
+fn refused(status: u16, others: usize) -> io::Result<(Case, u64)> {
+    let mut bad = 0;
+    let case = Case::new(2, EVERY, |library, remote| {
+        bad = library.file(remote, "bad.mkv", 100_000);
+        for index in 0..others {
+            library.file(remote, format!("{index:02}.mkv"), 100_000);
+        }
+    })?;
+    case.lab.cloud.refuse_file(bad, Some(status));
+    Ok((case, bad))
+}
+
+fn shows(daemon: &Daemon, text: &str) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let warning = daemon.call(Command::Snapshot)?.warning.unwrap_or_default();
+        if warning.contains(text) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "status says {warning:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const WAITS: &str = "films: bad.mkv waits after three failed attempts. put.io no longer has this file. Run folders retry.";
+
+#[test]
+fn a_refused_file_waits_after_three_attempts_across_checks_and_restarts() -> io::Result<()> {
+    let (case, bad) = refused(404, 6)?;
+    let route = format!("GET /v2/files/{bad}/download");
+    let asked = || {
+        let requests = case.lab.cloud.take_requests();
+        requests
+            .iter()
+            .filter(|line| line.starts_with(&route))
+            .count()
+    };
+    let daemon = case.pair()?;
+    shows(
+        &daemon,
+        "Cannot download bad.mkv: put.io no longer has this file.",
+    )?;
+    daemon.kill()?;
+    let mut attempts = asked();
+    let daemon = case.start()?;
+    shows(&daemon, WAITS)?;
+    case.wait("the other files wait", |found| Ok(found.len() == 6))?;
+    thread::sleep(Duration::from_secs(5));
+    attempts += asked();
+    assert_eq!(attempts, 3);
+    daemon.kill()?;
+    let daemon = case.start()?;
+    shows(&daemon, WAITS)?;
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(asked(), 0);
+    case.lab.cloud.refuse_file(bad, None);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(asked(), 0);
+    case.check(&daemon)?;
+    case.synced()?;
+    assert_eq!(asked(), 1);
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
+#[test]
+fn a_refused_file_that_put_io_no_longer_lists_needs_no_retry() -> io::Result<()> {
+    let (case, bad) = refused(404, 1)?;
+    let daemon = case.pair()?;
+    shows(&daemon, WAITS)?;
+    case.lab.cloud.library(|library| library.remove(bad))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while daemon.call(Command::Snapshot)?.warning.is_some() {
+        assert!(Instant::now() < deadline, "still waiting for the user");
+        thread::sleep(Duration::from_millis(20));
+    }
+    case.synced()
+}
+
+#[test]
+fn a_file_with_a_failing_server_is_named_and_uses_no_attempts() -> io::Result<()> {
+    const TEXT: &str = "films: Cannot download bad.mkv: put.io has a problem (HTTP 503).";
+    let (case, bad) = refused(503, 4)?;
+    let daemon = case.pair()?;
+    shows(&daemon, TEXT)?;
+    case.wait("the other files wait", |found| Ok(found.len() == 4))?;
+    thread::sleep(Duration::from_secs(8));
+    shows(&daemon, TEXT)?;
+    case.lab.cloud.refuse_file(bad, Some(404));
+    shows(&daemon, "bad.mkv: put.io no longer has this file.")?;
+    case.lab.cloud.refuse_file(bad, Some(503));
+    shows(&daemon, TEXT)?;
+    case.lab.cloud.refuse_file(bad, None);
+    case.synced()
+}
+
 #[test]
 fn a_file_without_a_checksum_waits_and_says_why() -> io::Result<()> {
     let mut new = 0;

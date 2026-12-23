@@ -67,7 +67,7 @@ fn https_disconnect_before_headers_reuses_the_partial_download() -> io::Result<(
         scan(&pair, DATA, [])
             .unwrap_err()
             .to_string()
-            .contains("operation retry")
+            .contains("Source disconnected.")
     );
     pair.advance_request(&pending.id, Goal::Retry)?;
     let committed = scan(&pair, DATA, range(DATA.len(), 3, &DATA[3..]))?.unwrap();
@@ -150,7 +150,7 @@ fn automatic_stream_resumes_first_download_and_replacement() -> io::Result<()> {
         assert!((1000..1500).contains(&wait));
         pair.now.set(retry.after - Duration::from_millis(1));
         let early = scan(&pair, bytes, []).unwrap_err();
-        assert_eq!(early.to_string(), retry.message());
+        assert_eq!(early.to_string(), retry.cause());
         let saved = pair.open()?.operation(7, &pending.id)?.retry.unwrap();
         assert_eq!((saved.attempts, saved.after), (1, retry.after));
         assert_eq!(pair.open()?.runtime()?, cursor);

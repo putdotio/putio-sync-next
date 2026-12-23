@@ -459,8 +459,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=5 => (),
-            6.. => return Err(io::Error::other(NEWER)),
+            1..=5 | 7 => (),
+            6 | 8.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -491,8 +491,8 @@ impl Journal {
             )
             .map_err(sql)?;
         }
-        if version < 5 {
-            tx.execute_batch("PRAGMA user_version=5;").map_err(sql)?;
+        if version < 7 {
+            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         tx.commit().map_err(sql)?;

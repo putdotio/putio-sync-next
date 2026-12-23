@@ -128,9 +128,10 @@ impl Pair {
             Next::Resume(request) => profile.operation(account, request).ok(),
             Next::Download(_) => None,
         };
-        let saved = saved.and_then(|op| Some((op.mapping.local, op.retry?)));
+        let (name, retry) = saved.map_or((None, None), |op| (Some(op.mapping.local), op.retry));
+        let name = name.unwrap_or_else(|| "a file".into());
         let mut wait = None;
-        if let Some((name, retry)) = saved {
+        if let Some(retry) = retry {
             let after = retry.automatic_after();
             if after.is_none() {
                 let cause = retry.cause();
@@ -142,7 +143,7 @@ impl Pair {
             wait = after.map_or(Some(WEEK), |at| at.duration_since(SystemTime::now()).ok());
         }
         if !self.held.contains_key(&next) {
-            self.trouble("download a file", error);
+            self.trouble(&format!("download {name}"), error);
         }
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
