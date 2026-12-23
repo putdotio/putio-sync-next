@@ -1,4 +1,4 @@
-use super::super::{Boundary, Fetched, Goal, Outcome, Retry, Source, Started};
+use super::super::{Boundary, Fetched, Goal, Operation, Outcome, Retry, Source, Stage, Started};
 use super::Next;
 use crate::folders::{Catalog, Entry, FileId};
 use crate::planner::Version;
@@ -59,12 +59,16 @@ impl Pair {
             profile: Profile::open(&root)?,
             catalog: listing(files)?,
         };
-        let films = format!(
-            "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'download'\n",
-            pair.local
-        );
+        let films = pair.films();
         pair.configure(&films)?;
         Ok(pair)
+    }
+
+    fn films(&self) -> String {
+        format!(
+            "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'download'\n",
+            self.local
+        )
     }
 
     fn configure(&mut self, folders: &str) -> io::Result<()> {
@@ -107,14 +111,34 @@ impl Pair {
     }
 
     fn publish(&mut self, fetched: Fetched) -> io::Result<Outcome> {
+        let request = fetched.operation().id.clone();
+        let now = SystemTime::now();
+        self.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+        self.commit(&request)
+    }
+
+    fn commit(&mut self, request: &str) -> io::Result<Outcome> {
         let read = || Source::new(self.catalog.clone(), Default::default());
         let now = SystemTime::now();
-        let request = fetched.operation().id.clone();
-        self.profile.finish_fetch(fetched, now, |_| Ok(()))?;
         let profile = &mut self.profile;
-        profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
-        let op = profile.advance(7, &request, Goal::Commit, now, read, |_| Ok(()))?;
+        profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
+        let op = profile.advance(7, request, Goal::Commit, now, read, |_| Ok(()))?;
         Ok(op.outcome)
+    }
+
+    /// Fetch what is missing, if anything, and publish the file.
+    fn complete(&mut self, request: &str, bytes: &[u8]) -> io::Result<Outcome> {
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let now = SystemTime::now();
+        let profile = &mut self.profile;
+        let started = profile.start_fetch(7, request, now, read, |_| Ok(()))?;
+        let Started::Fetch(fetch) = started else {
+            return self.commit(request);
+        };
+        let write = |_: &Operation, offset: u64, stage: &mut Stage<'_>| {
+            stage.write_all(&bytes[usize::try_from(offset).expect("an offset")..])
+        };
+        self.publish(fetch.run(|| false, write))
     }
 }
 
@@ -598,6 +622,256 @@ fn a_file_touched_after_the_worker_read_it_never_blocks_its_update() -> io::Resu
             assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
             assert_eq!(std::fs::read(&file)?, b"new");
         }
+    }
+    Ok(())
+}
+
+impl Pair {
+    /// Restart after a crash at this step of an update, or of a first download.
+    fn interrupted(replaces: bool, step: Boundary) -> io::Result<(Self, String)> {
+        let (mut pair, request) = if replaces {
+            Pair::updated(b"old", b"new")?
+        } else {
+            let mut pair = Pair::new(&[(2, "a", b"new")])?;
+            let request = pair.request(2)?;
+            (pair, request)
+        };
+        let fetched = pair.fetch_apart(&request, b"new")?;
+        let now = SystemTime::now();
+        pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let profile = &mut pair.profile;
+        profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
+        let stop = |at| match at == step {
+            true => Err(io::Error::other("interrupted")),
+            false => Ok(()),
+        };
+        let result = profile.advance(7, &request, Goal::Commit, now, read, stop);
+        assert!(result.is_err());
+        let pair = pair.reopen()?;
+        assert!(pair.profile.operation(7, &request)?.claimed());
+        Ok((pair, request))
+    }
+
+    fn private(&self, name: &str) -> PathBuf {
+        self.local.with_file_name("profile").join(name)
+    }
+
+    fn stuck(&mut self) -> io::Result<Vec<String>> {
+        let source = self.source()?;
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let stuck = survey.stuck.into_iter();
+        Ok(stuck.map(|(_, error)| error.to_string()).collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Nothing,
+    NewVersion,
+    Gone,
+    TwoWay,
+    Unpaired,
+    PausedFirst,
+    ConfigEdited,
+    Edited,
+    Deleted,
+}
+
+fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
+    use Then::{
+        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+    };
+    let case = format!("{replaces} {step:?} {then:?}");
+    let (mut pair, request) = Pair::interrupted(replaces, step)?;
+    let file = pair.local.join("a");
+    match then {
+        Nothing => (),
+        Unpaired => {
+            pair.profile.stop(true)?;
+            pair.configure("")?;
+            pair.profile.stop(false)?;
+        }
+        PausedFirst => {
+            let revision = pair.profile.current()?.0;
+            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+            pair.configure("")?;
+        }
+        ConfigEdited => {
+            std::fs::write(pair.private("config.toml"), "download_limit_kib = 100\n")?;
+            pair.configure("")?;
+        }
+        NewVersion => pair.catalog = listing(&[(2, "a", b"newest")])?,
+        Gone => pair.catalog = listing(&[])?,
+        Edited => std::fs::write(&file, b"mine")?,
+        Deleted => drop(std::fs::remove_file(&file)),
+        TwoWay => {
+            let films = format!(
+                "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'two-way'\n",
+                pair.local
+            );
+            pair.configure(&films)?;
+        }
+    }
+    let old = replaces.then(|| b"old".to_vec());
+    pair.profile.drop_orphans(7)?;
+    assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
+    let found = std::fs::read(&file).ok();
+    if matches!(then, TwoWay | Unpaired | PausedFirst | ConfigEdited) {
+        let arrived = step == Boundary::Installed;
+        let kept = if arrived { Some(b"new".to_vec()) } else { old };
+        assert_eq!(found, kept, "{case}");
+        let outcome = pair.profile.operation(7, &request)?.outcome;
+        let recorded = matches!(outcome, Outcome::Recovered(_));
+        assert!(
+            recorded == arrived && (arrived || outcome == Outcome::Dropped),
+            "{case}"
+        );
+        pair.catalog = listing(&[(2, "a", b"newest")])?;
+        let films = pair.films();
+        pair.configure(&films)?;
+        for _ in 0..3 {
+            for next in pair.survey()? {
+                let request = match next {
+                    Next::Download(id) => pair.request(id)?,
+                    Next::Resume(request) => request,
+                };
+                pair.complete(&request, b"newest")?;
+            }
+            pair.profile.reads.wait_idle();
+        }
+        assert_eq!(std::fs::read(&file)?, b"newest", "{case}");
+        return Ok(());
+    }
+    let mut wanted = old;
+    if then == Edited {
+        wanted = Some(b"mine".to_vec());
+    }
+    if then == Deleted {
+        wanted = found.clone();
+    }
+    assert_eq!(found, wanted, "{case}");
+    for _ in 0..3 {
+        let next = pair.survey()?;
+        pair.profile.reads.wait_idle();
+        let bytes: &[u8] = match then {
+            NewVersion => b"newest",
+            _ => b"new",
+        };
+        let Some(next) = next.first() else {
+            continue;
+        };
+        let request = match next {
+            Next::Download(id) => pair.request(*id)?,
+            Next::Resume(request) => request.clone(),
+        };
+        let outcome = pair.complete(&request, bytes)?;
+        assert!(
+            matches!(outcome, Outcome::Committed(_)),
+            "{case}: {outcome:?}"
+        );
+        wanted = Some(bytes.to_vec());
+    }
+    assert_eq!(std::fs::read(&file).ok(), wanted, "{case}");
+    let expected: Option<&[u8]> = match then {
+        Nothing | Deleted => Some(b"new"),
+        NewVersion => Some(b"newest"),
+        Edited => Some(b"mine"),
+        _ => replaces.then_some(b"old"),
+    };
+    assert_eq!(wanted.as_deref(), expected, "{case}");
+    assert_eq!(pair.survey()?, [], "{case}");
+    Ok(())
+}
+
+/// Whatever happens after an update was interrupted, the folder holds a whole file under its
+/// name, and nothing waits for the user.
+#[test]
+fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
+    use Then::{
+        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+    };
+    let steps = [
+        (false, Boundary::Ambiguous),
+        (false, Boundary::Installed),
+        (true, Boundary::Ambiguous),
+        (true, Boundary::Backup),
+        (true, Boundary::Installed),
+    ];
+    std::thread::scope(|scope| {
+        for (replaces, step) in steps {
+            scope.spawn(move || {
+                for then in [
+                    Nothing,
+                    NewVersion,
+                    Gone,
+                    TwoWay,
+                    Unpaired,
+                    PausedFirst,
+                    ConfigEdited,
+                    Edited,
+                    Deleted,
+                ] {
+                    // Deleting the old version first is an ordinary conflict.
+                    if (step, then) == (Boundary::Ambiguous, Deleted) {
+                        continue;
+                    }
+                    interrupt(replaces, step, then).expect("an undone update");
+                }
+            });
+        }
+    });
+}
+
+/// A program that still has a file open can change it after Sync moved it.
+#[test]
+fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
+    for step in [Boundary::Backup, Boundary::Installed] {
+        for occupied in [false, true] {
+            let (mut pair, request) = Pair::interrupted(true, step)?;
+            let (file, backup) = (pair.local.join("a"), format!("{request}.previous"));
+            std::fs::write(pair.private(&backup), b"mine")?;
+            if occupied {
+                std::fs::write(&file, b"other")?;
+                let stuck = pair.stuck()?;
+                assert!(stuck[0].contains(&backup), "{stuck:?}");
+                assert_eq!(std::fs::read(&file)?, b"other");
+                std::fs::rename(pair.private(&backup), pair.local.join("saved"))?;
+            }
+            assert_eq!(pair.stuck()?, [""; 0]);
+            let kept = if occupied { "saved" } else { "a" };
+            assert_eq!(std::fs::read(pair.local.join(kept))?, b"mine", "{step:?}");
+            assert_eq!(std::fs::read(&file)?.len(), if occupied { 5 } else { 4 });
+        }
+    }
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let stage = format!("{request}.stage");
+    std::fs::write(pair.private(&stage), b"mine")?;
+    for _ in 0..2 {
+        let stuck = pair.stuck()?;
+        assert!(stuck[0].contains(&stage), "{stuck:?}");
+        assert_eq!(std::fs::read(pair.private(&stage))?, b"mine");
+    }
+    std::fs::rename(pair.private(&stage), pair.local.join("saved"))?;
+    assert_eq!(pair.stuck()?, [""; 0]);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    Ok(())
+}
+
+#[test]
+fn an_edit_in_private_storage_returns_before_its_pair_is_removed() -> io::Result<()> {
+    for pause in [false, true] {
+        let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+        std::fs::write(pair.private(&format!("{request}.previous")), b"mine")?;
+        if pause {
+            let revision = pair.profile.current()?.0;
+            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+        }
+        pair.configure("")?;
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"mine");
     }
     Ok(())
 }

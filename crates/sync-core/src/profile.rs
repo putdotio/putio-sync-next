@@ -403,6 +403,11 @@ impl Profile {
         {
             return Err(io::Error::other(STALE));
         }
+        Self::saved_settings(active, account)
+    }
+
+    /// The settings in use, even while an edit of the file waits for a review.
+    fn saved_settings(active: &str, account: u64) -> io::Result<Settings> {
         Ok(parse(active)?.2.remove(&account).unwrap_or_default())
     }
 
@@ -524,6 +529,9 @@ impl Profile {
         if paused == status.paused {
             return Ok(());
         }
+        if paused {
+            self.return_files()?;
+        }
         let mut bindings = self.bindings.clone();
         bindings.pause(catalog.account(), name, paused)?;
         self.commit(self.active.clone(), bindings)
@@ -591,6 +599,7 @@ impl Profile {
         if proposal.text == self.active {
             return Ok(());
         }
+        self.return_files()?;
         let bindings = proposal.preview.bind(&self.root)?;
         if proposal.observed == proposal.text {
             if self.config()? != proposal.text {
