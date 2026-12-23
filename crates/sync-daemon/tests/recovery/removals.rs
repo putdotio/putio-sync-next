@@ -1504,7 +1504,7 @@ fn interrupted_rescan_cannot_invalidate_a_later_manual_download() -> io::Result<
 }
 
 #[test]
-fn reused_stage_inode_cannot_publish_over_a_missing_baseline() -> io::Result<()> {
+fn a_download_with_the_inode_of_a_deleted_file_keeps_both_known() -> io::Result<()> {
     reused_stage_inode(false)?;
     reused_stage_inode(true)
 }
@@ -1552,29 +1552,25 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     .unwrap();
     drop(db);
     let owner = case.start()?;
-    let cursor = case.call(Command::Snapshot)?.cursor;
-    let error = case.call(commit(SECOND)).unwrap_err();
-    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
-    let target = case.local.join("other");
-    if installed {
-        assert!(error.to_string().contains("rollback"), "{error}");
-        assert_eq!(fs::read(&target)?, b"next");
-        assert_eq!(
-            case.status(op(SECOND, Step::Rollback))?,
-            Outcome::RolledBack
-        );
-        assert_eq!(fs::read(stage)?, b"next");
+    let done = if installed {
+        Outcome::Recovered
     } else {
-        assert!(error.to_string().contains("Cancel"), "{error}");
-        assert_eq!(fs::read(stage)?, b"next");
-        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
-    }
-    assert!(!target.try_exists()?);
+        Outcome::Committed
+    };
+    assert_eq!(case.status(commit(SECOND))?, done);
+    let target = case.local.join("other");
+    assert_eq!(fs::read(&target)?, b"next");
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert!(!stage.try_exists()?);
     drop(owner);
     let _owner = case.start()?;
     assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
-    case.commit(THIRD, 4)?;
-    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
+    case.files(&[(2, MOVIE, b"newer"), (4, "other", b"next")])?;
+    case.commit(THIRD, 2)?;
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"newer");
+    assert_eq!(fs::read(target)?, b"next");
     assert!(case.plan()?.is_empty());
     Ok(())
 }
