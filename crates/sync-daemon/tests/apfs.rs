@@ -131,7 +131,10 @@ fn check_original_plan(profile: &Path) -> io::Result<()> {
     .map(|(id, path)| PlanItem {
         path: path.into(),
         remote: Some(id),
-        action: Action::Download,
+        action: match id {
+            5 | 6 => Action::Download,
+            _ => Action::Unlisted,
+        },
     });
     assert_eq!(pair_plan(profile, "films")?.items, expected);
     assert_eq!(pair_plan(profile, "films")?.items, expected);
@@ -241,7 +244,7 @@ fn check_nested_volume(profile: &Path, original: &str) -> io::Result<()> {
         PlanItem {
             path: "Static Bloom – Main Theme.flac".into(),
             remote: Some(4),
-            action: Action::Download,
+            action: Action::Unlisted,
         },
         PlanItem {
             path: "song.flac".into(),
