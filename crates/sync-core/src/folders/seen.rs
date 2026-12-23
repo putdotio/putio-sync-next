@@ -113,3 +113,40 @@ impl Seen {
         Ok(())
     }
 }
+
+#[test]
+fn an_edit_that_restores_the_modified_time_is_read_again() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (path, dir) = (temp.path().join("film"), File::open(temp.path())?);
+    std::fs::write(&path, b"old")?;
+    let seen = Seen::default();
+    let content = |name| -> io::Result<_> { Ok(seen.receipt(&dir, name)?.map(|r| r.content)) };
+    assert_eq!(content("film")?, Some(Verified::of(b"old")));
+    let modified = path.metadata()?.modified()?;
+    std::fs::write(&path, b"new")?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    assert_eq!(path.metadata()?.modified()?, modified);
+    assert_eq!(content("film")?, Some(Verified::of(b"new")));
+    Ok(())
+}
+
+#[test]
+fn an_edit_during_a_move_is_read_again() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (path, dir) = (temp.path().join("film"), File::open(temp.path())?);
+    for (edit, known) in [(None, true), (Some(b"new"), false)] {
+        std::fs::write(&path, b"old")?;
+        let seen = Seen::default();
+        seen.receipt(&dir, "film")?;
+        if let Some(bytes) = edit {
+            std::fs::write(&path, bytes)?;
+        }
+        std::fs::rename(&path, temp.path().join("moved"))?;
+        seen.moved(&dir, "moved")?;
+        assert_eq!(seen.reading(&dir, "moved")?.is_some(), known);
+    }
+    Ok(())
+}

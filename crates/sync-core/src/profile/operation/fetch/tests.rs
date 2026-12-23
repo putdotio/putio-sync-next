@@ -311,3 +311,36 @@ fn a_file_published_right_after_it_was_written_is_not_read_again() -> io::Result
     assert!(profile.plan(&catalog, "films")?.is_empty());
     Ok(())
 }
+
+#[test]
+fn an_unread_file_waits_when_put_io_renames_or_removes_it() -> io::Result<()> {
+    use crate::folders::{Entry, FileId};
+    use crate::planner::{Side, Version};
+    let named = |name: Option<&str>| {
+        let entry = name.map(|name| Entry {
+            id: FileId::new(42),
+            parent: FileId::ROOT,
+            name: name.into(),
+            directory: false,
+            version: Some(Version::of(b"abc")),
+        });
+        Catalog::new(7, entry)?.with_complete_trees(&[FileId::ROOT])
+    };
+    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, b"abc")?;
+    profile.stop(true)?;
+    std::fs::write(base.join("films/fixture.bin"), b"abc")?;
+    let changes = [
+        (named(Some("renamed.bin"))?, Action::RenameLocal),
+        (named(None)?, Action::ReviewMissing(Side::Remote)),
+    ];
+    for (changed, _) in &changes {
+        let plan = profile.plan(changed, "films")?;
+        assert_eq!(plan[0].action, Action::Checking);
+    }
+    profile.stop(false)?;
+    for (changed, action) in &changes {
+        assert_eq!(settled(&profile, changed)?, Some(*action));
+    }
+    Ok(())
+}
