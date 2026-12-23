@@ -30,6 +30,8 @@ pub struct Network {
     pub window: Duration,
     /// When to download. `None` keeps folder pairs plan-only.
     pub downloads: Option<Schedule>,
+    /// The clock for the waits of downloads.
+    pub clock: fn() -> SystemTime,
 }
 
 impl From<ClientBuilder> for Network {
@@ -38,6 +40,7 @@ impl From<ClientBuilder> for Network {
             client,
             window: Duration::from_secs(60),
             downloads: None,
+            clock: SystemTime::now,
         }
     }
 }

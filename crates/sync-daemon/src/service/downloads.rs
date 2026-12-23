@@ -37,6 +37,8 @@ pub struct Schedule {
 struct Backoff {
     failures: u32,
     until: Option<Instant>,
+    /// Why the file waits.
+    reason: Option<String>,
 }
 
 impl Backoff {
@@ -143,13 +145,14 @@ impl Pair {
                 eprintln!("{text}");
                 self.held.insert(next.clone(), text);
             }
-            wait = after.map_or(Some(WEEK), |at| at.duration_since(SystemTime::now()).ok());
+            wait = after.map_or(Some(WEEK), |at| at.duration_since(profile.now()).ok());
         }
-        if !self.held.contains_key(&next) {
-            self.trouble(&format!("download {name}"), error);
-        }
+        let reason = (!self.held.contains_key(&next))
+            .then(|| format!("Cannot download {name}: {error}"))
+            .inspect(|text| eprintln!("{text}"));
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
+        later.reason = reason;
         if let Some(wait) = wait {
             later.until = Some(Instant::now() + wait);
         }
@@ -205,8 +208,7 @@ impl Pair {
     }
 
     fn recovered(&mut self) {
-        let waits = self.later.keys().any(|next| !self.held.contains_key(next));
-        if !waits && self.full.is_none() && self.checks.failures == 0 {
+        if self.full.is_none() && self.checks.failures == 0 {
             self.trouble = None;
         }
     }
@@ -300,7 +302,12 @@ impl Downloads {
             return Some("Downloads wait. put.io does not answer.".into());
         }
         let mut found = self.pairs.iter().filter_map(|(name, pair)| {
-            let trouble = pair.trouble.as_ref().or(pair.held.values().next())?;
+            let mut waiting = pair
+                .later
+                .values()
+                .filter_map(|later| later.reason.as_ref());
+            let file = waiting.next().or(pair.held.values().next());
+            let trouble = pair.trouble.as_ref().or(file)?;
             Some(format!("{name}: {trouble}"))
         });
         found.next().or_else(|| {
@@ -680,7 +687,7 @@ impl Downloads {
         };
         let cancelled = *worker.cancel.borrow();
         let next = Next::Resume(worker.request.clone());
-        let now = SystemTime::now();
+        let now = profile.now();
         let finished = match ended {
             Ok((_, fetched)) => profile.finish_fetch(fetched, now, |_| Ok(())),
             Err(error) => Err(io::Error::other(error)),
@@ -823,7 +830,7 @@ fn begin(
             request
         }
     };
-    let now = SystemTime::now();
+    let now = profile.now();
     let read = || Ok(source.clone());
     match profile.start_fetch(account, &request, now, read, |_| Ok(()))? {
         Started::Fetch(fetch) => Ok(Some(fetch)),
@@ -834,7 +841,8 @@ fn begin(
 fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) -> io::Result<()> {
     for goal in [Goal::Verify, Goal::Commit] {
         let read = || Ok(source.clone());
-        profile.advance(account, request, goal, SystemTime::now(), read, |_| Ok(()))?;
+        let now = profile.now();
+        profile.advance(account, request, goal, now, read, |_| Ok(()))?;
     }
     Ok(())
 }
@@ -865,7 +873,7 @@ fn a_new_request_keeps_the_wait_after_earlier_failures() {
     let (file, request) = (Next::Download(5), Next::Resume("request".into()));
     let failed = Backoff {
         failures: 3,
-        until: None,
+        ..Backoff::default()
     };
     pair.later.insert(file.clone(), failed);
     pair.aside.insert(file.clone());

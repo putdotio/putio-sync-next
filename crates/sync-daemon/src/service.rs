@@ -62,6 +62,7 @@ pub fn run(network: Network) -> io::Result<()> {
     };
     #[cfg(not(feature = "fixture"))]
     let catalog = None;
+    let profile = profile.with_clock(network.clock);
     let schedule = network.downloads;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

@@ -179,7 +179,11 @@ impl Retry {
 
     /// New bytes do not prove that this problem is over.
     fn persists(&self) -> bool {
-        matches!(self.reason, ReadFailure::Damaged | ReadFailure::Refused(_))
+        self.refused() || self.reason == ReadFailure::Damaged
+    }
+
+    pub(super) fn refused(&self) -> bool {
+        matches!(self.reason, ReadFailure::Refused(_))
     }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {
@@ -213,7 +217,12 @@ impl Retry {
     }
 
     fn wait(attempts: u8, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
-        let backoff = 1000_u64 << (attempts - 1);
+        let backoff = match (reason, attempts) {
+            // A short fault at put.io can refuse every file.
+            (ReadFailure::Refused(_), 1) => 60_000,
+            (ReadFailure::Refused(_), _) => 900_000,
+            _ => 1000_u64 << (attempts - 1),
+        };
         let jitter = getrandom::u64().map_err(|_| io::Error::other("Cannot schedule retry."))?
             % (backoff / 2);
         let after = now

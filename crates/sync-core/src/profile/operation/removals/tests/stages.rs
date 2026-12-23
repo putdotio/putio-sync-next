@@ -1,5 +1,6 @@
 use super::super::{REPORTS, Survey};
 use super::*;
+use crate::profile::Refusal;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -553,6 +554,49 @@ fn other_failures_never_reset_the_count_of_lost_files() -> io::Result<()> {
             }
             let ended = pair.attempt(Next::Resume(request), now);
             assert_eq!(ended.is_ok(), reset, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refusals_wait_a_minute_and_then_a_quarter_of_an_hour_across_restarts() -> io::Result<()> {
+    let refused = || io::Error::from(Refusal::Missing);
+    let cut = || Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    for (refuses, waits) in [(true, [60, 900]), (false, [1, 2])] {
+        let mut pair = Pair::new(&[(2, "a", NEW)])?;
+        let request = pair.request(2)?;
+        let mut now = SystemTime::now();
+        for wait in waits.map(Some).into_iter().chain([None]) {
+            let read = || Source::new(pair.catalog.clone(), Default::default());
+            let profile = &mut pair.profile;
+            let Started::Fetch(fetch) = profile.start_fetch(7, &request, now, read, |_| Ok(()))?
+            else {
+                panic!("nothing to fetch");
+            };
+            let fetched = fetch.run(
+                || false,
+                |_, _, _| Err(if refuses { refused() } else { cut() }),
+            );
+            assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+            for _ in 0..3 {
+                pair = pair.reopen()?;
+            }
+            let retry = pair.profile.operation(7, &request)?.retry;
+            let after = retry.expect("a retry").automatic_after();
+            let Some(wait) = wait.map(Duration::from_secs) else {
+                assert_eq!(after, None);
+                break;
+            };
+            let after = after.expect("another attempt");
+            assert!((now + wait..now + wait * 3 / 2).contains(&after));
+            let early = after - Duration::from_millis(1);
+            let read = || Source::new(pair.catalog.clone(), Default::default());
+            let started = pair
+                .profile
+                .start_fetch(7, &request, early, read, |_| Ok(()));
+            assert!(started.is_err());
+            now = after;
         }
     }
     Ok(())

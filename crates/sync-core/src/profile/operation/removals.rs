@@ -453,7 +453,16 @@ impl Profile {
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
-                    survey.next.push_back(Next::Resume(op.id));
+                    let refused = op.retry.filter(Retry::refused);
+                    let waits =
+                        |retry: &Retry| retry.automatic_after().is_none_or(|at| at > self.now());
+                    match refused.filter(waits) {
+                        Some(retry) => {
+                            let error = io::Error::other(op.advice(&retry));
+                            survey.stuck.push((op.id, error));
+                        }
+                        None => survey.next.push_back(Next::Resume(op.id)),
+                    }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
                 previous if item.action == Action::Download => {
@@ -670,7 +679,7 @@ impl Profile {
     fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
         let attempts = if lost {
             let lost = (op.lost + 1).min(Retry::LIMIT);
-            let wait = Retry::wait(lost, SystemTime::now(), ReadFailure::Lost)?;
+            let wait = Retry::wait(lost, self.now(), ReadFailure::Lost)?;
             (lost, Some(wait))
         } else {
             (op.lost, op.retry)
