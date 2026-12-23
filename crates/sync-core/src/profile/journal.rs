@@ -1105,17 +1105,7 @@ impl Digests {
             .map_err(sql)?;
         let rows = select
             .query_map([scope], |row| {
-                let size = row.get(1)?;
-                let stamp = Stamp {
-                    size,
-                    modified: row.get(2)?,
-                    changed: row.get(3)?,
-                };
-                let crc32 = row.get(4)?;
-                let content = Verified {
-                    version: Version { size, crc32 },
-                    sha256: row.get(5)?,
-                };
+                let (stamp, content) = Self::decode(row)?;
                 Ok((
                     row.get::<_, i64>(0)?.cast_unsigned(),
                     (stamp, Some(content)),
@@ -1123,6 +1113,32 @@ impl Digests {
             })
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    pub(super) fn one(&self, scope: &[u8], inode: u64) -> io::Result<Option<(Stamp, Verified)>> {
+        let db = self.0.lock()?;
+        db.query_row(
+            "SELECT inode,size,modified,changed,crc32,sha256 FROM digests WHERE scope=?1 AND inode=?2",
+            params![scope, inode.cast_signed()],
+            Self::decode,
+        )
+        .optional()
+        .map_err(sql)
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Stamp, Verified)> {
+        let size = row.get(1)?;
+        let stamp = Stamp {
+            size,
+            modified: row.get(2)?,
+            changed: row.get(3)?,
+        };
+        let version = Version {
+            size,
+            crc32: row.get(4)?,
+        };
+        let sha256 = row.get(5)?;
+        Ok((stamp, Verified { version, sha256 }))
     }
 
     pub(super) fn forget(&self, scope: &[u8], inodes: &[u64]) -> io::Result<()> {

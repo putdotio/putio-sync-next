@@ -312,12 +312,20 @@ pub(crate) fn read_existing(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many files this thread has read from the first byte.
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read an open file from its first byte, as long as it keeps this stamp.
 pub(super) fn read_through(
     source: &mut File,
     stamp: &Stamp,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Outcome> {
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
     source.rewind()?;
     let mut hash = Digests::default();
     let mut buffer = vec![0; stamp.size.clamp(1, 1024 * 1024) as usize];
@@ -391,6 +399,8 @@ pub(crate) fn capture(
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         result => File::from(result?),
     };
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
     let before = file.metadata()?;
     let changed =
         || io::Error::other("File identity changed. Keep both copies and inspect the folder.");

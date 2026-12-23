@@ -7,6 +7,8 @@ mod seen;
 pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
+#[cfg(test)]
+pub(crate) use local::READS;
 pub(crate) use local::{
     Outcome, Root, Staging, Stamp, Volume, capture, create_folders, destination_parent,
     directory_key, first_missing, read_existing, receipt, volume,

@@ -83,7 +83,7 @@ impl Profile {
     ) -> io::Result<Operation> {
         observe(Boundary::ConfirmingRemoval)?;
         let id = op.mapping.id;
-        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), false)?;
+        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), (false, true))?;
         if op.directory != poll.baseline.directory
             || op.identity != poll.identity
             || op.subfolder != poll.subfolder

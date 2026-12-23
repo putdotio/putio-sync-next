@@ -21,6 +21,18 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    pub(crate) fn receipt(&self) -> Receipt {
+        Receipt {
+            identity: self.key.1,
+            content: self.content,
+        }
+    }
+
+    /// Whether this file still has the inode, size and times that it had when it was read.
+    pub(crate) fn describes(&self, dir: &File, name: &str) -> io::Result<bool> {
+        Ok(look(dir, name)? == Some((self.key, self.stamp)))
+    }
+
     /// Read a file from its first byte. `None` means that it changed meanwhile.
     pub(crate) fn of(file: &mut File, cancelled: impl Fn() -> bool) -> io::Result<Option<Self>> {
         let Some(stamp) = Stamp::of(&fstat(&*file)?) else {
@@ -41,7 +53,14 @@ impl Reading {
 
 /// Files whose bytes were read before. A file with another stamp is read again.
 #[derive(Default)]
-pub(crate) struct Seen(RefCell<BTreeMap<Key, Reading>>);
+pub(crate) struct Seen(RefCell<Readings>);
+
+#[derive(Default)]
+struct Readings {
+    next: u64,
+    /// The oldest reading leaves first.
+    readings: BTreeMap<Key, (u64, Reading)>,
+}
 
 fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
     let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -58,26 +77,69 @@ fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
 impl Seen {
     pub(crate) fn learn(&self, reading: Reading) {
         let mut seen = self.0.borrow_mut();
-        if seen.len() >= LIMIT {
-            seen.clear();
+        let next = seen.next;
+        seen.next += 1;
+        seen.readings.insert(reading.key, (next, reading));
+        if seen.readings.len() > LIMIT {
+            let oldest = seen.readings.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(key) = oldest.map(|(key, _)| *key) {
+                seen.readings.remove(&key);
+            }
         }
-        seen.insert(reading.key, reading);
     }
 
     pub(crate) fn reading(&self, dir: &File, name: &str) -> io::Result<Option<Reading>> {
         let Some((key, stamp)) = look(dir, name)? else {
             return Ok(None);
         };
-        let seen = self.0.borrow().get(&key).copied();
+        let seen = self
+            .0
+            .borrow()
+            .readings
+            .get(&key)
+            .map(|(_, reading)| *reading);
         Ok(seen.filter(|reading| reading.stamp == stamp))
+    }
+
+    /// What is known about a file, without reading it. A file that was not read yet is an error.
+    pub(crate) fn known(&self, dir: &File, name: &str) -> io::Result<Option<Receipt>> {
+        if let Some(reading) = self.reading(dir, name)? {
+            return Ok(Some(reading.receipt()));
+        }
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "A local file changed. Wait until Sync has read it.",
+            )),
+        }
+    }
+
+    /// Use a saved digest, as long as the file keeps the stamp that belongs to it.
+    pub(crate) fn recall(
+        &self,
+        dir: &File,
+        name: &str,
+        saved: impl FnOnce(u64) -> io::Result<Option<(Stamp, Verified)>>,
+    ) -> io::Result<()> {
+        if self.reading(dir, name)?.is_none()
+            && let Some((key, stamp)) = look(dir, name)?
+            && let Some((at, content)) = saved(key.1)?
+            && at == stamp
+        {
+            self.learn(Reading {
+                key,
+                stamp,
+                content,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn receipt(&self, dir: &File, name: &str) -> io::Result<Option<Receipt>> {
         if let Some(reading) = self.reading(dir, name)? {
-            return Ok(Some(Receipt {
-                identity: reading.key.1,
-                content: reading.content,
-            }));
+            return Ok(Some(reading.receipt()));
         }
         let mut before = look(dir, name)?;
         if let Some((_, stamp)) = before {
@@ -105,7 +167,7 @@ impl Seen {
     /// Moving a file changes its stamp but not its bytes.
     pub(crate) fn moved(&self, dir: &File, name: &str) -> io::Result<()> {
         if let Some((key, stamp)) = look(dir, name)?
-            && let Some(reading) = self.0.borrow_mut().get_mut(&key)
+            && let Some((_, reading)) = self.0.borrow_mut().readings.get_mut(&key)
             && (reading.stamp.size, reading.stamp.modified) == (stamp.size, stamp.modified)
         {
             reading.stamp = stamp;
@@ -150,5 +212,31 @@ fn an_edit_during_a_move_is_read_again() -> io::Result<()> {
         seen.moved(&dir, "moved")?;
         assert_eq!(seen.reading(&dir, "moved")?.is_some(), known);
     }
+    Ok(())
+}
+
+#[test]
+fn a_full_cache_keeps_the_latest_readings() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = File::open(temp.path())?;
+    let seen = Seen::default();
+    let mut readings = Vec::new();
+    for name in ["first", "second"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, name)?;
+        readings.push(Reading::of(&mut File::open(path)?, || false)?.expect("a reading"));
+    }
+    for inode in 0..LIMIT as u64 - 1 {
+        seen.learn(Reading {
+            key: (0, inode),
+            ..readings[0]
+        });
+    }
+    for reading in readings {
+        seen.learn(reading);
+    }
+    assert!(seen.reading(&dir, "first")?.is_some());
+    assert!(seen.reading(&dir, "second")?.is_some());
+    assert_eq!(seen.0.borrow().readings.len(), LIMIT);
     Ok(())
 }
