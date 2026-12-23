@@ -8,7 +8,7 @@ use super::{
 };
 use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Successor,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder, Successor,
     create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Baseline, Receipt};
@@ -417,7 +417,7 @@ impl Profile {
                     let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
                     let follows = |file: Receipt, parent, name: &str| {
                         version != file.content.version
-                            && scan.observed.contains(file.identity)
+                            && scan.observed.holds(&file)
                             && catalog.matches_file(id, parent, name)
                             && allowed()
                     };
@@ -504,7 +504,21 @@ impl Profile {
         if !self.journal.is_restoring(&key, id) && self.journal.held(&key, &missing) {
             return Ok(false);
         }
-        create_folders(&dir, folder)?;
+        let above: BTreeMap<_, _> = source.catalog.folders_above(remote, id).collect();
+        let above: BTreeMap<_, _> = above.into_iter().map(|(id, path)| (path, id)).collect();
+        create_folders(&dir, folder, |path, new| {
+            let subfolder = Subfolder {
+                root: remote,
+                root_identity: root.key()?,
+                path: path.to_owned(),
+            };
+            let directory = Directory {
+                parent: *above.get(path).ok_or_else(stale)?,
+                ..directory.clone()
+            };
+            let known = self.journal.baseline(directory, &subfolder.key(new)?)?;
+            Ok(!known.files.is_empty())
+        })?;
         Ok(true)
     }
 

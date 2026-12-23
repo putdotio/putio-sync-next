@@ -45,6 +45,8 @@ impl Budget {
 }
 
 pub(super) const MARKER: &str = ".putio-sync-root";
+/// How many new folders may get the identity of a known one before Sync takes what it gets.
+const FOLDERS: usize = 16;
 const STAGING: &str = ".putio-sync-stage-";
 const SAFE: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
@@ -544,20 +546,64 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
     Ok(None)
 }
 
-/// Create the missing parts of a folder path. An existing folder stays as it is.
-pub(crate) fn create_folders(root: &File, path: &Path) -> io::Result<()> {
+/// Create the missing parts of a folder path. An existing folder stays as it is. A file system can
+/// give a new folder the inode of a deleted one, so `taken` tells whether Sync knows another folder
+/// by this identity. The new folder then gets another inode.
+pub(crate) fn create_folders(
+    root: &File,
+    path: &Path,
+    mut taken: impl FnMut(&Path, &File) -> io::Result<bool>,
+) -> io::Result<()> {
     let mut dir = root.try_clone()?;
+    let mut made = std::path::PathBuf::new();
     for part in path.components() {
         let Component::Normal(name) = part else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        match rustix::fs::mkdirat(&dir, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
-            Ok(()) => dir.sync_all()?,
-            Err(rustix::io::Errno::EXIST) => (),
-            Err(error) => return Err(super::write_error(error)),
+        made.push(name);
+        let create = || match rustix::fs::mkdirat(&dir, name, Mode::RWXU | Mode::RWXG | Mode::RWXO)
+        {
+            Ok(()) => dir.sync_all().map(|()| true),
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(error) => Err(super::write_error(error)),
+        };
+        let mut held = Vec::new();
+        while create()? && held.len() < FOLDERS {
+            let new = child(&dir, name)?;
+            if !taken(&made, &new)? {
+                break;
+            }
+            // An open folder keeps its inode, so the next one gets another.
+            held.push(new);
+            if rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_err() {
+                break;
+            }
         }
         dir = child(&dir, name)?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_never_keeps_the_identity_of_a_known_one() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = File::open(temp.path())?;
+    let mut known = Vec::new();
+    create_folders(&root, Path::new("Show/Season"), |path, new| {
+        let taken = path == Path::new("Show/Season") && known.len() < 3;
+        if taken {
+            known.push(new.metadata()?.ino());
+        }
+        Ok(taken)
+    })?;
+    let last = temp.path().join("Show/Season").metadata()?.ino();
+    known.push(last);
+    let all: std::collections::BTreeSet<_> = known.iter().collect();
+    assert_eq!((known.len(), all.len()), (4, 4));
+    create_folders(&root, Path::new("Show/Season"), |_, _| {
+        panic!("an existing folder stays")
+    })?;
+    assert_eq!(temp.path().join("Show/Season").metadata()?.ino(), last);
     Ok(())
 }
 

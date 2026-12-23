@@ -84,7 +84,9 @@ pub(crate) struct Tracked {
 #[derive(Debug)]
 pub(crate) struct Observed {
     items: BTreeSet<u64>,
-    contents: BTreeMap<u64, Verified>,
+    files: BTreeMap<u64, Stamp>,
+    /// What is known about unchanged files. `None` stands for a file that cannot be read.
+    contents: BTreeMap<u64, Option<Verified>>,
 }
 
 impl Observed {
@@ -95,8 +97,15 @@ impl Observed {
     /// Whether the folder pair still holds this file. The number of a deleted file can belong to
     /// another file now.
     pub fn holds(&self, file: &Receipt) -> bool {
-        let content = self.contents.get(&file.identity);
-        self.contains(file.identity) && content.is_none_or(|content| *content == file.content)
+        let same = |stamp: &Stamp| stamp.size == file.content.version.size;
+        let content = self.contents.get(&file.identity).copied().flatten();
+        self.files.get(&file.identity).is_some_and(same)
+            && content.is_none_or(|content| content == file.content)
+    }
+
+    /// Whether only the bytes of another file can tell if it is this one.
+    fn unsure(&self, file: &Receipt) -> bool {
+        self.holds(file) && !self.contents.contains_key(&file.identity)
     }
 }
 
@@ -320,10 +329,16 @@ impl Settings {
         let current = current.filter(|(inode, (at, _))| stamps.get(inode) == Some(at));
         let observed = Observed {
             items: local.values().filter_map(|item| item.identity).collect(),
+            files: stamps.clone(),
             contents: current
-                .filter_map(|(&inode, &(_, content))| Some((inode, content?)))
+                .map(|(&inode, &(_, content))| (inode, content))
                 .collect(),
         };
+        let places = local.iter();
+        let places: BTreeMap<_, _> = places
+            .filter(|(_, item)| matches!(item.kind, Kind::File(_)))
+            .filter_map(|(path, item)| Some((item.identity?, path)))
+            .collect();
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -548,6 +563,20 @@ impl Settings {
                     }
                 }
             }
+            if pair.mode == Mode::Download {
+                let known = saved.files.iter();
+                let known: BTreeMap<_, _> = known
+                    .filter_map(|(&id, file)| Some((file.identity, (saved.names.get(id)?, file))))
+                    .collect();
+                for item in &mut observations {
+                    if let Some((mapping, file)) = item.identity.and_then(|id| known.get(&id))
+                        && mapping.local != item.name
+                        && !observed.holds(file)
+                    {
+                        item.identity = None;
+                    }
+                }
+            }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
             let mut plan = saved
                 .plan(
@@ -610,6 +639,32 @@ impl Settings {
                     && pair.mode == Mode::Download
                 {
                     let restoring = restoring.contains(&id);
+                    let last = record.map(|(_, file, _)| file);
+                    let last = last.or_else(|| installed.get(&id).copied().filter(|_| !restoring));
+                    let gone = record.is_none_or(|(.., mapping)| {
+                        !local.contains_key(&prefix.join(&mapping.local))
+                    });
+                    if file.is_none()
+                        && gone
+                        && matches!(
+                            change.action,
+                            Action::Conflict
+                                | Action::Download
+                                | Action::ReviewMissing(Side::Local)
+                        )
+                        && let Some(last) = last.filter(|last| observed.unsure(last))
+                        && let Some(path) = places.get(&last.identity)
+                    {
+                        let next = Unread {
+                            path: (*path).clone(),
+                            inode: last.identity,
+                            stamp: observed.files[&last.identity],
+                        };
+                        if !unread.contains(&next) {
+                            unread.push_back(next);
+                        }
+                        change.action = Action::Checking;
+                    }
                     if restoring && change.action == Action::Matched {
                         returned.push(id);
                     }

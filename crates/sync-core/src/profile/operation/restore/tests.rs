@@ -874,3 +874,158 @@ fn a_cancelled_version_keeps_a_deleted_file_unrecorded_under_any_id() -> io::Res
     }
     Ok(())
 }
+
+impl Pair {
+    /// Act like a file system that gave the inode of this deleted file to another item.
+    fn reuse(self, id: u64, inode: u64) -> io::Result<Self> {
+        let root = self.private("");
+        let path = self.private("runtime.sqlite");
+        let Self {
+            _temp,
+            local,
+            profile,
+            catalog,
+        } = self;
+        drop(profile);
+        let db = rusqlite::Connection::open(path).expect("a journal");
+        let rows = |table: &str, column: &str| -> Vec<(i64, serde_json::Value)> {
+            let mut select = db
+                .prepare(&format!("SELECT rowid,{column} FROM {table}"))
+                .expect("a table");
+            let rows = select
+                .query_map([], |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))
+                .expect("rows");
+            rows.map(|row| {
+                let (at, data) = row.expect("a row");
+                (at, serde_json::from_slice(&data).expect("JSON"))
+            })
+            .collect()
+        };
+        let save = |table: &str, column: &str, at: i64, value: &serde_json::Value| {
+            let data = serde_json::to_vec(value).expect("JSON");
+            let update = format!("UPDATE {table} SET {column}=?2 WHERE rowid=?1");
+            db.execute(&update, rusqlite::params![at, data])
+                .expect("an update");
+        };
+        let mut changed = 0;
+        for (at, mut op) in rows("operations", "data") {
+            if op["mapping"]["id"] == id {
+                for outcome in ["Committed", "Recovered", "Removed"] {
+                    if let Some(file) = op["outcome"].get_mut(outcome) {
+                        file["identity"] = inode.into();
+                        changed += 1;
+                    }
+                }
+                save("operations", "data", at, &op);
+            }
+        }
+        assert!(changed > 0);
+        for (at, mut files) in rows("directories", "files") {
+            if let Some(file) = files.get_mut(id.to_string()) {
+                file["identity"] = inode.into();
+                save("directories", "files", at, &files);
+            }
+        }
+        drop(db);
+        Ok(Self {
+            _temp,
+            local,
+            profile: Profile::open(&root)?,
+            catalog,
+        })
+    }
+
+    fn inode(&self, path: &str) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(self.local.join(path))?.ino())
+    }
+}
+
+/// ext4 gives the inode of a deleted file to the next new file at once.
+#[test]
+fn a_deleted_file_is_known_although_another_item_has_its_inode() -> io::Result<()> {
+    for (folder, item, bytes) in [
+        (false, "Other/03.mkv", None),
+        (false, "Show/mine", Some(&b"longer"[..])),
+        (false, "Show/mine", Some(b"six")),
+        (false, "Other/mine", Some(b"six")),
+        (false, "Show/folder", None),
+        (true, "Other/mine", Some(b"longer")),
+        (true, "Other/mine", Some(b"six")),
+        (true, "Other", None),
+    ] {
+        let case = format!("{folder} {item} {bytes:?}");
+        let mut pair = synced()?;
+        pair.delete(if folder { "Show" } else { "Show/02.mkv" })?;
+        match bytes {
+            Some(bytes) => fs::write(pair.local.join(item), bytes)?,
+            None if item == "Show/folder" => fs::create_dir(pair.local.join(item))?,
+            None => (),
+        }
+        let inode = pair.inode(item)?;
+        let mut pair = pair.reuse(3, inode)?;
+        for _ in 0..3 {
+            assert_eq!(pair.reread()?, [], "{case}");
+        }
+        let gone = if folder { vec![2, 3] } else { vec![3] };
+        assert_eq!(pair.listed()?, (vec![], gone), "{case}");
+        pair.restore(3)?;
+        pair.arrives(3, b"two")?;
+        assert_eq!(pair.reread()?, [], "{case}");
+        assert_eq!(pair.read("Show/02.mkv"), Some(b"two".to_vec()), "{case}");
+        if let Some(bytes) = bytes {
+            assert_eq!(pair.read(item), Some(bytes.to_vec()), "{case}");
+        }
+        assert!(!pair.listed()?.1.contains(&3), "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_file_that_sync_has_to_read_again_is_not_deleted() -> io::Result<()> {
+    for target in ["Show/moved", "Other/moved"] {
+        let mut pair = synced()?;
+        fs::rename(pair.local.join("Show/02.mkv"), pair.local.join(target))?;
+        let plan = pair.profile.plan(&pair.catalog, "films")?;
+        assert_eq!(plan[0].action, Action::Checking, "{target}");
+        for _ in 0..3 {
+            assert_eq!(pair.reread()?, [], "{target}");
+            assert_eq!(pair.listed()?, (vec![3], vec![]), "{target}");
+        }
+        assert!(pair.restore(3).is_err());
+    }
+    Ok(())
+}
+
+/// The new file gets the inode while the deleted one still waits for its record.
+#[test]
+fn a_restore_finishes_with_the_inode_of_a_file_that_was_just_deleted() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("Show/01.mkv")?;
+    pair.survey()?;
+    pair.restore(2)?;
+    let request = pair.request(2)?;
+    let source = Source::new(pair.catalog.clone(), Default::default())?;
+    let (now, read) = (SystemTime::now(), || Ok(source.clone()));
+    let started = pair
+        .profile
+        .start_fetch(7, &request, now, read, |_| Ok(()))?;
+    drop(started);
+    let Outcome::Allocated(inode) = pair.profile.operation(7, &request)?.outcome else {
+        panic!("no staged file");
+    };
+    pair.delete("Show/02.mkv")?;
+    let mut pair = pair.reuse(3, inode)?;
+    let error = pair.complete(&request, b"one").expect_err("a known inode");
+    assert!(error.to_string().contains("compares the folders again"));
+    assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+    pair.complete(&request, b"one")?;
+    assert_eq!(pair.reread()?, []);
+    assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()));
+    assert_eq!(pair.listed()?, (vec![], vec![3]));
+    pair.restore(3)?;
+    pair.arrives(3, b"two")?;
+    assert_eq!(pair.reread()?, []);
+    assert_eq!(pair.listed()?, (vec![], vec![]));
+    Ok(())
+}
