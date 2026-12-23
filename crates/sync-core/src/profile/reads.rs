@@ -19,6 +19,12 @@ const SAVE_ATTEMPTS: u32 = 5;
 const SAVE_PAUSE: Duration = Duration::from_millis(50);
 const SAVE_AGAIN: Duration = Duration::from_secs(5);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// The first plan after this tries again to read a file that could not be read.
+const READ_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Unread {
@@ -58,7 +64,7 @@ struct State {
     unsaved: bool,
     /// Finished, not saved yet.
     done: Vec<Digest>,
-    failed: BTreeMap<(Vec<u8>, u64), Stamp>,
+    failed: BTreeMap<(Vec<u8>, u64), (Stamp, Instant)>,
     /// Finished since the last plan of their folder pair, which may still list them.
     finished: BTreeMap<Key, BTreeSet<(u64, Stamp)>>,
 }
@@ -69,6 +75,8 @@ struct Shared {
     cancel: AtomicBool,
     profile: PathBuf,
     digests: Digests,
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -145,12 +153,14 @@ impl Shared {
     fn run(&self) {
         let mut last_save = Instant::now();
         while let Some((key, file, local, root)) = self.next() {
+            #[cfg(test)]
+            self.attempts.fetch_add(1, Ordering::Relaxed);
             let outcome = read_existing(&local, &self.profile, &root, &file, &self.cancel);
             let mut state = self.lock();
             state.current = None;
             let dropped = std::mem::take(&mut state.dropped);
             let scope = state.folders.get(&key).map(|folder| folder.scope.clone());
-            if !dropped && !matches!(outcome, Outcome::Cancelled) {
+            if !dropped && !matches!(outcome, Outcome::Cancelled | Outcome::Unreadable) {
                 let finished = state.finished.entry(key.clone()).or_default();
                 finished.insert((file.inode, file.stamp));
             }
@@ -173,7 +183,8 @@ impl Shared {
                     }
                 }
                 (Outcome::Unreadable, Some(scope)) if !dropped => {
-                    state.failed.insert((scope, file.inode), file.stamp);
+                    let failed = (file.stamp, Instant::now());
+                    state.failed.insert((scope, file.inode), failed);
                 }
                 _ => (),
             }
@@ -208,6 +219,8 @@ impl Reads {
                 cancel: AtomicBool::new(false),
                 profile,
                 digests,
+                #[cfg(test)]
+                attempts: Default::default(),
             }),
             thread: Mutex::new(None),
         }
@@ -221,6 +234,10 @@ impl Reads {
             let unread = |file: &Unread| !finished.contains(&(file.inode, file.stamp));
             folder.files.retain(unread);
         }
+        folder.files.retain(|file| {
+            let failed = state.failed.get(&(folder.scope.clone(), file.inode));
+            failed.is_none_or(|(at, since)| *at != file.stamp || since.elapsed() >= READ_AGAIN)
+        });
         let empty = folder.files.is_empty();
         if let Some((current, file)) = &state.current
             && *current == key
@@ -258,6 +275,29 @@ impl Reads {
         self.shared.wake.notify_one();
     }
 
+    #[cfg(test)]
+    pub(super) fn attempts(&self) -> usize {
+        self.shared.attempts.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_idle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = self.shared.lock();
+            let waiting = state
+                .folders
+                .values()
+                .any(|folder| !folder.files.is_empty());
+            if state.current.is_none() && !waiting {
+                return;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Drop the unread files of every other folder pair.
     pub(super) fn retain(&self, keep: impl Fn(u64, &str) -> bool) {
         let mut state = self.shared.lock();
@@ -286,7 +326,7 @@ impl Reads {
             .failed
             .iter()
             .filter(|((at, _), _)| at == scope)
-            .map(|((_, inode), stamp)| (*inode, (*stamp, None)))
+            .map(|((_, inode), (stamp, _))| (*inode, (*stamp, None)))
             .collect();
         drop(state);
         let mut known = self.shared.digests.load(scope)?;

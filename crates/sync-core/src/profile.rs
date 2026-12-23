@@ -93,6 +93,7 @@ pub struct Profile {
     root: PathBuf,
     journal: journal::Journal,
     running: operation::Running,
+    seen: folders::Seen,
     active: String,
     revision: u64,
     bindings: Bindings,
@@ -186,6 +187,7 @@ impl Profile {
             root: root.to_owned(),
             journal,
             running: Default::default(),
+            seen: Default::default(),
             active,
             revision,
             bindings,
@@ -413,30 +415,30 @@ impl Profile {
     }
 
     pub fn plan(&self, catalog: &Catalog, name: &str) -> io::Result<Vec<folders::PlanItem>> {
-        let poll = self.poll(catalog, name)?;
+        Ok(self.poll(catalog, name)?.items)
+    }
+
+    /// Compare a whole folder pair, and read the files that need it in the background.
+    fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
+        let mut poll = self.poll_file(catalog, name, None)?;
         self.journal
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
         let account = catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
-        if let (Some(root), Some(pair), Some(files)) = (
-            self.bindings.root(account, name),
-            settings.pairs.get(name),
-            poll.unread,
-        ) {
+        if let (Some(root), Some(pair)) =
+            (self.bindings.root(account, name), settings.pairs.get(name))
+        {
+            let files = std::mem::take(&mut poll.unread);
             let folder = reads::Folder {
-                scope: poll.scope,
+                scope: poll.scope.clone(),
                 local: pair.local.clone(),
                 root: root.clone(),
                 files,
             };
             self.reads.want(account, name, folder)?;
         }
-        Ok(poll.items)
-    }
-
-    fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
-        self.poll_file(catalog, name, None)
+        Ok(poll)
     }
 
     fn poll_file(
@@ -462,21 +464,13 @@ impl Profile {
                 name,
                 revision: self.revision,
                 file,
+                seen: &self.seen,
             },
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| {
-                let pending = self
-                    .journal
-                    .pending_in(&journal::scope(root, identity)?)
-                    .next()
-                    .is_some();
                 Ok(folders::PairHistory {
-                    pending,
-                    known: if pending {
-                        Default::default()
-                    } else {
-                        self.reads.known(identity)?
-                    },
+                    pending: self.journal.pending_files(&journal::scope(root, identity)?),
+                    known: self.reads.known(identity)?,
                     removed: self.journal.removals(root, identity)?,
                 })
             },

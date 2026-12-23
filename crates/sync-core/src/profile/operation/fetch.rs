@@ -6,10 +6,12 @@ mod tests;
 
 use super::stage::{Stage, failed_write};
 use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
+use crate::folders::Reading;
 use crate::profile::Deadlines;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
@@ -62,7 +64,7 @@ pub struct Fetch {
 #[must_use]
 pub struct Fetched {
     op: Operation,
-    result: io::Result<()>,
+    result: io::Result<Option<Reading>>,
     lease: Lease,
 }
 
@@ -71,10 +73,11 @@ impl Fetch {
         &self.op
     }
 
-    /// Append the missing bytes and sync them to disk. The adapter gets the saved size and must
-    /// request only the bytes after it.
+    /// Append the missing bytes, sync them and read the whole file back. The adapter gets the
+    /// saved size and must request only the bytes after it.
     pub fn run(
         mut self,
+        cancelled: impl Fn() -> bool,
         write: impl FnOnce(&Operation, u64, &mut Stage<'_>) -> io::Result<()>,
     ) -> Fetched {
         let missing = self.op.content.size - self.offset;
@@ -84,7 +87,7 @@ impl Fetch {
         Fetched {
             op: self.op,
             result: match written {
-                Ok(()) => synced,
+                Ok(()) => synced.and_then(|()| Reading::of(&mut self.stage, cancelled)),
                 Err(error) => Err(failed_write(error, synced)),
             },
             lease: self.lease,
@@ -119,10 +122,11 @@ impl Profile {
         self.journal.check_stage_claims(&op)?;
         let scratch = self.scratch(&op)?;
         let (source, poll) = self.inspect_local(&mut op, &scratch, now, &read, &mut observe)?;
-        op.original(&poll)?;
-        let (stage, prefix) = self.open_stage(&mut op, &scratch, &source, true, &mut observe)?;
-        op.check_prefix(prefix, &source)?;
-        let offset = prefix.content.version.size;
+        op.original(&self.seen, &poll)?;
+        let stage = self.open_stage(&mut op, &scratch, &source, true, &mut observe)?;
+        let meta = stage.metadata()?;
+        let offset = meta.len();
+        op.check_prefix(meta.ino(), offset, &source)?;
         self.journal.check_space(&op, &scratch, offset)?;
         let lease = self.running.lease(id, self.deadlines());
         Ok(Started::Fetch(Fetch {
@@ -146,18 +150,24 @@ impl Profile {
         if current != op {
             return Err(stale());
         }
-        if let Err(error) = result {
-            let failed = error.get_ref();
-            if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
-                return self.defer_read(&mut current, now, error, &mut observe);
+        let reading = match result {
+            Ok(reading) => reading,
+            Err(error) => {
+                let failed = error.get_ref();
+                if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
+                    return self.defer_read(&mut current, now, error, &mut observe);
+                }
+                return Err(error);
             }
-            return Err(error);
+        };
+        if let Some(reading) = reading {
+            self.seen.learn(reading);
         }
         let scratch = self.scratch(&current)?;
         scratch.sync_all()?;
         observe(Boundary::StageWritten)?;
         self.check_scratch(&current)?;
-        current.outcome = Outcome::Staged(current.staged_copy(&scratch)?);
+        current.outcome = Outcome::Staged(current.staged_copy(&self.seen, &scratch)?);
         current.retry = None;
         self.journal.save(&current, &mut observe)?;
         observe(Boundary::Staged)?;

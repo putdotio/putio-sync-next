@@ -1,10 +1,11 @@
+use super::reads::Digest;
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
-use crate::folders::{Catalog, Poll, Staging, Subfolder, receipt};
+use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, receipt};
 use crate::planner::{Action, Baseline, Local, Receipt, Verified, Version};
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
@@ -443,13 +444,13 @@ impl Operation {
         format!("{}.previous", self.id)
     }
 
-    fn check_prefix(&self, prefix: Receipt, source: &Source) -> io::Result<()> {
+    fn check_prefix(&self, stage: u64, size: u64, source: &Source) -> io::Result<()> {
         if source.catalog.account() != self.directory.account
             || source.catalog.version(self.mapping.id) != Some(self.content)
             || !matches!(self.outcome,
                 Outcome::Allocated(identity) | Outcome::CleanupPending { identity, .. }
-                    if identity == prefix.identity)
-            || prefix.content.version.size > self.content.size
+                    if identity == stage)
+            || size > self.content.size
         {
             return Err(stale());
         }
@@ -457,7 +458,7 @@ impl Operation {
     }
 
     fn suffix<'a>(&self, prefix: Receipt, source: &'a Source) -> io::Result<&'a [u8]> {
-        self.check_prefix(prefix, source)?;
+        self.check_prefix(prefix.identity, prefix.content.version.size, source)?;
         let data = source.bytes.get(&self.mapping.id).ok_or_else(stale)?;
         let offset = usize::try_from(prefix.content.version.size).map_err(|_| stale())?;
         if offset > data.len()
@@ -558,7 +559,7 @@ impl Operation {
         .then_some(target)
     }
 
-    fn original(&self, poll: &Poll) -> io::Result<()> {
+    fn original(&self, seen: &Seen, poll: &Poll) -> io::Result<()> {
         let action = match self.change {
             Change::Rename { .. } => Action::RenameLocal,
             Change::Replace(_) | Change::Create => Action::Download,
@@ -572,13 +573,13 @@ impl Operation {
         {
             return Err(stale());
         }
-        let target = receipt(&poll.dir, &self.mapping.local)?;
+        let target = seen.receipt(&poll.dir, &self.mapping.local)?;
         let valid = match &self.change {
             Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => false,
             Change::Create => target.is_none(),
             Change::Replace(old) => target == Some(*old),
             Change::Rename { from, receipt: old } => {
-                target.is_none() && receipt(&poll.dir, from)? == Some(*old)
+                target.is_none() && seen.receipt(&poll.dir, from)? == Some(*old)
             }
         };
         if !valid {
@@ -587,15 +588,15 @@ impl Operation {
         Ok(())
     }
 
-    fn staged(&self, scratch: &File, poll: &Poll) -> io::Result<Receipt> {
+    fn staged(&self, seen: &Seen, scratch: &File, poll: &Poll) -> io::Result<Receipt> {
         match &self.change {
-            Change::Rename { from, .. } => self.accept(receipt(&poll.dir, from)?),
-            _ => self.staged_copy(scratch),
+            Change::Rename { from, .. } => self.accept(seen.receipt(&poll.dir, from)?),
+            _ => self.staged_copy(seen, scratch),
         }
     }
 
-    fn staged_copy(&self, scratch: &File) -> io::Result<Receipt> {
-        self.accept(receipt(scratch, &self.stage())?)
+    fn staged_copy(&self, seen: &Seen, scratch: &File) -> io::Result<Receipt> {
+        self.accept(seen.receipt(scratch, &self.stage())?)
     }
 
     fn accept(&self, file: Option<Receipt>) -> io::Result<Receipt> {
@@ -610,17 +611,23 @@ impl Operation {
         Ok(file)
     }
 
-    fn installed(&self, scratch: &File, poll: &Poll, file: Receipt) -> io::Result<bool> {
-        if receipt(&poll.dir, &self.mapping.local)? != Some(file) {
+    fn installed(
+        &self,
+        seen: &Seen,
+        scratch: &File,
+        poll: &Poll,
+        file: Receipt,
+    ) -> io::Result<bool> {
+        if seen.receipt(&poll.dir, &self.mapping.local)? != Some(file) {
             return Ok(false);
         }
         let done = match &self.change {
             Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => false,
-            Change::Create => receipt(scratch, &self.stage())?.is_none(),
-            Change::Rename { from, .. } => receipt(&poll.dir, from)?.is_none(),
+            Change::Create => seen.receipt(scratch, &self.stage())?.is_none(),
+            Change::Rename { from, .. } => seen.receipt(&poll.dir, from)?.is_none(),
             Change::Replace(old) => {
-                receipt(scratch, &self.stage())?.is_none()
-                    && receipt(scratch, &self.backup())? == Some(*old)
+                seen.receipt(scratch, &self.stage())?.is_none()
+                    && seen.receipt(scratch, &self.backup())? == Some(*old)
             }
         };
         if !done {
@@ -878,7 +885,7 @@ impl Profile {
             retry: None,
         };
         op.validate(request)?;
-        op.original(&poll)?;
+        op.original(&self.seen, &poll)?;
         self.check_download_overlap(&op)?;
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.journal.check_space(&op, &scratch, 0)?;
@@ -1055,7 +1062,7 @@ impl Profile {
                     observe(Boundary::CleanupPending)?;
                 }
                 if let Some(scratch) = self.cancellation_scratch(&op)?
-                    && let Some(found) = receipt(&scratch, &op.stage())?
+                    && let Some(found) = self.seen.receipt(&scratch, &op.stage())?
                 {
                     if found.identity != identity || file.is_some_and(|file| file != found) {
                         return Err(stale());
@@ -1064,7 +1071,7 @@ impl Profile {
                     if op.staging.is_none() && (complete || !op.streamed) {
                         if !complete {
                             op.suffix(found, &read()?)?;
-                            if receipt(&scratch, &op.stage())? != Some(found) {
+                            if self.seen.receipt(&scratch, &op.stage())? != Some(found) {
                                 return Err(stale());
                             }
                         }
@@ -1107,7 +1114,7 @@ impl Profile {
     ) -> io::Result<Operation> {
         match self.start_fetch(account, id, now, read, &mut observe)? {
             Started::Settled(op) => Ok(op),
-            Started::Fetch(fetch) => self.finish_fetch(fetch.run(write), now, observe),
+            Started::Fetch(fetch) => self.finish_fetch(fetch.run(|| false, write), now, observe),
         }
     }
 
@@ -1212,16 +1219,16 @@ impl Profile {
         let (source, poll) = inspect(&mut op, &mut observe)?;
         let phase = match op.outcome {
             Outcome::Intent | Outcome::Allocated(_) => {
-                op.original(&poll)?;
+                op.original(&self.seen, &poll)?;
                 if !matches!(op.change, Change::Rename { .. }) {
                     self.write_stage(&mut op, &scratch, &source, &mut observe)?;
                 }
-                op.outcome = Outcome::Staged(op.staged(&scratch, &poll)?);
+                op.outcome = Outcome::Staged(op.staged(&self.seen, &scratch, &poll)?);
                 Boundary::Staged
             }
             Outcome::Staged(_) => {
-                op.original(&poll)?;
-                op.outcome = Outcome::Verified(op.staged(&scratch, &poll)?);
+                op.original(&self.seen, &poll)?;
+                op.outcome = Outcome::Verified(op.staged(&self.seen, &scratch, &poll)?);
                 Boundary::Verified
             }
             Outcome::Verified(file) | Outcome::Ambiguous(file) => {
@@ -1234,46 +1241,55 @@ impl Profile {
                     }));
                 }
                 if !recovering {
-                    op.original(&poll)?;
-                    op.staged(&scratch, &poll)?;
+                    op.original(&self.seen, &poll)?;
+                    op.staged(&self.seen, &scratch, &poll)?;
                     op.outcome = Outcome::Ambiguous(file);
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::Ambiguous)?;
                 }
                 let (_, poll) = inspect(&mut op, &mut observe)?;
-                if !op.installed(&scratch, &poll, file)? {
-                    op.staged(&scratch, &poll)?;
+                if !op.installed(&self.seen, &scratch, &poll, file)? {
+                    op.staged(&self.seen, &scratch, &poll)?;
                     let target = op.mapping.local.clone();
                     match &op.change {
                         Change::RemoteUpdate(_) | Change::Rebind { .. } | Change::Remove => {
                             return Err(stale());
                         }
-                        Change::Rename { from, .. } => {
-                            op.original(&poll)?;
+                        Change::Rename { from, receipt: old } => {
+                            op.original(&self.seen, &poll)?;
+                            if receipt(&poll.dir, from)? != Some(*old) {
+                                return Err(stale());
+                            }
                             move_exclusive(&poll.dir, from, &poll.dir, &target)?;
+                            self.seen.moved(&poll.dir, &target)?;
                         }
                         Change::Create => {
-                            op.original(&poll)?;
+                            op.original(&self.seen, &poll)?;
                             observe(Boundary::Publishing)?;
                             let (_, poll) = inspect(&mut op, &mut observe)?;
-                            op.original(&poll)?;
+                            op.original(&self.seen, &poll)?;
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
+                            self.seen.moved(&poll.dir, &target)?;
                         }
                         Change::Replace(old) => {
                             let old = *old;
-                            if receipt(&scratch, &op.backup())?.is_none() {
+                            if self.seen.receipt(&scratch, &op.backup())?.is_none() {
                                 observe(Boundary::BeforeBackup)?;
                                 let (_, poll) = inspect(&mut op, &mut observe)?;
-                                op.staged(&scratch, &poll)?;
-                                op.original(&poll)?;
+                                op.staged(&self.seen, &scratch, &poll)?;
+                                op.original(&self.seen, &poll)?;
+                                if receipt(&poll.dir, &target)? != Some(old) {
+                                    return Err(stale());
+                                }
                                 move_exclusive(&poll.dir, &target, &scratch, &op.backup())?;
+                                self.seen.moved(&scratch, &op.backup())?;
                                 observe(Boundary::Backup)?;
                             }
                             let (_, poll) = inspect(&mut op, &mut observe)?;
-                            if receipt(&scratch, &op.backup())? != Some(old)
-                                || receipt(&poll.dir, &target)?.is_some()
+                            if self.seen.receipt(&scratch, &op.backup())? != Some(old)
+                                || self.seen.receipt(&poll.dir, &target)?.is_some()
                                 || poll.plan.proposed.get(op.mapping.id) != Some(&op.mapping)
                                 || poll.plan.changes.iter().any(|item| {
                                     item.remote == Some(op.mapping.id)
@@ -1285,12 +1301,13 @@ impl Profile {
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
                             move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
+                            self.seen.moved(&poll.dir, &target)?;
                         }
                     }
                     observe(Boundary::Installed)?;
                 }
                 let (_, poll) = inspect(&mut op, &mut observe)?;
-                if !op.installed(&scratch, &poll, file)? {
+                if !op.installed(&self.seen, &scratch, &poll, file)? {
                     return Err(stale());
                 }
                 op.baseline = poll.baseline.revision;
@@ -1300,8 +1317,15 @@ impl Profile {
                     Outcome::Committed(file)
                 };
                 op.retry = None;
+                let reading = self.seen.reading(&poll.dir, &op.mapping.local)?;
+                let digest = reading.map(|reading| Digest {
+                    scope: poll.scope,
+                    inode: file.identity,
+                    stamp: reading.stamp,
+                    content: reading.content,
+                });
                 self.journal
-                    .finish(&op, Some(poll.baseline), &mut observe)?;
+                    .commit(&op, poll.baseline, digest, &mut observe)?;
                 observe(Boundary::Committed)?;
                 return Ok(op);
             }
@@ -1381,7 +1405,7 @@ impl Profile {
         source: &Source,
         streamed: bool,
         observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<(File, Receipt)> {
+    ) -> io::Result<File> {
         if op.outcome != Outcome::Intent && op.streamed != streamed {
             return Err(stale());
         }
@@ -1423,11 +1447,11 @@ impl Profile {
             observe(Boundary::Allocated)?;
         }
         self.check_scratch(op)?;
-        let prefix = receipt(scratch, &op.stage())?.ok_or_else(stale)?;
-        if prefix.identity != identity {
+        let entry = statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if entry.st_ino != identity || Stamp::of(&entry).is_none() {
             return Err(stale());
         }
-        Ok((stage, prefix))
+        Ok(stage)
     }
 
     fn write_stage(
@@ -1437,7 +1461,8 @@ impl Profile {
         source: &Source,
         observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (mut stage, prefix) = self.open_stage(op, scratch, source, false, observe)?;
+        let mut stage = self.open_stage(op, scratch, source, false, observe)?;
+        let prefix = self.seen.receipt(scratch, &op.stage())?.ok_or_else(stale)?;
         let suffix = op.suffix(prefix, source)?;
         self.journal
             .check_space(op, scratch, prefix.content.version.size)?;

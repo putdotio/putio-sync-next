@@ -493,6 +493,12 @@ impl Journal {
             .flat_map(|pair| pair.pending.values().flatten())
     }
 
+    pub(super) fn pending_files(&self, key: &[u8]) -> BTreeSet<u64> {
+        let pair = self.downloads.get(key);
+        pair.map(|pair| pair.pending.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     pub(super) fn can_resume(&self, key: &[u8], request: &str) -> bool {
         self.pending_in(key).all(|id| id == request)
     }
@@ -682,7 +688,7 @@ impl Journal {
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
         let key = op.pair_key()?;
-        self.write(op, Mutation::Insert, None, |_| Ok(()))?;
+        self.write(op, Mutation::Insert, None, None, |_| Ok(()))?;
         self.downloads.entry(key).or_default().record(op);
         Ok(())
     }
@@ -692,11 +698,11 @@ impl Journal {
         op: &Operation,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.write(op, Mutation::Update, None, observe)
+        self.write(op, Mutation::Update, None, None, observe)
     }
 
     pub(super) fn save_readback(&self, previous: &Operation, op: &Operation) -> io::Result<()> {
-        self.write(op, Mutation::Readback(previous), None, |_| Ok(()))
+        self.write(op, Mutation::Readback(previous), None, None, |_| Ok(()))
     }
 
     pub(super) fn finish_readback(
@@ -726,6 +732,20 @@ impl Journal {
         )
     }
 
+    /// Finish an operation and remember what its file looks like, so that no plan reads it.
+    pub(super) fn commit(
+        &mut self,
+        op: &Operation,
+        baseline: Baseline,
+        digest: Option<Digest>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let key = op.pair_key()?;
+        self.write(op, Mutation::Update, Some(baseline), digest, observe)?;
+        self.downloads.entry(key).or_default().record(op);
+        Ok(())
+    }
+
     fn finish_with(
         &mut self,
         op: &Operation,
@@ -734,7 +754,7 @@ impl Journal {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         let key = op.pair_key()?;
-        self.write(op, mutation, baseline, observe)?;
+        self.write(op, mutation, baseline, None, observe)?;
         self.downloads.entry(key).or_default().record(op);
         Ok(())
     }
@@ -786,6 +806,7 @@ impl Journal {
         op: &Operation,
         mutation: Mutation<'_>,
         commit: Option<Baseline>,
+        digest: Option<Digest>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         op.validate(&op.id)?;
@@ -864,6 +885,7 @@ impl Journal {
             ).map_err(sql)? != 1 {
                 return Err(invalid());
             }
+            Digests::insert(&tx, digest.as_slice())?;
             observe(Boundary::Recording)?;
         }
         let data = serde_json::to_vec(op)?;
@@ -1016,14 +1038,19 @@ impl Deadlines {
     }
 }
 
-/// Digests of files that Sync did not download, kept so that each one is read once.
+/// Digests of files in paired folders, kept so that each one is read once.
 pub(super) struct Digests(Arc<Database>);
 
 impl Digests {
     pub(super) fn save(&self, digests: &[Digest]) -> io::Result<()> {
         let mut db = self.0.lock()?;
         let tx = db.transaction().map_err(sql)?;
-        let mut insert = tx
+        Self::insert(&tx, digests)?;
+        tx.commit().map_err(sql)
+    }
+
+    fn insert(db: &Connection, digests: &[Digest]) -> io::Result<()> {
+        let mut insert = db
             .prepare("INSERT OR REPLACE INTO digests VALUES (?1,?2,?3,?4,?5,?6,?7)")
             .map_err(sql)?;
         for digest in digests {
@@ -1039,8 +1066,7 @@ impl Digests {
                 ])
                 .map_err(sql)?;
         }
-        drop(insert);
-        tx.commit().map_err(sql)
+        Ok(())
     }
 
     pub(super) fn load(

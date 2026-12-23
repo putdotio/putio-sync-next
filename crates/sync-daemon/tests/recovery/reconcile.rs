@@ -55,7 +55,7 @@ fn backup_then_limit_change_needs_explicit_rollback() -> io::Result<()> {
     fs::remove_file(case.root.join("source-timeout"))?;
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
     other(&case)?;
-    assert_eq!(case.plan()?[0].action, Action::Download);
+    assert_eq!(case.settled_plan()?[0].action, Action::Download);
     Ok(())
 }
 

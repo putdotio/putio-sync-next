@@ -90,11 +90,11 @@ impl Profile {
             self.staging_root(op)?;
         }
         if let super::Change::Replace(old) = op.change
-            && super::receipt(scratch, &op.backup())? != Some(old)
+            && self.seen.receipt(scratch, &op.backup())? != Some(old)
         {
             return Err(stale());
         }
-        op.staged(scratch, poll).map(|_| ())
+        op.staged(&self.seen, scratch, poll).map(|_| ())
     }
 }
 

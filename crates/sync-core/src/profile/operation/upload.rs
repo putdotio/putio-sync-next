@@ -1,6 +1,7 @@
-use super::{Digest, Operation, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
+use super::{Operation, Outcome, Profile, Receipt, RemoteDecision, Sha256, Source, io};
 use putio_sdk::{ApiCode, ErrorKind, Transfer, TransferStatus, Upload};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::ops::Range;
 use std::time::SystemTime;
 

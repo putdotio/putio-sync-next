@@ -4,7 +4,7 @@
 //! The local walk rejects depth 64. New names use a 1024-byte path budget including the
 //! separator and terminator, and a 255-byte maximum per component.
 
-use super::{Bindings, Catalog, Filters, Mode, Root, Settings, Stamp, local};
+use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::Directory;
 use crate::planner::{
     Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Verified, Version,
@@ -41,8 +41,7 @@ pub(crate) struct Poll {
     pub missing_parents: BTreeSet<PathBuf>,
     /// Identity of the paired folder, which its saved digests belong to.
     pub scope: Vec<u8>,
-    /// `None` while a transfer is pending, because nothing was compared.
-    pub unread: Option<VecDeque<Unread>>,
+    pub unread: VecDeque<Unread>,
     /// Saved digests of files that are gone.
     pub forgotten: Vec<u64>,
 }
@@ -65,11 +64,13 @@ pub(crate) struct Request<'a> {
     pub name: &'a str,
     pub revision: u64,
     pub file: Option<u64>,
+    pub seen: &'a Seen,
 }
 
 #[derive(Default)]
 pub(crate) struct PairHistory {
-    pub pending: bool,
+    /// Files with an unfinished request. A local copy may be its own unrecorded result.
+    pub pending: BTreeSet<u64>,
     pub removed: BTreeMap<u64, Version>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
 }
@@ -183,6 +184,7 @@ impl Settings {
             name,
             revision,
             file,
+            seen,
         } = request;
         let pair = &self.pairs[name];
         let focus = match file {
@@ -211,8 +213,7 @@ impl Settings {
             Mode::Download => history.removed,
             Mode::TwoWay => BTreeMap::new(),
         };
-        let matching = !history.pending;
-        let local = scan(&dir, &filters, staging, matching.then_some(&mut stamps))?;
+        let local = scan(&dir, &filters, staging, Some(&mut stamps))?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -307,19 +308,20 @@ impl Settings {
             });
             let mut leaves = locals.remove(prefix.as_path()).unwrap_or_default();
             let mut verified_names = BTreeMap::new();
-            if matching {
-                for entry in &children {
-                    let candidate = match entry.kind {
-                        Kind::File(Some(content)) if saved.names.get(entry.id).is_none() => {
-                            Some((entry.name.as_str(), content.size))
-                        }
-                        _ => None,
-                    };
-                    verified_names
-                        .entry(crate::filenames::key(&entry.name))
-                        .and_modify(|candidate| *candidate = None)
-                        .or_insert(candidate);
-                }
+            for entry in &children {
+                let candidate = match entry.kind {
+                    Kind::File(Some(content))
+                        if saved.names.get(entry.id).is_none()
+                            && !history.pending.contains(&entry.id) =>
+                    {
+                        Some((entry.name.as_str(), content.size))
+                    }
+                    _ => None,
+                };
+                verified_names
+                    .entry(crate::filenames::key(&entry.name))
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(candidate);
             }
             let mut observations = leaves.clone();
             for (item, observed) in leaves.iter_mut().zip(&mut observations) {
@@ -332,29 +334,57 @@ impl Settings {
                     && let Some(&stamp) = stamps.get(&inode)
                     && stamp.size == size
                 {
-                    observed.kind = match history.known.get(&inode) {
-                        Some((at, content)) if *at == stamp => Kind::File(*content),
-                        _ => {
-                            unread.push_back(Unread {
-                                path: prefix.join(&item.name),
-                                inode,
-                                stamp,
-                            });
-                            Kind::Unread
-                        }
-                    };
+                    let known = history.known.get(&inode).filter(|(at, _)| *at == stamp);
+                    observed.kind = known.map_or(Kind::Unread, |(_, content)| Kind::File(*content));
+                    if !matches!(observed.kind, Kind::File(Some(_))) {
+                        unread.push_back(Unread {
+                            path: prefix.join(&item.name),
+                            inode,
+                            stamp,
+                        });
+                    }
                     continue;
                 }
                 if let Some(entry) = saved.names.reverse(&item.name)
                     && let Some(old) = saved.files.get(&entry.id)
                     && item.identity == Some(old.identity)
                     && matches!(item.kind, Kind::File(_))
-                    && let Some(file) =
-                        local::receipt(handle.as_ref().ok_or_else(incomplete)?, &item.name)?
-                    && file.identity == old.identity
                 {
-                    item.kind = Kind::File(Some(file.content));
-                    observed.kind = item.kind;
+                    let stamp = stamps.get(&old.identity).copied();
+                    let known = history.known.get(&old.identity);
+                    let known = known.filter(|(at, _)| Some(*at) == stamp);
+                    if let Some(&(_, content)) = known {
+                        item.kind = Kind::File(content);
+                        observed.kind = item.kind;
+                    }
+                    if matches!(known, Some((_, Some(_)))) {
+                        continue;
+                    }
+                    if pair.mode == Mode::Download && file.is_none() {
+                        let listed = catalog.version(entry.id).map(|version| version.size);
+                        let may_match =
+                            |size| size == old.content.version.size || Some(size) == listed;
+                        if let Some(stamp) = stamp.filter(|at| may_match(at.size)) {
+                            unread.push_back(Unread {
+                                path: prefix.join(&item.name),
+                                inode: old.identity,
+                                stamp,
+                            });
+                            if known.is_none() {
+                                observed.kind = Kind::Unread;
+                            }
+                        }
+                    } else if known.is_none() {
+                        let dir = handle.as_ref().ok_or_else(incomplete)?;
+                        let found = match seen.receipt(dir, &item.name) {
+                            Err(_) if pair.mode == Mode::Download && file != Some(entry.id) => None,
+                            found => found?,
+                        };
+                        if let Some(found) = found.filter(|found| found.identity == old.identity) {
+                            item.kind = Kind::File(Some(found.content));
+                            observed.kind = item.kind;
+                        }
+                    }
                 }
             }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
@@ -438,7 +468,7 @@ impl Settings {
             observed,
             missing_parents,
             scope,
-            unread: matching.then_some(unread),
+            unread,
             forgotten,
         })
     }
@@ -486,7 +516,9 @@ mod tests {
         let mut opens = 0;
         let empty = |directory, _: &[u8]| Baseline::empty(directory);
         let no_removals = |_: &Directory, _: &[u8]| Ok(PairHistory::default());
+        let seen = Seen::default();
         let request = || Request {
+            seen: &seen,
             name: "films",
             revision: 1,
             file: None,

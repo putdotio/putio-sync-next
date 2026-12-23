@@ -1180,6 +1180,7 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
         let path = case.local.join(MOVIE);
         assert_eq!(fs::read(&path)?, b"old");
         case.files(&[(2, MOVIE, b"xyz")])?;
+        case.settled_plan()?;
         assert_eq!(case.status(rescan(2))?, Outcome::Committed);
         assert_eq!(fs::read(&path)?, b"xyz");
         fs::remove_file(&path)?;
@@ -1677,11 +1678,11 @@ fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> 
         let result = case.call(rescan(2))?;
         assert_eq!(result.operation.unwrap().request, request);
         assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
-        assert!(case.plan()?.is_empty());
+        assert!(case.settled_plan()?.is_empty());
         drop(owner);
         let owner = case.start()?;
         assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
-        assert!(case.plan()?.is_empty());
+        assert!(case.settled_plan()?.is_empty());
         drop(owner);
         case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
         assert_eq!(
@@ -2684,12 +2685,12 @@ fn nested_exclusion_preserves_both_edits_across_restart_and_rescan() -> io::Resu
         remote: Some(2),
         action: Action::Conflict,
     }];
-    assert_eq!(case.plan()?, conflict);
+    assert_eq!(case.settled_plan()?, conflict);
     assert_eq!(case.call(rescan(revision))?.cursor, cursor);
     unchanged()?;
     drop(owner);
     let owner = case.start()?;
-    assert_eq!(case.plan()?, conflict);
+    assert_eq!(case.settled_plan()?, conflict);
     unchanged()?;
     drop(owner);
     let record = case._fixture.finish()?;
@@ -2899,7 +2900,7 @@ fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Resul
         );
         if replace {
             assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
-            assert!(case.plan()?.is_empty());
+            assert!(case.settled_plan()?.is_empty());
         } else {
             assert_eq!(case.plan()?[0].action, Action::Download);
         }

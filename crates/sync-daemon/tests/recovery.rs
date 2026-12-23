@@ -652,7 +652,7 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
             "{order:?}"
         );
         assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
-        assert_eq!(case.plan()?.is_empty(), writes, "{order:?}");
+        assert_eq!(case.settled_plan()?.is_empty(), writes, "{order:?}");
         if writes {
             assert_eq!(fs::read(target)?, b"old");
         }
