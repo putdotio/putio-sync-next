@@ -1,7 +1,7 @@
 use super::reads::Digest;
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
-use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, receipt};
+use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, WriteDenied, receipt};
 use crate::planner::{Action, Baseline, Local, Receipt, Verified, Version};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -245,10 +245,52 @@ pub struct Operation {
 const UNCLAIMED_STAGE: &str =
     "Cannot verify the existing staging file. Cancel this request and retry with a new request ID.";
 
+#[derive(Debug)]
+struct Stale;
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
+        )
+    }
+}
+
+impl std::error::Error for Stale {}
+
 fn stale() -> io::Error {
-    io::Error::other(
-        "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
-    )
+    io::Error::other(Stale)
+}
+
+#[derive(Debug)]
+struct Unattended {
+    text: &'static str,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for Unattended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text)
+    }
+}
+
+impl std::error::Error for Unattended {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Sync recovers automatic downloads itself, so their errors never name an `operation` command.
+fn unattended(error: io::Error) -> io::Error {
+    let inner = error.get_ref();
+    let text = if inner.is_some_and(|inner| inner.is::<Stale>()) {
+        "The download no longer matches its file or folder. Sync checks both again."
+    } else if inner.is_some_and(|inner| inner.is::<WriteDenied>()) {
+        "Restore write access to the folder, so that Sync can continue."
+    } else {
+        return error;
+    };
+    io::Error::new(error.kind(), Unattended { text, cause: error })
 }
 
 fn generation(local: &[Local], target: &str, change: &Change) -> io::Result<[u8; 32]> {
@@ -1137,7 +1179,10 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        self.advance_local(self.operation(account, id)?, goal, now, read, observe)
+        let op = self.operation(account, id)?;
+        let automatic = op.automatic();
+        let result = self.advance_local(op, goal, now, read, observe);
+        result.map_err(|error| if automatic { unattended(error) } else { error })
     }
 
     /// Append to an allocated download. The adapter must verify the existing
@@ -1176,6 +1221,9 @@ impl Profile {
                 || op.automatic() != other.automatic()
             {
                 let action = match other.outcome {
+                    _ if op.automatic() && other.automatic() => {
+                        "Sync downloads this file after that request ends."
+                    }
                     Outcome::Ambiguous(_) | Outcome::RollingBack(_) if !other.remote_update() => {
                         "Inspect the interrupted commit and use operation rollback to undo it."
                     }
@@ -1283,7 +1331,9 @@ impl Profile {
             Outcome::Verified(file) | Outcome::Ambiguous(file) => {
                 let recovering = matches!(op.outcome, Outcome::Ambiguous(_));
                 if poll.baseline.identity_conflicts(op.mapping.id, file) {
-                    return Err(io::Error::other(if recovering {
+                    return Err(io::Error::other(if op.automatic() {
+                        "Another file has this saved identity. Sync compares the folders again."
+                    } else if recovering {
                         "Another file has this saved identity. Inspect this request and use operation rollback before rescanning."
                     } else {
                         "Another file has this saved identity. Cancel this request, rescan, then retry with a new request ID."

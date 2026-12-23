@@ -4,11 +4,11 @@ mod tests;
 use super::super::journal::scope;
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
-    Stage, Stream, move_exclusive, stale,
+    Stage, Stream, move_exclusive, stale, unattended,
 };
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Settings, create_folders, destination_parent,
-    first_missing, nonce, root_was_missing,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, create_folders,
+    destination_parent, first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
@@ -37,7 +37,7 @@ pub enum Next {
 }
 
 impl Operation {
-    fn root(&self) -> (Directory, &[u8]) {
+    pub(super) fn root(&self) -> (Directory, &[u8]) {
         let mut directory = self.directory.clone();
         let identity = match &self.subfolder {
             Some(folder) => {
@@ -266,6 +266,22 @@ impl Profile {
         pair: &str,
         source: &Source,
         read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Survey> {
+        let mut survey = self.compare(account, pair, source, read, observe);
+        if let Ok(survey) = &mut survey {
+            let stuck = std::mem::take(&mut survey.stuck).into_iter();
+            survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
+        }
+        survey.map_err(unattended)
+    }
+
+    fn compare(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
         self.running()?;
@@ -370,11 +386,15 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
         self.running()?;
-        if !self.open_destination(source, pair, id)? {
+        if !self
+            .open_destination(source, pair, id)
+            .map_err(unattended)?
+        {
             return Ok(None);
         }
         let request = nonce()?;
-        self.prepare(source, pair, id, &request, Download::Rescan, observe)?;
+        self.prepare(source, pair, id, &request, Download::Rescan, observe)
+            .map_err(unattended)?;
         Ok(Some(request))
     }
 
@@ -431,8 +451,7 @@ impl Profile {
 
     fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {
         let id = op.mapping.id;
-        let started = |scratch| statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-        if op.outcome == Outcome::Intent && self.scratch(op).is_ok_and(started) {
+        if !self.stage_fits(op) {
             return Ok(false);
         }
         if catalog.version(id) != Some(op.content)
@@ -452,6 +471,36 @@ impl Profile {
         match op.destination(&self.root, &self.bindings, &settings) {
             Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
             _ => Ok(true),
+        }
+    }
+
+    /// Whether the staged file can still become the download. It is never read here, and a drive
+    /// or private folder out of reach proves nothing.
+    fn stage_fits(&self, op: &Operation) -> bool {
+        let Ok(found) = self.find_stage(op) else {
+            return true;
+        };
+        let Some((folder, entry)) = found else {
+            return false;
+        };
+        let Some(entry) = entry else {
+            return op.outcome == Outcome::Intent;
+        };
+        let Some(stamp) = Stamp::of(&entry) else {
+            return false;
+        };
+        match (op.outcome, op.receipt()) {
+            (Outcome::Allocated(identity), _) => {
+                entry.st_ino == identity && stamp.size <= op.content.size
+            }
+            (_, Some(file)) => {
+                let changed = |reading: Reading| reading.receipt() != file;
+                let reading = self.seen.reading(&folder, &op.stage());
+                entry.st_ino == file.identity
+                    && stamp.size == op.content.size
+                    && !reading.is_ok_and(|reading| reading.is_some_and(changed))
+            }
+            _ => false,
         }
     }
 

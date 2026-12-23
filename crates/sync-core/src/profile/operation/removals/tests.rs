@@ -7,6 +7,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+mod stages;
+
 struct Pair {
     _temp: tempfile::TempDir,
     local: PathBuf,

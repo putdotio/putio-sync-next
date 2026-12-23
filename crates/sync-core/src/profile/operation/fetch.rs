@@ -5,7 +5,9 @@
 mod tests;
 
 use super::stage::{Stage, failed_write};
-use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
+use super::{
+    Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale, unattended,
+};
 use crate::folders::Reading;
 use crate::profile::Deadlines;
 use rustix::fs::{Mode, OFlags, openat};
@@ -171,9 +173,21 @@ impl Profile {
         id: &str,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Started> {
+        let op = self.operation(account, id)?;
+        let automatic = op.automatic();
+        let started = self.open_fetch(op, now, read, observe);
+        started.map_err(|error| if automatic { unattended(error) } else { error })
+    }
+
+    fn open_fetch(
+        &mut self,
+        mut op: Operation,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Started> {
-        let mut op = self.operation(account, id)?;
         if matches!(op.change, Change::Rename { .. }) {
             let op = self.advance_local(op, Goal::Stage, now, read, observe)?;
             return Ok(Started::Settled(op));
@@ -191,7 +205,7 @@ impl Profile {
         op.check_prefix(meta.ino(), offset, &source)?;
         self.check_space(&op, &scratch, offset)?;
         let old = op.replaced(&poll.dir)?;
-        let lease = self.running.lease(id, self.deadlines());
+        let lease = self.running.lease(&op.id, self.deadlines());
         Ok(Started::Fetch(Fetch {
             op,
             offset,
@@ -238,6 +252,17 @@ impl Profile {
 
     /// Record how a download ended. Verification and commit remain separate.
     pub fn finish_fetch(
+        &mut self,
+        fetched: Fetched,
+        now: SystemTime,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        let automatic = fetched.op.automatic();
+        let finished = self.close_fetch(fetched, now, observe);
+        finished.map_err(|error| if automatic { unattended(error) } else { error })
+    }
+
+    fn close_fetch(
         &mut self,
         fetched: Fetched,
         now: SystemTime,

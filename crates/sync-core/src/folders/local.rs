@@ -125,7 +125,7 @@ impl Staging {
         self.id.volume().filter(|id| Some(*id) == root.volume())
     }
 
-    pub(super) fn present(&self, root: &File, owner: &File) -> io::Result<bool> {
+    pub(crate) fn present(&self, root: &File, owner: &File) -> io::Result<bool> {
         match statat(root, self.name(), AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => Ok(false),
             Err(error) => Err(error.into()),
@@ -665,10 +665,7 @@ impl Root {
         )
         .map_err(super::write_error)?;
         if dir.metadata()?.permissions().readonly() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                super::RESTORE_ACCESS,
-            ));
+            return Err(super::write_error(rustix::io::Errno::ACCESS));
         }
         let root = Self {
             id,

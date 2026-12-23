@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 thread_local! {
-    pub(super) static OTHER_DEVICE: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::profile::operation) static OTHER_DEVICE: Cell<bool> = const { Cell::new(false) };
 }
 
 const FIRST: &str = "0123456789abcdef0123456789abcdef";

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
 
 #[derive(Debug)]
-struct WriteDenied(io::Error);
+pub(crate) struct WriteDenied(io::Error);
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
