@@ -1032,6 +1032,20 @@ fn a_refused_file_is_named_again_after_another_file_recovered() -> io::Result<()
 }
 
 #[test]
+fn a_refused_file_is_named_without_a_gap_during_checks() -> io::Result<()> {
+    let (case, _) = refused(404, 1)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    case.synced_except("bad.mkv")?;
+    let end = Instant::now() + CHECKS;
+    while Instant::now() < end {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        assert_eq!(warning.as_deref(), Some(REFUSED));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_refused_file_is_named_after_a_restart_while_slow_files_download() -> io::Result<()> {
     let (case, bad) = refused(404, 0)?;
     let daemon = case.pair()?;

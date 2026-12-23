@@ -602,14 +602,84 @@ fn refusals_wait_a_minute_and_then_a_quarter_of_an_hour_across_restarts() -> io:
     Ok(())
 }
 
+/// Try this request at its first possible moment. Some new bytes can arrive before the failure.
+fn fails(pair: &mut Pair, request: &str, bytes: &[u8], error: io::Error) -> io::Result<Retry> {
+    let now = pair.ready(request)?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let profile = &mut pair.profile;
+    let Started::Fetch(fetch) = profile.start_fetch(7, request, now, read, |_| Ok(()))? else {
+        panic!("nothing to fetch");
+    };
+    let fetched = fetch.run(
+        || false,
+        |_, _, stage| stage.write_all(bytes).and(Err(error)),
+    );
+    assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+    Ok(profile.operation(7, request)?.retry.expect("a retry"))
+}
+
+#[test]
+fn new_bytes_after_refusals_give_new_attempts() -> io::Result<()> {
+    let refused = || io::Error::from(Refusal::Missing);
+    let cut = || Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    for (bytes, attempts) in [(&NEW[..3], [1, 2]), (b"", [3, 3])] {
+        let mut pair = Pair::new(&[(2, "a", NEW)])?;
+        let request = pair.request(2)?;
+        assert_eq!(fails(&mut pair, &request, b"", refused())?.attempts, 1);
+        assert_eq!(fails(&mut pair, &request, b"", refused())?.attempts, 2);
+        let retry = fails(&mut pair, &request, bytes, cut())?;
+        assert_eq!(retry.attempts, attempts[0]);
+        assert!(retry.cause().contains("disconnected"));
+        if retry.automatic_after().is_some() {
+            let retry = fails(&mut pair, &request, b"", refused())?;
+            assert_eq!(retry.attempts, attempts[1]);
+            pair.complete(&request, NEW)?;
+            pair.assert_complete("after refusals")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wait_from_a_clock_that_was_ahead_is_limited() -> io::Result<()> {
+    const YEARS: Duration = Duration::from_secs(5 * 365 * 24 * 3600);
+    let mut pair = Pair::new(&[(2, "a", NEW)])?;
+    let request = pair.request(2)?;
+    let longest = Duration::from_secs(1350);
+    for _ in 0..2 {
+        let now = pair.ready(&request)? + YEARS;
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let profile = &mut pair.profile;
+        let Started::Fetch(fetch) = profile.start_fetch(7, &request, now, read, |_| Ok(()))? else {
+            panic!("nothing to fetch");
+        };
+        let fetched = fetch.run(|| false, |_, _, _| Err(Refusal::Missing.into()));
+        assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let before = SystemTime::now();
+        assert_eq!(pair.survey()?, []);
+        let after = pair.ready(&request)?;
+        assert!((before + longest..=SystemTime::now() + longest).contains(&after));
+        assert_eq!(pair.survey()?, []);
+        pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.ready(&request)?, after);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
+    let clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
     let (mut pair, request) = Pair::interrupted(false, Boundary::Ambiguous)?;
+    pair.profile = pair.profile.with_clock(clock);
     fs::remove_file(pair.private(&format!("{request}.stage")))?;
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     let next = pair.request(2)?;
     let retry = pair.profile.operation(7, &next)?.retry;
     assert_eq!(retry.map(|retry| retry.attempts), Some(1));
+    let after = retry.and_then(|retry| retry.automatic_after());
+    let after = after.expect("another attempt").duration_since(clock());
+    assert!(after.is_ok_and(|wait| (1000..1500).contains(&wait.as_millis())));
     Ok(())
 }
 

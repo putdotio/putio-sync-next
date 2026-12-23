@@ -448,14 +448,17 @@ impl Profile {
             }
             match self.journal.download(&key, id)? {
                 Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
-                Some(op)
+                Some(mut op)
                     if op.resumable_download()
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
+                    let now = self.now();
+                    if op.retry.as_mut().is_some_and(|retry| retry.limit(now)) {
+                        self.journal.save(&op, |_| Ok(()))?;
+                    }
                     let refused = op.retry.filter(Retry::refused);
-                    let waits =
-                        |retry: &Retry| retry.automatic_after().is_none_or(|at| at > self.now());
+                    let waits = |retry: &Retry| retry.automatic_after().is_none_or(|at| at > now);
                     match refused.filter(waits) {
                         Some(retry) => {
                             let error = io::Error::other(op.advice(&retry));

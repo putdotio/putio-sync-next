@@ -52,6 +52,11 @@ impl Backoff {
         self.until = Some(Instant::now() + wait);
     }
 
+    /// Try again now. The reason stays until the file arrives or fails again.
+    fn end(&mut self) {
+        (self.failures, self.until) = (0, None);
+    }
+
     fn waits(&self) -> bool {
         self.until.is_some_and(|at| at > Instant::now())
     }
@@ -554,8 +559,7 @@ impl Downloads {
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
                 pair.surveys = Backoff::default();
-                pair.aside
-                    .extend(std::mem::take(&mut pair.later).into_keys());
+                pair.later.values_mut().for_each(Backoff::end);
                 pair.recovered();
                 self.route = Some(route);
                 self.offline = Backoff::default();

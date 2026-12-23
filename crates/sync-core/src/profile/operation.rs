@@ -158,6 +158,8 @@ impl std::error::Error for StreamFailure {
 
 impl Retry {
     const LIMIT: u8 = 3;
+    /// The longest wait that `wait` can choose.
+    const LONGEST: Duration = Duration::from_secs(1350);
 
     /// Mark a transient media read failure. Never mark local writes, quota waits or integrity errors.
     pub fn stream_error(error: io::Error) -> io::Error {
@@ -179,7 +181,7 @@ impl Retry {
 
     /// New bytes do not prove that this problem is over.
     fn persists(&self) -> bool {
-        self.refused() || self.reason == ReadFailure::Damaged
+        self.reason == ReadFailure::Damaged
     }
 
     pub(super) fn refused(&self) -> bool {
@@ -214,6 +216,14 @@ impl Retry {
         let previous = previous.filter(|retry| retry.reason != ReadFailure::Lost);
         let attempts = previous.map_or(1, |r| (r.attempts + 1).min(Self::LIMIT));
         Self::wait(attempts, now, reason)
+    }
+
+    /// Shorten a wait that began while the clock was far ahead. Return whether it changed.
+    pub(super) fn limit(&mut self, now: SystemTime) -> bool {
+        let latest = now.checked_add(Self::LONGEST);
+        let latest = latest.filter(|latest| *latest < self.after);
+        self.after = latest.unwrap_or(self.after);
+        latest.is_some()
     }
 
     fn wait(attempts: u8, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
