@@ -186,6 +186,11 @@ impl Owner {
         Ok(command)
     }
 
+    /// A time that is safe for deciding how old a file is.
+    pub(in crate::service) fn trusted_time(&self) -> Option<std::time::SystemTime> {
+        self.auth.as_ref()?.transport.trusted_time()
+    }
+
     pub(super) fn new(auth: Auth) -> Self {
         Self {
             auth: Some(auth),

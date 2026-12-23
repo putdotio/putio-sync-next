@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
 
 #[derive(Debug)]
-struct WriteDenied(io::Error);
+pub(crate) struct WriteDenied(io::Error);
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -242,19 +242,27 @@ impl Bindings {
         directory: &crate::filenames::Directory,
         identity: &[u8],
     ) -> io::Result<File> {
-        let changed = || io::Error::other("Reconnect the original folder pair before continuing.");
-        let pair = settings.pairs.get(&directory.pair).ok_or_else(changed)?;
-        let binding = self
-            .0
-            .get(&directory.account)
-            .and_then(|pairs| pairs.get(&directory.pair))
-            .ok_or_else(changed)?;
-        if binding.paused {
+        if self.paused(directory) {
             return Err(io::Error::other(
                 "Resume the folder pair before continuing.",
             ));
         }
-        let (root, dir) = Root::inspect(&pair.local, profile, Some(&binding.root))?;
+        self.recorded_root(profile, settings, directory, identity)
+    }
+
+    /// The recorded folder of a pair, even while the pair is paused.
+    pub(crate) fn recorded_root(
+        &self,
+        profile: &Path,
+        settings: &Settings,
+        directory: &crate::filenames::Directory,
+        identity: &[u8],
+    ) -> io::Result<File> {
+        let changed = || io::Error::other("Reconnect the original folder pair before continuing.");
+        let pair = settings.pairs.get(&directory.pair).ok_or_else(changed)?;
+        let expected = self.root(directory.account, &directory.pair);
+        let expected = expected.ok_or_else(changed)?;
+        let (root, dir) = Root::inspect(&pair.local, profile, Some(expected))?;
         if pair.remote != directory.parent
             || root.key()? != identity
             || root.marker.as_ref() != Some(&directory.root_marker)

@@ -89,10 +89,17 @@ fn insert(db: &Connection, id: &str, record: &Value, data: &[u8]) {
 }
 
 fn downgrade(db: &Connection, version: u32) {
-    db.execute_batch(&format!(
-        "DROP TABLE digests; PRAGMA user_version={version}"
-    ))
-    .unwrap();
+    if version < 3 {
+        db.execute_batch("DROP TABLE digests").unwrap();
+    }
+    db.execute_batch(&format!("PRAGMA user_version={version}"))
+        .unwrap();
+}
+
+fn version(dir: &Path) -> u32 {
+    database(dir)
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
 }
 
 #[test]
@@ -105,7 +112,7 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
         json!({"Committed": receipt()}),
         json!({"CleanupPending": {"file": receipt(), "partial": true}}),
     ];
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         for outcome in &outcomes {
             for shape in [earlier, later] {
                 let dir = profile()?;
@@ -126,14 +133,57 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
 
 #[test]
 fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
-    let dir = profile()?;
-    downgrade(&database(dir.path()), 2);
-    drop(Profile::open(dir.path())?);
-    let version = database(dir.path())
-        .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-        .unwrap();
-    assert_eq!(version, 3);
+    for earlier in [1, 2, 3] {
+        let dir = profile()?;
+        downgrade(&database(dir.path()), earlier);
+        drop(Profile::open(dir.path())?);
+        assert_eq!(version(dir.path()), 4);
+    }
     Ok(())
+}
+
+#[test]
+fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<()> {
+    let dir = profile()?;
+    let mut record = later(FIRST, &json!("Intent"));
+    record["content"] = json!({"size": 3, "crc32": 1});
+    let data = serde_json::to_vec(&record)?;
+    let db = database(dir.path());
+    insert(&db, FIRST, &record, &data);
+    db.execute(
+        "INSERT INTO digests VALUES (?1,9,3,1,2,1,?2)",
+        params![vec![1_u8], vec![7_u8; 32]],
+    )
+    .unwrap();
+    downgrade(&db, 3);
+    drop(db);
+    let saved = || {
+        let db = database(dir.path());
+        let count = "SELECT count(*) FROM digests WHERE inode=9";
+        let digests: u32 = db.query_row(count, [], |row| row.get(0)).unwrap();
+        let records = "SELECT data FROM operations";
+        let record: Vec<u8> = db.query_row(records, [], |row| row.get(0)).unwrap();
+        (version(dir.path()), digests, record)
+    };
+    let crashed = Profile::open_with(dir.path(), |step| match step {
+        Boundary::Migrating => Err(io::Error::other("crash")),
+        _ => Ok(()),
+    });
+    assert_eq!(
+        crashed.err().map(|error| error.to_string()),
+        Some("crash".into())
+    );
+    assert_eq!(saved(), (3, 1, data.clone()));
+    let open = Profile::open(dir.path())?;
+    assert_eq!(open.operation(7, FIRST)?.id, FIRST);
+    drop(open);
+    let (version, _, record) = saved();
+    assert_eq!((version, record), (4, data));
+    let again = Profile::open_with(dir.path(), |step| {
+        assert_ne!(step, Boundary::Migrating);
+        Ok(())
+    });
+    again.map(drop)
 }
 
 #[test]
@@ -189,7 +239,7 @@ fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
 
 #[test]
 fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
-    for version in [4, 99] {
+    for version in [5, 99] {
         let dir = profile()?;
         let db = database(dir.path());
         db.execute_batch(&format!("PRAGMA user_version={version}"))

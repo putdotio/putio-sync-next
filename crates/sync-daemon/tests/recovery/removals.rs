@@ -942,8 +942,11 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
             Outcome::Cancelled
         );
         assert_eq!(fs::read(target)?, edited);
-        if phase != "Installed" {
-            assert_eq!(fs::read(case.root.join(format!("{request}.stage")))?, bytes);
+        let stage = case.root.join(format!("{request}.stage"));
+        match phase {
+            "Verified" => assert!(!stage.try_exists()?),
+            "Backup" => assert_eq!(fs::read(stage)?, bytes),
+            _ => (),
         }
         if phase != "Verified" {
             assert_eq!(

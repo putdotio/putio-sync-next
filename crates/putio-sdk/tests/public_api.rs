@@ -140,6 +140,28 @@ fn retry_deadline_is_available_before_the_body_arrives() {
 }
 
 #[test]
+fn a_response_date_needs_exactly_one_valid_header() {
+    let date = "Thu, 01 Jan 1970 00:02:00 GMT";
+    for (values, seconds) in [
+        (&[date][..], Some(120)),
+        (&[], None),
+        (&["yesterday"], None),
+        (&[date, date], None),
+    ] {
+        let response = Response {
+            status: 200,
+            headers: values
+                .iter()
+                .map(|v| ("date".into(), (*v).into()))
+                .collect(),
+            body: Vec::new(),
+        };
+        let expected = seconds.map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(response.date(), expected, "{values:?}");
+    }
+}
+
+#[test]
 fn retry_deadlines_block_requests_until_the_later_header() {
     for (retry, reset, deadline) in [
         ("3", "110", 110),

@@ -1,7 +1,7 @@
 use super::reads::Digest;
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
-use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, receipt};
+use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, WriteDenied, receipt};
 use crate::planner::{Action, Baseline, Local, Receipt, Verified, Version};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
+mod previous;
 mod removals;
 mod rollback;
 mod stage;
@@ -21,6 +22,8 @@ pub mod upload;
 
 pub(in crate::profile) use fetch::Running;
 pub use fetch::{Fetch, Fetched, Started};
+pub(in crate::profile) use previous::Cleaning;
+pub use previous::EditedVersion;
 pub use removals::{Next, Survey};
 use stage::{Stage, Stream};
 
@@ -93,6 +96,8 @@ enum ReadFailure {
     Disconnected,
     Busy,
     Damaged,
+    /// The staged file disappeared or changed.
+    Lost,
 }
 
 #[derive(Debug)]
@@ -131,7 +136,8 @@ impl Retry {
         io::Error::new(kind, StreamFailure(error))
     }
 
-    fn damaged(&self) -> bool {
+    /// New bytes do not prove that this problem is over.
+    fn persists(&self) -> bool {
         self.reason == ReadFailure::Damaged
     }
 
@@ -158,7 +164,12 @@ impl Retry {
             }
             _ => return Err(error),
         };
-        let attempts = previous.map_or(1, |r| r.attempts + 1);
+        let previous = previous.filter(|retry| retry.reason != ReadFailure::Lost);
+        let attempts = previous.map_or(1, |r| (r.attempts + 1).min(Self::LIMIT));
+        Self::wait(attempts, now, reason)
+    }
+
+    fn wait(attempts: u8, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
         let backoff = 1000_u64 << (attempts - 1);
         let jitter = getrandom::u64().map_err(|_| io::Error::other("Cannot schedule retry."))?
             % (backoff / 2);
@@ -178,6 +189,7 @@ impl Retry {
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
             ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
+            ReadFailure::Lost => "Its unfinished file disappeared or changed.",
         }
     }
 
@@ -208,6 +220,15 @@ enum Download {
     Rescan,
 }
 
+/// Which staged file of an automatic download never had a name in the folder pair. No other
+/// program can have it open, so Sync may delete it once the request is dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Unpublished {
+    Inode(u64),
+    /// A crash hid the inode, so only an empty file is safe to delete.
+    Empty,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum RemoteDecision<T = Receipt> {
     SubmitOnce(T),
@@ -234,6 +255,16 @@ pub struct Operation {
     staging: Option<Staging>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpublished: Option<Unpublished>,
+    /// When Sync first saw the version that this finished automatic update replaced. Its 30 days
+    /// begin here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_at: Option<SystemTime>,
+    /// How many staged files of this version disappeared or changed. Only a published file, a new
+    /// version or `folders retry` ends this count.
+    #[serde(default, skip_serializing_if = "none")]
+    lost: u8,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -242,13 +273,60 @@ pub struct Operation {
     change: Change,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn none(count: &u8) -> bool {
+    *count == 0
+}
+
 const UNCLAIMED_STAGE: &str =
     "Cannot verify the existing staging file. Cancel this request and retry with a new request ID.";
 
+#[derive(Debug)]
+struct Stale;
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
+        )
+    }
+}
+
+impl std::error::Error for Stale {}
+
 fn stale() -> io::Error {
-    io::Error::other(
-        "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
-    )
+    io::Error::other(Stale)
+}
+
+#[derive(Debug)]
+struct Unattended {
+    text: &'static str,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for Unattended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text)
+    }
+}
+
+impl std::error::Error for Unattended {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Sync recovers automatic downloads itself, so their errors never name an `operation` command.
+fn unattended(error: io::Error) -> io::Error {
+    let inner = error.get_ref();
+    let text = if inner.is_some_and(|inner| inner.is::<Stale>()) {
+        "The download no longer matches its file or folder. Sync checks both again."
+    } else if inner.is_some_and(|inner| inner.is::<WriteDenied>()) {
+        "Restore write access to the folder, so that Sync can continue."
+    } else {
+        return error;
+    };
+    io::Error::new(error.kind(), Unattended { text, cause: error })
 }
 
 fn generation(local: &[Local], target: &str, change: &Change) -> io::Result<[u8; 32]> {
@@ -283,6 +361,25 @@ impl Operation {
 
     pub(super) fn automatic(&self) -> bool {
         self.download == Some(Download::Rescan)
+    }
+
+    /// Whether a dropped request still has to delete its staged file.
+    pub(super) fn reclaimable(&self) -> bool {
+        self.outcome == Outcome::Dropped && self.unpublished.is_some()
+    }
+
+    fn unpublished_fits(&self) -> bool {
+        match (self.unpublished, self.outcome) {
+            (None, _) => true,
+            (Some(_), Outcome::Dropped) => self.automatic(),
+            (Some(Unpublished::Inode(inode)), Outcome::Allocated(identity)) => {
+                self.automatic() && inode == identity
+            }
+            (Some(Unpublished::Inode(inode)), Outcome::Staged(file) | Outcome::Verified(file)) => {
+                self.automatic() && inode == file.identity
+            }
+            _ => false,
+        }
     }
 
     fn resumable_download(&self) -> bool {
@@ -401,6 +498,10 @@ impl Operation {
             return Err(stale());
         }
         if self.id != id
+            || !self.unpublished_fits()
+            || (self.replaced_at.is_some() && self.replaced_version().is_none())
+            || self.lost > Retry::LIMIT
+            || (self.lost > 0 && !self.resumable_download())
             || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
@@ -831,6 +932,9 @@ impl Profile {
             subfolder: None,
             staging: None,
             streamed: false,
+            unpublished: None,
+            replaced_at: None,
+            lost: 0,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -911,6 +1015,9 @@ impl Profile {
             subfolder: poll.subfolder.clone(),
             staging: None,
             streamed: false,
+            unpublished: None,
+            replaced_at: None,
+            lost: 0,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -922,12 +1029,17 @@ impl Profile {
             upload: None,
             retry: None,
         };
+        let key = (op.pair_key()?, remote);
+        if op.automatic() {
+            (op.lost, op.retry) = self.running.attempts(&key, content);
+        }
         op.validate(request)?;
         op.original(&self.seen, &poll)?;
         self.check_download_overlap(&op)?;
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
+        self.running.forget_attempts(&key);
         observe(Boundary::Intent)?;
         Ok(op)
     }
@@ -1067,7 +1179,10 @@ impl Profile {
             self.journal.save(&op, observe)?;
             return Ok(op);
         }
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
+        if op.outcome != Outcome::Dropped {
+            op.unpublished = None;
+        }
         match op.outcome {
             Outcome::Ambiguous(_) | Outcome::RollingBack(_) => {
                 return Err(io::Error::other(if op.remote_update() {
@@ -1137,7 +1252,10 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
-        self.advance_local(self.operation(account, id)?, goal, now, read, observe)
+        let op = self.operation(account, id)?;
+        let automatic = op.automatic();
+        let result = self.advance_local(op, goal, now, read, observe);
+        result.map_err(|error| if automatic { unattended(error) } else { error })
     }
 
     /// Append to an allocated download. The adapter must verify the existing
@@ -1176,6 +1294,9 @@ impl Profile {
                 || op.automatic() != other.automatic()
             {
                 let action = match other.outcome {
+                    _ if op.automatic() && other.automatic() => {
+                        "Sync downloads this file after that request ends."
+                    }
                     Outcome::Ambiguous(_) | Outcome::RollingBack(_) if !other.remote_update() => {
                         "Inspect the interrupted commit and use operation rollback to undo it."
                     }
@@ -1217,7 +1338,7 @@ impl Profile {
             }
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 self.journal.save(op, observe)?;
                 return Ok(false);
             }
@@ -1283,7 +1404,9 @@ impl Profile {
             Outcome::Verified(file) | Outcome::Ambiguous(file) => {
                 let recovering = matches!(op.outcome, Outcome::Ambiguous(_));
                 if poll.baseline.identity_conflicts(op.mapping.id, file) {
-                    return Err(io::Error::other(if recovering {
+                    return Err(io::Error::other(if op.automatic() {
+                        "Another file has this saved identity. Sync compares the folders again."
+                    } else if recovering {
                         "Another file has this saved identity. Inspect this request and use operation rollback before rescanning."
                     } else {
                         "Another file has this saved identity. Cancel this request, rescan, then retry with a new request ID."
@@ -1298,6 +1421,7 @@ impl Profile {
                     op.original(&self.seen, &poll)?;
                     op.staged(&self.seen, &scratch, &poll)?;
                     op.outcome = Outcome::Ambiguous(file);
+                    op.unpublished = None;
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::Ambiguous)?;
                 }
@@ -1377,7 +1501,7 @@ impl Profile {
                 } else {
                     Outcome::Committed(file)
                 };
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 let reading = self.seen.reading(&poll.dir, &op.mapping.local)?;
                 let digest = reading.map(|reading| Digest {
                     scope: poll.scope,
@@ -1511,6 +1635,7 @@ impl Profile {
             observe(Boundary::Created)?;
             op.streamed = streamed;
             op.outcome = Outcome::Allocated(identity);
+            op.unpublished = op.automatic().then_some(Unpublished::Inode(identity));
             self.journal.save(op, &mut *observe)?;
             observe(Boundary::Allocated)?;
         }

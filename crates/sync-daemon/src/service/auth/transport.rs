@@ -1,3 +1,4 @@
+use super::clock::ServerTime;
 use crate::service::downloads::Schedule;
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
@@ -49,6 +50,7 @@ pub(super) struct Https {
     sent: Arc<Mutex<[VecDeque<Instant>; 2]>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
+    pub(super) time: ServerTime,
     #[cfg(test)]
     clock: Arc<Mutex<SystemTime>>,
 }
@@ -116,6 +118,7 @@ impl Https {
                 sent: Arc::default(),
                 retry: Arc::default(),
                 deadlines: Arc::default(),
+                time: ServerTime::default(),
                 #[cfg(test)]
                 clock: Arc::new(Mutex::new(SystemTime::now())),
             })
@@ -126,6 +129,11 @@ impl Https {
         self.deadlines
             .set(deadlines)
             .map_err(|_| io::Error::other("Transport already assigned."))
+    }
+
+    /// The time by the clock of put.io, while the local clock agrees with it.
+    pub(super) fn trusted_time(&self) -> Option<SystemTime> {
+        self.time.trusted(self.now(), Instant::now())
     }
 
     pub(super) fn defer(&self, limit: Option<RateLimit>) {
@@ -272,6 +280,11 @@ impl Transport for Https {
             headers,
             body: Vec::new(),
         };
+        if request.url.starts_with("https://api.put.io/")
+            && let Some(date) = response.date()
+        {
+            self.time.heard(date, Instant::now());
+        }
         let limit = response.rate_limit(self.now());
         self.defer(limit);
         if let (Some(deadlines), Some(limit)) = (self.deadlines.get(), limit) {

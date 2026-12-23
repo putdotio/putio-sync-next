@@ -1,14 +1,14 @@
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::super::journal::scope;
 use super::{
-    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
-    Stage, Stream, move_exclusive, stale,
+    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
+    Retry, Source, Stage, Stream, Unpublished, move_exclusive, stale, unattended,
 };
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Settings, create_folders, destination_parent,
-    first_missing, nonce, root_was_missing,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, create_folders,
+    destination_parent, first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Receipt, Side};
 use rustix::fs::{AtFlags, statat};
@@ -18,12 +18,35 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
+/// How many staged files one step deletes. Each one syncs a folder and the journal.
+const DELETIONS: usize = 4;
+/// How many requests one survey drops. Each one syncs the journal.
+const DROPS: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How many failed deletions this thread has reported.
+    static REPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn report(op: &Operation, error: &io::Error) {
+    #[cfg(test)]
+    REPORTS.set(REPORTS.get() + 1);
+    let path = op.local_path();
+    eprintln!(
+        "Cannot delete an unfinished download of {}: {error}",
+        path.display()
+    );
+}
+
 /// What to do next in one folder pair, in the order of the paths.
 #[derive(Debug, Default)]
 pub struct Survey {
     pub next: VecDeque<Next>,
     /// Some existing files have not been read yet. A later survey can find more.
     pub checking: bool,
+    /// More requests no longer fit. Survey again at once, because `next` is still empty.
+    pub dropping: bool,
     /// The last removal by the user that this survey recorded.
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
@@ -37,7 +60,7 @@ pub enum Next {
 }
 
 impl Operation {
-    fn root(&self) -> (Directory, &[u8]) {
+    pub(super) fn root(&self) -> (Directory, &[u8]) {
         let mut directory = self.directory.clone();
         let identity = match &self.subfolder {
             Some(folder) => {
@@ -98,6 +121,7 @@ impl Profile {
         op.revision = self.revision;
         op.baseline = poll.baseline.revision;
         op.change = Change::Remove;
+        op.replaced_at = None;
         op.streamed = false;
         op.outcome = Outcome::Removed(file);
         op.remote = poll.remote;
@@ -231,7 +255,11 @@ impl Profile {
             return Err(stale());
         }
         let source = read()?;
-        let survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        let mut survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        while survey.dropping {
+            survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        }
+        while self.clean_stages(account, &mut observe)? {}
         let mut last = survey.removed;
         for next in survey.next {
             let request = match next {
@@ -266,6 +294,22 @@ impl Profile {
         pair: &str,
         source: &Source,
         read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Survey> {
+        let mut survey = self.compare(account, pair, source, read, observe);
+        if let Ok(survey) = &mut survey {
+            let stuck = std::mem::take(&mut survey.stuck).into_iter();
+            survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
+        }
+        survey.map_err(unattended)
+    }
+
+    fn compare(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
         self.running()?;
@@ -282,12 +326,19 @@ impl Profile {
         if undone {
             scan = self.poll(catalog, pair)?;
         }
-        self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        let dropping = self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        self.running
+            .leftovers
+            .extend(self.journal.reclaimable(&key));
         let mut survey = Survey {
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
+            dropping,
             ..Survey::default()
         };
+        if dropping {
+            return Ok(survey);
+        }
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
@@ -370,11 +421,15 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
         self.running()?;
-        if !self.open_destination(source, pair, id)? {
+        if !self
+            .open_destination(source, pair, id)
+            .map_err(unattended)?
+        {
             return Ok(None);
         }
         let request = nonce()?;
-        self.prepare(source, pair, id, &request, Download::Rescan, observe)?;
+        self.prepare(source, pair, id, &request, Download::Rescan, observe)
+            .map_err(unattended)?;
         Ok(Some(request))
     }
 
@@ -408,13 +463,15 @@ impl Profile {
         Ok(true)
     }
 
+    /// Drop some requests that no longer fit. Return whether more are left.
     fn drop_unfit(
         &mut self,
         key: &[u8],
         scan: &Poll,
         catalog: &Catalog,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut dropped = 0;
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
@@ -423,16 +480,21 @@ impl Profile {
                 && !self.running.contains(&id)
                 && !self.fits(&op, scan, catalog)?
             {
+                if dropped == DROPS {
+                    return Ok(true);
+                }
+                let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
+                self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
+                dropped += 1;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {
         let id = op.mapping.id;
-        let started = |scratch| statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-        if op.outcome == Outcome::Intent && self.scratch(op).is_ok_and(started) {
+        if !self.stage_fits(op) {
             return Ok(false);
         }
         if catalog.version(id) != Some(op.content)
@@ -455,14 +517,96 @@ impl Profile {
         }
     }
 
+    /// Whether the staged file can still become the download. It is never read here, and a drive
+    /// or private folder out of reach proves nothing.
+    fn stage_fits(&self, op: &Operation) -> bool {
+        let Ok(found) = self.find_stage(op) else {
+            return true;
+        };
+        let Some((folder, entry)) = found else {
+            return false;
+        };
+        let Some(entry) = entry else {
+            return op.outcome == Outcome::Intent;
+        };
+        let Some(stamp) = Stamp::of(&entry) else {
+            return false;
+        };
+        match (op.outcome, op.receipt()) {
+            (Outcome::Allocated(identity), _) => {
+                entry.st_ino == identity && stamp.size <= op.content.size
+            }
+            (_, Some(file)) => {
+                let changed = |reading: Reading| reading.receipt() != file;
+                let reading = self.seen.reading(&folder, &op.stage());
+                entry.st_ino == file.identity
+                    && stamp.size == op.content.size
+                    && !reading.is_ok_and(|reading| reading.is_some_and(changed))
+            }
+            _ => false,
+        }
+    }
+
+    /// Let the next request for the same file continue with the attempts and the wait of this one.
+    fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
+        let attempts = if lost {
+            let lost = (op.lost + 1).min(Retry::LIMIT);
+            let wait = Retry::wait(lost, SystemTime::now(), ReadFailure::Lost)?;
+            (lost, Some(wait))
+        } else {
+            (op.lost, op.retry)
+        };
+        let file = (op.pair_key()?, op.mapping.id);
+        self.running.keep_attempts(file, op.content, attempts);
+        Ok(())
+    }
+
     fn drop_download(
         &mut self,
         mut op: Operation,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
+        if op.outcome == Outcome::Intent
+            && !matches!(self.find_stage(&op), Ok(None | Some((_, None))))
+        {
+            op.unpublished = Some(Unpublished::Empty);
+        }
         op.outcome = Outcome::Dropped;
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
         self.journal.finish(&op, None, observe)
+    }
+
+    /// Take one short step towards deleting the staged files of dropped requests that never had a
+    /// name in their folder pair. Return whether more are left. A file that cannot be deleted now
+    /// waits for the next survey.
+    pub fn clean_stages(
+        &mut self,
+        account: u64,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if self.runtime()?.1 {
+            return Ok(false);
+        }
+        for _ in 0..DELETIONS {
+            let Some(request) = self.running.leftovers.pop_first() else {
+                return Ok(false);
+            };
+            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account != account || self.running.contains(&request) {
+                continue;
+            }
+            observe(Boundary::CleanupPending)?;
+            if let Err(error) = self.delete_unpublished(&op) {
+                if self.private_folder(&op).is_ok() && self.running.reported.insert(request) {
+                    report(&op, &error);
+                }
+                continue;
+            }
+            observe(Boundary::Cleaned)?;
+            op.unpublished = None;
+            self.journal.finish(&op, None, &mut observe)?;
+        }
+        Ok(!self.running.leftovers.is_empty())
     }
 
     /// Give the waiting downloads of one folder pair new attempts.
@@ -472,16 +616,17 @@ impl Profile {
         if !settings.pairs.contains_key(pair) {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
+        self.running.forget_all_attempts();
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.directory.account == account
                 && op.directory.pair == pair
                 && op.resumable_download()
-                && op.retry.is_some()
+                && (op.lost > 0 || op.retry.is_some())
                 && !self.running.contains(&request)
             {
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 self.journal.save(&op, |_| Ok(()))?;
             }
         }
@@ -510,6 +655,9 @@ impl Profile {
                 self.drop_download(op, |_| Ok(()))?;
             }
         }
+        self.running
+            .leftovers
+            .extend(self.journal.all_reclaimable());
         Ok(())
     }
 
@@ -554,7 +702,7 @@ impl Profile {
         let mut op = op.clone();
         op.baseline = baseline.revision;
         op.outcome = Outcome::Recovered(file);
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
         self.journal.finish(&op, Some(baseline), |_| Ok(()))?;
         Ok(true)
     }
@@ -624,6 +772,7 @@ impl Profile {
         if !ready {
             // Something is missing. The drive can have disappeared in the meantime.
             present()?;
+            self.keep_attempts(&op, true)?;
             return self.drop_download(op, |_| Ok(()));
         }
         op.outcome = Outcome::Verified(op.receipt().ok_or_else(stale)?);

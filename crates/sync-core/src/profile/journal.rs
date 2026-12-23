@@ -93,6 +93,10 @@ struct Downloads {
     pending: BTreeMap<u64, BTreeSet<String>>,
     /// Pending requests that somebody made by hand. Each one holds back the whole folder pair.
     manual: BTreeSet<String>,
+    /// Dropped requests that still have to delete their staged file.
+    reclaimable: BTreeSet<String>,
+    /// Finished updates that can still hold the version that they replaced.
+    previous: BTreeSet<String>,
 }
 
 impl Downloads {
@@ -100,6 +104,9 @@ impl Downloads {
         let id = op.original_id();
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
+                if op.replaced_version().is_some() {
+                    self.previous.insert(op.id.clone());
+                }
                 self.settled.insert(id);
                 self.settled.insert(op.mapping.id);
                 if op.download_only() {
@@ -114,7 +121,12 @@ impl Downloads {
             Outcome::Cancelled | Outcome::RolledBack => {
                 self.cancelled.insert(id, op.content);
             }
-            Outcome::Dropped => (),
+            Outcome::Dropped if op.reclaimable() => {
+                self.reclaimable.insert(op.id.clone());
+            }
+            Outcome::Dropped => {
+                self.reclaimable.remove(&op.id);
+            }
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
                 if !op.automatic() {
@@ -423,8 +435,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=3 => (),
-            4.. => return Err(io::Error::other(NEWER)),
+            1..=4 => (),
+            5.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -451,10 +463,12 @@ impl Journal {
             tx.execute_batch(
                 "CREATE TABLE digests (scope BLOB NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,
                     modified INTEGER NOT NULL, changed INTEGER NOT NULL, crc32 INTEGER NOT NULL,
-                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=3;",
+                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;",
             )
             .map_err(sql)?;
+        }
+        if version < 4 {
+            tx.execute_batch("PRAGMA user_version=4;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         tx.commit().map_err(sql)?;
@@ -549,6 +563,31 @@ impl Journal {
             .get(key)
             .into_iter()
             .flat_map(|pair| pair.pending.values().flatten())
+    }
+
+    /// Dropped requests of one folder pair that still have to delete their staged file.
+    pub(super) fn reclaimable(&self, key: &[u8]) -> impl Iterator<Item = String> {
+        let pair = self.downloads.get(key).into_iter();
+        pair.flat_map(|pair| pair.reclaimable.iter().cloned())
+    }
+
+    pub(super) fn all_reclaimable(&self) -> impl Iterator<Item = String> {
+        let pairs = self.downloads.values();
+        pairs.flat_map(|pair| pair.reclaimable.iter().cloned())
+    }
+
+    /// Finished updates that can still hold the version that they replaced.
+    pub(super) fn previous(&self) -> Vec<String> {
+        let pairs = self.downloads.values();
+        pairs
+            .flat_map(|pair| pair.previous.iter().cloned())
+            .collect()
+    }
+
+    pub(super) fn forget_previous(&mut self, id: &str) {
+        for pair in self.downloads.values_mut() {
+            pair.previous.remove(id);
+        }
     }
 
     /// Whether a finished download ever lived in this folder.
@@ -784,6 +823,21 @@ impl Journal {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         self.write(op, Mutation::Update, None, None, observe)
+    }
+
+    /// Save a detail of a finished operation. It keeps its place in the history.
+    pub(super) fn annotate(&self, op: &Operation) -> io::Result<()> {
+        op.validate(&op.id)?;
+        let key = scope(&op.directory, &op.identity)?;
+        let data = serde_json::to_vec(op)?;
+        let changed = self.db.lock()?.execute(
+            "UPDATE operations SET data=?3 WHERE id=?1 AND scope=?2",
+            params![op.id, key, data],
+        );
+        if changed.map_err(sql)? != 1 {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     pub(super) fn save_readback(&self, previous: &Operation, op: &Operation) -> io::Result<()> {

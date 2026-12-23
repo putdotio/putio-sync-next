@@ -139,9 +139,7 @@ impl Pair {
                 eprintln!("{text}");
                 self.held.insert(next.clone(), text);
             }
-            wait = Some(after.map_or(WEEK, |at| {
-                at.duration_since(SystemTime::now()).unwrap_or_default()
-            }));
+            wait = after.map_or(Some(WEEK), |at| at.duration_since(SystemTime::now()).ok());
         }
         if !self.held.contains_key(&next) {
             self.trouble("download a file", error);
@@ -291,7 +289,16 @@ impl Downloads {
             let trouble = pair.trouble.as_ref().or(pair.held.values().next())?;
             Some(format!("{name}: {trouble}"))
         });
-        found.next()
+        found.next().or_else(|| {
+            let (account, _) = self.current?;
+            let edited = profile.edited_versions(account).next()?;
+            Some(format!(
+                "{}: A program edited the old version of {} after an update, so Sync keeps it as {} until you move or delete it.",
+                edited.pair,
+                edited.path.display(),
+                edited.copy.display()
+            ))
+        })
     }
 
     /// Add what each folder pair downloads.
@@ -395,6 +402,9 @@ impl Downloads {
                 return Ok(NOW);
             }
         }
+        if profile.clean_stages(account, |_| Ok(()))? {
+            return Ok(NOW);
+        }
         let mut wait = None;
         if self.running.len() < schedule.at_once {
             let limits = profile.deadlines();
@@ -415,7 +425,10 @@ impl Downloads {
             .values()
             .flat_map(|pair| [Some(pair.next_check(self.quiet)), pair.survey]);
         let pairs = pairs.flatten().map(remaining);
-        Ok(pairs.chain(reads).chain(wait).min())
+        let time = owner.trusted_time();
+        let cleaning = time.map_or(Ok(false), |now| profile.clean_previous(now))?;
+        let cleaning = cleaning.then_some(Duration::from_secs(1));
+        Ok(pairs.chain(reads).chain(wait).chain(cleaning).min())
     }
 
     /// Stop every worker and forget the queues. The journal keeps every download.
@@ -692,6 +705,10 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
+            if survey.dropping {
+                pair.survey = Some(Instant::now());
+                return;
+            }
             pair.reading = survey.checking;
             let removed = survey.removed.is_some();
             pair.next = survey.next;

@@ -18,12 +18,15 @@ const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
+const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
     /// A test, as its file and its name.
     Test(&'static str, &'static str),
+    /// A unit test of sync-core, as its path.
+    Core(&'static str),
     /// The hunt, by any of these checks.
     Hunt(&'static [&'static str]),
 }
@@ -51,7 +54,7 @@ const REVIEW: &str = "a preview shows what will happen";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 26] = [
+const BUGS: [Bug; 27] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -260,6 +263,14 @@ const BUGS: [Bug; 26] = [
         to: "",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
+    Bug {
+        breaks: FILES,
+        name: "an old version that a program edited is deleted",
+        file: PREVIOUS,
+        from: "if reading.receipt() != old {",
+        to: "if false {",
+        catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
+    },
 ];
 
 impl Bug {
@@ -354,6 +365,10 @@ impl Copy {
                 .cargo(&["test", "--frozen", "-p", "sync-lab", "--test", file])
                 .args(["--", "--exact", name])
                 .output(),
+            Catch::Core(name) => self
+                .cargo(&["test", "--frozen", "-p", "sync-core", "--lib"])
+                .args(["--", "--exact", name])
+                .output(),
             Catch::Hunt(_) => {
                 let host = self.target.join("debug/lab-host");
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
@@ -373,7 +388,9 @@ impl Catch {
     /// Whether the output shows that this check failed. A failure elsewhere proves nothing.
     fn failed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) => text.contains(&format!("test {name} ... FAILED")),
+            Self::Test(_, name) | Self::Core(name) => {
+                text.contains(&format!("test {name} ... FAILED"))
+            }
             Self::Hunt(checks) => text.lines().any(|line| {
                 let failure = line.trim().strip_prefix("failed: assert:");
                 let end = |c: char| c == '@' || c == ' ';
@@ -385,14 +402,14 @@ impl Catch {
 
     fn passed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) => text.contains(&format!("test {name} ... ok")),
+            Self::Test(_, name) | Self::Core(name) => text.contains(&format!("test {name} ... ok")),
             Self::Hunt(_) => text.contains("300/300 passed"),
         }
     }
 
     fn name(&self) -> String {
         match self {
-            Self::Test(_, name) => (*name).into(),
+            Self::Test(_, name) | Self::Core(name) => (*name).into(),
             Self::Hunt(checks) => checks.join(" or "),
         }
     }
@@ -410,7 +427,7 @@ pub fn check(only: &str) -> Result<ExitCode, String> {
     let mut clean = Vec::new();
     for bug in &bugs {
         let name = match bug.catch {
-            Catch::Test(_, name) => name,
+            Catch::Test(_, name) | Catch::Core(name) => name,
             Catch::Hunt(_) => "hunt",
         };
         if clean.contains(&name) {

@@ -5,8 +5,12 @@
 mod tests;
 
 use super::stage::{Stage, failed_write};
-use super::{Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale};
+use super::{
+    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, stale,
+    unattended,
+};
 use crate::folders::Reading;
+use crate::planner::Version;
 use crate::profile::Deadlines;
 use rustix::fs::{Mode, OFlags, openat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,12 +23,21 @@ use std::time::SystemTime;
 /// A worker can write to its staged file until it ends, so it also keeps the profile locked.
 type Lease = Arc<Deadlines>;
 
+/// The lost files of a request, and its last failure.
+type Attempts = (u8, Option<Retry>);
+
 /// The downloads handed out and not returned yet. A dropped download returns by itself.
 #[derive(Default)]
 pub(in crate::profile) struct Running {
     leases: BTreeMap<String, Weak<Deadlines>>,
     /// What each worker found when it read the file that its download replaces.
     replaced: BTreeMap<String, Reading>,
+    /// The attempts of dropped downloads. The next request for the same version continues them.
+    dropped: BTreeMap<(Vec<u8>, u64), (Version, Attempts)>,
+    /// Dropped requests whose staged file the next steps delete.
+    pub(super) leftovers: BTreeSet<String>,
+    /// Dropped requests whose staged file could not be deleted. The log names each one once.
+    pub(super) reported: BTreeSet<String>,
 }
 
 impl Running {
@@ -46,6 +59,29 @@ impl Running {
     /// Take what the worker found in the file that this download replaces.
     pub(super) fn take_replaced(&mut self, id: &str) -> Option<Reading> {
         self.replaced.remove(id)
+    }
+
+    pub(super) fn attempts(&self, file: &(Vec<u8>, u64), version: Version) -> Attempts {
+        let dropped = self.dropped.get(file);
+        let same = dropped.filter(|(dropped, _)| *dropped == version);
+        same.map(|(_, attempts)| *attempts).unwrap_or_default()
+    }
+
+    pub(super) fn keep_attempts(
+        &mut self,
+        file: (Vec<u8>, u64),
+        version: Version,
+        attempts: Attempts,
+    ) {
+        self.dropped.insert(file, (version, attempts));
+    }
+
+    pub(super) fn forget_attempts(&mut self, file: &(Vec<u8>, u64)) {
+        self.dropped.remove(file);
+    }
+
+    pub(super) fn forget_all_attempts(&mut self) {
+        self.dropped.clear();
     }
 
     fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
@@ -171,9 +207,21 @@ impl Profile {
         id: &str,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Started> {
+        let op = self.operation(account, id)?;
+        let automatic = op.automatic();
+        let started = self.open_fetch(op, now, read, observe);
+        started.map_err(|error| if automatic { unattended(error) } else { error })
+    }
+
+    fn open_fetch(
+        &mut self,
+        mut op: Operation,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Started> {
-        let mut op = self.operation(account, id)?;
         if matches!(op.change, Change::Rename { .. }) {
             let op = self.advance_local(op, Goal::Stage, now, read, observe)?;
             return Ok(Started::Settled(op));
@@ -191,7 +239,7 @@ impl Profile {
         op.check_prefix(meta.ino(), offset, &source)?;
         self.check_space(&op, &scratch, offset)?;
         let old = op.replaced(&poll.dir)?;
-        let lease = self.running.lease(id, self.deadlines());
+        let lease = self.running.lease(&op.id, self.deadlines());
         Ok(Started::Fetch(Fetch {
             op,
             offset,
@@ -241,6 +289,17 @@ impl Profile {
         &mut self,
         fetched: Fetched,
         now: SystemTime,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        let automatic = fetched.op.automatic();
+        let finished = self.close_fetch(fetched, now, observe);
+        finished.map_err(|error| if automatic { unattended(error) } else { error })
+    }
+
+    fn close_fetch(
+        &mut self,
+        fetched: Fetched,
+        now: SystemTime,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         let Fetched {
@@ -260,7 +319,7 @@ impl Profile {
             Err(error) => {
                 let failed = error.get_ref();
                 if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
-                    if grew && current.retry.is_some_and(|retry| !retry.damaged()) {
+                    if grew && current.retry.is_some_and(|retry| !retry.persists()) {
                         current.retry = None;
                     }
                     return self.defer_read(&mut current, now, error, &mut observe);

@@ -1,11 +1,11 @@
-use super::{Operation, Poll, Profile, stale};
-use rustix::fs::{AtFlags, statat};
+use super::{Operation, Poll, Profile, Unpublished, stale};
+use rustix::fs::{AtFlags, FileType, Stat, statat, unlinkat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 
 #[cfg(test)]
-mod volume;
+pub(super) mod volume;
 
 fn profile_device(owner: &File) -> io::Result<u64> {
     let device = owner.metadata()?.dev();
@@ -72,6 +72,61 @@ impl Profile {
             Some(staging) => staging.open(&self.staging_root(op)?, &owner),
             None => Ok(owner),
         }
+    }
+
+    /// The private folder of a request, even if the pair is paused or the folder of its
+    /// file is gone. `None` means that
+    /// the private folder was removed from a connected drive.
+    pub(super) fn private_folder(&self, op: &Operation) -> io::Result<Option<File>> {
+        let owner = self.journal.scratch(&self.root)?;
+        let Some(staging) = &op.staging else {
+            return Ok(Some(owner));
+        };
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        let (directory, identity) = op.root();
+        let root = self
+            .bindings
+            .recorded_root(&self.root, &settings, &directory, identity)?;
+        if !staging.present(&root, &owner)? {
+            return Ok(None);
+        }
+        staging.open(&root, &owner).map(Some)
+    }
+
+    /// Look at a staged file without reading it. An error means that its drive or private folder
+    /// is out of reach. A drive can disappear at any moment, so a missing file is checked twice.
+    pub(super) fn find_stage(&self, op: &Operation) -> io::Result<Option<(File, Option<Stat>)>> {
+        let look = || {
+            let Some(folder) = self.private_folder(op)? else {
+                return Ok(None);
+            };
+            let entry = match statat(&folder, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => None,
+                entry => Some(entry?),
+            };
+            Ok(Some((folder, entry)))
+        };
+        match look()? {
+            Some((folder, Some(entry))) => Ok(Some((folder, Some(entry)))),
+            _ => look(),
+        }
+    }
+
+    /// Delete the staged file of a dropped request, unless another file has its name.
+    pub(super) fn delete_unpublished(&self, op: &Operation) -> io::Result<()> {
+        let (Some(kind), Some((folder, Some(entry)))) = (op.unpublished, self.find_stage(op)?)
+        else {
+            return Ok(());
+        };
+        let ours = match kind {
+            Unpublished::Inode(inode) => entry.st_ino == inode,
+            Unpublished::Empty => entry.st_size == 0,
+        };
+        if ours && FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile {
+            unlinkat(&folder, op.stage(), AtFlags::empty())?;
+            folder.sync_all()?;
+        }
+        Ok(())
     }
 
     pub(super) fn cancellation_scratch(&self, op: &Operation) -> io::Result<Option<File>> {
