@@ -1,0 +1,338 @@
+//! A file that is at the place that put.io lists, although Sync recorded another one.
+
+use super::renewed::{complete, entry};
+use super::*;
+use crate::planner::{Action, Side};
+use std::fs;
+
+const OLD: u64 = 90;
+const NEW: u64 = 91;
+/// The ID, the folder, the name and the bytes.
+type Listed<'a> = (u64, u64, &'a str, &'a [u8]);
+const A: Listed<'static> = (2, OLD, "a", b"one");
+const B: Listed<'static> = (3, OLD, "b", b"other");
+
+fn library(files: &[Listed]) -> io::Result<Catalog> {
+    let folders = [entry(OLD, 0, "Old", None), entry(NEW, 0, "New", None)];
+    let files = files
+        .iter()
+        .map(|&(id, parent, name, bytes)| entry(id, parent, name, Some(bytes)));
+    complete(folders.into_iter().chain(files))
+}
+
+impl Pair {
+    fn with(files: &[Listed]) -> io::Result<Self> {
+        let mut pair = Pair::new(&[])?;
+        fs::create_dir(pair.local.join("New"))?;
+        let ids: Vec<_> = files.iter().map(|file| file.0).collect();
+        assert_eq!(pair.lists(files)?, ids);
+        Ok(pair)
+    }
+
+    /// Act like the daemon until nothing is left to do. Return the files that it downloaded.
+    fn lists(&mut self, files: &[Listed]) -> io::Result<Vec<u64>> {
+        self.catalog = library(files)?;
+        let mut done = Vec::new();
+        for _ in 0..4 {
+            let before = crate::folders::READS.get();
+            let next = self.survey()?;
+            assert_eq!(crate::folders::READS.get(), before, "only the worker reads");
+            for next in next {
+                let request = match next {
+                    Next::Resume(request) => request,
+                    Next::Download(id) => self.request(id)?,
+                };
+                let id = self.profile.operation(7, &request)?.mapping.id;
+                let bytes = files.iter().find(|file| file.0 == id).expect("a file").3;
+                self.complete(&request, bytes)?;
+                done.push(id);
+            }
+            self.profile.reads.wait_idle();
+        }
+        done.sort_unstable();
+        Ok(done)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.local.join(from), self.local.join(to))
+    }
+
+    /// Every file, by its path.
+    fn tree(&self) -> io::Result<Vec<(String, String)>> {
+        let mut found = Vec::new();
+        for folder in ["", "New", "Old"] {
+            for item in fs::read_dir(self.local.join(folder))? {
+                let item = item?;
+                let name = item.file_name().into_string().expect("a name");
+                if item.file_type()?.is_file() && !name.starts_with(".putio") {
+                    let path = PathBuf::from(folder).join(name);
+                    let bytes = String::from_utf8(fs::read(item.path())?).expect("text");
+                    found.push((path.to_str().expect("a path").to_owned(), bytes));
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn place(&self, id: u64) -> io::Result<PathBuf> {
+        let key = self.key()?;
+        let op = self.profile.journal.last_download(&key, id);
+        Ok(op.expect("a record").local_path())
+    }
+
+    fn key(&self) -> io::Result<Vec<u8>> {
+        self.profile.latest(7)?.expect("an operation").pair_key()
+    }
+
+    fn actions(&self) -> io::Result<Vec<(String, Action)>> {
+        let items = self.profile.plan(&self.catalog, "films")?.into_iter();
+        let text = |path: PathBuf| path.to_str().expect("a path").to_owned();
+        Ok(items.map(|item| (text(item.path), item.action)).collect())
+    }
+}
+
+fn tree(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let files = files.iter();
+    files.map(|&(a, b)| (a.to_owned(), b.to_owned())).collect()
+}
+
+#[test]
+fn a_file_moved_on_both_sides_gets_new_versions() -> io::Result<()> {
+    for (folder, name, to) in [(OLD, "z", "Old/z"), (NEW, "a", "New/a"), (0, "z", "z")] {
+        for at_once in [false, true] {
+            let mut pair = Pair::with(&[A, B])?;
+            pair.rename("Old/a", to)?;
+            if !at_once {
+                assert_eq!(pair.lists(&[(2, folder, name, b"one"), B])?, [0; 0]);
+                assert_eq!(pair.place(2)?, PathBuf::from(to));
+                assert_eq!(pair.actions()?, []);
+                pair = pair.reopen()?;
+            }
+            let next = (2, folder, name, &b"second"[..]);
+            assert_eq!(pair.lists(&[next, B])?, [2], "{to} {at_once}");
+            pair = pair.reopen()?;
+            assert_eq!(pair.lists(&[next, B])?, [0; 0]);
+            let mut files = tree(&[("Old/b", "other"), (to, "second")]);
+            files.sort();
+            assert_eq!(pair.tree()?, files);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_name_that_changes_only_its_form_keeps_getting_new_versions() -> io::Result<()> {
+    for (old, new, local) in [
+        ("film", "FILM", "film"),
+        ("\u{e9}", "e\u{301}", "\u{e9}"),
+        ("a:b", "a_b", "a_b"),
+    ] {
+        let mut pair = Pair::with(&[(2, OLD, old, b"one")])?;
+        assert_eq!(pair.lists(&[(2, OLD, new, b"one")])?, [0; 0]);
+        assert_eq!(pair.lists(&[(2, OLD, new, b"second")])?, [2], "{new}");
+        assert_eq!(pair.lists(&[(2, OLD, old, b"third")])?, [2], "{old}");
+        let path = pair.local.join("Old").join(local);
+        assert_eq!(fs::read(path)?, b"third");
+        assert_eq!(fs::read_dir(pair.local.join("Old"))?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn files_that_traded_or_shifted_their_names_are_recorded() -> io::Result<()> {
+    let c = (4, OLD, "c", &b"third"[..]);
+    let mut pair = Pair::with(&[A, B, c])?;
+    pair.rename("Old/a", "spare")?;
+    pair.rename("Old/b", "Old/a")?;
+    pair.rename("spare", "Old/b")?;
+    pair.rename("Old/c", "New/a")?;
+    let listed = [
+        (2, OLD, "b", &b"one"[..]),
+        (3, OLD, "a", b"other"),
+        (4, NEW, "a", b"third"),
+    ];
+    pair.catalog = library(&listed)?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    assert!(survey.checking, "the next survey comes after the reads");
+    assert_eq!(pair.lists(&listed)?, [0; 0]);
+    let places = ["Old/b", "Old/a", "New/a"].map(PathBuf::from);
+    for (id, place) in (2..).zip(places) {
+        assert_eq!(pair.place(id)?, place);
+    }
+    pair = pair.reopen()?;
+    for (from, to) in [("Old/b", "spare"), ("New/a", "New/b"), ("spare", "New/a")] {
+        pair.rename(from, to)?;
+    }
+    let listed = [
+        (2, NEW, "a", &b"new one"[..]),
+        (3, OLD, "a", b"new other"),
+        (4, NEW, "b", b"new third"),
+    ];
+    assert_eq!(pair.lists(&listed)?, [2, 3, 4]);
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn only_the_saved_bytes_at_the_listed_place_move_a_record() -> io::Result<()> {
+    let listed = (2, NEW, "z", &b"one"[..]);
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/z")?;
+    fs::write(pair.local.join("New/z"), b"two")?;
+    assert_eq!(pair.lists(&[listed, B])?, [0; 0]);
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"));
+    assert_eq!(pair.actions()?, [("New/z".into(), Action::Conflict)]);
+
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/y")?;
+    pair.lists(&[listed, B])?;
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"));
+    assert_eq!(pair.tree()?, tree(&[("New/y", "one"), ("Old/b", "other")]));
+
+    for bytes in [&b"my own"[..], b"two", b"one"] {
+        let mut pair = Pair::with(&[A, B])?;
+        fs::remove_file(pair.local.join("Old/a"))?;
+        fs::write(pair.local.join("New/z"), bytes)?;
+        let inode = pair.inode("New/z")?;
+        pair = pair.reuse(2, inode)?;
+        assert_eq!(
+            pair.lists(&[(2, NEW, "z", b"newer"), B])?,
+            match bytes {
+                b"one" => vec![2],
+                _ => vec![],
+            }
+        );
+        if bytes != b"one" {
+            assert_eq!(fs::read(pair.local.join("New/z"))?, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_at_its_own_place_keeps_its_inode() -> io::Result<()> {
+    let twin = (3, NEW, "z", &b"one"[..]);
+    let mut pair = Pair::with(&[A, twin])?;
+    fs::remove_file(pair.local.join("Old/a"))?;
+    let inode = pair.inode("New/z")?;
+    pair = pair.reuse(2, inode)?;
+    let listed = [(2, NEW, "z", &b"one"[..]), (3, OLD, "a", b"one")];
+    pair.lists(&listed)?;
+    assert_eq!(pair.place(3)?, PathBuf::from("New/z"));
+    assert_ne!(pair.place(2)?, PathBuf::from("New/z"));
+    Ok(())
+}
+
+#[test]
+fn the_name_of_a_file_that_is_gone_becomes_free() -> io::Result<()> {
+    for elsewhere in [false, true] {
+        let mut pair = Pair::with(&[A, B])?;
+        match elsewhere {
+            false => fs::remove_file(pair.local.join("Old/a"))?,
+            true => pair.rename("Old/a", "kept")?,
+        }
+        pair.rename("Old/b", "Old/a")?;
+        assert_eq!(pair.lists(&[(3, OLD, "a", b"other")])?, [0; 0]);
+        assert_eq!(pair.place(3)?, PathBuf::from("Old/a"));
+        pair = pair.reopen()?;
+        assert_eq!(pair.lists(&[(3, OLD, "a", b"better")])?, [3]);
+        let back = [(2, NEW, "a", &b"one"[..]), (3, OLD, "a", b"better")];
+        assert_eq!(pair.lists(&back)?, [0; 0], "the removal is remembered");
+        assert_eq!(fs::read(pair.local.join("Old/a"))?, b"better");
+    }
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "kept")?;
+    pair.rename("Old/b", "Old/a")?;
+    let listed = [(2, NEW, "a", &b"one"[..]), (3, OLD, "a", b"other")];
+    pair.lists(&listed)?;
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"), "not deleted");
+    assert_eq!(pair.place(3)?, PathBuf::from("Old/b"));
+    Ok(())
+}
+
+#[test]
+fn a_moved_file_with_a_new_id_stays_and_is_never_replaced() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/a")?;
+    assert_eq!(pair.lists(&[(12, NEW, "a", b"second"), B])?, [0; 0]);
+    assert_eq!(pair.actions()?, [("New/a".into(), Action::Conflict)]);
+    assert_eq!(fs::read(pair.local.join("New/a"))?, b"one");
+
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/a")?;
+    pair.lists(&[(2, NEW, "a", b"one"), B])?;
+    assert_eq!(pair.lists(&[(12, NEW, "a", b"second"), B])?, [12]);
+    assert_eq!(fs::read(pair.local.join("New/a"))?, b"second");
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn a_file_deleted_after_its_move_stays_deleted_until_it_is_wanted() -> io::Result<()> {
+    let listed = [(2, NEW, "a", &b"one"[..]), B];
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/a")?;
+    pair.lists(&listed)?;
+    fs::remove_file(pair.local.join("New/a"))?;
+    assert_eq!(pair.lists(&listed)?, [0; 0]);
+    pair = pair.reopen()?;
+    let items = pair.profile.plan_pages(&pair.catalog, "films".into())?;
+    let last = items.items.last().expect("a deleted file");
+    assert_eq!(
+        (last.remote, last.action),
+        (Some(2), Action::ReviewMissing(Side::Local))
+    );
+    pair.restore(2)?;
+    assert_eq!(pair.lists(&listed)?, [2]);
+    assert_eq!(fs::read(pair.local.join("New/a"))?, b"one");
+    Ok(())
+}
+
+#[test]
+fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
+    const RECORDS: usize = super::super::RECORDS;
+    let names: Vec<_> = (0..RECORDS + 8).map(|at| format!("{at:02}")).collect();
+    let list = |folder, shift: usize| -> Vec<(u64, u64, &str, &[u8])> {
+        let ids = (0..names.len()).map(|at| (at + names.len() - shift) % names.len());
+        let ids = ids.map(|at| 100 + at as u64);
+        let files = ids.zip(&names);
+        files
+            .map(|(id, name)| (id, folder, name.as_str(), &b"same"[..]))
+            .collect()
+    };
+    let mut pair = Pair::with(&[])?;
+    let listed = list(OLD, 0);
+    assert_eq!(pair.lists(&listed)?.len(), names.len());
+    fs::remove_file(pair.local.join("Old/71"))?;
+    for (at, name) in names.iter().enumerate().skip(1).rev() {
+        pair.rename(&format!("Old/{}", names[at - 1]), &format!("Old/{name}"))?;
+    }
+    pair.catalog = library(&list(OLD, 1)[1..])?;
+    pair.survey()?;
+    pair.profile.reads.wait_idle();
+    let before = pair.profile.journal.runtime()?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    let crash = |at| match at {
+        Boundary::Recording => Err(io::Error::other("crash")),
+        _ => Ok(()),
+    };
+    let failed = pair.profile.survey(7, "films", &source, read, crash);
+    assert!(failed.is_err());
+    pair = pair.reopen()?;
+    assert_eq!(pair.profile.journal.runtime()?, before);
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        let before = pair.profile.journal.runtime()?.0;
+        let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        assert_eq!(survey.next.len(), 0);
+        found.push((pair.profile.journal.runtime()?.0 - before, survey.again));
+        pair = pair.reopen()?;
+    }
+    assert_eq!(found, [(RECORDS as u64 + 1, true), (7, false), (0, false)]);
+    assert_eq!(pair.actions()?, []);
+    Ok(())
+}

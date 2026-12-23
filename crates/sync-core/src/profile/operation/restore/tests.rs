@@ -66,7 +66,7 @@ impl Pair {
         fs::read(self.local.join(path)).ok()
     }
 
-    fn restore(&mut self, id: u64) -> io::Result<()> {
+    pub(in crate::profile::operation) fn restore(&mut self, id: u64) -> io::Result<()> {
         self.profile.restore(&self.catalog, "films", id)
     }
 
@@ -881,7 +881,7 @@ fn a_cancelled_version_keeps_a_deleted_file_unrecorded_under_any_id() -> io::Res
 
 impl Pair {
     /// Act like a file system that gave the inode of this deleted file to another item.
-    fn reuse(self, id: u64, inode: u64) -> io::Result<Self> {
+    pub(in crate::profile::operation) fn reuse(self, id: u64, inode: u64) -> io::Result<Self> {
         let root = self.private("");
         let path = self.private("runtime.sqlite");
         let Self {
@@ -939,7 +939,7 @@ impl Pair {
         })
     }
 
-    fn inode(&self, path: &str) -> io::Result<u64> {
+    pub(in crate::profile::operation) fn inode(&self, path: &str) -> io::Result<u64> {
         use std::os::unix::fs::MetadataExt;
         Ok(fs::metadata(self.local.join(path))?.ino())
     }

@@ -63,7 +63,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 41] = [
+const BUGS: [Bug; 42] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -279,6 +279,14 @@ const BUGS: [Bug; 41] = [
         from: "if reading.receipt() != old {",
         to: "if false {",
         catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "another file with the same inode counts as the moved file",
+        file: PLAN,
+        from: "self.contents.get(&file.identity) == Some(&Some(file.content))",
+        to: "self.contents.contains_key(&file.identity)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::only_the_saved_bytes_at_the_listed_place_move_a_record"),
     },
     Bug {
         breaks: "a new version replaces the old file",

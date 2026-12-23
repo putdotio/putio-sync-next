@@ -642,7 +642,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
         };
         assert_eq!(version(), earlier);
         let _next = case.start()?;
-        assert_eq!(version(), 6);
+        assert_eq!(version(), 8);
         other(&case)?;
         assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
         assert!(case.plan()?.is_empty());

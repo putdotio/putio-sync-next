@@ -11,9 +11,8 @@ use crate::folders::{
     Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder, Successor,
     create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
-use crate::planner::{Action, Baseline, Receipt};
+use crate::planner::{Action, Receipt};
 use rustix::fs::{AtFlags, statat};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
@@ -55,7 +54,7 @@ pub struct Survey {
     pub stuck: Vec<(String, io::Error)>,
     /// Running downloads of versions that put.io no longer has.
     pub outdated: Vec<String>,
-    /// More files have new IDs than one survey records. Survey again.
+    /// More files have new IDs or new places than one survey records. Survey again.
     pub again: bool,
 }
 
@@ -110,78 +109,118 @@ impl Operation {
 }
 
 impl Profile {
-    /// Record the new IDs of overwritten files, each group in its folder. Return the new IDs that
-    /// still wait, and whether another survey can record more.
+    /// Record new IDs and new places. Return the files that still wait, and whether another survey
+    /// can record more.
     fn follow(
         &mut self,
         key: &[u8],
-        successors: Vec<Successor>,
+        next: Vec<Successor>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<(BTreeSet<u64>, bool)> {
-        let mut waiting: BTreeSet<_> = successors.iter().map(|next| next.mapping.id).collect();
+        let mut waiting: BTreeSet<_> = next.iter().map(|next| next.mapping.id).collect();
         if waiting.is_empty() || !self.journal.can_resume(key) {
             return Ok((waiting, false));
         }
-        let mut folders = BTreeMap::<_, (Vec<Operation>, Baseline, Baseline, _)>::new();
-        let (mut count, mut again) = (0, false);
-        for next in successors {
-            let (from, to) = (next.from, next.mapping.id);
-            if self.journal.is_pending(key, from) || self.journal.is_pending(key, to) {
+        let (mut batch, mut again) = (Vec::<Successor>::new(), false);
+        for next in next {
+            if self.journal.is_pending(key, next.from)
+                || self.journal.is_pending(key, next.mapping.id)
+            {
                 continue;
             }
-            if count == RECORDS {
+            if batch.len() >= RECORDS && !next.joined {
                 again = true;
                 break;
             }
-            let folder = match folders.entry(scope(&next.directory, &next.identity)?) {
-                Entry::Occupied(folder) => folder.into_mut(),
-                Entry::Vacant(folder) => {
-                    let saved = self
-                        .journal
-                        .baseline(next.directory.clone(), &next.identity)?;
-                    let names = saved.names.entries().iter();
-                    let names = names.map(|(&id, name)| (filenames::key(&name.local), id));
-                    let names: BTreeMap<_, _> = names.collect();
-                    folder.insert((Vec::new(), saved.clone(), saved, names))
-                }
-            };
-            let (ops, _, moved, names) = folder;
-            if !next.removed {
-                let name = filenames::key(&next.mapping.local);
-                let taken = names.get(&name).is_some_and(|&other| other != from);
-                if taken || !moved.rebind(from, &next.mapping, next.file) {
-                    continue;
-                }
-                names.insert(name, to);
-            }
-            let mut op = self.journal.download(key, from)?.ok_or_else(stale)?;
-            op.id = nonce()?;
-            op.revision = self.revision;
+            batch.push(next);
+        }
+        self.keep_free_names(key, &mut batch)?;
+        let mut ops = Vec::new();
+        for over in batch.iter().filter_map(|next| next.over) {
+            let mut op = self.journal.last_download(key, over).ok_or_else(stale)?;
+            let file = op.receipt().ok_or_else(stale)?;
+            op.change = Change::Remove;
+            op.outcome = Outcome::Removed(file);
+            ops.push(self.record_of(op)?);
+        }
+        for next in batch {
+            let mut op = self.journal.download(key, next.from)?.ok_or_else(stale)?;
+            waiting.remove(&next.mapping.id);
             op.directory = next.directory;
+            op.identity = next.identity;
+            op.subfolder = next.subfolder;
             op.mapping = next.mapping;
             op.download = Some(Download::Rescan);
             op.change = Change::Rebind {
-                from,
+                from: next.from,
                 previous: next.file,
             };
-            op.staging = None;
-            op.streamed = false;
-            op.replaced_at = None;
-            op.overtaken = false;
             if !next.removed {
                 op.outcome = Outcome::Recovered(next.file);
             }
-            ops.push(op);
-            waiting.remove(&to);
-            count += 1;
+            ops.push(self.record_of(op)?);
         }
-        let groups = folders.into_values();
-        let groups = groups.filter(|(ops, ..)| !ops.is_empty());
-        let groups: Vec<_> = groups.map(|(ops, saved, ..)| (ops, saved)).collect();
-        if !groups.is_empty() {
-            self.journal.follow(groups, observe)?;
+        let recorded = !ops.is_empty();
+        if recorded {
+            self.journal.follow(ops, observe)?;
         }
-        Ok((waiting, again))
+        Ok((waiting, again && recorded))
+    }
+
+    /// A new record for a finished download, without what belongs to its request.
+    fn record_of(&self, mut op: Operation) -> io::Result<Operation> {
+        op.id = nonce()?;
+        op.revision = self.revision;
+        op.staging = None;
+        op.streamed = false;
+        op.unpublished = None;
+        op.replaced_at = None;
+        op.lost = 0;
+        op.overtaken = false;
+        Ok(op)
+    }
+
+    /// Leave out each file whose name another record keeps.
+    fn keep_free_names(&self, key: &[u8], batch: &mut Vec<Successor>) -> io::Result<()> {
+        let mut folders = BTreeMap::new();
+        let mut places = Vec::new();
+        for next in &*batch {
+            let to = scope(&next.directory, &next.identity)?;
+            if !next.removed && !folders.contains_key(&to) {
+                let saved = self
+                    .journal
+                    .baseline(next.directory.clone(), &next.identity)?;
+                let names = saved.names.entries().iter();
+                let names = names.map(|(&id, name)| (filenames::key(&name.local), id));
+                folders.insert(to.clone(), names.collect::<BTreeMap<_, _>>());
+            }
+            let mut left = Vec::new();
+            for id in [Some(next.from), next.over].into_iter().flatten() {
+                let op = self.journal.last_download(key, id).ok_or_else(stale)?;
+                left.push((scope(&op.directory, &op.identity)?, id));
+            }
+            places.push((to, filenames::key(&next.mapping.local), left));
+        }
+        loop {
+            let left: BTreeSet<_> = places.iter().flat_map(|(.., left)| left).collect();
+            let mut taken = BTreeSet::new();
+            let free: Vec<_> = batch
+                .iter()
+                .zip(&places)
+                .map(|(next, (to, name, _))| {
+                    let kept = folders.get(to).and_then(|names| names.get(name));
+                    let kept = kept.is_some_and(|&id| !left.contains(&(to.clone(), id)));
+                    next.removed || (!kept && taken.insert((to, name)))
+                })
+                .collect();
+            if free.iter().all(|free| *free) {
+                return Ok(());
+            }
+            let mut keep = free.iter();
+            batch.retain(|_| keep.next() == Some(&true));
+            let mut keep = free.iter();
+            places.retain(|_| keep.next() == Some(&true));
+        }
     }
 
     pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
@@ -369,13 +408,14 @@ impl Profile {
         }
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
-        let successors = renewed.successors;
+        let mut successors = renewed.successors;
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
         let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
+        successors.append(&mut scan.arrived);
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
@@ -415,23 +455,20 @@ impl Profile {
                         continue;
                     };
                     let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
-                    let follows = |file: Receipt, parent, name: &str| {
+                    let follows = |file: Receipt, parent| {
                         version != file.content.version
                             && scan.observed.holds(id, &file)
-                            && catalog.matches_file(id, parent, name)
+                            && catalog.lists(parent, id)
                             && allowed()
                     };
                     let eligible = match (scan.tracked.get(&id), previous) {
                         (_, Some(_)) if self.journal.is_restoring(&key, id) => true,
-                        (Some(own), Some(_)) => {
-                            follows(own.file, own.directory.parent, &own.mapping.remote)
-                        }
+                        (Some(own), Some(_)) => follows(own.file, own.directory.parent),
                         (_, None) => allowed(),
                         (None, Some(op)) => match op.outcome {
                             Outcome::Removed(file) => version != file.content.version && allowed(),
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
-                                item.path == op.local_path()
-                                    && follows(file, op.directory.parent, &op.mapping.remote)
+                                item.path == op.local_path() && follows(file, op.directory.parent)
                             }
                             _ => false,
                         },
