@@ -362,6 +362,6 @@ pub(super) fn native(profile: &Profile, op: &Operation) -> io::Result<Location> 
         profile.upload_location_root(),
         op.directory.account,
         &op.id,
-        file.content.size,
+        file.content.version.size,
     )
 }

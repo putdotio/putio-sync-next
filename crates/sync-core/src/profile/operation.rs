@@ -1,7 +1,7 @@
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
 use crate::folders::{Catalog, Poll, Staging, Subfolder, receipt};
-use crate::planner::{Action, Baseline, Local, Receipt, Verified};
+use crate::planner::{Action, Baseline, Local, Receipt, Verified, Version};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,7 +42,8 @@ impl Source {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     Intent,
-    Allocated(Receipt),
+    /// The inode of the stage. Its content is unknown until every byte arrives.
+    Allocated(u64),
     Staged(Receipt),
     Verified(Receipt),
     Ambiguous(Receipt),
@@ -52,7 +53,11 @@ pub enum Outcome {
     Recovered(Receipt),
     Removed(Receipt),
     Cancelled,
-    CleanupPending { file: Receipt, partial: bool },
+    /// A partial stage has no receipt.
+    CleanupPending {
+        identity: u64,
+        file: Option<Receipt>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,7 +209,7 @@ pub struct Operation {
     pub(super) baseline: u64,
     local: [u8; 32],
     remote: [u8; 32],
-    pub(super) content: Verified,
+    pub(super) content: Version,
     change: Change,
 }
 
@@ -399,25 +404,31 @@ impl Operation {
             }
         }
         if let Some(receipt) = self.receipt()
-            && receipt.content != self.content
+            && receipt.content.version != self.content
         {
             return Err(stale());
         }
         Ok(())
     }
 
+    /// The put.io version this operation installs or replaces.
+    pub fn version(&self) -> Version {
+        self.content
+    }
+
     pub fn receipt(&self) -> Option<Receipt> {
         match self.outcome {
-            Outcome::Intent | Outcome::Cancelled | Outcome::RolledBack => None,
-            Outcome::Allocated(r)
-            | Outcome::Staged(r)
+            Outcome::Intent | Outcome::Allocated(_) | Outcome::Cancelled | Outcome::RolledBack => {
+                None
+            }
+            Outcome::Staged(r)
             | Outcome::Verified(r)
             | Outcome::Ambiguous(r)
             | Outcome::RollingBack(r)
             | Outcome::Committed(r)
             | Outcome::Recovered(r)
-            | Outcome::Removed(r)
-            | Outcome::CleanupPending { file: r, .. } => Some(r),
+            | Outcome::Removed(r) => Some(r),
+            Outcome::CleanupPending { file, .. } => file,
         }
     }
 
@@ -431,9 +442,11 @@ impl Operation {
 
     fn check_prefix(&self, prefix: Receipt, source: &Source) -> io::Result<()> {
         if source.catalog.account() != self.directory.account
-            || source.catalog.verified(self.mapping.id) != Some(self.content)
-            || self.receipt().is_none_or(|r| r.identity != prefix.identity)
-            || prefix.content.size > self.content.size
+            || source.catalog.version(self.mapping.id) != Some(self.content)
+            || !matches!(self.outcome,
+                Outcome::Allocated(identity) | Outcome::CleanupPending { identity, .. }
+                    if identity == prefix.identity)
+            || prefix.content.version.size > self.content.size
         {
             return Err(stale());
         }
@@ -443,7 +456,7 @@ impl Operation {
     fn suffix<'a>(&self, prefix: Receipt, source: &'a Source) -> io::Result<&'a [u8]> {
         self.check_prefix(prefix, source)?;
         let data = source.bytes.get(&self.mapping.id).ok_or_else(stale)?;
-        let offset = usize::try_from(prefix.content.size).map_err(|_| stale())?;
+        let offset = usize::try_from(prefix.content.version.size).map_err(|_| stale())?;
         if offset > data.len()
             || prefix.content.sha256 != <[u8; 32]>::from(Sha256::digest(&data[..offset]))
         {
@@ -495,9 +508,7 @@ impl Operation {
             None | Some(Phase::ReceiptUnknown) => original,
             Some(Phase::Confirmed(Completion::File(id))) => {
                 let bytes = source.bytes.get(&id)?;
-                if self.content.size != bytes.len() as u64
-                    || self.content.sha256 != <[u8; 32]>::from(Sha256::digest(bytes))
-                {
+                if self.receipt()?.content != Verified::of(bytes) {
                     return None;
                 }
                 id
@@ -513,7 +524,7 @@ impl Operation {
                 &self.mapping.remote,
                 original,
             )
-            || source.catalog.verified(target) != Some(self.content)
+            || source.catalog.version(target) != Some(self.content)
         {
             return None;
         }
@@ -579,7 +590,11 @@ impl Operation {
             _ => receipt(scratch, &self.stage())?,
         }
         .ok_or_else(stale)?;
-        if file.content != self.content || self.receipt().is_some_and(|staged| staged != file) {
+        let recorded = match self.outcome {
+            Outcome::Allocated(identity) => identity == file.identity,
+            _ => self.receipt().is_none_or(|staged| staged == file),
+        };
+        if file.content.version != self.content || !recorded {
             return Err(stale());
         }
         Ok(file)
@@ -645,7 +660,7 @@ impl Profile {
         let poll = self.poll(&source.catalog, &op.directory.pair)?;
         op.check(&poll)?;
         let id = op.mapping.id;
-        if source.catalog.verified(id) != Some(old.content)
+        if source.catalog.version(id) != Some(old.content.version)
             || poll.plan.proposed.get(id) != Some(&op.mapping)
             || !poll
                 .items
@@ -662,7 +677,7 @@ impl Profile {
     }
 
     /// Only the first call can authorize one remote effect. Supply a fresh,
-    /// complete listing with verified bytes on each retry. A lost reply can
+    /// complete listing on each retry. A lost reply can
     /// only recover the original ID. Later edits stay outside the baseline.
     pub fn remote_update(
         &mut self,
@@ -744,7 +759,7 @@ impl Profile {
         let old = *saved.files.get(&remote).ok_or_else(stale)?;
         let file = receipt(&poll.dir, &mapping.local)?.ok_or_else(stale)?;
         if old.identity != file.identity
-            || source.catalog.verified(remote) != Some(old.content)
+            || source.catalog.version(remote) != Some(old.content.version)
             || poll.plan.proposed.get(remote) != Some(mapping)
             || !poll
                 .items
@@ -767,7 +782,7 @@ impl Profile {
             local: generation(&poll.local, &mapping.local, &change)?,
             remote: poll.remote,
             mapping: mapping.clone(),
-            content: file.content,
+            content: file.content.version,
             change,
             outcome: Outcome::Ambiguous(file),
             upload: None,
@@ -821,13 +836,13 @@ impl Profile {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         let poll = self.poll_file(&source.catalog, pair, Some(remote))?;
-        let content = source.catalog.verified(remote).ok_or_else(stale)?;
+        let content = source.catalog.version(remote).ok_or_else(stale)?;
         let mapping = poll.plan.proposed.get(remote).cloned().ok_or_else(stale)?;
         let saved = &poll.baseline;
         let change = match (saved.names.get(remote), saved.files.get(&remote)) {
             (None, None) => Change::Create,
             (Some(old), Some(file)) if old.local == mapping.local => Change::Replace(*file),
-            (Some(old), Some(file)) if file.content == content => Change::Rename {
+            (Some(old), Some(file)) if file.content.version == content => Change::Rename {
                 from: old.local.clone(),
                 receipt: *file,
             },
@@ -1010,29 +1025,33 @@ impl Profile {
             | Outcome::Removed(_)
             | Outcome::Cancelled
             | Outcome::RolledBack => return Ok(op),
-            Outcome::Allocated(file)
-            | Outcome::Staged(file)
-            | Outcome::Verified(file)
-            | Outcome::CleanupPending { file, .. }
+            Outcome::Allocated(_)
+            | Outcome::Staged(_)
+            | Outcome::Verified(_)
+            | Outcome::CleanupPending { .. }
                 if !matches!(op.change, Change::Rename { .. }) =>
             {
-                let partial = matches!(
-                    op.outcome,
-                    Outcome::Allocated(_) | Outcome::CleanupPending { partial: true, .. }
-                );
+                let (identity, file) = match (op.outcome, op.receipt()) {
+                    (
+                        Outcome::Allocated(identity) | Outcome::CleanupPending { identity, .. },
+                        file,
+                    ) => (identity, file),
+                    (_, file) => (file.ok_or_else(stale)?.identity, file),
+                };
                 if !matches!(op.outcome, Outcome::CleanupPending { .. }) {
-                    op.outcome = Outcome::CleanupPending { file, partial };
+                    op.outcome = Outcome::CleanupPending { identity, file };
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::CleanupPending)?;
                 }
                 if let Some(scratch) = self.cancellation_scratch(&op)?
                     && let Some(found) = receipt(&scratch, &op.stage())?
                 {
-                    if found.identity != file.identity || (!partial && found != file) {
+                    if found.identity != identity || file.is_some_and(|file| file != found) {
                         return Err(stale());
                     }
-                    if op.staging.is_none() && (found == file || !op.streamed) {
-                        if found != file {
+                    let complete = file == Some(found);
+                    if op.staging.is_none() && (complete || !op.streamed) {
+                        if !complete {
                             op.suffix(found, &read()?)?;
                             if receipt(&scratch, &op.stage())? != Some(found) {
                                 return Err(stale());
@@ -1319,7 +1338,7 @@ impl Profile {
             Err(error) => return self.defer_read(op, now, error, observe),
         };
         if source.catalog.account() != op.directory.account
-            || source.catalog.verified(op.mapping.id) != Some(op.content)
+            || source.catalog.version(op.mapping.id) != Some(op.content)
             || !source
                 .catalog
                 .matches_file(op.mapping.id, op.directory.parent, &op.mapping.remote)
@@ -1379,10 +1398,7 @@ impl Profile {
             scratch.sync_all()?;
             observe(Boundary::Created)?;
             op.streamed = write.is_some();
-            op.outcome = Outcome::Allocated(Receipt {
-                identity,
-                content: op.content,
-            });
+            op.outcome = Outcome::Allocated(identity);
             self.journal.save(op, &mut observe)?;
             observe(Boundary::Allocated)?;
         }
@@ -1391,7 +1407,7 @@ impl Profile {
         if prefix.identity != identity {
             return Err(stale());
         }
-        let size = prefix.content.size;
+        let size = prefix.content.version.size;
         if let Some(write) = write {
             op.check_prefix(prefix, source)?;
             self.journal.check_space(op, scratch, size)?;

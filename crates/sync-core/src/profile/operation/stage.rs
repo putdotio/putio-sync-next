@@ -196,6 +196,7 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
             parent: FileId::ROOT,
             name: "fixture.bin".into(),
             directory: false,
+            version: None,
         }],
     )?
     .with_complete_trees(&[FileId::ROOT])?;
@@ -272,4 +273,109 @@ fn failed_sync_keeps_the_stream_error_and_reports_uncertain_durability() {
     assert!(error.to_string().contains("Could not sync"));
     assert!(!error.to_string().contains("private path"));
     assert!(!format!("{error:?}").contains("private path"));
+}
+
+#[cfg(test)]
+const REQUEST: &str = "0123456789abcdef0123456789abcdef";
+
+/// A download-only folder with one prepared request for a file listed with these bytes.
+#[cfg(test)]
+fn prepared(
+    listed: &[u8],
+) -> io::Result<(
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Profile,
+    crate::folders::Catalog,
+)> {
+    use crate::folders::{Catalog, Entry};
+    use putio_sdk::FileId;
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let (root, local) = (base.join("profile"), base.join("films"));
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    fs::write(root.join("config.toml"), "download_limit_kib = 100\n")?;
+    let file = Entry {
+        id: FileId::new(42),
+        parent: FileId::ROOT,
+        name: "fixture.bin".into(),
+        directory: false,
+        version: Some(crate::planner::Version::of(listed)),
+    };
+    let catalog = Catalog::new(7, [file])?.with_complete_trees(&[FileId::ROOT])?;
+    let mut profile = Profile::open(&root)?;
+    let config = format!(
+        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+    );
+    let token = profile.preview(&catalog, 1, config)?.token.clone();
+    profile.apply(&catalog, &token, |_| Ok(()))?;
+    let source = super::Source::new(catalog.clone(), Default::default())?;
+    let revision = profile.current()?.0;
+    profile.prepare_local(&source, revision, "films", 42, REQUEST, |_| Ok(()))?;
+    Ok((dir, base, profile, catalog))
+}
+
+#[test]
+fn a_stage_replaced_before_it_is_recorded_is_refused() -> io::Result<()> {
+    use super::{Boundary, Outcome, Source};
+    use std::fs;
+
+    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+    let stage = base.join(format!("profile/{REQUEST}.stage"));
+    let original = base.join("original");
+    let result = profile.stage_with(
+        7,
+        REQUEST,
+        std::time::SystemTime::now(),
+        || Source::new(catalog.clone(), Default::default()),
+        |_, _, stage| stage.write_all(b"abc"),
+        |boundary| {
+            if boundary == Boundary::StageWritten {
+                fs::rename(&stage, &original)?;
+                fs::write(&stage, b"abc")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        profile.operation(7, REQUEST)?.outcome,
+        Outcome::Allocated(original.metadata()?.ino())
+    );
+    assert_eq!(fs::read(&stage)?, b"abc");
+    assert!(!base.join("films/fixture.bin").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn cancel_keeps_unrecorded_bytes_that_only_share_the_listed_version() -> io::Result<()> {
+    use super::{Boundary, Outcome, Source};
+    use crate::planner::Version;
+    use std::fs;
+
+    let (listed, other) = (b"plumless", b"buckeroo");
+    assert_eq!(Version::of(listed), Version::of(other));
+    let (_dir, base, mut profile, catalog) = prepared(listed)?;
+    let read = || Source::new(catalog.clone(), Default::default());
+    let interrupted = profile.stage_with(
+        7,
+        REQUEST,
+        std::time::SystemTime::now(),
+        read,
+        |_, _, stage| stage.write_all(listed),
+        |boundary| match boundary {
+            Boundary::StageWritten => Err(io::ErrorKind::Interrupted.into()),
+            _ => Ok(()),
+        },
+    );
+    assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    let stage = base.join(format!("profile/{REQUEST}.stage"));
+    fs::write(&stage, other)?;
+    let cancelled = profile.cancel(7, REQUEST, read, |_| Ok(()))?;
+    assert_eq!(cancelled.outcome, Outcome::Cancelled);
+    assert_eq!(fs::read(&stage)?, other);
+    Ok(())
 }

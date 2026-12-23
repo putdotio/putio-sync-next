@@ -84,7 +84,7 @@ fn denied_pair_resume_keeps_the_pause_and_stale_allocation() -> io::Result<()> {
     assert!(profile.folders(&pair.catalog)?.1[0].paused);
     assert_eq!(
         profile.operation(7, REQUEST)?.outcome,
-        Outcome::Allocated(allocated)
+        Outcome::Allocated(allocated.identity)
     );
     assert_eq!(fs::read(&stage)?, &DATA[..3]);
     assert!(!pair.target.try_exists()?);

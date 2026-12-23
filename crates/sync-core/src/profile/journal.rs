@@ -1,6 +1,6 @@
 use super::operation::{Operation, Outcome};
 use crate::filenames::{Directory, Mapping};
-use crate::planner::{Baseline, Receipt, Verified};
+use crate::planner::{Baseline, Receipt, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -64,7 +64,7 @@ impl Drop for Ownership {
 #[derive(Default)]
 struct Downloads {
     settled: BTreeSet<u64>,
-    cancelled: BTreeMap<u64, Verified>,
+    cancelled: BTreeMap<u64, Version>,
     files: BTreeMap<u64, Operation>,
     pending: BTreeMap<u64, BTreeSet<String>>,
 }
@@ -446,12 +446,12 @@ impl Journal {
         &self,
         root: &Directory,
         identity: &[u8],
-    ) -> io::Result<BTreeMap<u64, Verified>> {
+    ) -> io::Result<BTreeMap<u64, Version>> {
         let mut removed = BTreeMap::new();
         if let Some(downloads) = self.downloads.get(&scope(root, identity)?) {
             for (&id, op) in &downloads.files {
                 if let Outcome::Removed(file) = op.outcome {
-                    removed.insert(id, file.content);
+                    removed.insert(id, file.content.version);
                 }
             }
         }
@@ -473,15 +473,15 @@ impl Journal {
         &self,
         key: &[u8],
         id: u64,
-        version: Verified,
+        version: Version,
         catalog: &crate::folders::Catalog,
     ) -> bool {
         self.downloads.get(key).is_none_or(|pair| {
             pair.cancelled.get(&id) != Some(&version)
                 && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
                 && !pair.files.values().any(|op| {
-                    catalog.verified(op.mapping.id).is_none()
-                        && !matches!(op.outcome, Outcome::Removed(file) if version != file.content)
+                    catalog.version(op.mapping.id).is_none()
+                        && !matches!(op.outcome, Outcome::Removed(file) if version != file.content.version)
                         && catalog.occupies_name(id, op.directory.parent, &op.mapping.remote)
                 })
         })

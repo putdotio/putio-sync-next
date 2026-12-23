@@ -66,7 +66,7 @@ impl Profile {
             || op.subfolder != poll.subfolder
             || poll.observed.contains(&file.identity)
             || !poll.items.contains(item)
-            || catalog.verified(id) != Some(file.content)
+            || catalog.version(id) != Some(file.content.version)
         {
             return Err(stale());
         }
@@ -105,17 +105,17 @@ impl Profile {
     /// Scheduling hint only. Always revalidate the prefix and content before publication.
     pub fn stream_needs_media(&self, account: u64, request: &str) -> io::Result<bool> {
         let op = self.operation(account, request)?;
-        let Outcome::Allocated(file) = op.outcome else {
+        let Outcome::Allocated(identity) = op.outcome else {
             return Ok(op.outcome == Outcome::Intent);
         };
-        if file.content.size == 0 {
+        if op.content.size == 0 {
             return Ok(true);
         }
         let entry = statat(self.scratch(&op)?, op.stage(), AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(
             rustix::fs::FileType::from_raw_mode(entry.st_mode) != rustix::fs::FileType::RegularFile
-                || entry.st_ino != file.identity
-                || u64::try_from(entry.st_size) != Ok(file.content.size),
+                || entry.st_ino != identity
+                || u64::try_from(entry.st_size) != Ok(op.content.size),
         )
     }
 
@@ -243,7 +243,7 @@ impl Profile {
                     continue;
                 }
                 previous if item.action == Action::Download => {
-                    let Some(version) = source.catalog.verified(id) else {
+                    let Some(version) = source.catalog.version(id) else {
                         continue;
                     };
                     let allowed = || {
@@ -253,9 +253,9 @@ impl Profile {
                     let eligible = match previous {
                         None => allowed(),
                         Some(op) => match op.outcome {
-                            Outcome::Removed(file) => version != file.content,
+                            Outcome::Removed(file) => version != file.content.version,
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
-                                version != file.content
+                                version != file.content.version
                                     && item.path == op.local_path()
                                     && scan.observed.contains(&file.identity)
                                     && source.catalog.matches_file(

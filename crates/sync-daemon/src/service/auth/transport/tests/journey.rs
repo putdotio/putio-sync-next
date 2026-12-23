@@ -30,6 +30,7 @@ fn files<const N: usize>(items: [(u64, &str, &[u8]); N]) -> io::Result<Source> {
         parent: FileId::ROOT,
         name: name.into(),
         directory: false,
+        version: None,
     });
     let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
     let bytes = items.map(|(id, _, bytes)| (id, bytes.to_vec()));

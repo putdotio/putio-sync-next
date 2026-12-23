@@ -38,6 +38,7 @@ fn transfer_readback(id: u64) -> io::Result<()> {
                 parent: FileId::ROOT,
                 name: "film.bin".into(),
                 directory: false,
+                version: None,
             }],
         )?
         .with_complete_trees(&[FileId::ROOT])
@@ -181,10 +182,7 @@ fn transfer_readback(id: u64) -> io::Result<()> {
 fn source() -> Receipt {
     Receipt {
         identity: 7,
-        content: Verified {
-            size: BYTES.len() as u64,
-            sha256: Sha256::digest(BYTES).into(),
-        },
+        content: Verified::of(BYTES),
     }
 }
 
@@ -427,7 +425,7 @@ fn missing_session_on_patch_does_not_acknowledge_the_attempt() -> io::Result<()>
 fn rechecks_source_session_and_stop_before_each_effect() -> io::Result<()> {
     let mut journal = Journal::bind()?;
     let mut edited = source();
-    edited.content.sha256 = Sha256::digest(b"abce").into();
+    edited.content = Verified::of(b"abce");
     let replaced = Receipt {
         identity: 8,
         ..source()
@@ -522,8 +520,7 @@ fn inconsistent_patch_replies_cannot_advance_the_interval() -> io::Result<()> {
 #[test]
 fn empty_source_never_produces_a_patch() -> io::Result<()> {
     let mut empty = source();
-    empty.content.size = 0;
-    empty.content.sha256 = Sha256::digest([]).into();
+    empty.content = Verified::of(b"");
     let observe = || Current::new(empty, Some(LOCATION), false);
     let mut journal = Journal(serde_json::to_vec(&Progress::bind(observe())?)?);
     let patch = journal
@@ -577,7 +574,7 @@ fn decoding_rejects_corrupt_intervals_and_invalid_receipts() -> io::Result<()> {
         let mut bad = record.clone();
         bad["lower"] = json!(lower);
         bad["upper"] = json!(upper);
-        bad["source"]["content"]["size"] = json!(size);
+        bad["source"]["content"]["version"]["size"] = json!(size);
         bad["phase"] = phase;
         assert!(serde_json::from_value::<Progress>(bad).is_err());
     }

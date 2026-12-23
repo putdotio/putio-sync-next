@@ -39,6 +39,7 @@ impl Pair {
                 parent: FileId::ROOT,
                 name: "Extras".into(),
                 directory: true,
+                version: None,
             });
             fs::create_dir(local.join("Extras"))?;
             (FileId::new(10), local.join("Extras"))
@@ -50,6 +51,7 @@ impl Pair {
             parent,
             name: "film.bin".into(),
             directory: false,
+            version: None,
         });
         let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
         let mut profile = Profile::open(&root)?;

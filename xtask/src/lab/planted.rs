@@ -43,7 +43,7 @@ const STOP: &str = "Stop holds across a restart";
 const REVIEW: &str = "a preview shows what will happen";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 17] = [
+const BUGS: [Bug; 18] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -59,6 +59,14 @@ const BUGS: [Bug; 17] = [
         from: "        inspect()?;\n        items.sort_by(",
         to: "        inspect()?;\n        for item in &items { if item.action == Action::Conflict { let _ = std::fs::remove_file(pair.local.join(&item.path)); } }\n        items.sort_by(",
         catch: Catch::Hunt(&["local-files-untouched"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a changed file of the same size counts as synced",
+        file: PLANNER,
+        from: "if a.version == b {",
+        to: "if a.version.size == b.size {",
+        catch: Catch::Hunt(&["plan-matches-both-folders"]),
     },
     Bug {
         breaks: PLACE,

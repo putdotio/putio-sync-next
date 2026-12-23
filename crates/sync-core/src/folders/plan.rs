@@ -7,7 +7,7 @@
 use super::{Bindings, Catalog, Filters, Mode, Root, Settings, local};
 use crate::filenames::Directory;
 use crate::planner::{
-    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Verified,
+    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Version,
 };
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ pub(crate) struct Request<'a> {
 #[derive(Default)]
 pub(crate) struct PairHistory {
     pub pending: bool,
-    pub removed: BTreeMap<u64, Verified>,
+    pub removed: BTreeMap<u64, Version>,
 }
 
 fn incomplete() -> io::Error {
@@ -219,7 +219,7 @@ impl Settings {
             } else if node.directory {
                 Kind::Directory
             } else {
-                Kind::File(catalog.verified(id))
+                Kind::File(node.version)
             };
             remotes.entry(parent).or_default().push(Remote {
                 id,
@@ -359,7 +359,7 @@ impl Settings {
             for change in &mut plan.changes {
                 if let Some(id) = change.remote
                     && removed.contains_key(&id)
-                    && catalog.verified(id).is_none()
+                    && catalog.version(id).is_none()
                 {
                     change.action = Action::Conflict;
                 }
@@ -452,6 +452,7 @@ mod tests {
                 parent: FileId::ROOT,
                 name: name.into(),
                 directory: false,
+                version: None,
             }),
         )?
         .with_complete_trees(&[FileId::ROOT])?;

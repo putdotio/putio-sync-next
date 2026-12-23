@@ -304,7 +304,7 @@ impl Case {
                 file["identity"],
                 self.local.join(files[0].2).metadata()?.ino()
             );
-            assert_eq!(file["content"]["size"], expected.len());
+            assert_eq!(file["content"]["version"]["size"], expected.len());
             assert_eq!(
                 file["content"]["sha256"],
                 serde_json::to_value(Sha256::digest(expected).as_slice())?
@@ -1087,12 +1087,14 @@ fn upload_listing_for(
         parent: FileId::ROOT,
         name: "Films".into(),
         directory: true,
+        version: None,
     })
     .chain(files.iter().map(|(id, name, _)| Entry {
         id: FileId::new(*id),
         parent: FileId::new(1),
         name: name.clone(),
         directory: false,
+        version: None,
     }));
     let mut catalog = Catalog::new(account, entries)?;
     if complete {

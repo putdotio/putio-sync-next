@@ -62,6 +62,7 @@ fn configure() -> io::Result<Pair> {
         name: name.into(),
         parent: FileId::ROOT,
         directory: true,
+        version: None,
     });
     let downloads = [PREVIOUS, FILM, TRACK];
     let files = downloads.map(|file| Entry {
@@ -69,6 +70,7 @@ fn configure() -> io::Result<Pair> {
         parent: file.parent,
         name: file.name.into(),
         directory: false,
+        version: None,
     });
     let mut catalog =
         Catalog::new(7, folders.into_iter().chain(files))?.with_complete_trees(&[FILMS, MUSIC])?;
@@ -193,7 +195,7 @@ fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
     assert_eq!(&error.to_string(), reason);
     assert_eq!(
         profile.operation(7, REQUEST)?.outcome,
-        Outcome::Allocated(allocated)
+        Outcome::Allocated(allocated.identity)
     );
     assert_eq!(profile.runtime()?, cursor);
     assert_eq!(fs::read(pair.entry(allocated.identity)?.path())?, b"abc");
@@ -248,6 +250,7 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
         let Outcome::Allocated(allocated) = op.outcome else {
             panic!("lost allocation");
         };
+        let allocated = saved(allocated, FILM.bytes);
         let prefix = pair.entry(allocated.identity)?.path();
         assert_eq!(fs::read(&prefix)?, b"abc");
         assert!(!pair.target.try_exists()?);

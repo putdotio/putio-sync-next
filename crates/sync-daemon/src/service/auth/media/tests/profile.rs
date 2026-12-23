@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use sync_core::folders::{Catalog, Entry};
-use sync_core::planner::{Action, Receipt};
+use sync_core::planner::{Action, Receipt, Verified, Version};
 use sync_core::profile::{Boundary, Goal, Operation, Outcome, Profile, Source};
 
 const REQUEST: &str = "0123456789abcdef0123456789abcdef";
@@ -72,6 +72,7 @@ impl Pair {
                 parent: FileId::ROOT,
                 name: NAME.into(),
                 directory: false,
+                version: None,
             }],
         )?
         .with_complete_trees(&[FileId::ROOT])?;
@@ -203,16 +204,24 @@ impl Pair {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
         let op = self.open()?.operation(7, request)?;
-        let Outcome::Allocated(file) = op.outcome else {
+        let Outcome::Allocated(identity) = op.outcome else {
             panic!("lost allocation after disconnect");
         };
         let retry = op.retry.expect("HTTPS disconnect must schedule a retry");
         assert_eq!(retry.attempts, 1);
         self.now.set(retry.after);
-        assert!(fs::read(self.entry(file.identity)?.path())? == prefix);
+        assert!(fs::read(self.entry(identity)?.path())? == prefix);
         assert!(self.advance_request(request, Goal::Verify).is_err());
         assert!(self.advance_request(request, Goal::Commit).is_err());
-        Ok(file)
+        Ok(saved(identity, bytes))
+    }
+}
+
+/// The receipt of a stage once it holds these bytes.
+fn saved(identity: u64, bytes: &[u8]) -> Receipt {
+    Receipt {
+        identity,
+        content: Verified::of(bytes),
     }
 }
 
@@ -258,12 +267,11 @@ impl<T: Write> Write for Bounded<T> {
 
 impl FixtureSource<'_> {
     fn check_operation(&self, op: &Operation) -> io::Result<()> {
-        let expected = op.receipt().ok_or_else(invalid)?.content;
         if self.file.id.get() != op.mapping.id
             || self.file.parent != Some(FileId::new(op.directory.parent))
             || self.file.name != op.mapping.remote
-            || self.file.size != expected.size
-            || <[u8; 32]>::from(Sha256::digest(self.bytes)) != expected.sha256
+            || self.file.size != op.version().size
+            || Version::of(self.bytes) != op.version()
         {
             return Err(invalid());
         }
@@ -375,6 +383,7 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     let Outcome::Allocated(file) = pair.outcome()? else {
         panic!("expected an interrupted stage");
     };
+    let file = saved(file, DATA);
     let path = pair.entry(file.identity)?.path();
     assert_eq!(fs::read(&path)?, DATA);
     pair.open()?
@@ -386,7 +395,7 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
         pair.stage([], wrong).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
-    assert_eq!(pair.outcome()?, Outcome::Allocated(file));
+    assert_eq!(pair.outcome()?, Outcome::Allocated(file.identity));
     assert!(!pair.target.try_exists()?);
     assert_eq!(pair.stage([], metadata(DATA))?, Outcome::Staged(file));
     assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
@@ -429,6 +438,7 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
     let Outcome::Allocated(file) = pair.outcome()? else {
         panic!("unverified response advanced the journal");
     };
+    let file = saved(file, DATA);
     assert_eq!(fs::read(pair.entry(file.identity)?.path())?, corrupt);
     assert!(pair.advance(Goal::Stage).is_err());
     assert!(pair.advance(Goal::Verify).is_err());
@@ -551,7 +561,7 @@ fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Res
     );
     assert!(matches!(
         pair.outcome()?,
-        Outcome::CleanupPending { partial: true, .. }
+        Outcome::CleanupPending { file: None, .. }
     ));
     assert_eq!(fs::read(stage)?, b"abc");
     assert_eq!(fs::read(original)?, b"abc");

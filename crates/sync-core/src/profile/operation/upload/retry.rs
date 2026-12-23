@@ -319,7 +319,7 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
             return Err(invalid());
         };
         let mut progress = op.upload.take().ok_or_else(invalid)?;
-        if session.length() != file.content.size || !(1..=MAX_CHUNK).contains(&chunk) {
+        if session.length() != file.content.version.size || !(1..=MAX_CHUNK).contains(&chunk) {
             return Err(invalid());
         }
         let cancelled =

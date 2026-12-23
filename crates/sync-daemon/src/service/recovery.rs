@@ -120,6 +120,7 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
         parent: FileId::ROOT,
         name: "Films".into(),
         directory: true,
+        version: None,
     }];
     let mut complete = vec![FileId::new(1)];
     if files.iter().any(|(_, name, _)| name.starts_with("Music/")) {
@@ -129,6 +130,7 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
             parent: FileId::ROOT,
             name: "Music".into(),
             directory: true,
+            version: None,
         });
         complete.push(music);
     }
@@ -138,6 +140,7 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
             parent: FileId::new(1),
             name: "Extras".into(),
             directory: true,
+            version: None,
         });
     }
     entries.extend(files.iter().map(|(id, path, _)| {
@@ -151,6 +154,7 @@ pub(super) fn source(root: &Path) -> io::Result<Source> {
             parent: FileId::new(parent),
             name: name.into(),
             directory: false,
+            version: None,
         }
     }));
     let catalog = Catalog::new(7, entries)?.with_complete_trees(&complete)?;

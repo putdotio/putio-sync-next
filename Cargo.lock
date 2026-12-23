@@ -1963,6 +1963,7 @@ name = "sync-core"
 version = "0.0.0"
 dependencies = [
  "caseless",
+ "crc32fast",
  "getrandom 0.4.3",
  "globset",
  "libc",

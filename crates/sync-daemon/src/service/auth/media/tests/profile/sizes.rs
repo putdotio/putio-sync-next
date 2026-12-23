@@ -52,7 +52,7 @@ fn unexpected_tail_survives_cancel_and_a_fresh_replacement() -> io::Result<()> {
         }
         assert_eq!(
             pair.open()?.operation(7, request)?.outcome,
-            Outcome::Allocated(partial)
+            Outcome::Allocated(partial.identity)
         );
         pair.assert_target(Some((original, DATA)))?;
         assert_eq!(fs::read(&path)?, unexpected);
@@ -148,6 +148,7 @@ fn empty_download_requires_unranged_200_before_commit() -> io::Result<()> {
     let Outcome::Allocated(file) = pair.outcome()? else {
         panic!("unexpected empty download outcome");
     };
+    let file = saved(file, b"");
     assert!(pair.advance(Goal::Verify).is_err());
     assert!(pair.advance(Goal::Commit).is_err());
     pair.assert_target(None)?;

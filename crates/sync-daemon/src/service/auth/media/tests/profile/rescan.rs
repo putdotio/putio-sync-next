@@ -38,6 +38,7 @@ fn https_disconnect_before_headers_reuses_the_partial_download() -> io::Result<(
     let Outcome::Allocated(receipt) = pending.outcome else {
         panic!("missing allocation");
     };
+    let receipt = saved(receipt, DATA);
     let stage = pair.entry(receipt.identity)?;
     let initial = pending.retry.unwrap();
     pair.now.set(initial.after);
@@ -94,6 +95,7 @@ fn automatic_stream_resumes_a_suffix_larger_than_the_api_body_limit() -> io::Res
     let Outcome::Allocated(receipt) = pending.outcome else {
         panic!("missing allocation");
     };
+    let receipt = saved(receipt, &bytes);
     let stage = pair.entry(receipt.identity)?;
     assert_eq!(stage.metadata()?.len(), cut as u64);
     assert!(fs::read(stage.path())? == bytes[..cut]);
@@ -132,6 +134,7 @@ fn automatic_stream_resumes_first_download_and_replacement() -> io::Result<()> {
         let Outcome::Allocated(receipt) = pending.outcome else {
             panic!("interrupted scan lost its allocation");
         };
+        let receipt = saved(receipt, bytes);
         let stage = pair.entry(receipt.identity)?;
         assert_eq!(fs::read(stage.path())?, &bytes[..3]);
         let cursor = pair.open()?.runtime()?;

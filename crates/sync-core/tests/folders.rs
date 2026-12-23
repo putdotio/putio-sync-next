@@ -18,6 +18,7 @@ fn entry(id: u64, parent: u64, name: &str, directory: bool) -> Entry {
         parent: FileId::new(parent),
         name: name.into(),
         directory,
+        version: None,
     }
 }
 
@@ -121,7 +122,7 @@ fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> 
 }
 
 #[test]
-fn first_plan_requires_verified_bytes_to_skip_a_same_name_file() -> io::Result<()> {
+fn first_plan_skips_a_file_only_when_its_listed_version_matches() -> io::Result<()> {
     use sync_core::planner::Action;
     let disk = Disk::new()?;
     let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
