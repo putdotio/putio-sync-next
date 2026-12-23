@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
@@ -30,9 +31,10 @@ pub struct Rescan<'a> {
     pub now: SystemTime,
 }
 
+#[derive(Clone)]
 pub struct Source {
-    pub catalog: Catalog,
-    bytes: BTreeMap<u64, Vec<u8>>,
+    pub catalog: Arc<Catalog>,
+    bytes: Arc<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl Source {
@@ -40,7 +42,10 @@ impl Source {
         for (&id, data) in &bytes {
             catalog.verify_bytes(id, data)?;
         }
-        Ok(Self { catalog, bytes })
+        Ok(Self {
+            catalog: Arc::new(catalog),
+            bytes: Arc::new(bytes),
+        })
     }
 }
 
@@ -124,6 +129,10 @@ impl Retry {
             _ => return error,
         };
         io::Error::new(kind, StreamFailure(error))
+    }
+
+    fn damaged(&self) -> bool {
+        self.reason == ReadFailure::Damaged
     }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {

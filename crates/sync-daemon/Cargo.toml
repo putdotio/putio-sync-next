@@ -10,7 +10,7 @@ fixture = ["dep:sync-testkit", "sync-client/fixture-pipe", "dep:tempfile"]
 [dependencies]
 sync-client = { path = "../sync-client" }
 sync-testkit = { path = "../sync-testkit", optional = true }
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 tempfile = { version = "3", optional = true }

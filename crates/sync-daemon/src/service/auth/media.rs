@@ -15,15 +15,17 @@ use std::io::{self, ErrorKind, Write};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(test)]
 use std::net::SocketAddr;
-#[cfg(test)]
-use std::time::Duration;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use sync_core::profile::Deadlines;
+use tokio::sync::watch;
 
 pub(super) const ORIGIN: &str = "api.put.io";
 #[cfg(test)]
 pub(super) const MEDIA: &str = "s1.put.io";
 const BLOCK: usize = 8192;
+/// A file can take days. A stalled transfer still ends by its read timeout.
+const LONGEST: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[cfg(test)]
 struct Loopback(SocketAddr);
@@ -42,6 +44,8 @@ pub(super) struct Media<C = fn() -> SystemTime> {
     limit: Option<RateLimit>,
     origin_limit: Option<SystemTime>,
     deadlines: Deadlines,
+    /// A request without any answer is a problem of the network, not of the file.
+    shared_wait: bool,
     clock: C,
 }
 
@@ -86,6 +90,39 @@ fn verify_stage(stage: &mut (impl Read + Seek + Write), expected: &[u8]) -> io::
         return Err(invalid());
     }
     Ok(crc32.finalize())
+}
+
+/// Where and with what credential one check allows downloads.
+#[derive(Clone)]
+pub(in crate::service) struct Route {
+    pub(super) transport: super::Https,
+    pub(super) account: Arc<Account>,
+}
+
+impl Route {
+    /// Append the bytes after `offset` to the staged file, until `cancelled`.
+    pub(in crate::service) async fn fetch(
+        self,
+        deadlines: Deadlines,
+        file: u64,
+        (offset, size): (u64, u64),
+        stage: &mut impl Write,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        use std::task::Poll;
+        let mut media = self.transport.media(deadlines);
+        media.shared_wait = true;
+        let file = FileId::new(file);
+        let mut work = std::pin::pin!(media.stream(&self.account, file, offset, size, stage));
+        let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
+        std::future::poll_fn(|cx| {
+            if cancel.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(ErrorKind::Interrupted.into()));
+            }
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
 }
 
 fn invalid() -> io::Error {
@@ -173,6 +210,7 @@ impl Media {
             .retry(retry::never())
             .referer(false)
             .timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(5))
             .build()
             .map_err(interrupted)?;
         Ok(Self {
@@ -180,6 +218,7 @@ impl Media {
             limit: None,
             origin_limit: None,
             deadlines,
+            shared_wait: false,
             clock: SystemTime::now,
         })
     }
@@ -190,6 +229,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         Self {
             client,
             deadlines,
+            shared_wait: false,
             clock,
             limit: None,
             origin_limit: None,
@@ -246,7 +286,15 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
-        let reply = request.send().await.map_err(request_failure)?;
+        if authorization.is_none() {
+            request = request.timeout(LONGEST);
+        }
+        let reply = request.send().await.map_err(|error| {
+            if self.shared_wait {
+                return io::Error::new(ErrorKind::NotConnected, "put.io does not answer.");
+            }
+            request_failure(error)
+        })?;
         let mut invalid_header = false;
         let head = Response {
             status: reply.status().as_u16(),

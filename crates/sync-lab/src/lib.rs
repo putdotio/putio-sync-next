@@ -32,6 +32,8 @@ fn during(step: &str, error: io::Error) -> io::Error {
 /// One private profile, its local folders and its own put.io library.
 pub struct Lab {
     pub cloud: Cloud,
+    /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
+    pub downloads: Option<(usize, Duration)>,
     program: PathBuf,
     root: TempDir,
 }
@@ -41,6 +43,7 @@ impl Lab {
     pub fn new(program: impl Into<PathBuf>, library: Library) -> io::Result<Self> {
         let lab = Self {
             cloud: Cloud::start(library)?,
+            downloads: None,
             program: program.into(),
             root: TempDir::new()?,
         };
@@ -67,6 +70,10 @@ impl Lab {
     }
 
     fn launch(&self, args: &[&str]) -> io::Result<Daemon> {
+        let downloads = self.downloads.map(|(at_once, every)| {
+            let every = every.as_millis();
+            format!("{at_once} {every}")
+        });
         let child = Process::new(&self.program)
             .arg(self.profile())
             .args(args)
@@ -75,6 +82,7 @@ impl Lab {
             .env(host::ROUTE, self.cloud.address().to_string())
             .env(host::CERTIFICATE, self.root.path().join("ca.der"))
             .env(host::SECRETS, self.root.path().join("secrets.json"))
+            .env(host::DOWNLOADS, downloads.unwrap_or_default())
             .env(meter::METER, self.meter())
             .stdin(Stdio::piped())
             .spawn()
@@ -117,8 +125,12 @@ impl Daemon {
             if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!("Daemon exited: {status}")));
             }
-            if !starting || Instant::now() >= deadline {
+            if !starting {
                 return Err(error);
+            }
+            if Instant::now() >= deadline {
+                let text = format!("Daemon not ready after {DEADLINE:?}: {error}");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
             thread::sleep(Duration::from_millis(10));
         }

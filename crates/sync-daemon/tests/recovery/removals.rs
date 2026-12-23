@@ -173,12 +173,10 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
             .retry)
     };
     let mut due = 100000;
-    let lengths = if marker == "truncate-range" {
-        [5, 5, 6]
-    } else {
-        [3; 3]
-    };
-    for (attempt, fault) in [(1, &lost), (2, &timeout), (3, &lost)] {
+    let grows = marker == "truncate-range";
+    let lengths = if grows { [5, 5, 6] } else { [3; 3] };
+    let last = if grows { 1 } else { 3 };
+    for (step, attempt, fault) in [(0, 1, &lost), (1, 2, &timeout), (2, last, &lost)] {
         fs::write(fault, [])?;
         fs::write(&clock, due.to_string())?;
         let owner = case.start()?;
@@ -195,7 +193,7 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
             .as_millis();
         let backoff = 1000_u128 << (attempt - 1);
         assert!((backoff..backoff + backoff / 2).contains(&(due - previous)));
-        let saved = lengths[usize::from(attempt) - 1];
+        let saved = lengths[step];
         assert_eq!(fs::read(&stage)?, &bytes[..saved]);
         assert!(!target.try_exists()?);
         drop(owner);
@@ -206,8 +204,10 @@ fn interrupted_replies(marker: &str) -> io::Result<()> {
     }
     fs::write(clock, due.to_string())?;
     let owner = case.start()?;
-    assert_eq!(inspect()?.unwrap().attempts, 3);
-    assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);
+    if !grows {
+        assert_eq!(inspect()?.unwrap().attempts, 3);
+        assert_eq!(case.status(op(&request, Step::Retry))?, Outcome::Allocated);
+    }
     wait(|| target.try_exists())?;
     assert_eq!(
         case.status(op(&request, Step::Inspect))?,

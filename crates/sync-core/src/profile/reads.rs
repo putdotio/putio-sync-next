@@ -280,6 +280,12 @@ impl Reads {
         self.shared.attempts.load(Ordering::Relaxed)
     }
 
+    pub(super) fn busy(&self) -> bool {
+        let state = self.shared.lock();
+        let mut folders = state.folders.values();
+        state.current.is_some() || folders.any(|folder| !folder.files.is_empty())
+    }
+
     #[cfg(test)]
     pub(super) fn wait_idle(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);

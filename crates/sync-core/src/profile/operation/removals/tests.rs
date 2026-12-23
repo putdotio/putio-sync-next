@@ -420,3 +420,36 @@ fn an_unrecorded_stage_or_a_deleted_folder_starts_a_new_request() -> io::Result<
     assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
     Ok(())
 }
+
+#[test]
+fn a_cut_download_that_moves_forward_never_runs_out_of_attempts() -> io::Result<()> {
+    let mut pair = Pair::new(&[(2, "a", b"twelve bytes")])?;
+    let request = pair.request(2)?;
+    let mut now = SystemTime::now();
+    for bytes in [&b"twe"[..], b"lve", b" by", b"te", b"", b""] {
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let started = pair
+            .profile
+            .start_fetch(7, &request, now, read, |_| Ok(()))?;
+        let Started::Fetch(fetch) = started else {
+            panic!("nothing to fetch");
+        };
+        let fetched = fetch.run(
+            || false,
+            |_, _, stage| {
+                stage.write_all(bytes)?;
+                Err(Retry::stream_error(io::ErrorKind::TimedOut.into()))
+            },
+        );
+        assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let retry = pair.profile.operation(7, &request)?.retry.expect("a retry");
+        assert_eq!(retry.automatic_after().is_none(), retry.attempts == 3);
+        if !bytes.is_empty() {
+            assert_eq!(retry.attempts, 1);
+        }
+        now = retry.after;
+    }
+    let retry = pair.profile.operation(7, &request)?.retry;
+    assert_eq!(retry.map(|retry| retry.attempts), Some(3));
+    Ok(())
+}

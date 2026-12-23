@@ -187,14 +187,14 @@ fn range_bytes(root: &Path, resume: Option<u64>) -> io::Result<RangeFiles> {
 
 fn range_source(root: &Path, expected: &RangeFiles) -> io::Result<Source> {
     let current = source(root)?.catalog;
-    let mut verified = current.clone();
+    let mut verified = (*current).clone();
     for (&id, bytes) in expected {
         verified.verify_bytes(id, bytes)?;
     }
-    if current != verified {
+    if *current != verified {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Source::new(current, Default::default())
+    Source::new(verified, Default::default())
 }
 
 #[derive(Default)]

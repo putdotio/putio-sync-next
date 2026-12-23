@@ -22,6 +22,8 @@ const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
 pub use auth::Network;
+mod downloads;
+pub use downloads::Schedule;
 mod folders;
 #[cfg(feature = "fixture")]
 mod recovery;
@@ -59,13 +61,15 @@ pub fn run(network: Network) -> io::Result<()> {
     };
     #[cfg(not(feature = "fixture"))]
     let catalog = None;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let schedule = network.downloads;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
     let owner = runtime.block_on(auth::Owner::open(
         root, headless, catalog, &profile, network,
     ))?;
-    serve(root, profile, owner, runtime)
+    serve(root, profile, owner, runtime, schedule)
 }
 
 fn serve(
@@ -73,6 +77,7 @@ fn serve(
     mut profile: Profile,
     mut owner: auth::Owner,
     runtime: tokio::runtime::Runtime,
+    schedule: Option<Schedule>,
 ) -> io::Result<()> {
     let socket = root.join(SOCKET);
     match fs::symlink_metadata(&socket) {
@@ -95,6 +100,7 @@ fn serve(
     #[cfg(feature = "fixture")]
     let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
+    let mut fetches = downloads::Downloads::new(schedule);
     if owner.account().is_some() {
         let mut pending = owner.glance(&profile)?;
         pending.warning = Some("Verifying remote folders.".into());
@@ -129,25 +135,30 @@ fn serve(
             };
             #[cfg(feature = "fixture")]
             let delay = delay.into_iter().chain(download).min();
-            delay
+            let fetch = if inbox.is_idle() {
+                fetches
+                    .step(&mut owner, &mut profile, &runtime, &inbox)
+                    .unwrap_or_else(|error| {
+                        eprintln!("Cannot schedule downloads: {error}");
+                        Some(Duration::from_secs(30))
+                    })
+            } else {
+                None
+            };
+            delay.into_iter().chain(fetch).min()
         } else {
             None
         };
         let incoming = if let Some(pair) = inbox.pop() {
             Ok(pair)
         } else {
-            if let Some(delay) = delay {
-                #[cfg(feature = "fixture")]
+            #[cfg(feature = "fixture")]
+            if delay.is_some() {
                 sync_testkit::save_barrier(root, "UploadTimer")?;
-                let delay = delay.min(Duration::from_secs(60));
-                let Ok(result) =
-                    runtime.block_on(async { tokio::time::timeout(delay, inbox.request()).await })
-                else {
-                    continue;
-                };
-                result
-            } else {
-                runtime.block_on(inbox.request())
+            }
+            match runtime.block_on(event(&inbox, &mut fetches, delay)) {
+                Some(incoming) => incoming,
+                None => continue,
             }
         };
         let mut dispatch = |command, response: &mut Responder| {
@@ -218,6 +229,12 @@ fn serve(
                 .block_on(attend(&inbox, Some(response), &pending, work))
                 .map_err(str::to_owned)
                 .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = result.map(|mut snapshot| {
+                if !snapshot.stopped {
+                    snapshot.warning = snapshot.warning.or_else(|| fetches.warning(&profile));
+                }
+                snapshot
+            });
             #[cfg(feature = "fixture")]
             if result.as_ref().is_ok_and(|snapshot| !snapshot.stopped) {
                 if starting {
@@ -236,6 +253,28 @@ fn serve(
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
+}
+
+/// Wait for the next command. `None` when a worker ended or the delay is over.
+async fn event(
+    inbox: &Inbox,
+    fetches: &mut downloads::Downloads,
+    delay: Option<Duration>,
+) -> Option<io::Result<(Command, Responder)>> {
+    let delay = delay.map(|delay| delay.min(Duration::from_secs(60)));
+    let mut timer = std::pin::pin!(tokio::time::sleep(delay.unwrap_or_default()));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(incoming) = inbox.poll_request(cx) {
+            return Poll::Ready(Some(incoming));
+        }
+        if fetches.poll_ended(cx).is_ready()
+            || (delay.is_some() && timer.as_mut().poll(cx).is_ready())
+        {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 struct Reader {
@@ -363,10 +402,6 @@ impl Inbox {
             }
         }
         Poll::Pending
-    }
-
-    async fn request(&self) -> io::Result<(Command, Responder)> {
-        std::future::poll_fn(|cx| self.poll_request(cx)).await
     }
 
     fn is_idle(&self) -> bool {

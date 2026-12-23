@@ -8,12 +8,15 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{env, fs, io};
-use sync_daemon::Network;
+use sync_daemon::{Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
 pub const SECRETS: &str = "SYNC_LAB_SECRETS";
+/// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
+pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
 
 fn setting(name: &str) -> io::Result<std::ffi::OsString> {
     env::var_os(name).ok_or_else(|| io::Error::other(format!("Set {name}.")))
@@ -43,7 +46,18 @@ pub fn install() -> io::Result<Network> {
     Ok(Network {
         client,
         window: crate::WINDOW,
+        downloads: schedule(&setting(DOWNLOADS)?.to_string_lossy())?,
     })
+}
+
+fn schedule(text: &str) -> io::Result<Option<Schedule>> {
+    let Some((at_once, every)) = text.split_once(' ') else {
+        return Ok(None);
+    };
+    Ok(Some(Schedule {
+        at_once: at_once.parse().map_err(io::Error::other)?,
+        every: Duration::from_millis(every.parse().map_err(io::Error::other)?),
+    }))
 }
 
 /// Sends every hostname to the lab, so no request can leave the machine.

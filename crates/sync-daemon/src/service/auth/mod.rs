@@ -10,6 +10,7 @@ mod tests;
 
 pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
+pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
 use std::io::{self, Read};
 use std::path::Path;

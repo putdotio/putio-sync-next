@@ -28,6 +28,14 @@ jobs:
             setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
             env -i HOME="$(mktemp -d)" CARGO_HOME="$CARGO_HOME" PATH="$tools:/usr/bin:/bin" \
             bash -ec 'cargo xtask doctor && cargo xtask verify --json'
+      - name: Fill a small drive
+        env:
+          SYNC_LAB_SMALL_DRIVE: ${{ runner.temp }}/small
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          mkdir "$SYNC_LAB_SMALL_DRIVE"
+          sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
+          cargo test --locked -p sync-lab --test downloads -- --ignored --exact a_full_drive_waits_for_space
 
   work:
     runs-on: ubuntu-24.04

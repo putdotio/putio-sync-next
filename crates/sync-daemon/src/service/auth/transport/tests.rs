@@ -502,6 +502,7 @@ fn listings_and_follow_up_pages_wait_for_separate_quotas() {
     let transport = Https::new(super::Network {
         client: reqwest::Client::builder(),
         window,
+        downloads: None,
     })
     .unwrap();
     let urls = ["list?parent_id=1", "list/continue?per_page=1000", "1"]
@@ -528,13 +529,4 @@ fn listings_and_follow_up_pages_wait_for_separate_quotas() {
         transport.pace(&urls[1]).await;
         assert!(start.elapsed() >= window);
     });
-}
-
-#[test]
-fn a_shipped_transport_refuses_downloads() {
-    let root = tempfile::tempdir().unwrap();
-    let profile = Profile::open(root.path()).unwrap();
-    let transport = Https::new(reqwest::Client::builder()).unwrap();
-    let refused = transport.media(profile.deadlines()).err().unwrap();
-    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
 }

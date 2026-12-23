@@ -406,6 +406,20 @@ impl Profile {
         Ok(parse(active)?.2.remove(&account).unwrap_or_default())
     }
 
+    /// The folder pairs that download and are not paused.
+    pub fn download_pairs(&self, account: u64) -> io::Result<Vec<(String, folders::Pair)>> {
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let pairs = settings.pairs.into_iter().filter(|(name, pair)| {
+            pair.mode == folders::Mode::Download && self.bindings.active(account, name).is_some()
+        });
+        Ok(pairs.collect())
+    }
+
+    /// Whether existing files are still being read.
+    pub fn reading(&self) -> bool {
+        self.reads.busy()
+    }
+
     pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
         Self::checked_settings(&self.root, &self.active, account)?
             .pairs
