@@ -3,6 +3,8 @@ mod bench;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod budget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod downloads;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod time;
 
 fn main() -> std::process::ExitCode {

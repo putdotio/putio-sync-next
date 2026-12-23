@@ -96,7 +96,7 @@ fn sample(workload: &Workload, program: &Path) -> io::Result<Sample> {
     Ok([wall, spent, peak(daemon.id())?])
 }
 
-fn range(values: impl Iterator<Item = f64> + Clone) -> String {
+pub fn range(values: impl Iterator<Item = f64> + Clone) -> String {
     let low = values.clone().fold(f64::INFINITY, f64::min);
     let high = values.clone().fold(0.0, f64::max);
     format!("{:.1} ({low:.1} to {high:.1})", median(values))

@@ -914,3 +914,265 @@ fn a_cancelled_version_stays_cancelled_after_the_old_file_is_deleted() -> io::Re
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     Ok(())
 }
+
+/// Collects the outcomes met while comparing reserved space in memory and in the database.
+#[derive(Default)]
+struct Audit(std::collections::BTreeSet<&'static str>);
+
+impl Audit {
+    fn check(&mut self, pair: &Pair) -> io::Result<u64> {
+        let (reserved, outcomes) = pair.profile.journal.audit()?;
+        self.0.extend(outcomes.iter().map(|outcome| match outcome {
+            Outcome::Intent => "intent",
+            Outcome::Allocated(_) => "allocated",
+            Outcome::Staged(_) => "staged",
+            Outcome::Verified(_) => "verified",
+            Outcome::Ambiguous(_) => "ambiguous",
+            Outcome::RollingBack(_) => "rolling back",
+            Outcome::RolledBack => "rolled back",
+            Outcome::Committed(_) => "committed",
+            Outcome::Recovered(_) => "recovered",
+            Outcome::Removed(_) => "removed",
+            Outcome::Cancelled => "cancelled",
+            Outcome::Dropped => "dropped",
+            Outcome::CleanupPending { .. } => "cleanup pending",
+        }));
+        Ok(reserved)
+    }
+
+    /// Compare before and after a restart.
+    fn restart(&mut self, pair: Pair) -> io::Result<Pair> {
+        let before = self.check(&pair)?;
+        let pair = pair.reopen()?;
+        assert_eq!(self.check(&pair)?, before);
+        Ok(pair)
+    }
+}
+
+fn fail_at(step: Boundary) -> impl Fn(Boundary) -> io::Result<()> + Copy {
+    move |at| match at == step {
+        true => Err(io::Error::other("interrupted")),
+        false => Ok(()),
+    }
+}
+
+impl Pair {
+    /// Download one file and fail at this step.
+    fn download_until(&mut self, id: u64, step: Boundary, audit: &mut Audit) -> io::Result<()> {
+        let (source, now) = (self.source()?, SystemTime::now());
+        let read = || Ok(source.clone());
+        let stop = fail_at(step);
+        let request = self.profile.request_download(&source, "films", id, stop)?;
+        let request = request.expect("a request");
+        audit.check(self)?;
+        let started = self.profile.start_fetch(7, &request, now, read, stop)?;
+        audit.check(self)?;
+        let Started::Fetch(fetch) = started else {
+            panic!("nothing to fetch");
+        };
+        let fetched = fetch.run(|| false, |_, _, stage| stage.write_all(b"new"));
+        self.profile.finish_fetch(fetched, now, stop)?;
+        audit.check(self)?;
+        for goal in [Goal::Verify, Goal::Commit] {
+            self.profile.advance(7, &request, goal, now, read, stop)?;
+            audit.check(self)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare a request by hand and download its bytes.
+    fn by_hand(id: &str) -> io::Result<Self> {
+        let mut pair = Pair::new(&[(2, "a", b"new")])?;
+        let (source, revision) = (pair.source()?, pair.profile.current()?.0);
+        let profile = &mut pair.profile;
+        profile.prepare_local(&source, revision, "films", 2, id, |_| Ok(()))?;
+        Ok(pair)
+    }
+}
+
+/// The free-space check counts only pending requests, so a request that reserves space must
+/// never be missing from them.
+#[test]
+fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
+    use super::super::stage::REQUEST;
+    let mut audit = Audit::default();
+    for (replaces, only) in [
+        (false, &[Boundary::Publishing][..]),
+        (true, &[Boundary::BeforeBackup, Boundary::Backup]),
+    ] {
+        let steps = [
+            Boundary::Intent,
+            Boundary::Created,
+            Boundary::Allocated,
+            Boundary::StageWritten,
+            Boundary::Staged,
+            Boundary::Verified,
+            Boundary::Ambiguous,
+            Boundary::BeforeInstall,
+            Boundary::Installed,
+            Boundary::Recording,
+            Boundary::Committed,
+        ];
+        for &step in steps.iter().chain(only) {
+            let mut pair = Pair::new(&[(2, "a", b"old"), (3, "b", b"waiting")])?;
+            if replaces {
+                let request = pair.request(2)?;
+                pair.complete(&request, b"old")?;
+            }
+            pair.catalog = listing(&[(2, "a", b"new"), (3, "b", b"waiting")])?;
+            pair.request(3)?;
+            assert_eq!(audit.check(&pair)?, 7);
+            let failed = pair.download_until(2, step, &mut audit);
+            assert!(failed.is_err(), "{replaces} {step:?}");
+            pair = audit.restart(pair)?;
+            for _ in 0..3 {
+                for next in pair.survey()? {
+                    audit.check(&pair)?;
+                    let request = match next {
+                        Next::Download(id) => pair.request(id)?,
+                        Next::Resume(request) => request,
+                    };
+                    let file = pair.profile.operation(7, &request)?.mapping.id;
+                    let bytes: &[u8] = if file == 3 { b"waiting" } else { b"new" };
+                    pair.complete(&request, bytes)?;
+                    audit.check(&pair)?;
+                }
+                pair.profile.reads.wait_idle();
+            }
+            assert_eq!(audit.check(&pair)?, 0, "{replaces} {step:?}");
+            assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        }
+    }
+
+    let mut pair = Pair::new(&FILES)?;
+    let request = pair.request(2)?;
+    pair.request(4)?;
+    let now = SystemTime::now();
+    for _ in 0..3 {
+        let at = pair.profile.operation(7, &request)?.retry;
+        let at = at.map_or(now, |retry| retry.after);
+        let source = pair.source()?;
+        let read = || Ok(source.clone());
+        let started = pair
+            .profile
+            .start_fetch(7, &request, at, read, |_| Ok(()))?;
+        let Started::Fetch(fetch) = started else {
+            panic!("nothing to fetch");
+        };
+        let cut = |_: &Operation, _, _: &mut Stage<'_>| {
+            Err(Retry::stream_error(io::ErrorKind::TimedOut.into()))
+        };
+        let fetched = fetch.run(|| false, cut);
+        assert!(pair.profile.finish_fetch(fetched, at, |_| Ok(())).is_err());
+        assert_eq!(audit.check(&pair)?, 8);
+        pair = audit.restart(pair)?;
+    }
+    pair.profile.retry_downloads(7, "films")?;
+    assert_eq!(audit.check(&pair)?, 8);
+    pair.catalog = listing(&[(2, "a", b"newer"), FILES[1], FILES[2]])?;
+    pair.survey()?;
+    assert_eq!(audit.check(&pair)?, 5);
+    pair = audit.restart(pair)?;
+    pair.configure("")?;
+    pair.profile.drop_orphans(7)?;
+    assert_eq!(audit.check(&pair)?, 0);
+    audit.restart(pair)?;
+
+    let mut pair = Pair::by_hand(REQUEST)?;
+    assert_eq!(audit.check(&pair)?, 3);
+    drop(pair.fetch(REQUEST, b"n")?);
+    let source = pair.source()?;
+    let stop = fail_at(Boundary::CleanupPending);
+    let read = || Ok(source.clone());
+    assert!(pair.profile.cancel(7, REQUEST, read, stop).is_err());
+    assert_eq!(audit.check(&pair)?, 0);
+    pair = audit.restart(pair)?;
+    pair.profile.cancel(7, REQUEST, read, |_| Ok(()))?;
+    audit.restart(pair)?;
+
+    for step in [Boundary::Ambiguous, Boundary::Installed] {
+        let mut pair = Pair::by_hand(REQUEST)?;
+        let fetched = pair.fetch(REQUEST, b"new")?;
+        let now = SystemTime::now();
+        pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+        let profile = &mut pair.profile;
+        profile.advance(7, REQUEST, Goal::Verify, now, read, |_| Ok(()))?;
+        let failed = profile.advance(7, REQUEST, Goal::Commit, now, read, fail_at(step));
+        assert!(failed.is_err());
+        pair = audit.restart(pair)?;
+        if step == Boundary::Installed {
+            assert!(matches!(pair.commit(REQUEST)?, Outcome::Recovered(_)));
+            pair = audit.restart(pair)?;
+            std::fs::remove_file(pair.local.join("a"))?;
+            pair.survey()?;
+        } else {
+            let stop = fail_at(Boundary::RollingBack);
+            assert!(pair.profile.rollback(7, REQUEST, stop).is_err());
+            pair = audit.restart(pair)?;
+            pair.profile.rollback(7, REQUEST, |_| Ok(()))?;
+        }
+        audit.restart(pair)?;
+    }
+    assert_eq!(audit.0.len(), 13, "{:?}", audit.0);
+    Ok(())
+}
+
+/// SQLite can save a request and still return an error. Memory must then know the request too,
+/// or its space is not counted and the same file gets a second request.
+#[test]
+fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
+    use super::super::stage::REQUEST;
+    use crate::profile::journal::tests::directory_sync::{fail, failed, set_broken};
+    let mut audit = Audit::default();
+
+    let mut pair = Pair::new(&FILES)?;
+    let (source, revision) = (pair.source()?, pair.profile.current()?.0);
+    let profile = &mut pair.profile;
+    let mut prepare = || profile.prepare_local(&source, revision, "films", 2, REQUEST, |_| Ok(()));
+    assert!(failed(&fail(&mut prepare).unwrap_err()));
+    assert_eq!(prepare()?.outcome, Outcome::Intent);
+    assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    let cancelled = fail(|| {
+        pair.profile
+            .cancel(7, REQUEST, || Ok(source.clone()), |_| Ok(()))
+    });
+    assert!(failed(&cancelled.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, 0);
+
+    let mut pair = Pair::new(&FILES)?;
+    let requested = fail(|| pair.request(2));
+    assert!(failed(&requested.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    let next = pair.survey()?;
+    let [Next::Resume(request)] = &next[..1] else {
+        panic!("{next:?}");
+    };
+    let fetched = pair.fetch(request, FILES[0].2)?;
+    let now = SystemTime::now();
+    pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+    let source = pair.source()?;
+    let read = || Ok(source.clone());
+    let profile = &mut pair.profile;
+    profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
+    let committed = profile.advance(7, request, Goal::Commit, now, read, |step| {
+        if step == Boundary::Installed {
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(())
+    });
+    assert!(committed.is_err());
+    let recovered = fail(|| profile.advance(7, request, Goal::Commit, now, read, |_| Ok(())));
+    assert!(failed(&recovered.unwrap_err()));
+    assert_eq!(audit.check(&pair)?, 0);
+
+    std::fs::remove_file(pair.local.join(FILES[0].1))?;
+    let survey = pair.profile.survey(7, "films", &source, read, |step| {
+        set_broken(step == Boundary::ConfirmingRemoval || step == Boundary::Recording);
+        Ok(())
+    });
+    set_broken(false);
+    assert!(failed(&survey.expect_err("a failed removal")));
+    audit.restart(pair)?;
+    assert!(audit.0.contains("removed"), "{:?}", audit.0);
+    Ok(())
+}

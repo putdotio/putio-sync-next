@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
 const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
@@ -85,6 +85,7 @@ impl Drop for Ownership {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Downloads {
     settled: BTreeSet<u64>,
     cancelled: BTreeMap<u64, Version>,
@@ -719,6 +720,30 @@ impl Journal {
             .map_err(sql)
     }
 
+    /// The space that every request except one still reserves. Only pending requests reserve
+    /// any, so the history of finished ones costs nothing.
+    fn reservations(&self, except: &str) -> io::Result<Vec<(Operation, u64)>> {
+        let db = self.db.lock()?;
+        let mut select = db
+            .prepare(
+                "SELECT data,scope,ambiguous,reserved FROM operations WHERE id=?1 AND reserved>0",
+            )
+            .map_err(sql)?;
+        let mut found = Vec::new();
+        for id in self.pending_requests().filter(|id| *id != except) {
+            let row: Option<(Vec<u8>, Vec<u8>, bool, u64)> = select
+                .query_row([id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .optional()
+                .map_err(sql)?;
+            if let Some((data, key, ambiguous, reserved)) = row {
+                found.push((decode(id, &data, &key, ambiguous)?, reserved));
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) fn check_space(
         &self,
         op: &Operation,
@@ -729,27 +754,14 @@ impl Journal {
         let current = crate::folders::volume(scratch)?;
         let profile = crate::folders::volume(&self.db.ownership.directory)?;
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
-        let db = self.db.lock()?;
-        let mut reservations = db.prepare(
-            "SELECT id,data,scope,ambiguous,reserved FROM operations WHERE id<>?1 AND reserved>0",
-        ).map_err(sql)?;
-        let mut rows = reservations.query([&op.id]).map_err(sql)?;
         let mut others = 0_u64;
-        while let Some(row) = rows.next().map_err(sql)? {
-            let other = decode(
-                &row.get::<_, String>(0).map_err(sql)?,
-                &row.get::<_, Vec<u8>>(1).map_err(sql)?,
-                &row.get::<_, Vec<u8>>(2).map_err(sql)?,
-                row.get(3).map_err(sql)?,
-            )?;
-            if current
+        for (other, reserved) in self.reservations(&op.id)? {
+            let elsewhere = current
                 .zip(other.reservation_volume(profile))
-                .is_some_and(|(a, b)| a != b)
-            {
-                continue;
+                .is_some_and(|(a, b)| a != b);
+            if !elsewhere {
+                others = others.saturating_add(reserved.saturating_sub(staged(&other)));
             }
-            let reserved: u64 = row.get(4).map_err(sql)?;
-            others = others.saturating_add(reserved.saturating_sub(staged(&other)));
         }
         let volume = rustix::fs::fstatvfs(scratch)?;
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
@@ -763,10 +775,7 @@ impl Journal {
     }
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
-        let key = op.pair_key()?;
-        self.write(op, Mutation::Insert, None, None, |_| Ok(()))?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        self.write_and_record(op, Mutation::Insert, None, None, |_| Ok(()))
     }
 
     pub(super) fn save(
@@ -787,7 +796,8 @@ impl Journal {
         op: &Operation,
         baseline: Baseline,
     ) -> io::Result<()> {
-        self.finish_with(op, Mutation::Readback(previous), Some(baseline), |_| Ok(()))
+        let mutation = Mutation::Readback(previous);
+        self.write_and_record(op, mutation, Some(baseline), None, |_| Ok(()))
     }
 
     pub(super) fn finish(
@@ -796,16 +806,12 @@ impl Journal {
         baseline: Option<Baseline>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.finish_with(
-            op,
-            if matches!(op.outcome, Outcome::Removed(_)) {
-                Mutation::Insert
-            } else {
-                Mutation::Update
-            },
-            baseline,
-            observe,
-        )
+        let mutation = if matches!(op.outcome, Outcome::Removed(_)) {
+            Mutation::Insert
+        } else {
+            Mutation::Update
+        };
+        self.write_and_record(op, mutation, baseline, None, observe)
     }
 
     /// Finish an operation and remember what its file looks like, so that no plan reads it.
@@ -816,23 +822,30 @@ impl Journal {
         digest: Option<Digest>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let key = op.pair_key()?;
-        self.write(op, Mutation::Update, Some(baseline), digest, observe)?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        self.write_and_record(op, Mutation::Update, Some(baseline), digest, observe)
     }
 
-    fn finish_with(
+    /// SQLite can save a request and still return an error, for example when only the sync of the
+    /// directory failed. So read the request back after an error. When that fails too, count the
+    /// space that the request may reserve.
+    fn write_and_record(
         &mut self,
         op: &Operation,
         mutation: Mutation<'_>,
         baseline: Option<Baseline>,
+        digest: Option<Digest>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         let key = op.pair_key()?;
-        self.write(op, mutation, baseline, None, observe)?;
-        self.downloads.entry(key).or_default().record(op);
-        Ok(())
+        let written = self.write(op, mutation, baseline, digest, observe);
+        let saved = written.is_ok()
+            || self
+                .get(&op.id)
+                .map_or(op.reserved() > 0, |saved| saved.as_ref() == Some(op));
+        if saved {
+            self.downloads.entry(key).or_default().record(op);
+        }
+        written
     }
 
     pub(super) fn check_stage_claims(&self, op: &Operation) -> io::Result<()> {
