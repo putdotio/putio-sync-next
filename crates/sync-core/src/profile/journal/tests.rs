@@ -112,7 +112,7 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
         json!({"Committed": receipt()}),
         json!({"CleanupPending": {"file": receipt(), "partial": true}}),
     ];
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         for outcome in &outcomes {
             for shape in [earlier, later] {
                 let dir = profile()?;
@@ -137,7 +137,7 @@ fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
         let dir = profile()?;
         downgrade(&database(dir.path()), earlier);
         drop(Profile::open(dir.path())?);
-        assert_eq!(version(dir.path()), 4);
+        assert_eq!(version(dir.path()), 5);
     }
     Ok(())
 }
@@ -178,7 +178,7 @@ fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<
     assert_eq!(open.operation(7, FIRST)?.id, FIRST);
     drop(open);
     let (version, _, record) = saved();
-    assert_eq!((version, record), (4, data));
+    assert_eq!((version, record), (5, data));
     let again = Profile::open_with(dir.path(), |step| {
         assert_ne!(step, Boundary::Migrating);
         Ok(())
@@ -239,7 +239,7 @@ fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
 
 #[test]
 fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
-    for version in [5, 99] {
+    for version in [6, 99] {
         let dir = profile()?;
         let db = database(dir.path());
         db.execute_batch(&format!("PRAGMA user_version={version}"))

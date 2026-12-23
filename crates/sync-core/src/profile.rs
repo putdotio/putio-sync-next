@@ -496,8 +496,13 @@ impl Profile {
             },
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| {
+                let key = journal::scope(root, identity)?;
                 Ok(folders::PairHistory {
-                    pending: self.journal.pending_files(&journal::scope(root, identity)?),
+                    pending: self.journal.pending_files(&key),
+                    successors: match file {
+                        None => self.journal.renewed(&key, catalog).successors,
+                        Some(_) => Vec::new(),
+                    },
                     known: if alone {
                         Default::default()
                     } else {

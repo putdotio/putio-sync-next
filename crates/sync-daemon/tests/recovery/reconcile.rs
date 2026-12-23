@@ -621,6 +621,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
             "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; PRAGMA user_version=1",
         ),
         (3, "PRAGMA user_version=3"),
+        (4, "PRAGMA user_version=4"),
     ] {
         let case = Case::new()?;
         drop(interrupted(&case, "Backup")?);
@@ -640,7 +641,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
         };
         assert_eq!(version(), earlier);
         let _next = case.start()?;
-        assert_eq!(version(), 4);
+        assert_eq!(version(), 5);
         other(&case)?;
         assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
         assert!(case.plan()?.is_empty());

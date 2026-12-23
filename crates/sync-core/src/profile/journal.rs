@@ -13,6 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod successors;
+use successors::Gone;
+pub(super) use successors::RECORDS;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -86,9 +89,9 @@ impl Drop for Ownership {
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-struct Downloads {
+pub(super) struct Downloads {
     settled: BTreeSet<u64>,
-    cancelled: BTreeMap<u64, Version>,
+    cancelled: BTreeMap<u64, Operation>,
     files: BTreeMap<u64, Operation>,
     pending: BTreeMap<u64, BTreeSet<String>>,
     /// Pending requests that somebody made by hand. Each one holds back the whole folder pair.
@@ -101,7 +104,14 @@ struct Downloads {
 
 impl Downloads {
     fn record(&mut self, op: &Operation) {
-        let id = op.original_id();
+        let id = match op.follows() {
+            Some((from, _)) => {
+                self.settled.remove(&from);
+                self.files.remove(&from);
+                op.mapping.id
+            }
+            None => op.original_id(),
+        };
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
                 if op.replaced_version().is_some() {
@@ -119,7 +129,7 @@ impl Downloads {
                 }
             }
             Outcome::Cancelled | Outcome::RolledBack => {
-                self.cancelled.insert(id, op.content);
+                self.cancelled.insert(id, op.clone());
             }
             Outcome::Dropped if op.reclaimable() => {
                 self.reclaimable.insert(op.id.clone());
@@ -312,13 +322,27 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
             op.outcome
         {
             let (revision, _, names, files) = expected
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| (0, op.directory.clone(), BTreeMap::new(), BTreeMap::new()));
             if op.baseline != *revision {
                 return Err(invalid());
             }
             *revision += 1;
-            if matches!(op.outcome, Outcome::Removed(_)) {
+            if op.follows().is_some() {
+                let left = pair.check_successor(&op, &key)?;
+                if !matches!(op.outcome, Outcome::Removed(_)) {
+                    files.insert(op.mapping.id, file);
+                    names.insert(op.mapping.id, op.mapping.clone());
+                    let (revision, _, names, files) = match &left.moved {
+                        Some(old) => expected.get_mut(old).ok_or_else(invalid)?,
+                        None => expected.get_mut(&key).ok_or_else(invalid)?,
+                    };
+                    *revision += u64::from(left.moved.is_some());
+                    if files.remove(&left.id) != Some(file) || names.remove(&left.id).is_none() {
+                        return Err(invalid());
+                    }
+                }
+            } else if matches!(op.outcome, Outcome::Removed(_)) {
                 let previous = pair.files.get(&op.mapping.id).ok_or_else(invalid)?;
                 if previous.directory != op.directory
                     || previous.identity != op.identity
@@ -435,8 +459,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=4 => (),
-            5.. => return Err(io::Error::other(NEWER)),
+            1..=5 => (),
+            6.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -467,8 +491,8 @@ impl Journal {
             )
             .map_err(sql)?;
         }
-        if version < 4 {
-            tx.execute_batch("PRAGMA user_version=4;").map_err(sql)?;
+        if version < 5 {
+            tx.execute_batch("PRAGMA user_version=5;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         tx.commit().map_err(sql)?;
@@ -524,12 +548,14 @@ impl Journal {
 
     pub(super) fn baseline(&self, directory: Directory, identity: &[u8]) -> io::Result<Baseline> {
         let key = scope(&directory, identity)?;
-        let saved = self
-            .db
-            .lock()?
+        Self::load_baseline(&*self.db.lock()?, directory, &key)
+    }
+
+    fn load_baseline(db: &Connection, directory: Directory, key: &[u8]) -> io::Result<Baseline> {
+        let saved = db
             .query_row(
                 "SELECT revision,names,files FROM directories WHERE scope=?1",
-                [&key],
+                [key],
                 |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)),
             )
             .optional()
@@ -623,15 +649,16 @@ impl Journal {
         id: u64,
         version: Version,
         catalog: &crate::folders::Catalog,
+        gone: &Gone,
     ) -> bool {
+        let same = catalog.folded_name(id).and_then(|name| gone.get(&name));
         self.downloads.get(key).is_none_or(|pair| {
-            pair.cancelled.get(&id) != Some(&version)
+            !pair.cancelled_before(id, version, catalog)
                 && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
-                && !pair.files.values().any(|op| {
-                    catalog.version(op.mapping.id).is_none()
-                        && !matches!(op.outcome, Outcome::Removed(file) if version != file.content.version)
-                        && catalog.occupies_name(id, op.directory.parent, &op.mapping.remote)
-                })
+                && (pair.files.contains_key(&id) || !same.into_iter().flatten().filter_map(|id| pair.files.get(id)).any(|op| {
+                    !matches!(op.outcome, Outcome::Removed(file) if version != file.content.version)
+                        && successors::held_place(op, id, catalog)
+                }))
         })
     }
 

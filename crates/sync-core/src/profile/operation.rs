@@ -265,6 +265,10 @@ pub struct Operation {
     /// version or `folders retry` ends this count.
     #[serde(default, skip_serializing_if = "none")]
     lost: u8,
+    /// put.io deleted this file while another known file had its folder and name. The next file
+    /// with that name replaces the other one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) overtaken: bool,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
@@ -421,7 +425,25 @@ impl Operation {
     }
 
     pub(super) fn remote_update(&self) -> bool {
-        matches!(self.change, Change::RemoteUpdate(_) | Change::Rebind { .. })
+        match self.change {
+            Change::RemoteUpdate(_) => true,
+            Change::Rebind { .. } => !self.download_only(),
+            _ => false,
+        }
+    }
+
+    /// The old ID of a downloaded file that somebody overwrote on put.io, and its local copy.
+    pub(super) fn follows(&self) -> Option<(u64, Receipt)> {
+        match self.change {
+            Change::Rebind { from, previous } if self.download_only() => Some((from, previous)),
+            _ => None,
+        }
+    }
+
+    /// The folder of this file below its folder pair, and the ID of that pair's put.io folder.
+    pub(super) fn place(&self) -> Option<(u64, &std::path::Path)> {
+        let folder = self.subfolder.as_ref()?;
+        Some((folder.root, &folder.path))
     }
 
     pub(super) fn original_id(&self) -> u64 {
@@ -479,7 +501,15 @@ impl Operation {
     }
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
-        if let Change::Rebind { from, previous } = self.change {
+        if let Some((from, previous)) = self.follows() {
+            if !matches!(self.outcome, Outcome::Recovered(_) | Outcome::Removed(_))
+                || self.receipt() != Some(previous)
+                || from == self.mapping.id
+                || self.upload.is_some()
+            {
+                return Err(stale());
+            }
+        } else if let Change::Rebind { from, previous } = self.change {
             let progress = self.upload.as_ref().ok_or_else(stale)?;
             if self.outcome != Outcome::Recovered(progress.source())
                 || self.confirmed_file() != Some(self.mapping.id)
@@ -505,13 +535,14 @@ impl Operation {
             || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
-                != matches!(self.outcome, Outcome::Removed(_)))
+                != matches!(self.outcome, Outcome::Removed(_))
+                && self.follows().is_none())
             || (matches!(self.change, Change::Remove) && !self.download_only())
             || (self.download_only() && self.remote_update())
             || (self.download == Some(Download::Rescan)
                 && !matches!(
                     self.change,
-                    Change::Create | Change::Replace(_) | Change::Remove
+                    Change::Create | Change::Replace(_) | Change::Remove | Change::Rebind { .. }
                 ))
             || self
                 .retry
@@ -935,6 +966,7 @@ impl Profile {
             unpublished: None,
             replaced_at: None,
             lost: 0,
+            overtaken: false,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -1018,6 +1050,7 @@ impl Profile {
             unpublished: None,
             replaced_at: None,
             lost: 0,
+            overtaken: false,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,

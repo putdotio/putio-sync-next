@@ -131,7 +131,7 @@ impl NameMap {
         }
     }
 
-    fn insert(&mut self, entry: Mapping) {
+    pub(crate) fn insert(&mut self, entry: Mapping) {
         self.forget(entry.id);
         self.by_local.insert(entry.local.clone(), entry.id);
         self.entries.insert(entry.id, entry);

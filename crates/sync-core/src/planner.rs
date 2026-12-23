@@ -133,7 +133,7 @@ pub struct Receipt {
     pub content: Verified,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Baseline {
     pub(crate) directory: Directory,
     pub(crate) revision: u64,
@@ -228,6 +228,23 @@ impl Baseline {
                 .files
                 .get(&id)
                 .is_none_or(|old| old.identity != receipt.identity)
+    }
+
+    /// Move a saved file to its new ID on put.io. It can come from another folder ID. `false` when
+    /// another file has its local name or its identity.
+    pub(crate) fn rebind(&mut self, from: u64, mapping: &Mapping, file: Receipt) -> bool {
+        let named = self.names.reverse(&mapping.local);
+        if named.is_some_and(|other| other.id != from)
+            || (!self.files.contains_key(&from) && self.identities.contains(&file.identity))
+        {
+            return false;
+        }
+        self.names.forget(from);
+        self.files.remove(&from);
+        self.names.insert(mapping.clone());
+        self.files.insert(mapping.id, file);
+        self.identities.insert(file.identity);
+        true
     }
 
     fn owns(&self, item: &Local, remotes: &BTreeMap<u64, &Remote>) -> bool {
@@ -443,6 +460,11 @@ fn compare(
             } else {
                 Action::Conflict
             }
+        }
+        (Kind::File(Some(a)), Kind::File(None))
+            if Some(a) == baseline && mode == Mode::Download =>
+        {
+            Action::Download
         }
         _ => Action::Conflict,
     }
