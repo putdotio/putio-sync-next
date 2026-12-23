@@ -1,7 +1,7 @@
 //! Runs fixed workloads on the shipped daemon and counts the work of each step.
 
 use crate::budget::{ALLOCATIONS, Budget, Counts, compare};
-use crate::time;
+use crate::{downloads, time};
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -86,18 +86,18 @@ pub const WORKLOADS: [Workload; 2] = [
 ];
 
 /// Starts the daemon under strace, which writes one line per call.
-struct Trace {
+pub struct Trace {
     dir: TempDir,
 }
 
 impl Trace {
-    fn new(daemon: &Path) -> io::Result<Self> {
+    pub fn new(daemon: &Path) -> io::Result<Self> {
         let trace = Self {
             dir: TempDir::new()?,
         };
         let calls = CALLS.map(|(call, _)| call).join(",");
         let script = format!(
-            "#!/bin/sh\nexec strace -D -f -qq -o {:?} -e trace={calls} {daemon:?} \"$@\"\n",
+            "#!/bin/sh\nexec strace -D -f -qq --seccomp-bpf -o {:?} -e trace={calls} {daemon:?} \"$@\"\n",
             trace.log()
         );
         fs::write(trace.program(), script)?;
@@ -105,7 +105,7 @@ impl Trace {
         Ok(trace)
     }
 
-    fn program(&self) -> PathBuf {
+    pub fn program(&self) -> PathBuf {
         self.dir.path().join("daemon")
     }
 
@@ -113,7 +113,15 @@ impl Trace {
         self.dir.path().join("calls")
     }
 
-    fn counts(&self) -> io::Result<Counts> {
+    /// How many calls deleted a file whose name ends with `name`.
+    pub fn deleted(&self, name: &str) -> io::Result<u64> {
+        let end = format!("{name}\"");
+        let log = fs::read_to_string(self.log())?;
+        let deleted = |line: &&str| line.contains("unlink") && line.contains(&end);
+        Ok(log.lines().filter(deleted).count() as u64)
+    }
+
+    pub fn counts(&self) -> io::Result<Counts> {
         let mut counts: Counts = CALLS
             .iter()
             .map(|(_, count)| ((*count).to_owned(), 0))
@@ -356,9 +364,13 @@ pub fn main() -> ExitCode {
     let run = || match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => bench(false),
         ["--accept"] => bench(true),
+        ["--downloads", rounds] => {
+            let rounds = rounds.parse().ok().filter(|rounds| *rounds > 0);
+            downloads::measure(rounds.ok_or(io::ErrorKind::InvalidInput)?)
+        }
         ["--time", old, new] => time::compare(Path::new(old), Path::new(new)),
         _ => Err(io::Error::other(
-            "usage: lab-bench [--accept | --time OLD NEW]",
+            "usage: lab-bench [--accept | --downloads ROUNDS | --time OLD NEW]",
         )),
     };
     match check_build().and_then(|()| run()) {
