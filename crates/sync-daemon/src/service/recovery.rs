@@ -584,7 +584,7 @@ pub(super) fn view(op: sync_core::profile::Operation) -> Operation {
             State::Committed(_) => Outcome::Committed,
             State::Recovered(_) => Outcome::Recovered,
             State::Removed(_) => Outcome::RemovedLocally,
-            State::Cancelled => Outcome::Cancelled,
+            State::Cancelled | State::Dropped => Outcome::Cancelled,
             State::CleanupPending { .. } => Outcome::CleanupPending,
         },
     }

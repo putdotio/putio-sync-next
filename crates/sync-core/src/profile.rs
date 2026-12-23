@@ -13,8 +13,8 @@ mod operation;
 mod reads;
 pub use journal::{Boundary, Deadlines, MediaTicket};
 pub use operation::{
-    Fetch, Fetched, Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
-    upload,
+    Fetch, Fetched, Goal, Next, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, Started,
+    Survey, upload,
 };
 pub(crate) use reads::Unread;
 

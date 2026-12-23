@@ -20,6 +20,7 @@ pub mod upload;
 
 pub(in crate::profile) use fetch::Running;
 pub use fetch::{Fetch, Fetched, Started};
+pub use removals::{Next, Survey};
 use stage::{Stage, Stream};
 
 pub struct Rescan<'a> {
@@ -57,6 +58,8 @@ pub enum Outcome {
     Recovered(Receipt),
     Removed(Receipt),
     Cancelled,
+    /// An automatic download that no longer fits put.io or the folder. A new one may start.
+    Dropped,
     /// A partial stage has no receipt.
     CleanupPending {
         identity: u64,
@@ -84,6 +87,7 @@ enum ReadFailure {
     Timeout,
     Disconnected,
     Busy,
+    Damaged,
 }
 
 #[derive(Debug)]
@@ -136,6 +140,13 @@ impl Retry {
             | ErrorKind::NetworkUnreachable
             | ErrorKind::HostUnreachable => ReadFailure::Disconnected,
             ErrorKind::WouldBlock | ErrorKind::Interrupted => ReadFailure::Busy,
+            ErrorKind::InvalidData
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<StreamFailure>()) =>
+            {
+                ReadFailure::Damaged
+            }
             _ => return Err(error),
         };
         let attempts = previous.map_or(1, |r| r.attempts + 1);
@@ -157,6 +168,7 @@ impl Retry {
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
+            ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
         };
         let next = if self.attempts >= Self::LIMIT {
             "Check the source, then use operation retry before repeating the step."
@@ -256,8 +268,12 @@ impl Operation {
         self.download.is_some()
     }
 
-    fn resumable_download(&self) -> bool {
+    pub(super) fn automatic(&self) -> bool {
         self.download == Some(Download::Rescan)
+    }
+
+    fn resumable_download(&self) -> bool {
+        self.automatic()
             && matches!(self.change, Change::Create | Change::Replace(_))
             && matches!(
                 self.outcome,
@@ -422,9 +438,11 @@ impl Operation {
 
     pub fn receipt(&self) -> Option<Receipt> {
         match self.outcome {
-            Outcome::Intent | Outcome::Allocated(_) | Outcome::Cancelled | Outcome::RolledBack => {
-                None
-            }
+            Outcome::Intent
+            | Outcome::Allocated(_)
+            | Outcome::Cancelled
+            | Outcome::Dropped
+            | Outcome::RolledBack => None,
             Outcome::Staged(r)
             | Outcome::Verified(r)
             | Outcome::Ambiguous(r)
@@ -492,7 +510,8 @@ impl Operation {
         self.check_baseline(&poll.baseline)?;
         if self.identity != poll.identity
             || self.subfolder != poll.subfolder
-            || (!self.claimed()
+            || (!self.automatic()
+                && !self.claimed()
                 && (self.baseline != poll.baseline.revision
                     || self.remote != poll.remote
                     || self.local != generation(&poll.local, &self.mapping.local, &self.change)?))
@@ -978,10 +997,10 @@ impl Profile {
         }
         let warning = match op.outcome {
             Outcome::Intent => UNCLAIMED_STAGE,
-            Outcome::Cancelled if op.staging.is_some() => {
+            Outcome::Cancelled | Outcome::Dropped if op.staging.is_some() => {
                 "A staging entry remains in the paired folder for this cancelled request. It may still use disk space."
             }
-            Outcome::Cancelled => {
+            Outcome::Cancelled | Outcome::Dropped => {
                 "An unverified staging entry remains for this cancelled request. It may still use disk space."
             }
             _ => return Ok((op, None)),
@@ -1042,6 +1061,7 @@ impl Profile {
             | Outcome::Recovered(_)
             | Outcome::Removed(_)
             | Outcome::Cancelled
+            | Outcome::Dropped
             | Outcome::RolledBack => return Ok(op),
             Outcome::Allocated(_)
             | Outcome::Staged(_)
@@ -1119,15 +1139,21 @@ impl Profile {
     }
 
     fn check_download_overlap(&self, op: &Operation) -> io::Result<()> {
-        let Some(download) = op.download else {
+        if op.download.is_none() {
             return Ok(());
-        };
+        }
         for id in self.journal.pending_in(&op.pair_key()?) {
             if id == &op.id {
                 continue;
             }
             let other = self.journal.get(id)?.ok_or_else(stale)?;
-            if download == Download::Rescan || other.download == Some(Download::Rescan) {
+            let shared = || {
+                let names = other.resources();
+                op.resources().iter().any(|name| names.contains(name))
+            };
+            if (op.automatic() && other.automatic() && shared())
+                || op.automatic() != other.automatic()
+            {
                 let action = match other.outcome {
                     Outcome::Ambiguous(_) | Outcome::RollingBack(_) if !other.remote_update() => {
                         "Inspect the interrupted commit and use operation rollback to undo it."
@@ -1330,6 +1356,7 @@ impl Profile {
                 return Ok(op);
             }
             Outcome::Cancelled
+            | Outcome::Dropped
             | Outcome::RollingBack(_)
             | Outcome::RolledBack
             | Outcome::CleanupPending { .. }
@@ -1366,7 +1393,7 @@ impl Profile {
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<(Source, Poll)> {
-        if self.revision != op.revision {
+        if !op.automatic() && self.revision != op.revision {
             return Err(stale());
         }
         let source = match read() {

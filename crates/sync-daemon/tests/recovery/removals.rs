@@ -807,8 +807,15 @@ fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()>
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
         assert_ne!(request, FIRST);
-        assert!(case.call(rescan(2)).is_err());
-        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        if phase == "Verified" {
+            assert_eq!(
+                case.call(rescan(2))?.operation.unwrap().outcome,
+                Outcome::Cancelled
+            );
+        } else {
+            assert!(case.call(rescan(2)).is_err());
+            assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
+        }
         assert!(!path.try_exists()?);
         assert_eq!(
             fs::read(case.root.join(format!("{request}.stage")))?,
