@@ -605,6 +605,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
             pair.reading = survey.checking;
+            let removed = survey.removed.is_some();
             pair.next = survey.next;
             let stuck = survey.stuck.into_iter();
             let stuck: Vec<_> = stuck.map(|(id, error)| (Next::Resume(id), error)).collect();
@@ -634,6 +635,9 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             let waiting = pair.later.values().chain([&pair.space]);
             let waiting = waiting.filter(|later| later.waits());
             pair.survey = waiting.filter_map(|later| later.until).min();
+            if removed {
+                pair.survey = Some(Instant::now());
+            }
             for (next, error) in stuck {
                 if !pair.later.get(&next).is_some_and(Backoff::waits) {
                     pair.fail(profile, account, next, &error);

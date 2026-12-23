@@ -133,6 +133,21 @@ impl Library {
         self.insert(parent, name.into(), Some((content, crc32)))
     }
 
+    /// Give a file new bytes, under the same name.
+    pub fn rewrite(&mut self, id: u64, size: u64) -> io::Result<()> {
+        self.next += 1;
+        self.clock += 1;
+        let content = Content::Seeded {
+            seed: mix(self.seed ^ self.next),
+            size,
+        };
+        let crc32 = content.crc32();
+        let node = self.nodes.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        node.file = Some((content, crc32));
+        node.updated = self.clock;
+        Ok(())
+    }
+
     /// Leave out the checksum of a file, as put.io does until it has read a new file.
     pub fn hide_checksum(&mut self, id: u64, hidden: bool) -> io::Result<()> {
         let node = self.nodes.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;

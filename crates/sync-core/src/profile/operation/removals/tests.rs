@@ -797,10 +797,6 @@ fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
                     Edited,
                     Deleted,
                 ] {
-                    // Deleting the old version first is an ordinary conflict.
-                    if (step, then) == (Boundary::Ambiguous, Deleted) {
-                        continue;
-                    }
                     interrupt(replaces, step, then).expect("an undone update");
                 }
             });
@@ -841,6 +837,49 @@ fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
     assert_eq!(pair.stuck()?, [""; 0]);
     assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
     pair.profile.reads.wait_idle();
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    Ok(())
+}
+
+#[test]
+fn a_new_version_returns_a_file_that_was_deleted_before_it() -> io::Result<()> {
+    for (name, bytes, returns) in [
+        ("a", &b"old"[..], false),
+        ("b", b"old", false),
+        ("a", b"new", true),
+        ("b", b"new", true),
+    ] {
+        let (mut pair, _) = Pair::updated(b"old", b"new")?;
+        pair.catalog = listing(&[(2, name, bytes)])?;
+        std::fs::remove_file(pair.local.join("a"))?;
+        pair.survey()?;
+        let mut pair = pair.reopen()?;
+        let next = pair.survey()?;
+        assert_eq!(next.len(), usize::from(returns), "{name} {next:?}");
+        if returns {
+            let request = pair.request(2)?;
+            let outcome = pair.complete(&request, bytes)?;
+            assert!(matches!(outcome, Outcome::Committed(_)));
+            assert_eq!(std::fs::read(pair.local.join(name))?, bytes);
+        }
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.profile.plan(&pair.catalog, "films")?, []);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_version_stays_cancelled_after_the_old_file_is_deleted() -> io::Result<()> {
+    let (mut pair, request) = Pair::updated(b"old", b"new")?;
+    let source = pair.source()?;
+    let profile = &mut pair.profile;
+    profile.cancel(7, &request, || Ok(source), |_| Ok(()))?;
+    std::fs::remove_file(pair.local.join("a"))?;
+    for _ in 0..2 {
+        assert_eq!(pair.survey()?, []);
+    }
+    pair.catalog = listing(&[(2, "a", b"newest")])?;
+    pair.survey()?;
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     Ok(())
 }

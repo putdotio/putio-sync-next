@@ -185,6 +185,32 @@ fn a_new_folder_pair_downloads_every_file_once_and_follows_put_io() -> io::Resul
 }
 
 #[test]
+fn a_new_version_replaces_the_old_file_and_returns_a_deleted_one() -> io::Result<()> {
+    let mut ids = Vec::new();
+    let case = Case::new(2, HOUR, |library, remote| {
+        ids = ["changed.mkv", "deleted.mkv", "same.mkv"]
+            .map(|name| library.file(remote, name, 70_000))
+            .to_vec();
+    })?;
+    let daemon = case.pair()?;
+    case.synced()?;
+    sent(&case.lab.cloud);
+    fs::remove_file(case.local.join("deleted.mkv"))?;
+    case.lab.cloud.library(|library| {
+        library.rewrite(ids[0], 80_000)?;
+        library.rewrite(ids[1], 70_000)
+    })?;
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    case.synced()?;
+    assert_eq!(sent(&case.lab.cloud).len(), 2);
+    assert_eq!(daemon.plan("films")?.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn killed_daemons_continue_with_the_saved_bytes() -> io::Result<()> {
     const SIZE: u64 = 1_500_000;
     let case = Case::new(4, HOUR, |library, remote| {
