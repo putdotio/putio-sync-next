@@ -338,11 +338,14 @@ fn a_daemon_that_creates_a_second_copy_fails() -> io::Result<()> {
 #[test]
 fn a_daemon_that_writes_another_file_again_fails() -> io::Result<()> {
     let case = Case::new()?;
+    let kept = RefCell::new(None);
     replaced(&case, || {
         let small = case.small().unwrap();
         let other = small.to_string_lossy().replace("small.bin", "killed.bin");
         let copy = case.base.path().join("copy");
         fs::copy(&other, &copy).unwrap();
+        // While this is open, the download cannot get the inode of the replaced file.
+        *kept.borrow_mut() = Some(fs::File::open(&other).unwrap());
         fs::rename(copy, other).unwrap();
     })?;
     assert!(case.said("wrote another file again"));
