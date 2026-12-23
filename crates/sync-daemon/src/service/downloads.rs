@@ -606,7 +606,10 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             pair.surveys = Backoff::default();
             pair.reading = survey.checking;
             pair.next = survey.next;
-            let offered: BTreeSet<_> = pair.next.iter().collect();
+            let stuck = survey.stuck.into_iter();
+            let stuck: Vec<_> = stuck.map(|(id, error)| (Next::Resume(id), error)).collect();
+            let offered = pair.next.iter().chain(stuck.iter().map(|(next, _)| next));
+            let offered: BTreeSet<_> = offered.collect();
             pair.later.retain(|next, _| offered.contains(next));
             pair.held.retain(|next, _| offered.contains(next));
             pair.next
@@ -631,6 +634,11 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             let waiting = pair.later.values().chain([&pair.space]);
             let waiting = waiting.filter(|later| later.waits());
             pair.survey = waiting.filter_map(|later| later.until).min();
+            for (next, error) in stuck {
+                if !pair.later.get(&next).is_some_and(Backoff::waits) {
+                    pair.fail(profile, account, next, &error);
+                }
+            }
         }
         Err(error) => pair.pause("compare the folders", &error),
     }

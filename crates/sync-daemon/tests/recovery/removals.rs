@@ -789,7 +789,7 @@ fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
 
 #[test]
 fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()> {
-    for (phase, step) in [("Verified", Step::Cancel), ("BeforeBackup", Step::Rollback)] {
+    for phase in ["Verified", "BeforeBackup"] {
         let case = Case::new()?;
         let owner = case.pair()?;
         case.commit(FIRST, 2)?;
@@ -801,22 +801,17 @@ fn deleting_the_previous_copy_during_refresh_requires_review() -> io::Result<()>
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
         assert_ne!(request, FIRST);
-        if phase == "Verified" {
-            case.call(rescan(2))?;
-            assert_eq!(
-                case.status(op(&request, Step::Inspect))?,
-                Outcome::Cancelled
-            );
-        } else {
-            assert!(case.call(rescan(2)).is_err());
-            assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
-        }
+        case.call(rescan(2))?;
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Cancelled
+        );
         assert!(!path.try_exists()?);
         assert_eq!(
             fs::read(case.root.join(format!("{request}.stage")))?,
             b"new"
         );
-        let result = case.call(op(&request, step))?;
+        let result = case.call(op(&request, Step::Cancel))?;
         drop(owner);
         let _owner = case.start()?;
         assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
@@ -946,21 +941,15 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
         fs::write(&target, edited)?;
         fs::write(case.root.join("resume-downloads"), b"")?;
         let owner = case.start()?;
-        let expected = if phase == "Verified" {
-            Outcome::Verified
-        } else {
-            Outcome::Ambiguous
-        };
-        for rescan_again in [false, true] {
-            if rescan_again {
-                assert!(case.call(rescan(2)).is_err(), "{phase}");
-            }
-            let snapshot = case.call(Command::Snapshot)?;
-            assert_eq!(snapshot.cursor, cursor, "{phase}");
-            let pending = snapshot.operation.unwrap();
-            assert_eq!(pending.request, request);
-            assert_eq!(pending.outcome, expected, "{phase}");
-        }
+        let snapshot = case.call(Command::Snapshot)?;
+        assert_eq!(snapshot.cursor, cursor, "{phase}");
+        assert_eq!(snapshot.operation.unwrap().request, request);
+        case.settled_plan()?;
+        case.call(rescan(2))?;
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Cancelled
+        );
         assert_eq!(fs::read(target)?, edited);
         if phase != "Installed" {
             assert_eq!(fs::read(case.root.join(format!("{request}.stage")))?, bytes);
@@ -1033,15 +1022,12 @@ fn recover_refresh(phase: &str, startup: bool) -> io::Result<()> {
     })?;
     let op = result.operation.unwrap();
     assert_eq!(op.request, request);
-    assert_eq!(
-        op.outcome,
-        if matches!(phase, "StageWritten" | "Staged" | "Verified") {
-            Outcome::Committed
-        } else {
-            Outcome::Recovered
-        },
-        "{phase}"
-    );
+    let expected = if startup && matches!(phase, "Ambiguous" | "Backup" | "Installed") {
+        Outcome::Recovered
+    } else {
+        Outcome::Committed
+    };
+    assert_eq!(op.outcome, expected, "{phase}");
     drop(owner);
     let owner = case.start()?;
     assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
@@ -1073,11 +1059,7 @@ fn rescan_refresh_recovers_the_same_replacement() -> io::Result<()> {
         let result = case.call(rescan(2))?;
         let op = result.operation.unwrap();
         assert_eq!(op.request, request);
-        let expected = match phase {
-            "Backup" | "Installed" => Outcome::Recovered,
-            _ => Outcome::Committed,
-        };
-        assert_eq!(op.outcome, expected);
+        assert_eq!(op.outcome, Outcome::Committed);
         assert_eq!(
             fs::read(case.root.join(format!("{request}.previous")))?,
             b"old"
@@ -1106,9 +1088,13 @@ fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
         let _owner = case.start()?;
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
-        assert!(case.call(rescan(2)).is_err());
-        assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
-        assert_eq!(fs::read(&path)?, if local_edit { b"own" } else { b"old" });
+        case.settled_plan()?;
+        case.call(rescan(2))?;
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Cancelled
+        );
+        assert_eq!(fs::read(&path)?, if local_edit { b"own" } else { b"xyz" });
         assert_eq!(
             fs::read(case.root.join(format!("{request}.stage")))?,
             b"new"
@@ -1119,7 +1105,7 @@ fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
 }
 
 #[test]
-fn rollback_of_stale_refresh_releases_the_pair_without_overwriting_edits() -> io::Result<()> {
+fn an_edit_during_a_refresh_releases_the_pair_and_survives() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.commit(FIRST, 2)?;
@@ -1127,16 +1113,10 @@ fn rollback_of_stale_refresh_releases_the_pair_without_overwriting_edits() -> io
     case.crash(owner, "BeforeBackup", rescan(2))?;
     let path = case.local.join(MOVIE);
     fs::write(&path, b"own")?;
-    let owner = case.start()?;
-    let request = case.call(Command::Snapshot)?.operation.unwrap().request;
-    assert!(case.call(rescan(2)).is_err());
-    assert_eq!(
-        case.status(op(&request, Step::Rollback))?,
-        Outcome::RolledBack
-    );
-    drop(owner);
     let _owner = case.start()?;
+    let request = case.call(Command::Snapshot)?.operation.unwrap().request;
     case.files(&[(2, MOVIE, b"new"), (4, "other", b"next")])?;
+    case.settled_plan()?;
     let result = case.call(rescan(2))?;
     assert_eq!(result.operation.unwrap().remote, 4);
     assert_eq!(fs::read(case.local.join("other"))?, b"next");
@@ -1430,7 +1410,7 @@ fn overlapping_interrupted_commits_can_recover_by_rollback() -> io::Result<()> {
     );
     drop(owner);
     let _owner = case.start()?;
-    assert_eq!(case.status(rescan(2))?, Outcome::Recovered);
+    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     assert!(!case.local.join("other").try_exists()?);
     assert_eq!(
@@ -2778,9 +2758,10 @@ fn moving_a_nested_parent_before_install_keeps_the_stage_private() -> io::Result
         fs::rename(&parent, case.root.join("substitute"))?;
         fs::rename(away, &parent)?;
         let _owner = case.start()?;
+        case.settled_plan()?;
         let saved = case.call(rescan(2))?.operation.unwrap();
         assert_eq!(saved.request, request);
-        assert_eq!(saved.outcome, Outcome::Recovered);
+        assert_eq!(saved.outcome, Outcome::Committed);
         assert_eq!(parent.join(MOVIE).metadata()?.ino(), inode);
         assert_eq!(fs::read(parent.join(MOVIE))?, b"new");
     }
@@ -2822,7 +2803,7 @@ fn nested_refresh_waits_for_the_original_parent_after_backup() -> io::Result<()>
     let result = case.call(rescan(2))?;
     let op = result.operation.unwrap();
     assert_eq!(op.request, request);
-    assert_eq!(op.outcome, Outcome::Recovered);
+    assert_eq!(op.outcome, Outcome::Committed);
     drop(owner);
     let _owner = case.start()?;
     assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
@@ -2834,7 +2815,7 @@ fn nested_refresh_waits_for_the_original_parent_after_backup() -> io::Result<()>
 }
 
 #[test]
-fn interrupted_nested_download_requires_the_original_parent_for_recovery() -> io::Result<()> {
+fn interrupted_nested_download_leaves_a_moved_folder_alone() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.commit(FIRST, 2)?;
@@ -2851,23 +2832,13 @@ fn interrupted_nested_download_requires_the_original_parent_for_recovery() -> io
     fs::write(parent.join(MOVIE), b"editor")?;
     let _owner = case.start()?;
     let request = case.call(Command::Snapshot)?.operation.unwrap().request;
-    assert!(case.call(rescan(2)).is_err());
-    assert!(case.call(op(&request, Step::Rollback)).is_err());
+    case.call(rescan(2))?;
+    assert_eq!(
+        case.status(op(&request, Step::Inspect))?,
+        Outcome::Cancelled
+    );
     assert_eq!(fs::read(parent.join(MOVIE))?, b"editor");
     assert_eq!(fs::read(original.join(MOVIE))?, b"new");
-    fs::rename(&parent, case.root.join("other"))?;
-    fs::rename(original, &parent)?;
-    assert_eq!(
-        case.status(op(&request, Step::Rollback))?,
-        Outcome::RolledBack
-    );
-    assert_eq!(
-        fs::read(case.root.join(format!("{request}.stage")))?,
-        b"new"
-    );
-    assert!(!parent.join(MOVIE).try_exists()?);
-    case.files(&[(2, MOVIE, b"old")])?;
-    assert!(case.plan()?.is_empty());
     Ok(())
 }
 

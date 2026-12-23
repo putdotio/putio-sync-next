@@ -4,7 +4,7 @@ mod tests;
 use super::super::journal::scope;
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
-    Stage, Stream, stale,
+    Stage, Stream, move_exclusive, stale,
 };
 use crate::folders::{
     Bindings, Catalog, Mode, Pair, PlanItem, Poll, Settings, create_folders, destination_parent,
@@ -26,6 +26,8 @@ pub struct Survey {
     pub checking: bool,
     /// The last removal by the user that this survey recorded.
     pub removed: Option<Operation>,
+    /// Interrupted updates that could not be undone yet.
+    pub stuck: Vec<(String, io::Error)>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -251,7 +253,10 @@ impl Profile {
             self.advance(account, &request, Goal::Verify, now, &read, &mut observe)?;
             last = Some(self.advance(account, &request, Goal::Commit, now, &read, &mut observe)?);
         }
-        Ok(last)
+        match survey.stuck.into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(last),
+        }
     }
 
     /// Compare one download-only folder pair with put.io. Confirm files removed by the user, drop
@@ -269,13 +274,18 @@ impl Profile {
         if catalog.account() != account {
             return Err(stale());
         }
-        let scan = self.poll(catalog, pair)?;
+        let mut scan = self.poll(catalog, pair)?;
         if scan.mode != Mode::Download {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
+        let (undone, stuck) = self.undo_interrupted(&key)?;
+        if undone {
+            scan = self.poll(catalog, pair)?;
+        }
         self.drop_unfit(&key, &scan, catalog, &mut observe)?;
         let mut survey = Survey {
+            stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
             ..Survey::default()
         };
@@ -285,7 +295,11 @@ impl Profile {
             };
             match self.journal.download(&key, id)? {
                 Some(op) if self.running.contains(&op.id) => (),
-                Some(op) if op.resumable_download() && self.journal.can_resume(&key) => {
+                Some(op)
+                    if op.resumable_download()
+                        && !op.claimed()
+                        && self.journal.can_resume(&key) =>
+                {
                     survey.next.push_back(Next::Resume(op.id));
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
@@ -478,24 +492,157 @@ impl Profile {
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
-            let (directory, identity) = op.root();
-            let name = &directory.pair;
-            let bound =
-                settings.pairs.get(name).is_some_and(|pair| {
-                    pair.mode == Mode::Download && pair.remote == directory.parent
-                }) && match self.bindings.root(account, name) {
-                    Some(root) => root.key()? == identity,
-                    None => false,
-                };
-            if directory.account == account
-                && !bound
-                && op.resumable_download()
-                && !op.claimed()
-                && !self.running.contains(&request)
+            if op.directory.account != account
+                || !op.resumable_download()
+                || self.running.contains(&request)
             {
+                continue;
+            }
+            let (path, claimed) = (op.local_path(), op.claimed());
+            if claimed && let Err(error) = self.undo(op) {
+                eprintln!("Cannot undo the update of {}: {error}", path.display());
+                continue;
+            }
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.resumable_download() && self.bound(&op, &settings)? != Some(Mode::Download) {
                 self.drop_download(op, |_| Ok(()))?;
             }
         }
         Ok(())
     }
+
+    /// How the folder pair of a request works now, as long as it still has the same folders.
+    fn bound(&self, op: &Operation, settings: &Settings) -> io::Result<Option<Mode>> {
+        let (directory, identity) = op.root();
+        let pair = settings.pairs.get(&directory.pair);
+        let pair = pair.filter(|pair| pair.remote == directory.parent);
+        let root = self.bindings.root(directory.account, &directory.pair);
+        let (Some(pair), Some(root)) = (pair, root) else {
+            return Ok(None);
+        };
+        Ok((root.key()? == identity).then_some(pair.mode))
+    }
+
+    /// Undo the interrupted updates of a folder pair. Return whether any request changed.
+    fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<(bool, Vec<(String, io::Error)>)> {
+        let (mut undone, mut stuck) = (false, Vec::new());
+        let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
+        for id in pending {
+            let op = self.journal.get(&id)?.ok_or_else(stale)?;
+            if op.resumable_download() && op.claimed() {
+                match self.undo(op) {
+                    Ok(()) => undone = true,
+                    Err(error) => stuck.push((id, error)),
+                }
+            }
+        }
+        Ok((undone, stuck))
+    }
+
+    /// Undo an interrupted update without asking put.io. The request can publish its file again,
+    /// or ends when the user changed the file in the meantime.
+    fn undo(&mut self, mut op: Operation) -> io::Result<()> {
+        self.running()?;
+        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        if self.bound(&op, &settings)?.is_none() {
+            return self.drop_download(op, |_| Ok(()));
+        }
+        let (root, identity) = op.root();
+        let present = || {
+            let bindings = &self.bindings;
+            bindings.recovery_root(&self.root, &settings, &root, identity)
+        };
+        present()?;
+        let ready = match op.destination(&self.root, &self.bindings, &settings) {
+            Ok(dir) => self.put_back(&op, &dir)?,
+            Err(error) if folder_changed(&error) => {
+                if self.holds_backup(&op) {
+                    return Err(io::Error::other(format!(
+                        "The folder of {} changed during an update. Put the original folder back, so that Sync can return the file.",
+                        op.local_path().display()
+                    )));
+                }
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if !ready {
+            // Something is missing. The drive can have disappeared in the meantime.
+            present()?;
+            return self.drop_download(op, |_| Ok(()));
+        }
+        op.outcome = Outcome::Verified(op.receipt().ok_or_else(stale)?);
+        op.retry = None;
+        self.journal.save(&op, |_| Ok(()))
+    }
+
+    /// Whether the only copy of the previous version can be in private storage.
+    fn holds_backup(&self, op: &Operation) -> bool {
+        let absent = |scratch| {
+            let entry = statat(scratch, op.backup(), AtFlags::SYMLINK_NOFOLLOW);
+            matches!(entry, Err(rustix::io::Errno::NOENT))
+        };
+        matches!(op.change, Change::Replace(_)) && !self.scratch(op).is_ok_and(absent)
+    }
+
+    /// Return whether the downloaded file is staged again. A program that still has one of the
+    /// files open can change it in private storage, so both can hold an edit.
+    fn put_back(&self, op: &Operation, dir: &File) -> io::Result<bool> {
+        let Some(scratch) = self.cancellation_scratch(op)? else {
+            return Ok(false);
+        };
+        let (stage, backup, target) = (op.stage(), op.backup(), &op.mapping.local);
+        let file = op.receipt();
+        let old = match op.change {
+            Change::Replace(old) => Some(old),
+            _ => None,
+        };
+        let edited = |name: &str| {
+            io::Error::other(format!(
+                "{} changed during an update. Your copy is {name} in {}. Move it to a safe place, so that Sync can continue.",
+                op.local_path().display(),
+                op.private_place()
+            ))
+        };
+        let saved = match old {
+            Some(_) => self.seen.receipt(&scratch, &backup)?,
+            None => None,
+        };
+        let mut staged = self.seen.receipt(&scratch, &stage)?;
+        if staged.is_some() && staged != file {
+            return Err(edited(&stage));
+        }
+        if staged.is_none()
+            && saved.is_some() == old.is_some()
+            && self.seen.receipt(dir, target)? == file
+        {
+            move_exclusive(dir, target, &scratch, &stage)?;
+            self.seen.moved(&scratch, &stage)?;
+            staged = self.seen.receipt(&scratch, &stage)?;
+            if staged != file {
+                move_exclusive(&scratch, &stage, dir, target)?;
+                staged = None;
+            }
+        }
+        if saved.is_some() {
+            if self.seen.receipt(dir, target)?.is_none() {
+                move_exclusive(&scratch, &backup, dir, target)?;
+                self.seen.moved(dir, target)?;
+            } else if saved != old {
+                return Err(edited(&backup));
+            }
+        }
+        Ok(staged == file)
+    }
+}
+
+/// The folder of a file was moved or deleted, and another one may have its name.
+fn folder_changed(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    let code = error.raw_os_error();
+    code.is_none_or(|code| {
+        [Errno::NOTDIR, Errno::LOOP]
+            .map(Errno::raw_os_error)
+            .contains(&code)
+    })
 }

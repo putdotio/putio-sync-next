@@ -14,16 +14,20 @@ enum Undo {
 }
 
 impl Operation {
+    pub(super) fn private_place(&self) -> String {
+        self.staging.as_ref().map_or_else(
+            || "the profile directory".to_owned(),
+            |staging| format!("{} in the paired folder", staging.name()),
+        )
+    }
+
     fn undo(&self, scratch: &File, dir: &File, file: Receipt) -> io::Result<Undo> {
         let staged = if matches!(self.change, Change::Create | Change::Replace(_)) {
             let stage = self.stage();
             let inspect = |reason| {
-                let location = self.staging.as_ref().map_or_else(
-                    || "the profile directory".to_owned(),
-                    |staging| format!("{} in the paired folder", staging.name()),
-                );
                 io::Error::other(format!(
-                    "Inspect {stage} in {location}: {reason}. Move it to a safe, unused name before retrying operation rollback. Keep {}.",
+                    "Inspect {stage} in {}: {reason}. Move it to a safe, unused name before retrying operation rollback. Keep {}.",
+                    self.private_place(),
                     self.backup()
                 ))
             };
