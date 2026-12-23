@@ -8,6 +8,9 @@ use std::{env, fs};
 
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
+const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
+const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
 const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
@@ -52,10 +55,13 @@ const STOP: &str = "Stop holds across a restart";
 const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
 const REVIEW: &str = "a preview shows what will happen";
+const SIGNS: &str = "downloads continue by themselves after a restart";
+const ENDS: &str = "only the user signs in after a sign-out or a refusal";
+const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 28] = [
+const BUGS: [Bug; 37] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -279,6 +285,78 @@ const BUGS: [Bug; 28] = [
         from: "partition(|(id, _)| catalog.contains(**id))",
         to: "partition(|_| true)",
         catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a restart waits for a client to sign in",
+        file: SERVICE,
+        from: "if inbox.is_idle() && owner.begin_sign_in(&profile) {",
+        to: "if false && owner.begin_sign_in(&profile) {",
+        catch: Catch::Test("sign_in", "a_restart_continues_downloads_without_a_client"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a failed sign-in is never tried again",
+        file: SIGN_IN,
+        from: "Self::Waiting(wait) => Some(wait.until.saturating_duration_since(now)),",
+        to: "Self::Waiting(_) => None,",
+        catch: Catch::Test("sign_in", "a_daemon_that_starts_offline_signs_in_once_put_io_answers"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a missing credential store ends the daemon",
+        file: AUTH,
+        from: "let vault = ProfileVault::new(root);",
+        to: "vault::OsVault::open(root).map_err(storage)?; let vault = ProfileVault::new(root);",
+        catch: Catch::Test("sign_in", "a_closed_store_delays_the_sign_in_and_never_ends_the_daemon"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a refused credential is tried again",
+        file: SIGN_IN,
+        from: "if refused(error) {",
+        to: "if false && refused(error) {",
+        catch: Catch::Test("sign_in", "a_refused_sign_in_ends_the_tries_and_asks_for_a_new_one"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a sign-out keeps the token and the tries",
+        file: AUTH,
+        from: "self.piped = None;\n        self.state = State::Out(None);",
+        to: "",
+        catch: Catch::Test("sign_in", "a_sign_out_ends_the_tries"),
+    },
+    Bug {
+        breaks: "the status says why Sync is signed out",
+        name: "a revoked sign-in leaves no reason",
+        file: AUTH,
+        from: "self.state = State::Refused(error.to_string());",
+        to: "self.state = State::Out(None);",
+        catch: Catch::Test("sign_in", "a_sign_in_revoked_while_running_stays_visible"),
+    },
+    Bug {
+        breaks: FIRST,
+        name: "a command waits for a running sign-in",
+        file: SERVICE,
+        from: "true,\n        owner.sign_in(),",
+        to: "false,\n        owner.sign_in(),",
+        catch: Catch::Test("sign_in", "a_command_goes_before_a_running_try"),
+    },
+    Bug {
+        breaks: FIRST,
+        name: "a command waits for the next automatic sign-in",
+        file: DISPATCH,
+        from: "| Command::Retry { .. }\n        ) {",
+        to: "| Command::Retry { .. }\n        ) && false {",
+        catch: Catch::Test("sign_in", "commands_work_at_once_during_a_wait"),
+    },
+    Bug {
+        breaks: STOP,
+        name: "a stopped service signs in",
+        file: DISPATCH,
+        from: ".filter(|_| !stopped)",
+        to: "",
+        catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
     },
 ];
 

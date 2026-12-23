@@ -69,8 +69,7 @@ fn a_linked_device_plans_every_remote_file_and_resumes_after_a_kill() -> io::Res
 
     daemon.kill()?;
     let daemon = lab.daemon()?;
-    assert_eq!(daemon.call(Command::Snapshot)?.account, None);
-    assert_eq!(daemon.call(Command::Restore)?.account, Some(ACCOUNT));
+    assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
     assert_downloads(&daemon.plan("films")?, &expected);
 
     lab.cloud.library(|library| {
