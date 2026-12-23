@@ -1,11 +1,14 @@
 use super::super::stage::{REQUEST, paired, prepared};
 use super::super::{Goal, Outcome, Retry};
-use super::{Fetch, Source, Started};
-use crate::folders::Catalog;
+use super::{Boundary, Fetch, Source, Started};
+use crate::folders::{Catalog, Reading};
+use crate::planner::{Action, Verified};
+use crate::profile::reads::Digest;
 use crate::profile::{Profile, Rescan};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 fn start(profile: &mut Profile, catalog: &Catalog) -> io::Result<Fetch> {
     let read = || Source::new(catalog.clone(), Default::default());
@@ -24,13 +27,16 @@ fn a_download_runs_on_another_thread_while_the_profile_works() -> io::Result<()>
     let (begun, wait) = mpsc::channel();
     let (go, hold) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
-        fetch.run(|_, offset, stage| {
-            assert_eq!(offset, 0);
-            stage.write_all(b"a")?;
-            begun.send(()).map_err(io::Error::other)?;
-            hold.recv().map_err(io::Error::other)?;
-            stage.write_all(b"bc")
-        })
+        fetch.run(
+            || false,
+            |_, offset, stage| {
+                assert_eq!(offset, 0);
+                stage.write_all(b"a")?;
+                begun.send(()).map_err(io::Error::other)?;
+                hold.recv().map_err(io::Error::other)?;
+                stage.write_all(b"bc")
+            },
+        )
     });
     wait.recv().map_err(io::Error::other)?;
 
@@ -58,17 +64,23 @@ fn a_lost_worker_releases_its_download() -> io::Result<()> {
     let (_dir, _base, mut profile, catalog) = prepared(b"abc")?;
     let fetch = start(&mut profile, &catalog)?;
     let worker = std::thread::spawn(move || {
-        let _ = fetch.run(|_, _, stage| {
-            stage.write_all(b"ab")?;
-            panic!("lost");
-        });
+        let _ = fetch.run(
+            || false,
+            |_, _, stage| {
+                stage.write_all(b"ab")?;
+                panic!("lost");
+            },
+        );
     });
     assert!(worker.join().is_err());
     let mut offset = None;
-    let fetched = start(&mut profile, &catalog)?.run(|_, saved, stage| {
-        offset = Some(saved);
-        stage.write_all(b"c")
-    });
+    let fetched = start(&mut profile, &catalog)?.run(
+        || false,
+        |_, saved, stage| {
+            offset = Some(saved);
+            stage.write_all(b"c")
+        },
+    );
     let staged = profile.finish_fetch(fetched, SystemTime::now(), |_| Ok(()))?;
     assert_eq!(offset, Some(2));
     assert!(matches!(staged.outcome, Outcome::Staged(_)));
@@ -78,10 +90,13 @@ fn a_lost_worker_releases_its_download() -> io::Result<()> {
 #[test]
 fn a_lost_connection_waits_from_the_end_of_the_download() -> io::Result<()> {
     let (_dir, _base, mut profile, catalog) = prepared(b"abc")?;
-    let fetched = start(&mut profile, &catalog)?.run(|_, _, stage| {
-        stage.write_all(b"a")?;
-        Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()))
-    });
+    let fetched = start(&mut profile, &catalog)?.run(
+        || false,
+        |_, _, stage| {
+            stage.write_all(b"a")?;
+            Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()))
+        },
+    );
     let end = SystemTime::now() + std::time::Duration::from_secs(3600);
     assert!(profile.finish_fetch(fetched, end, |_| Ok(())).is_err());
     let retry = profile.operation(7, REQUEST)?.retry.expect("a retry");
@@ -93,7 +108,8 @@ fn a_lost_connection_waits_from_the_end_of_the_download() -> io::Result<()> {
 #[test]
 fn a_late_result_never_revives_a_cancelled_download() -> io::Result<()> {
     let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
-    let fetched = start(&mut profile, &catalog)?.run(|_, _, stage| stage.write_all(b"abc"));
+    let fetched =
+        start(&mut profile, &catalog)?.run(|| false, |_, _, stage| stage.write_all(b"abc"));
     let mut cancelled = profile.operation(7, REQUEST)?;
     cancelled.outcome = Outcome::Cancelled;
     profile.journal.save(&cancelled, |_| Ok(()))?;
@@ -111,7 +127,7 @@ fn a_worker_keeps_the_profile_locked_until_it_ends() -> io::Result<()> {
     let fetch = start(&mut profile, &catalog)?;
     drop(profile);
     assert!(Profile::open(&root).is_err());
-    let fetched = fetch.run(|_, _, stage| stage.write_all(b"abc"));
+    let fetched = fetch.run(|| false, |_, _, stage| stage.write_all(b"abc"));
     assert!(Profile::open(&root).is_err());
     drop(fetched);
     Profile::open(&root)?;
@@ -146,5 +162,116 @@ fn a_running_download_is_neither_resumed_nor_scanned_again() -> io::Result<()> {
     assert!(again.is_none());
     drop(started);
     assert_eq!(profile.interrupted_streams(7)?, interrupted);
+    Ok(())
+}
+
+fn publish(profile: &mut Profile, catalog: &Catalog, bytes: &[u8]) -> io::Result<()> {
+    let read = || Source::new(catalog.clone(), Default::default());
+    let now = SystemTime::now();
+    let fetched = start(profile, catalog)?.run(|| false, |_, _, stage| stage.write_all(bytes));
+    profile.finish_fetch(fetched, now, |_| Ok(()))?;
+    profile.advance(7, REQUEST, Goal::Verify, now, read, |_| Ok(()))?;
+    profile.advance(7, REQUEST, Goal::Commit, now, read, |_| Ok(()))?;
+    Ok(())
+}
+
+fn settled(profile: &Profile, catalog: &Catalog) -> io::Result<Option<Action>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let action = profile.plan(catalog, "films")?.first().map(|i| i.action);
+        if action != Some(Action::Checking) {
+            return Ok(action);
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_downloaded_file_is_read_again_only_after_an_edit() -> io::Result<()> {
+    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, b"abc")?;
+    assert!(profile.plan(&catalog, "films")?.is_empty());
+    drop(profile);
+    let profile = Profile::open(&base.join("profile"))?;
+    assert!(profile.plan(&catalog, "films")?.is_empty());
+
+    let file = base.join("films/fixture.bin");
+    let action =
+        || -> io::Result<_> { Ok(profile.plan(&catalog, "films")?.first().map(|i| i.action)) };
+    std::fs::write(&file, b"xyz")?;
+    assert_eq!(action()?, Some(Action::Checking));
+    assert_eq!(settled(&profile, &catalog)?, Some(Action::Conflict));
+    std::fs::write(&file, b"abc")?;
+    assert_eq!(settled(&profile, &catalog)?, None);
+    std::fs::write(&file, b"longer")?;
+    assert_eq!(action()?, Some(Action::Conflict));
+    Ok(())
+}
+
+#[test]
+fn a_staged_file_that_changed_after_the_worker_read_it_is_refused() -> io::Result<()> {
+    for early in [true, false] {
+        let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
+        let read = || Source::new(catalog.clone(), Default::default());
+        let now = SystemTime::now();
+        let stage = base.join(format!("profile/{REQUEST}.stage"));
+        let edit = || std::fs::write(&stage, b"xyz");
+        let bytes = |_: &_, _, stage: &mut super::Stage<'_>| stage.write_all(b"abc");
+        let fetched = start(&mut profile, &catalog)?.run(|| false, bytes);
+        if early {
+            edit()?;
+            assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        } else {
+            profile.finish_fetch(fetched, now, |_| Ok(()))?;
+            profile.advance(7, REQUEST, Goal::Verify, now, read, |_| Ok(()))?;
+            edit()?;
+            let commit = profile.advance(7, REQUEST, Goal::Commit, now, read, |_| Ok(()));
+            assert!(commit.is_err());
+        }
+        assert!(!base.join("films/fixture.bin").try_exists()?);
+        assert_eq!(std::fs::read(&stage)?, b"xyz");
+    }
+    Ok(())
+}
+
+/// A program that maps a file into memory can change its bytes before its times change.
+#[test]
+fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
+    const NEXT: &str = "fedcba9876543210fedcba9876543210";
+    let (_dir, base, mut profile, mut catalog) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, b"abc")?;
+    catalog.verify_bytes(42, b"next")?;
+    let next = || Source::new(catalog.clone(), [(42, b"next".to_vec())].into());
+    let (revision, now) = (profile.current()?.0, SystemTime::now());
+    profile.prepare_local(&next()?, revision, "films", 42, NEXT, |_| Ok(()))?;
+    for goal in [Goal::Stage, Goal::Verify] {
+        profile.advance(7, NEXT, goal, now, next, |_| Ok(()))?;
+    }
+    let file = base.join("films/fixture.bin");
+    std::fs::write(&file, b"xyz")?;
+    let mut hidden = Reading::of(&mut std::fs::File::open(&file)?, || false)?.expect("a reading");
+    hidden.content = Verified::of(b"abc");
+    profile.seen.learn(hidden);
+    let digest = Digest {
+        scope: profile
+            .bindings
+            .scopes()?
+            .into_iter()
+            .next()
+            .expect("a folder"),
+        inode: file.metadata()?.ino(),
+        stamp: hidden.stamp,
+        content: hidden.content,
+    };
+    profile.journal.digests().save(&[digest])?;
+    let mut backups = 0;
+    let result = profile.advance(7, NEXT, Goal::Commit, now, next, |boundary| {
+        backups += usize::from(boundary == Boundary::BeforeBackup);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(backups, 1);
+    assert_eq!(std::fs::read(&file)?, b"xyz");
     Ok(())
 }

@@ -233,7 +233,7 @@ impl Baseline {
         remotes
             .get(&mapping.id)
             .is_some_and(|r| r.kind != Kind::Reserved)
-            && matches!(item.kind, Kind::File(_))
+            && matches!(item.kind, Kind::File(_) | Kind::Unread)
             && self
                 .files
                 .get(&mapping.id)
@@ -261,7 +261,7 @@ impl Baseline {
             };
         };
         let action = compare(item.kind, remote.kind, Some(file.content), mode);
-        if target.local == old.local {
+        if target.local == old.local || action == Action::Checking {
             action
         } else if action == Action::Matched {
             Action::RenameLocal
@@ -387,7 +387,9 @@ impl Baseline {
                     Some(file.identity) == item.identity
                         && item.kind == Kind::File(Some(file.content))
                 });
-                let action = if unchanged && !counts.contains_key(old.remote.as_str()) {
+                let action = if item.kind == Kind::Unread {
+                    Action::Checking
+                } else if unchanged && !counts.contains_key(old.remote.as_str()) {
                     Action::ReviewMissing(Side::Remote)
                 } else {
                     Action::Conflict

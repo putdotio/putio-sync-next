@@ -124,7 +124,11 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
 
     for (config, excluded) in [(filtered, true), (original, false)] {
         let mut profile = apply(&pair, config, excluded)?;
-        assert!(profile.plan(&pair.catalog, "films")?.is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !profile.plan(&pair.catalog, "films")?.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let control = profile.plan(&changed, "films")?;
         if excluded {
             assert!(control.is_empty());

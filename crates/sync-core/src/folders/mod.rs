@@ -2,6 +2,7 @@ mod catalog;
 mod config;
 mod local;
 mod plan;
+mod seen;
 
 pub use catalog::{Catalog, Entry, FileId};
 pub(crate) use config::{Accounts, accounts};
@@ -13,6 +14,7 @@ pub(crate) use local::{
 pub use local::{destination_was_missing, root_was_missing};
 pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder};
+pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

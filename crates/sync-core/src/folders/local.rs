@@ -5,7 +5,7 @@ use rustix::fs::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
@@ -234,7 +234,7 @@ pub(crate) struct Stamp {
 
 impl Stamp {
     /// Only an ordinary file with a single name can match.
-    pub(super) fn of(stat: &Stat) -> Option<Self> {
+    pub(crate) fn of(stat: &Stat) -> Option<Self> {
         let time = |seconds: i128, nanos: i128| i64::try_from(seconds * 1_000_000_000 + nanos).ok();
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
             return None;
@@ -244,6 +244,10 @@ impl Stamp {
             modified: time(stat.st_mtime.into(), stat.st_mtime_nsec.into())?,
             changed: time(stat.st_ctime.into(), stat.st_ctime_nsec.into())?,
         })
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.unsettled().is_zero()
     }
 
     /// How long until a further change must get another stamp. Some drives keep only
@@ -293,38 +297,55 @@ pub(crate) fn read_existing(
     }
     let read = || -> io::Result<Outcome> {
         let mut source = File::from(openat(&dir, name, SAFE | OFlags::RDONLY, Mode::empty())?);
-        let mut hash = Digests::default();
-        let mut buffer = vec![0; file.stamp.size.clamp(1, 1024 * 1024) as usize];
-        let mut size = 0;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(Outcome::Cancelled);
-            }
-            let wait = file.stamp.unsettled();
-            if !wait.is_zero() {
-                std::thread::sleep(wait.min(Duration::from_millis(50)));
-                continue;
-            }
-            let count = match source.read(&mut buffer) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            size += count as u64;
-            if count == 0 || size > file.stamp.size {
-                break;
-            }
-            hash.write_all(&buffer[..count])?;
-        }
-        if size != file.stamp.size || !same(fstat(&source)) || !named() {
+        if !same(fstat(&source)) {
             return Ok(Outcome::Changed);
         }
-        Ok(Outcome::Read(hash.finish(size)))
+        let outcome = read_through(&mut source, &file.stamp, || cancel.load(Ordering::Relaxed))?;
+        if matches!(outcome, Outcome::Read(_)) && !named() {
+            return Ok(Outcome::Changed);
+        }
+        Ok(outcome)
     };
     match read() {
         Ok(outcome) => outcome,
         Err(_) if folder().is_some() && named() => Outcome::Unreadable,
         Err(_) => Outcome::Changed,
     }
+}
+
+/// Read an open file from its first byte, as long as it keeps this stamp.
+pub(super) fn read_through(
+    source: &mut File,
+    stamp: &Stamp,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Outcome> {
+    source.rewind()?;
+    let mut hash = Digests::default();
+    let mut buffer = vec![0; stamp.size.clamp(1, 1024 * 1024) as usize];
+    let mut size = 0;
+    loop {
+        if cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        let wait = stamp.unsettled();
+        if !wait.is_zero() {
+            std::thread::sleep(wait.min(Duration::from_millis(50)));
+            continue;
+        }
+        let count = match source.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        size += count as u64;
+        if count == 0 || size > stamp.size {
+            break;
+        }
+        hash.write_all(&buffer[..count])?;
+    }
+    if size != stamp.size || Stamp::of(&fstat(&*source)?) != Some(*stamp) {
+        return Ok(Outcome::Changed);
+    }
+    Ok(Outcome::Read(hash.finish(size)))
 }
 
 #[derive(Default)]
