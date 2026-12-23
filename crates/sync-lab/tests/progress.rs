@@ -165,13 +165,18 @@ fn files_without_space_or_without_their_drive_still_wait() -> io::Result<()> {
         counts(found) == (0, 30, 0)
     })?;
     assert_eq!(case.arrived()?, 1);
+    let stays = || -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let found = shown(daemon.call(Command::Snapshot)?);
+            assert_eq!(counts(found), (0, 30, 0));
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    stays()?;
     fs::rename(&case.local, case.local.with_file_name("away"))?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
-        let found = shown(daemon.call(Command::Snapshot)?);
-        assert_eq!(counts(found), (0, 30, 0));
-        thread::sleep(Duration::from_millis(20));
-    }
+    stays()?;
     Ok(())
 }
 
