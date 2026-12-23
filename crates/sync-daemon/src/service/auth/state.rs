@@ -41,29 +41,38 @@ impl State {
         *self = Self::Linking(pending, Box::new(before));
     }
 
+    pub(super) fn linking(&self) -> bool {
+        matches!(self, Self::Linking(..))
+    }
+
+    /// Forget a link code that nobody used in time.
+    pub(super) fn expire(&mut self, now: Instant) {
+        if matches!(self, Self::Linking(pending, _) if now >= pending.expires) {
+            self.unlink();
+        }
+    }
+
     /// Whether the saved sign-in can still work without the user.
     pub(super) fn hopeful(&self) -> bool {
         matches!(self, Self::Trying(_) | Self::Waiting(_))
     }
 
-    /// How long until the next automatic try. `None` waits for the user.
+    /// How long until the next automatic try or the end of a link code. `None` waits for the user.
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
         match self {
             Self::Trying(_) => Some(Duration::ZERO),
             Self::Waiting(wait) => Some(wait.until.saturating_duration_since(now)),
-            Self::Linking(pending, before) => before
-                .wait(now)
-                .map(|wait| wait.max(pending.expires.saturating_duration_since(now))),
+            Self::Linking(pending, _) => Some(pending.expires.saturating_duration_since(now)),
             Self::Active(_) | Self::Refused(_) | Self::Out(_) => None,
         }
     }
 
     /// Start the next automatic try if its time has come.
     pub(super) fn begin(&mut self, now: Instant) -> bool {
+        self.expire(now);
         if self.wait(now) != Some(Duration::ZERO) {
             return false;
         }
-        self.unlink();
         if let Self::Waiting(wait) = self {
             *self = Self::Trying(wait.failures);
         }

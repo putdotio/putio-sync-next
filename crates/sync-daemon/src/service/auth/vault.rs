@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mark;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -30,7 +31,7 @@ impl From<keyring::Error> for Failure {
 }
 
 pub(super) trait Vault {
-    /// The system can ask the user for a password.
+    /// The user asks for it. The system can open a password dialog.
     fn load(&self) -> Result<(Session, AccessToken), Failure>;
     /// Fails instead of asking the user for a password.
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure>;
@@ -102,6 +103,7 @@ impl Vault for OsVault {
 }
 
 /// The entry of one profile. It opens at first use, so that a missing service cannot stop the daemon.
+/// A sign-out holds across a restart, even when the credential could not be removed.
 pub(super) struct ProfileVault {
     profile: PathBuf,
     entry: OnceCell<OsVault>,
@@ -126,19 +128,26 @@ impl ProfileVault {
 
 impl Vault for ProfileVault {
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
+        mark::clear(&self.profile)?;
         self.entry()?.load()
     }
 
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
+        if mark::is_set(&self.profile)? {
+            return Err(Failure::Missing);
+        }
         self.entry()?.load_quietly()
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
-        self.entry()?.save(session, token)
+        self.entry()?.save(session, token)?;
+        mark::clear(&self.profile)
     }
 
     fn remove(&self) -> Result<(), Failure> {
-        self.entry()?.remove()
+        let marked = mark::set(&self.profile);
+        self.entry()?.remove()?;
+        marked
     }
 }
 

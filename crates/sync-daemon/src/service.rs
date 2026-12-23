@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 #[cfg(feature = "fixture")]
 use sync_client::request;
@@ -102,7 +102,7 @@ fn serve(
     let mut fetches = downloads::Downloads::new(schedule);
     let mut told = String::new();
     loop {
-        if inbox.is_idle() && owner.begin_sign_in(&profile) {
+        if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
             if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
                 let text = error.to_string();
                 if text != told {
@@ -147,7 +147,7 @@ fn serve(
             } else {
                 None
             };
-            let sign_in = owner.next_sign_in(&profile);
+            let sign_in = owner.next_sign_in(&profile, Instant::now());
             delay.into_iter().chain(fetch).chain(sign_in).min()
         } else {
             None

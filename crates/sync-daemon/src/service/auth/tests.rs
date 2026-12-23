@@ -293,6 +293,8 @@ pub(super) fn receipt_server(
 #[derive(Clone, Default)]
 struct Memory {
     locked: Rc<Cell<bool>>,
+    /// Only a password dialog opens it.
+    asks: Rc<Cell<bool>>,
     /// Reads that can open a password dialog.
     dialogs: Rc<Cell<usize>>,
     saved: Rc<RefCell<Option<String>>>,
@@ -311,10 +313,14 @@ impl Memory {
 impl Vault for Memory {
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
         self.dialogs.set(self.dialogs.get() + 1);
+        self.asks.set(false);
         self.load_quietly()
     }
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
         self.check()?;
+        if self.asks.get() {
+            return Err(Failure::Unavailable);
+        }
         vault::decode(self.saved.borrow().clone().ok_or(Failure::Missing)?)
     }
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {

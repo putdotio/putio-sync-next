@@ -200,12 +200,19 @@ impl<T: Transport> Client<T> {
         if (200..300).contains(&status) {
             return Ok(response);
         }
+        let body = serde_json::from_slice::<Value>(&response.body);
         let kind = match status {
-            401 | 403 => ErrorKind::Auth,
+            401 => ErrorKind::Auth,
+            // A server between here and put.io can send its own 403.
+            403 if body
+                .as_ref()
+                .is_ok_and(|json| json["error_type"].is_string()) =>
+            {
+                ErrorKind::Auth
+            }
             429 => ErrorKind::RateLimited,
             _ => ErrorKind::Api,
         };
-        let body = serde_json::from_slice::<Value>(&response.body);
         let code = match body
             .as_ref()
             .ok()

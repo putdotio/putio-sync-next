@@ -49,6 +49,8 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
   These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
   After a sign-out or a refused credential, run `login`. While Sync is stopped, it signs in after `start`.
+  `start` also ends the stop without a sign-in. Then follow the reason in `status`.
+  A sign-out holds after a restart, even when the store was closed. `login` or `restore` ends it.
   If a link expires or polling fails, start a fresh `login` after any rate limit.
   A lost response can consume the code.
 - For headless use, pipe a single API token from a secret manager to `sync-daemon PROFILE --token-stdin`.
