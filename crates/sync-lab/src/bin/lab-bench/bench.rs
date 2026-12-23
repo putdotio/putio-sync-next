@@ -194,14 +194,14 @@ impl Steps<'_> {
     }
 }
 
-/// Slow replies keep the startup scan open until the first status call. A call during the scan
-/// costs less than one after it.
+/// Slow replies keep the startup scan open until the first status call after the sign-in. A call
+/// during the scan costs less than one after it.
 fn launch(lab: &Lab) -> io::Result<Daemon> {
     lab.cloud.set_link(Link {
         delay: QUIET / 4,
         pace: Duration::ZERO,
     });
-    let daemon = lab.headless(&lab.cloud.token());
+    let daemon = lab.headless_every(&lab.cloud.token(), QUIET * 3 / 8);
     lab.cloud.set_link(Link::default());
     daemon
 }

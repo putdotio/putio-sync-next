@@ -28,8 +28,9 @@ use tempfile::TempDir;
 /// macOS opens a pipe before it marks it private, so a daemon that starts at that moment can keep
 /// the token input of another one open.
 static LAUNCH: Mutex<()> = Mutex::new(());
-/// What `status` says during the first automatic sign-in.
+/// What `status` says during an automatic sign-in.
 const SIGNING_IN: &str = "Signing in.";
+const POLL: Duration = Duration::from_millis(10);
 const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Name the step that hit an operating system error. Keep the service's own messages.
@@ -97,14 +98,19 @@ impl Lab {
         )
     }
 
-    /// Start with the saved credential store and wait for local IPC.
+    /// Start with the saved credential store and wait for the end of the first sign-in.
     pub fn daemon(&self) -> io::Result<Daemon> {
-        self.launch(&[])?.ready()
+        self.launch(&[])?.ready(POLL)
     }
 
-    /// Start with one API token on standard input.
+    /// Start with one API token on standard input and wait for the end of the first sign-in.
     pub fn headless(&self, token: &str) -> io::Result<Daemon> {
-        self.launch(&["--token-stdin"])?.authorize(token)
+        self.headless_every(token, POLL)
+    }
+
+    /// Like [`Self::headless`], with this time between the status calls during the sign-in.
+    pub fn headless_every(&self, token: &str, poll: Duration) -> io::Result<Daemon> {
+        self.launch(&["--token-stdin"])?.enter(token)?.ready(poll)
     }
 }
 
@@ -167,11 +173,6 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Pass one API token on standard input and wait for local IPC.
-    fn authorize(self, token: &str) -> io::Result<Self> {
-        self.enter(token)?.ready()
-    }
-
     fn enter(mut self, token: &str) -> io::Result<Self> {
         if let Some(mut input) = self.child.stdin.take() {
             input.write_all(token.as_bytes())?;
@@ -179,19 +180,14 @@ impl Daemon {
         Ok(self)
     }
 
-    fn ready(self) -> io::Result<Self> {
+    fn ready(self, poll: Duration) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
-        self.ready_unless(|| Instant::now() >= deadline)
+        self.ready_unless(poll, || Instant::now() >= deadline)
     }
 
-    fn ready_unless(mut self, late: impl Fn() -> bool) -> io::Result<Self> {
+    fn ready_unless(mut self, poll: Duration, late: impl Fn() -> bool) -> io::Result<Self> {
         let start = Instant::now();
-        loop {
-            let error = match self.call(Command::Snapshot) {
-                Ok(snapshot) if snapshot.warning.as_deref() != Some(SIGNING_IN) => break,
-                Ok(_) => io::Error::new(io::ErrorKind::NotFound, SIGNING_IN),
-                Err(error) => error,
-            };
+        while let Err(error) = self.call(Command::Snapshot) {
             let starting = matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -206,7 +202,13 @@ impl Daemon {
                 let text = format!("Daemon not ready after {:?}: {error}", start.elapsed());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(POLL);
+        }
+        while self.call(Command::Snapshot)?.warning.as_deref() == Some(SIGNING_IN) {
+            if late() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, SIGNING_IN));
+            }
+            thread::sleep(poll);
         }
         Ok(self)
     }
