@@ -1,7 +1,6 @@
 //! Speed limits that running downloads share.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -10,26 +9,36 @@ const NAP: Duration = Duration::from_millis(250);
 /// Bytes that may pass at once, as time at full speed. It hides coarse timers.
 const BURST: Duration = Duration::from_millis(100);
 
-/// One limit in bytes per second. Clones share it.
+/// One limit. Clones share it.
 #[derive(Clone)]
-pub(super) struct Pace(Arc<Shared>);
+pub(super) struct Pace(Arc<Mutex<State>>);
 
-struct Shared {
-    rate: AtomicU64,
-    /// Bytes sent ahead of the limit, at this time.
-    ahead: Mutex<(f64, Instant)>,
+struct State {
+    /// Bytes per second.
+    rate: f64,
+    /// How long the bytes sent so far take at this limit, beyond `since`.
+    ahead: Duration,
+    since: Instant,
+}
+
+fn rate(kib: u32) -> f64 {
+    f64::from(kib.max(1)) * 1024.0
 }
 
 impl Pace {
     pub(super) fn new(kib: u32) -> Self {
-        Self(Arc::new(Shared {
-            rate: AtomicU64::new(u64::from(kib) * 1024),
-            ahead: Mutex::new((0.0, Instant::now())),
-        }))
+        Self(Arc::new(Mutex::new(State {
+            rate: rate(kib),
+            ahead: Duration::ZERO,
+            since: Instant::now(),
+        })))
     }
 
+    /// Bytes sent under a higher limit do not count again, so a lower one never stalls.
     pub(super) fn set(&self, kib: u32) {
-        self.0.rate.store(u64::from(kib) * 1024, Ordering::Relaxed);
+        let mut state = self.lock();
+        let old = std::mem::replace(&mut state.rate, rate(kib));
+        state.ahead = state.ahead.mul_f64((old / state.rate).min(1.0));
     }
 
     /// Wait until these bytes fit the limit.
@@ -39,16 +48,22 @@ impl Pace {
         }
     }
 
-    fn take(&self, bytes: usize) -> Option<Duration> {
-        let rate = self.0.rate.load(Ordering::Relaxed).max(1) as f64;
-        let mut ahead = self.0.ahead.lock().unwrap_or_else(PoisonError::into_inner);
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let (bytes_ahead, since) = *ahead;
-        let left = (bytes_ahead - rate * (now - since).as_secs_f64()).max(0.0);
-        let over = left / rate - BURST.as_secs_f64();
-        let taken = if over > 0.0 { 0.0 } else { bytes as f64 };
-        *ahead = (left + taken, now);
-        (over > 0.0).then(|| Duration::from_secs_f64(over))
+        state.ahead = state.ahead.saturating_sub(now - state.since);
+        state.since = now;
+        state
+    }
+
+    fn take(&self, bytes: usize) -> Option<Duration> {
+        let mut state = self.lock();
+        if state.ahead > BURST {
+            return Some(state.ahead - BURST);
+        }
+        let takes = Duration::from_secs_f64(bytes as f64 / state.rate);
+        state.ahead += takes;
+        None
     }
 }
 
@@ -108,6 +123,17 @@ mod tests {
             let pace = Pace::new(1024);
             sleep(Duration::from_secs(60)).await;
             let took = send(&pace, 1280).await.as_secs_f64();
+            assert!((9.5..10.5).contains(&took), "{took}");
+        });
+    }
+
+    #[test]
+    fn a_much_lower_limit_continues_at_once() {
+        paused(async {
+            let pace = Pace::new(1_048_576);
+            send(&pace, 100_000).await;
+            pace.set(100);
+            let took = send(&pace, 125).await.as_secs_f64();
             assert!((9.5..10.5).contains(&took), "{took}");
         });
     }
