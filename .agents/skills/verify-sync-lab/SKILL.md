@@ -24,7 +24,7 @@ From the checkout root, with your change in place. Run `cargo fetch --locked` fi
 | --- | --- | --- |
 | Any covered file | `cargo test --frozen -p sync-lab` | every test passes |
 | Any covered file | `cargo xtask lab check` | exit 0, every planted bug caught |
-| Planner or folder plan | `cargo test --frozen -p sync-core --test planner --test folders` | every test passes |
+| Planner, folder plan or reading existing files | `cargo test --frozen -p sync-core --test planner --test folders` | every test passes |
 | Scan, planner, folder checks, preview or apply | `cargo xtask lab hunt --runs 1000` | exit 0, every coverage line met |
 | Scan, planner, requests, storage, startup, idle work | `cargo xtask lab bench` | exit 0, `Within budget.` |
 | Hot loops, buffers, concurrency | `cargo xtask lab time origin/main` | exit 0 |
@@ -52,6 +52,7 @@ Use `std::hint::black_box` on a planted allocation, or the compiler removes it.
 
 - [Catalog scan](../../../crates/sync-daemon/src/service/auth/catalog.rs), [listing](../../../crates/putio-sdk/src/files.rs) and [rate limits](../../../crates/sync-daemon/src/service/auth/transport.rs).
 - [Planner](../../../crates/sync-core/src/planner.rs) and [folder plan](../../../crates/sync-core/src/folders/plan.rs).
+- [Background reading](../../../crates/sync-core/src/profile/reads.rs) of existing files, and what a restart keeps.
 - [Folder identity and marker](../../../crates/sync-core/src/folders/local.rs).
 - Preview [contents](../../../crates/sync-core/src/folders/mod.rs), and apply in [Profile](../../../crates/sync-core/src/profile.rs) and [pages](../../../crates/sync-daemon/src/service/folders.rs).
 - Status, Stop, queued commands and restart in the [service](../../../crates/sync-daemon/src/service.rs), and [sign-in](../../../crates/sync-daemon/src/service/auth/mod.rs).

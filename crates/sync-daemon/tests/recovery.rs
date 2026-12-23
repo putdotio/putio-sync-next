@@ -194,6 +194,20 @@ impl Case {
             .items)
     }
 
+    /// The plan after every existing file that may match has been read.
+    fn settled_plan(&self) -> io::Result<Vec<sync_client::PlanItem>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let plan = self.plan()?;
+            let checking = |item: &sync_client::PlanItem| item.action == Action::Checking;
+            if !plan.iter().any(checking) {
+                return Ok(plan);
+            }
+            assert!(Instant::now() < deadline, "{plan:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn hold(&self, phase: &str) -> io::Result<()> {
         let next = self.root.join("next");
         fs::write(&next, phase)?;

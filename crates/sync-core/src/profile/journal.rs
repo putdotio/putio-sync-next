@@ -1,6 +1,8 @@
 use super::operation::{Operation, Outcome};
+use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::planner::{Baseline, Receipt, Version};
+use crate::folders::Stamp;
+use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -342,26 +344,33 @@ impl Journal {
                      CREATE INDEX recent ON operations(account,updated DESC);
                      CREATE TABLE directories (scope BLOB PRIMARY KEY, revision INTEGER NOT NULL, names BLOB NOT NULL, files BLOB NOT NULL) STRICT;
                      CREATE TABLE deadlines (scope TEXT PRIMARY KEY, seconds INTEGER NOT NULL, nanos INTEGER NOT NULL) STRICT;
-                     PRAGMA user_version=2;"
+                     "
                 ).map_err(sql)?;
                 tx.execute(
                     "INSERT INTO runtime VALUES (?1,?2,0,0)",
                     params![crate::folders::nonce()?, location],
                 )
                 .map_err(sql)?;
-                observe(Boundary::Migrating)?;
             }
             1 => {
                 tx.execute_batch(
                     "DROP INDEX committing;
-                     CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;
-                     PRAGMA user_version=2;",
+                     CREATE INDEX committing ON operations(scope) WHERE ambiguous=1;",
                 )
                 .map_err(sql)?;
-                observe(Boundary::Migrating)?;
             }
-            2 => (),
+            2 | 3 => (),
             _ => return Err(invalid()),
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE digests (scope BLOB NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,
+                    modified INTEGER NOT NULL, changed INTEGER NOT NULL, crc32 INTEGER NOT NULL,
+                    sha256 BLOB NOT NULL, PRIMARY KEY (scope,inode)) STRICT, WITHOUT ROWID;
+                 PRAGMA user_version=3;",
+            )
+            .map_err(sql)?;
+            observe(Boundary::Migrating)?;
         }
         let id: String = tx
             .query_row(
@@ -405,6 +414,10 @@ impl Journal {
 
     pub(super) fn deadlines(&self) -> Deadlines {
         Deadlines(self.db.clone())
+    }
+
+    pub(super) fn digests(&self) -> Digests {
+        Digests(self.db.clone())
     }
 
     pub(super) fn runtime(&self) -> io::Result<(u64, bool)> {
@@ -948,5 +961,96 @@ impl Deadlines {
                 .ok_or_else(invalid)
         })
         .transpose()
+    }
+}
+
+/// Digests of files that Sync did not download, kept so that each one is read once.
+pub(super) struct Digests(Arc<Database>);
+
+impl Digests {
+    pub(super) fn save(&self, digests: &[Digest]) -> io::Result<()> {
+        let mut db = self.0.lock()?;
+        let tx = db.transaction().map_err(sql)?;
+        let mut insert = tx
+            .prepare("INSERT OR REPLACE INTO digests VALUES (?1,?2,?3,?4,?5,?6,?7)")
+            .map_err(sql)?;
+        for digest in digests {
+            insert
+                .execute(params![
+                    digest.scope,
+                    digest.inode.cast_signed(),
+                    digest.stamp.size,
+                    digest.stamp.modified,
+                    digest.stamp.changed,
+                    digest.content.version.crc32,
+                    digest.content.sha256,
+                ])
+                .map_err(sql)?;
+        }
+        drop(insert);
+        tx.commit().map_err(sql)
+    }
+
+    pub(super) fn load(
+        &self,
+        scope: &[u8],
+    ) -> io::Result<BTreeMap<u64, (Stamp, Option<Verified>)>> {
+        let db = self.0.lock()?;
+        let mut select = db
+            .prepare("SELECT inode,size,modified,changed,crc32,sha256 FROM digests WHERE scope=?1")
+            .map_err(sql)?;
+        let rows = select
+            .query_map([scope], |row| {
+                let size = row.get(1)?;
+                let stamp = Stamp {
+                    size,
+                    modified: row.get(2)?,
+                    changed: row.get(3)?,
+                };
+                let crc32 = row.get(4)?;
+                let content = Verified {
+                    version: Version { size, crc32 },
+                    sha256: row.get(5)?,
+                };
+                Ok((
+                    row.get::<_, i64>(0)?.cast_unsigned(),
+                    (stamp, Some(content)),
+                ))
+            })
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    pub(super) fn forget(&self, scope: &[u8], inodes: &[u64]) -> io::Result<()> {
+        if inodes.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.0.lock()?;
+        let tx = db.transaction().map_err(sql)?;
+        for inode in inodes {
+            tx.execute(
+                "DELETE FROM digests WHERE scope=?1 AND inode=?2",
+                params![scope, inode.cast_signed()],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    /// Drop the digests of folders that are no longer paired.
+    pub(super) fn keep(&self, scopes: &BTreeSet<Vec<u8>>) -> io::Result<()> {
+        let db = self.0.lock()?;
+        let mut select = db
+            .prepare("SELECT DISTINCT scope FROM digests")
+            .map_err(sql)?;
+        let saved = select
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(sql)?;
+        for scope in saved.iter().filter(|scope| !scopes.contains(*scope)) {
+            db.execute("DELETE FROM digests WHERE scope=?1", [scope])
+                .map_err(sql)?;
+        }
+        Ok(())
     }
 }

@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 mod journal;
 mod operation;
+mod reads;
 pub use journal::{Boundary, Deadlines};
 pub use operation::{Goal, Operation, Outcome, RemoteDecision, Rescan, Retry, Source, upload};
+pub(crate) use reads::Unread;
 
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
@@ -84,6 +86,7 @@ fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
 }
 
 pub struct Profile {
+    reads: reads::Reads,
     root: PathBuf,
     journal: journal::Journal,
     active: String,
@@ -173,7 +176,9 @@ impl Profile {
             Err(error) => return Err(error),
         };
         let journal = journal::Journal::open(root, lock, observe)?;
+        let held = journal.runtime()?.1;
         let mut profile = Self {
+            reads: reads::Reads::new(root.to_owned(), journal.digests(), held),
             root: root.to_owned(),
             journal,
             active,
@@ -207,6 +212,8 @@ impl Profile {
             };
             profile.commit(initial, Bindings::default())?;
         }
+        let scopes = profile.bindings.scopes()?;
+        profile.journal.digests().keep(&scopes)?;
         Ok(profile)
     }
 
@@ -219,7 +226,9 @@ impl Profile {
     }
 
     pub fn stop(&self, stopped: bool) -> io::Result<()> {
-        self.journal.stop(stopped)
+        self.journal.stop(stopped)?;
+        self.reads.hold(stopped);
+        Ok(())
     }
 
     fn config(&self) -> io::Result<String> {
@@ -291,6 +300,9 @@ impl Profile {
             .ok_or_else(|| io::Error::other("Revision exhausted."))?;
         bindings.check(&parse(&text)?.2)?;
         self.persist(revision, &text, &bindings, None)?;
+        if self.bindings != bindings {
+            self.reads.clear();
+        }
         self.bindings = bindings;
         self.active = text;
         self.revision = revision;
@@ -301,6 +313,11 @@ impl Profile {
     pub fn discard_previews(&mut self) {
         self.proposals.clear();
         self.planned = None;
+    }
+
+    /// Forget which files still need reading. The next plan finds them again.
+    pub fn discard_reads(&self) {
+        self.reads.clear();
     }
 
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
@@ -390,7 +407,26 @@ impl Profile {
     }
 
     pub fn plan(&self, catalog: &Catalog, name: &str) -> io::Result<Vec<folders::PlanItem>> {
-        Ok(self.poll(catalog, name)?.items)
+        let poll = self.poll(catalog, name)?;
+        self.journal
+            .digests()
+            .forget(&poll.scope, &poll.forgotten)?;
+        let account = catalog.account();
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        if let (Some(root), Some(pair), Some(files)) = (
+            self.bindings.root(account, name),
+            settings.pairs.get(name),
+            poll.unread,
+        ) {
+            let folder = reads::Folder {
+                scope: poll.scope,
+                local: pair.local.clone(),
+                root: root.clone(),
+                files,
+            };
+            self.reads.want(account, name, folder)?;
+        }
+        Ok(poll.items)
     }
 
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
@@ -423,12 +459,18 @@ impl Profile {
             },
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| {
+                let pending = self
+                    .journal
+                    .pending_in(&journal::scope(root, identity)?)
+                    .next()
+                    .is_some();
                 Ok(folders::PairHistory {
-                    pending: self
-                        .journal
-                        .pending_in(&journal::scope(root, identity)?)
-                        .next()
-                        .is_some(),
+                    pending,
+                    known: if pending {
+                        Default::default()
+                    } else {
+                        self.reads.known(identity)?
+                    },
                     removed: self.journal.removals(root, identity)?,
                 })
             },

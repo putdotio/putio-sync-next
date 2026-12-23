@@ -1,4 +1,7 @@
-use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, openat, statat};
+use crate::planner::{Verified, Version};
+use rustix::fs::{
+    Access, AtFlags, Dir, FileType, Mode, OFlags, Stat, accessat, fstat, openat, statat,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -6,6 +9,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -214,42 +219,129 @@ fn retry_cannot_accumulate_or_adopt_directories_after_mode_failure() -> io::Resu
     Ok(())
 }
 
-pub(super) fn candidate(
-    dir: &File,
-    name: &str,
-    size: u64,
-    budget: &mut u64,
-) -> Option<crate::planner::Receipt> {
-    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    if stat.st_nlink != 1
-        || u64::try_from(stat.st_size).ok()? != size
-        || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-    {
-        return None;
-    }
-    *budget = budget.checked_sub(size)?;
-    read_receipt(dir, name, 0, &mut [], Some(size))
-        .ok()
-        .flatten()
-}
-
 pub(crate) fn receipt(dir: &File, name: &str) -> io::Result<Option<crate::planner::Receipt>> {
     capture(dir, name, 0, &mut [])
 }
 
-pub(crate) fn capture(
-    dir: &File,
-    name: &str,
-    offset: u64,
-    bytes: &mut [u8],
-) -> io::Result<Option<crate::planner::Receipt>> {
-    read_receipt(dir, name, offset, bytes, None)
+/// A file with an unchanged stamp has unchanged bytes. Times are in nanoseconds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Stamp {
+    pub size: u64,
+    pub modified: i64,
+    pub changed: i64,
+}
+
+impl Stamp {
+    /// Only an ordinary file with a single name can match.
+    pub(super) fn of(stat: &Stat) -> Option<Self> {
+        let time = |seconds: i128, nanos: i128| i64::try_from(seconds * 1_000_000_000 + nanos).ok();
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return None;
+        }
+        Some(Self {
+            size: u64::try_from(stat.st_size).ok()?,
+            modified: time(stat.st_mtime.into(), stat.st_mtime_nsec.into())?,
+            changed: time(stat.st_ctime.into(), stat.st_ctime_nsec.into())?,
+        })
+    }
+
+    /// How long until a further change must get another stamp. Some drives keep only
+    /// every second second.
+    fn unsettled(&self) -> Duration {
+        let whole = |time: i64| time % 1_000_000_000 == 0;
+        let step = if whole(self.modified) && whole(self.changed) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(50)
+        };
+        let latest = u64::try_from(self.changed.max(self.modified)).unwrap_or_default();
+        let age = SystemTime::now().duration_since(UNIX_EPOCH + Duration::from_nanos(latest));
+        age.map_or(Duration::ZERO, |age| step.saturating_sub(age))
+    }
+}
+
+pub(crate) enum Outcome {
+    Read(Verified),
+    Cancelled,
+    /// Moved, edited or out of reach. The next plan decides again.
+    Changed,
+    Unreadable,
+}
+
+/// Read one existing file, as long as it is still the file that the plan saw.
+pub(crate) fn read_existing(
+    local: &Path,
+    profile: &Path,
+    root: &Root,
+    file: &crate::profile::Unread,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let folder = || {
+        let (_, dir) = Root::inspect(local, profile, Some(root)).ok()?;
+        descendant(&dir, file.path.parent()?).ok()
+    };
+    let (Some(dir), Some(name)) = (folder(), file.path.file_name()) else {
+        return Outcome::Changed;
+    };
+    let same = |stat: rustix::io::Result<Stat>| {
+        stat.is_ok_and(|stat| stat.st_ino == file.inode && Stamp::of(&stat) == Some(file.stamp))
+    };
+    let named = || same(statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW));
+    if !named() {
+        return Outcome::Changed;
+    }
+    let read = || -> io::Result<Outcome> {
+        let mut source = File::from(openat(&dir, name, SAFE | OFlags::RDONLY, Mode::empty())?);
+        let mut hash = Digests::default();
+        let mut buffer = vec![0; file.stamp.size.clamp(1, 1024 * 1024) as usize];
+        let mut size = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Outcome::Cancelled);
+            }
+            let wait = file.stamp.unsettled();
+            if !wait.is_zero() {
+                std::thread::sleep(wait.min(Duration::from_millis(50)));
+                continue;
+            }
+            let count = match source.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            size += count as u64;
+            if count == 0 || size > file.stamp.size {
+                break;
+            }
+            hash.write_all(&buffer[..count])?;
+        }
+        if size != file.stamp.size || !same(fstat(&source)) || !named() {
+            return Ok(Outcome::Changed);
+        }
+        Ok(Outcome::Read(hash.finish(size)))
+    };
+    match read() {
+        Ok(outcome) => outcome,
+        Err(_) if folder().is_some() && named() => Outcome::Unreadable,
+        Err(_) => Outcome::Changed,
+    }
 }
 
 #[derive(Default)]
 struct Digests {
     sha256: Sha256,
     crc32: crc32fast::Hasher,
+}
+
+impl Digests {
+    fn finish(self, size: u64) -> Verified {
+        Verified {
+            version: Version {
+                size,
+                crc32: self.crc32.finalize(),
+            },
+            sha256: self.sha256.finalize().into(),
+        }
+    }
 }
 
 impl Write for Digests {
@@ -264,14 +356,13 @@ impl Write for Digests {
     }
 }
 
-fn read_receipt(
+pub(crate) fn capture(
     dir: &File,
     name: &str,
     offset: u64,
     bytes: &mut [u8],
-    limit: Option<u64>,
 ) -> io::Result<Option<crate::planner::Receipt>> {
-    use crate::planner::{Receipt, Verified, Version};
+    use crate::planner::Receipt;
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -294,12 +385,7 @@ fn read_receipt(
     }
     file.read_exact(bytes)?;
     hash.write_all(bytes)?;
-    let size = offset
-        + bytes.len() as u64
-        + io::copy(
-            &mut Read::by_ref(&mut file).take(limit.unwrap_or(u64::MAX)),
-            &mut hash,
-        )?;
+    let size = offset + bytes.len() as u64 + io::copy(&mut file, &mut hash)?;
     let after = file.metadata()?;
     let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if size != before.len()
@@ -313,18 +399,12 @@ fn read_receipt(
     }
     Ok(Some(Receipt {
         identity: after.ino(),
-        content: Verified {
-            version: Version {
-                size,
-                crc32: hash.crc32.finalize(),
-            },
-            sha256: hash.sha256.finalize().into(),
-        },
+        content: hash.finish(size),
     }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Root {
+pub(crate) struct Root {
     id: Identity,
     parents: Vec<Identity>,
     pub marker: Option<String>,
@@ -472,7 +552,7 @@ fn create_marker(dir: &File) -> io::Result<String> {
 }
 
 impl Root {
-    pub(super) fn key(&self) -> io::Result<Vec<u8>> {
+    pub(crate) fn key(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.id)?)
     }
 
@@ -579,7 +659,7 @@ pub(super) fn walk(
     prefix: &Path,
     filters: &super::Filters,
     staging: Option<&Staging>,
-    visit: &mut impl FnMut(&Path, FileType, u64) -> io::Result<()>,
+    visit: &mut impl FnMut(&Path, FileType, &Stat) -> io::Result<()>,
 ) -> io::Result<()> {
     if prefix.components().count() >= 64 {
         return Err(io::Error::other("Folder preview exceeds 64 levels."));
@@ -615,7 +695,7 @@ pub(super) fn walk(
                 "Restore the private staging directory before scanning.",
             ));
         }
-        visit(&path, kind, stat.st_ino)?;
+        visit(&path, kind, &stat)?;
         if kind == FileType::Directory && !filters.excluded_directory(&path) {
             let sub = child(dir, name)?;
             let opened = sub.metadata()?;

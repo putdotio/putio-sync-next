@@ -715,17 +715,17 @@ fn verified_first_match_survives_rescan_without_claiming_the_local_file() -> io:
     fs::write(&target, b"old")?;
     let inode = target.metadata()?.ino();
     let cursor = case.call(Command::Snapshot)?.cursor;
-    assert!(case.plan()?.is_empty());
+    assert!(case.settled_plan()?.is_empty());
     let result = case.call(rescan(2))?;
     assert_eq!(result.cursor, cursor);
     assert!(result.operation.is_none());
     drop(owner);
     let _owner = case.start()?;
-    assert!(case.plan()?.is_empty());
+    assert!(case.settled_plan()?.is_empty());
     assert_eq!(target.metadata()?.ino(), inode);
     assert_eq!(fs::read(&target)?, b"old");
     case.files(&[(2, MOVIE, b"new")])?;
-    assert!(!case.plan()?.is_empty());
+    assert!(!case.settled_plan()?.is_empty());
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     assert_eq!(fs::read(target)?, b"old");
     Ok(())

@@ -106,6 +106,8 @@ impl Verified {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Kind<Content> {
     File(Option<Content>),
+    /// A local file that may match, with bytes nobody has read yet.
+    Unread,
     Directory,
     /// Excluded items, links, metadata and other occupied names.
     Reserved,
@@ -145,6 +147,8 @@ pub enum Action {
     Upload,
     Download,
     Matched,
+    /// Wait until the local file has been read.
+    Checking,
     RenameLocal,
     Conflict,
     ReviewMissing(Side),
@@ -421,6 +425,7 @@ fn compare(
 ) -> Action {
     match (local, remote) {
         (Kind::Directory, Kind::Directory) if baseline.is_none() => Action::Matched,
+        (Kind::Unread, Kind::File(Some(_))) => Action::Checking,
         (Kind::File(Some(a)), Kind::File(Some(b))) => {
             if a.version == b {
                 Action::Matched

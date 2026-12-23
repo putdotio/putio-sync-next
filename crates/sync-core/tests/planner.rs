@@ -74,6 +74,7 @@ fn remote(id: u64, name: &str, kind: Kind<Verified>) -> Remote {
         kind: match kind {
             Kind::File(content) => Kind::File(content.map(|content| content.version)),
             Kind::Directory => Kind::Directory,
+            Kind::Unread => Kind::Unread,
             Kind::Reserved => Kind::Reserved,
         },
     }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::{Command, Snapshot};
+use sync_client::{Action, Command, Snapshot};
 use tempfile::TempDir;
 
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -196,6 +196,22 @@ impl Daemon {
             return Err(io::Error::other("Plan pages do not add up to the total."));
         }
         Ok(items)
+    }
+
+    /// The plan after every existing file that may match has been read.
+    pub fn settled_plan(&self, name: &str) -> io::Result<Vec<sync_client::PlanItem>> {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let items = self.plan(name)?;
+            let checking = |item: &sync_client::PlanItem| item.action == Action::Checking;
+            if !items.iter().any(checking) {
+                return Ok(items);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("Existing files are still being read."));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The process ID.

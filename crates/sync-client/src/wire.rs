@@ -3,7 +3,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
@@ -100,8 +100,8 @@ mod tests {
     fn framing_rejects_truncation_version_drift_and_excess_bytes() -> io::Result<()> {
         let mut encoded = Vec::new();
         send(&mut encoded, Command::Snapshot)?;
-        assert_eq!(encoded, b"[7,\"Snapshot\"]\n");
-        for input in [b"[6,\"Snapshot\"]\n".as_slice(), b"[7,\"Snapshot\"]"] {
+        assert_eq!(encoded, b"[8,\"Snapshot\"]\n");
+        for input in [b"[7,\"Snapshot\"]\n".as_slice(), b"[8,\"Snapshot\"]"] {
             let (reader, mut writer) = io::pipe()?;
             writer.write_all(input)?;
             drop(writer);

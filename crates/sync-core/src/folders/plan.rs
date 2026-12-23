@@ -1,14 +1,15 @@
 //! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
-//! Listing metadata alone cannot prove matching content or prior ownership.
+//! A file that may match an unread local file waits for the reader.
 //! Each local scan stops above 32,768 entries or 32 MiB of relative paths.
 //! The local walk rejects depth 64. New names use a 1024-byte path budget including the
 //! separator and terminator, and a 255-byte maximum per component.
 
-use super::{Bindings, Catalog, Filters, Mode, Root, Settings, local};
+use super::{Bindings, Catalog, Filters, Mode, Root, Settings, Stamp, local};
 use crate::filenames::Directory;
 use crate::planner::{
-    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Version,
+    Action, Baseline, Generation, Kind, Local, Observation, Plan, Remote, Verified, Version,
 };
+use crate::profile::Unread;
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +39,12 @@ pub(crate) struct Poll {
     pub subfolder: Option<Subfolder>,
     pub observed: BTreeSet<u64>,
     pub missing_parents: BTreeSet<PathBuf>,
+    /// Identity of the paired folder, which its saved digests belong to.
+    pub scope: Vec<u8>,
+    /// `None` while a transfer is pending, because nothing was compared.
+    pub unread: Option<VecDeque<Unread>>,
+    /// Saved digests of files that are gone.
+    pub forgotten: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -64,6 +71,7 @@ pub(crate) struct Request<'a> {
 pub(crate) struct PairHistory {
     pub pending: bool,
     pub removed: BTreeMap<u64, Version>,
+    pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
 }
 
 fn incomplete() -> io::Error {
@@ -82,6 +90,7 @@ fn scan(
     dir: &File,
     filters: &Filters,
     staging: Option<&local::Staging>,
+    mut stamps: Option<&mut BTreeMap<u64, Stamp>>,
 ) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut budget = local::Budget::default();
     let mut entries = BTreeMap::new();
@@ -90,7 +99,13 @@ fn scan(
         Path::new(""),
         filters,
         staging,
-        &mut |path, kind, identity| {
+        &mut |path, kind, stat| {
+            let identity = stat.st_ino;
+            if let Some(stamps) = &mut stamps
+                && let Some(stamp) = Stamp::of(stat)
+            {
+                stamps.insert(identity, stamp);
+            }
             budget.charge(path)?;
             let kind = if excluded(filters, path, kind == FileType::Directory) {
                 Kind::Reserved
@@ -182,6 +197,7 @@ impl Settings {
         let filters = Filters::new(&self.exclude, &pair.exclude)?;
         let (root, dir) = inspect()?;
         let identity = root.key()?;
+        let scope = identity.clone();
         let root = Directory {
             account: catalog.account,
             pair: name.into(),
@@ -189,16 +205,14 @@ impl Settings {
             parent: pair.remote,
         };
         let history = history(&root, &identity)?;
-        let mut match_budget = if history.pending {
-            None
-        } else {
-            Some(8 * 1024 * 1024_u64)
-        };
+        let mut stamps = BTreeMap::new();
+        let mut unread = VecDeque::new();
         let removed = match pair.mode {
             Mode::Download => history.removed,
             Mode::TwoWay => BTreeMap::new(),
         };
-        let local = scan(&dir, &filters, staging)?;
+        let matching = !history.pending;
+        let local = scan(&dir, &filters, staging, matching.then_some(&mut stamps))?;
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -293,7 +307,7 @@ impl Settings {
             });
             let mut leaves = locals.remove(prefix.as_path()).unwrap_or_default();
             let mut verified_names = BTreeMap::new();
-            if match_budget.is_some() {
+            if matching {
                 for entry in &children {
                     let candidate = match entry.kind {
                         Kind::File(Some(content)) if saved.names.get(entry.id).is_none() => {
@@ -308,31 +322,27 @@ impl Settings {
                 }
             }
             let mut observations = leaves.clone();
-            let mut nested = None;
             for (item, observed) in leaves.iter_mut().zip(&mut observations) {
                 if matches!(item.kind, Kind::File(None))
-                    && let Some(budget) = match_budget.as_mut()
                     && let Some(&Some((name, size))) =
                         verified_names.get(&crate::filenames::key(&item.name))
                     && item.name == name
-                    && size <= *budget
                     && saved.names.reverse(&item.name).is_none()
+                    && let Some(inode) = item.identity
+                    && let Some(&stamp) = stamps.get(&inode)
+                    && stamp.size == size
                 {
-                    if handle.is_none() && nested.is_none() {
-                        let folder = local::descendant(&dir, &prefix)?;
-                        if local.get(&prefix).and_then(|entry| entry.identity)
-                            != Some(folder.metadata()?.ino())
-                        {
-                            return Err(incomplete());
+                    observed.kind = match history.known.get(&inode) {
+                        Some((at, content)) if *at == stamp => Kind::File(*content),
+                        _ => {
+                            unread.push_back(Unread {
+                                path: prefix.join(&item.name),
+                                inode,
+                                stamp,
+                            });
+                            Kind::Unread
                         }
-                        nested = Some(folder);
-                    }
-                    let folder = handle.as_ref().or(nested.as_ref()).ok_or_else(incomplete)?;
-                    if let Some(file) = local::candidate(folder, &item.name, size, budget)
-                        && item.identity == Some(file.identity)
-                    {
-                        observed.kind = Kind::File(Some(file.content));
-                    }
+                    };
                     continue;
                 }
                 if let Some(entry) = saved.names.reverse(&item.name)
@@ -406,12 +416,14 @@ impl Settings {
                 ));
             }
         }
-        if scan(&inspect()?.1, &filters, staging)? != local {
+        if scan(&inspect()?.1, &filters, staging, None)? != local {
             return Err(incomplete());
         }
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
-        let observed = local.values().filter_map(|item| item.identity).collect();
+        let observed: BTreeSet<_> = local.values().filter_map(|item| item.identity).collect();
+        let known = history.known.keys().copied();
+        let forgotten = known.filter(|inode| !observed.contains(inode)).collect();
         let (baseline, plan, local, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
         Ok(Poll {
             items,
@@ -425,6 +437,9 @@ impl Settings {
             subfolder,
             observed,
             missing_parents,
+            scope,
+            unread: matching.then_some(unread),
+            forgotten,
         })
     }
 }

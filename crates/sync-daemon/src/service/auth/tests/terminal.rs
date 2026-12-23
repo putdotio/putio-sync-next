@@ -264,7 +264,7 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
     );
     let daemon = start_headless(&path, &api)?;
     api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    for prefix in [&b""[..], b"[7,\"Logout\"]"] {
+    for prefix in [&b""[..], b"[8,\"Logout\"]"] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
         interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
         interrupted.write_all(prefix)?;
@@ -585,7 +585,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
     let database = fs::read(profile.join("sync.db"))?;
     let marker = fs::read(local.join(".putio-sync-root"))?;
     let mut remote = file(2, 1, movie, false);
-    remote["size"] = json!(8);
+    remote["size"] = json!(9);
     remote["crc32"] = json!("be9916bf");
     let listing = json!({
         "status": "OK", "parent": {"id": 1, "file_type": "FOLDER"},

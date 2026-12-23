@@ -169,6 +169,8 @@ pub struct PlanItem {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Action {
+    /// The local file may already match. Sync is still reading it.
+    Checking,
     Download,
     Upload,
     Conflict,
