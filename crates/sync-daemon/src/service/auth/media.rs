@@ -245,6 +245,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
+        let ticket = self.deadlines.media_ticket();
         let reply = request.send().await.map_err(request_failure)?;
         let mut invalid_header = false;
         let head = Response {
@@ -267,8 +268,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         let refused = head.status == 429;
         if let Some(limit) = &mut self.limit {
             if refused && limit.unspecified(now) {
-                limit.retry_at = self.deadlines.refused_media(now)?;
-                self.deadlines.record_media(limit.retry_at)?;
+                limit.retry_at = self.deadlines.refuse_media(ticket, now)?;
             } else if authorization.is_some() {
                 self.origin_limit = Some(limit.retry_at);
                 self.deadlines.record_api(limit.retry_at)?;
@@ -283,7 +283,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
             return Err(ErrorKind::WouldBlock.into());
         }
         if matches!(head.status, 200 | 206) {
-            self.deadlines.accepted_media();
+            self.deadlines.accept_media(ticket);
         }
         Ok((head, reply))
     }

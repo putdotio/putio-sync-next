@@ -175,12 +175,24 @@ fn refusals_without_a_wait_time_pause_only_downloads_for_longer_each_time() -> i
         let profile = Profile::open(root.path())?;
         let deadlines = profile.deadlines();
         let clock = std::rc::Rc::new(std::cell::Cell::new(0_u64));
-        let refused = || (Some(0), reply(429, "Content-Length: 0", ""));
-        let pauses = [1, 2, 4, 8, 16, 32, 60, 60];
+        let refused = |header: &str| {
+            let headers = format!("{header}Content-Length: 0");
+            (Some(0), reply(429, &headers, ""))
+        };
+        let pauses = [
+            (1, ""),
+            (2, "Retry-After: 0\r\n"),
+            (4, "X-RateLimit-Reset: 50\r\n"),
+            (8, "X-RateLimit-Remaining: 0\r\n"),
+            (16, "Retry-After: 18446744073709551615\r\n"),
+            (32, ""),
+            (60, ""),
+            (60, ""),
+        ];
         let script = pauses
             .iter()
-            .map(|_| refused())
-            .chain([(Some(0), success()), refused()]);
+            .map(|(_, header)| refused(header))
+            .chain([(Some(0), success()), refused("")]);
         serve_at(
             deadlines.clone(),
             host,
@@ -197,13 +209,11 @@ fn refusals_without_a_wait_time_pause_only_downloads_for_longer_each_time() -> i
                     assert_eq!(result.err().map(|error| error.kind()), kind);
                 };
                 let busy = Some(ErrorKind::WouldBlock);
-                for pause in pauses {
+                for (pause, _) in pauses {
                     ask(busy);
                     let due = clock.get() + pause;
                     assert_eq!(deadlines.media().unwrap(), Some(at(due)));
                     assert_eq!(deadlines.api().unwrap(), None);
-                    let late = deadlines.refused_media(at(clock.get())).unwrap();
-                    assert_eq!(late, at(due), "a late refusal extended the pause");
                     clock.set(due - 1);
                     ask(busy);
                     clock.set(due);
@@ -214,5 +224,42 @@ fn refusals_without_a_wait_time_pause_only_downloads_for_longer_each_time() -> i
             },
         );
     }
+    Ok(())
+}
+
+#[test]
+fn replies_to_requests_sent_before_a_pause_neither_double_nor_reset_it() -> io::Result<()> {
+    let root = profile_root()?;
+    let deadlines = Profile::open(root.path())?.deadlines();
+    let at = |millis: u64| now() + Duration::from_millis(millis);
+    let early = deadlines.media_ticket();
+    assert_eq!(deadlines.refuse_media(early, at(0))?, at(1_000));
+    assert_eq!(deadlines.refuse_media(early, at(500))?, at(1_000));
+    assert_eq!(deadlines.refuse_media(early, at(1_500))?, at(2_500));
+    deadlines.accept_media(early);
+    let next = deadlines.media_ticket();
+    assert_eq!(deadlines.refuse_media(next, at(3_000))?, at(5_000));
+    deadlines.accept_media(deadlines.media_ticket());
+    let last = deadlines.media_ticket();
+    assert_eq!(deadlines.refuse_media(last, at(6_000))?, at(7_000));
+    Ok(())
+}
+
+#[test]
+fn parallel_refusals_pause_once() -> io::Result<()> {
+    let root = profile_root()?;
+    let deadlines = Profile::open(root.path())?.deadlines();
+    let barrier = std::sync::Barrier::new(8);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let ticket = deadlines.media_ticket();
+                barrier.wait();
+                assert_eq!(deadlines.refuse_media(ticket, now()).unwrap(), {
+                    now() + Duration::from_secs(1)
+                });
+            });
+        }
+    });
     Ok(())
 }
