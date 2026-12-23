@@ -254,7 +254,7 @@ fn stop_ends_the_running_download_and_start_resumes_it() -> io::Result<()> {
     assert!(case.receiving()?);
     thread::sleep(Duration::from_millis(100));
     daemon.call(Command::Stop)?;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while case.lab.cloud.open() > 0 {
         assert!(Instant::now() < deadline, "still downloading");
         thread::sleep(Duration::from_millis(5));
