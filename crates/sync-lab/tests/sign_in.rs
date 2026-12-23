@@ -162,16 +162,22 @@ fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
 #[test]
 fn a_sign_out_ends_the_tries() -> io::Result<()> {
     let films = Films::new()?;
-    films.lab.cloud.set_offline(true);
-    let daemon = films.lab.daemon()?;
-    shows(&daemon, "tries again by itself")?;
-    daemon.call(Command::Logout)?;
-    films.lab.cloud.set_offline(false);
-    films.lab.cloud.take_requests();
-    thread::sleep(QUIET);
-    assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
-    shows(&daemon, "Not signed in. Run login.")?;
-    daemon.kill()?;
+    for headless in [true, false] {
+        films.lab.cloud.set_offline(true);
+        let daemon = if headless {
+            films.lab.headless(&films.lab.cloud.token())?
+        } else {
+            films.lab.daemon()?
+        };
+        shows(&daemon, "tries again by itself")?;
+        daemon.call(Command::Logout)?;
+        films.lab.cloud.set_offline(false);
+        films.lab.cloud.take_requests();
+        thread::sleep(QUIET);
+        assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+        shows(&daemon, "Not signed in.")?;
+        daemon.kill()?;
+    }
     let daemon = films.lab.daemon()?;
     shows(&daemon, "Not signed in. Run login.")?;
     Ok(())
