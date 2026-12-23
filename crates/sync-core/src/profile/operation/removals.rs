@@ -517,9 +517,13 @@ impl Profile {
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
-            if op.resumable_download() && op.claimed() && !self.arrived(&op).unwrap_or(false) {
+            if op.resumable_download() && op.claimed() {
                 let path = op.local_path();
-                if let Err(error) = self.undo(op) {
+                let result = match self.record_arrived(&op) {
+                    Ok(true) => Ok(()),
+                    _ => self.undo(op),
+                };
+                if let Err(error) = result {
                     eprintln!("Cannot undo the update of {}: {error}", path.display());
                 }
             }
@@ -527,11 +531,30 @@ impl Profile {
         Ok(())
     }
 
-    /// Whether the downloaded file has its name already.
-    fn arrived(&self, op: &Operation) -> io::Result<bool> {
+    /// Finish an interrupted update whose files are all in their final places.
+    fn record_arrived(&mut self, op: &Operation) -> io::Result<bool> {
         let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let dir = op.destination(&self.root, &self.bindings, &settings)?;
-        Ok(self.seen.receipt(&dir, &op.mapping.local)? == op.receipt())
+        let scratch = self.scratch(op)?;
+        let file = op.receipt().ok_or_else(stale)?;
+        let backup = match op.change {
+            Change::Replace(old) => Some(old),
+            _ => None,
+        };
+        if self.seen.receipt(&dir, &op.mapping.local)? != Some(file)
+            || self.seen.receipt(&scratch, &op.stage())?.is_some()
+            || self.seen.receipt(&scratch, &op.backup())? != backup
+        {
+            return Ok(false);
+        }
+        let baseline = self.journal.baseline(op.directory.clone(), &op.identity)?;
+        op.check_baseline(&baseline)?;
+        let mut op = op.clone();
+        op.baseline = baseline.revision;
+        op.outcome = Outcome::Recovered(file);
+        op.retry = None;
+        self.journal.finish(&op, Some(baseline), |_| Ok(()))?;
+        Ok(true)
     }
 
     /// How the folder pair of a request works now, as long as it still has the same folders.

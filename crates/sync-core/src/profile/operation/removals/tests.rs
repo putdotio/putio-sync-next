@@ -59,12 +59,16 @@ impl Pair {
             profile: Profile::open(&root)?,
             catalog: listing(files)?,
         };
-        let films = format!(
-            "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'download'\n",
-            pair.local
-        );
+        let films = pair.films();
         pair.configure(&films)?;
         Ok(pair)
+    }
+
+    fn films(&self) -> String {
+        format!(
+            "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'download'\n",
+            self.local
+        )
     }
 
     fn configure(&mut self, folders: &str) -> io::Result<()> {
@@ -714,18 +718,30 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     pair.profile.drop_orphans(7)?;
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
-    if matches!(then, Unpaired | PausedFirst | ConfigEdited) {
+    if matches!(then, TwoWay | Unpaired | PausedFirst | ConfigEdited) {
         let arrived = step == Boundary::Installed;
         let kept = if arrived { Some(b"new".to_vec()) } else { old };
         assert_eq!(found, kept, "{case}");
         let outcome = pair.profile.operation(7, &request)?.outcome;
-        assert_eq!(outcome, Outcome::Dropped, "{case}");
-        return Ok(());
-    }
-    if then == TwoWay {
-        assert_eq!(found, old, "{case}");
-        let outcome = pair.profile.operation(7, &request)?.outcome;
-        assert_eq!(outcome, Outcome::Dropped, "{case}");
+        let recorded = matches!(outcome, Outcome::Recovered(_));
+        assert!(
+            recorded == arrived && (arrived || outcome == Outcome::Dropped),
+            "{case}"
+        );
+        pair.catalog = listing(&[(2, "a", b"newest")])?;
+        let films = pair.films();
+        pair.configure(&films)?;
+        for _ in 0..3 {
+            for next in pair.survey()? {
+                let request = match next {
+                    Next::Download(id) => pair.request(id)?,
+                    Next::Resume(request) => request,
+                };
+                pair.complete(&request, b"newest")?;
+            }
+            pair.profile.reads.wait_idle();
+        }
+        assert_eq!(std::fs::read(&file)?, b"newest", "{case}");
         return Ok(());
     }
     let mut wanted = old;
@@ -842,5 +858,20 @@ fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
     assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
     pair.profile.reads.wait_idle();
     assert_eq!(pair.survey()?, [Next::Download(2)]);
+    Ok(())
+}
+
+#[test]
+fn an_edit_in_private_storage_returns_before_its_pair_is_removed() -> io::Result<()> {
+    for pause in [false, true] {
+        let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+        std::fs::write(pair.private(&format!("{request}.previous")), b"mine")?;
+        if pause {
+            let revision = pair.profile.current()?.0;
+            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+        }
+        pair.configure("")?;
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"mine");
+    }
     Ok(())
 }
