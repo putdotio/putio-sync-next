@@ -46,13 +46,17 @@ impl Case {
         Ok(daemon)
     }
 
-    /// Pair a second folder too.
     fn two_pairs(&self, other: u64) -> io::Result<Daemon> {
+        self.limited_pair(1_048_576, other)
+    }
+
+    /// Pair `Films` with its own limit, and a second folder.
+    fn limited_pair(&self, kib: u32, other: u64) -> io::Result<Daemon> {
         let daemon = self.start()?;
         let second = self.lab.local("other")?;
         let config = format!(
             "download_limit_kib = 1048576\n\
-         [folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\n\
+         [folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\ndownload_limit_kib = {kib}\n\
          [folders.{ACCOUNT}.pairs.other]\nlocal = {second:?}\nremote = {other}\nmode = 'download'\n",
             self.local, self.remote
         );
@@ -499,6 +503,29 @@ fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
         requests.iter().all(|line| line.ends_with("bytes=0-")),
         "{requests:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_folder_pair_can_have_its_own_lower_limit() -> io::Result<()> {
+    let case = Case::new(2, HOUR, |library, remote| {
+        library.file(remote, "slow.mkv", 3_000_000);
+    })?;
+    let other = case.lab.cloud.library(|library| {
+        let other = library.folder(0, "Other");
+        library.file(other, "fast.mkv", 3_000_000);
+        other
+    });
+    let start = Instant::now();
+    let _daemon = case.limited_pair(500, other)?;
+    let fast = case.local.with_file_name("other").join("fast.mkv");
+    while !fast.try_exists()? {
+        assert_eq!(files(&case.local)?.len(), 0, "the limit does not hold");
+        assert!(start.elapsed() < Duration::from_secs(30), "no download");
+        thread::sleep(Duration::from_millis(5));
+    }
+    case.synced()?;
+    assert!(start.elapsed() > Duration::from_secs(5));
     Ok(())
 }
 
