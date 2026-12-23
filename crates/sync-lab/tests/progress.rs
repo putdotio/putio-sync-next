@@ -147,7 +147,7 @@ fn a_file_counts_once_after_its_folder_was_read_only() -> io::Result<()> {
     let case = Case::new(1, |library, remote| {
         let extras = library.folder(remote, "Extras");
         let deep = library.folder(extras, "Deep");
-        library.file(deep, "a.mkv", 1_600_000);
+        library.file(deep, "a.mkv", 160_000);
     })?;
     let extras = case.local.join("Extras");
     fs::create_dir(&extras)?;
@@ -167,7 +167,6 @@ fn a_file_counts_once_after_its_folder_was_read_only() -> io::Result<()> {
     fs::set_permissions(&extras, Permissions::from_mode(0o755))?;
     let running = wait(&daemon, "no start", |found| counts(found).0 == 1)?;
     assert_eq!(counts(running), (1, 0, 0));
-    limit(&daemon, FULL)?;
     let ended = wait(&daemon, "still running", |found| counts(found).0 == 0)?;
     assert_eq!(ended, None);
     assert!(extras.join("Deep/a.mkv").try_exists()?);
