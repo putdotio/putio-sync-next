@@ -705,6 +705,10 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
+            if survey.dropping {
+                pair.survey = Some(Instant::now());
+                return;
+            }
             pair.reading = survey.checking;
             let removed = survey.removed.is_some();
             pair.next = survey.next;

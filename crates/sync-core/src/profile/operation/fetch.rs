@@ -23,6 +23,9 @@ use std::time::SystemTime;
 /// A worker can write to its staged file until it ends, so it also keeps the profile locked.
 type Lease = Arc<Deadlines>;
 
+/// The lost files of a request, and its last failure.
+type Attempts = (u8, Option<Retry>);
+
 /// The downloads handed out and not returned yet. A dropped download returns by itself.
 #[derive(Default)]
 pub(in crate::profile) struct Running {
@@ -30,7 +33,7 @@ pub(in crate::profile) struct Running {
     /// What each worker found when it read the file that its download replaces.
     replaced: BTreeMap<String, Reading>,
     /// The attempts of dropped downloads. The next request for the same version continues them.
-    dropped: BTreeMap<(Vec<u8>, u64), (Version, Retry)>,
+    dropped: BTreeMap<(Vec<u8>, u64), (Version, Attempts)>,
     /// Dropped requests whose staged file the next steps delete.
     pub(super) leftovers: BTreeSet<String>,
     /// Dropped requests whose staged file could not be deleted. The log names each one once.
@@ -58,13 +61,19 @@ impl Running {
         self.replaced.remove(id)
     }
 
-    pub(super) fn attempts(&self, file: &(Vec<u8>, u64), version: Version) -> Option<Retry> {
-        let (dropped, retry) = self.dropped.get(file)?;
-        (*dropped == version).then_some(*retry)
+    pub(super) fn attempts(&self, file: &(Vec<u8>, u64), version: Version) -> Attempts {
+        let dropped = self.dropped.get(file);
+        let same = dropped.filter(|(dropped, _)| *dropped == version);
+        same.map(|(_, attempts)| *attempts).unwrap_or_default()
     }
 
-    pub(super) fn keep_attempts(&mut self, file: (Vec<u8>, u64), version: Version, retry: Retry) {
-        self.dropped.insert(file, (version, retry));
+    pub(super) fn keep_attempts(
+        &mut self,
+        file: (Vec<u8>, u64),
+        version: Version,
+        attempts: Attempts,
+    ) {
+        self.dropped.insert(file, (version, attempts));
     }
 
     pub(super) fn forget_attempts(&mut self, file: &(Vec<u8>, u64)) {
@@ -335,7 +344,7 @@ impl Profile {
         observe(Boundary::StageWritten)?;
         self.check_scratch(&current)?;
         current.outcome = Outcome::Staged(current.staged_copy(&self.seen, &scratch)?);
-        current.retry = current.retry.filter(Retry::lost);
+        current.retry = None;
         self.journal.save(&current, &mut observe)?;
         observe(Boundary::Staged)?;
         Ok(current)

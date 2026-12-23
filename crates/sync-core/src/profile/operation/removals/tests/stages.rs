@@ -1,3 +1,4 @@
+use super::super::{REPORTS, Survey};
 use super::*;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -487,6 +488,77 @@ fn a_stage_that_keeps_disappearing_is_held_after_three_downloads() -> io::Result
 }
 
 #[test]
+fn other_failures_never_reset_the_count_of_lost_files() -> io::Result<()> {
+    let cut = || Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    let failures: [(&str, &[&[u8]]); 3] = [
+        ("cut", &[b"new"]),
+        ("damaged", &[b"bad bytes"]),
+        ("both", &[b"new", b" byteX"]),
+    ];
+    for (case, parts) in failures {
+        for reset in [false, true] {
+            let mut pair = Pair::new(&[(2, "a", NEW)])?;
+            let mut request = pair.request(2)?;
+            let mut now = SystemTime::now();
+            for lost in 1..=3 {
+                for part in parts {
+                    let read = || Source::new(pair.catalog.clone(), Default::default());
+                    let profile = &mut pair.profile;
+                    let started = profile.start_fetch(7, &request, now, read, |_| Ok(()))?;
+                    let Started::Fetch(fetch) = started else {
+                        panic!("nothing to fetch");
+                    };
+                    let fetched = fetch.run(
+                        || false,
+                        |op, offset, stage| {
+                            stage.write_all(part)?;
+                            let end = offset + part.len() as u64;
+                            if end == op.version().size {
+                                Ok(())
+                            } else {
+                                Err(cut())
+                            }
+                        },
+                    );
+                    assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+                    let retry = profile.operation(7, &request)?.retry.expect("a retry");
+                    assert!(!retry.cause().contains("disappeared"), "{case}");
+                    now = retry.automatic_after().expect("another attempt");
+                }
+                let mut stopped = pair.reopen()?;
+                let read = || Source::new(stopped.catalog.clone(), Default::default());
+                let profile = &mut stopped.profile;
+                let started = profile.start_fetch(7, &request, now, read, |_| Ok(()))?;
+                let Started::Fetch(fetch) = started else {
+                    panic!("nothing to fetch");
+                };
+                let rest = |_: &Operation, offset: u64, stage: &mut Stage<'_>| {
+                    stage.write_all(&NEW[usize::try_from(offset).expect("an offset")..])
+                };
+                let fetched = fetch.run(|| false, rest);
+                profile.finish_fetch(fetched, now, |_| Ok(()))?;
+                if reset && lost == 3 {
+                    profile.retry_downloads(7, "films")?;
+                }
+                fs::remove_file(stopped.private(&format!("{request}.stage")))?;
+                assert_eq!(stopped.survey()?, [Next::Download(2)], "{case}");
+                request = stopped.request(2)?;
+                let retry = stopped.profile.operation(7, &request)?.retry;
+                let retry = retry.expect("a retry");
+                let count = if reset && lost == 3 { 1 } else { lost };
+                assert_eq!(retry.attempts, count, "{case}");
+                assert!(retry.cause().contains("disappeared"), "{case}");
+                now = retry.after;
+                pair = stopped;
+            }
+            let ended = pair.attempt(Next::Resume(request), now);
+            assert_eq!(ended.is_ok(), reset, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
     let (mut pair, request) = Pair::interrupted(false, Boundary::Ambiguous)?;
     fs::remove_file(pair.private(&format!("{request}.stage")))?;
@@ -498,7 +570,7 @@ fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
 }
 
 #[test]
-fn many_dropped_requests_are_cleaned_up_in_short_steps() -> io::Result<()> {
+fn many_requests_are_dropped_and_cleaned_up_in_short_steps() -> io::Result<()> {
     const COUNT: usize = 30;
     let names: Vec<_> = (0..COUNT).map(|n| format!("{n:02}")).collect();
     let files = |bytes: &'static [u8]| -> io::Result<Catalog> {
@@ -520,7 +592,19 @@ fn many_dropped_requests_are_cleaned_up_in_short_steps() -> io::Result<()> {
     pair.catalog = files(b"newest")?;
     let source = pair.source()?;
     let read = || Ok(source.clone());
-    let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    let waiting = |pair: &Pair| pair.profile.journal.pending_requests().count();
+    let mut survey = Survey {
+        dropping: true,
+        ..Survey::default()
+    };
+    while survey.dropping {
+        assert!(survey.next.is_empty());
+        let before = waiting(&pair);
+        survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let dropped = before - waiting(&pair);
+        assert!((1..=4).contains(&dropped), "{dropped} of {before}");
+    }
+    assert_eq!(waiting(&pair), 0);
     assert_eq!(survey.next.len(), COUNT);
     assert_eq!(left(), COUNT);
     let mut more = true;
@@ -545,9 +629,10 @@ fn a_stage_that_cannot_be_deleted_is_reported_once_and_tried_again() -> io::Resu
     pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
     access(0o500)?;
     let mut reports = Vec::new();
+    let before = REPORTS.get();
     for _ in 0..3 {
         pair.survey()?;
-        reports.push(pair.profile.running.reported.len());
+        reports.push(REPORTS.get() - before);
         assert_eq!(pair.leftovers(), 1);
     }
     access(0o700)?;

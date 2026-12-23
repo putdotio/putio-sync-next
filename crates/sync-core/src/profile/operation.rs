@@ -138,11 +138,7 @@ impl Retry {
 
     /// New bytes do not prove that this problem is over.
     fn persists(&self) -> bool {
-        matches!(self.reason, ReadFailure::Damaged | ReadFailure::Lost)
-    }
-
-    fn lost(&self) -> bool {
-        self.reason == ReadFailure::Lost
+        self.reason == ReadFailure::Damaged
     }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {
@@ -168,11 +164,12 @@ impl Retry {
             }
             _ => return Err(error),
         };
-        Self::after(previous, now, reason)
+        let previous = previous.filter(|retry| retry.reason != ReadFailure::Lost);
+        let attempts = previous.map_or(1, |r| (r.attempts + 1).min(Self::LIMIT));
+        Self::wait(attempts, now, reason)
     }
 
-    fn after(previous: Option<Self>, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
-        let attempts = previous.map_or(1, |r| (r.attempts + 1).min(Self::LIMIT));
+    fn wait(attempts: u8, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
         let backoff = 1000_u64 << (attempts - 1);
         let jitter = getrandom::u64().map_err(|_| io::Error::other("Cannot schedule retry."))?
             % (backoff / 2);
@@ -264,12 +261,21 @@ pub struct Operation {
     /// begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_at: Option<SystemTime>,
+    /// How many staged files of this version disappeared or changed. Only a published file, a new
+    /// version or `folders retry` ends this count.
+    #[serde(default, skip_serializing_if = "none")]
+    lost: u8,
     revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
     remote: [u8; 32],
     pub(super) content: Version,
     change: Change,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn none(count: &u8) -> bool {
+    *count == 0
 }
 
 const UNCLAIMED_STAGE: &str =
@@ -494,6 +500,8 @@ impl Operation {
         if self.id != id
             || !self.unpublished_fits()
             || (self.replaced_at.is_some() && self.replaced_version().is_none())
+            || self.lost > Retry::LIMIT
+            || (self.lost > 0 && !self.resumable_download())
             || (self.staging.is_some() && self.remote_update())
             || (self.streamed && !matches!(self.change, Change::Create | Change::Replace(_)))
             || (matches!(self.change, Change::Remove)
@@ -926,6 +934,7 @@ impl Profile {
             streamed: false,
             unpublished: None,
             replaced_at: None,
+            lost: 0,
             revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -1008,6 +1017,7 @@ impl Profile {
             streamed: false,
             unpublished: None,
             replaced_at: None,
+            lost: 0,
             revision: self.revision,
             baseline: saved.revision,
             local: generation(&poll.local, &mapping.local, &change)?,
@@ -1021,7 +1031,7 @@ impl Profile {
         };
         let key = (op.pair_key()?, remote);
         if op.automatic() {
-            op.retry = self.running.attempts(&key, content);
+            (op.lost, op.retry) = self.running.attempts(&key, content);
         }
         op.validate(request)?;
         op.original(&self.seen, &poll)?;
@@ -1169,7 +1179,7 @@ impl Profile {
             self.journal.save(&op, observe)?;
             return Ok(op);
         }
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
         if op.outcome != Outcome::Dropped {
             op.unpublished = None;
         }
@@ -1328,7 +1338,7 @@ impl Profile {
             }
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 self.journal.save(op, observe)?;
                 return Ok(false);
             }
@@ -1491,7 +1501,7 @@ impl Profile {
                 } else {
                     Outcome::Committed(file)
                 };
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 let reading = self.seen.reading(&poll.dir, &op.mapping.local)?;
                 let digest = reading.map(|reading| Digest {
                     scope: poll.scope,
@@ -1513,7 +1523,7 @@ impl Profile {
             | Outcome::Removed(_)
             | Outcome::Recovered(_) => return Ok(op),
         };
-        op.retry = op.retry.filter(Retry::lost);
+        op.retry = None;
         self.journal.save(&op, &mut observe)?;
         observe(phase)?;
         Ok(op)

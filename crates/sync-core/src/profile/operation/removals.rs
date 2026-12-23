@@ -20,6 +20,24 @@ use std::time::SystemTime;
 
 /// How many staged files one step deletes. Each one syncs a folder and the journal.
 const DELETIONS: usize = 4;
+/// How many requests one survey drops. Each one syncs the journal.
+const DROPS: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How many failed deletions this thread has reported.
+    static REPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn report(op: &Operation, error: &io::Error) {
+    #[cfg(test)]
+    REPORTS.set(REPORTS.get() + 1);
+    let path = op.local_path();
+    eprintln!(
+        "Cannot delete an unfinished download of {}: {error}",
+        path.display()
+    );
+}
 
 /// What to do next in one folder pair, in the order of the paths.
 #[derive(Debug, Default)]
@@ -27,6 +45,8 @@ pub struct Survey {
     pub next: VecDeque<Next>,
     /// Some existing files have not been read yet. A later survey can find more.
     pub checking: bool,
+    /// More requests no longer fit. Survey again at once, because `next` is still empty.
+    pub dropping: bool,
     /// The last removal by the user that this survey recorded.
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
@@ -235,7 +255,10 @@ impl Profile {
             return Err(stale());
         }
         let source = read()?;
-        let survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        let mut survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        while survey.dropping {
+            survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        }
         while self.clean_stages(account, &mut observe)? {}
         let mut last = survey.removed;
         for next in survey.next {
@@ -303,15 +326,19 @@ impl Profile {
         if undone {
             scan = self.poll(catalog, pair)?;
         }
-        self.drop_unfit(&key, &scan, catalog, &mut observe)?;
+        let dropping = self.drop_unfit(&key, &scan, catalog, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
         let mut survey = Survey {
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
+            dropping,
             ..Survey::default()
         };
+        if dropping {
+            return Ok(survey);
+        }
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
@@ -436,13 +463,15 @@ impl Profile {
         Ok(true)
     }
 
+    /// Drop some requests that no longer fit. Return whether more are left.
     fn drop_unfit(
         &mut self,
         key: &[u8],
         scan: &Poll,
         catalog: &Catalog,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut dropped = 0;
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
@@ -451,12 +480,16 @@ impl Profile {
                 && !self.running.contains(&id)
                 && !self.fits(&op, scan, catalog)?
             {
+                if dropped == DROPS {
+                    return Ok(true);
+                }
                 let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
                 self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
+                dropped += 1;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn fits(&self, op: &Operation, scan: &Poll, catalog: &Catalog) -> io::Result<bool> {
@@ -516,16 +549,15 @@ impl Profile {
 
     /// Let the next request for the same file continue with the attempts and the wait of this one.
     fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
-        let retry = if lost {
-            let reason = ReadFailure::Lost;
-            Some(Retry::after(op.retry, SystemTime::now(), reason)?)
+        let attempts = if lost {
+            let lost = (op.lost + 1).min(Retry::LIMIT);
+            let wait = Retry::wait(lost, SystemTime::now(), ReadFailure::Lost)?;
+            (lost, Some(wait))
         } else {
-            op.retry
+            (op.lost, op.retry)
         };
-        if let Some(retry) = retry {
-            let file = (op.pair_key()?, op.mapping.id);
-            self.running.keep_attempts(file, op.content, retry);
-        }
+        let file = (op.pair_key()?, op.mapping.id);
+        self.running.keep_attempts(file, op.content, attempts);
         Ok(())
     }
 
@@ -540,7 +572,7 @@ impl Profile {
             op.unpublished = Some(Unpublished::Empty);
         }
         op.outcome = Outcome::Dropped;
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
         self.journal.finish(&op, None, observe)
     }
 
@@ -566,11 +598,7 @@ impl Profile {
             observe(Boundary::CleanupPending)?;
             if let Err(error) = self.delete_unpublished(&op) {
                 if self.private_folder(&op).is_ok() && self.running.reported.insert(request) {
-                    let path = op.local_path();
-                    eprintln!(
-                        "Cannot delete an unfinished download of {}: {error}",
-                        path.display()
-                    );
+                    report(&op, &error);
                 }
                 continue;
             }
@@ -595,10 +623,10 @@ impl Profile {
             if op.directory.account == account
                 && op.directory.pair == pair
                 && op.resumable_download()
-                && op.retry.is_some()
+                && (op.lost > 0 || op.retry.is_some())
                 && !self.running.contains(&request)
             {
-                op.retry = None;
+                (op.lost, op.retry) = (0, None);
                 self.journal.save(&op, |_| Ok(()))?;
             }
         }
@@ -674,7 +702,7 @@ impl Profile {
         let mut op = op.clone();
         op.baseline = baseline.revision;
         op.outcome = Outcome::Recovered(file);
-        op.retry = None;
+        (op.lost, op.retry) = (0, None);
         self.journal.finish(&op, Some(baseline), |_| Ok(()))?;
         Ok(true)
     }

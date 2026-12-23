@@ -93,6 +93,52 @@ fn a_dropped_download_frees_its_space() -> io::Result<()> {
 }
 
 #[test]
+fn many_dropped_downloads_start_over_at_once() -> io::Result<()> {
+    const COUNT: usize = 6;
+    let mut library = Library::new(19);
+    let remote = library.folder(0, "Films");
+    let names: Vec<_> = (0..COUNT).map(|n| format!("film {n}.mkv")).collect();
+    let films: Vec<_> = names
+        .iter()
+        .map(|name| library.file(remote, name, SIZE))
+        .collect();
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((COUNT, Duration::from_secs(3600)));
+    let local = lab.local("films")?;
+    lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(20),
+    });
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, remote)?;
+    wait("not every download started", || {
+        Ok(staged(&lab.profile())?.len() == COUNT)
+    })?;
+    daemon.call(Command::Stop)?;
+    wait("still downloading", || Ok(lab.cloud.open() == 0))?;
+    assert_eq!(staged(&lab.profile())?.len(), COUNT);
+    for film in &films {
+        lab.cloud
+            .library(|library| library.rewrite(*film, SIZE + 1))?;
+    }
+    lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::ZERO,
+    });
+    daemon.kill()?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.call(Command::Start)?;
+    for (name, film) in names.iter().zip(films) {
+        let target = local.join(name);
+        wait("a new version is missing", || target.try_exists())?;
+        let listed = lab.cloud.library(|library| library.bytes(film))?;
+        assert!(fs::read(target)? == listed);
+    }
+    assert!(staged(&lab.profile())?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> {
     let mut library = Library::new(19);
     let remote = library.folder(0, "Films");
@@ -104,12 +150,14 @@ fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> 
     lab.cloud.take_requests();
     lab.cloud.set_link(Link {
         delay: Duration::ZERO,
-        pace: Duration::from_millis(1),
+        pace: Duration::from_millis(5),
     });
     daemon.pair("films", &local, remote)?;
     let held = |daemon: &Daemon| -> io::Result<bool> {
         for stage in staged(&lab.profile())? {
-            let _ = fs::remove_file(stage);
+            if stage.metadata().is_ok_and(|file| file.len() > 0) {
+                let _ = fs::remove_file(stage);
+            }
         }
         let warning = daemon.call(Command::Snapshot)?.warning;
         Ok(warning.is_some_and(|text| {
@@ -124,7 +172,8 @@ fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> 
         let sent = requests.filter(|line| line.starts_with("GET https://s1.put.io/"));
         sent.count()
     };
-    assert!((1..=3).contains(&downloads()));
+    let sent = downloads();
+    assert_eq!(sent, 3, "{sent} downloads before Sync waits");
     thread::sleep(Duration::from_secs(3));
     assert!(held(&daemon)?);
     assert_eq!(downloads(), 0);
