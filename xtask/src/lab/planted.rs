@@ -254,10 +254,10 @@ const BUGS: [Bug; 26] = [
     },
     Bug {
         breaks: FILES,
-        name: "an interrupted update is never undone",
+        name: "an old file stays in private storage after an interrupted update",
         file: REMOVALS,
-        from: "fn undo(&mut self, mut op: Operation) -> io::Result<()> {",
-        to: "fn undo(&mut self, mut op: Operation) -> io::Result<()> {\n        if true { return Ok(()); }",
+        from: "move_exclusive(&scratch, &backup, dir, target)?;\n                self.seen.moved(dir, target)?;",
+        to: "",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
 ];

@@ -16,11 +16,19 @@ const SEED: u64 = 1900;
 const FILES: usize = 16;
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
+/// The old and staged versions in private storage, by file name.
+type Stored = BTreeMap<String, Vec<u8>>;
 
-/// Repeats the choices of a run. The moment of each kill also depends on the machine.
+/// The numbers of one round depend only on the seed and the round. The files that they pick can
+/// differ between runs, because the machine decides which file a kill interrupts.
 struct Draw(u64);
 
 impl Draw {
+    fn new(seed: u64, round: usize) -> Self {
+        let mut draw = Self(seed ^ ((round as u64) << 32));
+        Self(draw.below(u64::MAX))
+    }
+
     fn below(&mut self, end: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -30,8 +38,8 @@ impl Draw {
     }
 
     fn pick(&mut self, from: &[usize]) -> Option<usize> {
-        let end = u64::try_from(from.len()).ok().filter(|end| *end > 0)?;
-        from.get(usize::try_from(self.below(end)).ok()?).copied()
+        let draw = self.below(1 << 32) as usize;
+        from.get(draw.checked_rem(from.len())?).copied()
     }
 }
 
@@ -40,8 +48,12 @@ struct Length {
     rounds: usize,
     /// A slow machine may stop after this time with fewer rounds.
     time: Duration,
-    /// Kills between the two renames that a run needs. It adds rounds until it has them.
+    /// The run adds rounds until it has this many kills with a file away from its name.
     between: usize,
+    /// It also needs this many rounds that prove the return of an old file.
+    returned: usize,
+    /// And this many user edits under the name of a file that is away.
+    edited: usize,
     /// The run fails when it still has too few of them.
     limit: Duration,
 }
@@ -50,8 +62,12 @@ struct Length {
 enum Moment {
     /// This long after an old file left its name.
     Gone(Duration),
+    /// As soon as the new file has the name, often before the daemon records it.
+    Installed,
     /// As soon as the file of the last kill is back under its name.
     Back,
+    /// After every such file is back, while put.io sends no file bytes.
+    Returned,
     /// This long after the start.
     Any(Duration),
 }
@@ -61,19 +77,109 @@ struct Entry {
     id: u64,
     /// The bytes that had this name after the last kill, or before the file left it.
     last: Vec<u8>,
-    /// The version before `last`. It returns when a kill comes before the new one is recorded.
-    older: Option<Vec<u8>>,
+    /// The backup with these bytes, while the file is away from its name.
+    backup: Option<String>,
+    /// The update that brought these bytes. Nothing shows whether the daemon recorded it.
+    update: Option<Update>,
     mine: bool,
+}
+
+struct Update {
+    /// The private file with the old version.
+    backup: String,
+    old: Vec<u8>,
+}
+
+impl Update {
+    /// Whether the daemon took this update back: the old version left private storage, or the new
+    /// one is staged again.
+    fn undone(&self, new: &[u8], stored: &Stored) -> bool {
+        let stage = self.backup.replace(".previous", ".stage");
+        !stored.contains_key(&self.backup) || stored.get(&stage).is_some_and(|bytes| bytes == new)
+    }
+}
+
+impl Entry {
+    /// Compare this file with its state after the last kill. `name` has the bytes under its name.
+    /// Returns whether an update was undone. Sync keeps old backups, so a backup only counts when
+    /// it is new since the last kill or belongs to the interrupted update.
+    fn judge(
+        &mut self,
+        name: Option<Vec<u8>>,
+        listed: &[u8],
+        before: &Stored,
+        stored: &Stored,
+    ) -> Result<bool, &'static str> {
+        if self.mine {
+            return match name {
+                Some(bytes) if bytes == self.last => Ok(false),
+                Some(_) => Err("lost the edit of the user"),
+                None => Err("lost the file of the user"),
+            };
+        }
+        let saved = |bytes: &Vec<u8>, known: Option<&String>| {
+            let mut found = stored.iter().filter(|(name, saved)| {
+                let new = before.get(*name) != Some(*saved);
+                name.ends_with(".previous") && *saved == bytes && (new || known == Some(*name))
+            });
+            found.next().map(|(name, _)| name.clone())
+        };
+        if name.as_ref() == Some(&self.last) {
+            self.backup = None;
+            if let Some(update) = &mut self.update
+                && let Some(backup) = saved(&update.old, Some(&update.backup))
+            {
+                update.backup = backup;
+            }
+            return Ok(false);
+        }
+        let update = self.update.take();
+        let undone = update.filter(|update| update.undone(&self.last, stored));
+        let current = saved(&self.last, self.backup.as_ref());
+        let older = undone
+            .as_ref()
+            .and_then(|update| saved(&update.old, Some(&update.backup)));
+        self.backup = None;
+        match (name, current, older, undone) {
+            (Some(bytes), _, _, Some(update)) if bytes == update.old => {
+                self.last = bytes;
+                Ok(true)
+            }
+            (Some(bytes), current, older, undone) if bytes == listed => {
+                let old = std::mem::replace(&mut self.last, bytes);
+                let taken_back = current.is_none() && older.is_some();
+                self.update = match (current, older, undone) {
+                    (Some(backup), ..) => Some(Update { backup, old }),
+                    (None, Some(backup), Some(Update { old, .. })) => Some(Update { backup, old }),
+                    _ => None,
+                };
+                Ok(taken_back)
+            }
+            (Some(_), ..) => Err("has bytes of no expected version"),
+            (None, Some(backup), ..) => {
+                self.backup = Some(backup);
+                Ok(false)
+            }
+            (None, None, Some(backup), Some(update)) => {
+                (self.last, self.backup) = (update.old, Some(backup));
+                Ok(true)
+            }
+            (None, ..) => Err("lost its old bytes"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct Tally {
     kills: usize,
-    /// Kills between the two renames: the old file had just left its name, and nothing replaced it.
+    /// Kills with a file newly away from its name. Most hit an update between its two renames.
+    /// Some hit the undo of an installed file, before the old version is back.
     between: usize,
     /// Kills right after a file came back.
     back: usize,
-    /// Kills after which the old version returned, although the new one had its name already.
+    /// Rounds in which every such file had to return without any new bytes from put.io.
+    returned: usize,
+    /// Updates taken back, although the new version had its name already.
     undone: usize,
     /// New versions and user edits for a file that was away at that time.
     renewed: usize,
@@ -85,8 +191,12 @@ struct Run {
     local: PathBuf,
     remote: u64,
     entries: Vec<Entry>,
+    stored: Stored,
+    seed: u64,
     draw: Draw,
     tally: Tally,
+    /// What happened in each round.
+    history: Vec<String>,
 }
 
 impl Run {
@@ -103,7 +213,8 @@ impl Run {
                 path: Path::new(folder).join(name),
                 id,
                 last: library.bytes(id)?,
-                older: None,
+                backup: None,
+                update: None,
                 mine: false,
             });
         }
@@ -115,8 +226,11 @@ impl Run {
             local,
             remote,
             entries,
-            draw: Draw(seed),
+            stored: Stored::new(),
+            seed,
+            draw: Draw::new(seed, 0),
             tally: Tally::default(),
+            history: Vec::new(),
         };
         let daemon = run.start()?;
         daemon.pair("films", &run.local, run.remote)?;
@@ -160,13 +274,50 @@ impl Run {
         entries.collect()
     }
 
-    fn moment(&mut self) -> Moment {
-        match self.draw.below(10) {
-            0..5 => Moment::Gone(Duration::ZERO),
-            5..7 => Moment::Gone(Duration::from_micros(self.draw.below(20_000))),
-            7..9 => Moment::Back,
-            _ => Moment::Any(Duration::from_millis(self.draw.below(300))),
+    fn note(&mut self, text: &str) {
+        if let Some(line) = self.history.last_mut() {
+            line.push_str(text);
         }
+    }
+
+    fn moment(&mut self, away: &[usize]) -> Moment {
+        let (kind, delay) = (self.draw.below(10), self.draw.below(20_000));
+        match kind {
+            0..3 => Moment::Gone(Duration::ZERO),
+            3 => Moment::Gone(Duration::from_micros(delay)),
+            4 => Moment::Installed,
+            5..7 if !away.is_empty() => Moment::Returned,
+            7..9 if !away.is_empty() => Moment::Back,
+            9 => Moment::Any(Duration::from_micros(15 * delay)),
+            _ => Moment::Gone(Duration::ZERO),
+        }
+    }
+
+    /// The daemon must return each old file by itself, before it asks for a newer version.
+    fn returned(&mut self, away: &[usize]) -> io::Result<()> {
+        let deadline = Instant::now() + DEADLINE;
+        let mut requests = Vec::new();
+        for index in away {
+            let entry = &self.entries[*index];
+            let (path, download) = (&entry.path, format!("/files/{}/download", entry.id));
+            loop {
+                requests.append(&mut self.lab.cloud.take_requests());
+                let wrong = match fs::read(self.local.join(path)) {
+                    Ok(bytes) if bytes == entry.last => break,
+                    Ok(_) => "came back with other bytes",
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    Err(_) if requests.iter().any(|line| line.contains(&download)) => {
+                        "is downloaded again instead of returned"
+                    }
+                    Err(_) if Instant::now() > deadline => "is not returned",
+                    Err(_) => continue,
+                };
+                let text = format!("{} {wrong}", path.display());
+                return Err(io::Error::other(text));
+            }
+        }
+        self.tally.returned += 1;
+        Ok(())
     }
 
     /// Wait for the moment to kill. Without any file left to replace, that is now.
@@ -184,7 +335,8 @@ impl Run {
                 thread::sleep(delay);
                 return Ok(());
             }
-            Moment::Back if !before.is_empty() => {
+            Moment::Returned => return self.returned(before),
+            Moment::Back => {
                 loop {
                     let away = self.away()?;
                     if before.iter().any(|index| !away.contains(index)) {
@@ -197,7 +349,7 @@ impl Run {
                 self.tally.back += 1;
                 return Ok(());
             }
-            Moment::Back => Duration::ZERO,
+            Moment::Installed => Duration::ZERO,
             Moment::Gone(delay) => delay,
         };
         loop {
@@ -222,6 +374,11 @@ impl Run {
                 return Err(io::Error::other("no file is replaced"));
             }
         }
+        while matches!(moment, Moment::Installed) && !self.away()?.is_empty() {
+            if Instant::now() > deadline {
+                return Err(io::Error::other("no new file takes the name"));
+            }
+        }
         thread::sleep(delay);
         Ok(())
     }
@@ -229,38 +386,20 @@ impl Run {
     /// Each file is whole under its name, or its old bytes are in private storage.
     fn check(&mut self) -> io::Result<Vec<usize>> {
         let (mut found, away) = (files(&self.local)?, self.away()?);
-        let saved = saved(&self.lab.profile())?;
+        let stored = stored(&self.lab.profile())?;
         for index in 0..FILES {
             let listed = self.listed(&self.entries[index])?;
             let entry = &mut self.entries[index];
-            let older = entry.older.as_ref();
-            let wrong = match found.remove(&entry.path) {
-                Some(bytes) if bytes == entry.last => None,
-                Some(_) if entry.mine => Some("lost the edit of the user"),
-                Some(bytes) if bytes == listed => {
-                    entry.older = Some(std::mem::replace(&mut entry.last, bytes));
-                    None
+            let name = found.remove(&entry.path);
+            match entry.judge(name, &listed, &self.stored, &stored) {
+                Ok(undone) => self.tally.undone += usize::from(undone),
+                Err(wrong) => {
+                    let path = entry.path.display();
+                    return Err(io::Error::other(format!("{path} {wrong}")));
                 }
-                Some(bytes) if older == Some(&bytes) => {
-                    (entry.last, entry.older) = (bytes, None);
-                    self.tally.undone += 1;
-                    None
-                }
-                Some(_) => Some("has bytes of no expected version"),
-                None if entry.mine => Some("lost the file of the user"),
-                None if saved.contains(&entry.last) => None,
-                None if older.is_some_and(|older| saved.contains(older)) => {
-                    entry.last = entry.older.take().unwrap_or_default();
-                    self.tally.undone += 1;
-                    None
-                }
-                None => Some("lost its old bytes"),
-            };
-            if let Some(wrong) = wrong {
-                let path = entry.path.display();
-                return Err(io::Error::other(format!("{path} {wrong}")));
             }
         }
+        self.stored = stored;
         if let Some(path) = found.keys().next() {
             return Err(io::Error::other(format!("unexpected {}", path.display())));
         }
@@ -272,7 +411,9 @@ impl Run {
             0 => 1_000,
             _ => 1 + self.draw.below(3_000),
         };
-        let id = self.entries[index].id;
+        let entry = &self.entries[index];
+        let (id, text) = (entry.id, format!(", new {:?} of {size}", entry.path));
+        self.note(&text);
         self.lab.cloud.library(|library| library.rewrite(id, size))
     }
 
@@ -284,6 +425,7 @@ impl Run {
             mine.resize(entry.last.len().max(mine.len()), b'#');
         }
         let path = self.local.join(&entry.path);
+        let text = format!(", edit {:?} to {} bytes", entry.path, mine.len());
         if self.draw.below(2) == 0 {
             fs::write(path, &mine)?;
         } else {
@@ -292,16 +434,19 @@ impl Run {
             fs::rename(draft, path)?;
         }
         (entry.last, entry.mine) = (mine, true);
+        self.note(&text);
         Ok(())
     }
 
-    /// Change put.io and the local folder while no daemon runs.
-    fn change(&mut self, away: &[usize], round: usize) -> io::Result<()> {
-        if self.draw.below(3) == 0
-            && let Some(index) = self.draw.pick(away)
-        {
-            self.renew(index)?;
-            self.tally.renewed += 1;
+    /// Change put.io and the local folder while no daemon runs. Before a round that proves a
+    /// return, every file that is away gets a new version, so its staged copy is of no use.
+    fn change(&mut self, away: &[usize], round: usize, moment: Moment) -> io::Result<()> {
+        let returns = matches!(moment, Moment::Returned);
+        let (renews, picked) = (self.draw.below(3) == 0, self.draw.pick(away));
+        let renewed = if returns { away } else { picked.as_slice() };
+        if returns || renews {
+            renewed.iter().try_for_each(|index| self.renew(*index))?;
+            self.tally.renewed += renewed.len();
         }
         for _ in 0..1 + self.draw.below(2) {
             let synced = self.synced();
@@ -309,16 +454,15 @@ impl Run {
                 self.renew(index)?;
             }
         }
+        let (edits, first) = (self.draw.below(4) == 0, self.draw.below(3) > 0);
         let synced = self.synced();
-        if synced.len() > FILES / 2 && self.draw.below(5) == 0 {
-            let index = match self.draw.pick(away) {
-                Some(index) if self.draw.below(3) > 0 => Some(index),
-                _ => self.draw.pick(&synced),
-            };
-            if let Some(index) = index {
-                self.edit(index, round)?;
-                self.tally.edited += usize::from(away.contains(&index));
-            }
+        let left = synced.len();
+        let present: Vec<_> = synced.into_iter().filter(|i| !away.contains(i)).collect();
+        let other = self.draw.pick(&present).filter(|_| left > FILES * 3 / 4);
+        let picked = picked.filter(|_| first && !returns && left > FILES / 2);
+        if let Some(index) = picked.or(other).filter(|_| edits) {
+            self.edit(index, round)?;
+            self.tally.edited += usize::from(away.contains(&index));
         }
         Ok(())
     }
@@ -360,30 +504,47 @@ impl Run {
         Ok(())
     }
 
+    fn round(&mut self, away: &[usize], round: usize) -> io::Result<Vec<usize>> {
+        self.draw = Draw::new(self.seed, round);
+        let moment = self.moment(away);
+        self.history.push(format!("round {round}, {moment:?}"));
+        self.change(away, round, moment)?;
+        let returns = matches!(moment, Moment::Returned);
+        self.lab.cloud.set_media_down(returns);
+        self.lab.cloud.take_requests();
+        let daemon = self.start()?;
+        self.watch(moment, away)?;
+        daemon.kill()?;
+        self.lab.cloud.set_media_down(false);
+        self.note(", killed");
+        let now = self.check()?;
+        let paths: Vec<_> = now.iter().map(|index| &self.entries[*index].path).collect();
+        let text = format!(", away {paths:?}");
+        self.note(&text);
+        let waited = !matches!(moment, Moment::Any(_));
+        let new = now.iter().any(|index| waited || !away.contains(index));
+        self.tally.kills += 1;
+        self.tally.between += usize::from(new);
+        Ok(now)
+    }
+
     fn rounds(&mut self, daemon: Daemon, length: &Length) -> io::Result<()> {
         daemon.kill()?;
         let (mut away, start) = (Vec::new(), Instant::now());
         for round in 0.. {
-            let enough = self.tally.between >= length.between;
+            let tally = &self.tally;
+            let enough = tally.between >= length.between
+                && tally.returned >= length.returned
+                && tally.edited >= length.edited;
             if enough && (round >= length.rounds || start.elapsed() > length.time) {
                 break;
             }
             if start.elapsed() > length.limit {
-                let text = format!("too few kills between the renames: {:?}", self.tally);
-                return Err(io::Error::other(text));
+                return Err(io::Error::other(format!("too few hits: {tally:?}")));
             }
-            self.change(&away, round)?;
-            let daemon = self.start()?;
-            let moment = self.moment();
-            let step = |error| io::Error::other(format!("round {round}, {moment:?}: {error}"));
-            self.watch(moment, &away).map_err(step)?;
-            daemon.kill()?;
-            let before = std::mem::replace(&mut away, self.check().map_err(step)?);
-            let waited = !matches!(moment, Moment::Any(_));
-            let new = away.iter().any(|index| waited || !before.contains(index));
-            self.tally.kills += 1;
-            self.tally.between += usize::from(new);
+            away = self.round(&away, round)?;
         }
+        self.history.push("the end".into());
         let daemon = self.start()?;
         self.settled(&daemon)?;
         daemon.kill()?;
@@ -418,16 +579,16 @@ fn files(root: &Path) -> io::Result<Files> {
     Ok(found)
 }
 
-/// Every old version in private storage.
-fn saved(profile: &Path) -> io::Result<Vec<Vec<u8>>> {
-    let (mut found, mut pending) = (Vec::new(), vec![profile.to_owned()]);
+fn stored(profile: &Path) -> io::Result<Stored> {
+    let (mut found, mut pending) = (Stored::new(), vec![profile.to_owned()]);
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir)? {
-            let (kind, path) = entry.map(|entry| (entry.file_type(), entry.path()))?;
-            if kind?.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|end| end == "previous") {
-                found.push(fs::read(path)?);
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            } else if name.ends_with(".previous") || name.ends_with(".stage") {
+                found.insert(name, fs::read(entry.path())?);
             }
         }
     }
@@ -437,7 +598,12 @@ fn saved(profile: &Path) -> io::Result<Vec<Vec<u8>>> {
 fn crash(seed: u64, length: &Length) -> io::Result<()> {
     let failed = |error| io::Error::other(format!("seed {seed}: {error}"));
     let (mut run, daemon) = Run::new(seed).map_err(failed)?;
-    run.rounds(daemon, length).map_err(failed)?;
+    if let Err(error) = run.rounds(daemon, length) {
+        let round = run.history.last().map_or("", String::as_str);
+        let round = round.split(',').next().unwrap_or_default();
+        eprintln!("seed {seed}\n{}", run.history.join("\n"));
+        return Err(failed(io::Error::other(format!("{round}: {error}"))));
+    }
     println!("seed {seed}: {:?}", run.tally);
     Ok(())
 }
@@ -448,6 +614,8 @@ fn killed_updates_keep_every_file_and_finish() -> io::Result<()> {
         rounds: 25,
         time: Duration::from_secs(15),
         between: 6,
+        returned: 2,
+        edited: 1,
         limit: Duration::from_secs(120),
     };
     crash(SEED, &length)
@@ -460,6 +628,8 @@ fn many_killed_updates_keep_every_file_and_finish() -> io::Result<()> {
         rounds: 100,
         time: Duration::from_secs(120),
         between: 25,
+        returned: 5,
+        edited: 1,
         limit: Duration::from_secs(600),
     };
     (SEED + 1..=SEED + 20).try_for_each(|seed| crash(seed, &length))
