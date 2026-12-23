@@ -10,7 +10,7 @@ use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
 pub(in crate::service) struct Owner {
-    auth: Option<Auth>,
+    pub(super) auth: Option<Auth>,
     listing: Listing,
 }
 
@@ -233,20 +233,27 @@ impl Owner {
         Ok(Self::new(Auth::piped(transport, read_token(input)?)))
     }
 
-    /// How long until the next automatic sign-in. `None` while it needs the user.
-    pub(in crate::service) fn next_sign_in(&self, profile: &Profile) -> Option<Duration> {
+    /// How long until the next automatic sign-in or the end of an unused link code. `None` while
+    /// only the user can continue.
+    pub(in crate::service) fn next_sign_in(
+        &self,
+        profile: &Profile,
+        now: Instant,
+    ) -> Option<Duration> {
         let auth = self.auth.as_ref()?;
         let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);
-        auth.state.wait(Instant::now()).filter(|_| !stopped)
+        auth.state
+            .wait(now)
+            .filter(|_| !stopped || auth.state.linking())
     }
 
-    /// Start the automatic sign-in if its time has come.
-    pub(in crate::service) fn begin_sign_in(&mut self, profile: &Profile) -> bool {
-        self.next_sign_in(profile) == Some(Duration::ZERO)
-            && self
-                .auth
-                .as_mut()
-                .is_some_and(|auth| auth.state.begin(Instant::now()))
+    /// End an unused link code, and start the automatic sign-in if its time has come.
+    pub(in crate::service) fn begin_sign_in(&mut self, profile: &Profile, now: Instant) -> bool {
+        if let Some(auth) = &mut self.auth {
+            auth.state.expire(now);
+        }
+        self.next_sign_in(profile, now) == Some(Duration::ZERO)
+            && self.auth.as_mut().is_some_and(|auth| auth.state.begin(now))
     }
 
     /// Try the saved sign-in, unless only the user can continue.
@@ -393,7 +400,12 @@ impl Owner {
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
-            if !stopped && let Some(auth) = &self.auth {
+            // A failed sign-in must not keep Sync stopped, or neither the automatic tries nor
+            // `restore` and `login` could repair it. The reply says why nobody is signed in.
+            if !stopped
+                && self.sign_in().await.is_ok()
+                && let Some(auth) = self.auth.as_ref().filter(|auth| auth.account().is_some())
+            {
                 auth.ready()?;
                 self.verify_folders(profile).await?;
             }

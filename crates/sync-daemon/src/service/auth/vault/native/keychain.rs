@@ -1,5 +1,6 @@
 use super::driver::{Check, UNLOCK, command, finish, phase, reload_and_logout, run};
-use super::{Failure, OsVault, SignIn, macos, sign_in};
+use super::{Failure, OsVault, SignIn, Vault, macos, sign_in};
+use keyring::credential::CredentialApi;
 use security_framework::os::macos::keychain::SecKeychain;
 use std::ffi::c_void;
 use std::path::Path;
@@ -71,6 +72,7 @@ fn roundtrip(root: &Path, path: &str) -> Check<String> {
     security(root, "unlock-keychain", &["-p", UNLOCK, path])?;
     preferences(root, &format!("\"{path}\""))?;
     phase(root, "save")?;
+    phase(root, "quiet")?;
     restricted_item(root, path)?;
     security(root, "lock-keychain", &[path])?;
     let locked = phase(root, "locked");
@@ -133,6 +135,53 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: *const c_void);
+}
+
+/// Notes for each read whether the Keychain could open a dialog.
+#[derive(Default)]
+struct Probe(std::sync::Mutex<Vec<bool>>);
+
+impl CredentialApi for Probe {
+    fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
+        Err(keyring::Error::NoEntry)
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        let allowed = SecKeychain::user_interaction_allowed().unwrap();
+        self.0.lock().unwrap().push(allowed);
+        Err(keyring::Error::NoEntry)
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        Err(keyring::Error::NoEntry)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Dialogs are off in every other part of this test. The probe never reads a Keychain.
+pub(super) fn expect_quiet_reads() {
+    let allow = |allowed| {
+        // SAFETY: The call takes a flag and changes only this process.
+        assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(allowed) }, 0);
+    };
+    let allowed = || SecKeychain::user_interaction_allowed().unwrap();
+    allow(1);
+    let guard = macos::quiet().unwrap();
+    assert!(!allowed());
+    drop(guard);
+    assert!(allowed());
+    let vault = OsVault(keyring::Entry::new_with_credential(Box::new(
+        Probe::default(),
+    )));
+    assert_eq!(vault.load_quietly().err(), Some(Failure::Missing));
+    assert!(allowed());
+    assert_eq!(vault.load().err(), Some(Failure::Missing));
+    let probe = vault.0.get_credential().downcast_ref::<Probe>().unwrap();
+    assert_eq!(*probe.0.lock().unwrap(), [false, true]);
+    allow(0);
 }
 
 pub(super) struct Scratch(Keychain);

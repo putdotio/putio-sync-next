@@ -10,6 +10,8 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
+const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
@@ -61,7 +63,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 37] = [
+const BUGS: [Bug; 40] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -290,8 +292,8 @@ const BUGS: [Bug; 37] = [
         breaks: SIGNS,
         name: "a restart waits for a client to sign in",
         file: SERVICE,
-        from: "if inbox.is_idle() && owner.begin_sign_in(&profile) {",
-        to: "if false && owner.begin_sign_in(&profile) {",
+        from: "if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {",
+        to: "if false && owner.begin_sign_in(&profile, Instant::now()) {",
         catch: Catch::Test("sign_in", "a_restart_continues_downloads_without_a_client"),
     },
     Bug {
@@ -354,9 +356,33 @@ const BUGS: [Bug; 37] = [
         breaks: STOP,
         name: "a stopped service signs in",
         file: DISPATCH,
-        from: ".filter(|_| !stopped)",
-        to: "",
+        from: "!stopped || auth.state.linking()",
+        to: "true",
         catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a start without a sign-in keeps Sync stopped",
+        file: DISPATCH,
+        from: "&& self.sign_in().await.is_ok()",
+        to: "&& self.sign_in().await.map(|()| true)?",
+        catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a restart undoes a sign-out with a closed store",
+        file: VAULT,
+        from: "let marked = mark::set(&self.profile);\n        self.entry()?.remove()?;\n        marked",
+        to: "self.entry()?.remove()?;\n        mark::set(&self.profile)",
+        catch: Catch::Test("sign_in", "a_sign_out_holds_after_a_restart_when_the_store_was_closed"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a 403 from a server in between ends the tries",
+        file: CLIENT,
+        from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
+        to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
+        catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
 ];
 

@@ -51,6 +51,8 @@ pub enum Fault {
     Stall,
     /// Refuse with status 503.
     Unavailable,
+    /// Refuse with status 403 and a web page, as a server in between can do.
+    Blocked,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
     /// Reply as usual, and report that no more requests are allowed for some seconds.
@@ -557,6 +559,11 @@ async fn answer(
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailable",
         )),
+        Some(Fault::Blocked) => Some(Reply {
+            status: StatusCode::FORBIDDEN,
+            headers: Vec::new(),
+            body: Body::Text(Bytes::from_static(b"<html>Blocked</html>")),
+        }),
         Some(Fault::Limited(seconds)) => {
             let mut reply = refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
             reply.headers.push(("Retry-After", seconds.to_string()));
@@ -596,7 +603,7 @@ async fn answer(
     let void = match fault {
         Some(Fault::CutUpload) => true,
         Some(Fault::ShortListing) => !std::mem::take(&mut lock(&state).shortened),
-        Some(Fault::Limited(_) | Fault::Unavailable) => spent,
+        Some(Fault::Limited(_) | Fault::Unavailable | Fault::Blocked) => spent,
         Some(Fault::Corrupt) => length == 0,
         _ => false,
     };

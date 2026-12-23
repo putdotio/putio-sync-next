@@ -166,20 +166,13 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
     let blocked = settled(&path)?;
     assert!(blocked.warning.unwrap().contains("Rate limited"));
     assert!(blocked.account.is_none());
-    for command in [Command::Folders, Command::Start] {
-        assert!(
-            call(&path, command)
-                .unwrap_err()
-                .to_string()
-                .contains("Rate limited")
-        );
-    }
-    let stopped = call(&path, Command::Stop)?;
-    assert!(stopped.stopped);
-    assert!(call(&path, Command::Start).is_err());
-    let failed = call(&path, Command::Snapshot)?;
-    assert!(failed.stopped, "a failed start cleared the durable stop");
-    assert_eq!(failed.cursor, stopped.cursor);
+    let refused = call(&path, Command::Folders).unwrap_err().to_string();
+    assert!(refused.contains("Rate limited"));
+    assert!(call(&path, Command::Stop)?.stopped);
+    let started = call(&path, Command::Start)?;
+    assert!(!started.stopped && started.account.is_none());
+    assert!(started.warning.unwrap().contains("Rate limited"));
+    assert!(call(&path, Command::Stop)?.stopped);
     let other = tempfile::tempdir()?;
     let other_path = configured(&other.path().canonicalize()?, &[])?;
     let fresh = Server::new([ok(VALIDATE, USER)]);

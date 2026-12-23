@@ -99,6 +99,14 @@ fn failures_keep_causes_without_echoing_private_data() {
         (ErrorKind::Api, Some(ApiCode::FileLost))
     );
     redacted(api);
+    for (body, kind) in [
+        (r#"{"error_type":"invalid_scope"}"#, ErrorKind::Auth),
+        ("<html>fixture-api", ErrorKind::Api),
+        ("{}", ErrorKind::Api),
+    ] {
+        net.reply(403, &[], body);
+        assert_eq!(ready(client.account()).unwrap_err().kind, kind, "{body}");
+    }
     net.reply(502, &[], "<html>fixture-api");
     let gateway = ready(client.account()).unwrap_err();
     assert_eq!(gateway.status, Some(502));
@@ -120,7 +128,7 @@ fn failures_keep_causes_without_echoing_private_data() {
     assert!(
         matches!(interrupted.cause, Some(Cause::Transport(ref e)) if e.kind()==io::ErrorKind::Interrupted)
     );
-    assert_eq!(net.take().len(), 6);
+    assert_eq!(net.take().len(), 9);
 }
 
 #[test]

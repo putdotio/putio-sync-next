@@ -1,6 +1,6 @@
 use super::*;
 use crate::service::auth::Owner;
-use crate::service::auth::state::LONGEST;
+use crate::service::auth::state::{LONGEST, State};
 use sync_client::Command;
 use sync_core::profile::Profile;
 
@@ -121,21 +121,190 @@ fn an_unused_link_code_holds_automatic_tries_until_it_expires() {
     });
 }
 
+fn profile() -> (tempfile::TempDir, Profile) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "download_limit_kib = 1\n").unwrap();
+    let profile = Profile::open(dir.path()).unwrap();
+    (dir, profile)
+}
+
 #[test]
 fn stop_holds_automatic_tries_and_status_says_so() {
     run(async {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        std::fs::write(path.join("config.toml"), "download_limit_kib = 1\n").unwrap();
-        let mut profile = Profile::open(path).unwrap();
+        let (dir, mut profile) = profile();
+        let now = Instant::now();
         let api = Server::new([]);
         let mut owner = Owner::new(api.auth(&saved()));
-        assert_eq!(owner.next_sign_in(&profile), Some(Duration::ZERO));
-        let stopped = owner.dispatch(&mut profile, path, Command::Stop);
+        assert_eq!(owner.next_sign_in(&profile, now), Some(Duration::ZERO));
+        let stopped = owner.dispatch(&mut profile, dir.path(), Command::Stop);
         let warning = stopped.await.unwrap().warning.unwrap();
         assert!(warning.contains("Sync signs in after start."), "{warning}");
-        assert_eq!(owner.next_sign_in(&profile), None);
-        assert!(!owner.begin_sign_in(&profile));
+        assert_eq!(owner.next_sign_in(&profile, now), None);
+        assert!(!owner.begin_sign_in(&profile, now));
         api.done();
+    });
+}
+
+#[test]
+fn an_expired_link_code_shows_the_earlier_reason_again() {
+    run(async {
+        for stopped in [false, true] {
+            let (dir, mut profile) = profile();
+            let api = Server::new([reply(VALIDATE, 401, TOKEN), ok(START, CODE)]);
+            let mut owner = Owner::new(api.auth(&saved()));
+            assert!(owner.sign_in().await.is_err());
+            let linked = owner.dispatch(&mut profile, dir.path(), Command::Login);
+            assert!(linked.await.unwrap().warning.unwrap().contains("link code"));
+            profile.stop(stopped).unwrap();
+            let end = Instant::now() + LIFETIME;
+            assert!(owner.next_sign_in(&profile, end - LIFETIME).is_some());
+            assert!(!owner.begin_sign_in(&profile, end));
+            assert_eq!(owner.next_sign_in(&profile, end), None);
+            let status = owner.glance(&profile).unwrap().warning.unwrap();
+            assert_eq!(status, "Not signed in. Credential refused. Sign in again.");
+            api.done();
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    Trying,
+    Waiting,
+    Linking,
+    Active,
+    Refused,
+    Out,
+}
+use At::{Active, Linking, Out, Refused, Trying, Waiting};
+
+fn at(owner: &Owner) -> At {
+    match owner.auth.as_ref().unwrap().state {
+        State::Trying(_) => Trying,
+        State::Waiting(_) => Waiting,
+        State::Linking(..) => Linking,
+        State::Active(_) => Active,
+        State::Refused(_) => Refused,
+        State::Out(_) => Out,
+    }
+}
+
+const COMMANDS: [&str; 6] = ["stop", "start", "login", "restore", "logout", "folders"];
+
+fn command(name: &str) -> Command {
+    match name {
+        "stop" => Command::Stop,
+        "start" => Command::Start,
+        "login" => Command::Login,
+        "restore" => Command::Restore,
+        "logout" => Command::Logout,
+        _ => Command::Folders,
+    }
+}
+
+/// What each command does while Sync runs and only a password dialog opens the store: whether it
+/// succeeds, and the next state. `folders` stands for every command that needs an account.
+#[rustfmt::skip]
+const TABLE: [(At, [(bool, At); 6]); 6] = [
+    //          stop             start            login            restore         logout       folders
+    (Trying,  [(true, Trying),  (true, Waiting), (true, Linking), (true, Active), (true, Out), (false, Waiting)]),
+    (Waiting, [(true, Waiting), (true, Waiting), (true, Linking), (true, Active), (true, Out), (false, Waiting)]),
+    (Linking, [(true, Linking), (true, Linking), (true, Linking), (true, Active), (true, Out), (false, Linking)]),
+    (Active,  [(true, Active),  (true, Active),  (false, Active), (true, Active), (true, Out), (true, Active)]),
+    (Refused, [(true, Refused), (true, Refused), (true, Linking), (true, Active), (true, Out), (false, Refused)]),
+    (Out,     [(true, Out),     (true, Out),     (true, Linking), (false, Out),   (true, Out), (false, Out)]),
+];
+
+/// The requests of a command that succeeds.
+fn requests(name: &str, from: At) -> Vec<Reply> {
+    match (name, from) {
+        ("login", Trying | Waiting | Linking | Refused | Out) => vec![ok(START, CODE)],
+        ("restore", Trying | Waiting | Linking | Refused) => vec![ok(VALIDATE, USER)],
+        ("folders", Active) => vec![ok(VALIDATE, USER), root(), ok(VALIDATE, USER)],
+        _ => Vec::new(),
+    }
+}
+
+/// The commands that sign in from a state, with a password dialog or a new link.
+fn way_out(from: At, stopped: bool) -> Vec<&'static str> {
+    let start = stopped.then_some("start");
+    let sign_in = match from {
+        Active => None,
+        Trying | Waiting => Some("restore"),
+        Linking | Refused | Out => Some("login"),
+    };
+    start.into_iter().chain(sign_in).collect()
+}
+
+#[test]
+fn no_state_and_command_leave_the_user_without_a_way_to_sign_in() {
+    run(async {
+        for (from, row) in TABLE {
+            for stopped in [false, true] {
+                for (name, (succeeds, next)) in COMMANDS.into_iter().zip(row) {
+                    let case = format!("{from:?}, stopped {stopped}, {name}");
+                    let blocked = stopped && matches!(name, "login" | "restore" | "folders");
+                    let (succeeds, next) = match blocked {
+                        true => (false, from),
+                        false => (succeeds, next),
+                    };
+                    let stops = name == "stop" || stopped && name != "start";
+                    let way = way_out(next, stops);
+                    let setup = match from {
+                        Trying | Waiting | Out => Vec::new(),
+                        Linking => vec![ok(START, CODE)],
+                        Active => vec![ok(VALIDATE, USER)],
+                        Refused => vec![reply(VALIDATE, 401, TOKEN)],
+                    };
+                    let asked = succeeds.then(|| requests(name, from));
+                    let api = Server::new(
+                        setup
+                            .into_iter()
+                            .chain(asked.into_iter().flatten())
+                            .chain(way.iter().flat_map(|name| requests(name, next))),
+                    );
+
+                    let (dir, mut profile) = profile();
+                    let vault = saved();
+                    let mut owner = Owner::new(api.auth(&vault));
+                    vault.asks.set(!matches!(from, Active | Refused));
+                    if !matches!(from, Trying | Out) {
+                        assert_eq!(owner.sign_in().await.is_ok(), from == Active, "{case}");
+                    }
+                    let first = match from {
+                        Linking => Some(Command::Login),
+                        Out => Some(Command::Logout),
+                        _ => None,
+                    };
+                    if let Some(first) = first {
+                        owner
+                            .dispatch(&mut profile, dir.path(), first)
+                            .await
+                            .unwrap();
+                    }
+                    vault.asks.set(true);
+                    profile.stop(stopped).unwrap();
+                    assert_eq!(at(&owner), from, "{case}");
+
+                    for (index, name) in std::iter::once(name).chain(way).enumerate() {
+                        owner.auth.as_mut().unwrap().next_login = None;
+                        let result = owner
+                            .dispatch(&mut profile, dir.path(), command(name))
+                            .await;
+                        let status = owner.glance(&profile).unwrap();
+                        assert_eq!(status.account.is_none(), status.warning.is_some(), "{case}");
+                        if index == 0 {
+                            assert_eq!(result.is_ok(), succeeds, "{case}: {:?}", result.err());
+                            assert_eq!((at(&owner), status.stopped), (next, stops), "{case}");
+                        } else {
+                            assert!(result.is_ok(), "{case}, then {name}: {:?}", result.err());
+                        }
+                    }
+                    assert!(matches!(at(&owner), Active | Linking), "{case}");
+                    assert!(!profile.runtime().unwrap().1, "{case}");
+                    api.done();
+                }
+            }
+        }
     });
 }
