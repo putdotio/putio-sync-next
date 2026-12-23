@@ -75,6 +75,7 @@ runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab
 [`Cloud`](crates/sync-lab/src/cloud.rs) is a stateful put.io stand-in built from the SDK contracts.
 A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
+Run `cargo test --frozen -p sync-lab --test crash -- --ignored --nocapture` to kill the daemon 2,000 times during updates. It takes about four minutes.
 
 ## Hunt for plan bugs
 
