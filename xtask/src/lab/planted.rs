@@ -1,10 +1,10 @@
 //! Known bugs that the lab must catch. Each one changes a scratch copy of the sources.
 
-use super::{HUNT_SEED, target, tear};
+use super::{HUNT_SEED, part, target, tear};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
-use std::{env, fs, thread};
+use std::{env, fs};
 
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
@@ -449,47 +449,14 @@ impl Catch {
     }
 }
 
-/// One part of the bugs, as in `2/4`. Bugs with the same kind of check stay together, because
-/// each part first runs its checks without a bug.
-fn part<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
-    let (index, count) = shard.split_once('/')?;
-    let (index, count): (usize, usize) = (index.parse().ok()?, count.parse().ok()?);
-    if index == 0 || index > count || count > bugs.len() {
-        return None;
-    }
+/// One part of the bugs. Those that need the hunt stay together, because each part first runs its
+/// checks without a bug, and a clean hunt is slow.
+fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
+    let (index, count) = part(shard)?;
     bugs.sort_by_key(|bug| !matches!(bug.catch, Catch::Hunt(_)));
-    let edge = |part: usize| part * bugs.len() / count;
-    Some(bugs[edge(index - 1)..edge(index)].to_vec())
-}
-
-/// Every check must pass on the unchanged copy. They run side by side.
-fn passes_clean(copy: &Copy, bugs: &[&Bug]) -> Result<bool, String> {
-    let mut checks: Vec<&Catch> = Vec::new();
-    for bug in bugs {
-        if checks.iter().all(|seen| seen.check() != bug.catch.check()) {
-            copy.build(&bug.catch)?;
-            checks.push(&bug.catch);
-        }
-    }
-    let results: Vec<_> = thread::scope(|scope| {
-        let running: Vec<_> = checks
-            .iter()
-            .map(|catch| scope.spawn(|| copy.run(catch)))
-            .collect();
-        running.into_iter().map(|check| check.join()).collect()
-    });
-    let mut clean = true;
-    for (catch, result) in checks.iter().zip(results) {
-        let (passed, text) = result.map_err(|_| "A check stopped early.")??;
-        let name = catch.check();
-        if passed && catch.passed_in(&text) {
-            println!("passes without a bug: {name}");
-        } else {
-            println!("{text}\nFAILED without a planted bug: {name}");
-            clean = false;
-        }
-    }
-    Ok(clean)
+    let edge = |index: usize| index * bugs.len() / count;
+    let bugs = bugs[edge(index)..edge(index + 1)].to_vec();
+    (!bugs.is_empty()).then_some(bugs)
 }
 
 /// First every check must pass on the unchanged copy. Then each must fail on its bug.
@@ -501,11 +468,24 @@ pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
         return Err(format!("No planted bug has {only:?} in its name."));
     }
     let count = bugs.len();
-    let bugs = part(bugs, shard)
+    let bugs = split(bugs, shard)
         .ok_or_else(|| format!("Use --shard 1/N to N/N, with N up to {count}."))?;
     let copy = Copy::new()?;
-    if !passes_clean(&copy, &bugs)? {
-        return Ok(ExitCode::FAILURE);
+    let mut clean = Vec::new();
+    for bug in &bugs {
+        let name = bug.catch.check();
+        if clean.contains(&name) {
+            continue;
+        }
+        clean.push(name);
+        copy.build(&bug.catch)?;
+        let (passed, text) = copy.run(&bug.catch)?;
+        if !passed || !bug.catch.passed_in(&text) {
+            println!("{text}");
+            println!("FAILED without a planted bug: {name}");
+            return Ok(ExitCode::FAILURE);
+        }
+        println!("passes without a bug: {name}");
     }
     let mut missed = 0;
     for bug in &bugs {
@@ -564,7 +544,7 @@ mod tests {
         let all = || BUGS.iter().collect::<Vec<_>>();
         for count in 1..=BUGS.len() {
             let mut names: Vec<_> = (1..=count)
-                .flat_map(|index| part(all(), &format!("{index}/{count}")).unwrap())
+                .flat_map(|index| split(all(), &format!("{index}/{count}")).unwrap())
                 .map(|bug| bug.name)
                 .collect();
             names.sort_unstable();
@@ -572,9 +552,7 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(names, expected);
         }
-        for wrong in ["", "1", "0/4", "5/4", "1/0", "1/1000", "a/b"] {
-            assert!(part(all(), wrong).is_none(), "{wrong}");
-        }
+        assert!(split(all(), "1/1000").is_none());
     }
 
     #[test]

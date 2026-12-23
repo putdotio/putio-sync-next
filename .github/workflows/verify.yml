@@ -23,10 +23,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: target
+          key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: linux-
       - name: Verify offline, except the lab
         run: bash testing/environments/ci.sh 'cargo xtask doctor && cargo xtask verify --without-lab --json'
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
   lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -37,11 +51,12 @@ jobs:
         id: cache
         with:
           path: target
-          key: lab-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: lab-
+          key: lab-${{ strategy.job-index }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: lab-${{ strategy.job-index }}-
       - name: Test the daemon in the lab offline
-        run: bash testing/environments/ci.sh 'cargo xtask lab test'
+        run: bash testing/environments/ci.sh 'cargo xtask lab test --shard ${{ matrix.shard }}'
       - name: Fill a small drive
+        if: matrix.shard == '4/4'
         env:
           SYNC_LAB_SMALL_DRIVE: ${{ runner.temp }}/small
           CARGO_BUILD_WARNINGS: deny

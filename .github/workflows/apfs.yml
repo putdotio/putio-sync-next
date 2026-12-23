@@ -55,7 +55,7 @@ concurrency:
 
 jobs:
   apfs:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -77,7 +77,7 @@ jobs:
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
           rustc -vV
-          cargo fetch --locked --target aarch64-apple-darwin
+          cargo fetch --locked --target x86_64-apple-darwin
       - name: Check folder policy and planning offline
         env:
           CARGO_NET_OFFLINE: 'true'

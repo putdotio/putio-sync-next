@@ -3,7 +3,6 @@ use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod lab;
-mod programs;
 mod scenario;
 mod sdk_package;
 
@@ -246,33 +245,30 @@ fn main() -> ExitCode {
             ]),
             "Fix Cargo, compiler and Clippy diagnostics.",
         );
-        let mut selections: Vec<&[&str]> = if args.iter().any(|arg| arg == "--without-lab") {
-            vec![&["--workspace", "--exclude", "sync-lab"]]
-        } else {
-            vec![&["--workspace"]]
-        };
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            selections.push(&[
-                "-p",
-                "sync-daemon",
-                "--features",
-                "fixture",
-                "--test",
-                "first_launch",
-                "--test",
-                "recovery",
-            ]);
+        let mut tests = vec!["test", "--frozen", "--workspace"];
+        if args.iter().any(|arg| arg == "--without-lab") {
+            tests.extend(["--exclude", "sync-lab"]);
         }
-        let tested = programs::run(&selections).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            false
-        });
-        passed &= check("tests", tested, "Fix workspace test failures.");
-        passed &= check(
-            "doc-tests",
-            run(&["test", "--frozen", "--workspace", "--doc"]),
-            "Fix the examples in the documentation.",
-        );
+        passed &= check("tests", run(&tests), "Fix workspace test failures.");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            passed &= check(
+                "first-launch",
+                run(&[
+                    "test",
+                    "--frozen",
+                    "-p",
+                    "sync-daemon",
+                    "--features",
+                    "fixture",
+                    "--test",
+                    "first_launch",
+                    "--test",
+                    "recovery",
+                ]),
+                "Run cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery with a PTY and loopback.",
+            );
+        }
         passed &= check(
             "sdk-package",
             sdk_package::verify(),

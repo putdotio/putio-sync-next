@@ -10,7 +10,7 @@ const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
-const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
+const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test --shard I/N or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -64,6 +64,39 @@ fn program(name: &str, release: bool) -> Result<PathBuf, String> {
     }
     let profile = if release { "release" } else { "debug" };
     Ok(target()?.join(profile).join(name))
+}
+
+/// Read a part such as `2/4` as its index from zero and the number of parts.
+fn part(shard: &str) -> Option<(usize, usize)> {
+    let (index, count) = shard.split_once('/')?;
+    let (index, count): (usize, usize) = (index.parse().ok()?, count.parse().ok()?);
+    (1..=count).contains(&index).then(|| (index - 1, count))
+}
+
+/// Run one part of the lab tests. The first part also runs the unit tests.
+fn test(shard: &str) -> Result<ExitCode, String> {
+    let (index, count) = part(shard).ok_or(USAGE)?;
+    let failed = |error: std::io::Error| error.to_string();
+    let mut files = Vec::new();
+    for entry in fs::read_dir("crates/sync-lab/tests").map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        if path.extension().is_some_and(|kind| kind == "rs") {
+            let name = path.file_stem().and_then(|name| name.to_str());
+            files.push(name.ok_or("Use UTF-8 file names.")?.to_owned());
+        }
+    }
+    files.sort_unstable();
+    let mut args = vec!["test", "--frozen", "--no-fail-fast", "-p", "sync-lab"];
+    if index == 0 {
+        args.extend(["--lib", "--bins"]);
+    }
+    for file in files.iter().skip(index).step_by(count) {
+        args.extend(["--test", file]);
+    }
+    if args.len() == 5 {
+        return Err(format!("There are only {} parts.", files.len()));
+    }
+    Ok(ExitCode::from(u8::from(!super::run(&args))))
 }
 
 fn code(status: ExitStatus) -> ExitCode {
@@ -182,14 +215,12 @@ fn hunt(options: &[String]) -> Result<ExitCode, String> {
 pub fn run(args: &[String]) -> ExitCode {
     let seed = UNIX_EPOCH.elapsed().map_or(1, |time| time.as_secs());
     let result = match args {
+        [command] if command == "check" => planted::check("", "1/1"),
         [command, flag, shard] if command == "check" && flag == "--shard" => {
             planted::check("", shard)
         }
-        [command] if command == "check" => planted::check("", "1/1"),
         [command, only] if command == "check" => planted::check(only, "1/1"),
-        [command] if command == "test" => super::programs::run(&[&["-p", "sync-lab"]])
-            .map(|passed| ExitCode::from(u8::from(!passed)))
-            .map_err(|error| error.to_string()),
+        [command, flag, shard] if command == "test" && flag == "--shard" => test(shard),
         [command, rest @ ..] if command == "bench" => bench(rest),
         [command, rest @ ..] if command == "time" => time(rest),
         [command, rest @ ..] if command == "live" => live(rest),
@@ -205,7 +236,16 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::options;
+    use super::{options, part};
+
+    #[test]
+    fn parts_count_from_one() {
+        assert_eq!(part("1/1"), Some((0, 1)));
+        assert_eq!(part("4/4"), Some((3, 4)));
+        for wrong in ["", "1", "0/4", "5/4", "1/0", "a/b"] {
+            assert_eq!(part(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn commands_pass_their_options_to_tear() {
