@@ -301,7 +301,7 @@ impl Profile {
         bindings.check(&parse(&text)?.2)?;
         self.persist(revision, &text, &bindings, None)?;
         self.reads.retain(|account, name| {
-            let root = bindings.root(account, name);
+            let root = bindings.active(account, name);
             root.is_some() && root == self.bindings.root(account, name)
         });
         self.bindings = bindings;

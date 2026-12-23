@@ -131,7 +131,7 @@ fn settled(profile: &Profile, full: &Catalog, pair: &str) -> io::Result<Vec<Plan
         if plan.iter().all(|item| item.action != Action::Checking) {
             return Ok(plan);
         }
-        assert!(Instant::now() < deadline, "{plan:?}");
+        assert!(Instant::now() < deadline, "{} items", plan.len());
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -196,6 +196,43 @@ fn changing_one_folder_pair_keeps_the_reads_of_another() -> io::Result<()> {
     let token = profile.preview(&full, 2, config)?.token.clone();
     profile.apply(&full, &token, |_| Ok(()))?;
     profile.stop(false)?;
+    saved(&disk, 1)
+}
+
+#[test]
+fn failing_saves_do_not_slow_reading() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let files = 1_000;
+    let listed = (0..files).map(|index| entry(100 + index, 2, &format!("{index}.srt"), false));
+    let folders = [entry(1, 0, "Films", true), entry(2, 0, "Music", true)];
+    let mut full = Catalog::new(7, folders.into_iter().chain(listed))?
+        .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    for index in 0..files {
+        full.verify_bytes(100 + index, b"text")?;
+        fs::write(disk.music.join(format!("{index}.srt")), b"text")?;
+    }
+    let profile = disk.configured(&full)?;
+    let db = Connection::open(disk.root.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.execute_batch("BEGIN; SELECT count(*) FROM digests;")
+        .map_err(io::Error::other)?;
+    settled(&profile, &full, "music")?;
+    db.execute_batch("COMMIT").map_err(io::Error::other)?;
+    saved(&disk, files)
+}
+
+#[test]
+fn pausing_a_folder_pair_drops_its_reads_until_the_next_plan() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let mut full = catalog(7)?.with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    full.verify_bytes(6, b"music")?;
+    let mut profile = disk.configured(&full)?;
+    profile.stop(true)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
+    profile.pause(&full, 2, "music", true)?;
+    profile.stop(false)?;
+    thread::sleep(Duration::from_millis(300));
+    profile.pause(&full, 3, "music", false)?;
+    assert_eq!(profile.plan(&full, "music")?[0].action, Action::Checking);
     saved(&disk, 1)
 }
 

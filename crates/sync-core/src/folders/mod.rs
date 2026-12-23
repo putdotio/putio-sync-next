@@ -87,6 +87,12 @@ impl Bindings {
         Some(&self.0.get(&account)?.get(name)?.root)
     }
 
+    /// The folder of a pair that is not paused.
+    pub(crate) fn active(&self, account: u64, name: &str) -> Option<&Root> {
+        let binding = self.0.get(&account)?.get(name)?;
+        (!binding.paused).then_some(&binding.root)
+    }
+
     /// The identity of every paired folder.
     pub(crate) fn scopes(&self) -> io::Result<BTreeSet<Vec<u8>>> {
         let bindings = self.0.values().flat_map(BTreeMap::values);

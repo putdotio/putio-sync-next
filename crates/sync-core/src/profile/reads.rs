@@ -78,20 +78,24 @@ impl Shared {
 
     fn save(&self) -> bool {
         let done = self.lock().done.clone();
-        let saved = (0..SAVE_ATTEMPTS).any(|attempt| {
-            if attempt > 0 {
-                std::thread::sleep(SAVE_PAUSE);
+        let mut result = self.digests.save(&done);
+        for _ in 1..SAVE_ATTEMPTS {
+            if result.is_ok() {
+                break;
             }
-            self.digests.save(&done).is_ok()
-        });
-        let mut state = self.lock();
-        if saved {
-            state.done.drain(..done.len());
-        } else if !state.unsaved {
-            eprintln!("Cannot save which files were read. A restart reads them again.");
+            std::thread::sleep(SAVE_PAUSE);
+            result = self.digests.save(&done);
         }
-        state.unsaved = !saved;
-        saved
+        let mut state = self.lock();
+        let failed = std::mem::replace(&mut state.unsaved, result.is_err());
+        match &result {
+            Ok(()) => drop(state.done.drain(..done.len())),
+            Err(error) if !failed => {
+                eprintln!("Cannot save which files were read. A restart reads them again: {error}");
+            }
+            Err(_) => (),
+        }
+        result.is_ok()
     }
 
     /// Wait for the next file. `None` means the profile closed.
@@ -173,7 +177,8 @@ impl Shared {
                 }
                 _ => (),
             }
-            let full = state.done.len() >= BATCH || last_save.elapsed() >= SAVE_EVERY;
+            let batch = state.done.len() >= BATCH && !state.unsaved;
+            let full = batch || last_save.elapsed() >= SAVE_EVERY;
             let due = full && !state.done.is_empty();
             drop(state);
             if due {
