@@ -149,6 +149,8 @@ pub enum Action {
     Matched,
     /// Wait until the local file has been read.
     Checking,
+    /// Wait until put.io lists a checksum.
+    Unlisted,
     RenameLocal,
     Conflict,
     ReviewMissing(Side),

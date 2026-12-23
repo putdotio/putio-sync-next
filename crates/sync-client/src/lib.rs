@@ -69,6 +69,11 @@ pub enum Command {
         name: String,
         paused: bool,
     },
+    /// Try the downloads again that failed too often.
+    Retry {
+        account: u64,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -171,6 +176,8 @@ pub struct PlanItem {
 pub enum Action {
     /// The local file may already match. Sync is still reading it.
     Checking,
+    /// put.io lists no checksum yet, so Sync cannot check a download.
+    Unlisted,
     Download,
     Upload,
     Conflict,

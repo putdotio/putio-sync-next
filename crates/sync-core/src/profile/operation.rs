@@ -172,13 +172,17 @@ impl Retry {
         })
     }
 
-    pub fn message(&self) -> String {
-        let cause = match self.reason {
+    pub fn cause(&self) -> &'static str {
+        match self.reason {
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
             ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
-        };
+        }
+    }
+
+    pub fn message(&self) -> String {
+        let cause = self.cause();
         let next = if self.attempts >= Self::LIMIT {
             "Check the source, then use operation retry before repeating the step."
         } else {

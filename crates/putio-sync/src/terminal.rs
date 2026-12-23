@@ -88,6 +88,7 @@ fn render(snapshot: Snapshot) -> String {
             for item in plan.items {
                 let action = match item.action {
                     Action::Checking => "Checking existing file",
+                    Action::Unlisted => "Waiting for a checksum from put.io",
                     Action::Download => "Download",
                     Action::Upload => "Upload",
                     Action::Conflict => "Conflict: keep both copies",
@@ -235,7 +236,7 @@ fn watch(profile: &Path) -> io::Result<()> {
 fn folder_command(args: &[String]) -> io::Result<Command> {
     let usage = || {
         io::Error::other(
-            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME]",
+            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME | retry ACCOUNT NAME]",
         )
     };
     let [cmd, rest @ ..] = args else {
@@ -271,6 +272,10 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
         }),
         [op, token] if op == "apply" => Ok(Command::Apply {
             token: token.clone(),
+        }),
+        [op, account, name] if op == "retry" => Ok(Command::Retry {
+            account: number(account)?,
+            name: name.clone(),
         }),
         [op, account, revision, name] if matches!(op.as_str(), "pause" | "resume") => {
             Ok(Command::Pause {

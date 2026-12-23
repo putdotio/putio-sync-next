@@ -66,6 +66,8 @@ struct Pair {
     reading: bool,
     next: VecDeque<Next>,
     later: BTreeMap<Next, Backoff>,
+    /// Files that wait for the user, and why.
+    held: BTreeMap<Next, String>,
     /// The drive has no space for files that miss this many bytes.
     full: Option<u64>,
     space: Backoff,
@@ -85,6 +87,7 @@ impl Pair {
             reading: false,
             next: VecDeque::new(),
             later: BTreeMap::new(),
+            held: BTreeMap::new(),
             full: None,
             space: Backoff::default(),
             trouble: None,
@@ -116,21 +119,35 @@ impl Pair {
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
     /// time, or tell that the user must decide.
     fn fail(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
-        self.trouble("download a file", error);
         let saved = match &next {
             Next::Resume(request) => profile.operation(account, request).ok(),
             Next::Download(_) => None,
         };
+        let saved = saved.and_then(|op| Some((op.mapping.local, op.retry?)));
+        let mut wait = None;
+        if let Some((name, retry)) = saved {
+            let after = retry.automatic_after();
+            if after.is_none() {
+                let cause = retry.cause();
+                let text =
+                    format!("{name} waits after three failed attempts. {cause} Run folders retry.");
+                eprintln!("{text}");
+                self.held.insert(next.clone(), text);
+            }
+            wait = Some(after.map_or(WEEK, |at| {
+                at.duration_since(SystemTime::now()).unwrap_or_default()
+            }));
+        }
+        if !self.held.contains_key(&next) {
+            self.trouble("download a file", error);
+        }
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
-        if let Some(retry) = saved.and_then(|op| op.retry) {
-            let wait = match retry.automatic_after() {
-                Some(at) => at.duration_since(SystemTime::now()).unwrap_or_default(),
-                None => WEEK,
-            };
+        if let Some(wait) = wait {
             later.until = Some(Instant::now() + wait);
         }
         self.survey = self.survey.into_iter().chain(later.until).min();
+        self.recovered();
     }
 
     /// Set aside every file that needs as much space. The smallest of the others goes next, so
@@ -161,7 +178,8 @@ impl Pair {
     }
 
     fn recovered(&mut self) {
-        if self.later.is_empty() && self.full.is_none() && self.checks.failures == 0 {
+        let waits = self.later.keys().any(|next| !self.held.contains_key(next));
+        if !waits && self.full.is_none() && self.checks.failures == 0 {
             self.trouble = None;
         }
     }
@@ -232,10 +250,23 @@ impl Downloads {
             return Some("Downloads wait. put.io does not answer.".into());
         }
         let mut found = self.pairs.iter().filter_map(|(name, pair)| {
-            let trouble = pair.trouble.as_ref()?;
+            let trouble = pair.trouble.as_ref().or(pair.held.values().next())?;
             Some(format!("{name}: {trouble}"))
         });
         found.next()
+    }
+
+    /// Look at put.io again, and try every file of this folder pair.
+    pub(super) fn retry(&mut self, name: &str) {
+        if let Some(pair) = self.pairs.get_mut(name) {
+            pair.later.clear();
+            pair.held.clear();
+            pair.trouble = None;
+            pair.has_space();
+            pair.surveys = Backoff::default();
+            pair.checks = Backoff::default();
+            pair.check = Instant::now();
+        }
     }
 
     /// Ready once a worker ended.
@@ -577,6 +608,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
             pair.next = survey.next;
             let offered: BTreeSet<_> = pair.next.iter().collect();
             pair.later.retain(|next, _| offered.contains(next));
+            pair.held.retain(|next, _| offered.contains(next));
             pair.next
                 .retain(|next| !pair.later.get(next).is_some_and(Backoff::waits));
             let (failed, fresh): (Vec<_>, Vec<_>) = pair

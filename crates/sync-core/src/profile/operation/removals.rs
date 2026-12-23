@@ -449,6 +449,29 @@ impl Profile {
         self.journal.finish(&op, None, observe)
     }
 
+    /// Give the waiting downloads of one folder pair new attempts.
+    pub fn retry_downloads(&mut self, account: u64, pair: &str) -> io::Result<()> {
+        self.running()?;
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        if !settings.pairs.contains_key(pair) {
+            return Err(io::Error::other("Choose a configured folder pair."));
+        }
+        let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
+        for request in requests {
+            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account == account
+                && op.directory.pair == pair
+                && op.resumable_download()
+                && op.retry.is_some()
+                && !self.running.contains(&request)
+            {
+                op.retry = None;
+                self.journal.save(&op, |_| Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop automatic downloads of folder pairs that are no longer configured.
     pub fn drop_orphans(&mut self, account: u64) -> io::Result<()> {
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
