@@ -1180,6 +1180,7 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
         let path = case.local.join(MOVIE);
         assert_eq!(fs::read(&path)?, b"old");
         case.files(&[(2, MOVIE, b"xyz")])?;
+        case.settled_plan()?;
         assert_eq!(case.status(rescan(2))?, Outcome::Committed);
         assert_eq!(fs::read(&path)?, b"xyz");
         fs::remove_file(&path)?;
