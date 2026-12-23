@@ -3,10 +3,13 @@
 
 mod cloud;
 pub mod host;
+mod https;
 mod library;
+pub mod live;
 pub mod meter;
 
 pub use cloud::{ACCOUNT, Cloud, Fault, Link, WINDOW};
+pub use https::Https;
 pub use library::{Item, Library};
 
 use std::fs::{self, Permissions};
@@ -74,29 +77,15 @@ impl Lab {
     }
 
     fn launch(&self, args: &[&str]) -> io::Result<Daemon> {
-        let downloads = self.downloads.map(|(at_once, every)| {
-            let every = every.as_millis();
-            format!("{at_once} {every}")
-        });
-        let alone = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner);
-        let child = Process::new(&self.program)
-            .arg(self.profile())
-            .args(args)
-            .env_clear()
-            .env("HOME", self.root.path())
-            .env(host::ROUTE, self.cloud.address().to_string())
-            .env(host::CERTIFICATE, self.root.path().join("ca.der"))
-            .env(host::SECRETS, self.root.path().join("secrets.json"))
-            .env(host::DOWNLOADS, downloads.unwrap_or_default())
-            .env(meter::METER, self.meter())
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|error| during("start the daemon", error))?;
-        drop(alone);
-        Ok(Daemon {
-            child,
-            profile: self.profile(),
-        })
+        let route = self.cloud.address().to_string();
+        launch(
+            &self.program,
+            self.root.path(),
+            &route,
+            self.downloads,
+            Stdio::inherit(),
+            args,
+        )
     }
 
     /// Start with the saved credential store and wait for local IPC.
@@ -106,12 +95,41 @@ impl Lab {
 
     /// Start with one API token on standard input.
     pub fn headless(&self, token: &str) -> io::Result<Daemon> {
-        let mut daemon = self.launch(&["--token-stdin"])?;
-        if let Some(mut input) = daemon.child.stdin.take() {
-            input.write_all(token.as_bytes())?;
-        }
-        daemon.ready()
+        self.launch(&["--token-stdin"])?.authorize(token)
     }
+}
+
+/// Start `program` with only the private files below `home`.
+fn launch(
+    program: &Path,
+    home: &Path,
+    route: &str,
+    downloads: Option<(usize, Duration)>,
+    log: Stdio,
+    args: &[&str],
+) -> io::Result<Daemon> {
+    let downloads = downloads.map(|(at_once, every)| {
+        let every = every.as_millis();
+        format!("{at_once} {every}")
+    });
+    let profile = home.join("p");
+    let alone = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = Process::new(program)
+        .arg(&profile)
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env(host::ROUTE, route)
+        .env(host::CERTIFICATE, home.join("ca.der"))
+        .env(host::SECRETS, home.join("secrets.json"))
+        .env(host::DOWNLOADS, downloads.unwrap_or_default())
+        .env(meter::METER, home.join("meter"))
+        .stdin(Stdio::piped())
+        .stderr(log)
+        .spawn()
+        .map_err(|error| during("start the daemon", error))?;
+    drop(alone);
+    Ok(Daemon { child, profile })
 }
 
 /// A running daemon process. Dropping it kills the process.
@@ -121,6 +139,14 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Pass one API token on standard input and wait for local IPC.
+    fn authorize(mut self, token: &str) -> io::Result<Self> {
+        if let Some(mut input) = self.child.stdin.take() {
+            input.write_all(token.as_bytes())?;
+        }
+        self.ready()
+    }
+
     fn ready(mut self) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
         while let Err(error) = self.call(Command::Snapshot) {
@@ -171,23 +197,7 @@ impl Daemon {
 
     /// Preview and confirm one download-only folder pair.
     pub fn pair(&self, name: &str, local: &Path, remote: u64) -> io::Result<Snapshot> {
-        let current = self.call(Command::Snapshot)?;
-        let config = format!(
-            "download_limit_kib = {}\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n",
-            current.download_limit_kib,
-        );
-        let preview = self
-            .call(Command::Preview {
-                account: ACCOUNT,
-                revision: current.revision,
-                config,
-            })?
-            .folders
-            .and_then(|folders| folders.preview)
-            .ok_or_else(|| io::Error::other("Preview returned no proposal."))?;
-        self.call(Command::Apply {
-            token: preview.token,
-        })
+        pair(|command| self.call(command), ACCOUNT, name, local, remote)
     }
 
     /// Every item of one plan, fetched page by page.
@@ -242,6 +252,31 @@ impl Daemon {
         self.child.kill()?;
         self.child.wait().map(drop)
     }
+}
+
+fn pair(
+    call: impl Fn(Command) -> io::Result<Snapshot>,
+    account: u64,
+    name: &str,
+    local: &Path,
+    remote: u64,
+) -> io::Result<Snapshot> {
+    let current = call(Command::Snapshot)?;
+    let config = format!(
+        "download_limit_kib = {}\n[folders.{account}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n",
+        current.download_limit_kib,
+    );
+    let preview = call(Command::Preview {
+        account,
+        revision: current.revision,
+        config,
+    })?
+    .folders
+    .and_then(|folders| folders.preview)
+    .ok_or_else(|| io::Error::other("Preview returned no proposal."))?;
+    call(Command::Apply {
+        token: preview.token,
+    })
 }
 
 impl Drop for Daemon {

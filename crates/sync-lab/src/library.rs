@@ -53,6 +53,11 @@ impl Content {
         len
     }
 
+    /// Size and checksum, as put.io lists them.
+    pub fn version(&self) -> (u64, u32) {
+        (self.size(), self.crc32())
+    }
+
     fn crc32(&self) -> u32 {
         let mut hash = crc32fast::Hasher::new();
         let (mut offset, mut buf) = (0, [0; 8192]);

@@ -13,6 +13,8 @@ use std::{env, fs, io};
 use sync_daemon::{Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
+/// The [`ROUTE`] of a live check: public DNS and certificates, as in the shipped program.
+pub const LIVE: &str = "put.io";
 pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
 pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
@@ -34,19 +36,24 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
-    let route: SocketAddr = setting(ROUTE)?
-        .to_string_lossy()
-        .parse()
-        .map_err(io::Error::other)?;
+    let route = setting(ROUTE)?;
+    let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
+    keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
+    if route == LIVE {
+        return Ok(Network {
+            downloads,
+            ..Client::builder().into()
+        });
+    }
+    let route: SocketAddr = route.to_string_lossy().parse().map_err(io::Error::other)?;
     if !route.ip().is_loopback() {
         return Err(io::Error::other("Route the lab to loopback."));
     }
-    keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
     let client = client(route, &fs::read(setting(CERTIFICATE)?)?)?;
     Ok(Network {
         client,
         window: crate::WINDOW,
-        downloads: schedule(&setting(DOWNLOADS)?.to_string_lossy())?,
+        downloads,
     })
 }
 
