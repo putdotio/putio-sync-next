@@ -356,9 +356,10 @@ impl Downloads {
         (found != sync_client::Downloads::default()).then_some(found)
     }
 
-    /// Look at put.io again.
+    /// Look at put.io again. Files that still wait for the user say so again after that.
     pub(super) fn check_now(&mut self, name: &str) {
         if let Some(pair) = self.pairs.get_mut(name) {
+            pair.held.clear();
             pair.checks = Backoff::default();
             pair.check = Instant::now();
         }
@@ -369,7 +370,6 @@ impl Downloads {
         if let Some(pair) = self.pairs.get_mut(name) {
             pair.aside
                 .extend(std::mem::take(&mut pair.later).into_keys());
-            pair.held.clear();
             pair.trouble = None;
             pair.has_space();
             pair.surveys = Backoff::default();

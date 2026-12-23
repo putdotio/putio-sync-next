@@ -388,3 +388,54 @@ fn a_deleted_folder_returns_with_the_newest_versions() -> io::Result<()> {
     assert_eq!(daemon.plan("films")?, []);
     Ok(())
 }
+
+#[test]
+fn a_restored_file_that_put_io_refuses_waits_for_the_user_and_says_why() -> io::Result<()> {
+    const REFUSED: &str = "films: Cannot download bad.mkv: put.io no longer has this file.";
+    const WAITS: &str = "films: bad.mkv waits after three failed attempts. put.io no longer has this file. Run folders retry.";
+    let mut ids = Vec::new();
+    let mut case = Case::new(1, |library, remote| {
+        ids.push(library.file(remote, "bad.mkv", 1_000));
+        ids.push(library.file(remote, "kept.mkv", 1_000));
+    })?;
+    case.lab.downloads = Some((1, Duration::from_millis(400)));
+    let status = |daemon: &Daemon| -> io::Result<String> {
+        Ok(daemon.call(Command::Snapshot)?.warning.unwrap_or_default())
+    };
+    let shows = |daemon: &Daemon, text: &str| until(text, || Ok(status(daemon)? == text));
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    let all = case.listed(&ids)?;
+    case.wait(&all)?;
+    fs::remove_file(case.local.join("bad.mkv"))?;
+    until("not recorded", || Ok(deleted(&daemon)? == ids[..1]))?;
+
+    case.lab.cloud.refuse_file(ids[0], Some(404));
+    restore(&daemon, ids[0])?;
+    shows(&daemon, REFUSED)?;
+    let asked = || {
+        let requests = case.lab.cloud.take_requests();
+        let route = format!("GET /v2/files/{}/download", ids[0]);
+        requests.iter().any(|line| line.starts_with(&route))
+    };
+    asked();
+    case.lab.pass(Duration::from_secs(90))?;
+    until("no second attempt", || Ok(asked()))?;
+    until(WAITS, || {
+        case.lab.pass(Duration::from_secs(60))?;
+        Ok(status(&daemon)? == WAITS)
+    })?;
+    daemon.kill()?;
+    let daemon = case.start()?;
+    shows(&daemon, WAITS)?;
+    asked();
+    thread::sleep(Duration::from_secs(1));
+    assert!(!asked());
+
+    restore(&daemon, ids[0])?;
+    shows(&daemon, REFUSED)?;
+    case.lab.cloud.refuse_file(ids[0], None);
+    restore(&daemon, ids[0])?;
+    case.wait(&all)?;
+    until("still a warning", || Ok(status(&daemon)?.is_empty()))
+}

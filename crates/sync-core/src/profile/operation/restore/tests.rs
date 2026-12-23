@@ -3,6 +3,7 @@ use super::super::{Goal, Next, Started};
 use super::*;
 use crate::folders::{Entry, FileId};
 use crate::planner::Version;
+use crate::profile::Refusal;
 use std::fs;
 use std::io::Write;
 use std::time::SystemTime;
@@ -1373,5 +1374,83 @@ fn a_cancelled_file_in_a_deleted_folder_returns_with_a_restore() -> io::Result<(
     pair.arrives(6, b"added")?;
     assert_eq!(pair.read("Show/05.mkv"), Some(b"added".to_vec()));
     assert_eq!(pair.listed()?, (vec![], vec![2, 3]));
+    Ok(())
+}
+
+impl Pair {
+    /// Let put.io refuse this request at the first moment when it may start. Return its attempts.
+    fn refused(&mut self, request: &str) -> io::Result<u8> {
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let retry = self.profile.operation(7, request)?.retry;
+        let now = retry.map_or_else(SystemTime::now, |retry| retry.after);
+        let Started::Fetch(fetch) = self
+            .profile
+            .start_fetch(7, request, now, read, |_| Ok(()))?
+        else {
+            panic!("nothing to fetch");
+        };
+        let fetched = fetch.run(|| false, |_, _, _| Err(Refusal::Missing.into()));
+        assert!(self.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let retry = self.profile.operation(7, request)?.retry;
+        Ok(retry.map_or(0, |retry| retry.attempts))
+    }
+
+    /// The files that a survey offers, and why the others wait.
+    fn waiting(&mut self) -> io::Result<(Vec<Next>, Vec<String>)> {
+        let source = Source::new(self.catalog.clone(), Default::default())?;
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let stuck = survey.stuck.into_iter().map(|(_, error)| error.to_string());
+        Ok((survey.next.into(), stuck.collect()))
+    }
+}
+
+#[test]
+fn a_restored_file_that_put_io_refuses_waits_until_the_user_asks_again() -> io::Result<()> {
+    const WHY: &str = "put.io no longer has this file.";
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = library(&FILES[..1])?;
+    let request = pair.request(2)?;
+    assert_eq!(pair.refused(&request)?, 1);
+    pair.complete(&request, b"one")?;
+    pair.delete("Show/01.mkv")?;
+    assert_eq!(pair.survey()?, []);
+    let key = pair.profile.operation(7, &request)?.pair_key()?;
+    let removed = pair.profile.journal.last_download(&key, 2);
+    let removed = removed.expect("a record");
+    assert!(matches!(removed.outcome, Outcome::Removed(_)));
+    assert_eq!((removed.lost, removed.retry), (0, None));
+
+    pair.restore(2)?;
+    let path = pair.private("runtime.sqlite");
+    rusqlite::Connection::open(path)
+        .and_then(|db| db.execute_batch("PRAGMA user_version=6"))
+        .expect("the version of restore");
+    pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    for attempt in 1..=3 {
+        assert_eq!(pair.refused(&request)?, attempt);
+        pair = pair.reopen()?;
+        assert_eq!(pair.waiting()?, (vec![], vec![WHY.into()]));
+    }
+    let next = Next::Resume(request.clone());
+    pair.restore(2)?;
+    assert_eq!(pair.waiting()?, (vec![next], vec![]));
+    for attempt in 1..=3 {
+        assert_eq!(pair.refused(&request)?, attempt);
+    }
+
+    pair.catalog = library(&[(12, SHOW, "01.mkv", b"one")])?;
+    let mut offered = Vec::new();
+    for _ in 0..4 {
+        offered = pair.survey()?;
+    }
+    assert_eq!(offered, [Next::Download(12)]);
+    let request = pair.request(12)?;
+    assert_eq!(pair.profile.operation(7, &request)?.retry, None);
+    pair.complete(&request, b"one")?;
+    assert_eq!(pair.read("Show/01.mkv").as_deref(), Some(&b"one"[..]));
+    assert_eq!(pair.waiting()?, (vec![], vec![]));
     Ok(())
 }

@@ -58,8 +58,9 @@ impl Poll {
 
 impl Profile {
     /// Remember that the user wants a deleted file back, or every deleted file below a folder. The
-    /// next surveys download them. The wish lasts until the file is published, matches again or
-    /// is gone from put.io, or until the folder pair ends or changes its mode.
+    /// next surveys download them, with new attempts if they waited for `folders retry`. The wish
+    /// lasts until the file is published, matches again or is gone from put.io, or until the folder
+    /// pair ends or changes its mode.
     pub fn restore(&mut self, catalog: &Catalog, name: &str, id: u64) -> io::Result<()> {
         self.running()?;
         let poll = self.poll(catalog, name)?;
@@ -83,6 +84,12 @@ impl Profile {
             return Err(io::Error::other(format!(
                 "Nothing with ID {id} was deleted on this computer. Run plan to list deleted files."
             )));
+        }
+        for &file in &files {
+            self.running.forget_attempts(&(key.clone(), file));
+            if let Some(op) = self.journal.download(&key, file)? {
+                self.renew_attempts(op)?;
+            }
         }
         self.journal.begin_restores(&key, &files, catalog.age)
     }

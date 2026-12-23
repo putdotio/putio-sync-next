@@ -747,16 +747,22 @@ impl Profile {
         self.running.forget_all_attempts();
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
-            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
-            if op.directory.account == account
-                && op.directory.pair == pair
-                && op.resumable_download()
-                && (op.lost > 0 || op.retry.is_some())
-                && !self.running.contains(&request)
-            {
-                (op.lost, op.retry) = (0, None);
-                self.journal.save(&op, |_| Ok(()))?;
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account == account && op.directory.pair == pair {
+                self.renew_attempts(op)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Give one waiting download new attempts.
+    pub(super) fn renew_attempts(&mut self, mut op: Operation) -> io::Result<()> {
+        if op.resumable_download()
+            && (op.lost > 0 || op.retry.is_some())
+            && !self.running.contains(&op.id)
+        {
+            (op.lost, op.retry) = (0, None);
+            self.journal.save(&op, |_| Ok(()))?;
         }
         Ok(())
     }
