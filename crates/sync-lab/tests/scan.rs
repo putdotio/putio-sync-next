@@ -160,7 +160,8 @@ fn a_rate_limit_pauses_every_parallel_request() -> io::Result<()> {
     assert!(error.contains("Rate limited"), "{error}");
     thread::sleep(Duration::from_millis(200));
     let sent = shows.lab.cloud.take_requests().len();
-    assert!((31..=30 + LANES).contains(&sent), "{sent}");
+    // Until the refusal arrives, each parallel lane can finish a request and send another.
+    assert!((31..=30 + 2 * LANES).contains(&sent), "{sent}");
     assert!(shows.daemon.plan("shows").is_err());
     assert_eq!(shows.lab.cloud.take_requests(), [""; 0]);
     Ok(())
