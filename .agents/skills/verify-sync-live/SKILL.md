@@ -9,16 +9,17 @@ This changes files on a real account. Get the account owner's approval for each 
 Pass `verify-sync-lab` first. Commands and exit codes are in
 [CONTRIBUTING](../../../CONTRIBUTING.md#check-downloads-with-a-real-account).
 
-synced-at: `6707d939580b2bed04d54aa6acc48bebc6e0b3de`
+synced-at: `4006f40287cf8543d97e1b085cb6607354250c0b`
 
-Last green run, 23 December 2026, 87 seconds:
+Last green run, 23 December 2026, 85 seconds:
 
 | Step | Result |
 | --- | --- |
-| Killed | resumed at 6.01 of 16 MiB within 0.7 s |
-| Stopped | resumed at 4.54 of 12 MiB within 0.6 s |
-| Files | 3 of 3 match by SHA-256 |
-| put.io folder | unchanged, then deleted |
+| Killed | resumed at 6.01 of 16 MiB within 0.6 s |
+| Stopped | resumed at 4.60 of 12 MiB within 0.5 s |
+| Overwritten on put.io | new ID, and the local copy was updated within 2.0 s |
+| Files | 3 of 3 match by SHA-256, no second copy |
+| put.io folder | unchanged by Sync, then deleted |
 
 ## Run
 
