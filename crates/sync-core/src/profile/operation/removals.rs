@@ -3,8 +3,8 @@ mod tests;
 
 use super::super::journal::scope;
 use super::{
-    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, Rescan, Source,
-    Stage, Stream, Unpublished, move_exclusive, stale, unattended,
+    Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
+    Retry, Source, Stage, Stream, Unpublished, move_exclusive, stale, unattended,
 };
 use crate::folders::{
     Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, create_folders,
@@ -444,6 +444,8 @@ impl Profile {
                 && !self.running.contains(&id)
                 && !self.fits(&op, scan, catalog)?
             {
+                let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
+                self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
             }
         }
@@ -505,6 +507,21 @@ impl Profile {
         }
     }
 
+    /// Let the next request for the same file continue with the attempts and the wait of this one.
+    fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
+        let retry = if lost {
+            let reason = ReadFailure::Lost;
+            Some(Retry::after(op.retry, SystemTime::now(), reason)?)
+        } else {
+            op.retry
+        };
+        if let Some(retry) = retry {
+            let file = (op.pair_key()?, op.mapping.id);
+            self.running.keep_attempts(file, op.content, retry);
+        }
+        Ok(())
+    }
+
     fn drop_download(
         &mut self,
         mut op: Operation,
@@ -558,6 +575,7 @@ impl Profile {
         if !settings.pairs.contains_key(pair) {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
+        self.running.forget_all_attempts();
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
@@ -710,6 +728,7 @@ impl Profile {
         if !ready {
             // Something is missing. The drive can have disappeared in the meantime.
             present()?;
+            self.keep_attempts(&op, true)?;
             return self.drop_download(op, |_| Ok(()));
         }
         op.outcome = Outcome::Verified(op.receipt().ok_or_else(stale)?);

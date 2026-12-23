@@ -6,9 +6,11 @@ mod tests;
 
 use super::stage::{Stage, failed_write};
 use super::{
-    Boundary, Change, Goal, Operation, Outcome, Profile, Source, StreamFailure, stale, unattended,
+    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, stale,
+    unattended,
 };
 use crate::folders::Reading;
+use crate::planner::Version;
 use crate::profile::Deadlines;
 use rustix::fs::{Mode, OFlags, openat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +29,8 @@ pub(in crate::profile) struct Running {
     leases: BTreeMap<String, Weak<Deadlines>>,
     /// What each worker found when it read the file that its download replaces.
     replaced: BTreeMap<String, Reading>,
+    /// The attempts of dropped downloads. The next request for the same version continues them.
+    dropped: BTreeMap<(Vec<u8>, u64), (Version, Retry)>,
 }
 
 impl Running {
@@ -48,6 +52,23 @@ impl Running {
     /// Take what the worker found in the file that this download replaces.
     pub(super) fn take_replaced(&mut self, id: &str) -> Option<Reading> {
         self.replaced.remove(id)
+    }
+
+    pub(super) fn attempts(&self, file: &(Vec<u8>, u64), version: Version) -> Option<Retry> {
+        let (dropped, retry) = self.dropped.get(file)?;
+        (*dropped == version).then_some(*retry)
+    }
+
+    pub(super) fn keep_attempts(&mut self, file: (Vec<u8>, u64), version: Version, retry: Retry) {
+        self.dropped.insert(file, (version, retry));
+    }
+
+    pub(super) fn forget_attempts(&mut self, file: &(Vec<u8>, u64)) {
+        self.dropped.remove(file);
+    }
+
+    pub(super) fn forget_all_attempts(&mut self) {
+        self.dropped.clear();
     }
 
     fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
@@ -285,7 +306,7 @@ impl Profile {
             Err(error) => {
                 let failed = error.get_ref();
                 if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
-                    if grew && current.retry.is_some_and(|retry| !retry.damaged()) {
+                    if grew && current.retry.is_some_and(|retry| !retry.persists()) {
                         current.retry = None;
                     }
                     return self.defer_read(&mut current, now, error, &mut observe);
@@ -310,7 +331,7 @@ impl Profile {
         observe(Boundary::StageWritten)?;
         self.check_scratch(&current)?;
         current.outcome = Outcome::Staged(current.staged_copy(&self.seen, &scratch)?);
-        current.retry = None;
+        current.retry = current.retry.filter(Retry::lost);
         self.journal.save(&current, &mut observe)?;
         observe(Boundary::Staged)?;
         Ok(current)

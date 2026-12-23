@@ -93,6 +93,8 @@ enum ReadFailure {
     Disconnected,
     Busy,
     Damaged,
+    /// The staged file disappeared or changed.
+    Lost,
 }
 
 #[derive(Debug)]
@@ -131,8 +133,13 @@ impl Retry {
         io::Error::new(kind, StreamFailure(error))
     }
 
-    fn damaged(&self) -> bool {
-        self.reason == ReadFailure::Damaged
+    /// New bytes do not prove that this problem is over.
+    fn persists(&self) -> bool {
+        matches!(self.reason, ReadFailure::Damaged | ReadFailure::Lost)
+    }
+
+    fn lost(&self) -> bool {
+        self.reason == ReadFailure::Lost
     }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {
@@ -158,7 +165,11 @@ impl Retry {
             }
             _ => return Err(error),
         };
-        let attempts = previous.map_or(1, |r| r.attempts + 1);
+        Self::after(previous, now, reason)
+    }
+
+    fn after(previous: Option<Self>, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
+        let attempts = previous.map_or(1, |r| (r.attempts + 1).min(Self::LIMIT));
         let backoff = 1000_u64 << (attempts - 1);
         let jitter = getrandom::u64().map_err(|_| io::Error::other("Cannot schedule retry."))?
             % (backoff / 2);
@@ -178,6 +189,7 @@ impl Retry {
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
             ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
+            ReadFailure::Lost => "Its unfinished file disappeared or changed.",
         }
     }
 
@@ -997,12 +1009,17 @@ impl Profile {
             upload: None,
             retry: None,
         };
+        let key = (op.pair_key()?, remote);
+        if op.automatic() {
+            op.retry = self.running.attempts(&key, content);
+        }
         op.validate(request)?;
         op.original(&self.seen, &poll)?;
         self.check_download_overlap(&op)?;
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
+        self.running.forget_attempts(&key);
         observe(Boundary::Intent)?;
         Ok(op)
     }
@@ -1486,7 +1503,7 @@ impl Profile {
             | Outcome::Removed(_)
             | Outcome::Recovered(_) => return Ok(op),
         };
-        op.retry = None;
+        op.retry = op.retry.filter(Retry::lost);
         self.journal.save(&op, &mut observe)?;
         observe(phase)?;
         Ok(op)

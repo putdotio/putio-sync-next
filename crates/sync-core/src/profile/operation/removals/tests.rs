@@ -112,16 +112,23 @@ impl Pair {
         }
     }
 
+    /// The first moment at which this request may continue.
+    fn ready(&self, request: &str) -> io::Result<SystemTime> {
+        let retry = self.profile.operation(7, request)?.retry;
+        let after = retry.and_then(|retry| retry.automatic_after());
+        Ok(SystemTime::now().max(after.unwrap_or(SystemTime::UNIX_EPOCH)))
+    }
+
     fn publish(&mut self, fetched: Fetched) -> io::Result<Outcome> {
         let request = fetched.operation().id.clone();
-        let now = SystemTime::now();
+        let now = self.ready(&request)?;
         self.profile.finish_fetch(fetched, now, |_| Ok(()))?;
         self.commit(&request)
     }
 
     fn commit(&mut self, request: &str) -> io::Result<Outcome> {
         let read = || Source::new(self.catalog.clone(), Default::default());
-        let now = SystemTime::now();
+        let now = self.ready(request)?;
         let profile = &mut self.profile;
         profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
         let op = profile.advance(7, request, Goal::Commit, now, read, |_| Ok(()))?;
@@ -131,7 +138,7 @@ impl Pair {
     /// Fetch what is missing, if anything, and publish the file.
     fn complete(&mut self, request: &str, bytes: &[u8]) -> io::Result<Outcome> {
         let read = || Source::new(self.catalog.clone(), Default::default());
-        let now = SystemTime::now();
+        let now = self.ready(request)?;
         let profile = &mut self.profile;
         let started = profile.start_fetch(7, request, now, read, |_| Ok(()))?;
         let Started::Fetch(fetch) = started else {

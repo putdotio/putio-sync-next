@@ -139,9 +139,7 @@ impl Pair {
                 eprintln!("{text}");
                 self.held.insert(next.clone(), text);
             }
-            wait = Some(after.map_or(WEEK, |at| {
-                at.duration_since(SystemTime::now()).unwrap_or_default()
-            }));
+            wait = after.map_or(Some(WEEK), |at| at.duration_since(SystemTime::now()).ok());
         }
         if !self.held.contains_key(&next) {
             self.trouble("download a file", error);

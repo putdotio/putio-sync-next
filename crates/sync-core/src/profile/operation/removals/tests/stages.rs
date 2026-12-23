@@ -52,15 +52,31 @@ impl Pair {
     }
 
     fn stop_at(&mut self, state: State, apart: bool) -> io::Result<(String, PathBuf)> {
+        let request = self.request_in(apart)?;
+        let stage = self.stop_request(&request, state, SystemTime::now())?;
+        Ok((request, stage))
+    }
+
+    fn request_in(&mut self, apart: bool) -> io::Result<String> {
         OTHER_DEVICE.set(apart);
         let request = self.request(2);
         OTHER_DEVICE.set(false);
         let request = request?;
+        let op = self.profile.operation(7, &request)?;
+        assert_eq!(op.staging.is_some(), apart);
+        Ok(request)
+    }
+
+    fn stop_request(
+        &mut self,
+        request: &str,
+        state: State,
+        now: SystemTime,
+    ) -> io::Result<PathBuf> {
         let read = || Source::new(self.catalog.clone(), Default::default());
-        let now = SystemTime::now();
         let started = self
             .profile
-            .start_fetch(7, &request, now, read, |_| Ok(()))?;
+            .start_fetch(7, request, now, read, |_| Ok(()))?;
         let Started::Fetch(fetch) = started else {
             panic!("nothing to fetch");
         };
@@ -79,15 +95,14 @@ impl Pair {
         assert_eq!(finished.is_err(), partial);
         if state == State::Verified {
             let profile = &mut self.profile;
-            profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
+            profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
         }
-        let op = self.profile.operation(7, &request)?;
-        assert_eq!(op.staging.is_some(), apart);
+        let op = self.profile.operation(7, request)?;
         let folder = match &op.staging {
             Some(staging) => self.local.join(staging.name()),
             None => self.local.with_file_name("profile"),
         };
-        Ok((request, folder.join(op.stage())))
+        Ok(folder.join(op.stage()))
     }
 
     fn attempt(&mut self, next: Next, now: SystemTime) -> io::Result<()> {
@@ -420,5 +435,62 @@ fn a_request_from_an_older_version_keeps_its_staged_file() -> io::Result<()> {
         pair.assert_dropped(&request, "old")?;
         assert_eq!(fs::read(&stage)?, bytes);
     }
+    Ok(())
+}
+
+#[test]
+fn a_stage_that_keeps_disappearing_is_held_after_three_downloads() -> io::Result<()> {
+    for state in STATES {
+        for apart in [false, true] {
+            let case = format!("{state:?} apart: {apart}");
+            let mut pair = Pair::new(&[(2, "a", NEW)])?;
+            let mut request = pair.request_in(apart)?;
+            let mut now = SystemTime::now();
+            for attempt in 1..=3 {
+                let began = SystemTime::now();
+                fs::remove_file(pair.stop_request(&request, state, now)?)?;
+                assert_eq!(pair.survey()?, [Next::Download(2)], "{case}");
+                pair.assert_dropped(&request, &case)?;
+                request = pair.request_in(apart)?;
+                assert_eq!(pair.survey()?, [Next::Resume(request.clone())], "{case}");
+                let retry = pair.profile.operation(7, &request)?.retry;
+                let retry = retry.expect("a retry");
+                assert_eq!(retry.attempts, attempt, "{case}");
+                assert!(retry.after >= began + Duration::from_secs(1 << (attempt - 1)));
+                assert_eq!(retry.automatic_after().is_none(), attempt == 3, "{case}");
+                assert!(retry.cause().contains("disappeared"), "{case}");
+                now = retry.after;
+            }
+            let mut pair = pair.reopen()?;
+            let held = pair.attempt(Next::Resume(request), now).unwrap_err();
+            assert!(held.to_string().contains("disappeared"), "{case}: {held}");
+            let listed = std::mem::replace(&mut pair.catalog, listing(&[(2, "a", b"newest")])?);
+            assert_eq!(pair.survey()?, [Next::Download(2)], "{case}");
+            let newer = pair.request(2)?;
+            assert_eq!(pair.profile.operation(7, &newer)?.retry, None, "{case}");
+            pair.catalog = listed;
+            pair.survey()?;
+
+            let request = pair.request_in(apart)?;
+            fs::remove_file(pair.stop_request(&request, state, now)?)?;
+            pair.survey()?;
+            pair.profile.retry_downloads(7, "films")?;
+            let request = pair.request_in(apart)?;
+            assert_eq!(pair.profile.operation(7, &request)?.retry, None, "{case}");
+            assert_eq!(pair.settle()?, [""; 0], "{case}");
+            pair.assert_complete(&case)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(false, Boundary::Ambiguous)?;
+    fs::remove_file(pair.private(&format!("{request}.stage")))?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let next = pair.request(2)?;
+    let retry = pair.profile.operation(7, &next)?.retry;
+    assert_eq!(retry.map(|retry| retry.attempts), Some(1));
     Ok(())
 }

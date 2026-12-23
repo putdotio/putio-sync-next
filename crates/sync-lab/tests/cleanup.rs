@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::Command;
-use sync_lab::{Lab, Library, Link};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const SIZE: u64 = 6_000_000;
@@ -85,5 +85,53 @@ fn a_dropped_download_frees_its_space() -> io::Result<()> {
     assert!(staged(&lab.profile())?.is_empty());
     assert_eq!(old.metadata()?.nlink(), 0);
     assert!(!holds_deleted(daemon.id())?);
+    Ok(())
+}
+
+#[test]
+fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let remote = library.folder(0, "Films");
+    let film = library.file(remote, "film.mkv", SIZE);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    lab.cloud.take_requests();
+    lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(1),
+    });
+    daemon.pair("films", &local, remote)?;
+    let held = |daemon: &Daemon| -> io::Result<bool> {
+        for stage in staged(&lab.profile())? {
+            let _ = fs::remove_file(stage);
+        }
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        Ok(warning.is_some_and(|text| {
+            text.contains("film.mkv waits after three failed attempts")
+                && text.contains("disappeared")
+                && text.contains("folders retry")
+        }))
+    };
+    wait("never held", || held(&daemon))?;
+    let downloads = || {
+        let requests = lab.cloud.take_requests().into_iter();
+        let sent = requests.filter(|line| line.starts_with("GET https://s1.put.io/"));
+        sent.count()
+    };
+    assert!((1..=3).contains(&downloads()));
+    thread::sleep(Duration::from_secs(3));
+    assert!(held(&daemon)?);
+    assert_eq!(downloads(), 0);
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    })?;
+    let target = local.join("film.mkv");
+    wait("the file is missing", || target.try_exists())?;
+    let listed = lab.cloud.library(|library| library.bytes(film))?;
+    assert!(fs::read(target)? == listed);
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
 }
