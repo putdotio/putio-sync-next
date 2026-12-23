@@ -677,7 +677,7 @@ impl Profile {
     }
 
     /// Only the first call can authorize one remote effect. Supply a fresh,
-    /// complete listing with verified bytes on each retry. A lost reply can
+    /// complete listing on each retry. A lost reply can
     /// only recover the original ID. Later edits stay outside the baseline.
     pub fn remote_update(
         &mut self,
@@ -1049,7 +1049,7 @@ impl Profile {
                     if found.identity != identity || file.is_some_and(|file| file != found) {
                         return Err(stale());
                     }
-                    let complete = found.content.version == op.content;
+                    let complete = file == Some(found);
                     if op.staging.is_none() && (complete || !op.streamed) {
                         if !complete {
                             op.suffix(found, &read()?)?;
