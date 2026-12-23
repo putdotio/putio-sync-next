@@ -130,6 +130,12 @@ impl Library {
         self.insert(parent, name.into(), Some((content, crc32)))
     }
 
+    /// List a file of any size, for a daemon that must not ask for its bytes.
+    pub fn promise(&mut self, parent: u64, name: impl Into<String>, size: u64) -> u64 {
+        let content = Content::Seeded { seed: 0, size };
+        self.insert(parent, name.into(), Some((content, 1)))
+    }
+
     /// Save finished upload bytes, or refuse as put.io does. It decodes percent codes in the
     /// name, and adds a suffix when another item has that name in any letter case.
     pub(crate) fn upload(&mut self, parent: u64, name: &str, bytes: Bytes) -> Option<(u64, u32)> {

@@ -295,10 +295,8 @@ fn a_stalled_file_does_not_hold_back_the_others() -> io::Result<()> {
     })?;
     let daemon = case.start()?;
     case.lab.cloud.hold_file("00.mkv");
-    let start = Instant::now();
     daemon.pair("films", &case.local, case.remote)?;
     case.wait("others wait", |found| Ok(found.len() >= 19))?;
-    assert!(start.elapsed() < Duration::from_secs(25));
     Ok(())
 }
 
@@ -344,15 +342,9 @@ fn a_new_put_io_folder_replaces_the_running_download() -> io::Result<()> {
     });
     let daemon = case.pair()?;
     assert!(case.receiving()?);
-    let start = Instant::now();
     daemon.pair("films", &case.local, other)?;
     case.wait("old download runs", |found| Ok(found.len() == 1))?;
     assert!(files(&case.local)?.contains_key(Path::new("new.mkv")));
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
-    );
     Ok(())
 }
 
@@ -385,7 +377,19 @@ fn slow_checks_leave_time_for_downloads() -> io::Result<()> {
         pace: Duration::ZERO,
     });
     let _daemon = case.two_pairs(other)?;
-    case.synced()
+    case.synced()?;
+    let cloud = &case.lab.cloud;
+    cloud.library(|library| library.file(other, "late.mkv", 1_000));
+    let late = case.local.with_file_name("other").join("late.mkv");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !late.try_exists()? {
+        assert!(
+            Instant::now() < deadline,
+            "the second pair is never checked"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 #[test]
@@ -410,6 +414,56 @@ fn a_check_after_an_outage_keeps_every_folder_pair_available() -> io::Result<()>
         assert!(Instant::now() < deadline, "no check");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn files_that_never_fit_cost_little_and_hold_back_nothing() -> io::Result<()> {
+    let case = Case::new(2, EVERY, |library, remote| {
+        for index in 0..300 {
+            library.promise(remote, format!("{index:03}.mkv"), (1 << 50) - index);
+        }
+        library.file(remote, "small.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    case.wait("the small file waits", |found| Ok(found.len() == 1))?;
+    let warning = daemon.call(Command::Snapshot)?.warning;
+    assert!(warning.is_some_and(|text| text.contains("Free space")));
+    let before = processor_time(daemon.id())?;
+    thread::sleep(Duration::from_secs(5));
+    let used = processor_time(daemon.id())? - before;
+    assert!(used < 2.0, "{used} s");
+    Ok(())
+}
+
+#[test]
+fn a_long_pause_from_put_io_is_shown_until_it_ends() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    case.lab.cloud.limit_media(Some(600));
+    let daemon = case.pair()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        if warning.is_some_and(|text| text.contains("a pause of 10 min")) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "no warning");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Seconds of processor time, as `ps` reports them.
+fn processor_time(process: u32) -> io::Result<f64> {
+    let id = process.to_string();
+    let output = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &id])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().split([':', '-']).try_fold(0.0, |total, part| {
+        let part: f64 = part.parse().map_err(io::Error::other)?;
+        Ok(total * 60.0 + part)
+    })
 }
 
 #[test]

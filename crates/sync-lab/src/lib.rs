@@ -125,8 +125,12 @@ impl Daemon {
             if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!("Daemon exited: {status}")));
             }
-            if !starting || Instant::now() >= deadline {
+            if !starting {
                 return Err(error);
+            }
+            if Instant::now() >= deadline {
+                let text = format!("Daemon not ready after {DEADLINE:?}: {error}");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
             thread::sleep(Duration::from_millis(10));
         }

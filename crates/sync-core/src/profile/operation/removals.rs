@@ -332,6 +332,23 @@ impl Profile {
         Ok(survey)
     }
 
+    /// How many bytes this download still needs.
+    pub fn missing_bytes(&self, source: &Source, next: &Next) -> io::Result<u64> {
+        let request = match next {
+            Next::Download(id) => {
+                let version = source.catalog.version(*id).ok_or_else(stale)?;
+                return Ok(version.size);
+            }
+            Next::Resume(request) => request,
+        };
+        let op = self.operation(source.catalog.account(), request)?;
+        let staged = match statat(self.scratch(&op)?, op.stage(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => 0,
+            entry => u64::try_from(entry?.st_size).map_err(io::Error::other)?,
+        };
+        Ok(op.content.size.saturating_sub(staged))
+    }
+
     /// Record one download that a survey found. `None` means that another survey must decide.
     pub fn request_download(
         &mut self,

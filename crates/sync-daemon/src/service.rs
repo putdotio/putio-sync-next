@@ -231,7 +231,7 @@ fn serve(
                 .and_then(|result| result.map_err(|error| error.to_string()));
             let result = result.map(|mut snapshot| {
                 if !snapshot.stopped {
-                    snapshot.warning = snapshot.warning.or_else(|| fetches.warning());
+                    snapshot.warning = snapshot.warning.or_else(|| fetches.warning(&profile));
                 }
                 snapshot
             });

@@ -16,7 +16,7 @@ use tokio::task::{Id, JoinError, JoinSet};
 const LONGEST: Duration = Duration::from_secs(900);
 /// A check forgets this wait.
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
-const OFFLINE: Duration = Duration::from_secs(60);
+const SHORT: Duration = Duration::from_secs(60);
 
 /// When the service downloads.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +62,9 @@ struct Pair {
     reading: bool,
     next: VecDeque<Next>,
     later: BTreeMap<Next, Backoff>,
+    /// The drive has no space for files that miss this many bytes.
+    full: Option<u64>,
+    space: Backoff,
     trouble: Option<String>,
 }
 
@@ -77,6 +80,8 @@ impl Pair {
             reading: false,
             next: VecDeque::new(),
             later: BTreeMap::new(),
+            full: None,
+            space: Backoff::default(),
             trouble: None,
         }
     }
@@ -91,11 +96,14 @@ impl Pair {
         self.trouble = Some(format!("Cannot {action}: {error}"));
     }
 
-    fn next_check(&self, quiet: Instant) -> Instant {
-        let at = self
-            .checks
+    fn wanted_check(&self) -> Instant {
+        self.checks
             .until
-            .map_or(self.check, |at| at.max(self.check));
+            .map_or(self.check, |at| at.max(self.check))
+    }
+
+    fn next_check(&self, quiet: Instant) -> Instant {
+        let at = self.wanted_check();
         let first = self.source.is_none() && self.checks.failures == 0;
         if first { at } else { at.max(quiet) }
     }
@@ -118,6 +126,36 @@ impl Pair {
             later.until = Some(Instant::now() + wait);
         }
         self.survey = self.survey.into_iter().chain(later.until).min();
+    }
+
+    /// Set aside every file that needs as much space. The smallest of the others goes next, so
+    /// that a second failure ends the round.
+    fn no_space(&mut self, profile: &Profile, next: &Next, error: &io::Error) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let missing = |next: &Next| profile.missing_bytes(source, next).unwrap_or(0);
+        let full = missing(next);
+        let others = std::mem::take(&mut self.next).into_iter();
+        let mut others: Vec<_> = others.map(|next| (missing(&next), next)).collect();
+        others.retain(|(size, _)| *size < full);
+        others.sort();
+        self.next = others.into_iter().map(|(_, next)| next).collect();
+        self.full = Some(self.full.map_or(full, |old| old.min(full)));
+        self.space.fail(SHORT);
+        self.survey = self.survey.into_iter().chain(self.space.until).min();
+        self.trouble("download", error);
+    }
+
+    fn has_space(&mut self) {
+        self.full = None;
+        self.space = Backoff::default();
+    }
+
+    fn recovered(&mut self) {
+        if self.later.is_empty() && self.full.is_none() && self.checks.failures == 0 {
+            self.trouble = None;
+        }
     }
 
     /// Nothing in this folder can continue now, for example without space or without its drive.
@@ -171,7 +209,15 @@ impl Downloads {
         }
     }
 
-    pub(super) fn warning(&self) -> Option<String> {
+    pub(super) fn warning(&self, profile: &Profile) -> Option<String> {
+        let limit = profile.deadlines().media().ok().flatten();
+        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        if let Some(wait) = limit.filter(|_| !self.pairs.is_empty()) {
+            let minutes = wait.as_secs().div_ceil(60);
+            return Some(format!(
+                "Downloads wait. put.io asked for a pause of {minutes} min."
+            ));
+        }
         if self.offline.failures > 0 {
             return Some("Downloads wait. put.io does not answer.".into());
         }
@@ -215,8 +261,12 @@ impl Downloads {
             return Ok(None);
         };
         self.reload(profile, account)?;
-        let due = |pair: &Pair| pair.next_check(self.quiet) <= Instant::now();
-        let check = self.pairs.iter().find(|(_, pair)| due(pair));
+        let waiting = |pair: &Pair| pair.next_check(self.quiet);
+        let due = self
+            .pairs
+            .iter()
+            .filter(|(_, pair)| waiting(pair) <= Instant::now());
+        let check = due.min_by_key(|(_, pair)| pair.wanted_check());
         if let Some(name) = check.map(|(name, _)| name.clone()) {
             self.check(&name, schedule, owner, profile, runtime, inbox)?;
             return Ok(NOW);
@@ -289,6 +339,7 @@ impl Downloads {
             pair.is_none_or(|pair| !pair.connects(&worker.settings))
         });
         profile.drop_orphans(account)?;
+        self.offline = Backoff::default();
         self.current = current;
         Ok(())
     }
@@ -319,7 +370,7 @@ impl Downloads {
                 pair.survey = Some(Instant::now());
                 pair.surveys = Backoff::default();
                 pair.later.clear();
-                pair.trouble = None;
+                pair.recovered();
                 self.route = Some(route);
                 self.offline = Backoff::default();
             }
@@ -357,9 +408,13 @@ impl Downloads {
             pair.next.clear();
             return false;
         };
+        let missing = profile.missing_bytes(source, &next).unwrap_or(0);
         let mut key = next.clone();
         match begin(profile, account, &name, &mut key, source) {
             Ok(Some(fetch)) => {
+                if pair.full.is_some_and(|full| missing >= full) {
+                    pair.has_space();
+                }
                 let (cancel, cancelled) = watch::channel(false);
                 let (route, limits) = (route.clone(), profile.deadlines());
                 let request = fetch.operation().id.clone();
@@ -398,6 +453,8 @@ impl Downloads {
             Err(error) => {
                 if limited(profile, &error) {
                     pair.next.push_back(key);
+                } else if error.kind() == io::ErrorKind::StorageFull {
+                    pair.no_space(profile, &key, &error);
                 } else if destination_was_missing(&error) {
                     pair.pause("download", &error);
                 } else {
@@ -431,7 +488,8 @@ impl Downloads {
         let Some((account, _)) = self.current else {
             return Ok(());
         };
-        let Some(pair) = self.pairs.get_mut(&worker.pair) else {
+        let pair = self.pairs.get_mut(&worker.pair);
+        let Some(pair) = pair.filter(|pair| pair.connects(&worker.settings)) else {
             return profile.drop_orphans(account);
         };
         let result = match (&finished, &pair.source) {
@@ -442,20 +500,21 @@ impl Downloads {
             Ok(()) => {
                 self.offline = Backoff::default();
                 pair.later.remove(&next);
-                if pair.later.is_empty() {
-                    pair.trouble = None;
-                }
+                pair.recovered();
             }
             Err(_) if cancelled => {
                 profile.drop_orphans(account)?;
                 pair.survey = Some(Instant::now());
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
-                self.offline.fail(OFFLINE);
+                self.offline.fail(SHORT);
                 eprintln!("Downloads wait: {error}");
                 pair.next.push_back(next);
             }
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
+            Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+                pair.no_space(profile, &next, &error);
+            }
             Err(error) => pair.fail(profile, account, next, &error),
         }
         Ok(())
@@ -500,10 +559,20 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) {
                 .drain(..)
                 .partition(|next| pair.later.contains_key(next));
             pair.next = fresh.into_iter().chain(failed).collect();
-            if pair.later.is_empty() && pair.checks.failures == 0 {
-                pair.trouble = None;
+            if let Some(full) = pair.full {
+                let too_large = |next: &Next| {
+                    let missing = profile.missing_bytes(source, next);
+                    missing.is_ok_and(|missing| missing >= full)
+                };
+                if !pair.next.iter().any(too_large) {
+                    pair.has_space();
+                } else if pair.space.waits() {
+                    pair.next.retain(|next| !too_large(next));
+                }
             }
-            let waiting = pair.later.values().filter(|later| later.waits());
+            pair.recovered();
+            let waiting = pair.later.values().chain([&pair.space]);
+            let waiting = waiting.filter(|later| later.waits());
             pair.survey = waiting.filter_map(|later| later.until).min();
         }
         Err(error) => pair.pause("compare the folders", &error),
@@ -549,12 +618,12 @@ fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) 
 fn downloads_that_fail_together_wait_once() {
     let mut offline = Backoff::default();
     for _ in 0..4 {
-        offline.fail(OFFLINE);
+        offline.fail(SHORT);
     }
     let wait = remaining(offline.until.expect("a wait"));
     assert!(wait <= Duration::from_secs(1));
     offline.until = Some(Instant::now());
-    offline.fail(OFFLINE);
+    offline.fail(SHORT);
     let wait = remaining(offline.until.expect("a wait"));
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
 }

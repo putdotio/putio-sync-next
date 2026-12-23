@@ -117,6 +117,7 @@ struct State {
     shortened: bool,
     offline: bool,
     media_down: bool,
+    media_limit: Option<u64>,
     stuck: Option<String>,
     hiding: bool,
     page: usize,
@@ -180,6 +181,7 @@ impl Cloud {
             shortened: false,
             offline: false,
             media_down: false,
+            media_limit: None,
             stuck: None,
             hiding: false,
             page: 1000,
@@ -274,6 +276,11 @@ impl Cloud {
     /// Close every request for file bytes without a reply.
     pub fn set_media_down(&self, down: bool) {
         lock(&self.state).media_down = down;
+    }
+
+    /// Refuse every request for file bytes, and ask for a wait in seconds.
+    pub fn limit_media(&self, wait: Option<u64>) {
+        lock(&self.state).media_limit = wait;
     }
 
     pub fn set_link(&self, link: Link) {
@@ -513,6 +520,9 @@ async fn answer(
         if fault == Some(Fault::ShortListing) && !call.path.starts_with("/v2/files/list") {
             state.faults.entry(at + 1).or_insert(Fault::ShortListing);
             fault = None;
+        }
+        if call.host == MEDIA {
+            fault = state.media_limit.map(Fault::Limited).or(fault);
         }
         if let Some(Fault::Spent { seconds, early }) = fault {
             state.spent_until = Some((SystemTime::now() + Duration::from_secs(seconds), early));
