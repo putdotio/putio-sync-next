@@ -20,6 +20,7 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
+const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -56,6 +57,7 @@ const DELETION: &str = "a failed listing never counts as a deletion";
 const STOP: &str = "Stop holds across a restart";
 const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
+const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
@@ -63,7 +65,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 42] = [
+const BUGS: [Bug; 43] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -399,6 +401,14 @@ const BUGS: [Bug; 42] = [
         from: "        load_restores(&tx, &mut downloads)?;\n",
         to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
         catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
+    },
+    Bug {
+        breaks: ENDLESS,
+        name: "a refusal uses no attempt",
+        file: OPERATION,
+        from: "(automatic && refused) || ",
+        to: "",
+        catch: Catch::Test("downloads", "a_refused_file_waits_after_three_attempts_across_checks_and_restarts"),
     },
 ];
 

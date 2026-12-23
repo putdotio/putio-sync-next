@@ -481,8 +481,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=6 => (),
-            7.. => return Err(io::Error::other(NEWER)),
+            1..=7 => (),
+            8.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -520,6 +520,9 @@ impl Journal {
                  PRAGMA user_version=6;",
             )
             .map_err(sql)?;
+        }
+        if version < 7 {
+            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;

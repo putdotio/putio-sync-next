@@ -99,6 +99,46 @@ enum ReadFailure {
     Damaged,
     /// The staged file disappeared or changed.
     Lost,
+    Refused(Refusal),
+}
+
+/// Why put.io did not send one file. Each refusal uses an attempt of that file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Refusal {
+    Missing,
+    Forbidden,
+    Status(u16),
+    Redirect,
+    /// The reply is not the listed file.
+    Reply,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("put.io no longer has this file."),
+            Self::Forbidden => f.write_str("put.io does not allow access to this file."),
+            Self::Status(status) => write!(f, "put.io refused this file (HTTP {status})."),
+            Self::Redirect => f.write_str("put.io sent Sync to an address that it does not trust."),
+            Self::Reply => f.write_str("put.io answered with something other than this file."),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(io::ErrorKind::InvalidData, refusal)
+    }
+}
+
+/// Whether this failure uses an attempt of the file. A person who repeats a refused step needs no
+/// limit.
+fn counts(error: &io::Error, automatic: bool) -> bool {
+    let inner = error.get_ref();
+    let refused = inner.is_some_and(|inner| inner.is::<Refusal>());
+    (automatic && refused) || inner.is_some_and(|inner| inner.is::<StreamFailure>())
 }
 
 #[derive(Debug)]
@@ -139,7 +179,7 @@ impl Retry {
 
     /// New bytes do not prove that this problem is over.
     fn persists(&self) -> bool {
-        self.reason == ReadFailure::Damaged
+        matches!(self.reason, ReadFailure::Damaged | ReadFailure::Refused(_))
     }
 
     pub fn automatic_after(&self) -> Option<SystemTime> {
@@ -148,7 +188,9 @@ impl Retry {
 
     fn next(previous: Option<Self>, now: SystemTime, error: io::Error) -> io::Result<Self> {
         use io::ErrorKind;
+        let refusal = error.get_ref().and_then(|inner| inner.downcast_ref());
         let reason = match error.kind() {
+            _ if let Some(refusal) = refusal => ReadFailure::Refused(*refusal),
             ErrorKind::TimedOut => ReadFailure::Timeout,
             ErrorKind::ConnectionReset
             | ErrorKind::ConnectionAborted
@@ -184,14 +226,16 @@ impl Retry {
         })
     }
 
-    pub fn cause(&self) -> &'static str {
-        match self.reason {
+    pub fn cause(&self) -> String {
+        let text = match self.reason {
+            ReadFailure::Refused(refusal) => return refusal.to_string(),
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
             ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
             ReadFailure::Lost => "Its unfinished file disappeared or changed.",
-        }
+        };
+        text.into()
     }
 
     pub fn message(&self) -> String {
@@ -362,6 +406,15 @@ fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Resul
 impl Operation {
     pub(super) fn download_only(&self) -> bool {
         self.download.is_some()
+    }
+
+    /// Sync repeats an automatic download itself, so the user needs only the cause.
+    fn advice(&self, retry: &Retry) -> String {
+        if self.automatic() {
+            retry.cause()
+        } else {
+            retry.message()
+        }
     }
 
     pub(super) fn automatic(&self) -> bool {
@@ -1372,7 +1425,7 @@ impl Profile {
         }
         if let Some(retry) = op.retry {
             if now < retry.after {
-                return Err(io::Error::other(retry.message()));
+                return Err(io::Error::other(op.advice(&retry)));
             }
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
@@ -1381,7 +1434,7 @@ impl Profile {
                 return Ok(false);
             }
             if retry.attempts >= Retry::LIMIT {
-                return Err(io::Error::other(retry.message()));
+                return Err(io::Error::other(op.advice(&retry)));
             }
         } else if goal == Goal::Retry {
             return Ok(false);
@@ -1570,7 +1623,7 @@ impl Profile {
         op.retry = Some(retry);
         self.journal.save(op, |_| Ok(()))?;
         observe(Boundary::Deferred)?;
-        Err(io::Error::new(kind, retry.message()))
+        Err(io::Error::new(kind, op.advice(&retry)))
     }
 
     fn inspect_local(
