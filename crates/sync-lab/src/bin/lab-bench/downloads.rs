@@ -1,6 +1,7 @@
 //! Measures many small downloads, and whether each one costs more in a larger library.
 
 use crate::bench::Trace;
+use crate::time::range;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -84,8 +85,8 @@ fn sample(files: u64, folder: u64, daemon: &Path, traced: bool) -> io::Result<Sa
         counts.push(("transactions".into(), trace.deleted(JOURNAL)?));
         Ok(counts)
     };
-    lab.cloud.take_requests();
     daemon.pair("films", &local, films)?;
+    lab.cloud.take_requests();
     let (before, spent) = (totals()?, cpu(daemon.id())?);
     let start = SystemTime::now().duration_since(UNIX_EPOCH);
     let start = start.map_err(io::Error::other)?.as_secs_f64() * 1e3;
@@ -114,6 +115,13 @@ fn sample(files: u64, folder: u64, daemon: &Path, traced: bool) -> io::Result<Sa
         .collect();
     let requests = lab.cloud.take_requests().len();
     counts.push(("requests".into(), per_file(requests as f64)));
+    if lab.cloud.take_refused() > 0 {
+        return Err(io::Error::other("The downloads reached the request limit."));
+    }
+    let unexpected = lab.cloud.take_unexpected();
+    if !unexpected.is_empty() {
+        return Err(io::Error::other(format!("Unexpected: {unexpected:?}")));
+    }
     let fifth = arrived.len() / 5;
     let pace = |from: usize, to: usize| (arrived[to] - arrived[from]) / (to - from) as f64;
     let end = arrived.len() - 1;
@@ -126,13 +134,6 @@ fn sample(files: u64, folder: u64, daemon: &Path, traced: bool) -> io::Result<Sa
         cpu: spent,
         counts,
     })
-}
-
-fn spread(values: impl Iterator<Item = f64>) -> String {
-    let mut values: Vec<_> = values.collect();
-    values.sort_by(f64::total_cmp);
-    let (low, high) = (values[0], values[values.len() - 1]);
-    format!("{:.1} ({low:.1} to {high:.1})", values[values.len() / 2])
 }
 
 /// Time every size in turns, in the order up, down, up. Then count the calls of one run each,
@@ -161,9 +162,9 @@ pub fn measure(rounds: usize) -> io::Result<bool> {
         };
         println!("\n{files} files {layout}, {rounds} runs, ms per file: median (range)");
         for (at, name) in ["wall", "first fifth", "last fifth"].iter().enumerate() {
-            println!("  {name}: {}", spread(samples.iter().map(|s| s.0[at])));
+            println!("  {name}: {}", range(samples.iter().map(|s| s.0[at])));
         }
-        println!("  CPU: {}", spread(samples.iter().map(|s| s.1)));
+        println!("  CPU: {}", range(samples.iter().map(|s| s.1)));
         let traced = sample(files, folder, &daemon, true)?;
         for (name, count) in traced.counts {
             println!("  {name} per file: {count:.2}");
