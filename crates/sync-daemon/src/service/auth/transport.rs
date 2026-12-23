@@ -62,13 +62,18 @@ fn failed(error: reqwest::Error) -> io::Error {
     kind.into()
 }
 
+/// Whether a request creates an upload or uses one. put.io names a server for each upload.
+fn uploads(target: &str) -> bool {
+    target.starts_with(UPLOADS) || Upload::restore(target, 0).is_ok()
+}
+
 fn destination(method: &str, target: &str) -> io::Result<(Method, Url)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let url = Url::parse(target).map_err(|_| invalid())?;
     let api = target.starts_with("https://api.put.io/v2/")
         && url.path().starts_with("/v2/")
         && url.fragment().is_none();
-    let session = || target.starts_with(UPLOADS) && Upload::restore(target, 0).is_ok();
+    let session = || Upload::restore(target, 0).is_ok();
     let method = match method {
         "GET" if api => Method::GET,
         "POST" if api || target == UPLOADS => Method::POST,
@@ -219,7 +224,8 @@ impl Https {
                 .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
                 .resolve("api.put.io", addr)
                 .resolve(super::media::MEDIA, addr)
-                .resolve("upload.put.io", addr),
+                .resolve("upload.put.io", addr)
+                .resolve("s98.put.io", addr),
         )
         .expect("loopback adapter");
         transport.isolated = true;
@@ -234,14 +240,14 @@ impl Transport for Https {
     }
 
     async fn send(&mut self, request: Request) -> io::Result<Response> {
-        if request.url.starts_with(UPLOADS) && !self.uploads_allowed() {
+        if uploads(&request.url) && !self.uploads_allowed() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.pace(&request.url).await;
         self.ready(None)?;
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
-        if !request.url.starts_with(UPLOADS) {
+        if !uploads(&request.url) {
             outgoing = outgoing.timeout(Duration::from_secs(60));
         }
         for (name, value) in request.headers {

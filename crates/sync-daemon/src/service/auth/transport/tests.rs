@@ -16,9 +16,9 @@ mod journey;
 pub(in crate::service::auth) use journey::restart;
 
 const CREATE: &str = "https://upload.put.io/files/";
-const LOCATION: &str = "https://upload.put.io/files/fixture-private";
+const LOCATION: &str = "https://s98.put.io/files/fixture-private";
 const CREATED: &str =
-    "201 Created\r\nLocation: https://upload.put.io/files/fixture-private\r\nContent-Length: 0";
+    "201 Created\r\nLocation: https://s98.put.io/files/fixture-private\r\nContent-Length: 0";
 const FINISHED: &str =
     "204 No Content\r\nUpload-Offset: 9\r\nPutio-File-ID: 42\r\nPutio-File-Crc32: cbf43926";
 const DATA: &[u8] = b"123456789";
@@ -47,6 +47,10 @@ fn methods_are_scoped_to_the_original_target_before_url_normalization() {
         "https://upload.put.io/files",
         "http://upload.put.io/files/id",
         "https://upload.put.io.evil.invalid/files/id",
+        "https://s98.put.io.evil.invalid/files/id",
+        "https://api.put.io/files/upload",
+        "https://a.b.put.io/files/id",
+        "https://s98.put.io/v2/files/id",
         "https://upload.put.io@evil.invalid/files/id",
         "https://upload.put.io:443/files/id",
         "https://upload.put.io/files/id/..",
@@ -62,6 +66,27 @@ fn methods_are_scoped_to_the_original_target_before_url_normalization() {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(!error.to_string().contains(target));
         }
+    }
+}
+
+#[tokio::test]
+async fn the_shipped_route_refuses_every_upload_request() {
+    use putio_sdk::Transport as _;
+    let mut transport = Https::new(reqwest::Client::builder()).unwrap();
+    for (method, target) in [
+        ("POST", CREATE),
+        ("HEAD", LOCATION),
+        ("PATCH", LOCATION),
+        ("DELETE", LOCATION),
+    ] {
+        let request = putio_sdk::Request {
+            url: target.into(),
+            method,
+            headers: vec![],
+            body: vec![],
+        };
+        let error = transport.send(request).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{method}");
     }
 }
 
@@ -125,7 +150,12 @@ fn receive(
                 .is_none()
         );
     }
-    assert!(headers["host"] == "upload.put.io");
+    let server = if method == "POST" {
+        "upload.put.io"
+    } else {
+        "s98.put.io"
+    };
+    assert!(headers["host"] == server);
     assert!(headers["authorization"] == "Token fixture-token");
     assert_eq!(headers["tus-resumable"], "1.0.0");
     assert!(!headers.contains_key("transfer-encoding"));
@@ -212,7 +242,7 @@ fn exercise_from<const N: usize>(
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["upload.put.io".into()]).unwrap();
+        generate_simple_self_signed(vec!["upload.put.io".into(), "s98.put.io".into()]).unwrap();
     #[expect(deprecated, reason = "Match reqwest's ring provider on loopback only")]
     let provider = rustls::crypto::ring::default_provider();
     let config = Arc::new(
