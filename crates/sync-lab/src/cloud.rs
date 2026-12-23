@@ -5,6 +5,7 @@ use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONTENT_LENGTH, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode, service::service_fn};
 use hyper_util::rt::TokioIo;
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -52,6 +53,8 @@ pub enum Fault {
     Unavailable,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
+    /// Reply as usual, and report that no more requests are allowed for some seconds.
+    Last(u64),
     /// Refuse every folder listing for some seconds, as when the quota is spent.
     /// The reported reset time is `early` seconds too soon.
     Spent { seconds: u64, early: u64 },
@@ -577,6 +580,13 @@ async fn answer(
         lock(&state).unexpected.push(line);
         refuse(StatusCode::NOT_FOUND, "NotFound")
     });
+    let mut reply = reply;
+    if let Some(Fault::Last(seconds)) = fault {
+        reply.headers.extend([
+            ("X-RateLimit-Remaining", "0".into()),
+            ("Retry-After", seconds.to_string()),
+        ]);
+    }
     let length = reply.body.len();
     let void = match fault {
         Some(Fault::CutUpload) => true,
@@ -806,6 +816,20 @@ impl State {
                 let (parent, start) = form.get("cursor")?.split_once('x')?;
                 Some(self.list(parent.parse().ok()?, start.parse().ok()?, size()?, short))
             }
+            ("POST", "files/create-folder") => {
+                let form = pairs(std::str::from_utf8(&call.body).ok()?);
+                let name = percent_decode_str(form.get("name")?).decode_utf8().ok()?;
+                let parent = form.get("parent_id")?.parse().ok()?;
+                Some(self.create_folder(parent, &name))
+            }
+            ("POST", "files/delete") => {
+                let form = pairs(std::str::from_utf8(&call.body).ok()?);
+                let id = form.get("file_ids")?.parse().ok()?;
+                match self.library.remove(id) {
+                    Ok(()) => ok(json!({"status": "OK", "skipped": 0, "cursor": null})),
+                    Err(_) => Some(refuse(StatusCode::NOT_FOUND, "NotFound")),
+                }
+            }
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
                 ok(json!({"status": "OK", "info": {"user_id": ACCOUNT, "download_token": token}}))
@@ -918,6 +942,24 @@ impl State {
             body["parent"] = folder;
         }
         json(StatusCode::OK, body)
+    }
+
+    fn create_folder(&mut self, parent: u64, name: &str) -> Reply {
+        let folder = self.library.node(parent);
+        if parent != ROOT && folder.is_none_or(|node| node.file.is_some()) {
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
+        }
+        if name.is_empty()
+            || self
+                .library
+                .children(parent)
+                .any(|(_, node)| node.name == name)
+        {
+            return refuse(StatusCode::BAD_REQUEST, "NAME_ALREADY_EXIST");
+        }
+        let id = self.library.folder(parent, name);
+        let folder = self.library.node(id).map(|node| describe(id, node));
+        json(StatusCode::OK, json!({"status": "OK", "file": folder}))
     }
 
     fn redirect(&self, call: &Call, id: u64) -> Reply {

@@ -1,5 +1,6 @@
 mod planted;
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
@@ -9,7 +10,7 @@ const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
-const USAGE: &str = "usage: cargo xtask lab check [NAME] or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION";
+const USAGE: &str = "usage: cargo xtask lab check [NAME] or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -143,6 +144,28 @@ fn time(args: &[String]) -> Result<ExitCode, String> {
     status.map(code).map_err(|error| error.to_string())
 }
 
+/// The token arrives on standard input, which the program inherits. It takes the place of this
+/// process, so that signals reach it and it can clean up.
+fn live(args: &[String]) -> Result<ExitCode, String> {
+    let live = program("lab-live", true)?;
+    let revision = Command::new("git")
+        .args([
+            "describe",
+            "--always",
+            "--exclude=*",
+            "--abbrev=40",
+            "--dirty",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    let error = Command::new(live)
+        .arg("--revision")
+        .arg(String::from_utf8_lossy(&revision.stdout).trim())
+        .args(args)
+        .exec();
+    Err(error.to_string())
+}
+
 fn hunt(options: &[String]) -> Result<ExitCode, String> {
     tear()?;
     let host = program("lab-host", !cfg!(debug_assertions))?;
@@ -163,6 +186,7 @@ pub fn run(args: &[String]) -> ExitCode {
         [command, only] if command == "check" => planted::check(only),
         [command, rest @ ..] if command == "bench" => bench(rest),
         [command, rest @ ..] if command == "time" => time(rest),
+        [command, rest @ ..] if command == "live" => live(rest),
         _ => options(args, seed)
             .ok_or_else(|| USAGE.into())
             .and_then(|options| hunt(&options)),

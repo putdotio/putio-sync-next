@@ -67,7 +67,7 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 ## Run the shipped daemon offline
 
 Run `cargo test --frozen -p sync-lab` on Linux or macOS. The [lab daemon](crates/sync-lab/src/bin/lab-daemon.rs)
-runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab/src/host.rs):
+runs the same library as `sync-daemon`. Offline, it replaces [two things](crates/sync-lab/src/host.rs):
 
 - Every hostname resolves to loopback, and only the lab certificate is trusted.
 - Credentials go to a file in the run's temporary directory.
@@ -76,6 +76,32 @@ runs the same library as `sync-daemon`. It replaces [two things](crates/sync-lab
 A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
 Run `cargo test --frozen -p sync-lab --test crash -- --ignored --nocapture` to kill the daemon 2,000 times during updates. It takes about four minutes.
+
+## Check downloads with a real account
+
+Linux and macOS only. This changes files on the account of the token. Use a test account, and get its owner's approval first.
+Pipe one API token from a secret manager. Never put it in an argument.
+
+```sh
+YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account
+```
+
+The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads three files (28 MiB) into it.
+It kills the daemon in one download, stops Sync in another, and requires that both resume and that every SHA-256 matches.
+Then it deletes that folder, which can stay in the Trash. It sends each change once. After a lost reply it looks for the unique name.
+Everything on this computer is in a private temporary directory. The run does not use your Sync profile or credential store.
+
+Exit `0` means that it passed and cleaned up. Exit `1` means that a check or the cleanup failed, and keeps the run directory.
+Exit `3` means that it did not run and changed nothing on put.io.
+
+Ctrl-C and SIGTERM end the run early and still clean up, within seven minutes. A second one skips the cleanup. If the folder is still on put.io, finish the cleanup with the command below.
+After a skipped cleanup, look in the root folder too: put.io can still save the last upload there.
+
+```sh
+YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clean RUN-DIRECTORY
+```
+
+`cargo test --frozen -p sync-lab --test live` runs the same steps against the stand-in, with the failures that the check must catch.
 
 ## Hunt for plan bugs
 

@@ -5,48 +5,13 @@ use putio_sdk::{
     UploadState,
 };
 use std::error::Error;
-use std::io;
 use std::time::{Duration, Instant};
-use sync_lab::{Cloud, Fault, Library, Link, host};
+use sync_lab::{Cloud, Fault, Https, Library, Link, host};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 const SIZE: u64 = 300_000;
 const CHUNK: usize = 100_000;
-
-#[derive(Clone)]
-struct Https(reqwest::Client);
-
-impl Https {
-    async fn start(&self, request: Request) -> io::Result<(Response, reqwest::Response)> {
-        let method = request.method.parse().map_err(io::Error::other)?;
-        let mut outgoing = self.0.request(method, request.url).body(request.body);
-        for (name, value) in request.headers {
-            outgoing = outgoing.header(name, value);
-        }
-        let reply = outgoing.send().await.map_err(io::Error::other)?;
-        let headers = reply
-            .headers()
-            .iter()
-            .map(|(name, value)| Ok((name.to_string(), value.to_str()?.to_owned())))
-            .collect::<std::result::Result<_, reqwest::header::ToStrError>>()
-            .map_err(io::Error::other)?;
-        let head = Response {
-            status: reply.status().as_u16(),
-            headers,
-            body: Vec::new(),
-        };
-        Ok((head, reply))
-    }
-}
-
-impl Transport for Https {
-    async fn send(&mut self, request: Request) -> io::Result<Response> {
-        let (mut head, reply) = self.start(request).await?;
-        head.body = reply.bytes().await.map_err(io::Error::other)?.to_vec();
-        Ok(head)
-    }
-}
 
 struct Peer {
     cloud: Cloud,
@@ -62,11 +27,7 @@ impl Peer {
         let folder = library.folder(0, "Films");
         let file = library.file(folder, "Film.mkv", SIZE);
         let cloud = Cloud::start(library)?;
-        let https = Https(
-            host::client(cloud.address(), cloud.certificate())?
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        );
+        let https = Https::new(host::client(cloud.address(), cloud.certificate())?)?;
         let token = AccessToken::new(cloud.token())?;
         Ok(Self {
             client: Client::new(https.clone(), Some(token)),
