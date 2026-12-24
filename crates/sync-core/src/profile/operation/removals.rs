@@ -755,7 +755,7 @@ impl Profile {
                 continue;
             }
             let (path, claimed) = (op.local_path(), op.claimed());
-            if claimed && !self.unread_files(&op).is_empty() {
+            if claimed && self.waits_for_reads(&op) {
                 continue;
             }
             if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
@@ -860,6 +860,42 @@ impl Profile {
         find().unwrap_or_default()
     }
 
+    /// Whether a worker must read files before an undo. The user's own file does not wait for
+    /// that, because the worker can wait for put.io.
+    fn waits_for_reads(&self, op: &Operation) -> bool {
+        if let Err(error) = self.running().and_then(|()| self.return_backup(op)) {
+            eprintln!("Cannot return {}: {error}", op.local_path().display());
+        }
+        !self.unread_files(op).is_empty()
+    }
+
+    /// Move the previous version back when no file has its name.
+    fn return_backup(&self, op: &Operation) -> io::Result<()> {
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        if !matches!(op.change, Change::Replace(_))
+            || self.bound(op, &settings)? != Some(Mode::Download)
+        {
+            return Ok(());
+        }
+        let (root, identity) = op.root();
+        self.bindings
+            .recovery_root(&self.root, &settings, &root, identity)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        let Some(scratch) = self.cancellation_scratch(op)? else {
+            return Ok(());
+        };
+        let (backup, target) = (op.backup(), &op.mapping.local);
+        let absent = |dir: &File, name: &str| {
+            let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
+            matches!(entry, Err(rustix::io::Errno::NOENT))
+        };
+        if absent(&dir, target) && !absent(&scratch, &backup) {
+            move_exclusive(&scratch, &backup, &dir, target)?;
+            self.seen.moved(&dir, target)?;
+        }
+        Ok(())
+    }
+
     /// Undo the interrupted updates of a folder pair, unless their files must be read first.
     fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<Undone> {
         let mut found = Undone::default();
@@ -871,7 +907,7 @@ impl Profile {
                     found.reading = true;
                     continue;
                 }
-                if !self.unread_files(&op).is_empty() {
+                if self.waits_for_reads(&op) {
                     found.reading = true;
                     found.unread.push(id);
                     continue;

@@ -632,6 +632,60 @@ fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::R
     Ok(())
 }
 
+/// The worker can wait for put.io, but the user's own file cannot.
+#[test]
+fn an_old_file_returns_before_any_worker_or_listing() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let (file, reads) = (pair.local.join("a"), crate::folders::READS.get());
+    assert!(!file.try_exists()?);
+    pair.profile.drop_orphans(7)?;
+    assert_eq!(std::fs::read(&file)?, b"old");
+    assert_eq!(crate::folders::READS.get(), reads);
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    let pair = &mut pair.reopen()?;
+    let fetched = pair.fetch_apart(&request, b"unused")?;
+    assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+    assert_eq!(std::fs::read(&file)?, b"new");
+    Ok(())
+}
+
+#[test]
+fn an_undo_never_runs_after_stop() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let fetched = pair.fetch_apart(&request, b"unused")?;
+    pair.profile.stop(true)?;
+    let now = SystemTime::now();
+    assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let started = pair.profile.start_fetch(7, &request, now, read, |_| Ok(()));
+    assert!(started.is_err());
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+    pair.profile.stop(false)?;
+    assert_eq!(pair.survey()?, [Next::Resume(request)]);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
+/// No download-only survey would ever undo this one.
+#[test]
+fn an_undo_that_failed_before_a_change_to_two_way_still_ends() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let (stage, link) = (
+        pair.private(&format!("{request}.stage")),
+        pair.private("link"),
+    );
+    std::fs::hard_link(stage, &link)?;
+    let films = pair.films().replace("'download'", "'two-way'");
+    pair.configure(&films)?;
+    std::fs::remove_file(link)?;
+    let mut pair = pair.reopen()?;
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    pair.profile.drop_orphans(7)?;
+    assert!(!pair.profile.operation(7, &request)?.claimed());
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
 /// The other files are still read by a worker, and the reason is reported.
 #[test]
 fn a_file_that_cannot_be_opened_keeps_the_reads_of_an_undo_in_the_worker() -> io::Result<()> {

@@ -358,6 +358,14 @@ impl Profile {
                     }
                     return self.defer_read(&mut current, now, error, &mut observe);
                 }
+                if current.claimed() {
+                    let path = current.local_path();
+                    let text = format!(
+                        "The folder waits, because {} cannot be checked after an interrupted update: {error}",
+                        path.display()
+                    );
+                    return Err(io::Error::new(error.kind(), text));
+                }
                 return Err(error);
             }
         };
