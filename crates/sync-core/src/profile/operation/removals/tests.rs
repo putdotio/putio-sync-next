@@ -83,7 +83,7 @@ impl Pair {
         self.profile.apply(&self.catalog, &token, |_| Ok(()))
     }
 
-    fn source(&self) -> io::Result<Source> {
+    pub fn source(&self) -> io::Result<Source> {
         Source::new(self.catalog.clone(), Default::default())
     }
 

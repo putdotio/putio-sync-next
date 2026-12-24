@@ -546,6 +546,13 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
     Ok(None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The next new folder is this one, as if the file system used its inode again.
+    pub(crate) static REUSED: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Create the missing parts of a folder path. An existing folder stays as it is. A file system can
 /// give a new folder the inode of a deleted one, so `taken` tells whether Sync knows another folder
 /// by this identity. The new folder then gets another inode.
@@ -566,6 +573,13 @@ pub(crate) fn create_folders(
             Ok(()) => dir.sync_all().map(|()| true),
             Err(rustix::io::Errno::EXIST) => Ok(false),
             Err(error) => Err(super::write_error(error)),
+        };
+        #[cfg(test)]
+        let create = || match REUSED.take() {
+            Some(old) => rustix::fs::renameat(rustix::fs::CWD, old, &dir, name)
+                .map(|()| true)
+                .map_err(Into::into),
+            None => create(),
         };
         let mut held = Vec::new();
         while create()? && held.len() < FOLDERS {

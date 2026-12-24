@@ -335,3 +335,56 @@ fn many_removals_leave_time_for_commands_and_other_downloads() -> io::Result<()>
     assert_eq!(deleted(&daemon)?.len(), count);
     Ok(())
 }
+
+#[test]
+fn a_deleted_folder_returns_with_the_newest_versions() -> io::Result<()> {
+    let (mut show, mut changed) = (0, 0);
+    let case = Case::new(2, |library, remote| {
+        show = library.folder(remote, "Show");
+        library.file(show, "same.mkv", 70_000);
+        changed = library.file(show, "changed.mkv", 70_000);
+    })?;
+    let ids = |case: &Case| {
+        case.lab.cloud.library(|library| -> Vec<_> {
+            let files = library.items(case.remote).into_iter();
+            files
+                .filter(|item| !item.folder)
+                .map(|item| item.id)
+                .collect()
+        })
+    };
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    case.wait(&case.listed(&ids(&case))?)?;
+    look_again(&daemon)?;
+    fs::remove_dir_all(case.local.join("Show"))?;
+    let changed = case.lab.cloud.library(|library| {
+        library.file(show, "added.mkv", 70_000);
+        library.overwrite(changed, 80_000)
+    })?;
+    look_again(&daemon)?;
+    let plan = daemon.plan("films")?;
+    let kept = [Action::DeletedInside, Action::Deleted];
+    assert!(
+        plan.iter().all(|item| kept.contains(&item.action)),
+        "{plan:?}"
+    );
+    assert_eq!(deleted(&daemon)?.len(), 3);
+    assert!(files(&case.local)?.is_empty());
+    restore(&daemon, changed)?;
+    let newest = case.listed(&[changed])?;
+    until("the newest version returns", || {
+        let found = files(&case.local)?;
+        Ok(newest
+            .iter()
+            .all(|(path, bytes)| found.get(path) == Some(bytes)))
+    })?;
+    look_again(&daemon)?;
+    fs::remove_dir_all(case.local.join("Show"))?;
+    look_again(&daemon)?;
+    restore(&daemon, show)?;
+    case.wait(&case.listed(&ids(&case))?)?;
+    look_again(&daemon)?;
+    assert_eq!(daemon.plan("films")?, []);
+    Ok(())
+}
