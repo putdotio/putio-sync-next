@@ -176,7 +176,8 @@ impl<V: Vault> Vault for ProfileVault<V> {
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
         // The next start must never remove the new credential, even after a crash in here.
-        let leftover = self.signed_out() == Some(false);
+        // A mark that cannot be read now can ask a later start for a removal.
+        let leftover = !matches!(mark::read(&self.profile), Ok(None | Some(true)));
         if leftover {
             mark::set(&self.profile, true)?;
         }

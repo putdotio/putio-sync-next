@@ -490,3 +490,47 @@ fn no_step_of_a_new_sign_in_lets_the_next_start_remove_it() {
         }
     });
 }
+
+#[test]
+fn a_mark_that_cannot_be_read_never_removes_a_new_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    run(async {
+        for changes in [true, false] {
+            let api = Server::new(changes.then(|| ok(VALIDATE, OTHER)));
+            let (dir, vault) = left_over(&api);
+            let mark = dir.path().join("signed-out");
+            let access = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&mark, mode).unwrap();
+            };
+            access(if changes { 0o200 } else { 0o000 });
+            let steps = Steps {
+                vault: vault.clone(),
+                dir: Rc::new(dir),
+                found: Rc::default(),
+                sticks: true,
+            };
+            let session = Session {
+                user_id: 8,
+                token_id: 52,
+            };
+            let token = AccessToken::new(TOKEN.into()).unwrap();
+            let saved = store(&steps.dir, &steps).save(&session, &token);
+            writable(&steps.dir, true);
+            assert!(saved.is_err());
+            let kept = vault.saved.borrow().as_deref() == Some(SAVED);
+            assert_eq!(kept, !changes);
+            access(0o600);
+            let mut owner = restarted(&api, &steps.dir, &vault).await;
+            if changes {
+                assert_eq!(at(&owner), Out);
+                let auth = owner.auth.as_mut().unwrap();
+                auth.restore(Instant::now()).await.unwrap();
+                assert_eq!(owner.account(), Some(8));
+            } else {
+                assert_eq!(*vault.saved.borrow(), None);
+            }
+            api.done();
+        }
+    });
+}
