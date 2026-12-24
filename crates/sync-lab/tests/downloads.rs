@@ -708,6 +708,40 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
 }
 
 #[test]
+fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
+-> io::Result<()> {
+    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+        .downloads
+        .expect("The shipped program downloads.");
+    assert_eq!(shipped.every, Duration::from_secs(15 * 60));
+    let case = Case::new(shipped.at_once, shipped.every, |library, remote| {
+        for index in 0..9 {
+            library.file(remote, format!("{index}.mkv"), 400_000);
+        }
+    })?;
+    // The stand-in keeps the held requests of a killed daemon open, so count new requests.
+    let four_start = || {
+        let (mut asked, deadline) = (0, Instant::now() + Duration::from_secs(20));
+        while asked < 4 {
+            assert!(Instant::now() < deadline, "{asked} files asked");
+            thread::sleep(Duration::from_millis(5));
+            asked += sent(&case.lab.cloud).len();
+        }
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(asked + sent(&case.lab.cloud).len(), 4);
+    };
+    case.lab.cloud.hold();
+    let daemon = case.pair()?;
+    four_start();
+    assert!(files(&case.local)?.is_empty());
+    drop(daemon);
+    let _daemon = case.start()?;
+    four_start();
+    case.lab.cloud.release();
+    case.synced()
+}
+
+#[test]
 fn a_stalled_file_does_not_hold_back_the_others() -> io::Result<()> {
     let case = Case::new(1, HOUR, |library, remote| {
         for index in 0..20 {

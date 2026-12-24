@@ -33,6 +33,14 @@ pub struct Schedule {
     pub every: Duration,
 }
 
+impl Schedule {
+    /// What the shipped program uses.
+    pub const SHIPPED: Self = Self {
+        at_once: 4,
+        every: Duration::from_secs(900),
+    };
+}
+
 /// Wait longer after each failure in a row.
 #[derive(Default)]
 struct Backoff {

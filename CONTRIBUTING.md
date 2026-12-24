@@ -40,7 +40,7 @@ daemon test process. It uses a private socket, a temporary profile, loopback TLS
 The [settings fixture](crates/sync-daemon/tests/first_launch.rs) keeps its fixed catalog and refuses sign-in.
 Neither test needs a login or an unlocked keychain.
 
-The normal daemon contacts the live API for sign-in and folder operations. Keep live checks separate.
+The normal daemon contacts the live API, and downloads real files into each applied download folder. Keep live checks separate.
 Use a dedicated test profile and one sign-in at a time. Never pipe real credentials into a fixture.
 
 - Start `sync-daemon PROFILE` with a private directory (mode `0700`).
@@ -78,6 +78,8 @@ runs the same library as `sync-daemon`. Offline, it replaces [two things](crates
 
 - Every hostname resolves to loopback, and only the lab certificate is trusted.
 - Credentials go to a file in the run's temporary directory.
+
+It downloads only when a test sets a schedule. The shipped daemon always has one.
 
 [`Cloud`](crates/sync-lab/src/cloud.rs) is a stateful put.io stand-in built from the SDK contracts.
 A passing run cannot show that live put.io matches it.
