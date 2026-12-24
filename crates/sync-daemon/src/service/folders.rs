@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use sync_client::{Folders, Mode, Observation, Pair, Preview};
 use sync_core::folders::{self, Catalog};
-use sync_core::profile::{Planned, Profile, Proposal};
+use sync_core::profile::{Added, Planned, Profile, Proposal};
 
 #[cfg(any(feature = "fixture", test))]
 pub(super) fn fixture() -> io::Result<Catalog> {
@@ -170,6 +170,59 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Pre
             })
             .collect(),
     }
+}
+
+pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition {
+    use folders::Skipped as Core;
+    use sync_client::{Amount, Skipped};
+    let amount = |amount: folders::Amount| Amount {
+        files: amount.files,
+        bytes: amount.bytes,
+    };
+    let reason = |reason| match reason {
+        Core::Conflict => Skipped::Conflict,
+        Core::Name => Skipped::Name,
+        Core::NoChecksum => Skipped::NoChecksum,
+        Core::Deleted => Skipped::Deleted,
+        Core::Excluded => Skipped::Excluded,
+    };
+    let mut folders = catalog.directories();
+    let remote_path = folders.find(|(id, _)| *id == added.pair.remote);
+    let skipped = added.totals.skipped.into_iter();
+    sync_client::Addition {
+        fits: added.totals.download.bytes <= added.free,
+        token: added.token,
+        name: added.name,
+        local: added.pair.local,
+        remote: added.pair.remote,
+        remote_path: remote_path.map_or_else(PathBuf::new, |(_, path)| path.to_owned()),
+        create: added.create,
+        total: amount(added.totals.total),
+        present: amount(added.totals.present),
+        download: amount(added.totals.download),
+        skipped: skipped.map(|(why, files)| (reason(why), files)).collect(),
+        free: added.free,
+    }
+}
+
+/// The answer for an error that has one. Any other error stays an error.
+pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
+    use folders::Forbidden as Core;
+    use sync_client::Refusal;
+    let reason = error.to_string();
+    Ok(match folders::forbidden(&error).cloned().ok_or(error)? {
+        Core::Path => Refusal::Path,
+        Core::NotFolder(path) => Refusal::NotFolder { path },
+        Core::NotWritable(path) => Refusal::NotWritable { path },
+        Core::Profile => Refusal::Profile,
+        Core::LocalOverlap(pair) => Refusal::LocalOverlap { pair },
+        Core::RemoteOverlap(pair) => Refusal::RemoteOverlap { pair },
+        Core::OtherAccount => Refusal::OtherAccount,
+        Core::Contents => Refusal::Contents { reason },
+        Core::OtherPair(pair) => Refusal::OtherPair { pair, reason },
+        Core::SettingsChanged => Refusal::SettingsChanged,
+        Core::NoPair(name) => Refusal::NoPair { name },
+    })
 }
 
 pub(super) fn view(

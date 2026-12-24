@@ -12,7 +12,7 @@ use sync_core::profile::Profile;
 
 pub(in crate::service) struct Owner {
     pub(super) auth: Option<Auth>,
-    listing: Listing,
+    pub(super) listing: Listing,
 }
 
 fn warn(snapshot: &mut Snapshot, message: String) {
@@ -29,14 +29,14 @@ pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
     }
 }
 
-enum Listing {
+pub(super) enum Listing {
     Unverified,
     Verified(Catalog),
     Paused(String),
 }
 
 impl Listing {
-    fn catalog(&self) -> Option<&Catalog> {
+    pub(super) fn catalog(&self) -> Option<&Catalog> {
         match self {
             Self::Verified(catalog) => Some(catalog),
             Self::Unverified | Self::Paused(_) => None,
@@ -369,7 +369,12 @@ impl Owner {
         }
     }
 
-    async fn scan(&mut self, account: u64, roots: &[FileId], scope: Scope) -> io::Result<Catalog> {
+    pub(super) async fn scan(
+        &mut self,
+        account: u64,
+        roots: &[FileId],
+        scope: Scope,
+    ) -> io::Result<Catalog> {
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let complete = matches!(scope, Scope::Review { .. });
         let files = auth.catalog(account, roots, scope).await?;
@@ -433,9 +438,28 @@ impl Owner {
                 | Command::Apply { .. }
                 | Command::Pause { .. }
                 | Command::Retry { .. }
+                | Command::Find { .. }
+                | Command::Add { .. }
+                | Command::Remove { .. }
         ) {
             self.sign_in().await?;
         }
+        let (command, answer) = match command {
+            Command::Find { path } => (Command::Snapshot, Some(self.find(&path).await?)),
+            Command::Add {
+                account,
+                remote,
+                local,
+            } => {
+                let answer = self.add(profile, account, remote, &local).await?;
+                (Command::Snapshot, Some(answer))
+            }
+            Command::Remove { account, name } => {
+                let answer = self.remove(profile, account, name).await?;
+                (Command::Snapshot, Some(answer))
+            }
+            command => (command, None),
+        };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let mut link = None;
         let now = Instant::now();
@@ -474,7 +498,10 @@ impl Owner {
             }
             Command::PrepareLocal { .. }
             | Command::Operation { .. }
-            | Command::RescanLocal { .. } => {
+            | Command::RescanLocal { .. }
+            | Command::Find { .. }
+            | Command::Add { .. }
+            | Command::Remove { .. } => {
                 return Err(io::Error::other(
                     "Local recovery requires a verified replica.",
                 ));
@@ -553,6 +580,7 @@ impl Owner {
         if status && let Some(auth) = &self.auth {
             warn_if_limited(&mut snapshot, auth.ready());
         }
+        snapshot.answer = answer;
         snapshot.link = link;
         snapshot.account = self.account();
         self.explain(&mut snapshot);

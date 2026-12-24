@@ -660,6 +660,33 @@ fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     Ok((dir, parents))
 }
 
+/// The nearest folder above a missing one.
+fn above(path: &Path) -> io::Result<Option<(&Path, File, Vec<Identity>)>> {
+    for folder in path.ancestors().skip(1) {
+        match open(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            result => return result.map(|(dir, parents)| Some((folder, dir, parents))),
+        }
+    }
+    Ok(None)
+}
+
+fn in_profile() -> io::Error {
+    super::forbid(
+        super::Forbidden::Profile,
+        io::Error::other("Choose a folder separate from the Sync profile."),
+    )
+}
+
+fn writable(dir: &File) -> io::Result<()> {
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    accessat(dir, ".", access, AtFlags::empty()).map_err(super::write_error)?;
+    if dir.metadata()?.permissions().readonly() {
+        return Err(super::write_error(rustix::io::Errno::ACCESS));
+    }
+    Ok(())
+}
+
 fn marker(dir: &File) -> io::Result<Option<String>> {
     let fd = match openat(dir, MARKER, SAFE | OFlags::RDONLY, Mode::empty()) {
         Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -713,20 +740,9 @@ impl Root {
         let (owner, ancestors) = open(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
         if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
-            return Err(io::Error::other(
-                "Choose a folder separate from the Sync profile.",
-            ));
+            return Err(in_profile());
         }
-        accessat(
-            &dir,
-            ".",
-            Access::WRITE_OK | Access::EXEC_OK,
-            AtFlags::empty(),
-        )
-        .map_err(super::write_error)?;
-        if dir.metadata()?.permissions().readonly() {
-            return Err(super::write_error(rustix::io::Errno::ACCESS));
-        }
+        writable(&dir)?;
         let root = Self {
             id,
             parents,
@@ -741,6 +757,49 @@ impl Root {
             original.check(&root)?;
         }
         Ok((root, dir))
+    }
+
+    /// Like [`Self::inspect`] for a new pair. A missing folder gives the identity of a folder that
+    /// is still to be created, and no handle.
+    pub(super) fn expect(path: &Path, profile: &Path) -> io::Result<(Self, Option<File>)> {
+        let missing = match Self::inspect(path, profile, None) {
+            Err(error) if root_was_missing(&error) => error,
+            result => return result.map(|(root, dir)| (root, Some(dir))),
+        };
+        let (_, dir, mut parents) = above(path)?.ok_or(missing)?;
+        parents.push(identity(&dir)?);
+        if parents.contains(&identity(&open(&profile.canonicalize()?)?.0)?) {
+            return Err(in_profile());
+        }
+        writable(&dir)?;
+        let id = Identity {
+            inode: 0,
+            ..identity(&dir)?
+        };
+        let root = Self {
+            id,
+            parents,
+            marker: None,
+        };
+        Ok((root, None))
+    }
+
+    /// Whether this is a folder that is still to be created.
+    pub(super) fn is_new(&self) -> bool {
+        self.id.inode == 0
+    }
+
+    /// Create the folder that [`Self::expect`] did not find.
+    pub(super) fn create(&self, path: &Path, profile: &Path) -> io::Result<Self> {
+        let changed = || io::Error::other("Folder changed. Preview again.");
+        let (found, dir, _) = above(path)?.ok_or_else(changed)?;
+        let missing = path.strip_prefix(found).map_err(io::Error::other)?;
+        create_folders(&dir, missing, |_, _| Ok(false))?;
+        let (root, _) = Self::inspect(path, profile, None)?;
+        if root.marker.is_some() || !root.parents.starts_with(&self.parents) {
+            return Err(changed());
+        }
+        Ok(root)
     }
 
     pub fn overlaps_location(&self, path: &Path) -> bool {
