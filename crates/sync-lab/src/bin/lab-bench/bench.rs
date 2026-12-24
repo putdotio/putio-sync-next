@@ -197,9 +197,10 @@ impl Steps<'_> {
 /// A status call costs less during the startup scan than after it, so nothing calls the daemon
 /// before it is quiet.
 fn launch(lab: &Lab) -> io::Result<Daemon> {
-    let daemon = lab.signing_in(&lab.cloud.token())?;
+    let mut daemon = lab.signing_in(&lab.cloud.token())?;
     let deadline = Instant::now() + DEADLINE;
     while !lab.cloud.was_asked() {
+        daemon.check_running()?;
         if Instant::now() >= deadline {
             return Err(io::Error::other("The daemon did not sign in."));
         }

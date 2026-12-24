@@ -180,6 +180,14 @@ impl Daemon {
         Ok(self)
     }
 
+    /// Fail when the process has ended.
+    pub fn check_running(&mut self) -> io::Result<()> {
+        match self.child.try_wait()? {
+            Some(status) => Err(io::Error::other(format!("Daemon exited: {status}"))),
+            None => Ok(()),
+        }
+    }
+
     fn ready(self, poll: Duration) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
         self.ready_unless(poll, || Instant::now() >= deadline)
@@ -192,9 +200,7 @@ impl Daemon {
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             );
-            if let Some(status) = self.child.try_wait()? {
-                return Err(io::Error::other(format!("Daemon exited: {status}")));
-            }
+            self.check_running()?;
             if !starting {
                 return Err(error);
             }
