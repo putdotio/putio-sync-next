@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [zci-macos, windows-2025]
+        os: ["${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}", windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:

@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [zci-macos, ubuntu-24.04]
+        os: ["${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}", ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
