@@ -755,6 +755,12 @@ impl Journal {
         })
     }
 
+    /// The last finished download of each file, also when the file is gone.
+    pub(super) fn finished_in(&self, key: &[u8]) -> impl Iterator<Item = &Operation> {
+        let pair = self.downloads.get(key).into_iter();
+        pair.flat_map(|pair| pair.files.values())
+    }
+
     pub(super) fn is_pending(&self, key: &[u8], id: u64) -> bool {
         let pair = self.downloads.get(key);
         pair.is_some_and(|pair| pair.pending.contains_key(&id))

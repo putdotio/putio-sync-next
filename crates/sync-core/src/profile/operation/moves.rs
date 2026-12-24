@@ -3,9 +3,7 @@
 
 use super::{Boundary, Profile, Source, stale, unattended};
 use crate::filenames::Directory;
-use crate::folders::{
-    Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
-};
+use crate::folders::{Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key};
 use crate::profile::reads::Digest;
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,21 +66,8 @@ impl Profile {
         if ready.is_empty() || !self.journal.can_resume(key) {
             return Ok(BTreeSet::new());
         }
-        let now = read()?;
-        if now.catalog != source.catalog {
-            return Err(stale());
-        }
         let root = &scan.baseline.directory;
-        let account = root.account;
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
-        let open = || {
-            self.bindings
-                .open(&self.root, &settings, account, &root.pair)
-        };
-        let (binding, dir) = open()?;
-        if binding.key()? != scan.identity || settings.pairs[&root.pair].mode != Mode::Download {
-            return Err(stale());
-        }
+        let (dir, _) = self.open_to_move(root, &scan.identity, source, read)?;
         let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
         let mut folders = BTreeMap::<PathBuf, (File, Vec<u8>)>::new();
         for next in ready {

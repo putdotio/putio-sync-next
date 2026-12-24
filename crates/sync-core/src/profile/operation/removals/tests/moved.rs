@@ -33,6 +33,13 @@ impl Pair {
     /// Act like the daemon until nothing is left to do. Return the files that it downloaded.
     fn lists(&mut self, files: &[Listed]) -> io::Result<Vec<u64>> {
         self.catalog = library(files)?;
+        self.follow_all(|id| files.iter().find(|file| file.0 == id).expect("a file").3)
+    }
+
+    pub(super) fn follow_all<'b>(
+        &mut self,
+        bytes: impl Fn(u64) -> &'b [u8],
+    ) -> io::Result<Vec<u64>> {
         let mut done = Vec::new();
         for _ in 0..4 {
             let before = crate::folders::READS.get();
@@ -44,8 +51,7 @@ impl Pair {
                     Next::Download(id) => self.request(id)?,
                 };
                 let id = self.profile.operation(7, &request)?.mapping.id;
-                let bytes = files.iter().find(|file| file.0 == id).expect("a file").3;
-                self.complete(&request, bytes)?;
+                self.complete(&request, bytes(id))?;
                 done.push(id);
             }
             self.profile.reads.wait_idle();
@@ -54,7 +60,7 @@ impl Pair {
         Ok(done)
     }
 
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+    pub(super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         fs::rename(self.local.join(from), self.local.join(to))
     }
 
@@ -76,17 +82,17 @@ impl Pair {
         Ok(found)
     }
 
-    fn place(&self, id: u64) -> io::Result<PathBuf> {
+    pub(super) fn place(&self, id: u64) -> io::Result<PathBuf> {
         let key = self.key()?;
         let op = self.profile.journal.last_download(&key, id);
         Ok(op.expect("a record").local_path())
     }
 
-    fn key(&self) -> io::Result<Vec<u8>> {
+    pub(super) fn key(&self) -> io::Result<Vec<u8>> {
         self.profile.latest(7)?.expect("an operation").pair_key()
     }
 
-    fn actions(&self) -> io::Result<Vec<(String, Action)>> {
+    pub(super) fn actions(&self) -> io::Result<Vec<(String, Action)>> {
         let items = self.profile.plan(&self.catalog, "films")?.into_iter();
         let text = |path: PathBuf| path.to_str().expect("a path").to_owned();
         Ok(items.map(|item| (text(item.path), item.action)).collect())
@@ -340,7 +346,7 @@ fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
 }
 
 /// The files that one more survey leaves at their old places.
-fn kept(pair: &mut Pair) -> io::Result<Vec<(String, Reason)>> {
+pub(super) fn kept(pair: &mut Pair) -> io::Result<Vec<(String, Reason)>> {
     let source = pair.source()?;
     let read = || Ok(source.clone());
     let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;

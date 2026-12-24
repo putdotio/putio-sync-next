@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+mod folders;
 mod moved;
 mod renewed;
 mod stages;

@@ -136,6 +136,21 @@ impl Catalog {
         self.entries.get(&id).is_some_and(|entry| entry.directory)
     }
 
+    /// Where a folder is below the given folder.
+    pub(crate) fn folder(&self, root: u64, id: u64) -> Option<&std::path::Path> {
+        let entry = self.entries.get(&id)?;
+        let base = &self.entries.get(&root)?.path;
+        let inside = entry.directory && entry.ancestors.contains(&root);
+        entry.path.strip_prefix(base).ok().filter(|_| inside)
+    }
+
+    /// Every folder below the given folder, by its path.
+    pub(crate) fn folders(&self, root: u64) -> BTreeMap<&std::path::Path, u64> {
+        let folders = self.entries.keys();
+        let folders = folders.filter_map(|&id| Some((self.folder(root, id)?, id)));
+        folders.collect()
+    }
+
     /// The folder and the name of a file.
     pub(super) fn place(&self, id: u64) -> Option<(u64, &str)> {
         let entry = self.entries.get(&id).filter(|entry| !entry.directory)?;
