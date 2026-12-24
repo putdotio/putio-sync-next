@@ -662,6 +662,8 @@ fn a_sign_out_uses_no_attempts() -> io::Result<()> {
         delay: Duration::from_millis(200),
         pace: Duration::ZERO,
     });
+    // On a slow machine, the file must not end before the sign-out.
+    case.lab.cloud.hold();
     let daemon = case.lab.daemon()?;
     daemon.sign_in(&case.lab.cloud)?;
     daemon.pair("films", &case.local, case.remote)?;
@@ -672,6 +674,7 @@ fn a_sign_out_uses_no_attempts() -> io::Result<()> {
         thread::sleep(Duration::from_millis(2_100));
         daemon.sign_in(&case.lab.cloud)?;
     }
+    case.lab.cloud.release();
     case.synced()?;
     assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
