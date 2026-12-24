@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Entry {
     pub id: FileId,
     pub parent: FileId,
+    /// Any name that put.io lists.
     pub name: String,
     pub directory: bool,
     pub version: Option<Version>,
@@ -55,6 +56,21 @@ pub(super) struct Node {
     pub version: Option<Version>,
 }
 
+const MAX_NAME: usize = 4096;
+
+/// The name as exactly one ordinary path component, so that no item can leave its folder.
+fn component(mut name: String) -> String {
+    name.truncate(name.floor_char_boundary(MAX_NAME));
+    let refused = |c: char| c == '/' || c.is_control();
+    if name.contains(refused) {
+        name = name.replace(refused, "_");
+    }
+    if matches!(name.as_str(), "" | "." | "..") {
+        name = "_".into();
+    }
+    name
+}
+
 impl Catalog {
     /// Construct from verified paths and complete listings for the requested roots, parents first.
     pub fn new(account: u64, entries: impl IntoIterator<Item = Entry>) -> io::Result<Self> {
@@ -81,17 +97,12 @@ impl Catalog {
             let id = entry.id.get();
             let parent = entry.parent.get();
             let node = catalog.directory(parent)?;
-            if matches!(entry.name.as_str(), "" | "." | "..")
-                || entry.name.contains('/')
-                || entry.name.chars().any(char::is_control)
-                || node.ancestors.len() >= 64
-                || catalog.entries.contains_key(&id)
-            {
+            if catalog.entries.contains_key(&id) {
                 return Err(invalid());
             }
             let mut ancestors = node.ancestors.clone();
             ancestors.push(parent);
-            let path = node.path.join(entry.name);
+            let path = node.path.join(component(entry.name));
             catalog.entries.insert(
                 id,
                 Node {

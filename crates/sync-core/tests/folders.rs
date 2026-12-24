@@ -941,7 +941,22 @@ fn reject_bad_settings_and_overlaps_before_marking_either_root() -> io::Result<(
     assert_eq!(fs::read_to_string(disk.root.join("config.toml"))?, BASE);
     assert!(Catalog::new(7, [entry(1, 0, "A", true), entry(1, 0, "B", true)]).is_err());
     assert!(Catalog::new(7, [entry(1, 2, "orphan", true)]).is_err());
-    assert!(Catalog::new(7, [entry(1, 0, "../escape", true)]).is_err());
+    for (name, path) in [
+        ("../escape", "/.._escape"),
+        ("/etc", "/_etc"),
+        ("..", "/_"),
+        (".", "/_"),
+        ("", "/_"),
+        ("a\n\u{1b}b", "/a__b"),
+    ] {
+        let listed = Catalog::new(7, [entry(1, 0, name, true)])?;
+        let mut folders = listed.directories();
+        assert_eq!(
+            folders.nth(1),
+            Some((1, std::path::Path::new(path))),
+            "{name:?}"
+        );
+    }
     Ok(())
 }
 

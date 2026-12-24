@@ -38,9 +38,15 @@ pub(super) fn fixture() -> io::Result<Catalog> {
     ])
 }
 
-fn page<T>(items: &[T], after: u64, path: impl Fn(&T) -> usize) -> (&[T], Option<u64>) {
+const PAGE: usize = 128 * 1024;
+
+fn page<T>(
+    items: &[T],
+    after: u64,
+    mut budget: usize,
+    path: impl Fn(&T) -> usize,
+) -> (&[T], Option<u64>) {
     let start = usize::try_from(after).map_or(items.len(), |at| at.min(items.len()));
-    let mut budget = 128 * 1024_usize;
     let count = items[start..]
         .iter()
         .take_while(|item| match budget.checked_sub(path(item) + 128) {
@@ -50,7 +56,9 @@ fn page<T>(items: &[T], after: u64, path: impl Fn(&T) -> usize) -> (&[T], Option
             }
             None => false,
         })
-        .count();
+        .count()
+        .max(1)
+        .min(items.len() - start);
     let end = start + count;
     (
         &items[start..end],
@@ -62,7 +70,9 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     use sync_client::{Action, Plan, PlanItem};
     use sync_core::planner::{Action as Core, Side};
     let mut items = Vec::new();
-    let (page, next) = page(&planned.items, after, |item| item.path.as_os_str().len());
+    let (page, next) = page(&planned.items, after, PAGE, |item| {
+        item.path.as_os_str().len()
+    });
     let first = usize::try_from(after).unwrap_or(usize::MAX);
     for (index, item) in page.iter().enumerate() {
         let action = match item.action {
@@ -124,7 +134,7 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
 
 pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Preview {
     let preview = &proposal.preview;
-    let (page, next) = page(&preview.observations, after, |item| {
+    let (page, next) = page(&preview.observations, after, PAGE, |item| {
         item.path.as_os_str().len() + item.pair.len()
     });
     Preview {
@@ -173,13 +183,14 @@ pub(super) fn view(
     let mut choices = Vec::new();
     let mut next = None;
     if let Some((parent, after)) = page {
-        let mut remaining = catalog.choices(parent, after)?;
-        choices = remaining
-            .by_ref()
-            .take(64)
-            .map(|(id, path)| (id, path.to_owned()))
+        let listed: Vec<_> = catalog.choices(parent, after)?.take(65).collect();
+        let (shown, _) = self::page(&listed, 0, 4 * PAGE, |(_, path)| path.as_os_str().len());
+        let shown = &shown[..shown.len().min(64)];
+        choices = shown
+            .iter()
+            .map(|&(id, path)| (id, path.to_owned()))
             .collect();
-        if remaining.next().is_some() {
+        if shown.len() < listed.len() {
             next = choices.last().map(|(id, _)| (parent, *id));
         }
     }
@@ -199,4 +210,18 @@ pub(super) fn view(
         preview,
         plan,
     })
+}
+
+#[test]
+fn a_page_always_moves_past_a_very_long_path() {
+    let items = [200_000, 5, 200_000];
+    let (mut after, mut found) = (Some(0), Vec::new());
+    while let Some(start) = after {
+        assert!(found.len() < items.len(), "a page repeats");
+        let (shown, next) = page(&items, start, PAGE, |size| *size);
+        found.extend_from_slice(shown);
+        after = next;
+    }
+    assert_eq!(found, items);
+    assert_eq!(page(&items[..0], 0, PAGE, |size| *size), (&[][..], None));
 }

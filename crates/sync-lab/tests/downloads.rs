@@ -1515,3 +1515,151 @@ fn a_download_that_the_user_did_not_cancel_is_never_listed_as_deleted() -> io::R
     }
     Ok(())
 }
+
+/// Nested folders with this name, from the top.
+fn nest(library: &mut Library, top: u64, name: &str, levels: usize) -> Vec<u64> {
+    let mut parent = top;
+    let folders = (0..levels).map(|_| {
+        parent = library.folder(parent, name);
+        parent
+    });
+    folders.collect()
+}
+
+#[test]
+fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Result<()> {
+    let (mut deep, mut long) = (Vec::new(), Vec::new());
+    let case = Case::new(4, EVERY, |library, remote| {
+        for name in ["plain", "a/b", "../up", "/etc", "line\nbreak", "\u{1b}[2J"] {
+            library.file(remote, name, 1_000);
+        }
+        for (folder, file) in [("Dot", "."), ("Dots", ".."), ("Empty", ""), ("..", "in")] {
+            let folder = library.folder(remote, folder);
+            library.file(folder, file, 1_000);
+        }
+        let folder = library.folder(remote, "x/\ty");
+        library.file(folder, "in", 1_000);
+        deep = nest(library, remote, "d", 70);
+        long = nest(library, remote, &"n".repeat(250), 20);
+        for (folder, name) in [(deep[9], "in"), (deep[69], "far"), (long[19], "far")] {
+            library.file(folder, name, 1_000);
+        }
+    })?;
+    let around = || -> io::Result<BTreeSet<_>> {
+        let parent = case.local.parent().ok_or(io::ErrorKind::NotFound)?;
+        let entries = fs::read_dir(parent)?.map(|entry| Ok(entry?.file_name()));
+        entries.collect()
+    };
+    let before = around()?;
+    let daemon = case.pair()?;
+    let tenth = format!("{}in", "d/".repeat(10));
+    let expected: BTreeSet<PathBuf> = [
+        "plain",
+        "a_b",
+        ".._up",
+        "_etc",
+        "line_break",
+        "_[2J",
+        "Dot/_",
+        "Dots/_",
+        "Empty/_",
+        "_/in",
+        "x__y/in",
+        &tenth,
+    ]
+    .map(PathBuf::from)
+    .into();
+    case.wait("a file is held back", |found| {
+        Ok(found.keys().cloned().collect::<BTreeSet<_>>() == expected)
+    })?;
+    let plan = daemon.plan("films")?;
+    assert!(
+        plan.iter().all(|item| item.action == Action::Blocked),
+        "{plan:?}"
+    );
+    let blocked: Vec<_> = plan.iter().filter_map(|item| item.remote).collect();
+    assert_eq!(blocked.len(), 2, "{plan:?}");
+    assert!(blocked.contains(&deep[63]), "{plan:?}");
+    assert!(blocked.iter().any(|id| long.contains(id)), "{plan:?}");
+    let mut after = around()?;
+    after.remove(std::ffi::OsStr::new("meter"));
+    assert_eq!(after, before);
+
+    sent(&case.lab.cloud);
+    drop(daemon);
+    let daemon = case.start()?;
+    assert_eq!(daemon.plan("films")?.len(), 2);
+    thread::sleep(3 * EVERY);
+    assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_synced_file_with_a_new_unusable_name_or_place_is_kept() -> io::Result<()> {
+    let (mut ids, mut show) = (Vec::new(), 0);
+    let case = Case::new(4, HOUR, |library, remote| {
+        ids = (0..6)
+            .map(|index| library.file(remote, format!("{index}.mkv"), 1_000 + index))
+            .collect();
+        show = library.folder(remote, "Show");
+        library.file(show, "one.mkv", 2_000);
+    })?;
+    let daemon = case.pair()?;
+    case.synced()?;
+    let original = files(&case.local)?;
+    sent(&case.lab.cloud);
+    let new = case.lab.cloud.library(|library| {
+        for (id, name) in ids.iter().zip(["a/b", "..", "", "line\nbreak"]) {
+            library.rename(*id, name)?;
+        }
+        library.rename(show, "../Show")?;
+        let far = nest(library, case.remote, "d", 70)[69];
+        let long = nest(library, case.remote, &"n".repeat(250), 20)[19];
+        library.move_to(ids[4], far)?;
+        library.move_to(ids[5], long)?;
+        io::Result::Ok(library.file(case.remote, "4.mkv", 3_000))
+    })?;
+    case.check(&daemon)?;
+    case.wait("the new file waits", |found| {
+        Ok(found.len() == original.len() + 1)
+    })?;
+    let contents = |found: &Files| found.values().cloned().collect::<BTreeSet<_>>();
+    let kept = |daemon: &Daemon| -> io::Result<()> {
+        let plan = daemon.settled_plan("films")?;
+        let lost = |action| matches!(action, Action::Deleted | Action::DeletedInside);
+        assert!(!plan.iter().any(|item| lost(item.action)), "{plan:?}");
+        assert!(
+            plan.iter().any(|item| item.action == Action::Blocked),
+            "{plan:?}"
+        );
+        let found = files(&case.local)?;
+        assert_eq!(found.len(), original.len() + 1);
+        assert!(contents(&found).is_superset(&contents(&original)));
+        Ok(())
+    };
+    kept(&daemon)?;
+    drop(daemon);
+    let daemon = case.start()?;
+    case.check(&daemon)?;
+    kept(&daemon)?;
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+
+    case.lab.cloud.library(|library| {
+        for (index, id) in ids.iter().enumerate() {
+            library.move_to(*id, case.remote)?;
+            library.rename(*id, format!("{index}.mkv"))?;
+        }
+        library.remove(new)?;
+        library.rename(show, "Show")
+    })?;
+    fs::remove_file(case.local.join(format!("4-{new}.mkv")))?;
+    case.check(&daemon)?;
+    let plan = daemon.settled_plan("films")?;
+    assert!(
+        plan.iter().all(|item| item.action == Action::Blocked),
+        "{plan:?}"
+    );
+    case.synced()?;
+    assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    Ok(())
+}

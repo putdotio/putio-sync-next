@@ -1,8 +1,9 @@
 //! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
 //! A file that may match an unread local file waits for the reader.
 //! Each local scan stops above 32,768 entries or 32 MiB of relative paths.
-//! The local walk rejects depth 64. New names use a 1024-byte path budget including the
-//! separator and terminator, and a 255-byte maximum per component.
+//! The local walk rejects depth 64, so remote items that deep are blocked. New names use a
+//! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
+//! component.
 
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
@@ -642,12 +643,16 @@ impl Settings {
                 }
             }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
+            let room = match prefix.components().count() + 1 {
+                local::LEVELS.. => 0,
+                _ => 1024usize.saturating_sub(used),
+            };
             let mut plan = saved
                 .plan(
                     &generation,
                     &Observation::Complete(generation.clone(), observations),
                     &Observation::Complete(generation.clone(), children),
-                    1024usize.saturating_sub(used),
+                    room,
                 )
                 .map_err(|_| incomplete())?;
             for change in &mut plan.changes {

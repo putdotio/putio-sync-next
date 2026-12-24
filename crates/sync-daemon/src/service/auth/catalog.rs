@@ -62,7 +62,7 @@ impl Tree {
         };
         let size = prefix + file.name.len() + 1;
         self.bytes += size;
-        if self.entries.len() >= MAX_ITEMS || size > 4096 || self.bytes > 32 * 1024 * 1024 {
+        if self.entries.len() >= MAX_ITEMS || self.bytes > 32 * 1024 * 1024 {
             return Err(too_large());
         }
         self.paths.insert(file.id, size);
@@ -107,7 +107,7 @@ impl Auth {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
-            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > 64 {
+            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > MAX_DIRECTORIES {
                 return Err(incomplete());
             }
             let optional_root = !required && chain.is_empty();
