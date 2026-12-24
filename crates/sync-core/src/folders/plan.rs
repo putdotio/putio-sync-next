@@ -811,7 +811,9 @@ impl Settings {
                     let last = record.map(|(_, file, _)| file);
                     // The user moved this file, so a survey offers nothing in another folder.
                     let moved = installed.get(&id).is_some_and(|known| {
-                        !catalog.lists(known.parent, id) && observed.holds(id, &known.file)
+                        !catalog.lists(known.parent, id)
+                            && observed.holds(id, &known.file)
+                            && !observed.is_home(id, &known.file)
                     });
                     let installed = installed.get(&id).map(|known| known.file);
                     let last = last.or(installed.filter(|_| !restoring));

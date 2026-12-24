@@ -3,7 +3,9 @@
 
 use super::{Boundary, Profile, Source, stale, unattended};
 use crate::filenames::Directory;
-use crate::folders::{Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key};
+use crate::folders::{
+    Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
+};
 use crate::profile::reads::Digest;
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +67,17 @@ impl Profile {
             return Ok(BTreeSet::new());
         }
         let root = &scan.baseline.directory;
-        let (dir, _) = self.open_to_move(root, &scan.identity, source, read)?;
+        if read()?.catalog != source.catalog {
+            return Err(stale());
+        }
+        let settings = Self::checked_settings(&self.root, &self.active, root.account)?;
+        let open = self
+            .bindings
+            .open(&self.root, &settings, root.account, &root.pair);
+        let (binding, dir) = open?;
+        if binding.key()? != scan.identity || settings.pairs[&root.pair].mode != Mode::Download {
+            return Err(stale());
+        }
         let mut folders = BTreeMap::<PathBuf, (File, Vec<u8>)>::new();
         let (mut moved, mut digests) = (Vec::new(), Vec::new());
         let mut changed = BTreeMap::<u64, File>::new();

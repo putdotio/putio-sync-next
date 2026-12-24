@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
-mod folders;
 mod moves;
 mod previous;
 mod removals;

@@ -777,7 +777,7 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
             "{pair}: Sync cannot move {path} to {listed}, because another item has that name. Rename or move that item."
         ),
         Reason::FolderTaken => format!(
-            "{pair}: Sync cannot move {path} to {listed}, because another item has the name of that folder. Rename that item here or on put.io."
+            "{pair}: Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
         ),
         Reason::Linked => format!(
             "{pair}: Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."

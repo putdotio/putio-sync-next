@@ -482,12 +482,6 @@ impl Profile {
         if changed {
             scan = self.poll(catalog, pair)?;
         }
-        let trips = self.move_folders(&scan, source, &read, &mut observe)?;
-        if trips.changed {
-            scan = self.poll(catalog, pair)?;
-        }
-        scan.moves.ready.retain(|next| !trips.keeps(&next.path));
-        scan.moves.kept.retain(|next| !trips.keeps(&next.path));
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let mut successors = renewed.successors;
@@ -504,7 +498,7 @@ impl Profile {
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut survey = Survey {
-            again: again || more || trips.again || !moved.is_empty() || unfit.dropped,
+            again: again || more || !moved.is_empty() || unfit.dropped,
             kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
@@ -526,7 +520,6 @@ impl Profile {
                 || moved.contains(&id)
                 || ending(item)
                 || scan.moves.holds_back(item, catalog)
-                || trips.hold(&item.path)
             {
                 continue;
             }
@@ -552,8 +545,6 @@ impl Profile {
                     }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
-                // A new folder must not take the place of one that still moves there.
-                _ if trips.again => (),
                 previous if item.action == Action::Download && !deleted.contains(&id) => {
                     let Some(version) = catalog.version(id) else {
                         continue;
@@ -639,26 +630,12 @@ impl Profile {
     ) -> io::Result<bool> {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
-        let remote = settings.pairs.get(pair).ok_or_else(stale)?.remote;
-        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
-        self.open_folder(source, pair, id, folder)
-    }
-
-    /// The same for a folder above this item.
-    pub(super) fn open_folder(
-        &self,
-        source: &Source,
-        pair: &str,
-        id: u64,
-        folder: &Path,
-    ) -> io::Result<bool> {
-        let account = source.catalog.account();
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
         let Pair { remote, mode, .. } = settings.pairs[pair];
         if mode != Mode::Download {
             return Err(stale());
         }
+        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
         let Some(missing) = first_missing(&dir, folder)? else {
             return Ok(true);
         };
