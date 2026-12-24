@@ -618,6 +618,21 @@ fn a_file_that_cannot_leave_does_not_reserve_its_name() -> io::Result<()> {
     Ok(())
 }
 
+/// No new file downloads into such a folder either.
+#[test]
+fn a_file_never_moves_into_a_folder_with_an_unusable_name() -> io::Result<()> {
+    let new = (5, 10, "x", Some(&b"new"[..]));
+    for name in ["CON", "a:b", "ends."] {
+        let mut pair = Pair::holds(&[SHOW, (2, 10, "a", Some(b"one"))])?;
+        let before = pair.all()?;
+        let listed = [(10, 0, name, None), (2, 10, "a", Some(&b"one"[..])), new];
+        assert_eq!(pair.sees(&listed)?, [0; 0], "{name}");
+        assert_eq!(kept(&mut pair)?, [("Show/a".into(), Reason::Unusable)]);
+        assert_eq!(pair.all()?, before);
+    }
+    Ok(())
+}
+
 /// The new version of a deleted file arrived in another folder, which then gets the old name back.
 #[test]
 fn an_old_deletion_never_breaks_the_move_of_a_new_version() -> io::Result<()> {
