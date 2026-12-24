@@ -585,6 +585,7 @@ impl Copy {
                 Command::new("tear")
                     .args(["test", "--host", &format!("'{host}'")])
                     .args(["--test", test, "--runs", runs, "--seed", HUNT_SEED])
+                    .arg("--no-shrink")
                     .output()
             }
         };
