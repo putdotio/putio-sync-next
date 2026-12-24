@@ -407,6 +407,7 @@ fn a_restored_file_that_put_io_refuses_waits_for_the_user_and_says_why() -> io::
     daemon.pair("films", &case.local, case.remote)?;
     let all = case.listed(&ids)?;
     case.wait(&all)?;
+    look_again(&daemon)?;
     fs::remove_file(case.local.join("bad.mkv"))?;
     until("not recorded", || Ok(deleted(&daemon)? == ids[..1]))?;
 
