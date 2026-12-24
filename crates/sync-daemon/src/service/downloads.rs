@@ -761,7 +761,6 @@ fn stopped(profile: &Profile) -> bool {
     profile.runtime().map_or(true, |(_, stopped)| stopped)
 }
 
-/// Compare the folders, and return the running downloads that put.io no longer lists.
 /// Why the first of these files does not follow its place on put.io.
 fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
     let first = kept.first()?;
@@ -800,6 +799,7 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
     Some(text)
 }
 
+/// Compare the folders, and return the running downloads that put.io no longer lists.
 fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> Vec<String> {
     pair.survey = None;
     pair.reading = false;

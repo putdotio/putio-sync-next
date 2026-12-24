@@ -515,11 +515,11 @@ impl Operation {
         }
     }
 
-    /// The folder of this file below its folder pair, and the ID of that pair's put.io folder.
     fn is_removed(&self) -> bool {
         matches!(self.outcome, Outcome::Removed(_))
     }
 
+    /// The folder of this file below its folder pair, and the ID of that pair's put.io folder.
     pub(super) fn place(&self) -> Option<(u64, &std::path::Path)> {
         let folder = self.subfolder.as_ref()?;
         Some((folder.root, &folder.path))
