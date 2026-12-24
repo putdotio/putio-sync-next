@@ -1627,17 +1627,19 @@ fn nest(library: &mut Library, top: u64, name: &str, levels: usize) -> Vec<u64> 
 
 #[test]
 fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Result<()> {
-    let (mut deep, mut long) = (Vec::new(), Vec::new());
+    let (mut deep, mut long, mut odd) = (Vec::new(), Vec::new(), [0; 2]);
     let case = Case::new(4, EVERY, |library, remote| {
         for name in ["plain", "a/b", "../up", "/etc", "line\nbreak", "\u{1b}[2J"] {
             library.file(remote, name, 1_000);
         }
-        for (folder, file) in [("Dot", "."), ("Dots", ".."), ("Empty", ""), ("..", "in")] {
+        for (folder, file) in [("Dot", "."), ("Dots", ".."), ("Empty", "")] {
             let folder = library.folder(remote, folder);
             library.file(folder, file, 1_000);
         }
-        let folder = library.folder(remote, "x/\ty");
-        library.file(folder, "in", 1_000);
+        odd = ["..", "x/\ty"].map(|name| library.folder(remote, name));
+        for folder in odd {
+            library.file(folder, "in", 1_000);
+        }
         deep = nest(library, remote, "d", 70);
         long = nest(library, remote, &"n".repeat(250), 20);
         for (folder, name) in [(deep[9], "in"), (deep[69], "far"), (long[19], "far")] {
@@ -1651,6 +1653,8 @@ fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Res
     };
     let before = around()?;
     let daemon = case.pair()?;
+    let up = format!("_-{}/in", odd[0]);
+    let tab = format!("x__y-{}/in", odd[1]);
     let tenth = format!("{}in", "d/".repeat(10));
     let expected: BTreeSet<PathBuf> = [
         "plain",
@@ -1662,8 +1666,8 @@ fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Res
         "Dot/_",
         "Dots/_",
         "Empty/_",
-        "_/in",
-        "x__y/in",
+        &up,
+        &tab,
         &tenth,
     ]
     .map(PathBuf::from)
@@ -1760,5 +1764,65 @@ fn a_synced_file_with_a_new_unusable_name_or_place_is_kept() -> io::Result<()> {
     );
     case.synced()?;
     assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_odd_name_never_stops_the_item_that_has_the_name() -> io::Result<()> {
+    for late in [false, true] {
+        let mut normal = [0; 3];
+        let mut odd = [0; 3];
+        let add_odd = |library: &mut Library, remote: u64| {
+            let first = library.folder(remote, "a/b");
+            library.file(first, "odd", 1_000);
+            let second = library.file(remote, "c/d", 1_100);
+            let third = library.folder(remote, "e/f");
+            library.file(third, "odd", 1_200);
+            [first, second, third]
+        };
+        let case = Case::new(4, HOUR, |library, remote| {
+            if !late {
+                odd = add_odd(library, remote);
+            }
+            normal[0] = library.folder(remote, "a_b");
+            normal[1] = library.folder(remote, "c_d");
+            normal[2] = library.file(remote, "e_f", 1_300);
+            for folder in &normal[..2] {
+                library.file(*folder, "one", 1_400);
+            }
+        })?;
+        let daemon = case.pair()?;
+        if late {
+            case.synced()?;
+            odd = case
+                .lab
+                .cloud
+                .library(|library| add_odd(library, case.remote));
+        } else {
+            case.wait("a file waits", |found| Ok(found.len() == 6))?;
+        }
+        case.lab.cloud.library(|library| {
+            for folder in &normal[..2] {
+                library.file(*folder, "two", 1_500);
+            }
+        });
+        case.check(&daemon)?;
+        let expected: BTreeSet<_> = [
+            "a_b/one".into(),
+            "a_b/two".into(),
+            "c_d/one".into(),
+            "c_d/two".into(),
+            "e_f".into(),
+            format!("a_b-{}/odd", odd[0]),
+            format!("c_d-{}", odd[1]),
+            format!("e_f-{}/odd", odd[2]),
+        ]
+        .map(PathBuf::from)
+        .into();
+        case.wait("a new file waits", |found| {
+            Ok(found.keys().cloned().collect::<BTreeSet<_>>() == expected)
+        })?;
+        assert_eq!(daemon.plan("films")?, []);
+    }
     Ok(())
 }

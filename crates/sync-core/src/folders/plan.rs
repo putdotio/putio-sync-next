@@ -304,11 +304,11 @@ impl Settings {
         let pair = &self.pairs[name];
         let focus = match file {
             None => pair.remote,
-            Some(id) => *catalog
+            Some(id) => catalog
                 .entries
                 .get(&id)
-                .filter(|entry| !entry.directory && entry.ancestors.contains(&pair.remote))
-                .and_then(|entry| entry.ancestors.last())
+                .filter(|entry| !entry.directory && catalog.inside(pair.remote, id))
+                .and_then(|entry| entry.parent)
                 .ok_or_else(incomplete)?,
         };
         let filters = Filters::new(&self.exclude, &pair.exclude)?;
@@ -394,17 +394,11 @@ impl Settings {
                 .push(item.clone());
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
-        let base = &catalog.directory(pair.remote)?.path;
-        for (&id, node) in &catalog.entries {
-            if !node.ancestors.contains(&pair.remote) {
-                continue;
-            }
-            let path = node.path.strip_prefix(base).map_err(io::Error::other)?;
-            let parent = *node.ancestors.last().ok_or_else(incomplete)?;
-            if only.is_some() && parent != focus {
-                continue;
-            }
-            let kind = if excluded(&filters, path, node.directory) {
+        let top = if only.is_some() { focus } else { pair.remote };
+        for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
+            let (path, node) = (item.path, item.node);
+            let parent = node.parent.ok_or_else(incomplete)?;
+            let kind = if item.excluded {
                 Kind::Reserved
             } else if node.directory {
                 Kind::Directory
@@ -412,7 +406,7 @@ impl Settings {
                 Kind::File(node.version)
             };
             remotes.entry(parent).or_default().push(Remote {
-                id,
+                id: item.id,
                 name: path
                     .file_name()
                     .and_then(|s| s.to_str())

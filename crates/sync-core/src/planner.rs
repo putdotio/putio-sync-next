@@ -318,6 +318,7 @@ impl Baseline {
         }
         let mut remotes = BTreeMap::new();
         let mut counts = BTreeMap::<_, usize>::new();
+        let mut folders = BTreeMap::<_, usize>::new();
         for item in remote.entries(current, Side::Remote)? {
             if item.id == 0
                 || item.id == self.directory.parent
@@ -327,6 +328,9 @@ impl Baseline {
                 return Err(Pause::Invalid(Side::Remote));
             }
             *counts.entry(item.name.as_str()).or_default() += 1;
+            if item.kind == Kind::Directory {
+                *folders.entry(item.name.as_str()).or_default() += 1;
+            }
         }
         let mut changes = Vec::new();
         let mut siblings = Vec::new();
@@ -339,9 +343,16 @@ impl Baseline {
                 && let Some(existing) = locals.get(item.name.as_str())
                 && existing.kind != Kind::Reserved
                 && self.names.reverse(&item.name).is_none()
+                && (existing.kind != Kind::Directory
+                    || item.kind == Kind::Directory
+                    || !folders.contains_key(item.name.as_str()))
             {
+                let rivals = match existing.kind {
+                    Kind::Directory => folders.get(item.name.as_str()).unwrap_or(&1),
+                    _ => &counts[item.name.as_str()],
+                };
                 paired.insert(item.name.as_str());
-                let action = if counts[item.name.as_str()] == 1
+                let action = if *rivals == 1
                     && existing
                         .identity
                         .is_none_or(|id| !self.identities.contains(&id))
@@ -363,9 +374,10 @@ impl Baseline {
             .values()
             .filter(|item| !self.owns(item, &remotes))
             .map(|item| item.name.as_str());
-        let names = self
-            .names
-            .plan(siblings.iter().copied(), unowned, remaining);
+        // Files in a folder download only while the folder keeps its put.io name.
+        let folder = |id| remotes[&id].kind == Kind::Directory;
+        let ordered = siblings.iter().copied();
+        let names = self.names.plan_first(folder, ordered, unowned, remaining);
         for (id, name) in siblings {
             let old = self.names.get(id);
             let target = names.proposed.get(id);

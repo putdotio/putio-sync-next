@@ -8,7 +8,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_core::folders::{Catalog, Entry, FileId, Mode, PlanItem};
+use sync_core::folders::{Catalog, Entry, FileId, Mode, PlanItem, listed_name};
 use sync_core::planner::{Action, Version};
 use sync_core::profile::{Profile, SavePhase};
 use tempfile::TempDir;
@@ -951,12 +951,51 @@ fn reject_bad_settings_and_overlaps_before_marking_either_root() -> io::Result<(
     ] {
         let listed = Catalog::new(7, [entry(1, 0, name, true)])?;
         let mut folders = listed.directories();
-        assert_eq!(
-            folders.nth(1),
-            Some((1, std::path::Path::new(path))),
-            "{name:?}"
-        );
+        let file = format!("/{}", listed_name(FileId::new(1), name, false));
+        assert_eq!(file, path, "{name:?}");
+        let path = PathBuf::from(format!("{path}-1"));
+        assert_eq!(folders.nth(1), Some((1, path.as_path())), "{name:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_very_long_name_is_cut_between_characters() {
+    let id = FileId::new(12);
+    let longest = "n".repeat(4096);
+    for directory in [false, true] {
+        assert_eq!(listed_name(id, &longest, directory), longest);
+    }
+    assert_eq!(listed_name(id, &format!("{longest}n"), false), longest);
+    let wide = format!("{}\u{e9}", "n".repeat(4095));
+    assert_eq!(listed_name(id, &wide, false), longest[1..]);
+    let folder = listed_name(id, &wide, true);
+    assert_eq!(folder, format!("{}-12", "n".repeat(252)));
+}
+
+/// 1,000 nested folders with 6,000 files in the last one.
+#[test]
+fn a_deep_library_costs_no_more_than_its_items() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let nested = (10..1_010).map(|id| entry(id, if id == 10 { 1 } else { id - 1 }, "d", true));
+    let files = (2_000..8_000).map(|id| entry(id, 1_009, &format!("f{id}"), false));
+    let top = [entry(1, 0, "Films", true), entry(2, 0, "Music", true)];
+    let library = Catalog::new(7, top.into_iter().chain(nested).chain(files))?
+        .with_complete_trees(&[FileId::new(1), FileId::new(2)])?;
+    let start = Instant::now();
+    let profile = disk.configured(&library)?;
+    let previewed = start.elapsed();
+    let plan = profile.plan(&library, "films")?;
+    println!(
+        "preview {previewed:?}, plan {:?}",
+        start.elapsed() - previewed
+    );
+    assert_eq!(plan.last().and_then(|item| item.remote), Some(73));
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
     Ok(())
 }
 
