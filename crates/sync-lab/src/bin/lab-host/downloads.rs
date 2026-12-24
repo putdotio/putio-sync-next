@@ -229,6 +229,10 @@ impl App {
         let remote = library.folder(0, "Films");
         library.file(0, "Outside.mkv", 5);
         library.file(remote, "a.mkv", SIZES[1]);
+        let show = library.folder(remote, "Show");
+        library.file(show, "a.mkv", SIZES[1]);
+        let extras = library.folder(show, "Extras");
+        library.file(extras, "a.mkv", SIZES[2]);
         let program = std::env::current_exe()?.with_file_name("lab-daemon");
         let mut lab = Lab::new(program, library)?;
         lab.downloads = Some((AT_ONCE, EVERY));
@@ -956,15 +960,15 @@ impl Test for Downloads {
             step("Write", vec![("place", place()), ("name", name())]).weight(2),
             step("Edit", vec![("item", at()), ("how", g::element(["SameSize", "Longer", "Replace"]))]).weight(3),
             step("Delete", vec![("item", at())]).weight(4),
-            step("DeleteFolder", vec![("place", folder())]).weight(1),
-            step("Look", look()).weight(if w.state.stopped && !w.state.dead { 1 } else { 9 }),
+            step("DeleteFolder", vec![("place", folder())]).weight(2),
+            step("Look", look()).weight(if w.state.stopped && !w.state.dead { 3 } else { 9 }),
         ];
         if !w.state.dead {
             choices.push(Choice::exact(Step::Kill).weight(2));
             if w.state.stopped {
-                choices.push(step("Start", look()).weight(9));
+                choices.push(step("Start", look()).weight(5));
             } else {
-                choices.push(Choice::exact(Step::Stop).weight(2));
+                choices.push(Choice::exact(Step::Stop).weight(3));
             }
         }
         choices
