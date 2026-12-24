@@ -41,6 +41,12 @@ pub(in crate::profile) struct Running {
 }
 
 impl Running {
+    pub(super) fn requests(&self) -> impl Iterator<Item = &str> {
+        let running = self.leases.iter();
+        let running = running.filter(|(_, lease)| lease.strong_count() > 0);
+        running.map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn contains(&self, id: &str) -> bool {
         let lease = self.leases.get(id);
         lease.is_some_and(|lease| lease.strong_count() > 0)
@@ -84,7 +90,7 @@ impl Running {
         self.dropped.clear();
     }
 
-    fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
+    pub(super) fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
         let lease = Arc::new(profile);
         self.leases.retain(|_, other| other.strong_count() > 0);
         self.leases.insert(id.to_owned(), Arc::downgrade(&lease));

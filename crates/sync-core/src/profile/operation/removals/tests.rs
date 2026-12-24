@@ -1315,7 +1315,7 @@ fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
 }
 
 /// SQLite can save a request and still return an error. Memory must then know the request too,
-/// or its space is not counted and the same file gets a second request.
+/// or the same file gets a second request.
 #[test]
 fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     use super::super::stage::REQUEST;

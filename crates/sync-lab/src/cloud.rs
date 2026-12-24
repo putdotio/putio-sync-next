@@ -128,7 +128,7 @@ struct State {
     media_limit: Option<u64>,
     stuck: Option<String>,
     damaged: Option<String>,
-    refused_file: Option<(u64, StatusCode)>,
+    refused_files: HashMap<u64, StatusCode>,
     hiding: bool,
     overwrites: bool,
     page: usize,
@@ -195,7 +195,7 @@ impl Cloud {
             media_limit: None,
             stuck: None,
             damaged: None,
-            refused_file: None,
+            refused_files: HashMap::new(),
             hiding: false,
             overwrites: false,
             page: 1000,
@@ -290,7 +290,11 @@ impl Cloud {
     /// Answer every download of this file with this status, although listings still show it.
     pub fn refuse_file(&self, id: u64, status: Option<u16>) {
         let status = status.and_then(|status| StatusCode::from_u16(status).ok());
-        lock(&self.state).refused_file = status.map(|status| (id, status));
+        let files = &mut lock(&self.state).refused_files;
+        match status {
+            Some(status) => files.insert(id, status),
+            None => files.remove(&id),
+        };
     }
 
     /// The number of requests being answered now.
@@ -834,7 +838,7 @@ impl State {
             && call.method == Method::GET
         {
             let id = id.parse().ok()?;
-            if let Some((_, status)) = self.refused_file.filter(|(file, _)| *file == id) {
+            if let Some(&status) = self.refused_files.get(&id) {
                 return Some(refuse(status, "Refused"));
             }
             return Some(self.redirect(call, id));

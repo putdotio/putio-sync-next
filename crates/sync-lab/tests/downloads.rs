@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -747,7 +747,7 @@ fn files_that_never_fit_cost_little_and_hold_back_nothing() -> io::Result<()> {
         let warning = daemon.call(Command::Snapshot)?.warning;
         let shown = warning
             .as_ref()
-            .is_some_and(|text| text.contains("Free space"));
+            .is_some_and(|text| text.contains("Free up space on the drive with "));
         assert!(shown, "{warning:?}");
         thread::sleep(Duration::from_millis(50));
     }
@@ -1226,6 +1226,54 @@ fn small_drive() -> io::Result<PathBuf> {
 
 #[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn two_refused_files_never_block_each_other() -> io::Result<()> {
+    let mut ids = Vec::new();
+    let mut case = Case::new(2, HOUR, |library, remote| {
+        ids.extend(["a.mkv", "b.mkv"].map(|name| library.file(remote, name, 2_400_000)));
+    })?;
+    case.local = small_drive()?.join("films");
+    fs::create_dir(&case.local)?;
+    for id in &ids {
+        case.lab.cloud.refuse_file(*id, Some(404));
+    }
+    let daemon = case.pair()?;
+    let mut asked = BTreeSet::<u64>::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for line in case.lab.cloud.take_requests() {
+            let of = |id: &&u64| line.starts_with(&format!("GET /v2/files/{id}/download"));
+            asked.extend(ids.iter().find(of));
+        }
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+        let found = pairs.filter_map(|pair| pair.downloads).next();
+        let found = found.unwrap_or_default();
+        if asked.len() == 2 && (found.running, found.waiting) == (0, 2) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{asked:?} {found:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    for id in &ids {
+        case.lab.cloud.refuse_file(*id, None);
+    }
+    case.check(&daemon)?;
+    case.wait("one file arrives", |found| Ok(found.len() == 1))?;
+    shows(&daemon, "Free up space on the drive with ")?;
+    let first = files(&case.local)?.into_keys().next().expect("a file");
+    fs::rename(case.local.join(&first), case.local.with_file_name("moved"))?;
+    fs::remove_file(case.local.with_file_name("moved"))?;
+    let other = case.listed()?.into_keys().find(|path| *path != first);
+    let other = other.expect("another file");
+    case.wait("the other file arrives", |found| {
+        Ok(found.contains_key(&other))
+    })?;
+    drop(daemon);
+    fs::remove_dir_all(&case.local)
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn a_full_drive_waits_for_space() -> io::Result<()> {
     let mut case = Case::new(4, HOUR, |library, remote| {
         for index in 0..6 {
@@ -1241,7 +1289,7 @@ fn a_full_drive_waits_for_space() -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let warning = daemon.call(Command::Snapshot)?.warning;
-        if warning.is_some_and(|text| text.contains("Free space")) {
+        if warning.is_some_and(|text| text.contains("Free up space on the drive with ")) {
             break;
         }
         assert!(Instant::now() < deadline, "no warning");

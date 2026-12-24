@@ -47,15 +47,13 @@ fn enospc_during_append_keeps_the_prefix_and_original_until_verified_commit() ->
 }
 
 #[test]
-fn competing_reservation_blocks_new_and_resumed_streams_until_cancelled() -> io::Result<()> {
+fn a_waiting_request_never_blocks_new_or_resumed_streams() -> io::Result<()> {
     let other = "1123456789abcdef0123456789abcdef";
     for start in [0, 3] {
         let pair = Pair::prepare()?;
-        let before = if start == 0 {
-            Outcome::Intent
-        } else {
-            Outcome::Allocated(pair.interrupt_at(REQUEST, DATA, start)?.identity)
-        };
+        if start > 0 {
+            pair.interrupt_at(REQUEST, DATA, start)?;
+        }
         pair.begin("films", FILE, other)?;
         let db = Connection::open(pair.root.join("runtime.sqlite")).unwrap();
         assert_eq!(
@@ -67,20 +65,9 @@ fn competing_reservation_blocks_new_and_resumed_streams_until_cancelled() -> io:
             1
         );
         drop(db);
-        let cursor = pair.open()?.runtime()?;
-        let error = pair.download(REQUEST, DATA, []).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::StorageFull);
-        assert_eq!(pair.outcome()?, before);
-        assert_eq!(pair.open()?.runtime()?, cursor);
-        if let Outcome::Allocated(identity) = before {
-            assert_eq!(fs::read(pair.entry(identity)?.path())?, &DATA[..start]);
-        } else {
-            assert!(!pair.root.join(format!("{REQUEST}.stage")).try_exists()?);
-        }
-        pair.assert_target(None)?;
+        let staged = pair.download(REQUEST, DATA, range(DATA.len(), start, &DATA[start..]))?;
         let cancelled = pair.open()?.cancel(7, other, || pair.read(), |_| Ok(()))?;
         assert_eq!(cancelled.outcome, Outcome::Cancelled);
-        let staged = pair.download(REQUEST, DATA, range(DATA.len(), start, &DATA[start..]))?;
         pair.commit_download(REQUEST, DATA, staged, None)?;
     }
     Ok(())

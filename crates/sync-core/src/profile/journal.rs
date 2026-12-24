@@ -913,9 +913,11 @@ impl Journal {
             .map_err(sql)
     }
 
-    /// The space that every request except one still reserves. Only pending requests reserve
-    /// any, so the history of finished ones costs nothing.
-    fn reservations(&self, except: &str) -> io::Result<Vec<(Operation, u64)>> {
+    /// The space that these requests need in total.
+    fn reservations<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> io::Result<Vec<(Operation, u64)>> {
         let db = self.db.lock()?;
         let mut select = db
             .prepare(
@@ -923,7 +925,7 @@ impl Journal {
             )
             .map_err(sql)?;
         let mut found = Vec::new();
-        for id in self.pending_requests().filter(|id| *id != except) {
+        for id in ids {
             let row: Option<(Vec<u8>, Vec<u8>, bool, u64)> = select
                 .query_row([id], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -937,18 +939,20 @@ impl Journal {
         Ok(found)
     }
 
-    pub(super) fn check_space(
+    /// Whether the missing bytes of this request fit next to those of the running downloads.
+    pub(super) fn fits<'a>(
         &self,
         op: &Operation,
         scratch: &File,
         prefix: u64,
+        running: impl Iterator<Item = &'a str>,
         staged: impl Fn(&Operation) -> u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let current = crate::folders::volume(scratch)?;
         let profile = crate::folders::volume(&self.db.ownership.directory)?;
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
         let mut others = 0_u64;
-        for (other, reserved) in self.reservations(&op.id)? {
+        for (other, reserved) in self.reservations(running.filter(|id| *id != op.id))? {
             let elsewhere = current
                 .zip(other.reservation_volume(profile))
                 .is_some_and(|(a, b)| a != b);
@@ -958,13 +962,7 @@ impl Journal {
         }
         let volume = rustix::fs::fstatvfs(scratch)?;
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
-        if required > free.saturating_sub(others) {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "Free space on the staging volume or cancel another pending operation.",
-            ));
-        }
-        Ok(())
+        Ok(required <= free.saturating_sub(others))
     }
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
@@ -1101,8 +1099,8 @@ impl Journal {
     }
 
     /// SQLite can save a request and still return an error, for example when only the sync of the
-    /// directory failed. So read the request back after an error. When that fails too, count the
-    /// space that the request may reserve.
+    /// directory failed. So read the request back after an error. When that fails too, keep the
+    /// request, because it may be saved.
     fn write_and_record(
         &mut self,
         op: &Operation,
