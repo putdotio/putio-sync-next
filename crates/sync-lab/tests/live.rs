@@ -1,10 +1,11 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::io::{BufRead, BufReader, Lines, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -17,6 +18,11 @@ use tempfile::TempDir;
 
 /// Requests that change something: folders created, uploads started, uploads sent, items deleted.
 type Changes = [usize; 4];
+
+const RENAME: &str = "POST /v2/files/rename";
+const MOVE: &str = "POST /v2/files/move";
+/// Requests of the check between its message about the rename or the move and the change itself.
+const CHECKS: usize = 3;
 
 struct Case {
     cloud: Cloud,
@@ -59,6 +65,7 @@ impl Case {
         library.file(0, "sync-live-notes.txt", 50);
         let cloud = Cloud::start(library)?;
         cloud.allow_overwrites();
+        cloud.allow_renames();
         let mut live = Live::new(env!("CARGO_BIN_EXE_lab-daemon").into(), "c0ffee".into());
         live.stand_in = Some((cloud.address(), cloud.certificate().to_vec()));
         (live.killed, live.stopped, live.kib) = (4 << 20, 4 << 20, 384);
@@ -147,15 +154,34 @@ impl Case {
             count("POST /v2/files/delete"),
         ];
         let reads = count("GET ") + count("POST /v2/files/list/continue");
-        assert_eq!(changes.iter().sum::<usize>() + reads, requests.len());
+        let known = changes.iter().sum::<usize>() + reads + count(RENAME) + count(MOVE);
+        assert_eq!(known, requests.len());
         changes
     }
 
-    /// Path of the small file on this computer.
-    fn small(&self) -> io::Result<PathBuf> {
+    /// How often the run sent a rename and a move.
+    fn places(&self) -> [usize; 2] {
+        let requests = self.requests();
+        [RENAME, MOVE].map(|start| requests.iter().filter(|r| r.starts_with(start)).count())
+    }
+
+    /// Path of a file of the run on this computer.
+    fn local(&self, end: &str) -> io::Result<PathBuf> {
         let mut local = files(&self.home()?.join("local"))?.into_iter();
         local
-            .find(|path| path.to_string_lossy().ends_with("small.bin"))
+            .find(|path| path.to_string_lossy().ends_with(end))
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn small(&self) -> io::Result<PathBuf> {
+        self.local("small.bin")
+    }
+
+    /// The file of the run on put.io whose name ends like this.
+    fn remote(&self, end: &str) -> io::Result<(u64, u64, String)> {
+        let mut found = items(&self.cloud).into_iter().rev();
+        found
+            .find(|item| item.2.ends_with(end))
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
@@ -168,17 +194,46 @@ impl Case {
 fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let case = Case::new()?;
     let sizes = RefCell::new(Vec::new());
+    let renamed = RefCell::new(Vec::new());
     let end = case.run(|step| {
         if matches!(step, Step::Replaced | Step::Delete) {
             let size = fs::metadata(case.small().unwrap()).unwrap().len();
             sizes.borrow_mut().push(size);
         }
+        if step == Step::Arrived
+            && let Ok((id, _, name)) = case.remote("-inner")
+        {
+            // A late new time of the folder is no change by Sync.
+            let touched = case.cloud.library(|library| library.rename(id, name));
+            touched.unwrap();
+        }
+        let end = match step {
+            Step::Rename => "killed.bin",
+            Step::Move => "renamed.bin",
+            Step::Delete => "renamed.bin",
+            _ => return,
+        };
+        let path = case.local(end).unwrap();
+        let folder = path.parent().unwrap().to_string_lossy();
+        assert_eq!(folder.ends_with("-inner"), step == Step::Delete);
+        let inode = fs::metadata(&path).unwrap().ino();
+        let id = case.remote(end).unwrap().0;
+        renamed.borrow_mut().push((id, inode));
+        assert_eq!(case.local("killed.bin").is_ok(), step == Step::Rename);
     })?;
     assert_eq!(end, End::Passed);
     assert_eq!(*sizes.borrow(), [64 * 1024, 96 * 1024]);
-    assert_eq!(case.changes(), [1, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 4, 4, 1]);
     assert!(case.untouched());
     assert!(case.said("Revision c0ffee"));
+    assert_eq!(case.places(), [1, 1]);
+    let renamed = renamed.borrow();
+    assert!(
+        renamed.len() == 3 && renamed.iter().all(|file| *file == renamed[0]),
+        "{renamed:?}"
+    );
+    assert!(case.said("Sync renamed the same local file"));
+    assert!(case.said("Sync moved the same local file"));
     assert!(case.said("put.io replaced ID ") && case.said("No second copy exists."));
     assert_eq!(fs::read_dir(case.base.path())?.count(), 0);
     let requests = case.requests();
@@ -290,14 +345,16 @@ fn lost_replies_cause_no_second_submission() -> io::Result<()> {
         Step::CreateFolder | Step::Delete => case.cloud.fail(0, Fault::LostReply),
         Step::Upload => case.cloud.fail(1, Fault::LostReply),
         Step::Replace => case.cloud.fail(3, Fault::LostReply),
+        Step::Rename | Step::Move => case.cloud.fail(CHECKS, Fault::LostReply),
         _ => (),
     })?;
     assert_eq!(end, End::Passed);
-    assert_eq!(case.changes(), [1, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert_eq!(case.places(), [1, 1]);
     assert!(case.untouched());
     let lines = case.lines.borrow();
     let unclear = lines.iter().filter(|line| line.contains("No clear answer"));
-    assert_eq!(unclear.count(), 6);
+    assert_eq!(unclear.count(), 9);
     Ok(())
 }
 
@@ -425,6 +482,201 @@ fn no_overwrite_after_the_folder_is_gone() -> io::Result<()> {
 #[test]
 fn no_overwrite_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
     refused_overwrite(|library, (id, ..)| library.overwrite(id, 10).map(drop))
+}
+
+/// Run with `action` at one step of the rename or the move. The check must fail and still clean up.
+fn failed(at: Step, places: [usize; 2], action: impl Fn(&Case)) -> io::Result<Case> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == at {
+            action(&case);
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    let folders = if matches!(at, Step::Move | Step::Moved) {
+        2
+    } else {
+        1
+    };
+    assert_eq!(case.changes(), [folders, 4, 4, 1]);
+    assert_eq!(case.places(), places);
+    assert!(case.untouched());
+    Ok(case)
+}
+
+/// The steps after each change of a place, with the requests sent until then.
+const PLACES: [(Step, [usize; 2], &str); 2] = [
+    (Step::Renamed, [1, 0], "rename"),
+    (Step::Moved, [1, 1], "move"),
+];
+
+#[test]
+fn a_daemon_that_does_not_follow_fails() -> io::Result<()> {
+    for ((step, places, word), old) in PLACES.into_iter().zip(["killed.bin", "renamed.bin"]) {
+        let case = failed(step, places, |case| {
+            let file = fs::File::options()
+                .append(true)
+                .open(case.local(old).unwrap());
+            file.unwrap().write_all(b"mine").unwrap();
+        })?;
+        assert!(case.said(&format!("did not follow the {word}")));
+        let path = case.local(old)?;
+        assert_eq!(path.parent(), Some(case.home()?.join("local").as_path()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_downloads_after_a_rename_or_move_fails() -> io::Result<()> {
+    for (step, places, word) in PLACES {
+        let case = failed(step, places, |case| {
+            let (id, ..) = case.remote("renamed.bin").unwrap();
+            let rewritten = case.cloud.library(|library| library.rewrite(id, 4 << 20));
+            rewritten.unwrap();
+        })?;
+        assert!(case.said(&format!("downloads bytes after the {word}")));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_writes_a_moved_file_again_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    let moved = Cell::new(false);
+    let end = case.run(|step| {
+        if step == Step::Moved {
+            moved.set(true);
+        } else if step == Step::Arrived && moved.get() {
+            let copy = case.base.path().join("copy");
+            let path = case.local("renamed.bin").unwrap();
+            fs::copy(&path, &copy).unwrap();
+            fs::rename(copy, path).unwrap();
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("wrote a file again after the move"));
+    assert_eq!(case.places(), [1, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_refused_rename_stops_the_run() -> io::Result<()> {
+    let case = failed(Step::Rename, [1, 0], |case| {
+        let (_, folder, name) = case.remote("killed.bin").unwrap();
+        let taken = name.replace("killed.bin", "RENAMED.bin");
+        case.cloud
+            .library(|library| library.file(folder, taken, 10));
+    })?;
+    assert!(!case.said("No clear answer") && !case.said("put.io kept ID"));
+    assert!(case.local("killed.bin").is_ok());
+    Ok(())
+}
+
+#[test]
+fn an_unclear_rename_stops_the_run() -> io::Result<()> {
+    let case = failed(Step::Rename, [1, 0], |case| {
+        case.cloud.fail(CHECKS, Fault::Unavailable);
+    })?;
+    assert!(case.said("No clear answer") && case.said("unclear if put.io renamed"));
+    Ok(())
+}
+
+#[test]
+fn no_rename_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
+    let case = failed(Step::Rename, [0, 0], |case| {
+        let (id, ..) = case.remote("killed.bin").unwrap();
+        let other = case.cloud.library(|library| library.overwrite(id, 10));
+        other.unwrap();
+    })?;
+    assert!(case.said("does not hold exactly this file") && case.said("was not renamed"));
+    Ok(())
+}
+
+#[test]
+fn no_rename_to_a_name_that_is_taken() -> io::Result<()> {
+    let case = failed(Step::Rename, [0, 0], |case| {
+        let (_, folder, name) = case.remote("killed.bin").unwrap();
+        let taken = name.replace("killed.bin", "renamed.bin");
+        case.cloud
+            .library(|library| library.file(folder, taken, 10));
+    })?;
+    assert!(case.said("The new name is taken.") && case.said("was not renamed"));
+    Ok(())
+}
+
+#[test]
+fn an_unclear_move_stops_the_run() -> io::Result<()> {
+    let case = failed(Step::Move, [1, 1], |case| {
+        case.cloud.fail(CHECKS, Fault::Unavailable);
+    })?;
+    assert!(case.said("No clear answer") && case.said("unclear if put.io moved"));
+    let path = case.local("renamed.bin")?;
+    assert_eq!(path.parent(), Some(case.home()?.join("local").as_path()));
+    Ok(())
+}
+
+#[test]
+fn no_move_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
+    let case = failed(Step::Move, [1, 0], |case| {
+        let (id, ..) = case.remote("renamed.bin").unwrap();
+        let other = case.cloud.library(|library| library.overwrite(id, 10));
+        other.unwrap();
+    })?;
+    assert!(case.said("does not hold exactly this file") && case.said("was not moved"));
+    Ok(())
+}
+
+#[test]
+fn no_move_to_a_name_that_is_taken() -> io::Result<()> {
+    let case = failed(Step::Move, [1, 0], |case| {
+        let (.., name) = case.remote("renamed.bin").unwrap();
+        let (inner, ..) = case.remote("-inner").unwrap();
+        case.cloud.library(|library| library.file(inner, name, 10));
+    })?;
+    assert!(case.said("The inner folder is not empty.") && case.said("was not moved"));
+    Ok(())
+}
+
+#[test]
+fn a_run_that_dies_at_a_rename_or_move_can_be_cleaned_up() -> io::Result<()> {
+    for (at, folders, places, name) in [
+        (Step::Rename, 1, [0, 0], "killed.bin"),
+        (Step::Renamed, 1, [1, 0], "renamed.bin"),
+        (Step::Move, 2, [1, 0], "renamed.bin"),
+        (Step::Moved, 2, [1, 1], "renamed.bin"),
+    ] {
+        let case = Case::new()?;
+        let end = case.run(|step| {
+            if step == at {
+                panic!("planned");
+            } else if step == Step::Delete {
+                case.cloud.fail(0, Fault::Unavailable);
+            }
+        })?;
+        assert_eq!(end, End::Failed);
+        assert_eq!(case.places(), places);
+        case.remote(name)?;
+        assert_eq!(case.clean()?, End::Passed);
+        assert_eq!(case.changes(), [folders, 4, 4, 2]);
+        assert_eq!(case.places(), places);
+        assert!(case.untouched());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interruption_during_the_rename_still_cleans_up() -> io::Result<()> {
+    let case = failed(Step::Rename, [1, 0], |case| {
+        case.cloud.fail(CHECKS, Fault::Stall);
+        let stop = case.live.stop.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            stop.store(true, Ordering::Relaxed);
+        });
+    })?;
+    assert!(case.said("Interrupted.") && case.said("unclear if put.io renamed"));
+    Ok(())
 }
 
 #[test]
