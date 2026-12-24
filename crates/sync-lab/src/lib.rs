@@ -28,6 +28,9 @@ use tempfile::TempDir;
 /// macOS opens a pipe before it marks it private, so a daemon that starts at that moment can keep
 /// the token input of another one open.
 static LAUNCH: Mutex<()> = Mutex::new(());
+/// What `status` says during an automatic sign-in.
+const SIGNING_IN: &str = "Signing in.";
+const POLL: Duration = Duration::from_millis(10);
 const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Name the step that hit an operating system error. Keep the service's own messages.
@@ -71,6 +74,16 @@ impl Lab {
         self.root.path().join("meter")
     }
 
+    /// Change how the credential store answers, also for a running daemon.
+    pub fn set_store(&self, store: host::Store) -> io::Result<()> {
+        store.save(&self.root.path().join("secrets.json"))
+    }
+
+    /// Let this time pass for downloads that wait. A daemon notices it at its next check.
+    pub fn pass(&self, time: Duration) -> io::Result<()> {
+        host::pass(&self.root.path().join("secrets.json"), time)
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);
@@ -90,14 +103,19 @@ impl Lab {
         )
     }
 
-    /// Start with the saved credential store and wait for local IPC.
+    /// Start with the saved credential store and wait for the end of the first sign-in.
     pub fn daemon(&self) -> io::Result<Daemon> {
-        self.launch(&[])?.ready()
+        self.launch(&[])?.ready(POLL)
     }
 
-    /// Start with one API token on standard input.
+    /// Start with one API token on standard input and wait for the end of the first sign-in.
     pub fn headless(&self, token: &str) -> io::Result<Daemon> {
-        self.launch(&["--token-stdin"])?.authorize(token)
+        self.signing_in(token)?.ready(POLL)
+    }
+
+    /// Like [`Self::headless`], without any call to the daemon. It may not answer yet.
+    pub fn signing_in(&self, token: &str) -> io::Result<Daemon> {
+        self.launch(&["--token-stdin"])?.enter(token)
     }
 }
 
@@ -160,11 +178,6 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Pass one API token on standard input and wait for local IPC.
-    fn authorize(self, token: &str) -> io::Result<Self> {
-        self.enter(token)?.ready()
-    }
-
     fn enter(mut self, token: &str) -> io::Result<Self> {
         if let Some(mut input) = self.child.stdin.take() {
             input.write_all(token.as_bytes())?;
@@ -172,21 +185,27 @@ impl Daemon {
         Ok(self)
     }
 
-    fn ready(self) -> io::Result<Self> {
-        let deadline = Instant::now() + DEADLINE;
-        self.ready_unless(|| Instant::now() >= deadline)
+    /// Fail when the process has ended.
+    pub fn check_running(&mut self) -> io::Result<()> {
+        match self.child.try_wait()? {
+            Some(status) => Err(io::Error::other(format!("Daemon exited: {status}"))),
+            None => Ok(()),
+        }
     }
 
-    fn ready_unless(mut self, late: impl Fn() -> bool) -> io::Result<Self> {
+    fn ready(self, poll: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + DEADLINE;
+        self.ready_unless(poll, || Instant::now() >= deadline)
+    }
+
+    fn ready_unless(mut self, poll: Duration, late: impl Fn() -> bool) -> io::Result<Self> {
         let start = Instant::now();
         while let Err(error) = self.call(Command::Snapshot) {
             let starting = matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             );
-            if let Some(status) = self.child.try_wait()? {
-                return Err(io::Error::other(format!("Daemon exited: {status}")));
-            }
+            self.check_running()?;
             if !starting {
                 return Err(error);
             }
@@ -194,7 +213,13 @@ impl Daemon {
                 let text = format!("Daemon not ready after {:?}: {error}", start.elapsed());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(POLL);
+        }
+        while self.call(Command::Snapshot)?.warning.as_deref() == Some(SIGNING_IN) {
+            if late() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, SIGNING_IN));
+            }
+            thread::sleep(poll);
         }
         Ok(self)
     }
@@ -250,7 +275,10 @@ impl Daemon {
             })?;
             items.append(&mut plan.items);
         }
-        if items.len() as u64 != plan.total {
+        let changes = items
+            .iter()
+            .filter(|item| !matches!(item.action, Action::Deleted | Action::DeletedInside));
+        if changes.count() as u64 != plan.total {
             return Err(io::Error::other("Plan pages do not add up to the total."));
         }
         Ok(items)

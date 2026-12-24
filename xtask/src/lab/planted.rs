@@ -8,6 +8,11 @@ use std::{env, fs};
 
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
+const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
+const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
+const CLIENT: &str = "crates/putio-sdk/src/client.rs";
+const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
 const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
@@ -15,6 +20,7 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
+const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -51,11 +57,15 @@ const DELETION: &str = "a failed listing never counts as a deletion";
 const STOP: &str = "Stop holds across a restart";
 const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
+const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
+const SIGNS: &str = "downloads continue by themselves after a restart";
+const ENDS: &str = "only the user signs in after a sign-out or a refusal";
+const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 28] = [
+const BUGS: [Bug; 43] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -260,9 +270,17 @@ const BUGS: [Bug; 28] = [
         breaks: FILES,
         name: "an old file stays in private storage after an interrupted update",
         file: REMOVALS,
-        from: "move_exclusive(&scratch, &backup, dir, target)?;\n                self.seen.moved(dir, target)?;",
-        to: "",
+        from: "move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;\n        self.seen.moved(dir, &op.mapping.local)",
+        to: "Ok(())",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a pair stops after the undo of an interrupted update",
+        file: DOWNLOADS,
+        from: "        if std::mem::take(&mut self.undoing) {",
+        to: "        if false && self.undoing {",
+        catch: Catch::Test("downloads", "an_interrupted_update_ends_after_a_restart_and_the_other_files_follow"),
     },
     Bug {
         breaks: FILES,
@@ -279,6 +297,118 @@ const BUGS: [Bug; 28] = [
         from: "partition(|(id, _)| catalog.contains(**id))",
         to: "partition(|_| true)",
         catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a restart waits for a client to sign in",
+        file: SERVICE,
+        from: "if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {",
+        to: "if false && owner.begin_sign_in(&profile, Instant::now()) {",
+        catch: Catch::Test("sign_in", "a_restart_continues_downloads_without_a_client"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a failed sign-in is never tried again",
+        file: SIGN_IN,
+        from: "Self::Waiting(wait) => Some(wait.until.saturating_duration_since(now)),",
+        to: "Self::Waiting(_) => None,",
+        catch: Catch::Test("sign_in", "a_daemon_that_starts_offline_signs_in_once_put_io_answers"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a missing credential store ends the daemon",
+        file: AUTH,
+        from: "let vault = ProfileVault::new(root);",
+        to: "vault::OsVault::open(root).map_err(storage)?; let vault = ProfileVault::new(root);",
+        catch: Catch::Test("sign_in", "a_closed_store_delays_the_sign_in_and_never_ends_the_daemon"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a refused credential is tried again",
+        file: SIGN_IN,
+        from: "if refused(error) {",
+        to: "if false && refused(error) {",
+        catch: Catch::Test("sign_in", "a_refused_sign_in_ends_the_tries_and_asks_for_a_new_one"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a sign-out keeps the token and the tries",
+        file: AUTH,
+        from: "self.piped = None;\n        self.state = State::Out(rest.clone());",
+        to: "",
+        catch: Catch::Test("sign_in", "a_sign_out_ends_the_tries"),
+    },
+    Bug {
+        breaks: "the status says why Sync is signed out",
+        name: "a revoked sign-in leaves no reason",
+        file: AUTH,
+        from: "self.state = State::Refused(error.to_string());",
+        to: "self.state = State::Out(None);",
+        catch: Catch::Test("sign_in", "a_sign_in_revoked_while_running_stays_visible"),
+    },
+    Bug {
+        breaks: FIRST,
+        name: "a command waits for a running sign-in",
+        file: SERVICE,
+        from: "true,\n        owner.sign_in(),",
+        to: "false,\n        owner.sign_in(),",
+        catch: Catch::Test("sign_in", "a_command_goes_before_a_running_try"),
+    },
+    Bug {
+        breaks: FIRST,
+        name: "a command waits for the next automatic sign-in",
+        file: DISPATCH,
+        from: "| Command::Retry { .. }\n        ) {",
+        to: "| Command::Retry { .. }\n        ) && false {",
+        catch: Catch::Test("sign_in", "commands_work_at_once_during_a_wait"),
+    },
+    Bug {
+        breaks: STOP,
+        name: "a stopped service signs in",
+        file: DISPATCH,
+        from: "!stopped || auth.state.runs_while_stopped()",
+        to: "true",
+        catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a start without a sign-in keeps Sync stopped",
+        file: DISPATCH,
+        from: "let _ = self.verify_folders(profile).await;",
+        to: "self.verify_folders(profile).await?;",
+        catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a restart undoes a sign-out with a closed store",
+        file: VAULT,
+        from: "let marked = mark::set(&self.profile, false);\n        self.entry()?.remove()?;\n        marked?;",
+        to: "self.entry()?.remove()?;\n        mark::set(&self.profile, false)?;",
+        catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a 403 from a server in between ends the tries",
+        file: CLIENT,
+        from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
+        to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
+        catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
+    },
+    Bug {
+        breaks: "a deleted file returns when the user asks for it",
+        name: "a restart forgets which files to restore",
+        file: JOURNAL,
+        from: "        load_restores(&tx, &mut downloads)?;\n",
+        to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
+        catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
+    },
+    Bug {
+        breaks: ENDLESS,
+        name: "a refusal uses no attempt",
+        file: OPERATION,
+        from: "(automatic && refused) || ",
+        to: "",
+        catch: Catch::Test("downloads", "a_refused_file_waits_after_three_attempts_across_checks_and_restarts"),
     },
 ];
 

@@ -7,14 +7,15 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 mod journal;
 mod operation;
 mod reads;
 pub use journal::{Boundary, Deadlines, MediaTicket};
 pub use operation::{
-    EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, RemoteDecision, Rescan, Retry,
-    Source, Started, Survey, upload,
+    EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
+    Retry, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
 
@@ -100,6 +101,7 @@ pub struct Profile {
     bindings: Bindings,
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
+    clock: fn() -> SystemTime,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,7 +115,10 @@ pub struct Planned {
     pub token: String,
     pub account: u64,
     pub name: String,
+    /// Every proposed change, then every file that was deleted here and is still on put.io.
     pub items: Vec<folders::PlanItem>,
+    /// How many of the items are proposed changes.
+    pub changes: usize,
 }
 
 pub struct Proposal {
@@ -134,6 +139,16 @@ pub enum SavePhase {
 impl Profile {
     pub fn open(root: &Path) -> io::Result<Self> {
         Self::open_with(root, |_| Ok(()))
+    }
+
+    /// Use this clock for the waits of downloads.
+    #[must_use]
+    pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
+        Self { clock, ..self }
+    }
+
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
     }
 
     pub fn open_with(
@@ -195,6 +210,7 @@ impl Profile {
             bindings,
             proposals: Default::default(),
             planned: None,
+            clock: SystemTime::now,
         };
         let pending = root.join("config.pending");
         if pending.try_exists()? {
@@ -221,6 +237,7 @@ impl Profile {
             };
             profile.commit(initial, Bindings::default())?;
         }
+        profile.end_restores_elsewhere()?;
         let scopes = profile.bindings.scopes()?;
         profile.journal.digests().keep(&scopes)?;
         Ok(profile)
@@ -305,7 +322,33 @@ impl Profile {
         Ok(())
     }
 
+    /// Forget which files the user wanted back in pairs that are gone or no longer download-only.
+    fn end_restores_elsewhere(&mut self) -> io::Result<()> {
+        if !self.journal.has_restores() {
+            return Ok(());
+        }
+        let mut pairs = std::collections::BTreeSet::new();
+        for (account, settings) in parse(&self.active)?.2 {
+            for (name, pair) in settings.pairs {
+                if pair.mode == folders::Mode::Download
+                    && let Some(root) = self.bindings.root(account, &name)
+                    && let Some(root_marker) = root.marker.clone()
+                {
+                    let directory = crate::filenames::Directory {
+                        account,
+                        pair: name,
+                        root_marker,
+                        parent: pair.remote,
+                    };
+                    pairs.insert(journal::scope(&directory, &root.key()?)?);
+                }
+            }
+        }
+        self.journal.keep_restores(&pairs)
+    }
+
     fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        self.end_restores_elsewhere()?;
         let revision = self
             .revision
             .checked_add(1)
@@ -320,6 +363,9 @@ impl Profile {
         self.active = text;
         self.revision = revision;
         self.discard_previews();
+        if let Err(error) = self.end_restores_elsewhere() {
+            eprintln!("Cannot forget old restores yet: {error}");
+        }
         Ok(())
     }
 
@@ -335,12 +381,14 @@ impl Profile {
 
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
         self.planned = None;
-        let items = self.plan(catalog, &name)?;
+        let poll = self.poll(catalog, &name)?;
+        let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
             account: catalog.account(),
             name,
             items,
+            changes,
         }))
     }
 
@@ -503,6 +551,22 @@ impl Profile {
                         None => self.journal.renewed(&key, catalog).successors,
                         Some(_) => Vec::new(),
                     },
+                    installed: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.installed(&key)
+                    },
+                    folders: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.folders(&key)
+                    },
+                    cancelled: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.cancelled(&key, catalog)
+                    },
+                    restoring: self.journal.restoring(&key),
                     known: if alone {
                         Default::default()
                     } else {

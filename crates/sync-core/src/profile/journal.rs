@@ -1,7 +1,7 @@
 use super::operation::{Operation, Outcome};
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::folders::Stamp;
+use crate::folders::{Age, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -9,13 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod successors;
-use successors::Gone;
-pub(super) use successors::RECORDS;
+pub(super) use successors::{Gone, RECORDS};
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -100,6 +99,8 @@ pub(super) struct Downloads {
     reclaimable: BTreeSet<String>,
     /// Finished updates that can still hold the version that they replaced.
     previous: BTreeSet<String>,
+    /// Deleted files that the user wants back, and the age of the listing that showed them.
+    restoring: BTreeMap<u64, Age>,
 }
 
 impl Downloads {
@@ -108,10 +109,16 @@ impl Downloads {
             Some((from, _)) => {
                 self.settled.remove(&from);
                 self.files.remove(&from);
+                if let Some(since) = self.restoring.remove(&from) {
+                    self.restoring.entry(op.mapping.id).or_insert(since);
+                }
                 op.mapping.id
             }
             None => op.original_id(),
         };
+        if ends_restore(op) {
+            self.restoring.remove(&id);
+        }
         match op.outcome {
             Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_) => {
                 if op.replaced_version().is_some() {
@@ -153,6 +160,14 @@ impl Downloads {
             }
         }
     }
+}
+
+fn ends_restore(op: &Operation) -> bool {
+    let ended = matches!(
+        op.outcome,
+        Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Cancelled | Outcome::RolledBack
+    );
+    ended && op.follows().is_none()
 }
 
 enum Reservation {
@@ -343,11 +358,7 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
                     }
                 }
             } else if matches!(op.outcome, Outcome::Removed(_)) {
-                let previous = pair.files.get(&op.mapping.id).ok_or_else(invalid)?;
-                if previous.directory != op.directory
-                    || previous.identity != op.identity
-                    || previous.receipt() != Some(file)
-                    || previous.mapping != op.mapping
+                if !pair.files.contains_key(&op.mapping.id)
                     || files.remove(&op.mapping.id) != Some(file)
                     || names.remove(&op.mapping.id).as_ref() != Some(&op.mapping)
                 {
@@ -385,6 +396,17 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
         return Err(invalid());
     }
     Ok(downloads)
+}
+
+fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) -> io::Result<()> {
+    let opened = Age::now();
+    let mut select = db.prepare("SELECT scope,id FROM restores").map_err(sql)?;
+    let mut rows = select.query([]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let pair = downloads.entry(row.get(0).map_err(sql)?).or_default();
+        pair.restoring.insert(row.get(1).map_err(sql)?, opened);
+    }
+    Ok(())
 }
 
 impl Journal {
@@ -459,8 +481,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=5 => (),
-            6.. => return Err(io::Error::other(NEWER)),
+            1..=7 => (),
+            8.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -475,7 +497,7 @@ impl Journal {
         if id.len() != 32 || (!expected.is_empty() && expected != id) {
             return Err(invalid());
         }
-        let downloads = verify_checkpoints(&tx)?;
+        let mut downloads = verify_checkpoints(&tx)?;
         if version == 1 {
             tx.execute_batch(
                 "DROP INDEX committing;
@@ -491,10 +513,19 @@ impl Journal {
             )
             .map_err(sql)?;
         }
-        if version < 5 {
-            tx.execute_batch("PRAGMA user_version=5;").map_err(sql)?;
+        if version < 6 {
+            tx.execute_batch(
+                "CREATE TABLE restores (scope BLOB NOT NULL, id INTEGER NOT NULL,
+                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;
+                 PRAGMA user_version=6;",
+            )
+            .map_err(sql)?;
+        }
+        if version < 7 {
+            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
+        load_restores(&tx, &mut downloads)?;
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
@@ -582,6 +613,97 @@ impl Journal {
             }
         }
         Ok(removed)
+    }
+
+    /// Files whose last download is still recorded as present, and where it went.
+    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, (Receipt, PathBuf)> {
+        let files = self.downloads.get(key).into_iter();
+        let files = files.flat_map(|pair| &pair.files);
+        files
+            .filter_map(|(&id, op)| match op.outcome {
+                Outcome::Committed(file) | Outcome::Recovered(file) => {
+                    Some((id, (file, op.local_path())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The folder of every known download, also of a deleted file.
+    pub(super) fn folders(&self, key: &[u8]) -> BTreeSet<PathBuf> {
+        let files = self.downloads.get(key).into_iter();
+        let files = files.flat_map(|pair| pair.files.values());
+        files
+            .filter_map(|op| Some(op.local_path().parent()?.to_owned()))
+            .collect()
+    }
+
+    pub(super) fn restoring(&self, key: &[u8]) -> BTreeSet<u64> {
+        let pair = self.downloads.get(key);
+        pair.map(|pair| pair.restoring.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn is_restoring(&self, key: &[u8], id: u64) -> bool {
+        let pair = self.downloads.get(key);
+        pair.is_some_and(|pair| pair.restoring.contains_key(&id))
+    }
+
+    /// The files that the user wanted back when this listing was made.
+    pub(super) fn restoring_by(&self, key: &[u8], listing: Age) -> impl Iterator<Item = u64> {
+        let pair = self.downloads.get(key).into_iter();
+        let restoring = pair.flat_map(|pair| &pair.restoring);
+        restoring.filter_map(move |(&id, &since)| (!listing.before(since)).then_some(id))
+    }
+
+    /// Remember that the user wants these files back.
+    pub(super) fn begin_restores(&mut self, key: &[u8], ids: &[u64], at: Age) -> io::Result<()> {
+        self.change_restores("INSERT OR IGNORE INTO restores VALUES (?1,?2)", key, ids)?;
+        let pair = self.downloads.entry(key.to_vec()).or_default();
+        pair.restoring.extend(ids.iter().map(|&id| (id, at)));
+        Ok(())
+    }
+
+    pub(super) fn end_restores(&mut self, key: &[u8], ids: &[u64]) -> io::Result<()> {
+        self.change_restores("DELETE FROM restores WHERE scope=?1 AND id=?2", key, ids)?;
+        if let Some(pair) = self.downloads.get_mut(key) {
+            for id in ids {
+                pair.restoring.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn change_restores(&self, statement: &str, key: &[u8], ids: &[u64]) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db.lock()?;
+        let tx = db.transaction().map_err(sql)?;
+        let mut change = tx.prepare(statement).map_err(sql)?;
+        for id in ids {
+            change.execute(params![key, id]).map_err(sql)?;
+        }
+        drop(change);
+        tx.commit().map_err(sql)
+    }
+
+    pub(super) fn has_restores(&self) -> bool {
+        self.downloads
+            .values()
+            .any(|pair| !pair.restoring.is_empty())
+    }
+
+    /// Forget what the user wanted back in all other folder pairs.
+    pub(super) fn keep_restores(&mut self, pairs: &BTreeSet<Vec<u8>>) -> io::Result<()> {
+        let ended = self.downloads.iter();
+        let ended = ended.filter(|(key, pair)| !pair.restoring.is_empty() && !pairs.contains(*key));
+        let ended: Vec<_> = ended.map(|(key, _)| key.clone()).collect();
+        for key in ended {
+            let ids: Vec<_> = self.restoring(&key).into_iter().collect();
+            self.end_restores(&key, &ids)?;
+        }
+        Ok(())
     }
 
     pub(super) fn pending_in(&self, key: &[u8]) -> impl Iterator<Item = &String> {
@@ -679,6 +801,11 @@ impl Journal {
             return Err(invalid());
         }
         Ok(Some(op))
+    }
+
+    /// The last finished download or removal of a file.
+    pub(super) fn last_download(&self, key: &[u8], id: u64) -> Option<Operation> {
+        self.downloads.get(key)?.files.get(&id).cloned()
     }
 
     pub(super) fn get(&self, id: &str) -> io::Result<Option<Operation>> {
@@ -786,9 +913,11 @@ impl Journal {
             .map_err(sql)
     }
 
-    /// The space that every request except one still reserves. Only pending requests reserve
-    /// any, so the history of finished ones costs nothing.
-    fn reservations(&self, except: &str) -> io::Result<Vec<(Operation, u64)>> {
+    /// The space that these requests need in total.
+    fn reservations<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> io::Result<Vec<(Operation, u64)>> {
         let db = self.db.lock()?;
         let mut select = db
             .prepare(
@@ -796,7 +925,7 @@ impl Journal {
             )
             .map_err(sql)?;
         let mut found = Vec::new();
-        for id in self.pending_requests().filter(|id| *id != except) {
+        for id in ids {
             let row: Option<(Vec<u8>, Vec<u8>, bool, u64)> = select
                 .query_row([id], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -810,18 +939,20 @@ impl Journal {
         Ok(found)
     }
 
-    pub(super) fn check_space(
+    /// Whether the missing bytes of this request fit next to those of the running downloads.
+    pub(super) fn fits<'a>(
         &self,
         op: &Operation,
         scratch: &File,
         prefix: u64,
+        running: impl Iterator<Item = &'a str>,
         staged: impl Fn(&Operation) -> u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let current = crate::folders::volume(scratch)?;
         let profile = crate::folders::volume(&self.db.ownership.directory)?;
         let required = op.reserved().checked_sub(prefix).ok_or_else(invalid)?;
         let mut others = 0_u64;
-        for (other, reserved) in self.reservations(&op.id)? {
+        for (other, reserved) in self.reservations(running.filter(|id| *id != op.id))? {
             let elsewhere = current
                 .zip(other.reservation_volume(profile))
                 .is_some_and(|(a, b)| a != b);
@@ -831,13 +962,7 @@ impl Journal {
         }
         let volume = rustix::fs::fstatvfs(scratch)?;
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
-        if required > free.saturating_sub(others) {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "Free space on the staging volume or cancel another pending operation.",
-            ));
-        }
-        Ok(())
+        Ok(required <= free.saturating_sub(others))
     }
 
     pub(super) fn insert(&mut self, op: &Operation) -> io::Result<()> {
@@ -887,12 +1012,79 @@ impl Journal {
         baseline: Option<Baseline>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mutation = if matches!(op.outcome, Outcome::Removed(_)) {
-            Mutation::Insert
-        } else {
-            Mutation::Update
-        };
-        self.write_and_record(op, mutation, baseline, None, observe)
+        self.write_and_record(op, Mutation::Update, baseline, None, observe)
+    }
+
+    /// Record files that the user removed, each group in its folder, all or none. `check` must
+    /// confirm every group inside the transaction. Return the last record.
+    pub(super) fn remove(
+        &mut self,
+        groups: Vec<(Vec<Operation>, Baseline)>,
+        mut check: impl FnMut(Boundary, &[Operation]) -> io::Result<()>,
+    ) -> io::Result<Option<Operation>> {
+        let mut removed = Vec::new();
+        let mut db = self.db.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        for (mut ops, mut baseline) in groups {
+            let first = ops.first().ok_or_else(invalid)?;
+            let key = scope(&first.directory, &first.identity)?;
+            let revision = baseline.revision;
+            for op in &mut ops {
+                op.baseline = baseline.revision;
+                op.validate(&op.id)?;
+                let Outcome::Removed(file) = op.outcome else {
+                    return Err(invalid());
+                };
+                if op.directory != baseline.directory
+                    || scope(&op.directory, &op.identity)? != key
+                    || baseline.files.remove(&op.mapping.id) != Some(file)
+                    || baseline.names.get(op.mapping.id) != Some(&op.mapping)
+                {
+                    return Err(invalid());
+                }
+                baseline.names.forget(op.mapping.id);
+                baseline.revision += 1;
+                let (data, account) = (serde_json::to_vec(op)?, op.directory.account.to_string());
+                tx.execute(
+                    "INSERT INTO operations SELECT ?1,?2,?3,0,0,?4,cursor+1 FROM runtime",
+                    params![op.id, key, data, account],
+                )
+                .map_err(sql)?;
+                tx.execute("UPDATE runtime SET cursor=cursor+1", [])
+                    .map_err(sql)?;
+            }
+            let names = baseline.names.checkpoint()?;
+            let files = serde_json::to_vec(&baseline.files)?;
+            let directory = baseline.directory;
+            Baseline::reopen(directory, baseline.revision, &names, baseline.files)?;
+            let saved = tx.execute(
+                "UPDATE directories SET revision=?2,names=?3,files=?4 WHERE scope=?1 AND revision=?5",
+                params![key, baseline.revision, names, files, revision],
+            );
+            if saved.map_err(sql)? != 1 {
+                return Err(invalid());
+            }
+            check(Boundary::Recording, &ops)?;
+            removed.append(&mut ops);
+        }
+        let written = tx.commit().map_err(sql);
+        drop(db);
+        if written.is_ok() || self.saved(removed.last()) {
+            for op in &removed {
+                self.downloads.entry(op.pair_key()?).or_default().record(op);
+            }
+        }
+        written.map(|()| removed.pop())
+    }
+
+    /// Whether the journal has this record although its commit returned an error.
+    fn saved(&self, last: Option<&Operation>) -> bool {
+        last.is_some_and(|op| {
+            self.get(&op.id)
+                .is_ok_and(|saved| saved.as_ref() == Some(op))
+        })
     }
 
     /// Finish an operation and remember what its file looks like, so that no plan reads it.
@@ -907,8 +1099,8 @@ impl Journal {
     }
 
     /// SQLite can save a request and still return an error, for example when only the sync of the
-    /// directory failed. So read the request back after an error. When that fails too, count the
-    /// space that the request may reserve.
+    /// directory failed. So read the request back after an error. When that fails too, keep the
+    /// request, because it may be saved.
     fn write_and_record(
         &mut self,
         op: &Operation,
@@ -980,12 +1172,7 @@ impl Journal {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         op.validate(&op.id)?;
-        if commit.is_some()
-            != matches!(
-                op.outcome,
-                Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)
-            )
-        {
+        if commit.is_some() != matches!(op.outcome, Outcome::Committed(_) | Outcome::Recovered(_)) {
             return Err(invalid());
         }
         let key = scope(&op.directory, &op.identity)?;
@@ -1022,24 +1209,14 @@ impl Journal {
                 return Err(invalid());
             }
             let receipt = op.receipt().ok_or_else(invalid)?;
-            let names = if matches!(op.outcome, Outcome::Removed(_)) {
-                if baseline.files.remove(&op.mapping.id) != Some(receipt)
-                    || baseline.names.get(op.mapping.id) != Some(&op.mapping)
-                {
-                    return Err(invalid());
-                }
-                baseline.names.forget(op.mapping.id);
-                baseline.names.checkpoint()?
-            } else {
-                if let Some(original) =
-                    check_replacement(op, baseline.names.entries(), &baseline.files)?
-                {
-                    baseline.names.forget(original);
-                    baseline.files.remove(&original);
-                }
-                baseline.files.insert(op.mapping.id, receipt);
-                baseline.names.promote(op.mapping.clone())?.checkpoint()?
-            };
+            if let Some(original) =
+                check_replacement(op, baseline.names.entries(), &baseline.files)?
+            {
+                baseline.names.forget(original);
+                baseline.files.remove(&original);
+            }
+            baseline.files.insert(op.mapping.id, receipt);
+            let names = baseline.names.promote(op.mapping.clone())?.checkpoint()?;
             let files = serde_json::to_vec(&baseline.files)?;
             Baseline::reopen(
                 op.directory.clone(),
@@ -1080,6 +1257,16 @@ impl Journal {
             .map_err(sql)?;
         if changed != 1 {
             return Err(invalid());
+        }
+        if ends_restore(op) {
+            let (key, id) = (op.pair_key()?, op.original_id());
+            if self.is_restoring(&key, id) {
+                tx.execute(
+                    "DELETE FROM restores WHERE scope=?1 AND id=?2",
+                    params![key, id],
+                )
+                .map_err(sql)?;
+            }
         }
         tx.execute("UPDATE runtime SET cursor=cursor+1", [])
             .map_err(sql)?;

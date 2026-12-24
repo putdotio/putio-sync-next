@@ -101,11 +101,14 @@ fn exchange(
         expected.swap_remove(index);
     }
     assert!(expected.is_empty(), "missing request header");
-    stream.get_mut().write_all(response).unwrap();
+    let written = stream.get_mut().write_all(response);
     if response.is_empty() && host == MEDIA {
         stream.get_mut().conn.send_close_notify();
     }
-    stream.get_mut().flush().unwrap();
+    if let Err(error) = written.and_then(|()| stream.get_mut().flush()) {
+        let left = [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset];
+        assert!(left.contains(&error.kind()), "{error}");
+    }
 }
 
 struct Wake(SocketAddr);
@@ -251,7 +254,8 @@ fn serve_at<T>(
             assert_eq!(end.peek(&mut [0]).unwrap(), 0, "unexpected request");
         });
         let _wake = Wake(addr);
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
@@ -285,6 +289,46 @@ fn streams_a_signed_redirect_without_forwarding_authorization() {
                 .await
                 .unwrap();
             stage.verify(&data).unwrap();
+        },
+    );
+}
+
+/// A drive that is slower than the network. The user stops Sync during the first write.
+struct Slow {
+    written: usize,
+    cancel: watch::Sender<bool>,
+}
+
+impl Write for Slow {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.cancel.send_replace(true);
+        thread::sleep(Duration::from_millis(1));
+        self.written += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cancel_ends_a_download_that_never_waits_for_the_network() {
+    let data = vec![7; 4_000_000];
+    let size = data.len() as u64;
+    let headers = format!(
+        "Content-Range: bytes 0-{}/{size}\r\nContent-Length: {size}",
+        size - 1
+    );
+    run(
+        [(Some(0), reply(206, &headers, &data))],
+        async |media, account, _| {
+            let (cancel, cancelled) = watch::channel(false);
+            let mut slow = Slow { written: 0, cancel };
+            let work = media.stream(account, FILE, 0, size, &mut slow);
+            let error = unless(cancelled, work).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+            assert!(slow.written < data.len() / 4, "{}", slow.written);
         },
     );
 }
@@ -390,6 +434,33 @@ fn empty_files_require_an_unranged_200() {
             stage.verify(b"").unwrap();
         },
     );
+}
+
+#[test]
+fn a_refusal_names_the_file_as_the_problem_and_a_failing_server_does_not() {
+    use sync_core::profile::Refusal;
+    for (status, refusal) in [
+        (401, Some(Refusal::Status(401))),
+        (403, Some(Refusal::Forbidden)),
+        (404, Some(Refusal::Missing)),
+        (410, Some(Refusal::Missing)),
+        (416, Some(Refusal::Status(416))),
+        (301, Some(Refusal::Redirect)),
+        (302, Some(Refusal::Redirect)),
+        (200, Some(Refusal::Reply)),
+        (500, None),
+        (503, None),
+    ] {
+        let refused = reply(status, "Content-Length: 0", "");
+        run([(Some(0), refused)], async |media, account, stage| {
+            let error = media.stream(account, FILE, 0, 8, stage).await.unwrap_err();
+            let found = error.get_ref().and_then(|inner| inner.downcast_ref());
+            assert_eq!(found.copied(), refusal, "{status}");
+            assert!(!error.to_string().contains("invalid data"), "{error}");
+        });
+    }
+    let error = check_status(401, true).unwrap_err();
+    assert!(error.get_ref().is_some_and(|inner| !inner.is::<Refusal>()));
 }
 
 #[test]

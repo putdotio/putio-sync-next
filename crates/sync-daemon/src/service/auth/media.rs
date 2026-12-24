@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use sync_core::profile::Deadlines;
+use sync_core::profile::{Deadlines, Refusal};
 use tokio::sync::watch;
 
 pub(super) const ORIGIN: &str = "api.put.io";
@@ -113,23 +113,31 @@ impl Route {
         (offset, size): (u64, u64),
         stage: &mut impl Write,
         paces: [Pace; 2],
-        mut cancelled: watch::Receiver<bool>,
+        cancelled: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        use std::task::Poll;
         let mut media = self.transport.media(deadlines);
         media.shared_wait = true;
         media.paces = paces.into();
         let file = FileId::new(file);
-        let mut work = std::pin::pin!(media.stream(&self.account, file, offset, size, stage));
-        let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
-        std::future::poll_fn(|cx| {
-            if cancel.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(ErrorKind::Interrupted.into()));
-            }
-            work.as_mut().poll(cx)
-        })
-        .await
+        let work = media.stream(&self.account, file, offset, size, stage);
+        unless(cancelled, work).await
     }
+}
+
+async fn unless(
+    mut cancelled: watch::Receiver<bool>,
+    work: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    use std::task::Poll;
+    let mut work = std::pin::pin!(work);
+    let mut cancel = std::pin::pin!(cancelled.wait_for(|cancelled| *cancelled));
+    std::future::poll_fn(|cx| {
+        if cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(ErrorKind::Interrupted.into()));
+        }
+        work.as_mut().poll(cx)
+    })
+    .await
 }
 
 fn invalid() -> io::Error {
@@ -169,6 +177,26 @@ fn request_failure(error: reqwest::Error) -> io::Error {
 
 const REDIRECTS: usize = 3;
 
+/// An unusual status. A failing server or sign-in is not a problem of this file.
+fn check_status(status: u16, api: bool) -> io::Result<()> {
+    let refusal = match status {
+        401 if api => {
+            let text = "put.io did not accept the sign-in for this download.";
+            return Err(io::Error::new(ErrorKind::InvalidData, text));
+        }
+        500..=599 => {
+            let text = format!("put.io has a problem (HTTP {status}).");
+            return Err(io::Error::new(ErrorKind::InvalidData, text));
+        }
+        300..=399 => Refusal::Redirect,
+        403 => Refusal::Forbidden,
+        404 | 410 => Refusal::Missing,
+        400..=499 => Refusal::Status(status),
+        _ => return Ok(()),
+    };
+    Err(refusal.into())
+}
+
 /// Whether the host sits directly under `put.io` and is not the API.
 fn serves_media(host: &str) -> bool {
     host != ORIGIN
@@ -194,7 +222,7 @@ fn check_destination(url: &Url, authorized: bool) -> io::Result<()> {
         || url.password().is_some()
         || url.fragment().is_some()
     {
-        return Err(invalid());
+        return Err(Refusal::Redirect.into());
     }
     Ok(())
 }
@@ -336,7 +364,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
             }
         }
         if invalid_header {
-            return Err(invalid());
+            return Err(Refusal::Reply.into());
         }
         if refused {
             return Err(ErrorKind::WouldBlock.into());
@@ -398,33 +426,44 @@ impl<C: Fn() -> SystemTime> Media<C> {
         };
         let range = (size != 0).then_some(range.as_str());
         let (mut head, mut reply) = self.send(source, Some(token), range).await?;
+        let mut api = true;
         for _ in 0..REDIRECTS {
             if !matches!(head.status, 302 | 307 | 308) {
                 break;
             }
             let mut locations = reply.headers().get_all(LOCATION).iter();
-            let location = locations.next().ok_or_else(invalid)?;
+            let location = locations.next().ok_or(Refusal::Redirect)?;
             if locations.next().is_some() {
-                return Err(invalid());
+                return Err(Refusal::Redirect.into());
             }
-            let url =
-                Url::parse(location.to_str().map_err(|_| invalid())?).map_err(|_| invalid())?;
+            let location = location.to_str().map_err(|_| Refusal::Redirect)?;
+            let url = Url::parse(location).map_err(|_| Refusal::Redirect)?;
             (head, reply) = self.send(url, None, range).await?;
+            api = false;
         }
-        let mut body = head.download_body(offset, size).map_err(|_| invalid())?;
+        check_status(head.status, api)?;
+        let mut body = head
+            .download_body(offset, size)
+            .map_err(|_| Refusal::Reply)?;
         while let Some(chunk) = reply
             .chunk()
             .await
             .map_err(interrupted)
             .map_err(sync_core::profile::Retry::stream_error)?
         {
-            for bytes in body.chunk(&chunk).map_err(|_| invalid())?.chunks(BLOCK) {
+            for bytes in body
+                .chunk(&chunk)
+                .map_err(|_| Refusal::Reply)?
+                .chunks(BLOCK)
+            {
                 for pace in &self.paces {
                     pace.spend(bytes.len()).await;
                 }
                 stage.write_all(bytes)?;
             }
+            // A cancel is only noticed between two polls, and a fast source never makes one wait.
+            tokio::task::yield_now().await;
         }
-        body.finish().map_err(|_| invalid())
+        Ok(body.finish().map_err(|_| Refusal::Reply)?)
     }
 }

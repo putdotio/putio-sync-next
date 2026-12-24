@@ -37,6 +37,8 @@ pub struct Schedule {
 struct Backoff {
     failures: u32,
     until: Option<Instant>,
+    /// Why the file waits.
+    reason: Option<String>,
 }
 
 impl Backoff {
@@ -48,6 +50,11 @@ impl Backoff {
         let wait = Duration::from_secs(1 << self.failures.min(16)).min(longest);
         self.failures += 1;
         self.until = Some(Instant::now() + wait);
+    }
+
+    /// Try again now. The reason stays until the file arrives or fails again.
+    fn end(&mut self) {
+        (self.failures, self.until) = (0, None);
     }
 
     fn waits(&self) -> bool {
@@ -66,6 +73,8 @@ struct Pair {
     surveys: Backoff,
     /// Survey again once every existing file has been read.
     reading: bool,
+    /// Survey again after each finished file, because interrupted updates come first.
+    undoing: bool,
     next: VecDeque<Next>,
     later: BTreeMap<Next, Backoff>,
     /// Files that wait for the user, and why.
@@ -89,6 +98,7 @@ impl Pair {
             survey: None,
             surveys: Backoff::default(),
             reading: false,
+            undoing: false,
             next: VecDeque::new(),
             later: BTreeMap::new(),
             held: BTreeMap::new(),
@@ -128,9 +138,10 @@ impl Pair {
             Next::Resume(request) => profile.operation(account, request).ok(),
             Next::Download(_) => None,
         };
-        let saved = saved.and_then(|op| Some((op.mapping.local, op.retry?)));
+        let (name, retry) = saved.map_or((None, None), |op| (Some(op.mapping.local), op.retry));
+        let name = name.unwrap_or_else(|| "a file".into());
         let mut wait = None;
-        if let Some((name, retry)) = saved {
+        if let Some(retry) = retry {
             let after = retry.automatic_after();
             if after.is_none() {
                 let cause = retry.cause();
@@ -139,13 +150,14 @@ impl Pair {
                 eprintln!("{text}");
                 self.held.insert(next.clone(), text);
             }
-            wait = after.map_or(Some(WEEK), |at| at.duration_since(SystemTime::now()).ok());
+            wait = after.map_or(Some(WEEK), |at| at.duration_since(profile.now()).ok());
         }
-        if !self.held.contains_key(&next) {
-            self.trouble("download a file", error);
-        }
+        let reason = (!self.held.contains_key(&next))
+            .then(|| format!("Cannot download {name}: {error}"))
+            .inspect(|text| eprintln!("{text}"));
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
+        later.reason = reason;
         if let Some(wait) = wait {
             later.until = Some(Instant::now() + wait);
         }
@@ -193,9 +205,15 @@ impl Pair {
         self.space = Backoff::default();
     }
 
+    /// One interrupted update has ended. Survey again, because the rest of the pair waits.
+    fn undone(&mut self) {
+        if std::mem::take(&mut self.undoing) {
+            self.survey = Some(Instant::now());
+        }
+    }
+
     fn recovered(&mut self) {
-        let waits = self.later.keys().any(|next| !self.held.contains_key(next));
-        if !waits && self.full.is_none() && self.checks.failures == 0 {
+        if self.full.is_none() && self.checks.failures == 0 {
             self.trouble = None;
         }
     }
@@ -289,7 +307,13 @@ impl Downloads {
             return Some("Downloads wait. put.io does not answer.".into());
         }
         let mut found = self.pairs.iter().filter_map(|(name, pair)| {
-            let trouble = pair.trouble.as_ref().or(pair.held.values().next())?;
+            let mut waiting = pair
+                .later
+                .iter()
+                .filter(|(next, _)| !self.runs(next))
+                .filter_map(|(_, later)| later.reason.as_ref());
+            let file = waiting.next().or(pair.held.values().next());
+            let trouble = pair.trouble.as_ref().or(file)?;
             Some(format!("{name}: {trouble}"))
         });
         found.next().or_else(|| {
@@ -302,6 +326,11 @@ impl Downloads {
                 edited.copy.display()
             ))
         })
+    }
+
+    fn runs(&self, next: &Next) -> bool {
+        let mut workers = self.running.values();
+        matches!(next, Next::Resume(id) if workers.any(|worker| worker.request == *id))
     }
 
     /// Add what each folder pair downloads.
@@ -338,18 +367,25 @@ impl Downloads {
         (found != sync_client::Downloads::default()).then_some(found)
     }
 
+    /// Look at put.io again. Files that still wait for the user say so again after that.
+    pub(super) fn check_now(&mut self, name: &str) {
+        if let Some(pair) = self.pairs.get_mut(name) {
+            pair.held.clear();
+            pair.checks = Backoff::default();
+            pair.check = Instant::now();
+        }
+    }
+
     /// Look at put.io again, and try every file of this folder pair.
     pub(super) fn retry(&mut self, name: &str) {
         if let Some(pair) = self.pairs.get_mut(name) {
             pair.aside
                 .extend(std::mem::take(&mut pair.later).into_keys());
-            pair.held.clear();
             pair.trouble = None;
             pair.has_space();
             pair.surveys = Backoff::default();
-            pair.checks = Backoff::default();
-            pair.check = Instant::now();
         }
+        self.check_now(name);
     }
 
     /// Ready once a worker ended.
@@ -529,8 +565,7 @@ impl Downloads {
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
                 pair.surveys = Backoff::default();
-                pair.aside
-                    .extend(std::mem::take(&mut pair.later).into_keys());
+                pair.later.values_mut().for_each(Backoff::end);
                 pair.recovered();
                 self.route = Some(route);
                 self.offline = Backoff::default();
@@ -628,6 +663,7 @@ impl Downloads {
                 );
             }
             Ok(None) => {
+                pair.undone();
                 pair.later.remove(&key);
             }
             Err(error) => {
@@ -661,7 +697,7 @@ impl Downloads {
         };
         let cancelled = *worker.cancel.borrow();
         let next = Next::Resume(worker.request.clone());
-        let now = SystemTime::now();
+        let now = profile.now();
         let finished = match ended {
             Ok((_, fetched)) => profile.finish_fetch(fetched, now, |_| Ok(())),
             Err(error) => Err(io::Error::other(error)),
@@ -680,6 +716,7 @@ impl Downloads {
         match result {
             Ok(()) => {
                 self.offline = Backoff::default();
+                pair.undone();
                 pair.later.remove(&next);
                 pair.aside.remove(&next);
                 pair.recovered();
@@ -732,6 +769,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
         Ok(survey) => {
             pair.surveys = Backoff::default();
             pair.reading = survey.checking;
+            pair.undoing = survey.undoing;
             let again = survey.again || survey.dropping || survey.removed.is_some();
             pair.next = survey.next;
             pair.aside.clear();
@@ -802,7 +840,7 @@ fn begin(
             request
         }
     };
-    let now = SystemTime::now();
+    let now = profile.now();
     let read = || Ok(source.clone());
     match profile.start_fetch(account, &request, now, read, |_| Ok(()))? {
         Started::Fetch(fetch) => Ok(Some(fetch)),
@@ -813,7 +851,8 @@ fn begin(
 fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) -> io::Result<()> {
     for goal in [Goal::Verify, Goal::Commit] {
         let read = || Ok(source.clone());
-        profile.advance(account, request, goal, SystemTime::now(), read, |_| Ok(()))?;
+        let now = profile.now();
+        profile.advance(account, request, goal, now, read, |_| Ok(()))?;
     }
     Ok(())
 }
@@ -844,7 +883,7 @@ fn a_new_request_keeps_the_wait_after_earlier_failures() {
     let (file, request) = (Next::Download(5), Next::Resume("request".into()));
     let failed = Backoff {
         failures: 3,
-        until: None,
+        ..Backoff::default()
     };
     pair.later.insert(file.clone(), failed);
     pair.aside.insert(file.clone());

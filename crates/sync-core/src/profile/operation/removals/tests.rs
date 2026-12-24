@@ -1,6 +1,6 @@
 use super::super::stage::volume::OTHER_DEVICE;
 use super::super::{Boundary, Fetched, Goal, Operation, Outcome, Retry, Source, Stage, Started};
-use super::Next;
+use super::{Next, Survey};
 use crate::folders::{Catalog, Entry, FileId};
 use crate::planner::Version;
 use crate::profile::Profile;
@@ -50,7 +50,7 @@ pub(in crate::profile::operation) fn listing(files: &[(u64, &str, &[u8])]) -> io
 }
 
 impl Pair {
-    fn new(files: &[(u64, &str, &[u8])]) -> io::Result<Self> {
+    pub fn new(files: &[(u64, &str, &[u8])]) -> io::Result<Self> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
         let (root, local) = (base.join("profile"), base.join("films"));
@@ -83,16 +83,41 @@ impl Pair {
         self.profile.apply(&self.catalog, &token, |_| Ok(()))
     }
 
-    fn source(&self) -> io::Result<Source> {
+    pub fn source(&self) -> io::Result<Source> {
         Source::new(self.catalog.clone(), Default::default())
     }
 
     pub fn survey(&mut self) -> io::Result<Vec<Next>> {
-        let source = self.source()?;
-        let read = || Source::new(self.catalog.clone(), Default::default());
-        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let survey = self.survey_apart()?;
         self.clean()?;
         Ok(survey.next.into())
+    }
+
+    fn survey_once(&mut self) -> io::Result<Survey> {
+        let source = self.source()?;
+        let read = || Source::new(self.catalog.clone(), Default::default());
+        self.profile.survey(7, "films", &source, read, |_| Ok(()))
+    }
+
+    /// Survey like the daemon: when updates were interrupted, let a worker read their files, undo
+    /// them and survey again.
+    fn survey_apart(&mut self) -> io::Result<Survey> {
+        let survey = self.survey_once()?;
+        if !survey.undoing {
+            return Ok(survey);
+        }
+        for next in survey.next {
+            let Next::Resume(request) = next else {
+                panic!("{next:?} before an undo");
+            };
+            let fetched = self.fetch_apart(&request, b"unused")?;
+            // The next survey reports why an update is stuck.
+            let now = SystemTime::now();
+            let _ = self.profile.finish_fetch(fetched, now, |_| Ok(()));
+        }
+        let survey = self.survey_once()?;
+        assert!(!survey.undoing);
+        Ok(survey)
     }
 
     /// Delete staged files like the daemon, one step after the other.
@@ -109,7 +134,7 @@ impl Pair {
         Ok(request.expect("a request"))
     }
 
-    fn fetch(&mut self, request: &str, bytes: &[u8]) -> io::Result<Fetched> {
+    pub fn fetch(&mut self, request: &str, bytes: &[u8]) -> io::Result<Fetched> {
         let read = || Source::new(self.catalog.clone(), Default::default());
         let now = SystemTime::now();
         match self
@@ -323,9 +348,9 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
     let folder = pair.local.join("Shows/Old");
     assert_eq!(std::fs::read(folder.join("a"))?, b"one");
 
-    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     pair.catalog = nested(&FILES)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     for id in [3, 4] {
         let source = pair.source()?;
         let request = pair
@@ -334,6 +359,7 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
         assert_eq!(request, None);
     }
     assert!(!pair.local.join("Shows").try_exists()?);
+    assert_eq!(pair.survey()?, []);
 
     std::fs::create_dir_all(&folder)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
@@ -578,6 +604,125 @@ fn only_workers_read_whole_files() -> io::Result<()> {
     Ok(())
 }
 
+/// A daemon first drops orphans, then surveys. Neither may read a film on the main loop.
+#[test]
+fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::Result<()> {
+    let reads = || crate::folders::READS.get();
+    for (replaces, step) in [
+        (false, Boundary::Ambiguous),
+        (false, Boundary::Installed),
+        (true, Boundary::Ambiguous),
+        (true, Boundary::Backup),
+        (true, Boundary::Installed),
+    ] {
+        let (mut pair, request) = Pair::interrupted(replaces, step)?;
+        let before = reads();
+        pair.profile.drop_orphans(7)?;
+        let survey = pair.survey_once()?;
+        assert!(survey.undoing);
+        assert_eq!(survey.next, [Next::Resume(request.clone())], "{step:?}");
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        let survey = pair.survey_once()?;
+        assert!(survey.undoing && survey.removed.is_none());
+        assert!(survey.next.is_empty(), "{step:?}");
+        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+        assert_eq!(reads(), before, "{replaces} {step:?}");
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        assert_eq!(pair.survey()?, [], "{step:?}");
+    }
+    Ok(())
+}
+
+/// The worker can wait for put.io, but the user's own file cannot.
+#[test]
+fn an_old_file_returns_before_any_worker_or_listing() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let (file, reads) = (pair.local.join("a"), crate::folders::READS.get());
+    assert!(!file.try_exists()?);
+    pair.profile.drop_orphans(7)?;
+    assert_eq!(std::fs::read(&file)?, b"old");
+    assert_eq!(crate::folders::READS.get(), reads);
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    let pair = &mut pair.reopen()?;
+    let fetched = pair.fetch_apart(&request, b"unused")?;
+    assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+    assert_eq!(std::fs::read(&file)?, b"new");
+    Ok(())
+}
+
+/// The start finds the folder away, so only a later survey can return the file.
+#[test]
+fn an_old_file_returns_with_its_folder_before_any_worker() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let away = pair.local.with_file_name("away");
+    std::fs::rename(&pair.local, &away)?;
+    pair.profile.drop_orphans(7)?;
+    assert!(!away.join("a").try_exists()?);
+    std::fs::rename(&away, &pair.local)?;
+    let survey = pair.survey_once()?;
+    assert_eq!(survey.next, [Next::Resume(request)]);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn an_undo_never_runs_after_stop() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let fetched = pair.fetch_apart(&request, b"unused")?;
+    pair.profile.stop(true)?;
+    let now = SystemTime::now();
+    assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let started = pair.profile.start_fetch(7, &request, now, read, |_| Ok(()));
+    assert!(started.is_err());
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+    pair.profile.stop(false)?;
+    assert_eq!(pair.survey()?, [Next::Resume(request)]);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
+/// No download-only survey would ever undo this one.
+#[test]
+fn an_undo_that_failed_before_a_change_to_two_way_still_ends() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let (stage, link) = (
+        pair.private(&format!("{request}.stage")),
+        pair.private("link"),
+    );
+    std::fs::hard_link(stage, &link)?;
+    let films = pair.films().replace("'download'", "'two-way'");
+    pair.configure(&films)?;
+    std::fs::remove_file(link)?;
+    let mut pair = pair.reopen()?;
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    pair.profile.drop_orphans(7)?;
+    assert!(!pair.profile.operation(7, &request)?.claimed());
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
+/// The other files are still read by a worker, and the reason is reported.
+#[test]
+fn a_file_that_cannot_be_opened_keeps_the_reads_of_an_undo_in_the_worker() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let reads = || crate::folders::READS.get();
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let file = pair.local.join("a");
+    let access = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+    access(0o000)?;
+    let before = reads();
+    pair.profile.drop_orphans(7)?;
+    assert_eq!(pair.survey_once()?.next, [Next::Resume(request)]);
+    let stuck = pair.stuck()?;
+    assert!(stuck[0].contains("Permission denied") && stuck.len() == 1);
+    assert_eq!(reads(), before);
+    access(0o600)?;
+    assert_eq!(pair.stuck()?, [""; 0]);
+    assert_eq!(std::fs::read(&file)?, b"old");
+    Ok(())
+}
+
 #[test]
 fn an_edit_during_an_update_is_never_replaced() -> io::Result<()> {
     for late in [false, true] {
@@ -698,9 +843,7 @@ impl Pair {
     }
 
     fn stuck(&mut self) -> io::Result<Vec<String>> {
-        let source = self.source()?;
-        let read = || Source::new(self.catalog.clone(), Default::default());
-        let survey = self.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+        let survey = self.survey_apart()?;
         let stuck = survey.stuck.into_iter();
         Ok(stuck.map(|(_, error)| error.to_string()).collect())
     }
@@ -717,6 +860,15 @@ enum Then {
     ConfigEdited,
     Edited,
     Deleted,
+}
+
+impl Pair {
+    /// Sync ended the request itself, so its file is not one that the user deleted or cancelled.
+    fn lists_no_deleted_file(&mut self, case: &str) -> io::Result<()> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        assert_eq!(plan.items.len(), plan.changes, "{case}");
+        Ok(())
+    }
 }
 
 fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
@@ -756,6 +908,9 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     }
     let old = replaces.then(|| b"old".to_vec());
     pair.profile.drop_orphans(7)?;
+    if pair.profile.operation(7, &request)?.claimed() {
+        pair.survey_apart()?;
+    }
     assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
     let found = std::fs::read(&file).ok();
     if matches!(then, TwoWay | Unpaired | PausedFirst | ConfigEdited) {
@@ -771,6 +926,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         pair.catalog = listing(&[(2, "a", b"newest")])?;
         let films = pair.films();
         pair.configure(&films)?;
+        pair.lists_no_deleted_file(&case)?;
         for _ in 0..3 {
             for next in pair.survey()? {
                 let request = match next {
@@ -792,6 +948,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         wanted = found.clone();
     }
     assert_eq!(found, wanted, "{case}");
+    pair.lists_no_deleted_file(&case)?;
     for _ in 0..3 {
         let next = pair.survey()?;
         pair.profile.reads.wait_idle();
@@ -1158,7 +1315,7 @@ fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
 }
 
 /// SQLite can save a request and still return an error. Memory must then know the request too,
-/// or its space is not counted and the same file gets a second request.
+/// or the same file gets a second request.
 #[test]
 fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     use super::super::stage::REQUEST;
@@ -1214,5 +1371,63 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     assert!(failed(&survey.expect_err("a failed removal")));
     audit.restart(pair)?;
     assert!(audit.0.contains("removed"), "{:?}", audit.0);
+    Ok(())
+}
+
+/// The file of an old folder, with a newer download in another folder that had its place.
+#[test]
+fn a_file_that_leaves_a_folder_put_back_is_recorded_there() -> io::Result<()> {
+    for same in [false, true] {
+        leaves_a_folder_put_back(same)?;
+    }
+    Ok(())
+}
+
+/// `same` gives the new folder the inode of the deleted one.
+fn leaves_a_folder_put_back(same: bool) -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = nested(&[(2, "a", b"one"), (3, "b", b"two")])?;
+    for (id, bytes) in [(2, b"one"), (3, b"two")] {
+        let request = pair.request(id)?;
+        pair.complete(&request, bytes)?;
+    }
+    let (old, kept) = (pair.local.join("Shows/Old"), pair.local.join("Kept"));
+    std::fs::rename(&old, &kept)?;
+    std::fs::create_dir(&old)?;
+    pair.catalog = nested(&[(2, "a", b"newer"), (3, "b", b"two")])?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newer")?;
+    let deleted = pair.local.with_file_name("deleted");
+    std::fs::rename(&old, &deleted)?;
+    std::fs::rename(&kept, &old)?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newer")?;
+    assert_eq!(std::fs::read(old.join("a"))?, b"newer");
+    std::fs::rename(&old, &kept)?;
+    if same {
+        std::fs::remove_file(deleted.join("a"))?;
+        std::fs::rename(&deleted, &old)?;
+    } else {
+        std::fs::create_dir(&old)?;
+    }
+    pair.catalog = nested(&[(2, "a", b"newest"), (3, "b", b"two")])?;
+    if same {
+        assert_eq!(pair.survey()?, []);
+    }
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let request = pair.request(2)?;
+    pair.complete(&request, b"newest")?;
+    std::fs::remove_dir_all(&old)?;
+    std::fs::rename(&kept, &old)?;
+    for name in ["a", "b"] {
+        std::fs::remove_file(old.join(name))?;
+    }
+    assert_eq!(pair.survey()?, []);
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let left = pair.profile.plan(&pair.catalog, "films")?;
+    assert!(left.iter().all(|item| item.remote != Some(3)));
     Ok(())
 }

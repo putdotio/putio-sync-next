@@ -4,14 +4,14 @@ pub(super) mod tests;
 use super::super::journal::{RECORDS, scope};
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
-    Retry, Source, Stage, Stream, Unpublished, move_exclusive, stale, unattended,
+    Retry, Source, Stage, Stream, Unpublished, fetch::open_file, move_exclusive, stale, unattended,
 };
 use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Successor,
+    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder, Successor,
     create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
-use crate::planner::{Action, Baseline, Receipt, Side};
+use crate::planner::{Action, Baseline, Receipt};
 use rustix::fs::{AtFlags, statat};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -49,14 +49,27 @@ pub struct Survey {
     pub checking: bool,
     /// More requests no longer fit, and `next` leaves them out. Survey again at once.
     pub dropping: bool,
-    /// The last removal by the user that this survey recorded.
+    /// The last removal by the user that this survey recorded. A later survey can find more.
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
     pub stuck: Vec<(String, io::Error)>,
+    /// Workers read the files of interrupted updates first. Survey again after each one.
+    pub undoing: bool,
     /// Running downloads of versions that put.io no longer has.
     pub outdated: Vec<String>,
     /// More files have new IDs than one survey records. Survey again.
     pub again: bool,
+}
+
+/// The interrupted updates of one folder pair.
+#[derive(Default)]
+struct Undone {
+    changed: bool,
+    /// Some updates wait for a worker that reads their files.
+    reading: bool,
+    /// The requests that no worker has yet.
+    unread: Vec<String>,
+    stuck: Vec<(String, io::Error)>,
 }
 
 /// Requests that no longer fit and are not dropped yet, with their paths.
@@ -110,53 +123,6 @@ impl Operation {
 }
 
 impl Profile {
-    fn confirm_removal(
-        &mut self,
-        mut op: Operation,
-        file: Receipt,
-        item: &PlanItem,
-        catalog: &Catalog,
-        read: &impl Fn() -> io::Result<Source>,
-        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<Operation> {
-        observe(Boundary::ConfirmingRemoval)?;
-        let id = op.mapping.id;
-        let poll = self.poll_file(catalog, &op.directory.pair, Some(id), (false, true))?;
-        if op.directory != poll.baseline.directory
-            || op.identity != poll.identity
-            || op.subfolder != poll.subfolder
-            || poll.observed.contains(&file.identity)
-            || !poll.items.contains(item)
-        {
-            return Err(stale());
-        }
-        op.id = nonce()?;
-        op.revision = self.revision;
-        op.baseline = poll.baseline.revision;
-        op.change = Change::Remove;
-        op.replaced_at = None;
-        op.streamed = false;
-        op.overtaken = false;
-        op.outcome = Outcome::Removed(file);
-        op.remote = poll.remote;
-        op.local = super::generation(&poll.local, &op.mapping.local, &op.change)?;
-        self.journal.finish(&op, Some(poll.baseline), |phase| {
-            observe(phase)?;
-            if *read()?.catalog != *catalog {
-                return Err(stale());
-            }
-            let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
-            let dir = op.destination(&self.root, &self.bindings, &settings)?;
-            match statat(&dir, &op.mapping.local, AtFlags::SYMLINK_NOFOLLOW) {
-                Err(rustix::io::Errno::NOENT) => Ok(()),
-                Err(error) => Err(error.into()),
-                Ok(_) => Err(stale()),
-            }
-        })?;
-        observe(Boundary::Removed)?;
-        Ok(op)
-    }
-
     /// Record the new IDs of overwritten files, each group in its folder. Return the new IDs that
     /// still wait, and whether another survey can record more.
     fn follow(
@@ -344,6 +310,24 @@ impl Profile {
         }
         let source = read()?;
         let mut survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        if survey.undoing {
+            let mut failed = None;
+            for next in survey.next {
+                if let Next::Resume(id) = next {
+                    let op = self.operation(account, &id)?;
+                    for mut file in self.unread_files(&op) {
+                        if let Some(reading) = Reading::of(&mut file, || false)? {
+                            self.seen.learn(reading);
+                        }
+                    }
+                    failed = self.undo(op).err().or(failed);
+                }
+            }
+            survey = self.survey(account, pair, &source, &read, &mut observe)?;
+            if survey.undoing {
+                return Err(failed.unwrap_or_else(stale));
+            }
+        }
         while survey.dropping {
             survey = self.survey(account, pair, &source, &read, &mut observe)?;
         }
@@ -410,32 +394,52 @@ impl Profile {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
-        let (undone, stuck) = self.undo_interrupted(&key)?;
-        if undone {
+        let Undone {
+            changed,
+            reading,
+            unread,
+            stuck,
+        } = self.undo_interrupted(&key)?;
+        if reading {
+            // A file of an interrupted update can be in private storage, so nothing else here can
+            // tell what the user did.
+            return Ok(Survey {
+                next: unread.into_iter().map(Next::Resume).collect(),
+                undoing: true,
+                stuck,
+                ..Survey::default()
+            });
+        }
+        if changed {
             scan = self.poll(catalog, pair)?;
         }
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let successors = renewed.successors;
+        let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
         let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
+        self.end_restores(&key, &scan, catalog, &moving)?;
+        let gone = self.journal.gone(&key, catalog);
+        let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let mut survey = Survey {
             again: again || more,
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
             dropping: !unfit.left.is_empty(),
+            removed,
             ..Survey::default()
         };
-        let gone = self.journal.gone(&key, catalog);
         let ending = |item: &PlanItem| {
             let mut ending = unfit.running.values().chain(unfit.left.values());
             ending.any(|path| *path == item.path)
         };
+        let deleted: BTreeSet<_> = scan.deleted.iter().filter_map(|item| item.remote).collect();
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
@@ -445,46 +449,53 @@ impl Profile {
             }
             match self.journal.download(&key, id)? {
                 Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
-                Some(op)
+                Some(mut op)
                     if op.resumable_download()
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
-                    survey.next.push_back(Next::Resume(op.id));
+                    let now = self.now();
+                    if op.retry.as_mut().is_some_and(|retry| retry.limit(now)) {
+                        self.journal.save(&op, |_| Ok(()))?;
+                    }
+                    let refused = op.retry.filter(Retry::refused);
+                    let waits = |retry: &Retry| retry.automatic_after().is_none_or(|at| at > now);
+                    match refused.filter(waits) {
+                        Some(retry) => {
+                            let error = io::Error::other(op.advice(&retry));
+                            survey.stuck.push((op.id, error));
+                        }
+                        None => survey.next.push_back(Next::Resume(op.id)),
+                    }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
-                Some(op)
-                    if item.action == Action::ReviewMissing(Side::Local)
-                        && let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome
-                        && !scan.observed.contains(&file.identity)
-                        && catalog.version(id).is_some_and(|version| {
-                            version == file.content.version
-                                || self.journal.can_download(&key, id, version, catalog, &gone)
-                        }) =>
-                {
-                    let removed =
-                        self.confirm_removal(op, file, item, catalog, &read, &mut observe)?;
-                    survey.removed = Some(removed);
-                }
-                previous if item.action == Action::Download => {
+                previous if item.action == Action::Download && !deleted.contains(&id) => {
                     let Some(version) = catalog.version(id) else {
                         continue;
                     };
                     let allowed = || self.journal.can_download(&key, id, version, catalog, &gone);
-                    let eligible = match previous {
-                        None => allowed(),
-                        Some(op) => match op.outcome {
+                    let follows = |file: Receipt, parent, name: &str| {
+                        version != file.content.version
+                            && scan.observed.holds(id, &file)
+                            && catalog.matches_file(id, parent, name)
+                            && allowed()
+                    };
+                    let eligible = match (scan.tracked.get(&id), previous) {
+                        _ if self.journal.is_restoring(&key, id) => true,
+                        (Some(own), Some(_)) => {
+                            follows(own.file, own.directory.parent, &own.mapping.remote)
+                        }
+                        (_, None) => allowed(),
+                        (None, Some(op)) => match op.outcome {
                             Outcome::Removed(file) => version != file.content.version && allowed(),
+                            Outcome::Committed(file) | Outcome::Recovered(file)
+                                if !scan.observed.holds(id, &file) =>
+                            {
+                                version != file.content.version && allowed()
+                            }
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
-                                version != file.content.version
-                                    && item.path == op.local_path()
-                                    && scan.observed.contains(&file.identity)
-                                    && catalog.matches_file(
-                                        id,
-                                        op.directory.parent,
-                                        &op.mapping.remote,
-                                    )
-                                    && allowed()
+                                item.path == op.local_path()
+                                    && follows(file, op.directory.parent, &op.mapping.remote)
                             }
                             _ => false,
                         },
@@ -509,6 +520,9 @@ impl Profile {
             Next::Resume(request) => request,
         };
         let op = self.operation(source.catalog.account(), request)?;
+        if op.claimed() {
+            return Ok(0);
+        }
         Ok(op.content.size.saturating_sub(self.staged_bytes(&op)?))
     }
 
@@ -534,7 +548,7 @@ impl Profile {
     }
 
     /// Create the folder of a new download. A missing folder that held downloads before was removed
-    /// by the user and stays removed.
+    /// by the user and stays removed, unless the user wants this file back.
     fn open_destination(&self, source: &Source, pair: &str, id: u64) -> io::Result<bool> {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
@@ -553,13 +567,25 @@ impl Profile {
             parent: remote,
             root_marker: root.marker.clone().ok_or_else(stale)?,
         };
-        if self
-            .journal
-            .held(&scope(&directory, &root.key()?)?, &missing)
-        {
+        let key = scope(&directory, &root.key()?)?;
+        if !self.journal.is_restoring(&key, id) && self.journal.held(&key, &missing) {
             return Ok(false);
         }
-        create_folders(&dir, folder)?;
+        let above: BTreeMap<_, _> = source.catalog.folders_above(remote, id).collect();
+        let above: BTreeMap<_, _> = above.into_iter().map(|(id, path)| (path, id)).collect();
+        create_folders(&dir, folder, |path, new| {
+            let subfolder = Subfolder {
+                root: remote,
+                root_identity: root.key()?,
+                path: path.to_owned(),
+            };
+            let directory = Directory {
+                parent: *above.get(path).ok_or_else(stale)?,
+                ..directory.clone()
+            };
+            let known = self.journal.baseline(directory, &subfolder.key(new)?)?;
+            Ok(!known.files.is_empty())
+        })?;
         Ok(true)
     }
 
@@ -657,7 +683,7 @@ impl Profile {
     fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
         let attempts = if lost {
             let lost = (op.lost + 1).min(Retry::LIMIT);
-            let wait = Retry::wait(lost, SystemTime::now(), ReadFailure::Lost)?;
+            let wait = Retry::wait(lost, self.now(), ReadFailure::Lost)?;
             (lost, Some(wait))
         } else {
             (op.lost, op.retry)
@@ -725,16 +751,22 @@ impl Profile {
         self.running.forget_all_attempts();
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
-            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
-            if op.directory.account == account
-                && op.directory.pair == pair
-                && op.resumable_download()
-                && (op.lost > 0 || op.retry.is_some())
-                && !self.running.contains(&request)
-            {
-                (op.lost, op.retry) = (0, None);
-                self.journal.save(&op, |_| Ok(()))?;
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account == account && op.directory.pair == pair {
+                self.renew_attempts(op)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Give one waiting download new attempts.
+    pub(super) fn renew_attempts(&mut self, mut op: Operation) -> io::Result<()> {
+        if op.resumable_download()
+            && (op.lost > 0 || op.retry.is_some())
+            && !self.running.contains(&op.id)
+        {
+            (op.lost, op.retry) = (0, None);
+            self.journal.save(&op, |_| Ok(()))?;
         }
         Ok(())
     }
@@ -752,6 +784,9 @@ impl Profile {
                 continue;
             }
             let (path, claimed) = (op.local_path(), op.claimed());
+            if claimed && self.waits_for_reads(&op) {
+                continue;
+            }
             if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
                 eprintln!("Cannot undo the update of {}: {error}", path.display());
                 continue;
@@ -825,25 +860,103 @@ impl Profile {
         Ok((root.key()? == identity).then_some(pair.mode))
     }
 
-    /// Undo the interrupted updates of a folder pair. Return whether any request changed.
-    fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<(bool, Vec<(String, io::Error)>)> {
-        let (mut undone, mut stuck) = (false, Vec::new());
+    /// The files that an undo compares and nobody has read since the start. A worker reads them.
+    /// Without the files that cannot be opened: the undo reports these, and reads nothing.
+    pub(super) fn unread_files(&self, op: &Operation) -> Vec<File> {
+        let find = || -> io::Result<Vec<File>> {
+            let settings = Self::saved_settings(&self.active, op.directory.account)?;
+            if self.bound(op, &settings)? != Some(Mode::Download) {
+                return Ok(Vec::new());
+            }
+            let dir = op.destination(&self.root, &self.bindings, &settings)?;
+            let Some(scratch) = self.cancellation_scratch(op)? else {
+                return Ok(Vec::new());
+            };
+            let mut files = Vec::new();
+            for (dir, name) in [
+                (&scratch, &op.stage()),
+                (&scratch, &op.backup()),
+                (&dir, &op.mapping.local),
+            ] {
+                if self.seen.unread(dir, name)?
+                    && let Ok(file) = open_file(dir, name)
+                {
+                    files.push(file);
+                }
+            }
+            Ok(files)
+        };
+        find().unwrap_or_default()
+    }
+
+    /// Whether a worker must read files before an undo. The user's own file does not wait for
+    /// that, because the worker can wait for put.io.
+    fn waits_for_reads(&self, op: &Operation) -> bool {
+        if let Err(error) = self.running().and_then(|()| self.return_backup(op)) {
+            eprintln!("Cannot return {}: {error}", op.local_path().display());
+        }
+        !self.unread_files(op).is_empty()
+    }
+
+    /// Move the previous version back when no file has its name.
+    fn return_backup(&self, op: &Operation) -> io::Result<()> {
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        if !matches!(op.change, Change::Replace(_))
+            || self.bound(op, &settings)? != Some(Mode::Download)
+        {
+            return Ok(());
+        }
+        let (root, identity) = op.root();
+        self.bindings
+            .recovery_root(&self.root, &settings, &root, identity)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        let Some(scratch) = self.cancellation_scratch(op)? else {
+            return Ok(());
+        };
+        let (backup, target) = (op.backup(), &op.mapping.local);
+        let absent = |dir: &File, name: &str| {
+            let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
+            matches!(entry, Err(rustix::io::Errno::NOENT))
+        };
+        if absent(&dir, target) && !absent(&scratch, &backup) {
+            self.move_back(&scratch, op, &dir)?;
+        }
+        Ok(())
+    }
+
+    fn move_back(&self, scratch: &File, op: &Operation, dir: &File) -> io::Result<()> {
+        move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;
+        self.seen.moved(dir, &op.mapping.local)
+    }
+
+    /// Undo the interrupted updates of a folder pair, unless their files must be read first.
+    fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<Undone> {
+        let mut found = Undone::default();
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
             if op.resumable_download() && op.claimed() {
+                if self.running.contains(&id) {
+                    found.reading = true;
+                    continue;
+                }
+                if self.waits_for_reads(&op) {
+                    found.reading = true;
+                    found.unread.push(id);
+                    continue;
+                }
                 match self.undo(op) {
-                    Ok(()) => undone = true,
-                    Err(error) => stuck.push((id, error)),
+                    Ok(()) => found.changed = true,
+                    Err(error) => found.stuck.push((id, error)),
                 }
             }
         }
-        Ok((undone, stuck))
+        Ok(found)
     }
 
     /// Undo an interrupted update without asking put.io. The request can publish its file again,
     /// or ends when the user changed the file in the meantime.
-    fn undo(&mut self, mut op: Operation) -> io::Result<()> {
+    pub(super) fn undo(&mut self, mut op: Operation) -> io::Result<()> {
         let settings = Self::saved_settings(&self.active, op.directory.account)?;
         if self.bound(&op, &settings)?.is_none() {
             if self.holds_backup(&op) {
@@ -879,11 +992,27 @@ impl Profile {
             // Something is missing. The drive can have disappeared in the meantime.
             present()?;
             self.keep_attempts(&op, true)?;
+            if self.left_stage(&op) {
+                self.journal
+                    .end_restores(&op.pair_key()?, &[op.mapping.id])?;
+            }
             return self.drop_download(op, |_| Ok(()));
         }
         op.outcome = Outcome::Verified(op.receipt().ok_or_else(stale)?);
         op.retry = None;
         self.journal.save(&op, |_| Ok(()))
+    }
+
+    /// Whether the new file already left private storage. Then the user saw it in the folder.
+    fn left_stage(&self, op: &Operation) -> bool {
+        match self.cancellation_scratch(op) {
+            Ok(Some(scratch)) => {
+                let entry = statat(scratch, op.stage(), AtFlags::SYMLINK_NOFOLLOW);
+                matches!(entry, Err(rustix::io::Errno::NOENT))
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// Whether the only copy of the previous version can be in private storage.
@@ -936,8 +1065,7 @@ impl Profile {
         }
         if saved.is_some() {
             if self.seen.receipt(dir, target)?.is_none() {
-                move_exclusive(&scratch, &backup, dir, target)?;
-                self.seen.moved(dir, target)?;
+                self.move_back(&scratch, op, dir)?;
             } else if saved != old {
                 return Err(edited(&backup));
             }

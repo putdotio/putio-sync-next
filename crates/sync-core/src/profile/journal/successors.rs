@@ -171,6 +171,20 @@ impl Journal {
         pair.map_or_else(Renewed::default, |pair| pair.renewed(catalog))
     }
 
+    /// The files whose listed version the user cancelled.
+    pub(in crate::profile) fn cancelled(&self, key: &[u8], catalog: &Catalog) -> BTreeSet<u64> {
+        let Some(pair) = self.downloads.get(key).filter(|p| !p.cancelled.is_empty()) else {
+            return BTreeSet::new();
+        };
+        let sizes: BTreeSet<_> = pair.cancelled.values().map(|op| op.content.size).collect();
+        catalog
+            .versions()
+            .filter(|(_, version)| sizes.contains(&version.size))
+            .filter(|&(id, version)| pair.cancelled_before(id, version, catalog))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The known files that put.io no longer lists, by folded name.
     pub(in crate::profile) fn gone(&self, scope: &[u8], catalog: &Catalog) -> Gone {
         let mut gone = Gone::new();
@@ -234,6 +248,13 @@ impl Journal {
                 op.validate(&op.id)?;
                 let pair = self.downloads.get(&op.pair_key()?).ok_or_else(invalid)?;
                 let old = pair.check_successor(op, &key)?;
+                if pair.restoring.contains_key(&old.id) {
+                    tx.execute(
+                        "UPDATE OR REPLACE restores SET id=?3 WHERE scope=?1 AND id=?2",
+                        params![op.pair_key()?, old.id, op.mapping.id],
+                    )
+                    .map_err(sql)?;
+                }
                 let file = op.receipt().ok_or_else(invalid)?;
                 if op.directory != baseline.directory || scope(&op.directory, &op.identity)? != key
                 {
@@ -277,11 +298,7 @@ impl Journal {
         }
         let written = tx.commit().map_err(sql);
         drop(db);
-        let last = |op: &Operation| {
-            self.get(&op.id)
-                .is_ok_and(|saved| saved.as_ref() == Some(op))
-        };
-        if written.is_ok() || moved.last().is_some_and(last) {
+        if written.is_ok() || self.saved(moved.last()) {
             for op in &moved {
                 self.downloads.entry(op.pair_key()?).or_default().record(op);
             }

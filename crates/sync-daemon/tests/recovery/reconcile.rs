@@ -618,10 +618,12 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
     for (earlier, downgrade) in [
         (
             1,
-            "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; PRAGMA user_version=1",
+            "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; DROP TABLE restores; PRAGMA user_version=1",
         ),
-        (3, "PRAGMA user_version=3"),
-        (4, "PRAGMA user_version=4"),
+        (3, "DROP TABLE restores; PRAGMA user_version=3"),
+        (4, "DROP TABLE restores; PRAGMA user_version=4"),
+        (5, "DROP TABLE restores; PRAGMA user_version=5"),
+        (6, "PRAGMA user_version=6"),
     ] {
         let case = Case::new()?;
         drop(interrupted(&case, "Backup")?);
@@ -641,7 +643,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
         };
         assert_eq!(version(), earlier);
         let _next = case.start()?;
-        assert_eq!(version(), 5);
+        assert_eq!(version(), 7);
         other(&case)?;
         assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
         assert!(case.plan()?.is_empty());

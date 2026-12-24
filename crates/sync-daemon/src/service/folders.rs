@@ -63,8 +63,13 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     use sync_core::planner::{Action as Core, Side};
     let mut items = Vec::new();
     let (page, next) = page(&planned.items, after, |item| item.path.as_os_str().len());
-    for item in page {
+    let first = usize::try_from(after).unwrap_or(usize::MAX);
+    for (index, item) in page.iter().enumerate() {
         let action = match item.action {
+            action if first.saturating_add(index) >= planned.changes => match action {
+                Core::Download => Action::DeletedInside,
+                _ => Action::Deleted,
+            },
             Core::Matched => continue,
             Core::Checking => Action::Checking,
             Core::Unlisted => Action::Unlisted,
@@ -86,7 +91,7 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     Plan {
         name: planned.name.clone(),
         token: planned.token.clone(),
-        total: planned.items.len() as u64,
+        total: planned.changes as u64,
         items,
         next,
     }

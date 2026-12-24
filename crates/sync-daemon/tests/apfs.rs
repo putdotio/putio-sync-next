@@ -122,8 +122,6 @@ fn pair_plan(profile: &Path, name: &str) -> io::Result<Plan> {
 fn check_original_plan(profile: &Path) -> io::Result<()> {
     let before = manifest()?;
     let expected = [
-        (5, "Extras"),
-        (6, "Extras/cache"),
         (8, "Extras/cache/preview.jpg"),
         (7, "Extras/cache/preview.tmp"),
         (2, "Northbound (2019).mkv"),
@@ -131,10 +129,7 @@ fn check_original_plan(profile: &Path) -> io::Result<()> {
     .map(|(id, path)| PlanItem {
         path: path.into(),
         remote: Some(id),
-        action: match id {
-            5 | 6 => Action::Download,
-            _ => Action::Unlisted,
-        },
+        action: Action::Unlisted,
     });
     assert_eq!(pair_plan(profile, "films")?.items, expected);
     assert_eq!(pair_plan(profile, "films")?.items, expected);

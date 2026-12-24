@@ -10,7 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
 use sync_daemon::{Network, Schedule};
 
@@ -70,7 +70,7 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
     let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
-    keyring::set_default_credential_builder(Box::new(Store(setting(SECRETS)?.into())));
+    keyring::set_default_credential_builder(Box::new(Secrets(setting(SECRETS)?.into())));
     if setting(ROUTE)? == LIVE {
         return Ok(Network {
             downloads,
@@ -83,7 +83,27 @@ pub fn install() -> io::Result<Network> {
         client,
         window: crate::WINDOW,
         downloads,
+        clock,
     })
+}
+
+fn passed(secrets: &Path) -> Duration {
+    let text = fs::read_to_string(secrets.with_extension("clock"));
+    let seconds = text.ok().and_then(|text| text.parse().ok());
+    Duration::from_secs(seconds.unwrap_or_default())
+}
+
+/// Move the clock for the waits of downloads, also for a running daemon.
+pub(crate) fn pass(secrets: &Path, time: Duration) -> io::Result<()> {
+    let seconds = (passed(secrets) + time).as_secs();
+    let staged = secrets.with_extension("clock-new");
+    fs::write(&staged, seconds.to_string())?;
+    fs::rename(staged, secrets.with_extension("clock"))
+}
+
+fn clock() -> SystemTime {
+    let secrets = env::var_os(SECRETS).unwrap_or_default();
+    SystemTime::now() + passed(Path::new(&secrets))
 }
 
 fn schedule(text: &str) -> io::Result<Option<Schedule>> {
@@ -106,15 +126,41 @@ impl Resolve for Everywhere {
     }
 }
 
-struct Store(PathBuf);
+/// How the credential store answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Store {
+    Open,
+    /// It knows the entry, but refuses to read or change it.
+    Locked,
+    /// It cannot even name an entry, as without its service.
+    Missing,
+}
 
-impl CredentialBuilderApi for Store {
+impl Store {
+    pub(crate) fn save(self, secrets: &Path) -> io::Result<()> {
+        fs::write(secrets.with_extension("state"), format!("{self:?}"))
+    }
+
+    fn check(self, secrets: &Path) -> keyring::Result<()> {
+        match fs::read_to_string(secrets.with_extension("state")) {
+            Ok(state) if state == format!("{self:?}") => Err(keyring::Error::NoStorageAccess(
+                "The lab store is closed.".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+struct Secrets(PathBuf);
+
+impl CredentialBuilderApi for Secrets {
     fn build(
         &self,
         _: Option<&str>,
         service: &str,
         user: &str,
     ) -> keyring::Result<Box<Credential>> {
+        Store::Missing.check(&self.0)?;
         Ok(Box::new(Secret {
             store: self.0.clone(),
             key: format!("{service}\n{user}"),
@@ -140,6 +186,7 @@ fn failure(error: impl std::error::Error + Send + Sync + 'static) -> keyring::Er
 }
 
 fn read(store: &Path) -> keyring::Result<BTreeMap<String, Vec<u8>>> {
+    Store::Locked.check(store)?;
     match fs::read(store) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(failure),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Entry {
     pub id: FileId,
@@ -13,8 +14,34 @@ pub struct Entry {
     pub version: Option<Version>,
 }
 
+/// When a listing was made, compared with the others of this process. Equal listings can have
+/// different ages.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Age(u64);
+
+impl Age {
+    /// Newer than every earlier listing.
+    pub(crate) fn now() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn before(self, other: Self) -> bool {
+        self.0 < other.0
+    }
+}
+
+impl PartialEq for Age {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Age {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Catalog {
+    pub(crate) age: Age,
     pub(super) account: u64,
     pub(super) entries: BTreeMap<u64, Node>,
     pub(super) complete: BTreeSet<u64>,
@@ -36,6 +63,7 @@ impl Catalog {
             return Err(invalid());
         }
         let mut catalog = Self {
+            age: Age::now(),
             account,
             entries: BTreeMap::new(),
             complete: BTreeSet::new(),
@@ -104,6 +132,10 @@ impl Catalog {
             .filter(|_| inside)
     }
 
+    pub(crate) fn is_folder(&self, id: u64) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.directory)
+    }
+
     pub(crate) fn contains(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }
@@ -153,6 +185,35 @@ impl Catalog {
         }
         let found = found.into_iter();
         found.filter_map(|(at, file)| Some((at, file?))).collect()
+    }
+
+    /// Whether an item lies anywhere below this folder.
+    pub(crate) fn inside(&self, folder: u64, id: u64) -> bool {
+        let entry = self.entries.get(&id);
+        entry.is_some_and(|entry| entry.ancestors.contains(&folder))
+    }
+
+    /// The folders between this folder and an item, from the top.
+    pub(crate) fn folders_above(
+        &self,
+        root: u64,
+        id: u64,
+    ) -> impl Iterator<Item = (u64, &std::path::Path)> {
+        let above = self.entries.get(&id).map(|entry| &entry.ancestors);
+        let above = above.into_iter().flatten();
+        let base = self.entries.get(&root).map(|entry| &entry.path);
+        above
+            .skip_while(move |&&folder| folder != root)
+            .skip(1)
+            .filter_map(move |folder| {
+                let path = self.entries.get(folder)?.path.strip_prefix(base?).ok()?;
+                Some((*folder, path))
+            })
+    }
+
+    pub(crate) fn versions(&self) -> impl Iterator<Item = (u64, Version)> {
+        let entries = self.entries.iter();
+        entries.filter_map(|(&id, entry)| Some((id, entry.version?)))
     }
 
     pub(crate) fn version(&self, id: u64) -> Option<Version> {

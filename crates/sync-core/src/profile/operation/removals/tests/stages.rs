@@ -1,5 +1,6 @@
 use super::super::{REPORTS, Survey};
 use super::*;
+use crate::profile::{Fetch, Refusal};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -559,13 +560,308 @@ fn other_failures_never_reset_the_count_of_lost_files() -> io::Result<()> {
 }
 
 #[test]
+fn refusals_wait_a_minute_and_then_a_quarter_of_an_hour_across_restarts() -> io::Result<()> {
+    let refused = || io::Error::from(Refusal::Missing);
+    let cut = || Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    for (refuses, waits) in [(true, [60, 900]), (false, [1, 2])] {
+        let mut pair = Pair::new(&[(2, "a", NEW)])?;
+        let request = pair.request(2)?;
+        let mut now = SystemTime::now();
+        for wait in waits.map(Some).into_iter().chain([None]) {
+            let read = || Source::new(pair.catalog.clone(), Default::default());
+            let profile = &mut pair.profile;
+            let Started::Fetch(fetch) = profile.start_fetch(7, &request, now, read, |_| Ok(()))?
+            else {
+                panic!("nothing to fetch");
+            };
+            let fetched = fetch.run(
+                || false,
+                |_, _, _| Err(if refuses { refused() } else { cut() }),
+            );
+            assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+            for _ in 0..3 {
+                pair = pair.reopen()?;
+            }
+            let retry = pair.profile.operation(7, &request)?.retry;
+            let after = retry.expect("a retry").automatic_after();
+            let Some(wait) = wait.map(Duration::from_secs) else {
+                assert_eq!(after, None);
+                break;
+            };
+            let after = after.expect("another attempt");
+            assert!((now + wait..now + wait * 3 / 2).contains(&after));
+            let early = after - Duration::from_millis(1);
+            let read = || Source::new(pair.catalog.clone(), Default::default());
+            let started = pair
+                .profile
+                .start_fetch(7, &request, early, read, |_| Ok(()));
+            assert!(started.is_err());
+            now = after;
+        }
+    }
+    Ok(())
+}
+
+/// Try this request at its first possible moment. Some new bytes can arrive before the failure.
+fn fails(pair: &mut Pair, request: &str, bytes: &[u8], end: io::Result<()>) -> io::Result<Retry> {
+    let now = pair.ready(request)?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let profile = &mut pair.profile;
+    let Started::Fetch(fetch) = profile.start_fetch(7, request, now, read, |_| Ok(()))? else {
+        panic!("nothing to fetch");
+    };
+    let fetched = fetch.run(|| false, |_, _, stage| stage.write_all(bytes).and(end));
+    assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+    Ok(profile.operation(7, request)?.retry.expect("a retry"))
+}
+
+#[test]
+fn new_bytes_after_refusals_give_new_attempts() -> io::Result<()> {
+    let refused = || Err(Refusal::Missing.into());
+    let cut = || Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()));
+    for (bytes, attempts) in [(&NEW[..3], [1, 2]), (b"", [3, 3])] {
+        let mut pair = Pair::new(&[(2, "a", NEW)])?;
+        let request = pair.request(2)?;
+        assert_eq!(fails(&mut pair, &request, b"", refused())?.attempts, 1);
+        assert_eq!(fails(&mut pair, &request, b"", refused())?.attempts, 2);
+        let retry = fails(&mut pair, &request, bytes, cut())?;
+        assert_eq!(retry.attempts, attempts[0]);
+        assert!(retry.cause().contains("disconnected"));
+        if retry.automatic_after().is_some() {
+            let retry = fails(&mut pair, &request, b"", refused())?;
+            assert_eq!(retry.attempts, attempts[1]);
+            pair.complete(&request, NEW)?;
+            pair.assert_complete("after refusals")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn new_bytes_after_a_damaged_file_give_no_new_attempts() -> io::Result<()> {
+    let mut pair = Pair::new(&[(2, "a", NEW)])?;
+    let request = pair.request(2)?;
+    let retry = fails(&mut pair, &request, b"bad bytes", Ok(()))?;
+    assert_eq!(retry.attempts, 1);
+    assert!(retry.cause().contains("other bytes"));
+    let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    let retry = fails(&mut pair, &request, &NEW[..3], Err(cut))?;
+    assert_eq!(retry.attempts, 2);
+    Ok(())
+}
+
+/// Two files that each need 60 % of the free space, in one folder pair or in two.
+fn crowded(apart: bool) -> io::Result<(Pair, [&'static str; 2])> {
+    let mut pair = Pair::new(&[])?;
+    let volume = rustix::fs::statvfs(&pair.local)?;
+    let size = volume.f_bavail * volume.f_frsize / 10 * 6;
+    let entry = |id, parent, name: &str, version: Option<Version>| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory: version.is_none(),
+        version,
+    };
+    let file = Some(Version { size, crc32: 1 });
+    let (first, second) = if apart { (90, 91) } else { (0, 0) };
+    let mut entries = Vec::new();
+    if apart {
+        entries.push(entry(first, 0, "Films", None));
+        entries.push(entry(second, 0, "Shows", None));
+    }
+    entries.push(entry(2, first, "a", file));
+    entries.push(entry(3, second, "b", file));
+    let roots = [first, second].map(FileId::new);
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&roots)?;
+    if !apart {
+        return Ok((pair, ["films"; 2]));
+    }
+    let shows = pair.local.with_file_name("shows");
+    fs::create_dir(&shows)?;
+    let films = pair.films().replace("remote = 0", "remote = 90");
+    let shows =
+        format!("[folders.7.pairs.shows]\nlocal = {shows:?}\nremote = 91\nmode = 'download'\n");
+    pair.configure(&format!("{films}{shows}"))?;
+    Ok((pair, ["films", "shows"]))
+}
+
+/// Start this request at its first possible moment. `None` without enough space.
+fn fits(pair: &mut Pair, request: &str) -> io::Result<Option<Fetch>> {
+    let now = pair.ready(request)?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let profile = &mut pair.profile;
+    match profile.start_fetch(7, request, now, read, |_| Ok(())) {
+        Ok(Started::Fetch(fetch)) => Ok(Some(fetch)),
+        Ok(Started::Settled(_)) => panic!("nothing to fetch"),
+        Err(error) if error.kind() == io::ErrorKind::StorageFull => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Files that wait can hold back others only by the bytes that they already saved. Otherwise two
+/// large files could block each other until the user frees space for both.
+#[test]
+fn only_a_running_download_reserves_space() -> io::Result<()> {
+    let refused = || Err(Refusal::Missing.into());
+    let cut = || Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()));
+    for (apart, both, reopen) in [false, true]
+        .into_iter()
+        .flat_map(|apart| [(apart, false), (apart, true)])
+        .flat_map(|(apart, both)| [(apart, both, false), (apart, both, true)])
+    {
+        let case = format!("{apart} {both} {reopen}");
+        let (mut pair, names) = crowded(apart)?;
+        let request = |pair: &mut Pair, index: usize| {
+            let source = pair.source()?;
+            let id = [2, 3][index];
+            let profile = &mut pair.profile;
+            let request = profile.request_download(&source, names[index], id, |_| Ok(()))?;
+            Ok::<_, io::Error>(request.expect("a request"))
+        };
+        let first = request(&mut pair, 0)?;
+        fails(&mut pair, &first, NEW, refused())?;
+        let second = request(&mut pair, 1)?;
+        let running = fits(&mut pair, &second)?.expect("space for the second file");
+        assert!(fits(&mut pair, &first)?.is_none(), "{case}");
+        let retry = |pair: &mut Pair| {
+            let mut names = names.iter();
+            names.try_for_each(|name| pair.profile.retry_downloads(7, name))
+        };
+        if !both {
+            retry(&mut pair)?;
+        }
+        let end = |_: &Operation, _: u64, stage: &mut Stage<'_>| {
+            stage
+                .write_all(NEW)
+                .and(if both { refused() } else { cut() })
+        };
+        let fetched = running.run(|| false, end);
+        let now = SystemTime::now();
+        assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        if both {
+            retry(&mut pair)?;
+        }
+        if reopen {
+            pair = pair.reopen()?;
+        }
+        for (one, other) in [(&first, &second), (&second, &first)] {
+            let running = fits(&mut pair, one)?;
+            let running = running.unwrap_or_else(|| panic!("no space: {case}"));
+            assert!(fits(&mut pair, other)?.is_none(), "{case}");
+            let mut resumed = 0;
+            let write = |_: &Operation, offset: u64, _: &mut Stage<'_>| {
+                resumed = offset;
+                cut()
+            };
+            drop(running.run(|| false, write));
+            assert_eq!(resumed, NEW.len() as u64, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Files that do not fit get no request, so they do not pile up.
+#[test]
+fn a_file_without_space_gets_no_request() -> io::Result<()> {
+    let (mut pair, _) = crowded(false)?;
+    let first = pair.request(2)?;
+    let running = fits(&mut pair, &first)?.expect("space");
+    for _ in 0..3 {
+        let error = pair.request(3).expect_err("no space");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let text = format!("Free up space on the drive with {}.", pair.local.display());
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(pair.survey()?, [Next::Download(3)]);
+    drop(running);
+    Ok(())
+}
+
+#[test]
+fn a_start_without_space_changes_nothing() -> io::Result<()> {
+    let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    let (mut pair, _) = crowded(false)?;
+    let (first, second) = (pair.request(2)?, pair.request(3)?);
+    fails(&mut pair, &second, NEW, Err(cut))?;
+    for (blocked, running, saved) in [(&first, &second, None), (&second, &first, Some(NEW))] {
+        let running = fits(&mut pair, running)?.expect("space for one file");
+        let before = pair.profile.operation(7, blocked)?;
+        assert_eq!(before.outcome == Outcome::Intent, saved.is_none());
+        assert_eq!(before.retry.map(|retry| retry.attempts), saved.map(|_| 1));
+        assert!(fits(&mut pair, blocked)?.is_none());
+        assert_eq!(pair.profile.operation(7, blocked)?, before);
+        let stage = pair.local.with_file_name("profile");
+        let stage = stage.join(format!("{blocked}.stage"));
+        assert_eq!(fs::read(stage).ok().as_deref(), saved);
+        drop(running);
+    }
+    Ok(())
+}
+
+/// Each file needs 60 % of the free space, so both fit only while the first one misses 40 % of
+/// the space or less.
+#[test]
+fn a_running_download_reserves_only_its_missing_bytes() -> io::Result<()> {
+    for (part, both) in [(6, false), (2, true)] {
+        let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+        let (mut pair, _) = crowded(false)?;
+        let (first, second) = (pair.request(2)?, pair.request(3)?);
+        fails(&mut pair, &first, NEW, Err(cut))?;
+        let stage = pair.local.with_file_name("profile");
+        let stage = stage.join(format!("{first}.stage"));
+        let size = pair.profile.operation(7, &first)?.version().size;
+        // A hole counts as saved bytes and uses no space.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(stage)?
+            .set_len(size / part)?;
+        let running = fits(&mut pair, &first)?.expect("space for the first file");
+        assert_eq!(fits(&mut pair, &second)?.is_some(), both, "1/{part} saved");
+        drop(running);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wait_from_a_clock_that_was_ahead_is_limited() -> io::Result<()> {
+    const YEARS: Duration = Duration::from_secs(5 * 365 * 24 * 3600);
+    let mut pair = Pair::new(&[(2, "a", NEW)])?;
+    let request = pair.request(2)?;
+    let longest = Duration::from_secs(1350);
+    for _ in 0..2 {
+        let now = pair.ready(&request)? + YEARS;
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let profile = &mut pair.profile;
+        let Started::Fetch(fetch) = profile.start_fetch(7, &request, now, read, |_| Ok(()))? else {
+            panic!("nothing to fetch");
+        };
+        let fetched = fetch.run(|| false, |_, _, _| Err(Refusal::Missing.into()));
+        assert!(profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let before = SystemTime::now();
+        assert_eq!(pair.survey()?, []);
+        let after = pair.ready(&request)?;
+        assert!((before + longest..=SystemTime::now() + longest).contains(&after));
+        assert_eq!(pair.survey()?, []);
+        pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.ready(&request)?, after);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_that_disappears_during_an_update_uses_an_attempt() -> io::Result<()> {
+    let clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
     let (mut pair, request) = Pair::interrupted(false, Boundary::Ambiguous)?;
+    pair.profile = pair.profile.with_clock(clock);
     fs::remove_file(pair.private(&format!("{request}.stage")))?;
     assert_eq!(pair.survey()?, [Next::Download(2)]);
     let next = pair.request(2)?;
     let retry = pair.profile.operation(7, &next)?.retry;
     assert_eq!(retry.map(|retry| retry.attempts), Some(1));
+    let after = retry.and_then(|retry| retry.automatic_after());
+    let after = after.expect("another attempt").duration_since(clock());
+    assert!(after.is_ok_and(|wait| (1000..1500).contains(&wait.as_millis())));
     Ok(())
 }
 

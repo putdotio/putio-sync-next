@@ -1,18 +1,18 @@
 {
   "5,000 files": {
     "1 start": {
-      "allocations": 377,
-      "database writes": 15,
+      "allocations": 376,
+      "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
-      "file opens": 21,
+      "file opens": 20,
       "new folders": 0,
       "renames": 2,
       "requests": 1,
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 236798,
+      "allocations": 237147,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -23,7 +23,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 176892,
+      "allocations": 176937,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 774,
+      "allocations": 838,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -56,7 +56,7 @@
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 191110,
+      "allocations": 191612,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 198270,
+      "allocations": 198925,
       "database writes": 40,
       "deletes": 2,
       "disk syncs": 10,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 192662,
+      "allocations": 193088,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -103,18 +103,18 @@
   },
   "near the item limit": {
     "1 start": {
-      "allocations": 377,
-      "database writes": 15,
+      "allocations": 376,
+      "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
-      "file opens": 21,
+      "file opens": 20,
       "new folders": 0,
       "renames": 2,
       "requests": 1,
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 1596192,
+      "allocations": 1598694,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -125,7 +125,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1203127,
+      "allocations": 1204390,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 774,
+      "allocations": 838,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,

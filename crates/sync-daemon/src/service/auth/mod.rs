@@ -1,6 +1,7 @@
 mod catalog;
 mod clock;
 mod dispatch;
+mod state;
 mod transport;
 mod upload;
 mod vault;
@@ -13,13 +14,15 @@ pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
+use state::{LEFT, State};
+use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use transport::Https;
 pub use transport::Network;
 pub(super) use upload::Wakeups;
-use vault::{Failure, OsVault, Vault};
+use vault::{Failure, ProfileVault, Vault};
 
 const SYNC_DESKTOP: u64 = 4865;
 const POLL: Duration = Duration::from_secs(2);
@@ -37,27 +40,42 @@ struct Pending {
     expires: Instant,
 }
 
-enum State {
-    Out,
-    Linking(Pending),
-    Active(Session),
-}
-
 pub(super) struct Auth {
     transport: Https,
     client: Client<Https>,
     vault: Option<Box<dyn Vault>>,
+    /// The token from standard input, until put.io accepts or refuses it.
+    piped: Option<AccessToken>,
     state: State,
     next_login: Option<Instant>,
 }
 
+/// The credential cannot work again.
+#[derive(Debug)]
+struct Refused(&'static str);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 fn storage(error: Failure) -> io::Error {
-    io::Error::other(match error {
-        Failure::Missing => "No saved sign-in. Request a new link.",
-        Failure::Invalid => "Invalid saved credential. Sign out and link again.",
-        Failure::Locked => "Unlock secure storage and try again.",
-        Failure::Unavailable => "Secure storage unavailable. Check the OS credential service.",
-    })
+    match error {
+        Failure::Missing => io::Error::new(
+            io::ErrorKind::NotFound,
+            "No saved sign-in. Request a new link.",
+        ),
+        Failure::Invalid => io::Error::other(Refused(
+            "Invalid saved credential. Sign out and link again.",
+        )),
+        Failure::Locked => io::Error::other("Unlock secure storage and try again."),
+        Failure::Unavailable => {
+            io::Error::other("Secure storage unavailable. Check the OS credential service.")
+        }
+    }
 }
 
 fn expired() -> io::Error {
@@ -69,7 +87,7 @@ fn signed_out() -> io::Error {
 }
 
 fn changed() -> io::Error {
-    io::Error::other("Account or credential changed. Sign in again.")
+    io::Error::other(Refused("Account or credential changed. Sign in again."))
 }
 
 fn revoked(error: &putio_sdk::Error) -> bool {
@@ -82,20 +100,18 @@ fn revoked(error: &putio_sdk::Error) -> bool {
 
 fn remote(error: putio_sdk::Error) -> io::Error {
     match error.kind {
-        ErrorKind::Auth => io::Error::other("Credential refused. Sign in again."),
+        ErrorKind::Auth => io::Error::other(Refused("Credential refused. Sign in again.")),
         _ => io::Error::other(error),
     }
 }
 
-fn temporary(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<putio_sdk::Error>())
-        .is_some_and(|error| {
-            !revoked(error)
-                && (matches!(error.kind, ErrorKind::Transport | ErrorKind::RateLimited)
-                    || matches!(error.status, Some(500..=599)))
-        })
+fn refused(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| {
+        source.is::<Refused>()
+            || source
+                .downcast_ref::<putio_sdk::Error>()
+                .is_some_and(revoked)
+    })
 }
 
 fn read_token(input: impl Read) -> io::Result<AccessToken> {
@@ -123,67 +139,115 @@ impl Auth {
             client: Client::new(transport.clone(), None),
             transport,
             vault,
-            state: State::Out,
+            piped: None,
+            state: State::Trying(0),
             next_login: None,
         }
     }
 
     pub(super) fn desktop(root: &Path, network: impl Into<Network>) -> io::Result<Self> {
-        let vault = OsVault::open(root).map_err(storage)?;
-        Ok(Self::new(Https::new(network)?, Some(Box::new(vault))))
+        let vault = ProfileVault::new(root);
+        Ok(Self::of_profile(Https::new(network)?, vault))
+    }
+
+    fn of_profile(transport: Https, vault: ProfileVault<impl Vault + 'static>) -> Self {
+        let state = match vault.signed_out() {
+            Some(true) => State::Out(None),
+            Some(false) => State::Removing,
+            None => State::Trying(0),
+        };
+        Self {
+            state,
+            ..Self::new(transport, Some(Box::new(vault)))
+        }
+    }
+
+    fn piped(transport: Https, token: AccessToken) -> Self {
+        Self {
+            piped: Some(token),
+            ..Self::new(transport, None)
+        }
+    }
+
+    /// Why nobody is signed in.
+    pub(super) fn why(&self) -> Option<String> {
+        self.state.why(self.vault.is_none())
     }
 
     pub(super) fn account(&self) -> Option<u64> {
         match &self.state {
             State::Active(session) => Some(session.user_id),
-            State::Out | State::Linking(_) => None,
+            _ => None,
         }
     }
 
     fn vault(&self) -> io::Result<&dyn Vault> {
         self.vault.as_deref().ok_or_else(|| {
-            io::Error::other("Restart the headless daemon to supply another credential.")
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Restart the headless daemon to supply another credential.",
+            )
         })
     }
 
-    fn reset(&mut self) {
+    /// Drop the credential of the current client.
+    fn detach(&mut self) {
         self.transport.defer(self.client.rate_limit());
         self.client = Client::new(self.transport.clone(), None);
-        self.state = State::Out;
+    }
+
+    /// End the session. Only the user can continue.
+    fn refuse(&mut self, error: io::Error) -> io::Error {
+        self.detach();
+        self.state = State::Refused(error.to_string());
+        error
     }
 
     pub(super) fn logout(&mut self) -> io::Result<()> {
-        self.reset();
-        if let Some(vault) = &self.vault {
-            vault.remove().map_err(|error| {
-                io::Error::other(format!(
-                    "Session stopped. Could not remove the saved credential. {} Retry logout.",
-                    storage(error)
-                ))
-            })?;
-        }
-        Ok(())
+        self.detach();
+        self.remove(|vault| vault.remove())
+            .map_err(|rest| io::Error::other(format!("Session stopped. {rest}")))
+    }
+
+    /// Repeat the removal of an earlier sign-out, without a question to the user.
+    fn finish_logout(&mut self) -> io::Result<()> {
+        self.remove(|vault| vault.remove_quietly())
+            .map_err(|rest| io::Error::other(format!("Not signed in. {rest}")))
+    }
+
+    fn remove(
+        &mut self,
+        remove: impl FnOnce(&dyn Vault) -> Result<(), Failure>,
+    ) -> Result<(), String> {
+        let removed = self.vault.as_deref().map_or(Ok(()), remove);
+        let rest = removed
+            .err()
+            .map(|error| format!("{LEFT} {} Retry logout.", storage(error)));
+        self.piped = None;
+        self.state = State::Out(rest.clone());
+        rest.map_or(Ok(()), Err)
     }
 
     fn ready(&self) -> io::Result<()> {
         self.transport.ready(self.client.rate_limit())
     }
 
+    /// Limit how often the user can start a sign-in. Automatic tries have their own waits.
     fn login(&mut self, now: Instant) -> io::Result<()> {
-        self.vault()?;
         if self.account().is_some() {
             return Err(io::Error::other("Sign out before changing accounts."));
         }
         if self.next_login.is_some_and(|next| now < next) {
             return Err(io::Error::other("Wait before starting another sign-in."));
         }
-        self.reset();
+        self.detach();
         self.ready()?;
         self.next_login = Some(now + POLL);
         Ok(())
     }
 
     pub(super) async fn begin(&mut self, now: Instant) -> io::Result<Link> {
+        self.vault()?;
         self.login(now)?;
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot start sign-in."))?;
@@ -200,7 +264,7 @@ impl Auth {
             ticket: ticket.clone(),
             code: code.code().to_owned(),
         };
-        self.state = State::Linking(Pending {
+        self.state.link(Pending {
             ticket,
             code,
             next: now + POLL,
@@ -210,14 +274,15 @@ impl Auth {
     }
 
     pub(super) async fn poll(&mut self, ticket: &str, now: Instant) -> io::Result<()> {
-        let State::Linking(pending) = &mut self.state else {
+        let State::Linking(pending, _) = &mut self.state else {
             return Err(expired());
         };
         if pending.ticket != ticket {
             return Err(expired());
         }
         if now >= pending.expires {
-            self.reset();
+            self.detach();
+            self.state.unlink();
             return Err(expired());
         }
         if now < pending.next || self.client.rate_limit().is_some() {
@@ -228,7 +293,8 @@ impl Auth {
         if matches!(result, Ok(None)) {
             return Ok(());
         }
-        self.reset();
+        self.detach();
+        self.state.unlink();
         match result {
             Ok(Some(token)) => self.authenticate(token, None).await,
             Err(error)
@@ -245,10 +311,48 @@ impl Auth {
         }
     }
 
+    /// Sign in with the saved credential because the user asks for it.
     pub(super) async fn restore(&mut self, now: Instant) -> io::Result<()> {
         self.login(now)?;
-        let (session, token) = self.vault()?.load().map_err(storage)?;
-        self.authenticate(token, Some(session)).await
+        self.try_saved(now, |vault| vault.load()).await
+    }
+
+    /// Sign in with the saved credential, without a question to the user.
+    pub(super) async fn sign_in(&mut self, now: Instant) -> io::Result<()> {
+        self.try_saved(now, |vault| vault.load_quietly()).await
+    }
+
+    async fn try_saved(
+        &mut self,
+        now: Instant,
+        load: impl Fn(&dyn Vault) -> Result<(Session, AccessToken), Failure>,
+    ) -> io::Result<()> {
+        let started = Instant::now();
+        self.state.unlink();
+        let result = match self.saved(load) {
+            Ok((expected, token)) => self.authenticate(token, expected).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &result {
+            self.state.missed(error, now + started.elapsed());
+        }
+        if !self.state.hopeful() {
+            self.piped = None;
+        }
+        result
+    }
+
+    fn saved(
+        &self,
+        load: impl Fn(&dyn Vault) -> Result<(Session, AccessToken), Failure>,
+    ) -> io::Result<(Option<Session>, AccessToken)> {
+        self.ready()?;
+        if let Some(token) = &self.piped {
+            let token = AccessToken::new(token.expose().to_owned()).map_err(remote)?;
+            return Ok((None, token));
+        }
+        let (session, token) = load(self.vault()?).map_err(storage)?;
+        Ok((Some(session), token))
     }
 
     async fn authenticate(
@@ -285,18 +389,16 @@ impl Auth {
         };
         match session {
             Ok(session) if &session == expected => Ok(()),
-            Ok(_) => {
-                self.reset();
-                Err(changed())
-            }
+            Ok(_) => Err(self.refuse(changed())),
             Err(error) => Err(self.failure(error)),
         }
     }
 
     fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
         if revoked(&error) {
-            self.reset();
+            self.refuse(remote(error))
+        } else {
+            remote(error)
         }
-        remote(error)
     }
 }

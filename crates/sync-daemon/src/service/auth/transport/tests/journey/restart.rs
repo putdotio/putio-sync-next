@@ -795,7 +795,9 @@ fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result
                             let snapshot = reply.unwrap();
                             assert!(snapshot.stopped);
                             assert_eq!(snapshot.account, account);
-                            assert_eq!(snapshot.warning, stop.warning);
+                            let warning = snapshot.warning.unwrap();
+                            assert!(warning.starts_with(stop.warning.as_deref().unwrap()));
+                            assert_eq!(warning.contains("Not signed in."), account.is_none());
                         }
                         Ok(())
                     });

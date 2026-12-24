@@ -181,7 +181,21 @@ impl Case {
         Ok(())
     }
 
+    /// The proposed changes.
     fn plan(&self) -> io::Result<Vec<sync_client::PlanItem>> {
+        let mut items = self.listed()?;
+        items.retain(|item| !matches!(item.action, Action::Deleted | Action::DeletedInside));
+        Ok(items)
+    }
+
+    /// Files that were deleted here and are still on put.io.
+    fn deleted(&self) -> io::Result<Vec<PathBuf>> {
+        let mut items = self.listed()?;
+        items.retain(|item| item.action == Action::Deleted);
+        Ok(items.into_iter().map(|item| item.path).collect())
+    }
+
+    fn listed(&self) -> io::Result<Vec<sync_client::PlanItem>> {
         Ok(self
             .call(Command::Plan {
                 account: 7,
@@ -414,7 +428,7 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
         assert!(output.status.success(), "{:?}", output.stderr);
         Ok(String::from_utf8(output.stdout).unwrap())
     };
-    assert!(cli(&["plan", "7", "films"])?.contains("Review missing local copy"));
+    assert!(cli(&["plan", "7", "films"])?.contains("\nDeleted here, kept on put.io | "));
     let rescan = ["operation", "rescan", "7", "2", "films"];
     assert!(cli(&rescan)?.contains("RemovedLocally"));
     assert!(cli(&["plan", "7", "films"])?.contains("No changes proposed."));
@@ -652,7 +666,13 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
             "{order:?}"
         );
         assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
-        assert_eq!(case.settled_plan()?.is_empty(), writes, "{order:?}");
+        assert_eq!(case.settled_plan()?, [], "{order:?}");
+        let cancelled = if writes {
+            vec![]
+        } else {
+            vec![PathBuf::from(MOVIE)]
+        };
+        assert_eq!(case.deleted()?, cancelled, "{order:?}");
         if writes {
             assert_eq!(fs::read(target)?, b"old");
         }
@@ -852,7 +872,7 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
 }
 
 #[test]
-fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<()> {
+fn a_waiting_request_never_blocks_staging() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.call(prepare(FIRST, 2))?;
@@ -870,15 +890,6 @@ fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<(
     .unwrap();
     drop(db);
     let _restart = case.start()?;
-    assert!(
-        case.call(op(SECOND, Step::Stage))
-            .unwrap_err()
-            .to_string()
-            .contains("Free space")
-    );
-    assert!(!case.local.join(MOVIE).try_exists()?);
-    assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
     assert_eq!(case.status(op(SECOND, Step::Stage))?, Outcome::Staged);
     assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"old");
     Ok(())

@@ -6,8 +6,8 @@ mod tests;
 
 use super::stage::{Stage, failed_write};
 use super::{
-    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, stale,
-    unattended,
+    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, counts,
+    stale, unattended,
 };
 use crate::folders::Reading;
 use crate::planner::Version;
@@ -41,6 +41,12 @@ pub(in crate::profile) struct Running {
 }
 
 impl Running {
+    pub(super) fn requests(&self) -> impl Iterator<Item = &str> {
+        let running = self.leases.iter();
+        let running = running.filter(|(_, lease)| lease.strong_count() > 0);
+        running.map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn contains(&self, id: &str) -> bool {
         let lease = self.leases.get(id);
         lease.is_some_and(|lease| lease.strong_count() > 0)
@@ -84,7 +90,7 @@ impl Running {
         self.dropped.clear();
     }
 
-    fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
+    pub(super) fn lease(&mut self, id: &str, profile: Deadlines) -> Lease {
         let lease = Arc::new(profile);
         self.leases.retain(|_, other| other.strong_count() > 0);
         self.leases.insert(id.to_owned(), Arc::downgrade(&lease));
@@ -108,6 +114,8 @@ pub struct Fetch {
     complete: bool,
     /// The local file that this download replaces.
     old: Option<File>,
+    /// More files of an interrupted update.
+    others: Vec<File>,
     lease: Lease,
 }
 
@@ -119,6 +127,7 @@ pub struct Fetched {
     grew: bool,
     result: io::Result<Option<Reading>>,
     old: Option<Reading>,
+    others: Vec<Reading>,
     lease: Lease,
 }
 
@@ -149,6 +158,16 @@ impl Fetch {
                 Err(error) => result = Err(error),
             }
         }
+        let mut others = Vec::new();
+        for file in &mut self.others {
+            if result.is_err() {
+                break;
+            }
+            match Reading::of(file, &cancelled) {
+                Ok(reading) => others.extend(reading),
+                Err(error) => result = Err(error),
+            }
+        }
         let grew = self
             .stage
             .metadata()
@@ -158,6 +177,7 @@ impl Fetch {
             grew,
             result,
             old,
+            others,
             lease: self.lease,
         }
     }
@@ -246,6 +266,7 @@ impl Profile {
             stage,
             complete: false,
             old,
+            others: Vec::new(),
             lease,
         }))
     }
@@ -259,6 +280,23 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Started> {
+        if op.resumable_download() && op.claimed() {
+            self.running()?;
+            let mut files = self.unread_files(&op).into_iter();
+            let Some(stage) = files.next() else {
+                return self.undo_read(op).map(Started::Settled);
+            };
+            let lease = self.running.lease(&op.id, self.deadlines());
+            return Ok(Started::Fetch(Fetch {
+                offset: op.content.size,
+                op,
+                stage,
+                complete: true,
+                old: None,
+                others: files.collect(),
+                lease,
+            }));
+        }
         if !op.automatic() || !matches!(op.outcome, Outcome::Staged(_) | Outcome::Verified(_)) {
             return Ok(Started::Settled(op));
         }
@@ -280,6 +318,7 @@ impl Profile {
             stage,
             complete: true,
             old,
+            others: Vec::new(),
             lease,
         }))
     }
@@ -307,6 +346,7 @@ impl Profile {
             grew,
             result,
             old,
+            others,
             lease,
         } = fetched;
         drop(lease);
@@ -317,12 +357,19 @@ impl Profile {
         let reading = match result {
             Ok(reading) => reading,
             Err(error) => {
-                let failed = error.get_ref();
-                if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
+                if counts(&error, current.automatic()) {
                     if grew && current.retry.is_some_and(|retry| !retry.persists()) {
                         current.retry = None;
                     }
                     return self.defer_read(&mut current, now, error, &mut observe);
+                }
+                if current.claimed() {
+                    let path = current.local_path();
+                    let text = format!(
+                        "The folder waits, because {} cannot be checked after an interrupted update: {error}",
+                        path.display()
+                    );
+                    return Err(io::Error::new(error.kind(), text));
                 }
                 return Err(error);
             }
@@ -335,6 +382,16 @@ impl Profile {
         if let Some(old) = old {
             self.seen.learn(old);
             self.running.replaced.insert(current.id.clone(), old);
+        }
+        for reading in others {
+            self.seen.learn(reading);
+        }
+        if current.resumable_download() && current.claimed() {
+            self.running()?;
+            if !self.unread_files(&current).is_empty() {
+                return Err(stale());
+            }
+            return self.undo_read(current);
         }
         if !matches!(current.outcome, Outcome::Allocated(_)) {
             return Ok(current);
@@ -351,6 +408,26 @@ impl Profile {
     }
 }
 
+impl Profile {
+    /// Undo an interrupted update whose files were all read, so that it can publish again.
+    fn undo_read(&mut self, op: Operation) -> io::Result<Operation> {
+        let (account, id) = (op.directory.account, op.id.clone());
+        self.undo(op)?;
+        let op = self.operation(account, &id)?;
+        if matches!(
+            (&op.change, op.outcome),
+            (Change::Replace(_), Outcome::Verified(_))
+        ) {
+            let settings = Self::saved_settings(&self.active, account)?;
+            let dir = op.destination(&self.root, &self.bindings, &settings)?;
+            if let Some(old) = self.seen.reading(&dir, &op.mapping.local)? {
+                self.running.replaced.insert(id, old);
+            }
+        }
+        Ok(op)
+    }
+}
+
 impl Operation {
     fn replaced(&self, dir: &File) -> io::Result<Option<File>> {
         match self.change {
@@ -360,7 +437,7 @@ impl Operation {
     }
 }
 
-fn open_file(dir: &File, name: &str) -> io::Result<File> {
+pub(super) fn open_file(dir: &File, name: &str) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     Ok(openat(dir, name, flags, Mode::empty())?.into())
 }

@@ -94,6 +94,39 @@ fn a_replaced_version_is_deleted_after_30_days() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_replaced_version_keeps_its_time_when_the_file_is_deleted_and_restored() -> io::Result<()> {
+    for apart in [false, true] {
+        for restored in [false, true] {
+            let (pair, request, copy, at) = updated(apart)?;
+            let mut pair = pair.reopen()?;
+            let id = pair.profile.operation(7, &request)?.mapping.id;
+            fs::remove_file(pair.local.join("a"))?;
+            assert_eq!(pair.survey()?, []);
+            let removed = pair.profile.latest(7)?.expect("a removal");
+            assert!(matches!(removed.outcome, Outcome::Removed(_)));
+            assert_eq!(removed.replaced_at, None);
+            if restored {
+                pair.profile.restore(&pair.catalog, "films", id)?;
+                assert_eq!(pair.survey()?, [Next::Download(id)]);
+                let request = pair.request(id)?;
+                pair.complete(&request, b"new")?;
+            }
+            let old = pair.profile.operation(7, &request)?;
+            assert_eq!(old.replaced_at, Some(at));
+            let mut pair = pair.reopen()?;
+            pass(&mut pair.profile, at + DAYS_30 - SECOND)?;
+            assert_eq!(fs::read(&copy)?, OLD);
+            pair.profile.cleaning.last = None;
+            pass(&mut pair.profile, at + DAYS_30)?;
+            assert!(!copy.try_exists()?);
+            assert_eq!(pair.local.join("a").try_exists()?, restored);
+            assert_eq!(pair.survey()?, []);
+        }
+    }
+    Ok(())
+}
+
 /// The file moves to a new ID on put.io, or another file gets its name. The replaced version keeps
 /// its own time.
 #[test]

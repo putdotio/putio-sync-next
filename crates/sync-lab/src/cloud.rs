@@ -51,6 +51,8 @@ pub enum Fault {
     Stall,
     /// Refuse with status 503.
     Unavailable,
+    /// Refuse with status 403 and a web page, as a server in between can do.
+    Blocked,
     /// Refuse with status 429 and a wait in seconds.
     Limited(u64),
     /// Reply as usual, and report that no more requests are allowed for some seconds.
@@ -126,6 +128,7 @@ struct State {
     media_limit: Option<u64>,
     stuck: Option<String>,
     damaged: Option<String>,
+    refused_files: HashMap<u64, StatusCode>,
     hiding: bool,
     overwrites: bool,
     page: usize,
@@ -192,6 +195,7 @@ impl Cloud {
             media_limit: None,
             stuck: None,
             damaged: None,
+            refused_files: HashMap::new(),
             hiding: false,
             overwrites: false,
             page: 1000,
@@ -283,9 +287,24 @@ impl Cloud {
         lock(&self.state).damaged = name.map(Into::into);
     }
 
+    /// Answer every download of this file with this status, although listings still show it.
+    pub fn refuse_file(&self, id: u64, status: Option<u16>) {
+        let status = status.and_then(|status| StatusCode::from_u16(status).ok());
+        let files = &mut lock(&self.state).refused_files;
+        match status {
+            Some(status) => files.insert(id, status),
+            None => files.remove(&id),
+        };
+    }
+
     /// The number of requests being answered now.
     pub fn open(&self) -> usize {
         lock(&self.state).open
+    }
+
+    /// Refuse the current token from now on, as when the user removes the app on put.io.
+    pub fn revoke(&self) {
+        lock(&self.state).token.push_str("-new");
     }
 
     /// Drop every connection and refuse new ones, as when the machine has no network.
@@ -310,6 +329,11 @@ impl Cloud {
     /// Take the requests received since the last call, without credentials.
     pub fn take_requests(&self) -> Vec<String> {
         std::mem::take(&mut lock(&self.state).requests)
+    }
+
+    /// Whether any request arrived since the last call to `take_requests`.
+    pub fn was_asked(&self) -> bool {
+        !lock(&self.state).requests.is_empty()
     }
 
     /// Take the highest number of requests answered at the same time.
@@ -560,6 +584,11 @@ async fn answer(
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailable",
         )),
+        Some(Fault::Blocked) => Some(Reply {
+            status: StatusCode::FORBIDDEN,
+            headers: Vec::new(),
+            body: Body::Text(Bytes::from_static(b"<html>Blocked</html>")),
+        }),
         Some(Fault::Limited(seconds)) => {
             let mut reply = refuse(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
             reply.headers.push(("Retry-After", seconds.to_string()));
@@ -599,7 +628,7 @@ async fn answer(
     let void = match fault {
         Some(Fault::CutUpload) => true,
         Some(Fault::ShortListing) => !std::mem::take(&mut lock(&state).shortened),
-        Some(Fault::Limited(_) | Fault::Unavailable) => spent,
+        Some(Fault::Limited(_) | Fault::Unavailable | Fault::Blocked) => spent,
         Some(Fault::Corrupt) => length == 0,
         _ => false,
     };
@@ -808,7 +837,11 @@ impl State {
             .and_then(|path| path.strip_suffix("/download"))
             && call.method == Method::GET
         {
-            return Some(self.redirect(call, id.parse().ok()?));
+            let id = id.parse().ok()?;
+            if let Some(&status) = self.refused_files.get(&id) {
+                return Some(refuse(status, "Refused"));
+            }
+            return Some(self.redirect(call, id));
         }
         if !self.authorized(call) {
             return Some(refuse(StatusCode::UNAUTHORIZED, "invalid_token"));

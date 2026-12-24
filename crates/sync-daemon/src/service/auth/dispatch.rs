@@ -1,28 +1,31 @@
+use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
 use crate::service::handle;
 use putio_sdk::FileId;
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sync_client::{Command, DeviceLink, Snapshot};
 use sync_core::folders::{Catalog, Entry};
 use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
 pub(in crate::service) struct Owner {
-    auth: Option<Auth>,
+    pub(super) auth: Option<Auth>,
     listing: Listing,
-    deferred: Option<putio_sdk::AccessToken>,
+}
+
+fn warn(snapshot: &mut Snapshot, message: String) {
+    let warning = snapshot.warning.get_or_insert_with(|| message.clone());
+    if !warning.contains(&message) {
+        warning.push('\n');
+        warning.push_str(&message);
+    }
 }
 
 pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
     if let Err(error) = ready {
-        let message = error.to_string();
-        let warning = snapshot.warning.get_or_insert_with(|| message.clone());
-        if !warning.contains(&message) {
-            warning.push('\n');
-            warning.push_str(&message);
-        }
+        warn(snapshot, error.to_string());
     }
 }
 
@@ -195,11 +198,10 @@ impl Owner {
         Self {
             auth: Some(auth),
             listing: Listing::Unverified,
-            deferred: None,
         }
     }
 
-    pub(in crate::service) async fn open(
+    pub(in crate::service) fn open(
         root: &Path,
         headless: bool,
         fixture: Option<Catalog>,
@@ -213,7 +215,6 @@ impl Owner {
             return Ok(Self {
                 auth: None,
                 listing: Listing::Verified(catalog),
-                deferred: None,
             });
         }
         if headless {
@@ -222,48 +223,65 @@ impl Owner {
             }
             let transport = Https::new(network)?;
             transport.attach(profile.deadlines())?;
-            return Self::headless(io::stdin().lock(), transport, profile.runtime()?.1).await;
+            return Self::headless(io::stdin().lock(), transport);
         }
         let auth = Auth::desktop(root, network)?;
         auth.transport.attach(profile.deadlines())?;
         Ok(Self::new(auth))
     }
 
-    pub(super) async fn headless(
-        input: impl io::Read,
-        transport: Https,
-        stopped: bool,
-    ) -> io::Result<Self> {
-        let mut owner = Self::new(Auth::new(transport, None));
-        owner.deferred = Some(read_token(input)?);
-        if !stopped && let Err(error) = owner.validate_pending().await {
-            owner.listing = Listing::Paused(error.to_string());
-        }
-        Ok(owner)
+    pub(super) fn headless(input: impl io::Read, transport: Https) -> io::Result<Self> {
+        Ok(Self::new(Auth::piped(transport, read_token(input)?)))
     }
 
-    async fn validate_pending(&mut self) -> io::Result<()> {
-        let Some(token) = &self.deferred else {
+    /// How long until the next automatic sign-in or the end of an unused link code. `None` while
+    /// only the user can continue.
+    pub(in crate::service) fn next_sign_in(
+        &self,
+        profile: &Profile,
+        now: Instant,
+    ) -> Option<Duration> {
+        let auth = self.auth.as_ref()?;
+        let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);
+        auth.state
+            .wait(now)
+            .filter(|_| !stopped || auth.state.runs_while_stopped())
+    }
+
+    /// End an unused link code, and start the automatic sign-in if its time has come.
+    pub(in crate::service) fn begin_sign_in(&mut self, profile: &Profile, now: Instant) -> bool {
+        if let Some(auth) = &mut self.auth {
+            auth.state.expire(now);
+        }
+        self.next_sign_in(profile, now) == Some(Duration::ZERO)
+            && self.auth.as_mut().is_some_and(|auth| auth.state.begin(now))
+    }
+
+    /// Try the saved sign-in, unless only the user can continue.
+    pub(in crate::service) async fn sign_in(&mut self) -> io::Result<()> {
+        let Some(auth) = &mut self.auth else {
             return Ok(());
         };
-        let token =
-            putio_sdk::AccessToken::new(token.expose().to_owned()).map_err(super::remote)?;
-        let auth = self.auth.as_mut().ok_or_else(signed_out)?;
-        auth.ready()?;
-        let result = auth.authenticate(token, None).await;
-        if let Err(error) = &result
-            && super::temporary(error)
-        {
-            return Err(io::Error::other(format!(
-                "Token not checked yet. {error} Run folders to try again."
-            )));
+        if matches!(auth.state, State::Removing) {
+            return auth.finish_logout();
         }
-        self.deferred = None;
-        result.map_err(|error| {
-            io::Error::other(format!(
-                "Token validation failed: {error} Restart the daemon to supply a credential."
-            ))
-        })
+        if !auth.state.hopeful() {
+            return Ok(());
+        }
+        let result = auth.sign_in(Instant::now()).await;
+        result.map_err(|error| auth.why().map_or(error, io::Error::other))
+    }
+
+    /// Say why nobody is signed in.
+    fn explain(&self, snapshot: &mut Snapshot) {
+        let Some(auth) = &self.auth else {
+            return;
+        };
+        if snapshot.stopped && auth.state.hopeful() {
+            warn(snapshot, "Not signed in. Sync signs in after start.".into());
+        } else if let Some(reason) = auth.why() {
+            warn(snapshot, reason);
+        }
     }
 
     pub(in crate::service) fn account(&self) -> Option<u64> {
@@ -277,6 +295,7 @@ impl Owner {
         };
         let mut snapshot = crate::service::glance(profile, self.listing.catalog(), None, warning)?;
         snapshot.account = self.account();
+        self.explain(&mut snapshot);
         Ok(snapshot)
     }
 
@@ -288,7 +307,7 @@ impl Owner {
     }
 
     async fn verify_folders(&mut self, profile: &mut Profile) -> io::Result<()> {
-        self.validate_pending().await?;
+        self.sign_in().await?;
         let Some(account) = self.account() else {
             return Ok(());
         };
@@ -388,9 +407,10 @@ impl Owner {
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
-            if !stopped && let Some(auth) = &self.auth {
-                auth.ready()?;
-                self.verify_folders(profile).await?;
+            // A failure must not keep Sync stopped, or neither the automatic tries nor `restore`
+            // and `login` could repair it. The reply names the problem.
+            if !stopped {
+                let _ = self.verify_folders(profile).await;
             }
             profile.stop(stopped)?;
         } else if profile.runtime()?.1
@@ -404,8 +424,17 @@ impl Owner {
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
         }
-        if matches!(command, Command::Folders) {
-            self.validate_pending().await?;
+        if matches!(
+            command,
+            Command::Folders
+                | Command::Browse { .. }
+                | Command::Preview { .. }
+                | Command::Plan { .. }
+                | Command::Apply { .. }
+                | Command::Pause { .. }
+                | Command::Retry { .. }
+        ) {
+            self.sign_in().await?;
         }
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let mut link = None;
@@ -426,13 +455,13 @@ impl Owner {
                 self.finish_login(profile).await?;
                 Command::Snapshot
             }
+            Command::Restore if auth.account().is_some() => Command::Snapshot,
             Command::Restore => {
                 auth.restore(now).await?;
                 self.finish_login(profile).await?;
                 Command::Snapshot
             }
             Command::Logout => {
-                self.deferred = None;
                 self.listing = Listing::Unverified;
                 profile.discard_previews();
                 profile.discard_reads();
@@ -455,6 +484,7 @@ impl Owner {
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
             | Command::Retry { account, .. }
+            | Command::RestoreDeleted { account, .. }
                 if *account != active()? =>
             {
                 return Err(super::changed());
@@ -464,7 +494,7 @@ impl Owner {
             | Command::Stop
             | Command::Start
             | Command::Retry { .. } => command,
-            Command::Plan { account, name } => {
+            Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {
                 refresh = Some((
                     *account,
                     vec![profile.plan_root(*account, name)?],
@@ -512,7 +542,7 @@ impl Owner {
             let result = self.scan(account, &roots, scope).await;
             self.install(profile, result)?;
         }
-        let status = matches!(command, Command::Snapshot | Command::Stop);
+        let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);
         let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {
@@ -525,6 +555,7 @@ impl Owner {
         }
         snapshot.link = link;
         snapshot.account = self.account();
+        self.explain(&mut snapshot);
         Ok(snapshot)
     }
 }

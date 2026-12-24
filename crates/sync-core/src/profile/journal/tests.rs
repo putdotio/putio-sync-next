@@ -92,6 +92,9 @@ fn downgrade(db: &Connection, version: u32) {
     if version < 3 {
         db.execute_batch("DROP TABLE digests").unwrap();
     }
+    if version < 6 {
+        db.execute_batch("DROP TABLE restores").unwrap();
+    }
     db.execute_batch(&format!("PRAGMA user_version={version}"))
         .unwrap();
 }
@@ -133,11 +136,16 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
 
 #[test]
 fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
-    for earlier in [1, 2, 3] {
+    for earlier in [1, 2, 3, 4, 5, 6] {
         let dir = profile()?;
-        downgrade(&database(dir.path()), earlier);
+        let db = database(dir.path());
+        downgrade(&db, earlier);
+        drop(db);
         drop(Profile::open(dir.path())?);
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 7);
+        let count =
+            database(dir.path()).query_row("SELECT COUNT(*) FROM restores", [], |row| row.get(0));
+        assert_eq!(count, Ok(0), "{earlier}");
     }
     Ok(())
 }
@@ -178,7 +186,7 @@ fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<
     assert_eq!(open.operation(7, FIRST)?.id, FIRST);
     drop(open);
     let (version, _, record) = saved();
-    assert_eq!((version, record), (5, data));
+    assert_eq!((version, record), (7, data));
     let again = Profile::open_with(dir.path(), |step| {
         assert_ne!(step, Boundary::Migrating);
         Ok(())
@@ -239,7 +247,7 @@ fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
 
 #[test]
 fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
-    for version in [6, 99] {
+    for version in [8, 99] {
         let dir = profile()?;
         let db = database(dir.path());
         db.execute_batch(&format!("PRAGMA user_version={version}"))
@@ -260,7 +268,9 @@ impl super::Journal {
             self.downloads,
             super::verify_checkpoints(&*self.db.lock()?)?
         );
-        let pending = self.reservations("")?.into_iter();
+        let pending = self
+            .reservations(self.pending_requests().map(String::as_str))?
+            .into_iter();
         let pending: BTreeMap<_, _> = pending.map(|(op, size)| (op.id, size)).collect();
         let rows: Vec<(String, u64)> = {
             let db = self.db.lock()?;
