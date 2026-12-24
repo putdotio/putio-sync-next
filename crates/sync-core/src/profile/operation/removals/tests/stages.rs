@@ -1,6 +1,6 @@
 use super::super::{REPORTS, Survey};
 use super::*;
-use crate::profile::Refusal;
+use crate::profile::{Fetch, Refusal};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -647,6 +647,67 @@ fn new_bytes_after_a_damaged_file_give_no_new_attempts() -> io::Result<()> {
     let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
     let retry = fails(&mut pair, &request, &NEW[..3], Err(cut))?;
     assert_eq!(retry.attempts, 2);
+    Ok(())
+}
+
+/// Two files that each need 60 % of the free space.
+fn crowded() -> io::Result<Pair> {
+    let mut pair = Pair::new(&[])?;
+    let volume = rustix::fs::statvfs(&pair.local)?;
+    let size = volume.f_bavail * volume.f_frsize / 10 * 6;
+    let entries = [(2, "a"), (3, "b")].map(|(id, name)| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: false,
+        version: Some(Version { size, crc32: 1 }),
+    });
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    Ok(pair)
+}
+
+/// Start this request at its first possible moment. `None` without enough space.
+fn fits(pair: &mut Pair, request: &str) -> io::Result<Option<Fetch>> {
+    let now = pair.ready(request)?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let profile = &mut pair.profile;
+    match profile.start_fetch(7, request, now, read, |_| Ok(())) {
+        Ok(Started::Fetch(fetch)) => Ok(Some(fetch)),
+        Ok(Started::Settled(_)) => panic!("nothing to fetch"),
+        Err(error) if error.kind() == io::ErrorKind::StorageFull => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn a_refused_file_reserves_space_only_while_it_downloads() -> io::Result<()> {
+    let refused = || Err(Refusal::Missing.into());
+    let cut = || Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()));
+    let mut pair = crowded()?;
+    let bad = pair.request(2)?;
+    fails(&mut pair, &bad, NEW, cut())?;
+    let error = pair.request(3).expect_err("no space");
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+
+    let mut pair = crowded()?;
+    let bad = pair.request(2)?;
+    fails(&mut pair, &bad, NEW, cut())?;
+    fails(&mut pair, &bad, b"", refused())?;
+    let mut pair = pair.reopen()?;
+    let other = pair.request(3)?;
+    let running = fits(&mut pair, &other)?.expect("space for the other file");
+    assert!(fits(&mut pair, &bad)?.is_none());
+    drop(running);
+    fails(&mut pair, &other, b"", refused())?;
+    let running = fits(&mut pair, &bad)?.expect("space for the refused file");
+    assert!(fits(&mut pair, &other)?.is_none());
+    let mut resumed = 0;
+    let write = |_: &Operation, offset: u64, _: &mut Stage<'_>| {
+        resumed = offset;
+        cut()
+    };
+    let _ = running.run(|| false, write);
+    assert_eq!(resumed, NEW.len() as u64);
     Ok(())
 }
 

@@ -55,14 +55,21 @@ impl Profile {
         }
     }
 
-    /// Whether the missing bytes of this request fit next to those of every other request.
+    /// Whether the missing bytes of this request fit next to those of every other request. A file
+    /// that waits because put.io refused it needs no space until its next attempt checks again.
     pub(super) fn check_space(
         &self,
         op: &Operation,
         scratch: &File,
         prefix: u64,
     ) -> io::Result<()> {
-        let staged = |other: &Operation| self.staged_bytes(other).unwrap_or(0);
+        let waits = |other: &Operation| {
+            other.retry.is_some_and(|retry| retry.refused()) && !self.running.contains(&other.id)
+        };
+        let staged = |other: &Operation| match waits(other) {
+            true => other.reserved(),
+            false => self.staged_bytes(other).unwrap_or(0),
+        };
         self.journal.check_space(op, scratch, prefix, staged)
     }
 
