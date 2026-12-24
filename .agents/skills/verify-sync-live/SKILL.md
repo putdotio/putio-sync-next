@@ -34,7 +34,7 @@ Last green run, 23 December 2026, 85 seconds:
 - Run one check at a time.
 - The run changes only the folder that it created. Never widen that.
 - Never empty the Trash, change account settings or delete by name.
-- Never send a create, upload, overwrite or delete again after an unclear answer. Look for the unique name.
+- Never send a create, upload, overwrite, rename or delete again after an unclear answer. Look for the unique name.
 
 ## Proves
 

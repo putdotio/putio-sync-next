@@ -238,6 +238,17 @@ impl Remote {
         }
     }
 
+    /// Rename one item. `check` runs right before the only request.
+    pub fn rename(
+        &mut self,
+        id: FileId,
+        name: &str,
+        check: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> Result<(), Trouble> {
+        check(self).map_err(|error| Trouble::Refused(error.to_string()))?;
+        self.change(async |client| client.rename(id, name).await)
+    }
+
     pub fn delete(&mut self, id: u64) -> Result<(), Trouble> {
         self.change(async |client| client.delete_file(FileId::new(id)).await)
     }

@@ -32,6 +32,8 @@ const LOG: &str = "daemon.log";
 const SMALL: u64 = 64 * 1024;
 /// The new version of the small file has another size.
 const REPLACED: u64 = 96 * 1024;
+/// How long the daemon must stay quiet after it followed a rename.
+const QUIET: Duration = Duration::from_secs(2);
 const CLEANUP: Duration = Duration::from_secs(300);
 /// How long an interruption can wait for the answer that names the new folder.
 const CREATE: Duration = Duration::from_secs(120);
@@ -62,6 +64,9 @@ pub enum Step {
     Replace,
     /// put.io lists the new version, and the daemon has not looked yet.
     Replaced,
+    Rename,
+    /// put.io lists the new name, and the daemon has not looked yet.
+    Renamed,
     /// A file is in the folder, and its bytes are not compared yet.
     Arrived,
     Checked,
@@ -89,7 +94,7 @@ pub struct Live {
     pub stopped: u64,
     /// Download speed limit of the daemon.
     pub kib: u32,
-    /// Time for the daemon to download the new version of the small file.
+    /// Time for the daemon to download the new version of the small file, and to follow a rename.
     pub update: Duration,
     /// Time for everything except the cleanup.
     pub limit: Duration,
@@ -387,6 +392,36 @@ fn remove(home: &Path) -> io::Result<()> {
     fs::remove_dir_all(home).map_err(|error| during("remove the run directory", error))
 }
 
+/// Require that the root folder holds exactly the folder of the run, and that this folder holds
+/// exactly the file with this name and ID.
+fn holds(
+    remote: &mut Remote,
+    unique: &str,
+    folder: FileId,
+    id: FileId,
+    name: &str,
+) -> io::Result<()> {
+    let root = remote.named(FileId::ROOT, unique)?;
+    let ours = |file: &File| file.folder && file.id == folder && file.name == unique;
+    if root.len() != 1 || !root.iter().all(ours) {
+        return Err(fault("The root folder does not hold exactly this folder."));
+    }
+    let inside = remote.named(folder, name)?;
+    let same = |file: &File| {
+        !file.folder && file.id == id && file.name == name && file.parent == Some(folder)
+    };
+    if inside.len() != 1 || !inside.iter().all(same) {
+        return Err(fault("The folder does not hold exactly this file."));
+    }
+    Ok(())
+}
+
+/// Every listed file except the one with this ID.
+fn others(files: &[File], id: FileId) -> BTreeMap<u64, File> {
+    let files = files.iter().filter(|file| file.id != id);
+    files.map(|file| (file.id.get(), file.clone())).collect()
+}
+
 /// Delete exactly the recorded folder, once, and confirm that it is gone. An interruption does
 /// not end this.
 fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> {
@@ -550,6 +585,33 @@ impl Run<'_, '_> {
         }
         let text = "Only the replaced file was written again. No second copy exists.";
         (self.say)(Step::Checked, text);
+        self.unchanged(folder, &listed)?;
+
+        let before = self.identities()?;
+        let old = self.samples[0].name.clone();
+        let saved = self.part()?;
+        let listed = self.rename(0, "renamed.bin", &listed)?;
+        let start = Instant::now();
+        self.call(
+            &daemon,
+            Command::Retry {
+                account: self.record.account,
+                name: PAIR.into(),
+            },
+        )?;
+        self.followed(&daemon, 0, &old, saved)?;
+        self.compare(start)?;
+        let mut expected = before;
+        if let Some(identity) = expected.remove(&old) {
+            expected.insert(self.samples[0].name.clone(), identity);
+        }
+        if self.identities()? != expected {
+            return Err(fault("The daemon wrote a file again after the rename."));
+        }
+        let text =
+            "Sync renamed the same local file, received no bytes for it and wrote no other file.";
+        (self.say)(Step::Checked, text);
+        self.summary.push(text.into());
         self.unchanged(folder, &listed)
     }
 
@@ -717,19 +779,7 @@ impl Run<'_, '_> {
         content.read_at(0, &mut bytes);
         let unique = &self.record.name;
         let sent = self.remote.overwrite(folder, &name, bytes, |remote| {
-            let root = remote.named(FileId::ROOT, unique)?;
-            let ours = |file: &File| file.folder && file.id == folder && file.name == *unique;
-            if root.len() != 1 || !root.iter().all(ours) {
-                return Err(refuse("The root folder does not hold exactly this folder."));
-            }
-            let inside = remote.named(folder, &name)?;
-            let same = |file: &File| {
-                !file.folder && file.id == old && file.name == name && file.parent == Some(folder)
-            };
-            if inside.len() != 1 || !inside.iter().all(same) {
-                return Err(refuse("The folder does not hold exactly this file."));
-            }
-            Ok(())
+            holds(remote, unique, folder, old, &name).map_err(|error| refuse(&error.to_string()))
         });
         match sent {
             Ok(()) => (),
@@ -757,13 +807,7 @@ impl Run<'_, '_> {
             content,
         };
         let listed = self.listed(folder)?;
-        let others = |files: &[File]| {
-            let files = files.iter().filter(|file| file.name != name);
-            files
-                .map(|file| (file.id.get(), file.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        if others(before) != others(&listed) {
+        if others(before, old) != others(&listed, new.id) {
             return Err(fault("The overwrite changed another file on put.io."));
         }
         let (old, new) = (old.get(), new.id.get());
@@ -775,6 +819,56 @@ impl Run<'_, '_> {
             format!("put.io replaced ID {old} with ID {new} for the new version.")
         };
         (self.say)(Step::Replaced, &text);
+        self.summary.push(text);
+        Ok(listed)
+    }
+
+    /// Rename one file of this run on put.io, as a user does. Return the folder as put.io lists it
+    /// then.
+    fn rename(&mut self, sample: usize, end: &str, before: &[File]) -> io::Result<Vec<File>> {
+        let name = self.samples[sample].name.clone();
+        let new = format!("{}-{end}", self.record.name);
+        let refuse = |why: &str| fault(format!("{why} {name} was not renamed."));
+        let folder = self
+            .record
+            .owns(&name)
+            .filter(|_| self.record.owns(&new).is_some());
+        let folder = folder.ok_or_else(|| refuse("The name or the folder is not of this run."))?;
+        let old = before.iter().find(|file| file.name == name);
+        let old = old.ok_or_else(|| refuse("The file is not listed."))?;
+        (self.say)(Step::Rename, &format!("Renaming {name} to {new}."));
+        let unique = &self.record.name;
+        let sent = self.remote.rename(old.id, &new, |remote| {
+            if !remote.named(folder, &new)?.is_empty() {
+                return Err(refuse("The new name is taken."));
+            }
+            holds(remote, unique, folder, old.id, &name).map_err(|error| refuse(&error.to_string()))
+        });
+        match sent {
+            Ok(()) => (),
+            Err(Trouble::Refused(why)) => return Err(fault(why)),
+            Err(Trouble::Unclear(why)) => {
+                let text = format!("No clear answer: {why} Looking, without sending it again.");
+                (self.say)(Step::Problem, &text);
+            }
+        }
+        let found = self.remote.look(LOOKS, |remote| {
+            let mut found = remote.named(folder, &new)?;
+            Ok(found.pop().filter(|_| found.is_empty()))
+        });
+        let found = found
+            .and_then(|found| found.ok_or_else(|| fault("put.io does not list the new name.")))
+            .map_err(|error| fault(format!("{error} It is unclear if put.io renamed {name}.")))?;
+        if found.id != old.id {
+            return Err(fault("put.io lists another ID for the renamed file."));
+        }
+        self.samples[sample].name.clone_from(&new);
+        let listed = self.listed(folder)?;
+        if others(before, old.id) != others(&listed, old.id) {
+            return Err(fault("The rename changed another file on put.io."));
+        }
+        let text = format!("put.io kept ID {} for the renamed file.", old.id.get());
+        (self.say)(Step::Renamed, &text);
         self.summary.push(text);
         Ok(listed)
     }
@@ -991,6 +1085,44 @@ impl Run<'_, '_> {
             if Instant::now() >= end {
                 return Err(fault(format!(
                     "The daemon did not finish the new version within {} s.",
+                    self.live.update.as_secs()
+                )));
+            }
+            self.late()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait until the daemon renamed the local file and then has nothing to download for a while.
+    /// The file is large enough that the speed limit keeps a new download of it visible.
+    fn followed(
+        &self,
+        daemon: &Daemon,
+        sample: usize,
+        old: &str,
+        saved: Option<Part>,
+    ) -> io::Result<()> {
+        let end = Instant::now() + self.live.update;
+        let new = &self.samples[sample].name;
+        let mut quiet = None;
+        loop {
+            if self
+                .part()?
+                .is_some_and(|part| part.size > 0 && Some(part) != saved)
+            {
+                return Err(fault("The daemon downloads bytes after the rename."));
+            }
+            let local = self.local()?;
+            if local.contains_key(new) && !local.contains_key(old) && self.idle(daemon)? {
+                if quiet.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+                    return Ok(());
+                }
+            } else {
+                quiet = None;
+            }
+            if Instant::now() >= end {
+                return Err(fault(format!(
+                    "The daemon did not follow the rename within {} s.",
                     self.live.update.as_secs()
                 )));
             }
