@@ -12,6 +12,7 @@ use crate::folders::{
     Successor, create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Receipt};
+use crate::profile::reads::Digest;
 use rustix::fs::{AtFlags, statat};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -149,21 +150,39 @@ impl Profile {
             }
             batch.push(next);
         }
+        let recorded = self.record_places(key, batch, &[], observe)?;
+        waiting.retain(|id| !recorded.contains(id));
+        Ok((waiting, !recorded.is_empty()))
+    }
+
+    /// Record these IDs and places together, and return the files that have them. A file whose name
+    /// another record keeps is left out, because it would stop the whole folder pair.
+    pub(super) fn record_places(
+        &mut self,
+        key: &[u8],
+        mut batch: Vec<Successor>,
+        digests: &[Digest],
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<BTreeSet<u64>> {
+        for next in &mut batch {
+            // The same survey can have recorded that deletion after its scan.
+            next.over = next.over.filter(|&id| {
+                let known = self.journal.last_download(key, id);
+                known.is_some_and(|op| !op.is_removed())
+            });
+        }
         self.keep_free_names(key, &mut batch)?;
-        for next in &batch {
-            waiting.remove(&next.mapping.id);
+        let ids: BTreeSet<_> = batch.iter().map(|next| next.mapping.id).collect();
+        if !ids.is_empty() {
+            let ops = self.records(key, batch)?;
+            self.journal.follow(ops, digests, observe)?;
         }
-        let ops = self.records(key, batch)?;
-        let recorded = !ops.is_empty();
-        if recorded {
-            self.journal.follow(ops, &[], observe)?;
-        }
-        Ok((waiting, recorded))
+        Ok(ids)
     }
 
     /// The new records of these files. A name that a file takes from one that is gone is released
     /// first.
-    pub(super) fn records(&self, key: &[u8], batch: Vec<Successor>) -> io::Result<Vec<Operation>> {
+    fn records(&self, key: &[u8], batch: Vec<Successor>) -> io::Result<Vec<Operation>> {
         let mut ops = Vec::new();
         for over in batch.iter().filter_map(|next| next.over) {
             let mut op = self.journal.last_download(key, over).ok_or_else(stale)?;
@@ -533,6 +552,8 @@ impl Profile {
                     }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
+                // A new folder must not take the place of one that still moves there.
+                _ if trips.again => (),
                 previous if item.action == Action::Download && !deleted.contains(&id) => {
                     let Some(version) = catalog.version(id) else {
                         continue;

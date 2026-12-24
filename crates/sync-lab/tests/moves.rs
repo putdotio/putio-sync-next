@@ -263,3 +263,82 @@ fn files_that_traded_names_everywhere_update_without_another_check() -> io::Resu
     assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }
+
+/// One survey records at most 1,000 files with their folder and 1,000 others. A new file takes the
+/// name of a deleted one before the last record follows the folder.
+#[test]
+fn a_new_file_takes_the_name_of_a_deleted_one_in_a_large_folder() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let films = library.folder(0, "Films");
+    let show = library.folder(films, "Show");
+    let seasons: Vec<_> = (0..40)
+        .map(|at| library.folder(show, format!("{at:02}")))
+        .collect();
+    let mut ids = Vec::new();
+    for (at, season) in seasons.iter().enumerate() {
+        for file in 0..if at == 39 { 51 } else { 50 } {
+            ids.push(library.file(*season, format!("{file:02}.mkv"), 10));
+        }
+    }
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((4, HOUR));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let start = Instant::now();
+    daemon.pair("films", &local, films)?;
+    until(ids.len(), || Ok(files(&local)?.len()))?;
+    println!("{} files in {:?}", ids.len(), start.elapsed());
+    daemon.call(Command::Stop)?;
+
+    fs::remove_file(local.join("Show/39/50.mkv"))?;
+    let left = files(&local)?;
+    lab.cloud.library(|library| {
+        library.rename(show, "Series")?;
+        library.rename(ids[ids.len() - 1], "other.mkv")?;
+        library.file(seasons[39], "50.mkv", 20);
+        io::Result::Ok(())
+    })?;
+    let start = Instant::now();
+    let there = |name: &str| {
+        let path = local.join("Series/39").join(name);
+        until(1, || Ok(usize::from(path.exists())))
+    };
+    daemon.call(Command::Start)?;
+    let added = local.join("Series/39/50.mkv");
+    // Each check gives the download time to finish before the next survey.
+    thread::scope(|scope| {
+        let ask = || {
+            let deadline = Instant::now() + LIMIT;
+            while !added.exists() && Instant::now() < deadline {
+                look_again(&daemon)?;
+            }
+            io::Result::Ok(())
+        };
+        let asking: Vec<_> = (0..8).map(|_| scope.spawn(ask)).collect();
+        let there = until(1, || Ok(usize::from(added.exists())));
+        for asked in asking {
+            asked.join().expect("a client")?;
+        }
+        there
+    })?;
+    lab.cloud
+        .library(|library| library.file(seasons[39], "later.mkv", 20));
+    look_again(&daemon)?;
+    there("later.mkv")?;
+    daemon.kill()?;
+
+    let daemon = lab.headless(&lab.cloud.token())?;
+    lab.cloud
+        .library(|library| library.file(seasons[39], "restarted.mkv", 20));
+    look_again(&daemon)?;
+    there("restarted.mkv")?;
+    println!("moved in {:?}", start.elapsed());
+    let now = files(&local)?;
+    for (path, inode) in &left {
+        let rest = path.strip_prefix("Show").map_err(io::Error::other)?;
+        let path = Path::new("Series").join(rest);
+        assert_eq!(now.get(&path), Some(inode), "{}", path.display());
+    }
+    assert_eq!(now.len(), ids.len() + 2);
+    Ok(())
+}

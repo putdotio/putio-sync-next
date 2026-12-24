@@ -112,6 +112,13 @@ impl Moves {
     }
 
     pub fn keep(&mut self, next: &Move, reason: Reason) {
+        if reason == Reason::FolderRemoved {
+            // It never leaves, so a new file does not wait for its name.
+            let name = next.path.file_name().and_then(|name| name.to_str());
+            if let Some((folder, name)) = next.path.parent().zip(name) {
+                self.leaving.remove(&(folder.to_owned(), key(name)));
+            }
+        }
         let kept = Kept {
             path: next.path.clone(),
             listed: next.folder.join(&next.mapping.remote),

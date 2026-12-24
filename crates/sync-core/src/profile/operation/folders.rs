@@ -8,9 +8,9 @@ use super::super::journal::scope;
 use super::{Boundary, Profile, Source, stale};
 use crate::filenames::{Directory, local_name};
 use crate::folders::{
-    Catalog, Filters, Mode, Observed, Poll, Subfolder, Successor, descendant, directory_key,
+    Catalog, Filters, Mode, Poll, Subfolder, Successor, descendant, directory_key,
 };
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
@@ -20,6 +20,19 @@ use std::path::{Path, PathBuf};
 
 /// How many files one survey records at most after their folder moved.
 pub(super) const RECORDS: usize = if cfg!(test) { 40 } else { 1_000 };
+#[cfg(test)]
+thread_local! {
+    /// A lower limit for one test.
+    pub(super) static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(RECORDS) };
+}
+
+fn limit() -> usize {
+    #[cfg(test)]
+    return LIMIT.get();
+    #[cfg(not(test))]
+    RECORDS
+}
+
 /// How many folders one survey moves at most, so that commands get their turn.
 const FOLDERS: usize = 16;
 
@@ -48,14 +61,8 @@ struct Moved {
     to: PathBuf,
     /// The identities of the folder in the records of its files.
     known: BTreeSet<Vec<u8>>,
-}
-
-/// The folders of the records.
-struct Recorded {
-    /// At the place that put.io lists.
-    home: BTreeSet<PathBuf>,
-    /// With a file that is still somewhere in the folder pair.
-    kept: BTreeSet<PathBuf>,
+    /// The names and inodes of the files that Sync put there.
+    files: Vec<(String, u64)>,
 }
 
 /// Whether one of these paths is this folder or something in it.
@@ -166,8 +173,7 @@ impl Profile {
         let (root, identity) = (&scan.baseline.directory, scan.identity.as_slice());
         let key = scope(root, identity)?;
         let mut trips = Trips::default();
-        let (mut moved, Recorded { mut home, kept }) =
-            self.moved_folders(&key, root.parent, &source.catalog, &scan.observed)?;
+        let (mut moved, mut home) = self.moved_folders(&key, root.parent, &source.catalog)?;
         if moved.is_empty() || !self.journal.can_resume(&key) {
             return Ok(trips);
         }
@@ -204,7 +210,7 @@ impl Profile {
             let before = done.len();
             let mut blocked = Vec::new();
             for next in left {
-                if batch.len() >= RECORDS || steps >= FOLDERS {
+                if batch.len() >= limit() || steps >= FOLDERS {
                     full = true;
                     break;
                 }
@@ -220,9 +226,7 @@ impl Profile {
                         true => Step::Blocked,
                         false => {
                             let waits = busy.iter().any(|path| path.starts_with(&trip.from));
-                            let deleted = !any_inside(&kept, &trip.from);
-                            let state = (waits, deleted);
-                            self.take(&place, (next, state), &trip, &mut touched, observe)?
+                            self.take(&place, (next, waits), &trip, &mut touched, observe)?
                         }
                     };
                     match step {
@@ -239,7 +243,7 @@ impl Profile {
                     None => blocked.push(next),
                     Some(None) => (),
                     Some(Some(trip)) => {
-                        let inside = self.inside(&key, &trip, &moved)?;
+                        let inside = self.inside(&dir, &key, &trip, &moved)?;
                         steps += usize::from(!inside.is_empty());
                         batch.extend(inside);
                         done.push(trip);
@@ -259,38 +263,31 @@ impl Profile {
             folder.sync_all()?;
         }
         observe(Boundary::Moved)?;
-        batch.truncate(RECORDS);
-        let recorded = !batch.is_empty();
-        if recorded {
-            let ops = self.records(&key, batch)?;
-            self.journal.follow(ops, &[], observe)?;
-        }
-        trips.again = recorded || full;
+        batch.truncate(limit());
+        trips.again = !self.record_places(&key, batch, &[], observe)?.is_empty();
         Ok(trips)
     }
 
-    /// The recorded folders that put.io lists elsewhere, parents first, and all others.
+    /// The recorded folders that put.io lists elsewhere, parents first, and those at their place.
     fn moved_folders(
         &self,
         key: &[u8],
         root: u64,
         catalog: &Catalog,
-        observed: &Observed,
-    ) -> io::Result<(Vec<Moved>, Recorded)> {
-        let mut found = BTreeMap::<(&Path, u64), BTreeSet<&[u8]>>::new();
-        let mut kept = BTreeSet::<PathBuf>::new();
+    ) -> io::Result<(Vec<Moved>, BTreeSet<PathBuf>)> {
+        let mut found = BTreeMap::<(&Path, u64), (BTreeSet<&[u8]>, Vec<(&str, u64)>)>::new();
+
         for op in self.journal.finished_in(key) {
             if let Some((_, path)) = op.place() {
-                let here = |file| observed.holds(op.mapping.id, &file);
-                if !op.is_removed() && !kept.contains(path) && op.receipt().is_some_and(here) {
-                    kept.insert(path.to_owned());
-                }
-                let known = found.entry((path, op.directory.parent)).or_default();
+                let (known, files) = found.entry((path, op.directory.parent)).or_default();
                 known.insert(&op.identity);
+                if let Some(file) = op.receipt().filter(|_| !op.is_removed()) {
+                    files.push((&op.mapping.local, file.identity));
+                }
             }
         }
         let (mut moved, mut home) = (Vec::new(), BTreeSet::new());
-        for ((from, id), known) in found {
+        for ((from, id), (known, files)) in found {
             match catalog.folder(root, id) {
                 Some(to) if to == from => {
                     home.insert(from.to_owned());
@@ -300,19 +297,22 @@ impl Profile {
                     from: from.to_owned(),
                     to: to.to_owned(),
                     known: known.into_iter().map(<[u8]>::to_vec).collect(),
+                    files: files
+                        .into_iter()
+                        .map(|(name, at)| (name.into(), at))
+                        .collect(),
                 }),
                 _ => (),
             }
         }
-        Ok((moved, Recorded { home, kept }))
+        Ok((moved, home))
     }
 
-    /// Rename one folder without replacing anything, unless it is already at its new place. For a
-    /// folder that the user deleted here, only the records change their place.
+    /// Rename one folder without replacing anything, unless it is already at its new place.
     fn take(
         &self,
         &(dir, source, pair): &(&File, &Source, &str),
-        (next, (waits, deleted)): (&Moved, (bool, bool)),
+        (next, waits): (&Moved, bool),
         trip: &Trip,
         touched: &mut BTreeMap<u64, File>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
@@ -335,12 +335,16 @@ impl Profile {
             return Ok(Step::Blocked);
         };
         let Some(old) = old else {
-            let ours = match &new {
-                None => deleted,
-                Some(_) => match open(dir, &join(&trip.to, inner)) {
-                    Ok(Some(folder)) => is_known(&folder)?,
-                    _ => false,
-                },
+            // A drive can give a new folder the number of a deleted one, so one file must be there.
+            let holds = |folder: &File, (name, inode): &(String, u64)| {
+                let found = statat(folder, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+                found.is_ok_and(|found| found.st_ino == *inode)
+            };
+            let ours = match open(dir, &join(&trip.to, inner)) {
+                Ok(Some(folder)) => {
+                    is_known(&folder)? && next.files.iter().any(|file| holds(&folder, file))
+                }
+                _ => false,
             };
             if !ours {
                 return Ok(Step::Blocked);
@@ -348,12 +352,10 @@ impl Profile {
             if waits {
                 return Ok(Step::Waits);
             }
-            if new.is_some() {
-                // The rename can be from before a crash, and not on the disk yet.
-                for path in [&trip.from, &trip.to] {
-                    if let Some(folder) = open(dir, path.parent().unwrap_or(Path::new("")))? {
-                        touched.insert(folder.metadata()?.ino(), folder);
-                    }
+            // The rename can be from before a crash, and not on the disk yet.
+            for path in [&trip.from, &trip.to] {
+                if let Some(folder) = open(dir, path.parent().unwrap_or(Path::new("")))? {
+                    touched.insert(folder.metadata()?.ino(), folder);
                 }
             }
             return Ok(Step::Done);
@@ -396,8 +398,16 @@ impl Profile {
 
     /// The new places of all files that were ever downloaded into this folder. A file that
     /// downloads elsewhere now gets its new record there. Files in a folder that put.io no longer
-    /// lists come first, because only the others show later that the folder moved.
-    fn inside(&self, key: &[u8], trip: &Trip, moved: &[Moved]) -> io::Result<Vec<Successor>> {
+    /// lists come first, because only the others show later that the folder moved. A missing
+    /// subfolder was deleted here, and its records stay.
+    fn inside(
+        &self,
+        dir: &File,
+        key: &[u8],
+        trip: &Trip,
+        moved: &[Moved],
+    ) -> io::Result<Vec<Successor>> {
+        let mut here = BTreeMap::new();
         let listed: BTreeSet<_> = moved
             .iter()
             .map(|next| (next.from.as_path(), next.id))
@@ -415,6 +425,12 @@ impl Profile {
                 continue;
             };
             let rest = path.strip_prefix(&trip.from).map_err(io::Error::other)?;
+            if !*here
+                .entry(path)
+                .or_insert_with(|| matches!(open(dir, &join(&trip.to, rest)), Ok(Some(_))))
+            {
+                continue;
+            }
             let (mut subfolder, own) = split(&op.identity)?;
             subfolder.path = join(&trip.to, rest);
             let next = Successor {

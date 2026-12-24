@@ -174,8 +174,7 @@ impl Profile {
         }
         observe(Boundary::Moved)?;
         let ids = moved.iter().map(|next| next.from).collect();
-        let ops = self.records(key, moved)?;
-        self.journal.follow(ops, &digests, observe)?;
+        self.record_places(key, moved, &digests, observe)?;
         Ok(ids)
     }
 }

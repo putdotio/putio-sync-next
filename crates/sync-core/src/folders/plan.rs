@@ -809,6 +809,10 @@ impl Settings {
                 {
                     let restoring = restoring.contains(&id);
                     let last = record.map(|(_, file, _)| file);
+                    // The user moved this file, so a survey offers nothing in another folder.
+                    let moved = installed.get(&id).is_some_and(|known| {
+                        !catalog.lists(known.parent, id) && observed.holds(id, &known.file)
+                    });
                     let installed = installed.get(&id).map(|known| known.file);
                     let last = last.or(installed.filter(|_| !restoring));
                     let gone = record.is_none_or(|(.., mapping)| {
@@ -839,7 +843,7 @@ impl Settings {
                     if restoring && change.action == Action::Matched {
                         returned.push(id);
                     }
-                    let elsewhere = record.is_none() && moves.staying.contains(&id);
+                    let elsewhere = record.is_none() && (moved || moves.staying.contains(&id));
                     if elsewhere && change.action == Action::Download && !restoring {
                         change.action = Action::Conflict;
                     }
