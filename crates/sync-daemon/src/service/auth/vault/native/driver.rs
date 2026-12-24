@@ -128,7 +128,6 @@ fn test(root: &Path, name: &str, control: Option<&str>) -> Check<String> {
         "GITHUB_ACTIONS",
         "GITHUB_REPOSITORY",
         "RUNNER_OS",
-        "RUNNER_ENVIRONMENT",
         "SYNC_NATIVE_VAULT",
     ] {
         cmd.env(key, env::var_os(key).ok_or("missing runner guard")?);
