@@ -764,7 +764,7 @@ fn many_new_ids_are_recorded_in_steps() -> io::Result<()> {
         let ready = |count| if deleted { count } else { 0 };
         let expected = [
             (RECORDS, ready(RECORDS), true),
-            (8, ready(names.len()), false),
+            (8, ready(names.len()), true),
             (0, ready(names.len()), false),
         ];
         assert_eq!(found, expected);

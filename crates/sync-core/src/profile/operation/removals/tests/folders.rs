@@ -4,6 +4,7 @@ use super::moved::kept;
 use super::renewed::{complete, entry};
 use super::*;
 use crate::folders::Reason;
+use crate::planner::Action;
 use crate::profile::Survey;
 use std::collections::BTreeMap;
 use std::fs;
@@ -294,7 +295,7 @@ fn a_taken_place_is_never_replaced() -> io::Result<()> {
     assert_eq!(pair.sees(&listed)?, [0; 0]);
     assert_eq!(fs::read(pair.local.join("Series"))?, b"mine");
     assert_eq!(fs::read(pair.local.join("Show/S1/a"))?, b"one");
-    let stays = [("Show/S1/a".into(), Reason::NameTaken)];
+    let stays = [("Show/S1/a".into(), Reason::FolderTaken)];
     assert_eq!(kept(&mut pair)?, stays);
 
     let mut pair = Pair::holds(&[SHOW, ONE, A])?;
@@ -484,7 +485,7 @@ fn a_folder_waits_for_a_claimed_request() -> io::Result<()> {
         let claimed = pair.profile.operation(7, &request)?.claimed();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
         assert!(claimed, "{step:?}");
-        assert_eq!(survey?.next.len(), 0);
+        assert!(survey?.undoing, "nothing moves before the undo");
         assert!(!pair.local.join("Series").exists());
 
         pair.sees(&listed)?;
@@ -876,6 +877,285 @@ fn random_history(seed: u64) -> io::Result<()> {
             places = before;
         }
     }
+    pair.reopen()?;
+    Ok(())
+}
+
+impl Pair {
+    fn actions_after_reads(&mut self) -> io::Result<Vec<(String, Action)>> {
+        self.actions()?;
+        self.profile.reads.wait_idle();
+        self.actions()
+    }
+
+    /// The files that `plan` promises.
+    fn offered(&mut self) -> io::Result<Vec<u64>> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        let items = plan.items.iter();
+        let items = items.filter(|item| item.action == Action::Download);
+        let ids = items.filter_map(|item| item.remote);
+        Ok(ids
+            .filter(|&id| self.catalog.version(id).is_some())
+            .collect())
+    }
+}
+
+const SERIES: Item = (10, 0, "Series", None);
+const NEWER: Item = (2, 11, "a", Some(b"newer"));
+
+#[test]
+fn a_file_moved_on_putio_gets_its_later_version() -> io::Result<()> {
+    let other = (13, 0, "Other", None);
+    for at_once in [false, true] {
+        for edited in [false, true] {
+            let mut pair = Pair::holds(&[SHOW, ONE, TWO, other, A, B])?;
+            if edited {
+                fs::write(pair.local.join("Show/S1/a"), b"two")?;
+            }
+            if !at_once {
+                let moved = (2, 13, "a", Some(&b"one"[..]));
+                assert_eq!(pair.sees(&[SHOW, ONE, TWO, other, moved, B])?, [0; 0]);
+            }
+            let moved = (2, 13, "a", Some(&b"newer"[..]));
+            let listed = [SHOW, ONE, TWO, other, moved, B];
+            let expected = if edited { vec![] } else { vec![2] };
+            assert_eq!(pair.sees(&listed)?, expected, "{at_once}");
+            let review: &[_] = match edited {
+                true => &[("Other/a".into(), Action::Conflict)],
+                false => &[],
+            };
+            let actions = pair.actions_after_reads()?.into_iter();
+            let actions: Vec<_> = actions.filter(|item| item.0 == "Other/a").collect();
+            assert_eq!(actions, review, "{at_once}");
+            let (path, bytes) = match edited {
+                true => ("Show/S1/a", b"two".to_vec()),
+                false => ("Other/a", b"newer".to_vec()),
+            };
+            assert_eq!(fs::read(pair.local.join(path))?, bytes);
+            assert_ne!(pair.local.join("Other/a").exists(), edited);
+            pair.reopen()?;
+        }
+    }
+    Ok(())
+}
+
+/// Killed between a rename and its record, and put.io renames the folder once more.
+#[test]
+fn a_folder_with_a_name_from_before_a_crash_gives_a_reason() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+    pair.catalog = catalog(&[SERIES, ONE, A])?;
+    assert!(pair.once(Some((Boundary::Moved, 0))).is_err());
+    pair = pair.reopen()?;
+    let listed = [(10, 0, "Last", None), ONE, NEWER];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    let elsewhere = [("Series/S1/a".into(), Reason::Elsewhere)];
+    assert_eq!(kept(&mut pair)?, elsewhere);
+    assert_eq!(pair.offered()?, [0; 0]);
+    assert_eq!(fs::read(pair.local.join("Series/S1/a"))?, b"one");
+    Ok(())
+}
+
+/// The user made this folder, although it has the new name and holds an equal folder.
+#[test]
+fn a_folder_of_the_user_at_the_new_place_is_not_taken_for_the_moved_one() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+    pair.rename("Show", "mine")?;
+    fs::create_dir_all(pair.local.join("Series/S1"))?;
+    fs::write(pair.local.join("Series/S1/own"), b"own")?;
+    assert_eq!(pair.sees(&[SERIES, ONE, A])?, [0; 0]);
+    assert_eq!(pair.place(2)?, PathBuf::from("Show/S1/a"));
+    let files = [
+        ("Series/", ""),
+        ("Series/S1/", ""),
+        ("Series/S1/own", "own"),
+        ("mine/", ""),
+        ("mine/S1/", ""),
+        ("mine/S1/a", "one"),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn a_folder_never_moves_to_an_excluded_or_unusable_name() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+    let films = format!("{}exclude = ['Series']\n", pair.films());
+    pair.configure(&films)?;
+    let files = [("Show/", ""), ("Show/S1/", ""), ("Show/S1/a", "one")];
+    assert_eq!(pair.sees(&[SERIES, ONE, A])?, [0; 0]);
+    assert_eq!(pair.all()?, all(&files));
+
+    for name in ["n".repeat(300), "What?".into()] {
+        let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+        let listed = [(10, 0, name.as_str(), None), ONE, A];
+        assert_eq!(pair.sees(&listed)?, [0; 0]);
+        let stays = [("Show/S1/a".into(), Reason::Unusable)];
+        assert_eq!(kept(&mut pair)?, stays, "{name}");
+        assert_eq!(pair.all()?, all(&files), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_folder_never_moves_into_a_folder_that_the_user_deleted() -> io::Result<()> {
+    let into = (13, 0, "Into", None);
+    let own = (6, 13, "own", Some(&b"own"[..]));
+    let mut pair = Pair::holds(&[SHOW, ONE, into, A, own])?;
+    fs::remove_dir_all(pair.local.join("Into"))?;
+    let listed = [SHOW, into, (11, 13, "S1", None), A, own];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    let files = [("Show/", ""), ("Show/S1/", ""), ("Show/S1/a", "one")];
+    assert_eq!(pair.all()?, all(&files));
+    assert_eq!(
+        kept(&mut pair)?,
+        [("Show/S1/a".into(), Reason::FolderRemoved)]
+    );
+    Ok(())
+}
+
+#[test]
+fn only_records_below_the_folder_follow_it() -> io::Result<()> {
+    let near = (13, 0, "Show 2", None);
+    let mut pair = Pair::holds(&[SHOW, ONE, near, A, (6, 13, "x", Some(b"x"))])?;
+    let listed = [SERIES, ONE, near, A, (6, 13, "x", Some(&b"x"[..]))];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    assert_eq!(pair.place(6)?, PathBuf::from("Show 2/x"));
+    assert_eq!(pair.place(2)?, PathBuf::from("Series/S1/a"));
+    Ok(())
+}
+
+#[test]
+fn nothing_moves_after_stop() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, TWO, A, B])?;
+    let before = pair.all()?;
+    pair.profile.journal.stop(true)?;
+    for listed in [
+        [SERIES, ONE, TWO, A, B],
+        [SHOW, ONE, TWO, (2, 12, "a", Some(b"one")), B],
+    ] {
+        pair.catalog = catalog(&listed)?;
+        assert!(pair.once(None).is_err());
+        assert_eq!(pair.all()?, before);
+    }
+    Ok(())
+}
+
+/// Stop arrives while a survey moves several folders or files.
+#[test]
+fn stop_ends_the_moves_after_the_current_one() -> io::Result<()> {
+    let more = (13, 0, "More", None);
+    let into = (14, 0, "Into", None);
+    let old = [ONE_TOP, TWO_TOP, more, into, A, B];
+    let folders = [(11, 0, "N1", None), (12, 0, "N2", None), more, into, A, B];
+    let files = [
+        ONE_TOP,
+        TWO_TOP,
+        more,
+        into,
+        (2, 14, "a", Some(&b"one"[..])),
+        (3, 14, "b", Some(&b"other"[..])),
+    ];
+    for listed in [folders, files] {
+        let mut pair = Pair::holds(&old)?;
+        pair.catalog = catalog(&listed)?;
+        let source = pair.source()?;
+        let read = || Ok(source.clone());
+        let db = rusqlite::Connection::open(pair.private("runtime.sqlite"));
+        let db = db.map_err(io::Error::other)?;
+        let mut moves = 0;
+        let stopped = pair.profile.survey(7, "films", &source, read, |at| {
+            if at == Boundary::Moving {
+                moves += 1;
+                db.execute("UPDATE runtime SET stopped=1", [])
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        });
+        assert!(stopped.is_err());
+        assert_eq!(moves, 1);
+        db.execute("UPDATE runtime SET stopped=0", [])
+            .map_err(io::Error::other)?;
+        assert_eq!(pair.sees(&listed)?, [0; 0]);
+        let place = pair.place(3)?;
+        assert_eq!(fs::read(pair.local.join(&place))?, b"other");
+        assert!(["N2/b", "Into/b"].contains(&place.to_str().expect("a path")));
+    }
+    Ok(())
+}
+
+const ONE_TOP: Item = (11, 0, "S1", None);
+const TWO_TOP: Item = (12, 0, "S2", None);
+
+/// One folder goes into another that also has a new place. The first one is not carried away.
+#[test]
+fn a_folder_does_not_move_with_one_that_just_arrived_in_it() -> io::Result<()> {
+    let old = [(10, 0, "A", None), (20, 0, "M", None)];
+    let files = [
+        (2, 10, "a", Some(&b"one"[..])),
+        (3, 20, "b", Some(&b"other"[..])),
+    ];
+    let mut pair = Pair::holds(&[old[0], old[1], files[0], files[1]])?;
+    let listed = [
+        (30, 0, "M", None),
+        (10, 30, "Z", None),
+        (20, 0, "W", None),
+        files[0],
+        files[1],
+    ];
+    pair.catalog = catalog(&listed)?;
+    pair.once(None)?;
+    let place = pair.place(2)?;
+    assert_eq!(fs::read(pair.local.join(place))?, b"one");
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    assert_eq!(pair.place(2)?, PathBuf::from("M/Z/a"));
+    assert_eq!(pair.place(3)?, PathBuf::from("W/b"));
+    assert_eq!(fs::read(pair.local.join("M/Z/a"))?, b"one");
+    assert_eq!(fs::read(pair.local.join("W/b"))?, b"other");
+    pair.reopen()?;
+    Ok(())
+}
+
+/// A folder gets the name that another one just left. After a crash, both still find their records.
+#[test]
+fn a_folder_waits_for_the_records_of_the_one_before_it() -> io::Result<()> {
+    let files = [
+        (2, 10, "a", Some(&b"one"[..])),
+        (3, 20, "b", Some(&b"other"[..])),
+    ];
+    let mut pair = Pair::holds(&[(10, 0, "A", None), (20, 0, "B", None), files[0], files[1]])?;
+    fs::write(pair.local.join("B/b"), b"edited here")?;
+    let listed = [(10, 0, "B", None), (20, 0, "C", None), files[0], files[1]];
+    pair.catalog = catalog(&listed)?;
+    assert!(pair.once(Some((Boundary::Moved, 0))).is_err());
+    pair = pair.reopen()?;
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    let moved = [
+        ("B/", ""),
+        ("B/a", "one"),
+        ("C/", ""),
+        ("C/b", "edited here"),
+    ];
+    assert_eq!(pair.all()?, all(&moved));
+    assert_eq!(pair.place(2)?, PathBuf::from("B/a"));
+    assert_eq!(pair.place(3)?, PathBuf::from("C/b"));
+    pair.reopen()?;
+    Ok(())
+}
+
+/// put.io replaced the folder with a new one whose name differs only in letter case.
+#[test]
+fn a_folder_replaced_by_one_with_other_letter_case_gives_a_reason() -> io::Result<()> {
+    let mut pair = Pair::holds(&[(10, 0, "Show", None), (2, 10, "a", Some(b"one"))])?;
+    let listed = [(20, 0, "show", None), (2, 20, "a", Some(&b"one"[..]))];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    assert_eq!(pair.all()?, all(&[("Show/", ""), ("Show/a", "one")]));
+    let stays = [("Show/a".into(), Reason::FolderTaken)];
+    assert_eq!(kept(&mut pair)?, stays);
+    pair.rename("Show", "show")?;
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    assert_eq!(kept(&mut pair)?, []);
+    assert_eq!(pair.place(2)?, PathBuf::from("show/a"));
     pair.reopen()?;
     Ok(())
 }

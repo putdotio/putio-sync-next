@@ -7,12 +7,15 @@
 use super::super::journal::scope;
 use super::{Boundary, Profile, Source, stale};
 use crate::filenames::{Directory, local_name};
-use crate::folders::{Catalog, Filters, Mode, Subfolder, Successor, descendant, directory_key};
+use crate::folders::{
+    Catalog, Filters, Mode, Poll, Subfolder, Successor, descendant, directory_key,
+};
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::ops::Bound;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// How many files one survey records at most after their folder moved.
@@ -47,6 +50,12 @@ struct Moved {
     known: BTreeSet<Vec<u8>>,
 }
 
+/// Whether one of these paths is this folder or something in it.
+fn any_inside(paths: &BTreeSet<PathBuf>, folder: &Path) -> bool {
+    let mut after = paths.range::<Path, _>((Bound::Included(folder), Bound::Unbounded));
+    after.next().is_some_and(|path| path.starts_with(folder))
+}
+
 #[derive(Default)]
 pub(super) struct Trips {
     /// Whether a folder moved or records changed, so that a scan is out of date.
@@ -60,10 +69,6 @@ impl Trips {
     /// Whether the files of this folder stay for now, because the folder can still move as a whole.
     pub fn keeps(&self, path: &Path) -> bool {
         self.again || self.hold(path)
-    }
-
-    pub fn waits(&self) -> bool {
-        !self.waiting.is_empty()
     }
 
     /// Whether this path belongs to a folder that waits for a download before it moves.
@@ -145,12 +150,12 @@ impl Profile {
     /// that was ever downloaded into them.
     pub(super) fn move_folders(
         &mut self,
-        root: &Directory,
-        identity: &[u8],
+        scan: &Poll,
         source: &Source,
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Trips> {
+        let (root, identity) = (&scan.baseline.directory, scan.identity.as_slice());
         let key = scope(root, identity)?;
         let mut trips = Trips::default();
         let (mut moved, mut home) = self.moved_folders(&key, root.parent, &source.catalog)?;
@@ -178,54 +183,45 @@ impl Profile {
             }
             busy.push(op.local_path());
         }
-        let is_home = |folder: &Path| {
-            let mut after = home.range::<Path, _>((Bound::Included(folder), Bound::Unbounded));
-            after.next().is_some_and(|path| path.starts_with(folder))
-        };
         let (mut done, mut batch, mut full) = (Vec::<Trip>::new(), Vec::new(), false);
         let mut steps = 0;
-        let mut parted = BTreeMap::new();
+        let (mut parted, mut touched) = (BTreeMap::new(), BTreeMap::new());
+        let place = (&dir, source, root.pair.as_str());
+        // Another folder still has records there, also when it left before a crash.
+        let left_behind: BTreeSet<_> = moved.iter().map(|next| next.from.clone()).collect();
         let mut left: Vec<_> = moved.iter().collect();
         loop {
             let before = done.len();
-            let (mut blocked, mut refused) = (Vec::new(), BTreeSet::new());
+            let mut blocked = Vec::new();
             for next in left {
                 if batch.len() >= RECORDS || steps >= FOLDERS {
                     full = true;
                     break;
                 }
-                let past = done.iter().chain(&trips.waiting);
-                if past
-                    .clone()
-                    .any(|trip| trip.touches(&next.from) || trip.touches(&next.to))
-                {
-                    continue;
-                }
                 let mut arrived = None;
                 for trip in self::trips(next, &listed, &moved, &mut parted) {
-                    if refused.contains(&trip) {
-                        continue;
+                    let mut past = done.iter().chain(&trips.waiting);
+                    if past.any(|other| other.touches(&trip.from) || other.touches(&trip.to)) {
+                        arrived = Some(None);
+                        break;
                     }
                     self.running()?;
-                    let step = match is_home(&trip.from) {
-                        true => Step::Blocked,
-                        false => {
-                            let waits = busy.iter().any(|path| path.starts_with(&trip.from));
-                            self.take(&dir, source, &root.pair, (next, waits), &trip, observe)?
-                        }
-                    };
+                    let step =
+                        match any_inside(&home, &trip.from) || any_inside(&left_behind, &trip.to) {
+                            true => Step::Blocked,
+                            false => {
+                                let waits = busy.iter().any(|path| path.starts_with(&trip.from));
+
+                                self.take(&place, (next, waits), &trip, &mut touched, observe)?
+                            }
+                        };
                     match step {
                         Step::Done => arrived = Some(Some(trip)),
                         Step::Waits => {
                             trips.waiting.push(trip);
                             arrived = Some(None);
                         }
-                        Step::Blocked => {
-                            if trip.from != next.from {
-                                refused.insert(trip);
-                            }
-                            continue;
-                        }
+                        Step::Blocked => continue,
                     }
                     break;
                 }
@@ -249,9 +245,11 @@ impl Profile {
             return Ok(trips);
         }
         trips.changed = true;
+        for folder in touched.values() {
+            folder.sync_all()?;
+        }
         observe(Boundary::Moved)?;
         batch.truncate(RECORDS);
-        self.keep_free_names(&key, &mut batch)?;
         let recorded = !batch.is_empty();
         if recorded {
             let ops = self.records(&key, batch)?;
@@ -269,6 +267,7 @@ impl Profile {
         catalog: &Catalog,
     ) -> io::Result<(Vec<Moved>, BTreeSet<PathBuf>)> {
         let mut found = BTreeMap::<(&Path, u64), BTreeSet<&[u8]>>::new();
+
         for op in self.journal.finished_in(key) {
             if let Some((_, path)) = op.place() {
                 let known = found.entry((path, op.directory.parent)).or_default();
@@ -296,11 +295,10 @@ impl Profile {
     /// Rename one folder without replacing anything, unless it is already at its new place.
     fn take(
         &self,
-        dir: &File,
-        source: &Source,
-        pair: &str,
+        &(dir, source, pair): &(&File, &Source, &str),
         (next, waits): (&Moved, bool),
         trip: &Trip,
+        touched: &mut BTreeMap<u64, File>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Step> {
         let is_known = |folder: &File| -> io::Result<bool> {
@@ -321,12 +319,28 @@ impl Profile {
             return Ok(Step::Blocked);
         };
         let Some(old) = old else {
-            let there = new.is_some().then(|| open(dir, &join(&trip.to, inner)));
-            return Ok(match there {
-                Some(Ok(Some(folder))) if is_known(&folder)? && waits => Step::Waits,
-                Some(Ok(Some(folder))) if is_known(&folder)? => Step::Done,
-                _ => Step::Blocked,
-            });
+            let ours = match &new {
+                None => false,
+                Some(_) => match open(dir, &join(&trip.to, inner)) {
+                    Ok(Some(folder)) => is_known(&folder)?,
+                    _ => false,
+                },
+            };
+            if !ours {
+                return Ok(Step::Blocked);
+            }
+            if waits {
+                return Ok(Step::Waits);
+            }
+            if new.is_some() {
+                // The rename can be from before a crash, and not on the disk yet.
+                for path in [&trip.from, &trip.to] {
+                    if let Some(folder) = open(dir, path.parent().unwrap_or(Path::new("")))? {
+                        touched.insert(folder.metadata()?.ino(), folder);
+                    }
+                }
+            }
+            return Ok(Step::Done);
         };
         let same = match &new {
             Some(new) => directory_key(new)? == directory_key(&old)?,
@@ -358,14 +372,15 @@ impl Profile {
             Err(_) => return Ok(Step::Blocked),
             Ok(()) => (),
         }
-        from.sync_all()?;
-        to.sync_all()?;
+        for folder in [from, to] {
+            touched.insert(folder.metadata()?.ino(), folder);
+        }
         Ok(Step::Done)
     }
 
     /// The new places of all files that were ever downloaded into this folder. A file that
-    /// downloads elsewhere now gets its new record there. Files in a folder
-    /// that put.io no longer lists come first, because only the others show later that it moved.
+    /// downloads elsewhere now gets its new record there. Files in a folder that put.io no longer
+    /// lists come first, because only the others show later that the folder moved.
     fn inside(&self, key: &[u8], trip: &Trip, moved: &[Moved]) -> io::Result<Vec<Successor>> {
         let listed: BTreeSet<_> = moved
             .iter()

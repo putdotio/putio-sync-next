@@ -125,8 +125,8 @@ impl Operation {
 }
 
 impl Profile {
-    /// Record new IDs and new places. Return the files that still wait, and whether another survey
-    /// can record more.
+    /// Record new IDs and new places. Return the files that still wait, and whether any record
+    /// changed, because another file or a move can depend on it.
     fn follow(
         &mut self,
         key: &[u8],
@@ -137,7 +137,7 @@ impl Profile {
         if waiting.is_empty() || !self.journal.can_resume(key) {
             return Ok((waiting, false));
         }
-        let (mut batch, mut again) = (Vec::<Successor>::new(), false);
+        let mut batch = Vec::<Successor>::new();
         for next in next {
             if self.journal.is_pending(key, next.from)
                 || self.journal.is_pending(key, next.mapping.id)
@@ -145,7 +145,6 @@ impl Profile {
                 continue;
             }
             if batch.len() >= RECORDS && !next.joined {
-                again = true;
                 break;
             }
             batch.push(next);
@@ -159,7 +158,7 @@ impl Profile {
         if recorded {
             self.journal.follow(ops, &[], observe)?;
         }
-        Ok((waiting, again && recorded))
+        Ok((waiting, recorded))
     }
 
     /// The new records of these files. A name that a file takes from one that is gone is released
@@ -461,9 +460,11 @@ impl Profile {
                 ..Survey::default()
             });
         }
-        let (root, identity) = (scan.baseline.directory.clone(), scan.identity.clone());
-        let trips = self.move_folders(&root, &identity, source, &read, &mut observe)?;
-        if changed || trips.changed {
+        if changed {
+            scan = self.poll(catalog, pair)?;
+        }
+        let trips = self.move_folders(&scan, source, &read, &mut observe)?;
+        if trips.changed {
             scan = self.poll(catalog, pair)?;
         }
         scan.moves.ready.retain(|next| !trips.keeps(&next.path));
@@ -484,11 +485,7 @@ impl Profile {
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut survey = Survey {
-            again: again
-                || more
-                || trips.again
-                || !moved.is_empty()
-                || (unfit.dropped && trips.waits()),
+            again: again || more || trips.again || !moved.is_empty() || unfit.dropped,
             kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,

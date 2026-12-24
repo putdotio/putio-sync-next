@@ -839,6 +839,10 @@ impl Settings {
                     if restoring && change.action == Action::Matched {
                         returned.push(id);
                     }
+                    let elsewhere = record.is_none() && moves.staying.contains(&id);
+                    if elsewhere && change.action == Action::Download && !restoring {
+                        change.action = Action::Conflict;
+                    }
                     let absent = matches!(
                         change.action,
                         Action::Download | Action::ReviewMissing(Side::Local)

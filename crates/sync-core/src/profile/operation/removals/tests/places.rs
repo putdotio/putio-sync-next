@@ -1,6 +1,7 @@
 //! What must stop a record or a file from taking another place.
 
 use super::moved::{A, B, NEW, OLD, kept, library, tree};
+use super::renewed::{complete, entry};
 use super::*;
 use crate::filenames::Mapping;
 use crate::folders::{Reason, Successor};
@@ -58,11 +59,24 @@ fn a_survey_waits_for_the_bytes_of_every_moved_file() -> io::Result<()> {
 
     let mut pair = Pair::with(&[A, B])?;
     pair.touch("Old/a")?;
-    pair.catalog = library(&[(2, NEW, "a", b"one"), B])?;
-    assert!(pair.look()?.checking, "moved on put.io");
+    pair.catalog = library(&[(2, OLD, "c", b"one"), B])?;
+    assert!(pair.look()?.checking, "renamed on put.io");
     pair.profile.reads.wait_idle();
     pair.look()?;
-    assert_eq!(pair.tree()?, tree(&[("New/a", "one"), ("Old/b", "other")]));
+    assert_eq!(pair.tree()?, tree(&[("Old/b", "other"), ("Old/c", "one")]));
+
+    for (exists, bytes) in [(true, &b"one"[..]), (false, b"one"), (false, b"second")] {
+        let mut pair = Pair::with(&[A, B])?;
+        pair.touch("Old/a")?;
+        if !exists {
+            fs::remove_dir(pair.local.join("New"))?;
+        }
+        pair.catalog = library(&[(2, NEW, "a", bytes), B])?;
+        assert!(pair.look()?.checking, "moved on put.io, {exists}");
+        pair.profile.reads.wait_idle();
+        pair.look()?;
+        assert_eq!(pair.tree()?, tree(&[("New/a", "one"), ("Old/b", "other")]));
+    }
     Ok(())
 }
 
@@ -313,23 +327,215 @@ fn a_wrong_release_of_a_name_is_refused() -> io::Result<()> {
 }
 
 #[test]
-fn a_version_six_profile_keeps_its_records_and_its_wishes() -> io::Result<()> {
-    let mut pair = Pair::with(&[A, B])?;
-    fs::remove_file(pair.local.join("Old/a"))?;
-    pair.lists(&[A, B])?;
-    pair.restore(2)?;
-    let version = |pair: &Pair, set: &str| -> i64 {
-        let journal = rusqlite::Connection::open(pair.private("runtime.sqlite"));
-        let journal = journal.expect("a journal");
-        journal.execute_batch(set).expect("a version");
-        let version = journal.query_row("PRAGMA user_version", [], |row| row.get(0));
-        version.expect("a version")
+fn an_earlier_profile_keeps_its_records_and_its_wishes() -> io::Result<()> {
+    for earlier in [6, 7] {
+        let mut pair = Pair::with(&[A, B])?;
+        fs::remove_file(pair.local.join("Old/a"))?;
+        pair.lists(&[A, B])?;
+        pair.restore(2)?;
+        let version = |pair: &Pair, set: &str| -> i64 {
+            let journal = rusqlite::Connection::open(pair.private("runtime.sqlite"));
+            let journal = journal.expect("a journal");
+            journal.execute_batch(set).expect("a version");
+            let version = journal.query_row("PRAGMA user_version", [], |row| row.get(0));
+            version.expect("a version")
+        };
+        let set = format!("PRAGMA user_version={earlier}");
+        assert_eq!(version(&pair, &set), earlier);
+        pair = pair.reopen()?;
+        assert_eq!(version(&pair, ""), 8);
+        assert_eq!(pair.lists(&[A, B])?, [2]);
+        assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
+        pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_step_creates_folders_only_for_its_own_files() -> io::Result<()> {
+    const MOVES: usize = super::super::super::moves::MOVES;
+    let ids = 100..104 + MOVES as u64;
+    let list = |moved: bool| {
+        let old = [entry(OLD, 0, "Old", None)];
+        let new = ids
+            .clone()
+            .map(|id| entry(id + 500, 0, &format!("New {id}"), None));
+        let files = ids.clone().map(|id| {
+            let folder = if moved { id + 500 } else { OLD };
+            entry(id, folder, &format!("f{id}"), Some(b"same"))
+        });
+        complete(old.into_iter().chain(new).chain(files))
     };
-    assert_eq!(version(&pair, "PRAGMA user_version=6"), 6);
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = list(false)?;
+    pair.follow_all(|_| b"same")?;
+    pair.catalog = list(true)?;
+    let folders = |pair: &Pair| io::Result::Ok(fs::read_dir(&pair.local)?.count());
+    let before = folders(&pair)?;
+    assert!(pair.look()?.again);
+    assert_eq!(folders(&pair)? - before, MOVES);
+    assert!(pair.look()?.again);
+    assert_eq!(folders(&pair)? - before, MOVES + 4);
+    assert!(!pair.look()?.again);
+    Ok(())
+}
+
+#[test]
+fn a_moved_file_with_a_new_id_is_checked_again_at_once() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.catalog = library(&[(12, OLD, "a", b"one"), B])?;
+    assert!(pair.look()?.again, "its new ID was recorded");
+    assert!(!pair.look()?.again);
+    let request = {
+        pair.catalog = library(&[(12, OLD, "a", b"second"), B])?;
+        pair.request(12)?
+    };
     pair = pair.reopen()?;
-    assert_eq!(version(&pair, ""), 8);
-    assert_eq!(pair.lists(&[A, B])?, [2]);
+    pair.catalog = library(&[(12, NEW, "a", b"one"), B])?;
+    assert!(pair.look()?.again, "its unfinished download was dropped");
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Dropped
+    );
+    pair.look()?;
+    assert_eq!(pair.place(12)?, PathBuf::from("New/a"));
+    Ok(())
+}
+
+#[test]
+fn a_hard_link_and_a_folder_in_the_way_give_a_reason() -> io::Result<()> {
+    let listed = [(2, NEW, "a", &b"one"[..]), B];
+    let mut pair = Pair::with(&[A, B])?;
+    fs::hard_link(pair.local.join("Old/a"), pair.private("second"))?;
+    assert_eq!(pair.lists(&listed)?, [0; 0]);
+    assert_eq!(kept(&mut pair)?, [("Old/a".into(), Reason::Linked)]);
+    assert!(!pair.look()?.checking, "nothing can read it");
+
+    let mut pair = Pair::with(&[A, B])?;
+    fs::remove_dir(pair.local.join("New"))?;
+    fs::write(pair.local.join("new"), b"mine")?;
+    assert_eq!(pair.lists(&listed)?, [0; 0]);
+    assert_eq!(kept(&mut pair)?, [("Old/a".into(), Reason::FolderTaken)]);
+    assert_eq!(fs::read(pair.local.join("new"))?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn a_file_never_moves_to_an_excluded_or_unusable_name() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    let films = format!("{}exclude = ['New/a']\n", pair.films());
+    pair.configure(&films)?;
+    let before = pair.tree()?;
+    assert_eq!(pair.lists(&[(2, NEW, "a", b"one"), B])?, [0; 0]);
+    assert_eq!(pair.tree()?, before);
+    let long = "n".repeat(300);
+    assert_eq!(pair.lists(&[(2, NEW, &long, b"one"), B])?, [0; 0]);
+    assert_eq!(pair.tree()?, before);
+    assert_eq!(kept(&mut pair)?, [("Old/a".into(), Reason::Unusable)]);
+    Ok(())
+}
+
+/// Somebody changes a file after the scan, before or after its last check. It stays where it is.
+#[test]
+fn a_file_changed_just_before_its_move_stays() -> io::Result<()> {
+    for (replaced, same) in [(false, false), (false, true), (true, true)] {
+        for (late, name) in [(true, "a"), (false, "b")] {
+            if late && same && !replaced {
+                continue; // The rename itself hides the only trace of such an edit.
+            }
+            let mut pair = Pair::with(&[A, B])?;
+            pair.lists(&[A, B])?;
+            let path = pair.local.join("Old").join(name);
+            let modified = fs::metadata(&path)?.modified()?;
+            let listed = [(2, NEW, "a", &b"one"[..]), (3, NEW, "b", b"other")];
+            pair.catalog = library(&listed)?;
+            let source = pair.source()?;
+            let read = || Ok(source.clone());
+            let other = pair.private("other");
+            let bytes: &[u8] = match (same, late) {
+                (true, true) => b"two",
+                (true, false) => b"third",
+                (false, _) => b"longer than before",
+            };
+            let mut moves = 0;
+            pair.profile.survey(7, "films", &source, read, |at| {
+                if at == Boundary::Moving {
+                    moves += 1;
+                    let target = if replaced { &other } else { &path };
+                    if moves == 1 {
+                        fs::write(target, bytes)?;
+                    }
+                    if moves == 1 && same {
+                        let file = File::options().write(true).open(target)?;
+                        file.set_modified(modified)?;
+                    }
+                    if moves == 1 && replaced {
+                        fs::rename(&other, &path)?;
+                    }
+                }
+                Ok(())
+            })?;
+            assert_eq!(moves, 2);
+            assert_eq!(fs::read(&path)?, bytes, "{replaced} {same} {late}");
+            assert!(!pair.local.join("New").join(name).exists());
+            let moved = if late { "New/b" } else { "New/a" };
+            assert!(pair.local.join(moved).exists());
+        }
+    }
+    Ok(())
+}
+
+/// A download of a newer version still runs when put.io moves the file.
+#[test]
+fn a_file_with_a_running_download_moves_after_it() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.catalog = library(&[(2, OLD, "a", b"second"), B])?;
+    let request = pair.request(2)?;
+    let fetched = pair.fetch(&request, b"second")?;
+    let listed = [(2, NEW, "a", &b"second"[..]), B];
+    pair.catalog = library(&listed)?;
+    pair.look()?;
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"));
     assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
+    let _ = pair.publish(fetched);
+    pair.lists(&listed)?;
+    let files = tree(&[("New/a", "second"), ("Old/b", "other")]);
+    assert_eq!(pair.tree()?, files);
     pair.reopen()?;
+    Ok(())
+}
+
+/// The user moved the file to its new place, where this computer needs another name for it.
+#[test]
+fn a_file_at_its_new_place_never_gives_a_reason() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    let mapped = crate::filenames::local_name("a?").expect("a name");
+    assert_ne!(mapped, "a?");
+    pair.rename("Old/a", &format!("New/{mapped}"))?;
+    pair.catalog = library(&[(2, NEW, "a?", b"one"), B])?;
+    assert_eq!(pair.look()?.kept, []);
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.look()?.kept, []);
+    assert_eq!(pair.place(2)?, PathBuf::from("New").join(mapped));
+    Ok(())
+}
+
+/// Another file gets the name of one that must be read before it can move.
+#[test]
+fn a_new_file_waits_for_the_name_of_an_unread_one() -> io::Result<()> {
+    let listed = [
+        (2, NEW, "a", &b"one"[..]),
+        (3, OLD, "b", b"other"),
+        (5, OLD, "a", b"new"),
+    ];
+    let mut pair = Pair::with(&[A, B])?;
+    pair.touch("Old/a")?;
+    pair.catalog = library(&listed)?;
+    assert_eq!(pair.look()?.next.len(), 0);
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.lists(&listed)?, [5]);
+    let files = [("New/a", "one"), ("Old/a", "new"), ("Old/b", "other")];
+    assert_eq!(pair.tree()?, tree(&files));
+    assert_eq!(pair.place(5)?, PathBuf::from("Old/a"));
     Ok(())
 }

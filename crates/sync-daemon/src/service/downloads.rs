@@ -773,6 +773,15 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
         Reason::NameTaken => format!(
             "{pair}: Sync cannot move {path} to {listed}, because another item has that name. Rename or move that item."
         ),
+        Reason::FolderTaken => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because another item has the name of that folder. Rename that item here or on put.io."
+        ),
+        Reason::Linked => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
+        ),
+        Reason::Elsewhere => format!(
+            "{pair}: {path} has another place on put.io now: {listed}. Sync leaves a file that was moved here where it is."
+        ),
         Reason::FolderRemoved => format!(
             "{pair}: {path} is now {listed} on put.io. You removed that folder here, so Sync leaves the file where it is."
         ),

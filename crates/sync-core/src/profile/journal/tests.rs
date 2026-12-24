@@ -136,7 +136,7 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
 
 #[test]
 fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
-    for earlier in [1, 2, 3, 4, 5, 6] {
+    for earlier in [1, 2, 3, 4, 5, 6, 7] {
         let dir = profile()?;
         let db = database(dir.path());
         downgrade(&db, earlier);
@@ -247,7 +247,7 @@ fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
 
 #[test]
 fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
-    for version in [8, 99] {
+    for version in [9, 99] {
         let dir = profile()?;
         let db = database(dir.path());
         db.execute_batch(&format!("PRAGMA user_version={version}"))

@@ -28,16 +28,14 @@ fn is_file(dir: &File, name: &str, inode: u64) -> io::Result<Option<Stamp>> {
     }
 }
 
-/// Rename without replacing anything. `None` when the file changed or its new name is taken.
+/// Rename a checked file without replacing anything. `None` when it changed since the check or its
+/// new name is taken.
 fn rename(
     (from, name): (&File, &str),
     (to, target): (&File, &str),
     next: &Move,
 ) -> io::Result<Option<Stamp>> {
     let inode = next.file.identity;
-    if is_file(from, name, inode)? != Some(next.stamp) {
-        return Ok(None);
-    }
     match renameat_with(from, name, to, target, RenameFlags::NOREPLACE) {
         Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => return Ok(None),
         result => result.map_err(crate::folders::write_error)?,
@@ -68,95 +66,104 @@ impl Profile {
         }
         let root = &scan.baseline.directory;
         let (dir, _) = self.open_to_move(root, &scan.identity, source, read)?;
-        let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
         let mut folders = BTreeMap::<PathBuf, (File, Vec<u8>)>::new();
-        for next in ready {
-            if !folders.contains_key(&next.folder) {
-                let opened = self
-                    .open_destination(source, &root.pair, next.id)
-                    .and_then(|open| match open {
-                        true => descendant(&dir, &next.folder).map(Some),
-                        false => Ok(None),
-                    });
-                match opened {
-                    Ok(Some(to)) => {
-                        let at = directory_key(&to)?;
-                        folders.insert(next.folder.clone(), (to, at));
-                    }
-                    Ok(None) => {
-                        scan.moves.keep(&next, Reason::FolderRemoved);
-                        continue;
-                    }
-                    Err(error) => {
-                        scan.moves.keep(&next, failed(error));
-                        continue;
-                    }
-                }
-            }
-            let (_, at) = &folders[&next.folder];
-            let (identity, subfolder) = if next.folder.as_os_str().is_empty() {
-                (scan.identity.clone(), None)
-            } else {
-                let subfolder = Subfolder {
-                    root: root.parent,
-                    root_identity: scan.identity.clone(),
-                    path: next.folder.clone(),
-                };
-                (subfolder.key_of(at.clone())?, Some(subfolder))
-            };
-            batch.push(Successor {
-                from: next.id,
-                directory: Directory {
-                    parent: next.parent,
-                    ..root.clone()
-                },
-                identity,
-                subfolder,
-                mapping: next.mapping.clone(),
-                file: next.file,
-                removed: false,
-                over: next.over,
-                joined: false,
-            });
-            files.insert(next.id, next);
-        }
-        self.keep_free_names(key, &mut batch)?;
         let (mut moved, mut digests) = (Vec::new(), Vec::new());
         let mut changed = BTreeMap::<u64, File>::new();
-        for next in batch {
-            if moved.len() == MOVES {
-                break;
+        let mut ready = ready.into_iter().peekable();
+        // A step creates folders only for its own files.
+        while moved.is_empty() && ready.peek().is_some() {
+            let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
+            while batch.len() < MOVES
+                && let Some(next) = ready.next()
+            {
+                if !folders.contains_key(&next.folder) {
+                    let opened =
+                        self.open_destination(source, &root.pair, next.id)
+                            .and_then(|open| match open {
+                                true => descendant(&dir, &next.folder).map(Some),
+                                false => Ok(None),
+                            });
+                    match opened {
+                        Ok(Some(to)) => {
+                            let at = directory_key(&to)?;
+                            folders.insert(next.folder.clone(), (to, at));
+                        }
+                        Ok(None) => {
+                            scan.moves.keep(&next, Reason::FolderRemoved);
+                            continue;
+                        }
+                        Err(error) => {
+                            scan.moves.keep(&next, failed(error));
+                            continue;
+                        }
+                    }
+                }
+                let (_, at) = &folders[&next.folder];
+                let (identity, subfolder) = if next.folder.as_os_str().is_empty() {
+                    (scan.identity.clone(), None)
+                } else {
+                    let subfolder = Subfolder {
+                        root: root.parent,
+                        root_identity: scan.identity.clone(),
+                        path: next.folder.clone(),
+                    };
+                    (subfolder.key_of(at.clone())?, Some(subfolder))
+                };
+                batch.push(Successor {
+                    from: next.id,
+                    directory: Directory {
+                        parent: next.parent,
+                        ..root.clone()
+                    },
+                    identity,
+                    subfolder,
+                    mapping: next.mapping.clone(),
+                    file: next.file,
+                    removed: false,
+                    over: next.over,
+                    joined: false,
+                });
+                files.insert(next.id, next);
             }
-            self.running()?;
-            observe(Boundary::Moving)?;
-            let file = &files[&next.from];
-            let old = file.path.parent().unwrap_or(Path::new(""));
-            let name = file.path.file_name().and_then(|name| name.to_str());
-            let name = name.ok_or_else(stale)?;
-            let (to, _) = &folders[&file.folder];
-            let mut attempt = || {
-                let from = descendant(&dir, old)?;
-                let target = next.mapping.local.as_str();
-                let stamp = rename((&from, name), (to, target), file)?;
-                if stamp.is_some() {
-                    self.seen.moved(to, target)?;
-                    changed.insert(from.metadata()?.ino(), from);
-                    changed.insert(to.metadata()?.ino(), to.try_clone()?);
+            self.keep_free_names(key, &mut batch)?;
+            for next in batch {
+                self.running()?;
+                let file = &files[&next.from];
+                let old = file.path.parent().unwrap_or(Path::new(""));
+                let name = file.path.file_name().and_then(|name| name.to_str());
+                let name = name.ok_or_else(stale)?;
+                let (to, _) = &folders[&file.folder];
+                let unchanged = descendant(&dir, old).and_then(|from| {
+                    let same = is_file(&from, name, file.file.identity)? == Some(file.stamp);
+                    Ok(same.then_some(from))
+                });
+                observe(Boundary::Moving)?;
+                let attempt = || {
+                    let Some(from) = unchanged? else {
+                        return Ok(None);
+                    };
+                    let target = next.mapping.local.as_str();
+                    let stamp = rename((&from, name), (to, target), file)?;
+                    if stamp.is_some() {
+                        self.seen.moved(to, target)?;
+                        changed.insert(from.metadata()?.ino(), from);
+                        changed.insert(to.metadata()?.ino(), to.try_clone()?);
+                    }
+                    Ok(stamp)
+                };
+                match attempt() {
+                    Ok(Some(stamp)) => {
+                        digests.push(Digest {
+                            scope: scan.scope.clone(),
+                            inode: file.file.identity,
+                            stamp,
+                            content: file.file.content,
+                        });
+                        moved.push(next);
+                    }
+                    Ok(None) => (),
+                    Err(error) => scan.moves.keep(file, failed(error)),
                 }
-                Ok(stamp)
-            };
-            match attempt() {
-                Ok(Some(stamp)) => {
-                    digests.push(Digest {
-                        scope: scan.scope.clone(),
-                        inode: file.file.identity,
-                        stamp,
-                        content: file.file.content,
-                    });
-                    moved.push(next);
-                }
-                Ok(None) => (),
-                Err(error) => scan.moves.keep(file, failed(error)),
             }
         }
         if moved.is_empty() {

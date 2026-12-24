@@ -73,6 +73,12 @@ pub struct Kept {
 pub enum Reason {
     Edited,
     NameTaken,
+    /// Another item has the name of the new folder, or of one above it.
+    FolderTaken,
+    /// The file has a second name on this drive.
+    Linked,
+    /// Somebody moved the file here, and put.io has it at a third place.
+    Elsewhere,
     /// Somebody removed the new folder here.
     FolderRemoved,
     /// This computer needs another name for the file or one of its folders.
@@ -85,6 +91,8 @@ pub(crate) struct Moves {
     /// Each file comes after the one that has its new name.
     pub ready: Vec<Move>,
     pub kept: Vec<Kept>,
+    /// The IDs of the `kept` files. Nothing arrives at their new places.
+    pub staying: BTreeSet<u64>,
     /// The folder and the folded name of each file that will move or may still move. No new file
     /// can have that name yet.
     pub leaving: BTreeSet<(PathBuf, String)>,
@@ -257,26 +265,48 @@ impl<'a> View<'a, '_> {
             let (path, listed) = (known.path(), folder.join(name));
             let file = self.local.get(&path);
             if !self.observed.is_home(id, &known.file) {
-                let inode = file.and_then(|item| item.identity);
-                if inode.is_some_and(|inode| self.observed.owner(inode).is_none())
-                    && !self.observed.holds(id, &known.file)
-                    && !self.filters.excluded(&listed)
-                {
-                    let reason = Reason::Edited;
-                    found.kept.push(Kept {
-                        path,
-                        listed,
-                        reason,
-                    });
+                if self.filters.excluded(&listed) {
+                    continue;
                 }
+                let inode = file.and_then(|item| item.identity);
+                let holds = self.observed.holds(id, &known.file);
+                let place = self.places.get(&known.file.identity);
+                let (path, reason) =
+                    if inode.is_some_and(|inode| self.observed.owner(inode).is_none()) && !holds {
+                        (path, Reason::Edited)
+                    } else if let Some(place) = place.filter(|place| **place != listed.as_path())
+                        && holds
+                        && self.observed.is_known(&known.file)
+                    {
+                        ((*place).clone(), Reason::Elsewhere)
+                    } else {
+                        continue;
+                    };
+                found.staying.insert(id);
+                found.kept.push(Kept {
+                    path,
+                    listed,
+                    reason,
+                });
                 continue;
             }
-            if file.is_none_or(|item| !matches!(item.kind, Kind::File(_)))
-                || self.filters.excluded(&listed)
-            {
+            if self.filters.excluded(&listed) {
+                continue;
+            }
+            if file.is_none_or(|item| !matches!(item.kind, Kind::File(_))) {
                 continue;
             }
             let leaving = (known.folder.to_owned(), key(&known.name.local));
+            if !self.stamps.contains_key(&known.file.identity) {
+                found.staying.insert(id);
+                let reason = Reason::Linked;
+                found.kept.push(Kept {
+                    path,
+                    listed,
+                    reason,
+                });
+                continue;
+            }
             let content = self.observed.content(&known.file);
             if content.is_none() && self.observed.holds(id, &known.file) {
                 found.leaving.insert(leaving);
@@ -312,6 +342,7 @@ impl<'a> View<'a, '_> {
                 (Some(Some(content)), _) if content == known.file.content => Reason::Unusable,
                 _ => Reason::Edited,
             };
+            found.staying.insert(id);
             found.kept.push(Kept {
                 path,
                 listed,
@@ -330,9 +361,17 @@ impl<'a> View<'a, '_> {
             .values()
             .map(|(next, _)| next.folder.clone())
             .collect();
+        let mut present = BTreeSet::new();
+        if folders
+            .iter()
+            .any(|folder| !self.local.contains_key(folder))
+        {
+            let all = self.local.iter();
+            present.extend(all.map(|(path, item)| (path.parent(), key(&item.name))));
+        }
         let open: BTreeMap<_, _> = folders
             .iter()
-            .map(|folder| (folder.as_path(), self.can_hold(folder)))
+            .map(|folder| (folder.as_path(), self.can_hold(folder, &present)))
             .collect();
         let mut occupied = BTreeMap::new();
         for (path, item) in self.local {
@@ -364,15 +403,19 @@ impl<'a> View<'a, '_> {
                 found.ready.push(next);
             }
         }
+        found.staying.extend(ready.keys());
         found.kept.extend(ready.into_values().map(|(next, _)| Kept {
             listed: next.folder.join(&next.mapping.remote),
             path: next.path,
-            reason: Reason::NameTaken,
+            reason: match open[next.folder.as_path()] {
+                true => Reason::NameTaken,
+                false => Reason::FolderTaken,
+            },
         }));
     }
 
     /// Whether this folder is here or can be created under exactly this name.
-    fn can_hold(&self, folder: &Path) -> bool {
+    fn can_hold(&self, folder: &Path, present: &BTreeSet<(Option<&Path>, String)>) -> bool {
         let above: Vec<_> = folder.ancestors().collect();
         for path in above.into_iter().rev().skip(1) {
             if let Some(item) = self.local.get(path) {
@@ -382,9 +425,7 @@ impl<'a> View<'a, '_> {
                 continue;
             }
             let name = path.file_name().and_then(|name| name.to_str()).map(key);
-            return !self.local.iter().any(|(other, item)| {
-                other.parent() == path.parent() && Some(key(&item.name)) == name
-            });
+            return !name.is_some_and(|name| present.contains(&(path.parent(), name)));
         }
         true
     }

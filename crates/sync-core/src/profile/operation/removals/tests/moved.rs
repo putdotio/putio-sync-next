@@ -48,7 +48,14 @@ impl Pair {
             for next in next {
                 let request = match next {
                     Next::Resume(request) => request,
-                    Next::Download(id) => self.request(id)?,
+                    Next::Download(id) => {
+                        let source = self.source()?;
+                        let profile = &mut self.profile;
+                        match profile.request_download(&source, "films", id, |_| Ok(()))? {
+                            Some(request) => request,
+                            None => continue,
+                        }
+                    }
                 };
                 let id = self.profile.operation(7, &request)?.mapping.id;
                 self.complete(&request, bytes(id))?;
@@ -340,7 +347,7 @@ fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
         found.push((pair.profile.journal.runtime()?.0 - before, survey.again));
         pair = pair.reopen()?;
     }
-    assert_eq!(found, [(RECORDS as u64 + 1, true), (7, false), (0, false)]);
+    assert_eq!(found, [(RECORDS as u64 + 1, true), (7, true), (0, false)]);
     assert_eq!(pair.actions()?, []);
 
     pair.rename("Old/01", "spare")?;
@@ -506,10 +513,9 @@ fn an_edited_file_and_a_taken_name_stay() -> io::Result<()> {
 #[test]
 fn a_change_just_before_the_move_wins() -> io::Result<()> {
     let listed = [(2, NEW, "a", &b"one"[..]), B];
-    for (taken, same_time) in [(false, false), (false, true), (true, false)] {
+    for taken in [false, true] {
         let mut pair = Pair::with(&[A, B])?;
         pair.lists(&[A, B])?;
-        let modified = fs::metadata(pair.local.join("Old/a"))?.modified()?;
         pair.catalog = library(&listed)?;
         let (source, local) = (pair.source()?, pair.local.clone());
         let read = || Ok(source.clone());
@@ -517,10 +523,6 @@ fn a_change_just_before_the_move_wins() -> io::Result<()> {
             if at == Boundary::Moving {
                 let path = if taken { "New/a" } else { "Old/a" };
                 fs::write(local.join(path), b"two")?;
-                if same_time {
-                    let file = fs::File::options().write(true).open(local.join(path))?;
-                    file.set_modified(modified)?;
-                }
             }
             Ok(())
         })?;

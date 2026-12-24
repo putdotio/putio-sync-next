@@ -67,7 +67,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 45] = [
+const BUGS: [Bug; 47] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
