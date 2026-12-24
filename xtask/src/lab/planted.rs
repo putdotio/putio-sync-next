@@ -27,6 +27,7 @@ const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
+const MOVES: &str = "crates/sync-core/src/profile/operation/moves.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
@@ -117,7 +118,7 @@ const BUGS: &[Bug] = &[
         file: NAMES,
         from: "let node = catalog.directory(parent)?;",
         to: "let Some(node) = catalog.directory(parent).ok().filter(|node| node.depth < 64) else { continue };",
-        catch: Catch::Test("downloads", "a_synced_file_with_a_new_unusable_name_or_place_is_kept"),
+        catch: Catch::Test("downloads", "a_synced_file_follows_odd_names_and_stays_without_a_usable_place"),
     },
     Bug {
         breaks: FILES,
@@ -368,6 +369,22 @@ const BUGS: &[Bug] = &[
         catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
     },
     Bug {
+        breaks: FILES,
+        name: "another file with the same inode counts as the moved file",
+        file: PLAN,
+        from: "self.content(file) == Some(Some(file.content))",
+        to: "self.content(file).is_some()",
+        catch: Catch::Core("profile::operation::removals::tests::moved::only_the_saved_bytes_at_the_listed_place_move_a_record"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a move replaces a file that just got the new name",
+        file: MOVES,
+        from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",
+        to: "renameat_with(from, name, to, target, RenameFlags::empty())",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_change_just_before_the_move_wins"),
+    },
+    Bug {
         breaks: "a new version replaces the old file",
         name: "a file that was overwritten on put.io becomes a conflict",
         file: SUCCESSORS,
@@ -491,8 +508,8 @@ const BUGS: &[Bug] = &[
         breaks: FILES,
         name: "a look at put.io deletes the local file of a conflict",
         file: REMOVALS,
-        from: "            if waiting.contains(&id) || ending(item) {",
-        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id) || ending(item) {",
+        from: "            if waiting.contains(&id)\n",
+        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id)\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
     },
     Bug {

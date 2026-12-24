@@ -170,6 +170,19 @@ impl Catalog {
         self.entries.get(&id).is_some_and(|entry| entry.directory)
     }
 
+    /// The folder and the name of a file.
+    pub(super) fn place(&self, id: u64) -> Option<(u64, &str)> {
+        let entry = self.entries.get(&id).filter(|entry| !entry.directory)?;
+        let name = entry.path.file_name()?.to_str()?;
+        Some((entry.parent?, name))
+    }
+
+    /// Whether this folder lists the item itself.
+    pub(crate) fn lists(&self, folder: u64, id: u64) -> bool {
+        let entry = self.entries.get(&id);
+        entry.is_some_and(|entry| entry.parent == Some(folder))
+    }
+
     pub(crate) fn contains(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }

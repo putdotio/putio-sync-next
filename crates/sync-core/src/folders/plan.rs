@@ -5,6 +5,7 @@
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
+use super::moves::{Arrival, Installed, Moves, View, other_case};
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
 use crate::planner::{
@@ -39,6 +40,12 @@ pub(crate) struct Poll {
     pub restoring: BTreeSet<u64>,
     /// Files that the user wanted back and that already match.
     pub returned: Vec<u64>,
+    /// Whether a moved file waits for the reader, which `items` cannot always show.
+    pub checking: bool,
+    /// Files that somebody moved here to the place that put.io lists, in the order in which their
+    /// records can follow. `items` and `tracked` already use the new places.
+    pub arrived: Vec<Successor>,
+    pub moves: Moves,
     /// The records of the listed files in the folders where this scan found their places.
     pub tracked: BTreeMap<u64, Tracked>,
     pub dir: File,
@@ -67,7 +74,11 @@ pub(crate) struct Subfolder {
 
 impl Subfolder {
     pub(crate) fn key(&self, dir: &File) -> io::Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&(self, local::directory_key(dir)?))?)
+        self.key_of(local::directory_key(dir)?)
+    }
+
+    pub(crate) fn key_of(&self, dir: Vec<u8>) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(self, dir))?)
     }
 }
 
@@ -126,6 +137,25 @@ impl Observed {
             && content.is_none_or(|content| content == file.content)
     }
 
+    /// Whether this file still has its recorded name.
+    pub fn is_home(&self, id: u64, file: &Receipt) -> bool {
+        self.owners.get(&file.identity) == Some(&id)
+    }
+
+    pub fn owner(&self, identity: u64) -> Option<u64> {
+        self.owners.get(&identity).copied()
+    }
+
+    /// The bytes of the file with this inode, if they are known. It can be unreadable.
+    pub fn content(&self, file: &Receipt) -> Option<Option<Verified>> {
+        self.contents.get(&file.identity).copied()
+    }
+
+    /// Whether the file with this inode is known to have the saved bytes.
+    pub fn is_known(&self, file: &Receipt) -> bool {
+        self.content(file) == Some(Some(file.content))
+    }
+
     /// Whether only the bytes of another file can tell if it is this one.
     fn unsure(&self, id: u64, file: &Receipt) -> bool {
         self.holds(id, file) && !self.contents.contains_key(&file.identity)
@@ -148,14 +178,14 @@ pub(crate) struct Request<'a> {
 pub(crate) type SavedDigest<'a> = dyn Fn(&[u8], u64) -> io::Result<Option<(Stamp, Verified)>> + 'a;
 
 #[derive(Default)]
-pub(crate) struct PairHistory {
+pub(crate) struct PairHistory<'a> {
     /// Files with an unfinished request. A local copy may be its own unrecorded result.
     pub pending: BTreeSet<u64>,
     pub removed: BTreeMap<u64, Version>,
     /// New IDs that the journal has not recorded yet.
     pub successors: Vec<Successor>,
     /// What the last download of each other file left in the folder.
-    pub installed: BTreeMap<u64, (Receipt, PathBuf)>,
+    pub installed: BTreeMap<u64, Installed<'a>>,
     /// Every folder that ever got a download, by its path.
     pub folders: BTreeSet<PathBuf>,
     /// Files whose listed version the user cancelled.
@@ -165,18 +195,34 @@ pub(crate) struct PairHistory {
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
 }
 
-/// A file that put.io lists under a new ID, because somebody overwrote it.
+/// A file whose record must change: put.io lists it under a new ID, because somebody overwrote it,
+/// or the file has a new place under its old ID.
+#[derive(Debug)]
 pub(crate) struct Successor {
     pub from: u64,
     pub directory: Directory,
     pub identity: Vec<u8>,
+    pub subfolder: Option<Subfolder>,
     pub mapping: Mapping,
     pub file: Receipt,
     pub removed: bool,
+    /// A file that is gone, but whose record still has the new name.
+    pub over: Option<u64>,
+    /// Record this one together with the one before it.
+    pub joined: bool,
 }
 
 fn incomplete() -> io::Error {
     io::Error::other("Incomplete or changed folder scan. Run plan again.")
+}
+
+/// How long the name of an item in this folder can be.
+pub(super) fn room(root: &Path, folder: &Path) -> usize {
+    let used = root.join(folder).as_os_str().len() + 2;
+    match folder.components().count() + 1 {
+        local::LEVELS.. => 0,
+        _ => 1024usize.saturating_sub(used),
+    }
 }
 
 fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
@@ -248,14 +294,14 @@ fn scan(
 }
 
 impl Bindings {
-    pub(crate) fn plan(
+    pub(crate) fn plan<'h>(
         &self,
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
         request: Request<'_>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
-        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
     ) -> io::Result<Poll> {
         let name = request.name;
         let binding = self
@@ -283,14 +329,14 @@ impl Bindings {
 }
 
 impl Settings {
-    fn poll(
+    fn poll<'h>(
         &self,
         catalog: &Catalog,
         request: Request<'_>,
         mut inspect: impl FnMut() -> io::Result<(Root, File)>,
         staging: Option<&local::Staging>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
-        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
     ) -> io::Result<Poll> {
         let Request {
             name,
@@ -323,20 +369,28 @@ impl Settings {
         };
         let history = history(&root, &identity)?;
         let (mut stamps, mut sizes) = (BTreeMap::new(), BTreeMap::new());
-        let mut unread = VecDeque::new();
+        let (mut unread, mut checking) = (VecDeque::new(), false);
         let (mut removed, successors) = match pair.mode {
             Mode::Download => (history.removed, history.successors),
             Mode::TwoWay => Default::default(),
         };
         let mut renewed = BTreeMap::<_, Vec<_>>::new();
+        let mut busy = history.pending.clone();
         let (mut installed, mut restoring) = (history.installed, history.restoring);
         for next in successors {
             let id = next.mapping.id;
+            busy.insert(id);
             if restoring.remove(&next.from) {
                 restoring.insert(id);
             }
-            if let Some((_, path)) = installed.remove(&next.from) {
-                installed.insert(id, (next.file, path));
+            if let Some(known) = installed.remove(&next.from) {
+                installed.insert(
+                    id,
+                    Installed {
+                        file: next.file,
+                        ..known
+                    },
+                );
             }
             if next.removed {
                 removed.insert(id, next.file.content.version);
@@ -366,16 +420,16 @@ impl Settings {
         )?;
         let current = history.known.iter();
         let current = current.filter(|(inode, (at, _))| stamps.get(inode) == Some(at));
-        let observed = Observed {
+        let mut observed = Observed {
             items: local.values().filter_map(|item| item.identity).collect(),
             sizes,
             owners: installed
                 .iter()
-                .filter(|(_, (file, path))| {
-                    let item = local.get(path);
-                    item.is_some_and(|item| item.identity == Some(file.identity))
+                .filter(|(_, known)| {
+                    let item = local.get(&known.path());
+                    item.is_some_and(|item| item.identity == Some(known.file.identity))
                 })
-                .map(|(&id, (file, _))| (file.identity, id))
+                .map(|(&id, known)| (known.file.identity, id))
                 .collect(),
             contents: current
                 .map(|(&inode, &(_, content))| (inode, content))
@@ -386,6 +440,35 @@ impl Settings {
             .filter(|(_, item)| matches!(item.kind, Kind::File(_)))
             .filter_map(|(path, item)| Some((item.identity?, path)))
             .collect();
+        let mut arrivals = BTreeMap::<_, Vec<(usize, Arrival<'_>)>>::new();
+        let mut leaving = BTreeMap::<_, Vec<(u64, Receipt)>>::new();
+        let mut moves = Moves::default();
+        if pair.mode == Mode::Download && file.is_none() {
+            let view = View {
+                catalog,
+                root: pair.remote,
+                base: &pair.local,
+                installed: &installed,
+                local: &local,
+                places: &places,
+                observed: &observed,
+                busy: &busy,
+                stamps: &stamps,
+                filters: &filters,
+            };
+            let found = view.arrivals();
+            moves = view.moves(&found.iter().map(|next| next.id).collect());
+            for (at, next) in found.into_iter().enumerate() {
+                observed.owners.insert(next.file.identity, next.id);
+                for id in [Some(next.id), next.over].into_iter().flatten() {
+                    let known = installed[&id];
+                    let files = leaving.entry(known.folder).or_default();
+                    files.push((id, known.file));
+                }
+                arrivals.entry(next.parent).or_default().push((at, next));
+            }
+        }
+        let mut arrived = Vec::new();
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
             locals
@@ -394,10 +477,17 @@ impl Settings {
                 .push(item.clone());
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
+        let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
         let top = if only.is_some() { focus } else { pair.remote };
         for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
             let (path, node) = (item.path, item.node);
             let parent = node.parent.ok_or_else(incomplete)?;
+            if node.directory {
+                listed.insert(path);
+                if !item.excluded && !local.contains_key(path) {
+                    missing.push(path);
+                }
+            }
             let kind = if item.excluded {
                 Kind::Reserved
             } else if node.directory {
@@ -414,6 +504,15 @@ impl Settings {
                     .into(),
                 kind,
             });
+        }
+        if pair.mode == Mode::Download && file.is_none() {
+            let folders = other_case(missing, &listed, &local);
+            moves.kept.retain(|kept| {
+                !folders.iter().any(|folder| {
+                    kept.path.starts_with(&folder.path) && kept.listed.starts_with(&folder.listed)
+                })
+            });
+            moves.kept.splice(0..0, folders);
         }
         let mut items = Vec::new();
         let (mut deleted, mut returned) = (Vec::new(), Vec::new());
@@ -466,6 +565,31 @@ impl Settings {
             } else {
                 Baseline::empty(directory.clone())?
             };
+            for (id, file) in leaving.get(prefix.as_path()).into_iter().flatten() {
+                if saved.files.get(id) == Some(file) {
+                    saved.files.remove(id);
+                    saved.names.forget(*id);
+                }
+            }
+            for (at, next) in arrivals.remove(&directory.parent).into_iter().flatten() {
+                if handle.is_some()
+                    && next.folder == prefix
+                    && saved.rebind(next.id, &next.mapping, next.file)
+                {
+                    let next = Successor {
+                        from: next.id,
+                        directory: directory.clone(),
+                        identity: key.clone(),
+                        subfolder: subfolder.clone(),
+                        mapping: next.mapping,
+                        file: next.file,
+                        removed: false,
+                        over: next.over,
+                        joined: next.joined,
+                    };
+                    arrived.push((at, next));
+                }
+            }
             for next in renewed.remove(&directory.parent).into_iter().flatten() {
                 if next.directory == directory && next.identity == key {
                     saved.rebind(next.from, &next.mapping, next.file);
@@ -630,17 +754,14 @@ impl Settings {
                             inode,
                             stamp,
                         });
+                        checking = true;
                         (item.kind, item.identity) = (Kind::Unread, None);
                     } else if !files.iter().any(|(id, file)| observed.holds(*id, file)) {
                         item.identity = None;
                     }
                 }
             }
-            let used = pair.local.join(&prefix).as_os_str().len() + 2;
-            let room = match prefix.components().count() + 1 {
-                local::LEVELS.. => 0,
-                _ => 1024usize.saturating_sub(used),
-            };
+            let room = room(&pair.local, &prefix);
             let mut plan = saved
                 .plan(
                     &generation,
@@ -703,7 +824,13 @@ impl Settings {
                 {
                     let restoring = restoring.contains(&id);
                     let last = record.map(|(_, file, _)| file);
-                    let installed = installed.get(&id).map(|(file, _)| *file);
+                    // The user moved this file, so a survey offers nothing in another folder.
+                    let moved = installed.get(&id).is_some_and(|known| {
+                        !catalog.lists(known.parent, id)
+                            && observed.holds(id, &known.file)
+                            && !observed.is_home(id, &known.file)
+                    });
+                    let installed = installed.get(&id).map(|known| known.file);
                     let last = last.or(installed.filter(|_| !restoring));
                     let gone = record.is_none_or(|(.., mapping)| {
                         !local.contains_key(&prefix.join(&mapping.local))
@@ -732,6 +859,10 @@ impl Settings {
                     }
                     if restoring && change.action == Action::Matched {
                         returned.push(id);
+                    }
+                    let elsewhere = record.is_none() && (moved || moves.staying.contains(&id));
+                    if elsewhere && change.action == Action::Download && !restoring {
+                        change.action = Action::Conflict;
                     }
                     let absent = matches!(
                         change.action,
@@ -797,6 +928,7 @@ impl Settings {
         }
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
+        arrived.sort_by_key(|(at, _)| *at);
         deleted.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         let known = history.known.keys().copied();
         let forgotten = known.filter(|inode| !observed.contains(*inode)).collect();
@@ -806,6 +938,9 @@ impl Settings {
             deleted,
             restoring,
             returned,
+            checking,
+            arrived: arrived.into_iter().map(|(_, next)| next).collect(),
+            moves,
             tracked,
             dir,
             identity,

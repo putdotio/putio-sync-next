@@ -1745,7 +1745,7 @@ fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Res
 }
 
 #[test]
-fn a_synced_file_with_a_new_unusable_name_or_place_is_kept() -> io::Result<()> {
+fn a_synced_file_follows_odd_names_and_stays_without_a_usable_place() -> io::Result<()> {
     let (mut ids, mut show) = (Vec::new(), 0);
     let case = Case::new(4, HOUR, |library, remote| {
         ids = (0..6)
@@ -1787,6 +1787,12 @@ fn a_synced_file_with_a_new_unusable_name_or_place_is_kept() -> io::Result<()> {
         assert!(contents(&found).is_superset(&contents(&original)));
         Ok(())
     };
+    // Each file follows to a place that this computer can use. The others stay.
+    let folder = format!(".._Show-{show}/one.mkv");
+    let moved = ["a_b", "_", "line_break", "4.mkv", "5.mkv", &folder].map(PathBuf::from);
+    case.wait("the files move", |found| {
+        Ok(moved.iter().all(|path| found.contains_key(path)))
+    })?;
     kept(&daemon)?;
     drop(daemon);
     let daemon = case.start()?;
@@ -1804,12 +1810,12 @@ fn a_synced_file_with_a_new_unusable_name_or_place_is_kept() -> io::Result<()> {
     })?;
     fs::remove_file(case.local.join(format!("4-{new}.mkv")))?;
     case.check(&daemon)?;
+    case.synced()?;
     let plan = daemon.settled_plan("films")?;
     assert!(
         plan.iter().all(|item| item.action == Action::Blocked),
         "{plan:?}"
     );
-    case.synced()?;
     assert_eq!(sent(&case.lab.cloud), [""; 0]);
     Ok(())
 }

@@ -1,7 +1,7 @@
 use super::operation::{Operation, Outcome};
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::folders::{Age, Stamp};
+use crate::folders::{Age, Installed, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -41,6 +41,10 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    /// Before a file moves to its place on put.io.
+    Moving,
+    /// Before a new place is recorded.
+    Moved,
     ConfirmingRemoval,
     Removed,
     RollingBack,
@@ -355,16 +359,15 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
             if op.follows().is_some() {
                 let left = pair.check_successor(&op, &key)?;
                 if !matches!(op.outcome, Outcome::Removed(_)) {
-                    files.insert(op.mapping.id, file);
-                    names.insert(op.mapping.id, op.mapping.clone());
-                    let (revision, _, names, files) = match &left.moved {
-                        Some(old) => expected.get_mut(old).ok_or_else(invalid)?,
-                        None => expected.get_mut(&key).ok_or_else(invalid)?,
-                    };
+                    let old = left.moved.as_ref().unwrap_or(&key);
+                    let (revision, _, names, files) = expected.get_mut(old).ok_or_else(invalid)?;
                     *revision += u64::from(left.moved.is_some());
                     if files.remove(&left.id) != Some(file) || names.remove(&left.id).is_none() {
                         return Err(invalid());
                     }
+                    let (_, _, names, files) = expected.get_mut(&key).ok_or_else(invalid)?;
+                    files.insert(op.mapping.id, file);
+                    names.insert(op.mapping.id, op.mapping.clone());
                 }
             } else if matches!(op.outcome, Outcome::Removed(_)) {
                 if !pair.files.contains_key(&op.mapping.id)
@@ -490,8 +493,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=7 => (),
-            8.. => return Err(io::Error::other(NEWER)),
+            1..=8 => (),
+            9.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -525,13 +528,12 @@ impl Journal {
         if version < 6 {
             tx.execute_batch(
                 "CREATE TABLE restores (scope BLOB NOT NULL, id INTEGER NOT NULL,
-                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=6;",
+                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;",
             )
             .map_err(sql)?;
         }
-        if version < 7 {
-            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
+        if version < 8 {
+            tx.execute_batch("PRAGMA user_version=8;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;
@@ -628,13 +630,19 @@ impl Journal {
     }
 
     /// Files whose last download is still recorded as present, and where it went.
-    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, (Receipt, PathBuf)> {
+    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, Installed<'_>> {
         let files = self.downloads.get(key).into_iter();
         let files = files.flat_map(|pair| &pair.files);
         files
             .filter_map(|(&id, op)| match op.outcome {
                 Outcome::Committed(file) | Outcome::Recovered(file) => {
-                    Some((id, (file, op.local_path())))
+                    let installed = Installed {
+                        file,
+                        parent: op.directory.parent,
+                        folder: op.place().map_or(Path::new(""), |(_, path)| path),
+                        name: &op.mapping,
+                    };
+                    Some((id, installed))
                 }
                 _ => None,
             })

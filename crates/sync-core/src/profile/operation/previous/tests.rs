@@ -97,6 +97,32 @@ fn a_replaced_version_is_deleted_after_30_days() -> io::Result<()> {
 }
 
 #[test]
+fn a_replaced_version_is_deleted_on_time_after_the_file_got_a_new_place() -> io::Result<()> {
+    for apart in [false, true] {
+        let (mut pair, request, copy, at) = updated(apart)?;
+        fs::rename(pair.local.join("a"), pair.local.join("z"))?;
+        pair.catalog = listing(&[(2, "z", b"new")])?;
+        for _ in 0..2 {
+            assert_eq!(pair.survey()?, []);
+            pair.profile.reads.wait_idle();
+        }
+        let moved = pair.profile.latest(7)?.expect("a new place");
+        assert_eq!(moved.mapping.local, "z");
+        let mut pair = pair.reopen()?;
+        let old = pair.profile.operation(7, &request)?;
+        assert_eq!(old.replaced_at, Some(at));
+        pass(&mut pair.profile, at + DAYS_30 - SECOND)?;
+        assert_eq!(fs::read(&copy)?, OLD);
+        pair.profile.cleaning.last = None;
+        pass(&mut pair.profile, at + DAYS_30)?;
+        assert!(!copy.try_exists()?);
+        assert_eq!(fs::read(pair.local.join("z"))?, b"new");
+        assert_eq!(pair.survey()?, []);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_replaced_version_keeps_its_time_when_the_file_is_deleted_and_restored() -> io::Result<()> {
     for apart in [false, true] {
         for restored in [false, true] {
