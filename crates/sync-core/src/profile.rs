@@ -561,6 +561,11 @@ impl Profile {
                     } else {
                         self.journal.folders(&key)
                     },
+                    cancelled: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.cancelled(&key, catalog)
+                    },
                     restoring: self.journal.restoring(&key),
                     known: if alone {
                         Default::default()

@@ -132,6 +132,10 @@ impl Catalog {
             .filter(|_| inside)
     }
 
+    pub(crate) fn is_folder(&self, id: u64) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.directory)
+    }
+
     pub(crate) fn contains(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }
@@ -205,6 +209,11 @@ impl Catalog {
                 let path = self.entries.get(folder)?.path.strip_prefix(base?).ok()?;
                 Some((*folder, path))
             })
+    }
+
+    pub(crate) fn versions(&self) -> impl Iterator<Item = (u64, Version)> {
+        let entries = self.entries.iter();
+        entries.filter_map(|(&id, entry)| Some((id, entry.version?)))
     }
 
     pub(crate) fn version(&self, id: u64) -> Option<Version> {

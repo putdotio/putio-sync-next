@@ -348,9 +348,9 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
     let folder = pair.local.join("Shows/Old");
     assert_eq!(std::fs::read(folder.join("a"))?, b"one");
 
-    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     pair.catalog = nested(&FILES)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     for id in [3, 4] {
         let source = pair.source()?;
         let request = pair
@@ -359,6 +359,7 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
         assert_eq!(request, None);
     }
     assert!(!pair.local.join("Shows").try_exists()?);
+    assert_eq!(pair.survey()?, []);
 
     std::fs::create_dir_all(&folder)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
@@ -861,6 +862,15 @@ enum Then {
     Deleted,
 }
 
+impl Pair {
+    /// Sync ended the request itself, so its file is not one that the user deleted or cancelled.
+    fn lists_no_deleted_file(&mut self, case: &str) -> io::Result<()> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        assert_eq!(plan.items.len(), plan.changes, "{case}");
+        Ok(())
+    }
+}
+
 fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     use Then::{
         ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
@@ -916,6 +926,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         pair.catalog = listing(&[(2, "a", b"newest")])?;
         let films = pair.films();
         pair.configure(&films)?;
+        pair.lists_no_deleted_file(&case)?;
         for _ in 0..3 {
             for next in pair.survey()? {
                 let request = match next {
@@ -937,6 +948,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         wanted = found.clone();
     }
     assert_eq!(found, wanted, "{case}");
+    pair.lists_no_deleted_file(&case)?;
     for _ in 0..3 {
         let next = pair.survey()?;
         pair.profile.reads.wait_idle();
