@@ -42,6 +42,11 @@ enum Break {
 }
 
 impl Break {
+    /// Whether a transfer with this fault ends at once, also while files are held.
+    fn refuses(self) -> bool {
+        !matches!(self, Self::CutReply | Self::ShortListing)
+    }
+
     fn fault(self) -> Fault {
         match self {
             Self::LostReply => Fault::LostReply,
@@ -205,7 +210,7 @@ struct App {
     counter: usize,
     /// The requests since the start of the look.
     requested: usize,
-    /// The request that fails, counted the same way.
+    /// The request that ends without any bytes, counted the same way.
     failing: Option<usize>,
     deadline: Instant,
     marker: (PathBuf, u64),
@@ -752,7 +757,10 @@ impl App {
         self.mark().map_err(broken("remote-edit"))?;
         self.requests()?;
         self.requested = 0;
-        self.failing = look.fault.map(|(skip, _)| skip);
+        self.failing = look
+            .fault
+            .filter(|(_, kind)| kind.refuses())
+            .map(|(skip, _)| skip);
         let settled = self.expect()?;
         let mut seen = Seen {
             arrived: !settled.arrives.is_empty(),
