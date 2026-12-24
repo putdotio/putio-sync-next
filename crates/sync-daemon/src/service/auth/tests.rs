@@ -374,6 +374,9 @@ enum Gate {
     StopBeforeLastReply(std::path::PathBuf),
 }
 
+/// A busy CI machine can stand still for several seconds. Only a real hang takes this long.
+const HANG: Duration = Duration::from_secs(30);
+
 struct Server {
     transport: Https,
     certificate: Vec<u8>,
@@ -422,8 +425,8 @@ impl Server {
         let worker = thread::spawn(move || {
             for incoming in listener.incoming() {
                 let tcp = incoming.unwrap();
-                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_read_timeout(Some(HANG)).unwrap();
+                tcp.set_write_timeout(Some(HANG)).unwrap();
                 if tcp.peek(&mut [0]).unwrap() == 0 {
                     break;
                 }
@@ -492,9 +495,7 @@ impl Server {
                 if matches!(&pause, Some(Gate::Pause(route)) if *route == expected.route) {
                     pause = None;
                     notify.send(()).unwrap();
-                    resume
-                        .recv_timeout(Duration::from_secs(8))
-                        .expect("release scan");
+                    resume.recv_timeout(HANG).expect("release scan");
                 }
                 if queue.is_empty()
                     && let Some(Gate::StopBeforeLastReply(root)) = &pause

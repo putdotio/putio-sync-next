@@ -637,3 +637,31 @@ async fn a_fault_that_never_happens_fails_the_run() {
     let peer = Peer::new().unwrap();
     peer.cloud.fail(0, Fault::CutUpload);
 }
+
+/// A problem with the item itself has the status of a success, so the error has none.
+#[tokio::test]
+async fn a_move_keeps_the_id_and_the_time_and_reports_a_taken_name_in_a_list() -> Result {
+    let mut peer = Peer::new()?;
+    peer.cloud.allow_renames();
+    let (folder, file) = (FileId::new(peer.folder), FileId::new(peer.file));
+    let taken = peer.cloud.library(|library| library.file(0, "FILM.mkv", 1));
+    let before = peer.client.file(file).await?;
+    for (id, to, status) in [
+        (file, FileId::ROOT, None),
+        (FileId::new(99), FileId::ROOT, None),
+        (file, FileId::new(99), Some(404)),
+    ] {
+        let error = peer.client.move_file(id, to).await.unwrap_err();
+        assert_eq!((error.kind, error.status), (ErrorKind::Api, status));
+        assert_eq!(peer.client.file(file).await?, before);
+    }
+    peer.cloud.library(|library| library.remove(taken))?;
+    let old = peer.client.file(folder).await?;
+    peer.client.move_file(file, FileId::ROOT).await?;
+    let after = peer.client.file(file).await?;
+    assert_eq!(after.parent, Some(FileId::ROOT));
+    let parent = before.parent;
+    assert_eq!(putio_sdk::File { parent, ..after }, before);
+    assert_ne!(peer.client.file(folder).await?.updated_at, old.updated_at);
+    Ok(())
+}
