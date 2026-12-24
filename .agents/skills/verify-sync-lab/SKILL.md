@@ -71,7 +71,7 @@ Keep them that way. A shared helper would share its bugs.
 | put.io | [stand-in](../../../crates/sync-lab/src/cloud.rs) built from the SDK contracts |
 | DNS, certificates, system credential store | [replaced](../../../crates/sync-lab/src/host.rs) |
 | Request limit window | two seconds instead of one minute |
-| Downloads and uploads | the daemon refuses them until [#19](https://github.com/putdotio/putio-sync-next/issues/19) and [#20](https://github.com/putdotio/putio-sync-next/issues/20). "Sync settles" and Cancel wait for them too. The [transfer tests](../../../crates/sync-lab/tests/transfers.rs) check only the stand-in and the SDK |
+| Uploads | the daemon refuses them until [#20](https://github.com/putdotio/putio-sync-next/issues/20). Cancel waits for a later step of [#19](https://github.com/putdotio/putio-sync-next/issues/19). The [transfer tests](../../../crates/sync-lab/tests/transfers.rs) check only the stand-in and the SDK |
 | Edits or a kill in the middle of a scan | untested. The tests cover only Stop, logout and a lost client |
 | A second real volume | use `verify-drive-replacement` |
 | Keychain and Secret Service | use `verify-native-vault` |

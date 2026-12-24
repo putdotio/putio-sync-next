@@ -267,7 +267,7 @@ fn describe(snapshot: Snapshot) -> String {
                     preview.token
                 ));
             }
-            text.push_str(&format!("\nExcluded copies stay in place. After you apply, download folders start to download. Two-way folders only show a plan for now.\nConfirm with: folders apply {}", preview.token));
+            text.push_str(&format!("\nExcluded copies stay in place. After you apply, download folders that are not paused start to download. Two-way folders only show a plan for now.\nConfirm with: folders apply {}", preview.token));
         }
     }
     text
