@@ -4,6 +4,7 @@ use putio_sdk::{Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::time::Duration;
+use sync_core::folders::listed_name;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -60,9 +61,10 @@ impl Tree {
         } else {
             *self.paths.get(&parent).ok_or_else(incomplete)?
         };
-        let size = prefix + file.name.len() + 1;
+        let listed = listed_name(file.id, &file.name, file.folder);
+        let size = prefix + listed.len().max(file.name.len()) + 1;
         self.bytes += size;
-        if self.entries.len() >= MAX_ITEMS || size > 4096 || self.bytes > 32 * 1024 * 1024 {
+        if self.entries.len() >= MAX_ITEMS || self.bytes > 32 * 1024 * 1024 {
             return Err(too_large());
         }
         self.paths.insert(file.id, size);
@@ -107,7 +109,7 @@ impl Auth {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
-            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > 64 {
+            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > MAX_DIRECTORIES {
                 return Err(incomplete());
             }
             let optional_root = !required && chain.is_empty();
