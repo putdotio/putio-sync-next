@@ -73,6 +73,7 @@ jobs:
           test "$CHECKED_OUT" = "$APFS_REVISION"
           echo "APFS revision=$CHECKED_OUT"
       - name: Install pinned Rust and fetch locked dependencies
+        timeout-minutes: 8
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
