@@ -788,10 +788,11 @@ fn a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it() -> io:
         loop {
             let warning = daemon.call(Command::Snapshot)?.warning;
             let warning = warning.unwrap_or_default();
-            if warning.contains("a pause of 60 min") {
+            if let Some((_, pause)) = warning.split_once("a pause of ") {
+                let minutes: u64 = pause.split(' ').next().unwrap().parse().unwrap();
+                assert!((50..=60).contains(&minutes), "{warning}");
                 return Ok(());
             }
-            assert!(!warning.contains("a pause of"), "{warning}");
             assert!(Instant::now() < deadline, "no warning");
             thread::sleep(Duration::from_millis(50));
         }

@@ -535,6 +535,9 @@ impl Journal {
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;
+        for scope in ["api", "media"] {
+            Deadlines::read(&tx, scope, SystemTime::now())?;
+        }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;

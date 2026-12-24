@@ -354,8 +354,8 @@ pub(in crate::profile) mod directory_sync {
 #[test]
 fn a_saved_wait_ends_within_one_hour_also_after_a_clock_change() -> io::Result<()> {
     let hour = Duration::from_secs(3600);
-    let start = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
-    for far in [1_900_003_601, 1_900_000_600_000, i64::MAX] {
+    let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for far in [1_700_003_601, 1_700_000_600_000, i64::MAX] {
         let dir = profile()?;
         for scope in ["api", "media"] {
             database(dir.path())
@@ -386,6 +386,37 @@ fn a_saved_wait_ends_within_one_hour_also_after_a_clock_change() -> io::Result<(
         limits.record_media(far, again)?;
         drop(limits);
         expect(again, again + hour)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_a_profile_starts_the_last_hour_of_both_saved_waits() -> io::Result<()> {
+    let dir = profile()?;
+    let seconds = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        i64::try_from(now.as_secs()).unwrap()
+    };
+    for scope in ["api", "media"] {
+        database(dir.path())
+            .execute(
+                "INSERT INTO deadlines VALUES (?1,?2,0)",
+                params![scope, seconds() + 365 * 24 * 3600],
+            )
+            .unwrap();
+    }
+    let before = seconds();
+    drop(Profile::open(dir.path())?);
+    let hour = before + 3600..=seconds() + 3600;
+    for scope in ["api", "media"] {
+        let until: i64 = database(dir.path())
+            .query_row(
+                "SELECT seconds FROM deadlines WHERE scope=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(hour.contains(&until), "{scope}: {until} not in {hour:?}");
     }
     Ok(())
 }
