@@ -112,7 +112,7 @@ YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clea
 
 `cargo test --frozen -p sync-lab --test live` runs the same steps against the stand-in, with the failures that the check must catch.
 
-## Hunt for plan bugs
+## Hunt for bugs
 
 Linux and macOS only. Install [Tear 0.4.0](https://github.com/anomalyco/tear/releases/tag/v0.4.0) first.
 A hunt runs generated edits, faults and restarts against the shipped daemon and a local put.io stand-in.
@@ -120,9 +120,14 @@ A hunt runs generated edits, faults and restarts against the shipped daemon and 
 ```sh
 cargo xtask lab hunt --runs 1000
 cargo xtask lab replay TOKEN --twice
+cargo xtask lab hunt downloads --runs 100
+cargo xtask lab replay downloads TOKEN
 ```
 
+The first hunt checks plans and settings. The second lets the daemon download into a download-only folder, and takes about a second for each run.
+
 A hunt prints its seed. A failure prints a replay token for the same revision.
+A download run also depends on timing, so replay a token several times before you trust a pass. Add `--no-shrink` to stop at the first failure at once.
 Exit `1` means it found a failure, or ran too few times to reach every case. Use at least 100 runs. Exit `3` means it could not run.
 
 ## Check that the lab still finds bugs

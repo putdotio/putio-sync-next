@@ -36,6 +36,8 @@ enum Catch {
     Core(&'static str),
     /// The hunt, by any of these checks.
     Hunt(&'static [&'static str]),
+    /// The same for the hunt while the daemon downloads.
+    Downloads(&'static [&'static str]),
 }
 
 struct Bug {
@@ -434,6 +436,38 @@ const BUGS: &[Bug] = &[
         to: "",
         catch: Catch::Test("downloads", "a_refused_file_waits_after_three_attempts_across_checks_and_restarts"),
     },
+    Bug {
+        breaks: FILES,
+        name: "a look at put.io deletes the local file of a conflict",
+        file: REMOVALS,
+        from: "            if waiting.contains(&id) || ending(item) {",
+        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id) || ending(item) {",
+        catch: Catch::Downloads(&["user-bytes-are-kept"]),
+    },
+    Bug {
+        breaks: "a deleted file stays deleted",
+        name: "a deleted version downloads again",
+        file: REMOVALS,
+        from: "previous if item.action == Action::Download && !deleted.contains(&id) => {",
+        to: "_ if item.action == Action::Download && self.journal.download(&key, id)?.is_some() => survey.next.push_back(Next::Download(id)),\n                previous if item.action == Action::Download && !deleted.contains(&id) => {",
+        catch: Catch::Downloads(&["only-new-files-transfer", "deleted-files-stay-deleted"]),
+    },
+    Bug {
+        breaks: STOP,
+        name: "downloads continue after Stop and a restart",
+        file: SERVICE,
+        from: "    let mut wakeups = auth::Wakeups::new(&inbox);\n",
+        to: "    let mut wakeups = auth::Wakeups::new(&inbox);\n    profile.stop(false)?;\n",
+        catch: Catch::Downloads(&["stop-holds"]),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a file that failed is never tried again",
+        file: DOWNLOADS,
+        from: "        self.survey = self.survey.into_iter().chain(later.until).min();\n",
+        to: "",
+        catch: Catch::Downloads(&["sync-settles"]),
+    },
 ];
 
 impl Bug {
@@ -518,7 +552,9 @@ impl Copy {
     /// Build only what the check runs.
     fn build(&self, catch: &Catch) -> Result<(), String> {
         let mut command = match catch {
-            Catch::Hunt(_) => self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"]),
+            Catch::Hunt(_) | Catch::Downloads(_) => {
+                self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"])
+            }
             Catch::Test(file, _) => self.cargo(&["test", "--no-run", "--test", file]),
             Catch::Core(_) => self.cargo(&["test", "--no-run", "--lib"]),
         };
@@ -542,12 +578,13 @@ impl Copy {
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--lib"])
                 .args(["--", "--exact", name])
                 .output(),
-            Catch::Hunt(_) => {
+            Catch::Hunt(_) | Catch::Downloads(_) => {
+                let (test, runs) = catch.hunt();
                 let host = self.target.join("debug/lab-host");
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
                 Command::new("tear")
                     .args(["test", "--host", &format!("'{host}'")])
-                    .args(["--runs", "300", "--seed", HUNT_SEED])
+                    .args(["--test", test, "--runs", runs, "--seed", HUNT_SEED])
                     .output()
             }
         };
@@ -561,7 +598,7 @@ impl Catch {
     fn package(&self) -> &'static str {
         match self {
             Self::Core(_) => "sync-core",
-            Self::Test(..) | Self::Hunt(_) => "sync-lab",
+            Self::Test(..) | Self::Hunt(_) | Self::Downloads(_) => "sync-lab",
         }
     }
 
@@ -570,6 +607,15 @@ impl Catch {
         match self {
             Self::Test(_, name) | Self::Core(name) => name,
             Self::Hunt(_) => "hunt",
+            Self::Downloads(_) => "hunt downloads",
+        }
+    }
+
+    /// The generated test, and how often it runs. A run with downloads takes longer.
+    fn hunt(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Downloads(_) => (super::DOWNLOADS, "60"),
+            _ => (super::PLANS, "300"),
         }
     }
 
@@ -579,7 +625,7 @@ impl Catch {
             Self::Test(_, name) | Self::Core(name) => {
                 text.contains(&format!("test {name} ... FAILED"))
             }
-            Self::Hunt(checks) => text.lines().any(|line| {
+            Self::Hunt(checks) | Self::Downloads(checks) => text.lines().any(|line| {
                 let failure = line.trim().strip_prefix("failed: assert:");
                 let end = |c: char| c == '@' || c == ' ';
                 let check = failure.and_then(|failure| failure.split(end).next());
@@ -591,14 +637,17 @@ impl Catch {
     fn passed_in(&self, text: &str) -> bool {
         match self {
             Self::Test(_, name) | Self::Core(name) => text.contains(&format!("test {name} ... ok")),
-            Self::Hunt(_) => text.contains("300/300 passed"),
+            Self::Hunt(_) | Self::Downloads(_) => {
+                let (_, runs) = self.hunt();
+                text.contains(&format!("{runs}/{runs} passed"))
+            }
         }
     }
 
     fn name(&self) -> String {
         match self {
             Self::Test(_, name) | Self::Core(name) => (*name).into(),
-            Self::Hunt(checks) => checks.join(" or "),
+            Self::Hunt(checks) | Self::Downloads(checks) => checks.join(" or "),
         }
     }
 }
@@ -607,7 +656,11 @@ impl Catch {
 /// checks without a bug, and a clean hunt is slow.
 fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
     let (index, count) = part(shard)?;
-    bugs.sort_by_key(|bug| !matches!(bug.catch, Catch::Hunt(_)));
+    bugs.sort_by_key(|bug| match bug.catch {
+        Catch::Hunt(_) => 0,
+        Catch::Downloads(_) => 1,
+        _ => 2,
+    });
     let edge = |index: usize| index * bugs.len() / count;
     let bugs = bugs[edge(index)..edge(index + 1)].to_vec();
     (!bugs.is_empty()).then_some(bugs)
