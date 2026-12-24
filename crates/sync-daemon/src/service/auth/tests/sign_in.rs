@@ -503,7 +503,7 @@ fn a_mark_that_cannot_be_read_never_removes_a_new_sign_in() {
                 let mode = std::fs::Permissions::from_mode(mode);
                 std::fs::set_permissions(&mark, mode).unwrap();
             };
-            access(if changes { 0o200 } else { 0o000 });
+            access(0o000);
             let steps = Steps {
                 vault: vault.clone(),
                 dir: Rc::new(dir),
@@ -515,6 +515,7 @@ fn a_mark_that_cannot_be_read_never_removes_a_new_sign_in() {
                 token_id: 52,
             };
             let token = AccessToken::new(TOKEN.into()).unwrap();
+            writable(&steps.dir, changes);
             let saved = store(&steps.dir, &steps).save(&session, &token);
             writable(&steps.dir, true);
             assert!(saved.is_err());
@@ -533,4 +534,42 @@ fn a_mark_that_cannot_be_read_never_removes_a_new_sign_in() {
             api.done();
         }
     });
+}
+
+#[test]
+fn a_mark_that_is_no_regular_file_never_changes_another_file_or_blocks() {
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::symlink;
+    let (done, ended) = std::sync::mpsc::channel();
+    let work = thread::spawn(move || {
+        for pipe in [false, true] {
+            for (link, gone) in [("signed-out", false), ("signed-out.new", true)] {
+                let (dir, vault) = (tempfile::tempdir().unwrap(), saved());
+                let (other, path) = (dir.path().join("other"), dir.path().join(link));
+                std::fs::write(&other, "removed").unwrap();
+                if pipe {
+                    nix::unistd::mkfifo(&path, Mode::S_IRWXU).unwrap();
+                } else {
+                    symlink(&other, &path).unwrap();
+                }
+                let store = store(&dir, &vault);
+                assert_eq!(store.signed_out(), None);
+                if !gone {
+                    assert_eq!(store.load_quietly().err(), Some(Failure::Unavailable));
+                }
+                vault.locked.set(!gone);
+                assert_eq!(store.remove().is_ok(), gone);
+                assert_eq!(store.signed_out(), Some(gone));
+                let mark = std::fs::symlink_metadata(dir.path().join("signed-out")).unwrap();
+                assert!(mark.is_file());
+                assert_eq!(std::fs::read(&other).unwrap(), b"removed");
+            }
+        }
+        done.send(()).unwrap();
+    });
+    let result = ended.recv_timeout(Duration::from_secs(10));
+    if result != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        work.join().unwrap();
+    }
+    result.expect("a pipe blocked the mark");
 }
