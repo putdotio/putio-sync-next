@@ -307,13 +307,19 @@ fn an_interrupted_update_ends_after_a_restart_and_the_other_files_follow() -> io
     });
     case.lab.cloud.set_link(Link::default());
     sent(&case.lab.cloud);
-    let _daemon = case.start()?;
-    case.wait("no undo", |found| {
-        Ok(film
-            .iter()
-            .all(|(path, bytes)| found.get(path) == Some(bytes)))
-    })?;
-    case.synced()?;
+    let daemon = case.start()?;
+    let listed = case.listed()?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut finished = false;
+    while !finished {
+        let status = daemon.call(Command::Snapshot)?;
+        let mut pairs = status.folders.iter().flat_map(|folders| &folders.pairs);
+        finished = status.warning.is_none() && pairs.all(|pair| pair.downloads.is_none());
+        assert!(Instant::now() < deadline, "{:?}", status.warning);
+    }
+    let found = files(&case.local)?;
+    assert!(film.keys().all(|path| found.contains_key(path)), "no undo");
+    assert!(found == listed, "status looks finished too early");
     assert_eq!(sent(&case.lab.cloud).len(), 1);
     Ok(())
 }
