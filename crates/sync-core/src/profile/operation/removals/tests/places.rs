@@ -67,6 +67,46 @@ fn a_survey_waits_for_the_bytes_of_every_moved_file() -> io::Result<()> {
 }
 
 #[test]
+fn a_folder_made_again_with_its_files_keeps_getting_new_versions() -> io::Result<()> {
+    for restart in [false, true] {
+        let mut pair = Pair::with(&[A, B])?;
+        fs::create_dir(pair.local.join("copy"))?;
+        for name in ["a", "b"] {
+            pair.rename(&format!("Old/{name}"), &format!("copy/{name}"))?;
+        }
+        fs::remove_dir(pair.local.join("Old"))?;
+        pair.rename("copy", "Old")?;
+        if restart {
+            assert_eq!(pair.lists(&[A, B])?, [0; 0]);
+            pair = pair.reopen()?;
+        }
+        assert_eq!(pair.lists(&[(2, OLD, "a", b"second"), B])?, [2]);
+        assert_eq!(
+            pair.tree()?,
+            tree(&[("Old/a", "second"), ("Old/b", "other")])
+        );
+        assert_eq!(pair.actions()?, []);
+        pair.reopen()?;
+    }
+
+    let mut pair = Pair::with(&[A, B])?;
+    let recorded = pair.key()?;
+    let folder = |pair: &Pair| {
+        let op = pair.profile.journal.last_download(&recorded, 2);
+        op.expect("a record").identity
+    };
+    let before = folder(&pair);
+    fs::create_dir(pair.local.join("copy"))?;
+    pair.rename("Old/a", "copy/a")?;
+    fs::remove_dir_all(pair.local.join("Old"))?;
+    pair.rename("copy", "Old")?;
+    fs::write(pair.local.join("Old/a"), b"two")?;
+    pair.lists(&[A, B])?;
+    assert_eq!(folder(&pair), before, "an edited file is not recorded");
+    Ok(())
+}
+
+#[test]
 fn two_files_never_take_one_name() -> io::Result<()> {
     let listed = [(2, NEW, "z", &b"one"[..]), (3, NEW, "Z", b"other")];
     let mut pair = Pair::with(&[A, B])?;
