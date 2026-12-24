@@ -30,8 +30,15 @@ const EVERY: Duration = Duration::from_secs(3600);
 const STEPS: u32 = 16;
 const POLL: Duration = Duration::from_millis(3);
 const AGAIN: Duration = Duration::from_millis(400);
-/// For one step. Tear ends a step after ten seconds, without a reason.
-const DEADLINE: Duration = Duration::from_secs(9);
+/// The longest time without a request from a daemon that still has to bring files.
+const STALL: Duration = Duration::from_secs(9);
+
+/// For one step. Tear ends a step a second later, without a reason.
+fn limit() -> Duration {
+    let tear = std::env::var("TEAR_CALL_TIMEOUT_MS").ok();
+    let tear = tear.and_then(|text| text.parse().ok()).unwrap_or(10_000);
+    Duration::from_millis(tear).saturating_sub(Duration::from_secs(1))
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Break {
@@ -321,7 +328,7 @@ impl App {
             counter: 0,
             requested: 0,
             failing: None,
-            deadline: Instant::now() + DEADLINE,
+            deadline: Instant::now() + limit(),
             marker: Default::default(),
             markers: BTreeSet::new(),
         })
@@ -1004,8 +1011,12 @@ impl App {
         let (mut during, mut fault) = (look.during, look.fault);
         let deadline = self.deadline;
         let mut ask = None;
+        let mut active = (self.requested, Instant::now());
         loop {
             let found = self.watch(&mut progress)?;
+            if active.0 != self.requested {
+                active = (self.requested, Instant::now());
+            }
             let missing = self.missing(&found, &progress.settled);
             let mut open = self.open_transfers(&found, &progress.settled);
             let due = |when: &When| match when {
@@ -1042,7 +1053,7 @@ impl App {
                 let _ = self.command(Self::retry)?;
                 ask = Some(Instant::now() + AGAIN);
             }
-            if Instant::now() > deadline {
+            if Instant::now() > deadline || active.1.elapsed() > STALL {
                 let status = self.daemon()?.call(Command::Snapshot);
                 let warning = status.map(|status| status.warning);
                 let text = format!("{} is missing, {warning:?}", missing.unwrap_or_default());
@@ -1084,7 +1095,7 @@ impl App {
     }
 
     fn act(&mut self, step: &Step) -> Result<Reply, Failure> {
-        self.deadline = Instant::now() + DEADLINE;
+        self.deadline = Instant::now() + limit();
         let looks = match step {
             Step::Look(look) => (!self.stopped).then_some(look),
             Step::Start(look) => (self.stopped && self.daemon.is_some()).then_some(look),

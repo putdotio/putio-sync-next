@@ -1,6 +1,6 @@
 //! Known bugs that the lab must catch. Each one changes a scratch copy of the sources.
 
-use super::{HUNT_SEED, part, target, tear};
+use super::{HUNT_SEED, STEP, part, target, tear};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -650,6 +650,7 @@ impl Copy {
                 let host = self.target.join("debug/lab-host");
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
                 Command::new("tear")
+                    .env(STEP[0], STEP[1])
                     .args(["test", "--host", &format!("'{host}'")])
                     .args(["--test", test, "--runs", runs, "--seed", HUNT_SEED])
                     .arg("--no-shrink")

@@ -10,6 +10,8 @@ const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
+/// Milliseconds for one step of a hunt. A busy machine needs more than the ten seconds of Tear.
+const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
 const PLANS: &str = "plans";
 const DOWNLOADS: &str = "downloads";
 const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
@@ -217,6 +219,7 @@ fn hunt(options: &[String]) -> Result<ExitCode, String> {
     let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
     eprintln!("tear test {}", options.join(" "));
     let status = Command::new("tear")
+        .env(STEP[0], STEP[1])
         .args(["test", "--host", &format!("'{host}'")])
         .args(options)
         .status()
