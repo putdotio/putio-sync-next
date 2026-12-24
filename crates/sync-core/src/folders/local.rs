@@ -98,6 +98,11 @@ pub(crate) fn directory_key(file: &File) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&identity(file)?)?)
 }
 
+pub(super) fn directory_inode(key: &[u8]) -> Option<u64> {
+    let identity: Identity = serde_json::from_slice(key).ok()?;
+    Some(identity.inode)
+}
+
 pub(super) fn staging_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_bytes();
     bytes.len() == STAGING.len() + 32

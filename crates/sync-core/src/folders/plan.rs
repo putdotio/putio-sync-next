@@ -72,6 +72,12 @@ pub(crate) struct Subfolder {
 }
 
 impl Subfolder {
+    /// The inode of the folder with this key.
+    pub(super) fn inode(key: &[u8]) -> Option<u64> {
+        let (_, dir): (Self, Vec<u8>) = serde_json::from_slice(key).ok()?;
+        local::directory_inode(&dir)
+    }
+
     pub(crate) fn key(&self, dir: &File) -> io::Result<Vec<u8>> {
         self.key_of(local::directory_key(dir)?)
     }
