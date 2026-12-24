@@ -790,7 +790,7 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
             "{pair}: {path} is now {listed} on put.io. You removed that folder here, so Sync leaves the file where it is."
         ),
         Reason::Unusable => format!(
-            "{pair}: Sync cannot move {path} to {listed}, because this computer cannot use that name. Change the name on put.io."
+            "{pair}: Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. Change it on put.io."
         ),
         Reason::Failed(error) => {
             format!("{pair}: Sync cannot move {path} to {listed}. {error}")

@@ -81,7 +81,8 @@ pub enum Reason {
     Elsewhere,
     /// Somebody removed the new folder here.
     FolderRemoved,
-    /// This computer needs another name for the file or one of its folders.
+    /// This computer needs another name for the file or one of its folders, or the path is too long
+    /// or too deep.
     Unusable,
     Failed(String),
 }
