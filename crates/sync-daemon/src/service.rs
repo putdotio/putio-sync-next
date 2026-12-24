@@ -247,7 +247,9 @@ fn serve(
             let result = result.map(|mut snapshot| {
                 fetches.show(&mut snapshot);
                 if !snapshot.stopped {
-                    snapshot.warning = snapshot.warning.or_else(|| fetches.warning(&profile));
+                    let looking = fetches.looking(&snapshot);
+                    let warning = snapshot.warning.or_else(|| fetches.warning(&profile));
+                    snapshot.warning = warning.or(looking);
                 }
                 snapshot
             });

@@ -216,6 +216,11 @@ impl Pair {
         }
     }
 
+    /// The folders were never compared, or are compared next.
+    fn looks(&self) -> bool {
+        self.source.is_none() || self.survey.is_some_and(|at| at <= Instant::now())
+    }
+
     fn recovered(&mut self) {
         if self.full.is_none() && self.checks.failures == 0 {
             self.trouble = None;
@@ -276,6 +281,8 @@ pub(super) struct Downloads {
     /// A survey can be followed by many others. A download may start between two of them.
     surveyed: bool,
 }
+
+const LOOKING: &str = "Looking for changes on put.io.";
 
 /// More work is ready.
 const NOW: Option<Duration> = Some(Duration::ZERO);
@@ -344,15 +351,31 @@ impl Downloads {
         let Some(folders) = snapshot.folders.as_mut().filter(|_| !snapshot.stopped) else {
             return;
         };
-        if self.current.map(|(account, _)| account) != Some(folders.account) {
-            return;
-        }
         for shown in folders.pairs.iter_mut().filter(|shown| !shown.paused) {
-            let pair = self.pairs.get(&shown.name).filter(|pair| {
-                pair.settings.local == shown.local && pair.settings.remote == shown.remote
-            });
+            let pair = self.pair(folders.account, shown);
             shown.downloads = pair.and_then(|pair| self.progress(&shown.name, pair));
         }
+    }
+
+    fn pair(&self, account: u64, shown: &sync_client::Pair) -> Option<&Pair> {
+        self.current.filter(|(current, _)| *current == account)?;
+        self.pairs.get(&shown.name).filter(|pair| {
+            pair.settings.local == shown.local && pair.settings.remote == shown.remote
+        })
+    }
+
+    /// Say that Sync does not know yet what has to arrive.
+    pub(super) fn looking(&self, snapshot: &sync_client::Snapshot) -> Option<String> {
+        self.schedule?;
+        let folders = snapshot.folders.as_ref()?;
+        let loaded = self.current == Some((folders.account, snapshot.revision));
+        let mut pairs = folders.pairs.iter().filter(|shown| !shown.paused);
+        let looking = pairs.any(|shown| {
+            let unknown = !loaded && shown.mode == sync_client::Mode::Download;
+            let pair = self.pair(folders.account, shown);
+            pair.map_or(unknown, Pair::looks)
+        });
+        looking.then(|| LOOKING.into())
     }
 
     fn progress(&self, name: &str, pair: &Pair) -> Option<sync_client::Downloads> {
@@ -563,7 +586,7 @@ impl Downloads {
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let looking = || Some("Looking for changes on put.io.".into());
+        let looking = || Some(LOOKING.into());
         pending.warning = pending.warning.or(warning).or_else(looking);
         let start = Instant::now();
         let listing = owner.listing(profile, pair.settings.remote);
