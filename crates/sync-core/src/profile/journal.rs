@@ -187,6 +187,15 @@ pub(super) struct Journal {
     downloads: BTreeMap<Vec<u8>, Downloads>,
 }
 
+/// How long Sync honours one wait from put.io before it asks again.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
+/// End a wait that put.io asked for after at most one hour.
+pub fn limit_wait(until: SystemTime, now: SystemTime) -> SystemTime {
+    now.checked_add(LONGEST_WAIT)
+        .map_or(until, |latest| until.min(latest))
+}
+
 #[derive(Clone)]
 pub struct Deadlines(Arc<Database>);
 
@@ -526,6 +535,9 @@ impl Journal {
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;
+        for scope in ["api", "media"] {
+            Deadlines::read(&tx, scope, SystemTime::now())?;
+        }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
@@ -1298,7 +1310,8 @@ impl Deadlines {
     }
 
     fn check_api(db: &Connection) -> io::Result<()> {
-        if Self::read(db, "api")?.is_some_and(|at| at > SystemTime::now()) {
+        let now = SystemTime::now();
+        if Self::read(db, "api", now)?.is_some_and(|at| at > now) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Rate limited. Wait before trying again.",
@@ -1307,12 +1320,12 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "api", deadline)
+    pub fn record_api(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "api", limit_wait(deadline, now))
     }
 
-    pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "media", deadline)
+    pub fn record_media(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "media", limit_wait(deadline, now))
     }
 
     /// Take this before checking whether a download request may be sent.
@@ -1327,7 +1340,7 @@ impl Deadlines {
         let db = self.0.lock()?;
         let mut refusals = self.refusals();
         let late = ticket.0 != refusals.pauses;
-        if let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
+        if let Some(at) = Self::read(&db, "media", now)?.filter(|at| *at > now) {
             return Ok(at);
         }
         let doubled = if late { 0 } else { refusals.in_a_row.min(6) };
@@ -1367,15 +1380,33 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn api(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "api")
+    pub fn api(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "api", now)
     }
 
-    pub fn media(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "media")
+    pub fn media(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "media", now)
     }
 
-    fn read(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
+    /// A saved deadline can be too far ahead after an update or a clock change. Save the shorter
+    /// one, or it would move with the clock.
+    fn read(db: &Connection, scope: &str, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        let Some(saved) = Self::saved(db, scope)? else {
+            return Ok(None);
+        };
+        let at = limit_wait(saved, now);
+        if at < saved {
+            let delay = at.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+            db.execute(
+                "UPDATE deadlines SET seconds=?1,nanos=?2 WHERE scope=?3",
+                params![delay.as_secs(), delay.subsec_nanos(), scope],
+            )
+            .map_err(sql)?;
+        }
+        Ok(Some(at))
+    }
+
+    fn saved(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
         db.query_row(
             "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
             [scope],

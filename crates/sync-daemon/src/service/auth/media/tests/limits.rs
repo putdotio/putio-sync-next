@@ -38,15 +38,21 @@ fn restart_blocks_both_hops_until_the_exact_deadline() -> io::Result<()> {
             },
         );
         let deadlines = open()?.deadlines();
-        assert_eq!(deadlines.api()?, (host == ORIGIN).then(due));
-        assert_eq!(deadlines.media()?, (host == MEDIA).then(due));
+        assert_eq!(
+            deadlines.api(SystemTime::now())?,
+            (host == ORIGIN).then(due)
+        );
+        assert_eq!(
+            deadlines.media(SystemTime::now())?,
+            (host == MEDIA).then(due)
+        );
         {
             let transport = super::super::super::Https::new(reqwest::Client::builder())?;
             transport.attach(deadlines.clone())?;
             transport.set_time(159);
-            assert_eq!(transport.ready(None).is_ok(), host == MEDIA);
+            assert_eq!(transport.ready().is_ok(), host == MEDIA);
             transport.set_time(160);
-            transport.ready(None)?;
+            transport.ready()?;
         }
         serve(deadlines, [], |runtime, media, account| {
             media.clock = || due() - Duration::from_nanos(1);
@@ -95,8 +101,14 @@ fn exhausted_redirect_cannot_start_the_next_request() -> io::Result<()> {
                 assert!(stage.is_empty());
             },
         );
-        assert_eq!(profile.deadlines().api()?, (host == ORIGIN).then(due));
-        assert_eq!(profile.deadlines().media()?, (host == MEDIA).then(due));
+        assert_eq!(
+            profile.deadlines().api(SystemTime::now())?,
+            (host == ORIGIN).then(due)
+        );
+        assert_eq!(
+            profile.deadlines().media(SystemTime::now())?,
+            (host == MEDIA).then(due)
+        );
     }
     Ok(())
 }
@@ -126,7 +138,7 @@ fn successful_origin_at_zero_remaining_defers_metadata_until_restart() -> io::Re
         },
     );
     assert_eq!(stage.get_ref(), b"abc");
-    assert_eq!(open()?.deadlines().api()?, Some(due()));
+    assert_eq!(open()?.deadlines().api(SystemTime::now())?, Some(due()));
     serve(open()?.deadlines(), [], |runtime, media, account| {
         media.clock = due;
         let mut api = api([metadata(b"abc"), metadata(b"abc"), metadata(b"abc")]);
@@ -167,7 +179,7 @@ fn journal_failure_stops_before_body_and_keeps_the_client_blocked() -> io::Resul
             assert!(stage.is_empty());
         },
     );
-    assert_eq!(profile.deadlines().media()?, None);
+    assert_eq!(profile.deadlines().media(SystemTime::now())?, None);
     Ok(())
 }
 
@@ -215,15 +227,18 @@ fn refusals_without_a_wait_time_pause_only_downloads_for_longer_each_time() -> i
                 for (pause, _) in pauses {
                     ask(busy);
                     let due = clock.get() + pause;
-                    assert_eq!(deadlines.media().unwrap(), Some(at(due)));
-                    assert_eq!(deadlines.api().unwrap(), None);
+                    assert_eq!(deadlines.media(SystemTime::now()).unwrap(), Some(at(due)));
+                    assert_eq!(deadlines.api(SystemTime::now()).unwrap(), None);
                     clock.set(due - 1);
                     ask(busy);
                     clock.set(due);
                 }
                 ask(None);
                 ask(busy);
-                assert_eq!(deadlines.media().unwrap(), Some(at(clock.get() + 1)));
+                assert_eq!(
+                    deadlines.media(SystemTime::now()).unwrap(),
+                    Some(at(clock.get() + 1))
+                );
             },
         );
     }
@@ -272,8 +287,8 @@ fn a_pause_that_starts_while_a_request_leaves_is_not_doubled_by_its_reply() -> i
     let root = profile_root()?;
     let deadlines = Profile::open(root.path())?.deadlines();
     let at = |millis: u64| now() + Duration::from_millis(millis);
-    deadlines.record_api(at(0))?;
-    deadlines.record_media(at(0))?;
+    deadlines.record_api(at(0), SystemTime::now())?;
+    deadlines.record_media(at(0), SystemTime::now())?;
     let other = deadlines.media_ticket();
     let refused = || (Some(0), reply(429, "Content-Length: 0", ""));
     serve_at(
@@ -285,12 +300,12 @@ fn a_pause_that_starts_while_a_request_leaves_is_not_doubled_by_its_reply() -> i
             let mut media = Media::new(media.client.clone(), deadlines.clone(), || {
                 calls.set(calls.get() + 1);
                 match calls.get() {
-                    1 => at(0),
-                    2 => {
+                    1 | 2 => at(0),
+                    3 => {
                         assert_eq!(deadlines.refuse_media(other, at(0)).unwrap(), at(1_000));
                         at(0)
                     }
-                    3 => at(1_500),
+                    4 => at(1_500),
                     _ => at(3_000),
                 }
             });
@@ -299,7 +314,7 @@ fn a_pause_that_starts_while_a_request_leaves_is_not_doubled_by_its_reply() -> i
                     .block_on(media.stream(account, FILE, 0, 3, &mut Vec::new()))
                     .unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::WouldBlock);
-                assert_eq!(deadlines.media().unwrap(), Some(at(pause)));
+                assert_eq!(deadlines.media(SystemTime::now()).unwrap(), Some(at(pause)));
             }
         },
     );
@@ -312,8 +327,55 @@ fn a_refusal_during_a_server_wait_leaves_the_next_pause_short() -> io::Result<()
     let deadlines = Profile::open(root.path())?.deadlines();
     let at = |seconds: u64| now() + Duration::from_secs(seconds);
     let ticket = deadlines.media_ticket();
-    deadlines.record_media(at(600))?;
+    deadlines.record_media(at(600), SystemTime::now())?;
     assert_eq!(deadlines.refuse_media(ticket, at(1))?, at(600));
     assert_eq!(deadlines.refuse_media(ticket, at(601))?, at(602));
+    Ok(())
+}
+
+#[test]
+fn a_huge_wait_from_either_host_ends_after_one_hour() -> io::Result<()> {
+    let at = |second: u64| UNIX_EPOCH + Duration::from_secs(second);
+    for header in [
+        "Retry-After: 31536000",
+        "Retry-After: 9000000000000000000",
+        "X-RateLimit-Reset: 9000000000000000000",
+    ] {
+        for host in [ORIGIN, MEDIA] {
+            let root = profile_root()?;
+            let deadlines = Profile::open(root.path())?.deadlines();
+            let refused = || {
+                let headers = format!("{header}\r\nContent-Length: 0");
+                (Some(0), reply(429, &headers, ""))
+            };
+            serve_at(
+                deadlines.clone(),
+                host,
+                [refused(), refused(), (Some(0), success())],
+                |runtime, media, account| {
+                    let clock = std::cell::Cell::new(100);
+                    let mut media =
+                        Media::new(media.client.clone(), deadlines.clone(), || at(clock.get()));
+                    let mut ask = |second| {
+                        clock.set(second);
+                        let mut stage = Vec::new();
+                        runtime.block_on(media.stream(account, FILE, 0, 3, &mut stage))
+                    };
+                    for start in [100, 3_700] {
+                        assert_eq!(ask(start).unwrap_err().kind(), ErrorKind::WouldBlock);
+                        let now = at(start);
+                        let saved = deadlines
+                            .api(now)
+                            .unwrap()
+                            .max(deadlines.media(now).unwrap());
+                        assert_eq!(saved, Some(at(start + 3_600)));
+                        let early = ask(start + 3_599).unwrap_err();
+                        assert_eq!(early.kind(), ErrorKind::WouldBlock);
+                    }
+                    ask(7_300).unwrap();
+                },
+            );
+        }
+    }
     Ok(())
 }

@@ -378,7 +378,9 @@ fn only_a_wait_for_the_account_uses_no_attempt() -> io::Result<()> {
         Ok::<_, io::Error>(profile.operation(7, REQUEST)?.retry.unwrap().attempts)
     };
     let due = now + Duration::from_secs(60);
-    pair.open()?.deadlines().record_api(due)?;
+    pair.open()?
+        .deadlines()
+        .record_api(due, SystemTime::now())?;
     for _ in 0..5 {
         assert_eq!(ask(now)?, 1);
     }
@@ -409,9 +411,10 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     let file = saved(file, DATA);
     let path = pair.entry(file.identity)?.path();
     assert_eq!(fs::read(&path)?, DATA);
-    pair.open()?
-        .deadlines()
-        .record_media(SystemTime::now() + Duration::from_secs(600))?;
+    pair.open()?.deadlines().record_media(
+        SystemTime::now() + Duration::from_secs(600),
+        SystemTime::now(),
+    )?;
     let mut wrong = metadata(DATA);
     wrong["crc32"] = json!("00000000");
     assert_eq!(

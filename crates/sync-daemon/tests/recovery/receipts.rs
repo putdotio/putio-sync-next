@@ -111,17 +111,17 @@ fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
     let source = upload_listing(&case, true)?;
     let mut profile = Profile::open(&case.root)?;
     let before = profile.runtime()?;
-    let deadline = std::time::SystemTime::now() + Duration::from_secs(600);
+    let deadline = SystemTime::now() + Duration::from_secs(600);
     let limits = profile.deadlines();
     let result = profile.begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
-        limits.record_api(deadline)?;
+        limits.record_api(deadline, SystemTime::now())?;
         Ok(|_: sync_core::profile::upload::Creation<'_>| panic!("POST during a saved API limit"))
     });
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     drop(limits);
     drop(profile);
     let profile = Profile::open(&case.root)?;
-    assert_eq!(profile.deadlines().api()?, Some(deadline));
+    assert_eq!(profile.deadlines().api(SystemTime::now())?, Some(deadline));
     assert_eq!(profile.runtime()?, before);
     assert!(profile.operation(7, SECOND).is_err());
     Ok(())
@@ -139,7 +139,7 @@ fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result
     let mut profile = Profile::open(&case.root)?;
     profile.begin_upload(&source, 2, "films", 2, SECOND, |_| Ok(session()))?;
     let deadlines = profile.deadlines();
-    let deadline = std::time::SystemTime::now() + Duration::from_secs(600);
+    let deadline = SystemTime::now() + Duration::from_secs(600);
     let send = |_: &Upload, _: u64, _: Vec<u8>| panic!("PATCH during rate limit");
     let error = profile
         .resume_upload(
@@ -148,7 +148,7 @@ fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result
             &session(),
             3,
             |_| {
-                deadlines.record_api(deadline)?;
+                deadlines.record_api(deadline, SystemTime::now())?;
                 Ok(0)
             },
             send,
@@ -158,7 +158,7 @@ fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result
     drop(deadlines);
     drop(profile);
     let mut reopened = Profile::open(&case.root)?;
-    assert_eq!(reopened.deadlines().api()?, Some(deadline));
+    assert_eq!(reopened.deadlines().api(SystemTime::now())?, Some(deadline));
     let error = reopened
         .resume_upload(
             &source,

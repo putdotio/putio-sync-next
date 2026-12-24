@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sync_core::profile::Profile;
 
 mod journey;
@@ -516,7 +516,7 @@ fn truncated_rate_limit_blocks_a_reopened_profile_until_the_deadline() {
             }
             let deadlines = Profile::open(dir.path()).unwrap().deadlines();
             assert_eq!(
-                deadlines.api().unwrap(),
+                deadlines.api(SystemTime::now()).unwrap(),
                 Some(UNIX_EPOCH + Duration::from_secs(115))
             );
             let transport = server.transport();

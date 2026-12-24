@@ -337,12 +337,15 @@ fn rate_limited_head_keeps_the_attempted_range_until_both_deadlines_pass() -> io
             let after = UNIX_EPOCH + Duration::from_secs(115);
             let waiting = Some(Schedule::Waiting { failures: 2, after });
             assert_eq!(schedule(root)?, waiting);
-            assert_eq!(Profile::open(root)?.deadlines().api()?, Some(after));
+            assert_eq!(
+                Profile::open(root)?.deadlines().api(SystemTime::now())?,
+                Some(after)
+            );
             for now in [114, 115, 119] {
                 if now == 115 {
                     Profile::open(root)?
                         .deadlines()
-                        .record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                        .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
                 }
                 for explicit in [false, true] {
                     assert_eq!(
