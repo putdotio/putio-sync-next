@@ -105,12 +105,12 @@ impl Lab {
 
     /// Start with one API token on standard input and wait for the end of the first sign-in.
     pub fn headless(&self, token: &str) -> io::Result<Daemon> {
-        self.headless_every(token, POLL)
+        self.signing_in(token)?.ready(POLL)
     }
 
-    /// Like [`Self::headless`], with this time between the status calls during the sign-in.
-    pub fn headless_every(&self, token: &str, poll: Duration) -> io::Result<Daemon> {
-        self.launch(&["--token-stdin"])?.enter(token)?.ready(poll)
+    /// Like [`Self::headless`], without any call to the daemon. It may not answer yet.
+    pub fn signing_in(&self, token: &str) -> io::Result<Daemon> {
+        self.launch(&["--token-stdin"])?.enter(token)
     }
 }
 

@@ -319,6 +319,11 @@ impl Cloud {
         std::mem::take(&mut lock(&self.state).requests)
     }
 
+    /// Whether any request arrived since the last call to `take_requests`.
+    pub fn was_asked(&self) -> bool {
+        !lock(&self.state).requests.is_empty()
+    }
+
     /// Take the highest number of requests answered at the same time.
     pub fn take_peak(&self) -> usize {
         std::mem::take(&mut lock(&self.state).peak)

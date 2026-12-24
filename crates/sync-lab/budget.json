@@ -1,11 +1,11 @@
 {
   "5,000 files": {
     "1 start": {
-      "allocations": 377,
+      "allocations": 376,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
-      "file opens": 21,
+      "file opens": 20,
       "new folders": 0,
       "renames": 2,
       "requests": 1,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 858,
+      "allocations": 838,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -103,11 +103,11 @@
   },
   "near the item limit": {
     "1 start": {
-      "allocations": 377,
+      "allocations": 376,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
-      "file opens": 21,
+      "file opens": 20,
       "new folders": 0,
       "renames": 2,
       "requests": 1,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 858,
+      "allocations": 838,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
