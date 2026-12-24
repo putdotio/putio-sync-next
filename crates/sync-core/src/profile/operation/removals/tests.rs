@@ -632,6 +632,27 @@ fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::R
     Ok(())
 }
 
+/// The other files are still read by a worker, and the reason is reported.
+#[test]
+fn a_file_that_cannot_be_opened_keeps_the_reads_of_an_undo_in_the_worker() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let reads = || crate::folders::READS.get();
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let file = pair.local.join("a");
+    let access = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+    access(0o000)?;
+    let before = reads();
+    pair.profile.drop_orphans(7)?;
+    assert_eq!(pair.survey_once()?.next, [Next::Resume(request)]);
+    let stuck = pair.stuck()?;
+    assert!(stuck[0].contains("Permission denied") && stuck.len() == 1);
+    assert_eq!(reads(), before);
+    access(0o600)?;
+    assert_eq!(pair.stuck()?, [""; 0]);
+    assert_eq!(std::fs::read(&file)?, b"old");
+    Ok(())
+}
+
 #[test]
 fn an_edit_during_an_update_is_never_replaced() -> io::Result<()> {
     for late in [false, true] {

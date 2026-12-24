@@ -832,7 +832,7 @@ impl Profile {
     }
 
     /// The files that an undo compares and nobody has read since the start. A worker reads them.
-    /// Empty when the undo ends without them or cannot reach them.
+    /// Without the files that cannot be opened: the undo reports these, and reads nothing.
     pub(super) fn unread_files(&self, op: &Operation) -> Vec<File> {
         let find = || -> io::Result<Vec<File>> {
             let settings = Self::saved_settings(&self.active, op.directory.account)?;
@@ -849,8 +849,10 @@ impl Profile {
                 (&scratch, &op.backup()),
                 (&dir, &op.mapping.local),
             ] {
-                if self.seen.unread(dir, name)? {
-                    files.push(open_file(dir, name)?);
+                if self.seen.unread(dir, name)?
+                    && let Ok(file) = open_file(dir, name)
+                {
+                    files.push(file);
                 }
             }
             Ok(files)

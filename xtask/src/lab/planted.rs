@@ -278,7 +278,7 @@ const BUGS: [Bug; 42] = [
         file: DOWNLOADS,
         from: "        if std::mem::take(&mut self.undoing) {",
         to: "        if false && self.undoing {",
-        catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
+        catch: Catch::Test("downloads", "an_interrupted_update_ends_after_a_restart_and_the_other_files_follow"),
     },
     Bug {
         breaks: FILES,
