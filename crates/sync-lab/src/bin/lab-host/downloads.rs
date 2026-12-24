@@ -198,6 +198,8 @@ struct App {
     /// Files whose bytes were requested since the daemon last started.
     started: BTreeSet<u64>,
     counter: usize,
+    /// The requests since the start of the look.
+    requested: usize,
     deadline: Instant,
     marker: (PathBuf, u64),
     /// The IDs of all markers. The daemon can still ask for an old one.
@@ -208,7 +210,6 @@ struct App {
 struct Progress {
     settled: Settled,
     wanted: BTreeSet<u64>,
-    requests: usize,
     sent: Vec<u64>,
 }
 
@@ -252,6 +253,7 @@ impl App {
             rested: false,
             started: BTreeSet::new(),
             counter: 0,
+            requested: 0,
             deadline: Instant::now() + DEADLINE,
             marker: Default::default(),
             markers: BTreeSet::new(),
@@ -421,6 +423,7 @@ impl App {
     /// Take the new requests. They only read put.io, and none asks for file bytes during a stop.
     fn requests(&mut self) -> Result<Vec<String>, Failure> {
         let lines = self.lab.cloud.take_requests();
+        self.requested += lines.len();
         for line in &lines {
             if !line.starts_with("GET ") && !line.starts_with("POST /v2/files/list/continue?") {
                 return Err(Failure::assert("put-io-is-only-read", line));
@@ -605,7 +608,6 @@ impl App {
 
     fn watch(&mut self, progress: &mut Progress) -> Result<Files, Failure> {
         for line in self.requests()? {
-            progress.requests += 1;
             let Some(id) = asked(&line) else { continue };
             if !self.markers.contains(&id) && !progress.wanted.contains(&id) {
                 let text = format!("{line}, wanted {:?}", progress.wanted);
@@ -669,6 +671,7 @@ impl App {
         }
         self.mark().map_err(broken("remote-edit"))?;
         self.requests()?;
+        self.requested = 0;
         let settled = self.expect()?;
         let mut seen = Seen {
             arrived: !settled.arrives.is_empty(),
@@ -682,7 +685,6 @@ impl App {
         let mut progress = Progress {
             wanted: settled.arrives.values().copied().collect(),
             settled,
-            requests: 0,
             sent: Vec::new(),
         };
         let clean = self.rested && look.fault.is_none() && look.during.is_none();
@@ -708,7 +710,7 @@ impl App {
             let found = self.watch(&mut progress)?;
             let missing = self.missing(&found, &progress.settled);
             if let Some((_, what)) =
-                during.take_if(|(at, _)| progress.requests >= *at || missing.is_none())
+                during.take_if(|(at, _)| self.requested >= *at || missing.is_none())
             {
                 self.interrupt(what, &mut progress)?;
                 if matches!(what, During::Write { .. } | During::Delete { .. }) {
@@ -716,7 +718,7 @@ impl App {
                 }
                 continue;
             }
-            if let Some((_, kind)) = fault.take_if(|(skip, _)| progress.requests > *skip) {
+            if let Some((_, kind)) = fault.take_if(|(skip, _)| self.requested > *skip) {
                 seen.faulted = true;
                 // A blocked file waits for more than a minute.
                 if !look.patient || kind == Break::Blocked {
