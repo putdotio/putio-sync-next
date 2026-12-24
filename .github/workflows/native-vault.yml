@@ -68,11 +68,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libglib2.0-bin
-      - name: Install rustup
-        if: runner.os == 'macOS'
-        run: |
-          brew install rustup
-          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
       - name: Fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
