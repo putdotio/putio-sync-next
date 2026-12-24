@@ -468,13 +468,18 @@ impl Profile {
                             && allowed()
                     };
                     let eligible = match (scan.tracked.get(&id), previous) {
-                        (_, Some(_)) if self.journal.is_restoring(&key, id) => true,
+                        _ if self.journal.is_restoring(&key, id) => true,
                         (Some(own), Some(_)) => {
                             follows(own.file, own.directory.parent, &own.mapping.remote)
                         }
                         (_, None) => allowed(),
                         (None, Some(op)) => match op.outcome {
                             Outcome::Removed(file) => version != file.content.version && allowed(),
+                            Outcome::Committed(file) | Outcome::Recovered(file)
+                                if !scan.observed.holds(id, &file) =>
+                            {
+                                version != file.content.version && allowed()
+                            }
                             Outcome::Committed(file) | Outcome::Recovered(file) => {
                                 item.path == op.local_path()
                                     && follows(file, op.directory.parent, &op.mapping.remote)

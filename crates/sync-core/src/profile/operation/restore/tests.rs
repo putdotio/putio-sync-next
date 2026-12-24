@@ -82,6 +82,15 @@ impl Pair {
         Ok((ids(changes), files))
     }
 
+    fn arrives_all(&mut self, files: &[File]) -> io::Result<()> {
+        for (id, _, _, bytes) in files {
+            assert!(self.survey()?.contains(&Next::Download(*id)));
+            let request = self.request(*id)?;
+            self.complete(&request, bytes)?;
+        }
+        Ok(())
+    }
+
     fn arrives(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
         assert_eq!(self.survey()?, [Next::Download(id)]);
         let request = self.request(id)?;
@@ -822,7 +831,7 @@ fn a_restore_works_in_a_folder_that_was_created_again_with_new_ids() -> io::Resu
         }
         pair.catalog = library_in(190, &new)?;
         if !before {
-            assert_eq!(pair.listed()?.1, [102], "{case}");
+            assert_eq!(pair.listed()?.1, [102, 103], "{case}");
             pair.restore(190)?;
         }
         pair.survey()?;
@@ -832,10 +841,8 @@ fn a_restore_works_in_a_folder_that_was_created_again_with_new_ids() -> io::Resu
         assert_eq!(pair.survey()?[0], Next::Download(102), "{case}");
         let request = pair.request(102)?;
         pair.complete(&request, b"one")?;
-        if recorded {
-            pair.arrives(103, b"newer")?;
-            assert_eq!(pair.read("Show/02.mkv"), Some(b"newer".to_vec()), "{case}");
-        }
+        pair.arrives(103, b"newer")?;
+        assert_eq!(pair.read("Show/02.mkv"), Some(b"newer".to_vec()), "{case}");
         assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()), "{case}");
         pair.delete("Show/01.mkv")?;
         pair.survey()?;
@@ -1183,5 +1190,188 @@ fn a_file_with_a_stale_saved_inode_is_compared_by_its_bytes() -> io::Result<()> 
         assert_eq!(shown(&pair)?, action);
         assert_eq!(pair.read("Show/06.mkv"), Some(bytes.to_vec()));
     }
+    Ok(())
+}
+
+/// A deleted folder stays deleted with everything that put.io adds or changes in it.
+#[test]
+fn a_new_version_in_a_deleted_folder_waits_for_a_restore() -> io::Result<()> {
+    let states = [(false, false), (false, true), (true, false), (true, true)];
+    for (recorded, renewed) in states {
+        for (choice, reopen) in [(2, false), (2, true), (SHOW, false), (SHOW, true)] {
+            let case = format!("{recorded} {renewed} {choice} {reopen}");
+            let mut pair = synced()?;
+            if recorded {
+                pair.delete("Show/01.mkv")?;
+                pair.survey()?;
+            }
+            pair.delete("Show")?;
+            let mut files = FILES.to_vec();
+            files[0].3 = b"newer";
+            if renewed {
+                files[0].0 = 102;
+            }
+            files.push((6, SHOW, "05.mkv", b"added"));
+            pair.catalog = library(&files)?;
+            let id = files[0].0;
+            for _ in 0..2 {
+                assert_eq!(pair.listed()?, (vec![], vec![id, 3, 6]), "{case}");
+                let source = pair.source()?;
+                for next in pair.survey()? {
+                    let Next::Download(id) = next else {
+                        panic!("{case} {next:?}");
+                    };
+                    let profile = &mut pair.profile;
+                    let request = profile.request_download(&source, "films", id, |_| Ok(()))?;
+                    assert_eq!(request, None, "{case}");
+                }
+                pair = pair.again(reopen)?;
+            }
+            assert!(!pair.local.join("Show").try_exists()?, "{case}");
+            pair.restore(if choice == 2 { id } else { choice })?;
+            pair = pair.again(reopen)?;
+            let wanted = if choice == 2 {
+                vec![id]
+            } else {
+                vec![id, 3, 6]
+            };
+            let (changes, _) = pair.listed()?;
+            assert!(wanted.iter().all(|id| changes.contains(id)), "{case}");
+            for (id, bytes) in [(id, &b"newer"[..]), (3, b"two"), (6, b"added")] {
+                if wanted.contains(&id) {
+                    assert!(pair.survey()?.contains(&Next::Download(id)), "{case} {id}");
+                    let request = pair.request(id)?;
+                    pair.complete(&request, bytes)?;
+                }
+            }
+            assert_eq!(pair.read("Show/01.mkv"), Some(b"newer".to_vec()), "{case}");
+            if choice == SHOW {
+                assert_eq!(pair.read("Show/02.mkv"), Some(b"two".to_vec()), "{case}");
+                assert_eq!(pair.read("Show/05.mkv"), Some(b"added".to_vec()), "{case}");
+                assert_eq!(pair.survey()?, [], "{case}");
+                assert_eq!(pair.listed()?, (vec![], vec![]), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Once the folder exists again, it gets new versions like every other folder. A file system can
+/// give the new folder the inode of the deleted one.
+#[test]
+fn a_folder_that_exists_again_gets_the_new_version_of_a_deleted_file() -> io::Result<()> {
+    for (moved, reused) in [(false, false), (false, true), (true, false), (true, true)] {
+        for reopen in [false, true] {
+            let case = format!("{moved} {reused} {reopen}");
+            let mut pair = synced()?;
+            for path in ["Show/01.mkv", "Show/02.mkv"] {
+                pair.delete(path)?;
+            }
+            let (show, old) = (pair.local.join("Show"), pair.private("old"));
+            fs::rename(&show, &old)?;
+            pair.survey()?;
+            let mut files = FILES.to_vec();
+            files[0].3 = b"newer";
+            let mut path = "Show/01.mkv";
+            if moved {
+                files[0].1 = OTHER;
+                path = "Other/01.mkv";
+                if reused {
+                    let inode = pair.inode("Other/03.mkv")?;
+                    pair = pair.reuse(2, inode)?;
+                }
+            } else if reused {
+                fs::rename(&old, &show)?;
+            } else {
+                fs::create_dir(&show)?;
+            }
+            pair.catalog = library(&files)?;
+            let mut pair = pair.again(reopen)?;
+            assert_eq!(pair.listed()?, (vec![2], vec![3]), "{case}");
+            if reused && !moved {
+                assert_eq!(pair.survey()?, [], "{case}");
+            }
+            pair.arrives(2, b"newer")?;
+            assert_eq!(pair.read(path), Some(b"newer".to_vec()), "{case}");
+            assert_eq!(pair.survey()?, [], "{case}");
+            assert_eq!(pair.listed()?, (vec![], vec![3]), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The user kept this file elsewhere, so it was not deleted.
+#[test]
+fn a_file_moved_out_of_a_deleted_folder_is_no_download() -> io::Result<()> {
+    for bytes in [&b"one"[..], b"newer"] {
+        let mut pair = synced()?;
+        fs::rename(
+            pair.local.join("Show/01.mkv"),
+            pair.local.join("Other/kept"),
+        )?;
+        pair.delete("Show")?;
+        let mut files = FILES;
+        files[0].3 = bytes;
+        pair.catalog = library(&files)?;
+        pair.reread()?;
+        let plan = pair.profile.plan(&pair.catalog, "films")?;
+        let found = plan.iter().find(|item| item.remote == Some(2));
+        assert_eq!(found.map(|item| item.action), Some(Action::Conflict));
+        assert_eq!(pair.read("Other/kept"), Some(b"one".to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_restored_folder_never_gets_the_records_of_a_deleted_one() -> io::Result<()> {
+    let mut pair = synced()?;
+    let old = pair.inode("Show")?;
+    for path in ["Show/01.mkv", "Show/02.mkv"] {
+        pair.delete(path)?;
+    }
+    let spare = pair.private("spare");
+    fs::rename(pair.local.join("Show"), &spare)?;
+    pair.survey()?;
+    pair.restore(2)?;
+    crate::folders::REUSED.set(Some(spare.clone()));
+    pair.arrives(2, b"one")?;
+    assert!(crate::folders::REUSED.take().is_none() && !spare.try_exists()?);
+    assert_ne!(pair.inode("Show")?, old);
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, []);
+    assert_eq!(pair.listed()?, (vec![], vec![3]));
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_downloads_next_to_a_deleted_one() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = library(&FILES[..2])?;
+    pair.arrives_all(&FILES[..2])?;
+    pair.delete("Show")?;
+    pair.catalog = library(&FILES)?;
+    assert_eq!(pair.listed()?, (vec![5, OTHER, 4], vec![2, 3]));
+    pair.arrives_all(&FILES[2..])?;
+    assert_eq!(pair.listed()?, (vec![], vec![2, 3]));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_file_in_a_deleted_folder_returns_with_a_restore() -> io::Result<()> {
+    let mut pair = synced()?;
+    let mut files = FILES.to_vec();
+    files.push((6, SHOW, "05.mkv", b"added"));
+    pair.catalog = library(&files)?;
+    let request = pair.request(6)?;
+    let source = pair.source()?;
+    let profile = &mut pair.profile;
+    profile.cancel(7, &request, || Ok(source.clone()), |_| Ok(()))?;
+    pair.delete("Show")?;
+    assert_eq!(pair.survey()?, []);
+    assert_eq!(pair.listed()?, (vec![], vec![2, 3, 6]));
+    pair.restore(6)?;
+    pair.arrives(6, b"added")?;
+    assert_eq!(pair.read("Show/05.mkv"), Some(b"added".to_vec()));
+    assert_eq!(pair.listed()?, (vec![], vec![2, 3]));
     Ok(())
 }

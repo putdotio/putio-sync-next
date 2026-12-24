@@ -42,7 +42,7 @@ impl Pair {
         Ok(pair)
     }
 
-    fn again(self, reopen: bool) -> io::Result<Self> {
+    pub fn again(self, reopen: bool) -> io::Result<Self> {
         if reopen { self.reopen() } else { Ok(self) }
     }
 

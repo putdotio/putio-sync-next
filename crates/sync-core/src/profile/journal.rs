@@ -626,6 +626,15 @@ impl Journal {
             .collect()
     }
 
+    /// The folder of every known download, also of a deleted file.
+    pub(super) fn folders(&self, key: &[u8]) -> BTreeSet<PathBuf> {
+        let files = self.downloads.get(key).into_iter();
+        let files = files.flat_map(|pair| pair.files.values());
+        files
+            .filter_map(|op| Some(op.local_path().parent()?.to_owned()))
+            .collect()
+    }
+
     pub(super) fn restoring(&self, key: &[u8]) -> BTreeSet<u64> {
         let pair = self.downloads.get(key);
         pair.map(|pair| pair.restoring.keys().copied().collect())

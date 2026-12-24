@@ -543,6 +543,11 @@ impl Profile {
                     } else {
                         self.journal.installed(&key)
                     },
+                    folders: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.folders(&key)
+                    },
                     restoring: self.journal.restoring(&key),
                     known: if alone {
                         Default::default()

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::ops::Bound;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,23 @@ pub(crate) struct Observed {
     contents: BTreeMap<u64, Option<Verified>>,
 }
 
+/// Whether the user deleted this missing folder, or one above it. It stays deleted with everything
+/// that put.io keeps in it. `known` are the folders that ever got a download.
+fn deleted_folder(
+    folder: &Path,
+    known: &BTreeSet<PathBuf>,
+    local: &BTreeMap<PathBuf, Local>,
+) -> bool {
+    let missing = folder
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !local.contains_key(*path));
+    let Some(top) = missing.last() else {
+        return false;
+    };
+    let mut known = known.range::<Path, _>((Bound::Included(top), Bound::Unbounded));
+    known.next().is_some_and(|path| path.starts_with(top))
+}
+
 impl Observed {
     pub fn contains(&self, identity: u64) -> bool {
         self.items.contains(&identity)
@@ -137,6 +155,8 @@ pub(crate) struct PairHistory {
     pub successors: Vec<Successor>,
     /// What the last download of each other file left in the folder.
     pub installed: BTreeMap<u64, (Receipt, PathBuf)>,
+    /// Every folder that ever got a download, by its path.
+    pub folders: BTreeSet<PathBuf>,
     /// Deleted files that the user wants back.
     pub restoring: BTreeSet<u64>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
@@ -454,6 +474,9 @@ impl Settings {
                     saved.rebind(next.from, &next.mapping, next.file);
                 }
             }
+            let folder_deleted = handle.is_none()
+                && pair.mode == Mode::Download
+                && deleted_folder(&prefix, &history.folders, &local);
             let generation = Generation {
                 directory: directory.clone(),
                 revision,
@@ -715,16 +738,22 @@ impl Settings {
                     );
                     if absent
                         && !restoring
-                        && (removed.contains_key(&id) || installed.is_some())
-                        && let Some(file) = record.map(|(_, file, _)| file).or(installed)
-                        && catalog.version(id) == Some(file.content.version)
-                        && !observed.holds(id, &file)
+                        && let Some(version) = catalog.version(id)
                     {
-                        deleted.push(PlanItem {
-                            path: path.clone(),
-                            remote: Some(id),
-                            action: Action::ReviewMissing(Side::Local),
-                        });
+                        let last = record.map(|(_, file, _)| file).or(installed);
+                        let known = removed.contains_key(&id) || installed.is_some();
+                        let same =
+                            known && last.is_some_and(|file| file.content.version == version);
+                        let stays = same || (folder_deleted && !history.pending.contains(&id));
+                        if stays && last.is_some_and(|file| observed.holds(id, &file)) {
+                            change.action = Action::Conflict;
+                        } else if stays {
+                            deleted.push(PlanItem {
+                                path: path.clone(),
+                                remote: Some(id),
+                                action: Action::ReviewMissing(Side::Local),
+                            });
+                        }
                     }
                 }
                 if change.action != Action::Matched {
