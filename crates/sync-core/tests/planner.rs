@@ -358,3 +358,29 @@ fn reopened_names_keep_reservations_through_renames_and_missing_ids() {
     );
     assert_eq!(blocked.proposed.checkpoint().unwrap(), bytes);
 }
+
+#[test]
+fn a_new_folder_never_changes_the_saved_name_of_a_file() {
+    let (g, _, baseline) = saved("a_b");
+    let kept = NameMap::reopen(g.directory.clone(), &saved("a_b").1).unwrap();
+    let file = || remote(2, "a_b", Kind::File(Some(ORIGINAL)));
+    for id in [3, 9] {
+        for local_file in [Some(local("a_b", Kind::File(Some(ORIGINAL)))), None] {
+            let folder = remote(id, "a_b", Kind::Directory);
+            let present = local_file.is_some();
+            let right = vec![folder, file()];
+            let plan = preview(&g, &baseline, local_file.into_iter().collect(), right);
+            assert_eq!(plan.proposed.get(2), kept.get(2));
+            let folder = plan.changes.iter().find(|item| item.remote == Some(id));
+            let folder = folder.map(|item| (item.local.clone(), item.action));
+            assert_eq!(folder, Some((format!("a_b-{id}"), Action::Download)));
+            let file = plan.changes.iter().find(|item| item.remote == Some(2));
+            let expected = if present {
+                Action::Matched
+            } else {
+                Action::ReviewMissing(Side::Local)
+            };
+            assert_eq!(file.map(|item| item.action), Some(expected));
+        }
+    }
+}

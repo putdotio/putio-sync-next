@@ -1,7 +1,7 @@
 {
   "5,000 files": {
     "1 start": {
-      "allocations": 376,
+      "allocations": 374,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
@@ -12,7 +12,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 237147,
+      "allocations": 206999,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -23,7 +23,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 176937,
+      "allocations": 166938,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 838,
+      "allocations": 833,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -56,7 +56,7 @@
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 191612,
+      "allocations": 181794,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 198925,
+      "allocations": 188953,
       "database writes": 40,
       "deletes": 2,
       "disk syncs": 10,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 193088,
+      "allocations": 183091,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -114,7 +114,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 1598694,
+      "allocations": 1402870,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -125,7 +125,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1204390,
+      "allocations": 1140236,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 838,
+      "allocations": 837,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,

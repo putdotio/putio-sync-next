@@ -16,6 +16,8 @@ const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
 const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
+const FILENAMES: &str = "crates/sync-core/src/filenames.rs";
+const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
@@ -65,9 +67,58 @@ const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
+const ALONE: &str = "an unusable item holds back only itself";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ALONE,
+        name: "an odd folder takes the name of a normal folder",
+        file: NAMES,
+        from: "if !directory || safe == name {",
+        to: "if !directory || !safe.is_empty() {",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a file takes the name of a folder",
+        file: FILENAMES,
+        from: "names.sort_by_key(|(id, _)| !first(*id));",
+        to: "let _ = first;",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a file stops the folder with the same name",
+        file: PLANNER,
+        from: "|| !folders.contains_key(item.name.as_str()))",
+        to: "|| !item.name.is_empty())",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a name on put.io can hold a path",
+        file: NAMES,
+        from: "c == '/' || c.is_control()",
+        to: "c.is_control()",
+        catch: Catch::Test("downloads", "odd_names_download_and_unusable_places_hold_back_only_themselves"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a very deep folder stops its folder pair",
+        file: PLAN,
+        from: "local::LEVELS.. => 0,",
+        to: "local::LEVELS.. => 1024,",
+        catch: Catch::Test("downloads", "odd_names_download_and_unusable_places_hold_back_only_themselves"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a file that moved to an unusable place counts as deleted",
+        file: NAMES,
+        from: "let node = catalog.directory(parent)?;",
+        to: "let Some(node) = catalog.directory(parent).ok().filter(|node| node.depth < 64) else { continue };",
+        catch: Catch::Test("downloads", "a_synced_file_with_a_new_unusable_name_or_place_is_kept"),
+    },
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -184,8 +235,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "a preview hides put.io files",
         file: FOLDERS,
-        from: "observe(path, entry.directory, Some(id));",
-        to: "if entry.directory { observe(path, true, Some(id)); }",
+        from: "                if !item.hidden {",
+        to: "                if !item.hidden && item.node.directory {",
         catch: Catch::Hunt(&["preview-shows-both-folders"]),
     },
     Bug {
