@@ -158,6 +158,8 @@ struct Seen {
     hit: Option<Hit>,
     /// A kill came after an old version left and before the new one arrived.
     split: bool,
+    /// A version arrived that put.io had already removed.
+    late: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -242,8 +244,9 @@ struct App {
     replaced: Files,
     /// Files that arrived in this look before the daemon answered.
     confirmed: BTreeSet<PathBuf>,
-    /// Versions in the last listing that waited behind a file of the user. Sync may bring one until
-    /// it knows a newer listing, although put.io no longer has it.
+    /// Versions in the last listing that waited behind a file of the user. Sync can hold all their
+    /// bytes already. Until it knows a newer listing, it may publish one without a request, although
+    /// put.io no longer has it.
     offered: Remote,
     few: bool,
     stopped: bool,
@@ -268,6 +271,7 @@ struct Progress {
     settled: Settled,
     wanted: BTreeSet<u64>,
     sent: Vec<u64>,
+    late: bool,
 }
 
 /// The file whose bytes this request asks for.
@@ -771,6 +775,7 @@ impl App {
                 .get(path)
                 .is_some_and(|(_, offered)| offered == bytes);
             if old || offered || self.model.may_return(path, bytes) {
+                progress.late |= offered;
                 self.offered.remove(path);
                 self.replaced.remove(path);
                 self.model.put(path, bytes);
@@ -786,8 +791,7 @@ impl App {
         for line in self.requests()? {
             let Some(id) = asked(&line) else { continue };
             self.comes_back(id, progress)?;
-            let offered = self.offered.values().any(|(other, _)| *other == id);
-            if !offered && !self.markers.contains(&id) && !progress.wanted.contains(&id) {
+            if !self.markers.contains(&id) && !progress.wanted.contains(&id) {
                 let text = format!("{line}, wanted {:?}", progress.wanted);
                 return Err(Failure::assert("only-new-files-transfer", text));
             }
@@ -969,11 +973,13 @@ impl App {
             faulted: false,
             hit: None,
             split: false,
+            late: false,
         };
         let mut progress = Progress {
             wanted: settled.arrives.values().copied().collect(),
             settled,
             sent: Vec::new(),
+            late: false,
         };
         let clean = self.rested && look.fault.is_none() && look.during.is_none();
         if let Some((skip, fault)) = look.fault {
@@ -1063,6 +1069,7 @@ impl App {
                 self.model.put(path, bytes);
             }
         }
+        seen.late = progress.late;
         self.rested = !self.held;
         self.offered = self.remote().map_err(broken("lab-reads-put-io"))?;
         let files = &self.model.files;
@@ -1348,6 +1355,7 @@ impl Test for Downloads {
                     "a delete during a transfer",
                 ),
                 (seen.split, "a kill inside an update"),
+                (seen.late, "a removed version arrived late"),
             ],
             Some(Reply::Quiet) => vec![(true, "a stop held")],
             Some(Reply::Skipped) => vec![(true, "skipped")],
