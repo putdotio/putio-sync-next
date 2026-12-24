@@ -456,10 +456,12 @@ fn the_records_of_a_large_folder_follow_in_steps() -> io::Result<()> {
 #[test]
 fn a_folder_waits_for_a_claimed_request() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let more = (13, 0, "More", None);
+    let own = (6, 13, "own", Some(&b"own"[..]));
     for step in [Boundary::Backup, Boundary::Installed] {
-        let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+        let mut pair = Pair::holds(&[SHOW, ONE, A, more, own])?;
         let new = (2, 11, "a", Some(&b"second"[..]));
-        pair.catalog = catalog(&[SHOW, ONE, new])?;
+        pair.catalog = catalog(&[SHOW, ONE, new, more, own])?;
         let request = pair.request(2)?;
         let fetched = pair.fetch_apart(&request, b"second")?;
         let now = pair.ready(&request)?;
@@ -479,20 +481,24 @@ fn a_folder_waits_for_a_claimed_request() -> io::Result<()> {
 
         let folder = pair.local.join("Show/S1");
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
-        let listed = [(10, 0, "Series", None), ONE, new];
+        let renamed = (13, 0, "Renamed", None);
+        let listed = [(10, 0, "Series", None), ONE, new, renamed, own];
         pair.catalog = catalog(&listed)?;
-        let survey = pair.once(Some((Boundary::Moving, 0)));
+        let survey = pair.once(None);
         let claimed = pair.profile.operation(7, &request)?.claimed();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
         assert!(claimed, "{step:?}");
         assert!(survey?.undoing, "nothing moves before the undo");
         assert!(!pair.local.join("Series").exists());
+        assert!(pair.local.join("More/own").exists(), "{step:?}");
 
         pair.sees(&listed)?;
         let files = [
             ("Series/", ""),
             ("Series/S1/", ""),
             ("Series/S1/a", "second"),
+            ("Renamed/", ""),
+            ("Renamed/own", "own"),
         ];
         assert_eq!(pair.all()?, all(&files), "{step:?}");
         pair.reopen()?;
@@ -1037,6 +1043,7 @@ fn a_file_moved_on_putio_gets_its_later_version() -> io::Result<()> {
             if !at_once {
                 let moved = (2, 13, "a", Some(&b"one"[..]));
                 assert_eq!(pair.sees(&[SHOW, ONE, TWO, other, moved, B])?, [0; 0]);
+                assert_eq!(pair.offered()?, [0; 0], "nothing is promised");
             }
             let moved = (2, 13, "a", Some(&b"newer"[..]));
             let listed = [SHOW, ONE, TWO, other, moved, B];
@@ -1254,30 +1261,41 @@ fn a_folder_does_not_move_with_one_that_just_arrived_in_it() -> io::Result<()> {
     Ok(())
 }
 
-/// A folder gets the name that another one just left. After a crash, both still find their records.
+/// A folder goes to the name that another one just left, or into it. After a crash, both still
+/// find their records.
 #[test]
 fn a_folder_waits_for_the_records_of_the_one_before_it() -> io::Result<()> {
-    let files = [
-        (2, 10, "a", Some(&b"one"[..])),
-        (3, 20, "b", Some(&b"other"[..])),
-    ];
-    let mut pair = Pair::holds(&[(10, 0, "A", None), (20, 0, "B", None), files[0], files[1]])?;
-    fs::write(pair.local.join("B/b"), b"edited here")?;
-    let listed = [(10, 0, "B", None), (20, 0, "C", None), files[0], files[1]];
-    pair.catalog = catalog(&listed)?;
-    assert!(pair.once(Some((Boundary::Moved, 0))).is_err());
-    pair = pair.reopen()?;
-    assert_eq!(pair.sees(&listed)?, [0; 0]);
-    let moved = [
-        ("B/", ""),
-        ("B/a", "one"),
-        ("C/", ""),
-        ("C/b", "edited here"),
-    ];
-    assert_eq!(pair.all()?, all(&moved));
-    assert_eq!(pair.place(2)?, PathBuf::from("B/a"));
-    assert_eq!(pair.place(3)?, PathBuf::from("C/b"));
-    pair.reopen()?;
+    for first in ["A", "X"] {
+        for inside in [false, true] {
+            let files = [
+                (2, 10, "a", Some(&b"one"[..])),
+                (3, 20, "b", Some(&b"other"[..])),
+            ];
+            let old = [(10, 0, first, None), (20, 0, "B", None)];
+            let mut pair = Pair::holds(&[old[0], old[1], files[0], files[1]])?;
+            fs::write(pair.local.join("B/b"), b"edited here")?;
+            fs::write(pair.local.join("B/own"), b"own")?;
+            let to = match inside {
+                true => [(30, 0, "B", None), (10, 30, "In", None)],
+                false => [(30, 0, "Empty", None), (10, 0, "B", None)],
+            };
+            let listed = [to[0], to[1], (20, 0, "C", None), files[0], files[1]];
+            pair.catalog = catalog(&listed)?;
+            assert!(pair.once(Some((Boundary::Moved, 0))).is_err());
+            pair = pair.reopen()?;
+            assert_eq!(pair.sees(&listed)?, [0; 0]);
+            let place = if inside { "B/In/a" } else { "B/a" };
+            let mut moved = vec![("B/", ""), (place, "one"), ("C/", "")];
+            moved.extend([("C/b", "edited here"), ("C/own", "own")]);
+            if inside {
+                moved.push(("B/In/", ""));
+            }
+            assert_eq!(pair.all()?, all(&moved), "{first}");
+            assert_eq!(pair.place(2)?, PathBuf::from(place));
+            assert_eq!(pair.place(3)?, PathBuf::from("C/b"), "{first} {inside}");
+            pair.reopen()?;
+        }
+    }
     Ok(())
 }
 

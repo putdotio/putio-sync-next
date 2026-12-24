@@ -197,7 +197,8 @@ impl Profile {
         let (mut parted, mut touched) = (BTreeMap::new(), BTreeMap::new());
         let place = (&dir, source, root.pair.as_str());
         // Another folder still has records there, also when it left before a crash.
-        let left_behind: BTreeSet<_> = moved.iter().map(|next| next.from.clone()).collect();
+        let old: BTreeSet<_> = moved.iter().map(|next| next.from.clone()).collect();
+        let is_left = |to: &Path| any_inside(&old, to) || to.ancestors().any(|at| old.contains(at));
         let mut left: Vec<_> = moved.iter().collect();
         loop {
             let before = done.len();
@@ -210,21 +211,20 @@ impl Profile {
                 let mut arrived = None;
                 for trip in self::trips(next, &listed, &moved, &mut parted) {
                     let mut past = done.iter().chain(&trips.waiting);
-                    if past.any(|other| other.touches(&trip.from) || other.touches(&trip.to)) {
+                    if past.any(|other| other.touches(&trip.from)) {
                         arrived = Some(None);
                         break;
                     }
                     self.running()?;
-                    let step =
-                        match any_inside(&home, &trip.from) || any_inside(&left_behind, &trip.to) {
-                            true => Step::Blocked,
-                            false => {
-                                let waits = busy.iter().any(|path| path.starts_with(&trip.from));
-                                let deleted = !any_inside(&kept, &trip.from);
-                                let state = (waits, deleted);
-                                self.take(&place, (next, state), &trip, &mut touched, observe)?
-                            }
-                        };
+                    let step = match any_inside(&home, &trip.from) || is_left(&trip.to) {
+                        true => Step::Blocked,
+                        false => {
+                            let waits = busy.iter().any(|path| path.starts_with(&trip.from));
+                            let deleted = !any_inside(&kept, &trip.from);
+                            let state = (waits, deleted);
+                            self.take(&place, (next, state), &trip, &mut touched, observe)?
+                        }
+                    };
                     match step {
                         Step::Done => arrived = Some(Some(trip)),
                         Step::Waits => {
