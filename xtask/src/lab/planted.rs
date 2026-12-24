@@ -508,8 +508,8 @@ const BUGS: &[Bug] = &[
         breaks: FILES,
         name: "a look at put.io deletes the local file of a conflict",
         file: REMOVALS,
-        from: "            if waiting.contains(&id) || ending(item) {",
-        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id) || ending(item) {",
+        from: "            if waiting.contains(&id)\n",
+        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id)\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
     },
     Bug {
