@@ -1,7 +1,7 @@
 use super::operation::{Operation, Outcome};
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::folders::{Age, Installed, Stamp};
+use crate::folders::{Age, Installed, Recorded, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -639,11 +639,11 @@ impl Journal {
     }
 
     /// The folder of every known download, also of a deleted file.
-    pub(super) fn folders(&self, key: &[u8]) -> BTreeSet<PathBuf> {
+    pub(super) fn folders(&self, key: &[u8]) -> BTreeSet<Recorded<'_>> {
         let files = self.downloads.get(key).into_iter();
         let files = files.flat_map(|pair| pair.files.values());
         files
-            .filter_map(|op| Some(op.local_path().parent()?.to_owned()))
+            .filter_map(|op| Some((op.place()?.1, op.directory.parent, op.identity.as_slice())))
             .collect()
     }
 
@@ -745,15 +745,6 @@ impl Journal {
         for pair in self.downloads.values_mut() {
             pair.previous.remove(id);
         }
-    }
-
-    /// Whether a finished download ever lived in this folder.
-    pub(super) fn held(&self, key: &[u8], folder: &Path) -> bool {
-        let pair = self.downloads.get(key);
-        pair.is_some_and(|pair| {
-            let mut files = pair.files.values();
-            files.any(|op| op.local_path().starts_with(folder))
-        })
     }
 
     /// The last finished download of each file, also when the file is gone.

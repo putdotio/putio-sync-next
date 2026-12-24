@@ -170,7 +170,8 @@ fn a_deleted_folder_inside_a_renamed_one() -> io::Result<()> {
         let newer = (2, 11, "a", Some(&b"newer"[..]));
         let inner = (7, 11, "y", Some(&b"inner"[..]));
         let seen = pair.meets(&[series, ONE, newer, B, NEW, inner])?;
-        assert_eq!(seen, (vec![2, 7], vec![], vec![2, 7]));
+        assert_eq!(seen, (vec![], vec![2, 7], vec![]));
+        assert!(!pair.local.join("Series/S1").exists());
         Ok(())
     })
 }

@@ -9,7 +9,8 @@ use super::{
 use crate::filenames;
 use crate::folders::{
     Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
-    Successor, create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    Successor, create_folders, descendant, destination_parent, first_missing, nonce,
+    recorded_paths, root_was_missing,
 };
 use crate::planner::{Action, Receipt};
 use crate::profile::reads::Digest;
@@ -17,6 +18,7 @@ use rustix::fs::{AtFlags, statat};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -497,7 +499,10 @@ impl Profile {
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
-        successors.append(&mut scan.arrived);
+        if !trips.again {
+            // These files still show that their folder moved.
+            successors.append(&mut scan.arrived);
+        }
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
@@ -669,23 +674,21 @@ impl Profile {
             root_marker: root.marker.clone().ok_or_else(stale)?,
         };
         let key = scope(&directory, &root.key()?)?;
-        if !self.journal.is_restoring(&key, id) && self.journal.held(&key, &missing) {
-            return Ok(false);
+        let folders = self.journal.folders(&key);
+        if !self.journal.is_restoring(&key, id) {
+            let inode = |path: &Path| Some(descendant(&dir, path).ok()?.metadata().ok()?.ino());
+            let known = recorded_paths(&folders, (&source.catalog, remote), inode);
+            if known.iter().any(|path| path.starts_with(&missing)) {
+                return Ok(false);
+            }
         }
         let above: BTreeMap<_, _> = source.catalog.folders_above(remote, id).collect();
         let above: BTreeMap<_, _> = above.into_iter().map(|(id, path)| (path, id)).collect();
         create_folders(&dir, folder, |path, new| {
-            let subfolder = Subfolder {
-                root: remote,
-                root_identity: root.key()?,
-                path: path.to_owned(),
-            };
-            let directory = Directory {
-                parent: *above.get(path).ok_or_else(stale)?,
-                ..directory.clone()
-            };
-            let known = self.journal.baseline(directory, &subfolder.key(new)?)?;
-            Ok(!known.files.is_empty())
+            let own = *above.get(path).ok_or_else(stale)?;
+            let inode = Some(new.metadata()?.ino());
+            let mut known = folders.iter().filter(|(_, id, _)| *id == own);
+            Ok(known.any(|(.., key)| Subfolder::inode(key) == inode))
         })?;
         Ok(true)
     }

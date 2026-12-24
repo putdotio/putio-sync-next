@@ -113,6 +113,12 @@ fn open(root: &File, path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Whether the file with this inode is at this path.
+fn holds(folder: &File, path: &Path, inode: u64) -> bool {
+    let found = statat(folder, path, AtFlags::SYMLINK_NOFOLLOW);
+    found.is_ok_and(|found| found.st_ino == inode)
+}
+
 /// The highest folder that moved as a whole comes first, and the folder itself comes last.
 fn trips(
     next: &Moved,
@@ -222,11 +228,12 @@ impl Profile {
                         break;
                     }
                     self.running()?;
-                    let step = match any_inside(&home, &trip.from) || is_left(&trip.to) {
+                    let step = match any_inside(&home, &trip.from) {
                         true => Step::Blocked,
                         false => {
                             let waits = busy.iter().any(|path| path.starts_with(&trip.from));
-                            self.take(&place, (next, waits), &trip, &mut touched, observe)?
+                            let state = (next, waits, is_left(&trip.to));
+                            self.take(&place, state, &trip, &mut touched, observe)?
                         }
                     };
                     match step {
@@ -243,7 +250,7 @@ impl Profile {
                     None => blocked.push(next),
                     Some(None) => (),
                     Some(Some(trip)) => {
-                        let inside = self.inside(&dir, &key, &trip, &moved)?;
+                        let inside = self.inside(&dir, &key, &trip, &source.catalog)?;
                         steps += usize::from(!inside.is_empty());
                         batch.extend(inside);
                         done.push(trip);
@@ -312,7 +319,7 @@ impl Profile {
     fn take(
         &self,
         &(dir, source, pair): &(&File, &Source, &str),
-        (next, waits): (&Moved, bool),
+        (next, waits, taken): (&Moved, bool, bool),
         trip: &Trip,
         touched: &mut BTreeMap<u64, File>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
@@ -336,13 +343,11 @@ impl Profile {
         };
         let Some(old) = old else {
             // A drive can give a new folder the number of a deleted one, so one file must be there.
-            let holds = |folder: &File, (name, inode): &(String, u64)| {
-                let found = statat(folder, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
-                found.is_ok_and(|found| found.st_ino == *inode)
-            };
             let ours = match open(dir, &join(&trip.to, inner)) {
                 Ok(Some(folder)) => {
-                    is_known(&folder)? && next.files.iter().any(|file| holds(&folder, file))
+                    let mut files = next.files.iter();
+                    is_known(&folder)?
+                        && files.any(|(name, at)| holds(&folder, Path::new(name), *at))
                 }
                 _ => false,
             };
@@ -367,7 +372,7 @@ impl Profile {
         let Ok(Some(folder)) = open(dir, &join(&trip.from, inner)) else {
             return Ok(Step::Blocked);
         };
-        if (new.is_some() && !same) || !is_known(&folder)? {
+        if taken || (new.is_some() && !same) || !is_known(&folder)? {
             return Ok(Step::Blocked);
         }
         if waits {
@@ -397,24 +402,19 @@ impl Profile {
     }
 
     /// The new places of all files that were ever downloaded into this folder. A file that
-    /// downloads elsewhere now gets its new record there. Files in a folder that put.io no longer
-    /// lists come first, because only the others show later that the folder moved. A missing
-    /// subfolder was deleted here, and its records stay.
+    /// downloads elsewhere now gets its new record there. Files at the place that put.io lists
+    /// come last, because only they show later that the folder moved. A subfolder that was deleted
+    /// here stays deleted at its new place.
     fn inside(
         &self,
         dir: &File,
         key: &[u8],
         trip: &Trip,
-        moved: &[Moved],
+        catalog: &Catalog,
     ) -> io::Result<Vec<Successor>> {
-        let mut here = BTreeMap::new();
-        let listed: BTreeSet<_> = moved
-            .iter()
-            .map(|next| (next.from.as_path(), next.id))
-            .collect();
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        let mut found = Vec::new();
         for op in self.journal.finished_in(key) {
-            let Some((_, path)) = op.place().filter(|(_, path)| path.starts_with(&trip.from))
+            let Some((root, path)) = op.place().filter(|(_, path)| path.starts_with(&trip.from))
             else {
                 continue;
             };
@@ -425,14 +425,12 @@ impl Profile {
                 continue;
             };
             let rest = path.strip_prefix(&trip.from).map_err(io::Error::other)?;
-            if !*here
-                .entry(path)
-                .or_insert_with(|| matches!(open(dir, &join(&trip.to, rest)), Ok(Some(_))))
-            {
-                continue;
-            }
             let (mut subfolder, own) = split(&op.identity)?;
             subfolder.path = join(&trip.to, rest);
+            let place = subfolder.path.join(&op.mapping.local);
+            let shows = catalog.folder(root, op.directory.parent) == Some(&subfolder.path)
+                && !op.is_removed()
+                && holds(dir, &place, file.identity);
             let next = Successor {
                 from: op.mapping.id,
                 directory: op.directory.clone(),
@@ -444,13 +442,10 @@ impl Profile {
                 over: None,
                 joined: false,
             };
-            match listed.contains(&(path, op.directory.parent)) {
-                true => last.push(next),
-                false => first.push(next),
-            }
+            found.push(((shows, rest == Path::new("")), next));
         }
-        first.append(&mut last);
-        Ok(first)
+        found.sort_by_key(|(last, _)| *last);
+        Ok(found.into_iter().map(|(_, next)| next).collect())
     }
 
     /// The paired folder and its filters, if nothing changed since this listing.

@@ -73,7 +73,7 @@ pub(crate) struct Subfolder {
 
 impl Subfolder {
     /// The inode of the folder with this key.
-    pub(super) fn inode(key: &[u8]) -> Option<u64> {
+    pub(crate) fn inode(key: &[u8]) -> Option<u64> {
         let (_, dir): (Self, Vec<u8>) = serde_json::from_slice(key).ok()?;
         local::directory_inode(&dir)
     }
@@ -108,6 +108,40 @@ pub(crate) struct Observed {
     owners: BTreeMap<u64, u64>,
     /// What is known about unchanged files. `None` stands for a file that cannot be read.
     contents: BTreeMap<u64, Option<Verified>>,
+}
+
+/// The recorded path, the ID and the key of a folder.
+pub(crate) type Recorded<'a> = (&'a Path, u64, &'a [u8]);
+
+/// The paths of these folders. A folder can already be at its new place without a new record, as
+/// after a crash. Its old path is then free, and so is the path of a folder that took it along.
+pub(crate) fn recorded_paths(
+    folders: &BTreeSet<Recorded<'_>>,
+    (catalog, root): (&Catalog, u64),
+    inode: impl Fn(&Path) -> Option<u64>,
+) -> BTreeSet<PathBuf> {
+    let mut free = BTreeSet::new();
+    for &(mut from, id, key) in folders {
+        let Some(mut to) = catalog.folder(root, id).filter(|_| inode(from).is_none()) else {
+            continue;
+        };
+        let now = inode(to);
+        if now.is_none() || now != Subfolder::inode(key) {
+            continue;
+        }
+        while from.file_name() == to.file_name()
+            && let (Some(above), Some(new)) = (from.parent(), to.parent())
+            && above != new
+            && !above.as_os_str().is_empty()
+            && inode(above).is_none()
+        {
+            (from, to) = (above, new);
+        }
+        free.insert(from);
+    }
+    let paths = folders.iter().map(|(path, ..)| *path);
+    let taken = paths.filter(|path| !path.ancestors().any(|at| free.contains(at)));
+    taken.map(Path::to_owned).collect()
 }
 
 /// Whether the user deleted this missing folder, or one above it. It stays deleted with everything
@@ -191,8 +225,8 @@ pub(crate) struct PairHistory<'a> {
     pub successors: Vec<Successor>,
     /// What the last download of each other file left in the folder.
     pub installed: BTreeMap<u64, Installed<'a>>,
-    /// Every folder that ever got a download, by its path.
-    pub folders: BTreeSet<PathBuf>,
+    /// Every folder that ever got a download.
+    pub folders: BTreeSet<Recorded<'a>>,
     /// Files whose listed version the user cancelled.
     pub cancelled: BTreeSet<u64>,
     /// Deleted files that the user wants back.
@@ -414,6 +448,8 @@ impl Settings {
             staging,
             Some((&mut stamps, &mut sizes)),
         )?;
+        let inode = |path: &Path| local.get(path).and_then(|item| item.identity);
+        let folders = recorded_paths(&history.folders, (catalog, pair.remote), inode);
         let current = history.known.iter();
         let current = current.filter(|(inode, (at, _))| stamps.get(inode) == Some(at));
         let mut observed = Observed {
@@ -582,7 +618,7 @@ impl Settings {
             }
             let folder_deleted = handle.is_none()
                 && pair.mode == Mode::Download
-                && deleted_folder(&prefix, &history.folders, &local);
+                && deleted_folder(&prefix, &folders, &local);
             let generation = Generation {
                 directory: directory.clone(),
                 revision,
@@ -811,7 +847,9 @@ impl Settings {
                     let last = record.map(|(_, file, _)| file);
                     // The user moved this file, so a survey offers nothing in another folder.
                     let moved = installed.get(&id).is_some_and(|known| {
-                        !catalog.lists(known.parent, id) && observed.holds(id, &known.file)
+                        !catalog.lists(known.parent, id)
+                            && observed.holds(id, &known.file)
+                            && !observed.is_home(id, &known.file)
                     });
                     let installed = installed.get(&id).map(|known| known.file);
                     let last = last.or(installed.filter(|_| !restoring));

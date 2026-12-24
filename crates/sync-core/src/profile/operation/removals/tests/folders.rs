@@ -442,14 +442,12 @@ fn the_records_of_a_large_folder_follow_in_steps() -> io::Result<()> {
     assert_eq!(left(&pair)?, names.len());
     let survey = pair.once(None)?;
     assert!(survey.again);
-    // The scan after the move also recorded files that it found at their new places.
-    assert_eq!(
-        (left(&pair)?, survey.next.len()),
-        (70 - super::super::RECORDS, 0)
-    );
+    assert_eq!((left(&pair)?, survey.next.len()), (70, 0));
     pair = pair.reopen()?;
-    pair.once(None)?;
-    assert_eq!(left(&pair)?, 0);
+    for rest in [30, 0] {
+        pair.once(None)?;
+        assert_eq!(left(&pair)?, rest);
+    }
     let survey = pair.once(None)?;
     assert!(!survey.again);
     assert_eq!(survey.kept, []);
@@ -788,6 +786,14 @@ struct Remote {
     bytes: Option<String>,
 }
 
+fn path_of(items: &[Remote], id: u64) -> String {
+    let item = items.iter().find(|item| item.id == id).expect("an item");
+    match item.parent {
+        0 => item.name.clone(),
+        parent => format!("{}/{}", path_of(items, parent), item.name),
+    }
+}
+
 /// Every folder comes after the one around it. `None` when folders are inside each other.
 fn listing_of(items: &[Remote]) -> Option<Vec<&Remote>> {
     let (mut order, mut left) = (Vec::new(), items.iter().collect::<Vec<_>>());
@@ -835,6 +841,8 @@ fn random_history(seed: u64) -> io::Result<()> {
     // Where each file was when Sync last saw it. A new file replaces a deleted one there.
     let mut seen = BTreeMap::<u64, (u64, String)>::new();
     let (mut history, mut next) = (Vec::new(), 0);
+    // Folders that the user deleted or moved, and new files in new folders that must arrive.
+    let (mut left, mut fresh) = (BTreeSet::<String>::new(), Vec::<u64>::new());
     for step in 0..8 {
         let order = listing_of(&items).expect("a tree");
         let list = |item: &&Remote| {
@@ -929,6 +937,15 @@ fn random_history(seed: u64) -> io::Result<()> {
             "promised {promised:?}: {history:#?} {found:#?} {items:#?}"
         );
 
+        for id in fresh.drain(..) {
+            let wanted = items.iter().any(|item| item.id == id);
+            let arrived = had.contains_key(&id) || unfinished.contains(&id);
+            assert!(
+                arrived || !wanted,
+                "{id} never arrived: {history:#?} {found:#?} {items:#?}"
+            );
+        }
+
         let present: Vec<_> = found
             .iter()
             .filter(|(path, _)| !path.ends_with('/'))
@@ -979,6 +996,7 @@ fn random_history(seed: u64) -> io::Result<()> {
         if !dirs.is_empty() && pick(6) == 0 {
             let path = dirs[pick(dirs.len())];
             let from = pair.local.join(path);
+            left.insert(path.trim_end_matches('/').into());
             if pick(2) == 0 && from.exists() {
                 for bytes in all_in(&from)?.values() {
                     kept.remove(bytes);
@@ -992,11 +1010,29 @@ fn random_history(seed: u64) -> io::Result<()> {
         }
         let id = 200 + step as u64;
         items.push(file(id, FOLDERS[pick(4)]));
+        let start = items.clone();
         for _ in 0..1 + pick(3) {
             let before = items.clone();
             let (one, other) = (pick(4), pick(4));
             let at = 4 + pick(items.len() - 4);
-            let change = match pick(8) {
+            let change = match pick(10) {
+                4..=6 if items[at].bytes.is_none() => continue,
+                8 | 9 => {
+                    // A new folder gets the name that this one had.
+                    let old = path_of(&items, items[one].id);
+                    let same = path_of(&start, items[one].id) == old;
+                    let live = pair.local.join(&old).is_dir() && !left.contains(&old);
+                    let (id, inside) = (400 + 2 * next, 401 + 2 * next);
+                    next += 1;
+                    let mut new = items[one].clone();
+                    new.id = id;
+                    items[one].name = format!("N{id}");
+                    items.extend([new, file(inside, id)]);
+                    if same && live {
+                        fresh.push(inside);
+                    }
+                    format!("{} is now N{id}, and {id} is {old}", items[one].id)
+                }
                 0 | 1 => {
                     items[one].name = NAMES[pick(5)].into();
                     format!("{} is now {}", items[one].id, items[one].name)
@@ -1405,7 +1441,7 @@ fn a_folder_that_returns_to_its_old_place_follows_its_new_name() -> io::Result<(
 /// new one.
 #[test]
 fn a_record_that_lost_its_name_never_stops_the_pair() -> io::Result<()> {
-    for at in ["00", "20", "44"] {
+    for at in ["01", "20", "44"] {
         let names: Vec<_> = (0..45).map(|at| format!("{at:02}")).collect();
         let list = |moved: bool| {
             let show = if moved { "Series" } else { "Show" };
@@ -1416,19 +1452,22 @@ fn a_record_that_lost_its_name_never_stops_the_pair() -> io::Result<()> {
                 items.push((id, 10, name, Some(&b"same"[..])));
             }
             if moved {
-                items.push((300, 10, at, Some(b"added")));
+                items.push((900, 10, at, Some(b"added")));
             }
             items
         };
         let mut pair = Pair::holds(&list(false))?;
-        fs::remove_file(pair.local.join("Show").join(at))?;
+        // Only one file is left to show that the folder moved, and one survey records 40 files.
+        for name in &names[1..] {
+            fs::remove_file(pair.local.join("Show").join(name))?;
+        }
         let listed = list(true);
-        assert_eq!(pair.sees(&listed)?, [300], "{at}");
+        assert_eq!(pair.sees(&listed)?, [900], "{at}");
         let mut pair = pair.reopen()?;
         assert_eq!(pair.sees(&listed)?, [0; 0], "{at}");
         let files = pair.all()?;
         assert_eq!(files[&format!("Series/{at}")], "added");
-        assert_eq!(files.len(), 46);
+        assert_eq!(files.len(), 3);
     }
     Ok(())
 }
@@ -1584,5 +1623,182 @@ fn a_file_that_cannot_leave_does_not_reserve_its_name() -> io::Result<()> {
         let own = [("own/", ""), ("own/b", "two")];
         assert_eq!(pair.all()?, all(&[&files[..], &own].concat()));
     }
+    Ok(())
+}
+
+/// Only a folder inside the renamed one was deleted here.
+#[test]
+fn a_new_folder_gets_the_old_name_of_one_with_a_deleted_folder_inside() -> io::Result<()> {
+    let more = (30, 0, "More", None);
+    let inner = (6, 30, "m", Some(&b"more"[..]));
+    let newer = (2, 11, "a", Some(&b"newer"[..]));
+    let new = (5, 30, "x", Some(&b"new"[..]));
+    for recorded in [false, true] {
+        for reopen in [false, true] {
+            for (was_here, together) in [(false, false), (true, false), (true, true)] {
+                let mut first = vec![SHOW, ONE, TWO, A, B];
+                if was_here {
+                    first.extend([more, inner]);
+                }
+                let mut pair = Pair::holds(&first)?;
+                fs::remove_dir_all(pair.local.join("Show/S1"))?;
+                if recorded {
+                    pair.sees(&first)?;
+                }
+                if !together {
+                    first[0] = SERIES;
+                    assert_eq!(pair.sees(&first)?, [0; 0]);
+                }
+                if reopen {
+                    pair = pair.reopen()?;
+                }
+                let a = if together { A } else { newer };
+                let mut listed = vec![SERIES, ONE, TWO, a, B, (30, 0, "Show", None), new];
+                let mut files = vec![
+                    ("Series/", ""),
+                    ("Series/S2/", ""),
+                    ("Series/S2/b", "other"),
+                    ("Show/", ""),
+                    ("Show/x", "new"),
+                ];
+                if together {
+                    files.push(("More/", ""));
+                }
+                if was_here {
+                    listed.push(inner);
+                    files.push(("Show/m", "more"));
+                }
+                assert_eq!(pair.sees(&listed)?, [5]);
+                assert_eq!(pair.all()?, all(&files));
+                assert_eq!(pair.offered()?, [0; 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sync died after it renamed a folder in which the user had deleted every file.
+#[test]
+fn a_new_folder_gets_the_old_name_of_an_empty_one_that_moved_before_a_crash() -> io::Result<()> {
+    let own = (4, 10, "own", Some(&b"own"[..]));
+    let new = (5, 30, "x", Some(&b"new"[..]));
+    for (items, gone) in [
+        (vec![(10, 0, "", None), own], vec!["own"]),
+        (vec![(10, 0, "", None), ONE, TWO, A, B], vec!["S1/a", "S2"]),
+    ] {
+        for stop in [Boundary::Moved, Boundary::Recording] {
+            for recorded in [false, true] {
+                let named = |name| {
+                    let mut items = items.clone();
+                    items[0].2 = name;
+                    items
+                };
+                let mut pair = Pair::holds(&named("Show"))?;
+                for path in &gone {
+                    let path = pair.local.join("Show").join(path);
+                    match path.is_dir() {
+                        true => fs::remove_dir_all(path)?,
+                        false => fs::remove_file(path)?,
+                    }
+                }
+                if recorded {
+                    pair.sees(&named("Show"))?;
+                }
+                pair.catalog = catalog(&named("Series"))?;
+                assert!(pair.once(Some((stop, 0))).is_err());
+                assert!(pair.local.join("Series").exists());
+                let mut pair = pair.reopen()?;
+                let mut listed = named("Series");
+                assert_eq!(pair.sees(&listed)?, [0; 0]);
+                listed.extend([(30, 0, "Show", None), new]);
+                assert_eq!(pair.sees(&listed)?, [5], "{gone:?} {stop:?} {recorded}");
+                assert_eq!(pair.all()?["Show/x"], "new");
+                let mut pair = pair.reopen()?;
+                assert_eq!(pair.sees(&listed)?, [0; 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One survey records only two of these files, and the others still have to follow.
+#[test]
+fn the_files_that_show_a_move_are_recorded_last() -> io::Result<()> {
+    super::super::super::folders::LIMIT.set(2);
+    let file = |id, parent, name| (id, parent, name, Some(&b"same"[..]));
+    let (c, d, g) = (file(3, 11, "c"), file(4, 11, "d"), file(5, 20, "g"));
+    let gone = (20, 0, "Gone", None);
+    for (items, deleted, parted) in [
+        (
+            vec![gone, SHOW, ONE, TWO, file(2, 12, "b"), c, d],
+            "Show/S1",
+            false,
+        ),
+        // put.io moved S1 into a folder that the user deleted, so S1 stays.
+        (
+            vec![
+                gone,
+                SHOW,
+                ONE,
+                TWO,
+                file(2, 10, "b"),
+                c,
+                d,
+                file(6, 12, "k"),
+                g,
+            ],
+            "Show/S2",
+            true,
+        ),
+    ] {
+        let mut items = items;
+        let mut pair = Pair::new(&[])?;
+        while !pair.sees(&items)?.is_empty() {}
+        fs::remove_dir_all(pair.local.join(deleted))?;
+        items[1] = SERIES;
+        if parted {
+            fs::remove_dir_all(pair.local.join("Gone"))?;
+            items[2].1 = 20;
+        }
+        assert_eq!(pair.sees(&items)?, [0; 0]);
+        let mut pair = pair.reopen()?;
+        items.extend([(30, 0, "Show", None), (9, 30, "x", Some(&b"new"[..]))]);
+        assert_eq!(pair.sees(&items)?, [9], "{deleted}");
+        assert_eq!(pair.all()?["Show/x"], "new");
+    }
+    Ok(())
+}
+
+/// A drive can give the folder at the new place the number of the deleted one.
+#[test]
+fn a_deleted_folder_is_never_taken_for_a_new_one_at_its_new_place() -> io::Result<()> {
+    for reused in [false, true] {
+        let first = [SHOW, (2, 10, "a", Some(&b"one"[..]))];
+        let mut pair = Pair::holds(&first)?;
+        fs::remove_file(pair.local.join("Show/a"))?;
+        let spare = pair.local.with_extension("spare");
+        fs::rename(pair.local.join("Show"), &spare)?;
+        let mut listed = vec![SERIES, first[1], (3, 10, "b", Some(&b"two"[..]))];
+        if reused {
+            crate::folders::REUSED.set(Some(spare));
+        }
+        assert_eq!(pair.sees(&listed)?, [3]);
+        assert!(crate::folders::REUSED.take().is_none());
+        listed.extend([(30, 0, "Show", None), (5, 30, "x", Some(&b"new"[..]))]);
+        assert_eq!(pair.sees(&listed)?, [0; 0], "as without folder moves");
+        assert!(!pair.local.join("Show").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plan_offers_the_new_version_of_a_file_before_it_moves() -> io::Result<()> {
+    let other = (13, 0, "Other", None);
+    let mut pair = Pair::holds(&[SHOW, other, (2, 10, "a", Some(b"one"))])?;
+    let listed = [SHOW, other, (2, 13, "a", Some(&b"newer"[..]))];
+    pair.catalog = catalog(&listed)?;
+    assert_eq!(pair.offered()?, [2]);
+    assert_eq!(pair.sees(&listed)?, [2]);
+    assert_eq!(pair.offered()?, [0; 0]);
     Ok(())
 }
