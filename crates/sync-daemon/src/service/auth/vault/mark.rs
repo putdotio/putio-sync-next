@@ -2,19 +2,25 @@
 
 use super::Failure;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read};
 use std::path::Path;
+use sync_core::profile::{open_regular, replace};
 
 const NAME: &str = "signed-out";
-const GONE: &[u8] = b"removed";
+const GONE: &str = "removed";
 
 fn stored(result: io::Result<()>) -> Result<(), Failure> {
     result.map_err(|_| Failure::Unavailable)
 }
 
 pub(super) fn read(profile: &Path) -> Result<Option<bool>, Failure> {
-    match std::fs::read(profile.join(NAME)) {
-        Ok(text) => Ok(Some(text == GONE)),
+    let read = |file: File| {
+        let mut text = Vec::new();
+        file.take(GONE.len() as u64 + 1).read_to_end(&mut text)?;
+        Ok(text)
+    };
+    match open_regular(&profile.join(NAME)).and_then(read) {
+        Ok(text) => Ok(Some(text == GONE.as_bytes())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Failure::Unavailable),
     }
@@ -22,12 +28,7 @@ pub(super) fn read(profile: &Path) -> Result<Option<bool>, Failure> {
 
 /// Survives a crash as soon as it returns.
 pub(super) fn set(profile: &Path, gone: bool) -> Result<(), Failure> {
-    let text = if gone { GONE } else { b"" };
-    stored(
-        File::create(profile.join(NAME))
-            .and_then(|mut file| file.write_all(text).and_then(|()| file.sync_all()))
-            .and_then(|()| File::open(profile)?.sync_all()),
-    )
+    stored(replace(profile, NAME, if gone { GONE } else { "" }))
 }
 
 pub(super) fn clear(profile: &Path) -> Result<(), Failure> {

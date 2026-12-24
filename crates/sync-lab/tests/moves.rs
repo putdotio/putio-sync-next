@@ -386,3 +386,81 @@ fn a_new_file_takes_the_name_of_one_that_still_downloads_elsewhere() -> io::Resu
     );
     Ok(())
 }
+
+/// A download ends around the sign-out, and put.io moves its folder before the next sign-in.
+#[test]
+fn a_folder_that_moved_during_a_sign_out_follows_after_the_next_sign_in() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let films = library.folder(0, "Films");
+    let show = library.folder(films, "Show");
+    let edited = library.file(show, "edited.mkv", 1_000);
+    library.file(show, "kept.mkv", 1_000);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((4, HOUR));
+    let local = lab.local("films")?;
+    let daemon = lab.daemon()?;
+    daemon.sign_in(&lab.cloud)?;
+    daemon.pair("films", &local, films)?;
+    until(2, || Ok(files(&local)?.len()))?;
+    let before = files(&local)?;
+    fs::write(local.join("Show/edited.mkv"), b"mine")?;
+    lab.cloud
+        .library(|library| library.rename(edited, "renamed.mkv"))?;
+    look_again(&daemon)?;
+    let explains = |text: &str| {
+        until(1, || {
+            let warning = daemon.call(Command::Snapshot)?.warning;
+            Ok(usize::from(warning.is_some_and(|found| found == text)))
+        })
+    };
+    explains(
+        "films: You changed Show/edited.mkv, so Sync leaves it there. On put.io it is now Show/renamed.mkv.",
+    )?;
+
+    lab.cloud.hold();
+    lab.cloud
+        .library(|library| library.file(show, "late.mkv", 200_000));
+    look_again(&daemon)?;
+    until(1, || {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+        let running = pairs.filter_map(|pair| pair.downloads);
+        Ok(running.map(|downloads| downloads.running as usize).sum())
+    })?;
+    thread::scope(|scope| {
+        let ended = scope.spawn(|| lab.cloud.release());
+        let left = daemon.call(Command::Logout);
+        ended.join().expect("a release");
+        left
+    })?;
+    let signed_out = daemon.call(Command::Snapshot)?;
+    assert_eq!(signed_out.account, None);
+    assert!(
+        !signed_out
+            .warning
+            .is_some_and(|text| text.contains("edited.mkv"))
+    );
+    let then = files(&local)?;
+    lab.cloud
+        .library(|library| library.rename(show, "Series"))?;
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(files(&local)?, then, "nothing changes after a sign-out");
+
+    // The user can start one sign-in every two seconds.
+    thread::sleep(Duration::from_secs(2));
+    daemon.sign_in(&lab.cloud)?;
+    until(1, || {
+        Ok(usize::from(local.join("Series/late.mkv").exists()))
+    })?;
+    explains(
+        "films: You changed Series/edited.mkv, so Sync leaves it there. On put.io it is now Series/renamed.mkv.",
+    )?;
+    let now = files(&local)?;
+    assert_eq!(now.len(), 3);
+    for name in ["edited.mkv", "kept.mkv"] {
+        let [old, new] = ["Show", "Series"].map(|folder| Path::new(folder).join(name));
+        assert_eq!(now.get(&new), before.get(&old), "{name}");
+    }
+    assert!(!local.join("Show").exists());
+    Ok(())
+}

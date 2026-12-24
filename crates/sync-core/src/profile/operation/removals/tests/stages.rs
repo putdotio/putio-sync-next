@@ -778,6 +778,51 @@ fn a_file_without_space_gets_no_request() -> io::Result<()> {
 }
 
 #[test]
+fn a_start_without_space_changes_nothing() -> io::Result<()> {
+    let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+    let (mut pair, _) = crowded(false)?;
+    let (first, second) = (pair.request(2)?, pair.request(3)?);
+    fails(&mut pair, &second, NEW, Err(cut))?;
+    for (blocked, running, saved) in [(&first, &second, None), (&second, &first, Some(NEW))] {
+        let running = fits(&mut pair, running)?.expect("space for one file");
+        let before = pair.profile.operation(7, blocked)?;
+        assert_eq!(before.outcome == Outcome::Intent, saved.is_none());
+        assert_eq!(before.retry.map(|retry| retry.attempts), saved.map(|_| 1));
+        assert!(fits(&mut pair, blocked)?.is_none());
+        assert_eq!(pair.profile.operation(7, blocked)?, before);
+        let stage = pair.local.with_file_name("profile");
+        let stage = stage.join(format!("{blocked}.stage"));
+        assert_eq!(fs::read(stage).ok().as_deref(), saved);
+        drop(running);
+    }
+    Ok(())
+}
+
+/// Each file needs 60 % of the free space, so both fit only while the first one misses 40 % of
+/// the space or less.
+#[test]
+fn a_running_download_reserves_only_its_missing_bytes() -> io::Result<()> {
+    for (part, both) in [(6, false), (2, true)] {
+        let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
+        let (mut pair, _) = crowded(false)?;
+        let (first, second) = (pair.request(2)?, pair.request(3)?);
+        fails(&mut pair, &first, NEW, Err(cut))?;
+        let stage = pair.local.with_file_name("profile");
+        let stage = stage.join(format!("{first}.stage"));
+        let size = pair.profile.operation(7, &first)?.version().size;
+        // A hole counts as saved bytes and uses no space.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(stage)?
+            .set_len(size / part)?;
+        let running = fits(&mut pair, &first)?.expect("space for the first file");
+        assert_eq!(fits(&mut pair, &second)?.is_some(), both, "1/{part} saved");
+        drop(running);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_wait_from_a_clock_that_was_ahead_is_limited() -> io::Result<()> {
     const YEARS: Duration = Duration::from_secs(5 * 365 * 24 * 3600);
     let mut pair = Pair::new(&[(2, "a", NEW)])?;
