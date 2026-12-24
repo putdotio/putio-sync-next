@@ -1,8 +1,9 @@
 //! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
 //! A file that may match an unread local file waits for the reader.
 //! Each local scan stops above 32,768 entries or 32 MiB of relative paths.
-//! The local walk rejects depth 64. New names use a 1024-byte path budget including the
-//! separator and terminator, and a 255-byte maximum per component.
+//! The local walk rejects depth 64, so remote items that deep are blocked. New names use a
+//! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
+//! component.
 
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
@@ -303,11 +304,11 @@ impl Settings {
         let pair = &self.pairs[name];
         let focus = match file {
             None => pair.remote,
-            Some(id) => *catalog
+            Some(id) => catalog
                 .entries
                 .get(&id)
-                .filter(|entry| !entry.directory && entry.ancestors.contains(&pair.remote))
-                .and_then(|entry| entry.ancestors.last())
+                .filter(|entry| !entry.directory && catalog.inside(pair.remote, id))
+                .and_then(|entry| entry.parent)
                 .ok_or_else(incomplete)?,
         };
         let filters = Filters::new(&self.exclude, &pair.exclude)?;
@@ -393,17 +394,11 @@ impl Settings {
                 .push(item.clone());
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
-        let base = &catalog.directory(pair.remote)?.path;
-        for (&id, node) in &catalog.entries {
-            if !node.ancestors.contains(&pair.remote) {
-                continue;
-            }
-            let path = node.path.strip_prefix(base).map_err(io::Error::other)?;
-            let parent = *node.ancestors.last().ok_or_else(incomplete)?;
-            if only.is_some() && parent != focus {
-                continue;
-            }
-            let kind = if excluded(&filters, path, node.directory) {
+        let top = if only.is_some() { focus } else { pair.remote };
+        for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
+            let (path, node) = (item.path, item.node);
+            let parent = node.parent.ok_or_else(incomplete)?;
+            let kind = if item.excluded {
                 Kind::Reserved
             } else if node.directory {
                 Kind::Directory
@@ -411,7 +406,7 @@ impl Settings {
                 Kind::File(node.version)
             };
             remotes.entry(parent).or_default().push(Remote {
-                id,
+                id: item.id,
                 name: path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -642,12 +637,16 @@ impl Settings {
                 }
             }
             let used = pair.local.join(&prefix).as_os_str().len() + 2;
+            let room = match prefix.components().count() + 1 {
+                local::LEVELS.. => 0,
+                _ => 1024usize.saturating_sub(used),
+            };
             let mut plan = saved
                 .plan(
                     &generation,
                     &Observation::Complete(generation.clone(), observations),
                     &Observation::Complete(generation.clone(), children),
-                    1024usize.saturating_sub(used),
+                    room,
                 )
                 .map_err(|_| incomplete())?;
             for change in &mut plan.changes {
