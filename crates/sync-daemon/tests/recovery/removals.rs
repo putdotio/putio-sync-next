@@ -77,8 +77,8 @@ fn complete_startup_stream_only_needs_the_api_deadline() -> io::Result<()> {
     let request = {
         let profile = Profile::open(&case.root)?;
         let limits = profile.deadlines();
-        limits.record_api(UNIX_EPOCH + Duration::from_secs(100))?;
-        limits.record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+        limits.record_api(UNIX_EPOCH + Duration::from_secs(100), SystemTime::now())?;
+        limits.record_media(UNIX_EPOCH + Duration::from_secs(200), SystemTime::now())?;
         profile.latest(7)?.unwrap().id
     };
     let stage = case.root.join(format!("{request}.stage"));
@@ -296,15 +296,17 @@ fn retry_stream(attempts: u8, api_reset: Option<u64>, media_reset: Option<u64>) 
         drop(owner);
     }
     if let Some(reset) = api_reset {
-        Profile::open(&case.root)?
-            .deadlines()
-            .record_api(std::time::UNIX_EPOCH + Duration::from_secs(reset))?;
+        Profile::open(&case.root)?.deadlines().record_api(
+            std::time::UNIX_EPOCH + Duration::from_secs(reset),
+            SystemTime::now(),
+        )?;
         due = u128::from(reset) * 1000;
     }
     if let Some(reset) = media_reset {
-        Profile::open(&case.root)?
-            .deadlines()
-            .record_media(std::time::UNIX_EPOCH + Duration::from_secs(reset))?;
+        Profile::open(&case.root)?.deadlines().record_media(
+            std::time::UNIX_EPOCH + Duration::from_secs(reset),
+            SystemTime::now(),
+        )?;
         due = due.max(u128::from(reset) * 1000);
     } else {
         fs::remove_file(&fault)?;
@@ -441,7 +443,7 @@ fn idle_download_wakes_at_the_saved_deadline_without_ipc() -> io::Result<()> {
         let due = if media {
             Profile::open(&case.root)?
                 .deadlines()
-                .record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+                .record_media(UNIX_EPOCH + Duration::from_secs(200), SystemTime::now())?;
             200000
         } else {
             160000
@@ -511,8 +513,11 @@ fn range_limit(last_allowed: bool) -> io::Result<()> {
     drop(owner);
     {
         let limits = Profile::open(&case.root)?.deadlines();
-        assert_eq!(limits.api()?, Some(UNIX_EPOCH + Duration::from_secs(160)));
-        assert_eq!(limits.media()?, None);
+        assert_eq!(
+            limits.api(SystemTime::now())?,
+            Some(UNIX_EPOCH + Duration::from_secs(160))
+        );
+        assert_eq!(limits.media(SystemTime::now())?, None);
     }
     fs::write(&clock, "159999")?;
     let owner = case.start()?;
@@ -580,14 +585,14 @@ fn startup_rechecks_stream_version_and_durable_deadlines() -> io::Result<()> {
         );
         profile
             .deadlines()
-            .record_api(UNIX_EPOCH + Duration::from_secs(100))?;
+            .record_api(UNIX_EPOCH + Duration::from_secs(100), SystemTime::now())?;
     }
     for now in [99_000, 100_000, 200_000] {
         fs::write(case.root.join("clock-ms"), now.to_string())?;
         if now == 100_000 {
             Profile::open(&case.root)?
                 .deadlines()
-                .record_media(UNIX_EPOCH + Duration::from_secs(200))?;
+                .record_media(UNIX_EPOCH + Duration::from_secs(200), SystemTime::now())?;
         } else if now == 200_000 {
             case.files(&[(2, MOVIE, &41u64.to_be_bytes())])?;
         }

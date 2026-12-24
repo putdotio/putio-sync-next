@@ -578,6 +578,105 @@ fn stop_ends_the_running_download_and_start_resumes_it() -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes in private storage of the only file that downloads.
+fn staged(case: &Case) -> io::Result<u64> {
+    let stage = stage(&case.lab.profile())?;
+    Ok(stage.map_or(0, |path| fs::metadata(path).map_or(0, |meta| meta.len())))
+}
+
+fn stages(case: &Case, bytes: u64) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while staged(case)? < bytes {
+        assert!(Instant::now() < deadline, "{bytes} bytes did not arrive");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in() -> io::Result<()> {
+    const SIZE: u64 = 200_000;
+    for (refused, update) in [(false, false), (false, true), (true, false)] {
+        let mut id = 0;
+        let case = Case::new(1, HOUR, |library, remote| {
+            id = library.file(remote, "film.mkv", if update { 1_000 } else { SIZE });
+        })?;
+        let daemon = case.lab.daemon()?;
+        daemon.sign_in(&case.lab.cloud)?;
+        case.lab.cloud.hold();
+        daemon.pair("films", &case.local, case.remote)?;
+        if update {
+            case.synced()?;
+            case.lab
+                .cloud
+                .library(|library| library.overwrite(id, SIZE))?;
+            case.check(&daemon)?;
+        }
+        stages(&case, 1)?;
+        let before = files(&case.local)?;
+        // The last bytes arrive while a command waits for put.io.
+        case.lab.cloud.set_link(Link {
+            delay: Duration::from_secs(4),
+            pace: Duration::ZERO,
+        });
+        if refused {
+            case.lab.cloud.revoke();
+        }
+        case.lab.cloud.take_requests();
+        thread::scope(|scope| -> io::Result<()> {
+            let waiting = scope.spawn(|| daemon.call(Command::Folders));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !case.lab.cloud.was_asked() {
+                assert!(Instant::now() < deadline, "put.io was not asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            case.lab.cloud.release();
+            stages(&case, SIZE)?;
+            thread::sleep(Duration::from_millis(500));
+            if !refused {
+                daemon.call(Command::Logout)?;
+            }
+            assert!(waiting.join().expect("a reply").is_err());
+            Ok(())
+        })?;
+        case.lab.cloud.set_link(Link::default());
+        assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+        thread::sleep(Duration::from_secs(1));
+        assert!(files(&case.local)? == before, "published after a sign-out");
+        assert_eq!(staged(&case)?, SIZE);
+        sent(&case.lab.cloud);
+        daemon.sign_in(&case.lab.cloud)?;
+        case.synced()?;
+        assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_uses_no_attempts() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "film.mkv", 100_000);
+    })?;
+    // Progress would renew the attempts, so sign out before the first byte arrives.
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(200),
+        pace: Duration::ZERO,
+    });
+    let daemon = case.lab.daemon()?;
+    daemon.sign_in(&case.lab.cloud)?;
+    daemon.pair("films", &case.local, case.remote)?;
+    for _ in 0..3 {
+        assert!(case.receiving()?);
+        daemon.call(Command::Logout)?;
+        // The user can start one sign-in every two seconds.
+        thread::sleep(Duration::from_millis(2_100));
+        daemon.sign_in(&case.lab.cloud)?;
+    }
+    case.synced()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
 #[test]
 fn a_lost_network_uses_no_attempts() -> io::Result<()> {
     let case = Case::new(4, HOUR, |library, remote| {
@@ -775,6 +874,53 @@ fn a_long_pause_from_put_io_is_shown_until_it_ends() -> io::Result<()> {
         assert!(Instant::now() < deadline, "no warning");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it() -> io::Result<()> {
+    const YEAR: u64 = 365 * 24 * 3600;
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let shown = |daemon: &Daemon| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let warning = daemon.call(Command::Snapshot)?.warning;
+            let warning = warning.unwrap_or_default();
+            if let Some((_, pause)) = warning.split_once("a pause of ") {
+                let minutes: u64 = pause.split(' ').next().unwrap().parse().unwrap();
+                assert!((50..=60).contains(&minutes), "{warning}");
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "no warning");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let saved = || {
+        let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+        let query = "SELECT seconds FROM deadlines WHERE scope='media'";
+        db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap()
+    };
+    case.lab.cloud.limit_media(Some(YEAR));
+    let daemon = case.pair()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+    db.execute("UPDATE deadlines SET seconds=seconds+?1", [YEAR as i64])
+        .unwrap();
+    drop(db);
+    let old = saved();
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let first = saved();
+    assert!(first < old);
+    thread::sleep(Duration::from_millis(1_100));
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    assert_eq!(saved(), first);
+    Ok(())
 }
 
 /// Seconds of processor time, as `ps` reports them.

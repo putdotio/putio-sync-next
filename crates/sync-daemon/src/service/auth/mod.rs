@@ -192,7 +192,6 @@ impl Auth {
 
     /// Drop the credential of the current client.
     fn detach(&mut self) {
-        self.transport.defer(self.client.rate_limit());
         self.client = Client::new(self.transport.clone(), None);
     }
 
@@ -229,7 +228,7 @@ impl Auth {
     }
 
     fn ready(&self) -> io::Result<()> {
-        self.transport.ready(self.client.rate_limit())
+        self.transport.ready()
     }
 
     /// Limit how often the user can start a sign-in. Automatic tries have their own waits.
@@ -364,7 +363,6 @@ impl Auth {
         let credential = AccessToken::new(token.expose().to_owned()).map_err(remote)?;
         let mut client = Client::new(self.transport.clone(), Some(credential));
         let result = client.validate().await;
-        self.transport.defer(client.rate_limit());
         let session = result.map_err(remote)?;
         if let Some(expected) = expected {
             if expected != session {
