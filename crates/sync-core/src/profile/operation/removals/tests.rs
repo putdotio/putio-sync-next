@@ -649,6 +649,21 @@ fn an_old_file_returns_before_any_worker_or_listing() -> io::Result<()> {
     Ok(())
 }
 
+/// The start finds the folder away, so only a later survey can return the file.
+#[test]
+fn an_old_file_returns_with_its_folder_before_any_worker() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
+    let away = pair.local.with_file_name("away");
+    std::fs::rename(&pair.local, &away)?;
+    pair.profile.drop_orphans(7)?;
+    assert!(!away.join("a").try_exists()?);
+    std::fs::rename(&away, &pair.local)?;
+    let survey = pair.survey_once()?;
+    assert_eq!(survey.next, [Next::Resume(request)]);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
 #[test]
 fn an_undo_never_runs_after_stop() -> io::Result<()> {
     let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
