@@ -116,7 +116,7 @@ const BUGS: &[Bug] = &[
         file: NAMES,
         from: "let node = catalog.directory(parent)?;",
         to: "let Some(node) = catalog.directory(parent).ok().filter(|node| node.depth < 64) else { continue };",
-        catch: Catch::Test("downloads", "a_synced_file_with_a_new_unusable_name_or_place_is_kept"),
+        catch: Catch::Test("downloads", "a_synced_file_follows_odd_names_and_stays_without_a_usable_place"),
     },
     Bug {
         breaks: FILES,
