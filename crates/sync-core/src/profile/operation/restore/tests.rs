@@ -1621,3 +1621,46 @@ fn a_file_that_waits_for_retry_is_not_listed_as_deleted() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_cancelled_version_stays_away_when_its_folder_is_made_again() -> io::Result<()> {
+    for reopen in [false, true] {
+        let mut pair = synced()?;
+        let mut files = FILES;
+        files[0].3 = b"newer";
+        pair.catalog = library(&files)?;
+        pair.cancel(2)?;
+        fs::rename(pair.local.join("Show"), pair.private("old"))?;
+        assert_eq!(pair.survey()?, []);
+        fs::create_dir(pair.local.join("Show"))?;
+        pair = pair.again(reopen)?;
+        for _ in 0..2 {
+            assert_eq!(pair.survey()?, [], "{reopen}");
+            assert_eq!(pair.listed()?, (vec![], vec![2, 3]), "{reopen}");
+        }
+        files[0].3 = b"newest";
+        pair.catalog = library(&files)?;
+        pair.arrives(2, b"newest")?;
+        assert_eq!(pair.read("Show/01.mkv"), Some(b"newest".to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_running_download_in_a_deleted_folder_is_not_listed_as_deleted() -> io::Result<()> {
+    for id in [2, 6] {
+        let mut pair = synced()?;
+        let mut files = FILES.to_vec();
+        files[0].3 = b"newer";
+        files.push((6, SHOW, "05.mkv", b"added"));
+        pair.catalog = library(&files)?;
+        let request = pair.request(id)?;
+        let fetched = pair.fetch(&request, if id == 2 { b"newer" } else { b"added" })?;
+        pair.delete("Show")?;
+        let (changes, deleted) = pair.listed()?;
+        assert!(changes.contains(&id), "{id} {changes:?}");
+        assert!(!deleted.contains(&id), "{id} {deleted:?}");
+        drop(fetched);
+    }
+    Ok(())
+}
