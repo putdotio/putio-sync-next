@@ -825,5 +825,5 @@ impl Test for Plans {
 }
 
 pub fn serve() -> io::Result<()> {
-    serve_tests(vec![Box::new(Plans)])
+    serve_tests(vec![Box::new(Plans), crate::downloads::test()])
 }
