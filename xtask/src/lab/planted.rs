@@ -526,7 +526,7 @@ const BUGS: &[Bug] = &[
         file: SERVICE,
         from: "    let mut wakeups = auth::Wakeups::new(&inbox);\n",
         to: "    let mut wakeups = auth::Wakeups::new(&inbox);\n    profile.stop(false)?;\n",
-        catch: Catch::Downloads(&["stop-holds"]),
+        catch: Catch::Downloads(&["stop-holds", "sync-settles"]),
     },
     Bug {
         breaks: WAIT,

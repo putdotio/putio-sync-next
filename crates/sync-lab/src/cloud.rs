@@ -114,6 +114,7 @@ struct State {
     received: usize,
     blocks: usize,
     held: watch::Receiver<bool>,
+    closes: bool,
     open: usize,
     peak: usize,
     faults: BTreeMap<usize, Fault>,
@@ -182,6 +183,7 @@ impl Cloud {
             received: 0,
             blocks: 0,
             held,
+            closes: false,
             open: 0,
             peak: 0,
             faults: BTreeMap::new(),
@@ -304,6 +306,12 @@ impl Cloud {
         };
     }
 
+    /// Close every new connection after one reply. A client that keeps connections opens more or
+    /// fewer of them, whichever is ready first: a new one or a returning one.
+    pub fn close_connections(&self) {
+        lock(&self.state).closes = true;
+    }
+
     /// The number of requests being answered now.
     pub fn open(&self) -> usize {
         lock(&self.state).open
@@ -411,6 +419,7 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
         if lock(&state).offline {
             continue;
         }
+        let keeps = !lock(&state).closes;
         let _ = stream.set_nodelay(true);
         let (tls, state) = (tls.clone(), state.clone());
         tokio::spawn(async move {
@@ -419,6 +428,7 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
             };
             let service = service_fn(move |request| answer(state.clone(), request));
             let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(keeps)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
