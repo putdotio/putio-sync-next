@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2025]
+        os: [zci-macos, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -30,6 +30,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Install rustup
+        if: runner.os == 'macOS'
+        run: |
+          brew install rustup
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
       - name: Fetch locked probe and packaging dependencies
         run: |
           unset RUSTUP_TOOLCHAIN

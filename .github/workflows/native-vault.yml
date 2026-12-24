@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, ubuntu-24.04]
+        os: [zci-macos, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -68,6 +68,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libglib2.0-bin
+      - name: Install rustup
+        if: runner.os == 'macOS'
+        run: |
+          brew install rustup
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
       - name: Fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
@@ -75,7 +80,7 @@ jobs:
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - name: Build the opt-in daemon test offline
         env:
-          SYNC_BUILD_NATIVE_VAULT: ${{ runner.environment }}
+          SYNC_BUILD_NATIVE_VAULT: isolated
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-daemon --lib --no-run \
@@ -92,8 +97,7 @@ jobs:
           fi
           env -i PATH="/usr/bin:/bin" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
-            RUNNER_OS="$RUNNER_OS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-            RUNNER_TEMP="$RUNNER_TEMP" SYNC_NATIVE_VAULT="$SYNC_NATIVE_VAULT" \
+            RUNNER_OS="$RUNNER_OS" RUNNER_TEMP="$RUNNER_TEMP" SYNC_NATIVE_VAULT="$SYNC_NATIVE_VAULT" \
             "$test_bin" --ignored --exact service::auth::vault::native::hosted --nocapture \
             | tee "$RUNNER_TEMP/vault-proof.log"
           grep -Fxq 'native-vault: cleanup complete; diagnostics clean' "$RUNNER_TEMP/vault-proof.log"

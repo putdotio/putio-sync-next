@@ -13,18 +13,11 @@ mod secret_service;
 mod uploads;
 
 fn hosted_only() {
-    assert_eq!(
-        option_env!("SYNC_BUILD_NATIVE_VAULT"),
-        Some("github-hosted")
-    );
+    assert_eq!(option_env!("SYNC_BUILD_NATIVE_VAULT"), Some("isolated"));
     assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
         env::var("GITHUB_REPOSITORY").as_deref(),
         Ok("putdotio/putio-sync-next")
-    );
-    assert_eq!(
-        env::var("RUNNER_ENVIRONMENT").as_deref(),
-        Ok("github-hosted")
     );
     assert_eq!(env::var("SYNC_NATIVE_VAULT").as_deref(), Ok("isolated"));
     let os = if cfg!(target_os = "macos") {

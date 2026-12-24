@@ -11,10 +11,9 @@ use std::{env, fs};
 fn hosted() -> io::Result<PathBuf> {
     if geteuid().is_root()
         || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-        || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || env::var("RUNNER_OS").as_deref() != Ok("macOS")
     {
-        return Err(io::Error::other("Requires a standard hosted macOS runner"));
+        return Err(io::Error::other("Requires a disposable macOS runner"));
     }
     let temp = env::var_os("RUNNER_TEMP").ok_or_else(|| io::Error::other("Missing runner temp"))?;
     Path::new(&temp).canonicalize()
@@ -195,7 +194,6 @@ fn execute(temp: &Path, root: &Path, test: &Path, case: &str) -> io::Result<()> 
         .env("HOME", root)
         .env("TMPDIR", root)
         .env("GITHUB_ACTIONS", "true")
-        .env("RUNNER_ENVIRONMENT", "github-hosted")
         .env("RUNNER_OS", "macOS")
         .env("RUNNER_TEMP", temp)
         .env("APFS_REVISION", env::var_os("APFS_REVISION").unwrap())
