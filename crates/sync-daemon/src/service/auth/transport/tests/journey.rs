@@ -4,7 +4,7 @@ use crate::service::auth::{Auth, storage};
 use putio_sdk::{Append, ErrorKind, FileId, Upload, UploadState};
 use restart::authenticated;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 use sync_core::folders::{Catalog, Entry, PlanItem};
 use sync_core::planner::Action;
@@ -298,7 +298,7 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
         }
         profile
             .deadlines()
-            .record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+            .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
         let error = begin(&mut profile, &source, &mut authenticated(transport), &slot).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains("Unix time 120"));
@@ -335,7 +335,8 @@ fn deadline_during_storage_lookup_leaves_no_upload_claim() -> io::Result<()> {
                     &prepare_upload(),
                     &owner_runtime()?,
                     |_, _, _, _| {
-                        limits.record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                        limits
+                            .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
                         Ok(&slot)
                     },
                 )
@@ -857,7 +858,7 @@ fn rate_limited_patch_reopens_and_probes_before_retrying_the_suffix() -> io::Res
             );
             check_pending(root, Phase::Bound, (4, 9))?;
             assert_eq!(
-                Profile::open(root)?.deadlines().api()?,
+                Profile::open(root)?.deadlines().api(SystemTime::now())?,
                 Some(UNIX_EPOCH + Duration::from_secs(115))
             );
             assert_eq!(

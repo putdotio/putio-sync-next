@@ -9,6 +9,8 @@ use std::time::Instant;
 
 const OLD: &[u8] = b"old";
 const SECOND: Duration = Duration::from_secs(1);
+/// Only a hang takes this long, also on a slow machine.
+const HANG: Duration = Duration::from_secs(60);
 const DAYS_30: Duration = Duration::from_secs(2_592_000);
 
 /// An automatic update that finished, its request, the version that it replaced and when the
@@ -47,7 +49,7 @@ fn edited(profile: &Profile) -> Vec<EditedVersion> {
 
 /// Work like the daemon until the pass ends.
 fn pass(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     while profile.clean_previous(now)? {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
@@ -58,7 +60,7 @@ fn pass(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 /// Start a pass and wait until its worker has read the file.
 fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
     assert!(profile.clean_previous(now)?);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     let worker = profile.cleaning.worker.as_ref().expect("a worker");
     while !worker.thread.is_finished() {
         assert!(Instant::now() < deadline);

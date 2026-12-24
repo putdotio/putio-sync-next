@@ -131,6 +131,12 @@ pub trait Transport {
     fn now(&self) -> SystemTime {
         SystemTime::now()
     }
+
+    /// Whether requests must still wait for this limit. A transport with its own wait policy can
+    /// end the wait earlier. Errors still carry the limit as the server sent it.
+    fn holds(&self, limit: &RateLimit) -> bool {
+        limit.retry_at > self.now()
+    }
 }
 
 /// A single account's request stream, including its server retry deadline.
@@ -168,7 +174,7 @@ impl<T: Transport> Client<T> {
 
     /// Return the active deadline, including one received with a successful response.
     pub fn rate_limit(&self) -> Option<RateLimit> {
-        self.blocked.filter(|r| r.retry_at > self.transport.now())
+        self.blocked.filter(|limit| self.transport.holds(limit))
     }
 
     pub(crate) async fn send(

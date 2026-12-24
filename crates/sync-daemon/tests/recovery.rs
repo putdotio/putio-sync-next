@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Action, Command, Outcome, Snapshot, Step, call};
 use sync_core::filenames::{Directory, NameMap};
 use sync_testkit::api::Fixture;
@@ -1508,9 +1508,10 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     assert_eq!(fs::read(&local)?, b"new");
     drop(last);
     fs::write(&local, b"next")?;
-    Profile::open(&case.root)?
-        .deadlines()
-        .record_api(std::time::SystemTime::now() + Duration::from_secs(600))?;
+    Profile::open(&case.root)?.deadlines().record_api(
+        SystemTime::now() + Duration::from_secs(600),
+        SystemTime::now(),
+    )?;
     let mut limited = Profile::open(&case.root)?;
     assert!(
         limited

@@ -298,8 +298,9 @@ impl Downloads {
     }
 
     pub(super) fn warning(&self, profile: &Profile) -> Option<String> {
-        let limit = profile.deadlines().media().ok().flatten();
-        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let now = SystemTime::now();
+        let limit = profile.deadlines().media(now).ok().flatten();
+        let limit = limit.and_then(|at| at.duration_since(now).ok());
         if let Some(wait) = limit.filter(|_| !self.pairs.is_empty()) {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             return Some(format!(
@@ -489,9 +490,9 @@ impl Downloads {
         if self.running.len() >= schedule.at_once {
             return Ok(None);
         }
-        let limits = profile.deadlines();
-        let limit = limits.api()?.max(limits.media()?);
-        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let (limits, now) = (profile.deadlines(), SystemTime::now());
+        let limit = limits.api(now)?.max(limits.media(now)?);
+        let limit = limit.and_then(|at| at.duration_since(now).ok());
         let offline = self.offline.until.filter(|_| self.offline.waits());
         if let Some(wait) = limit.or_else(|| offline.map(remaining)) {
             return Ok(Some(wait.max(Duration::from_millis(1))));
@@ -754,11 +755,11 @@ fn remaining(at: Instant) -> Duration {
 
 /// The deadline of the account already delays every download.
 fn limited(profile: &Profile, error: &io::Error) -> bool {
-    let limits = profile.deadlines();
-    let active = |at: io::Result<Option<SystemTime>>| {
-        at.is_ok_and(|at| at.is_some_and(|at| at > SystemTime::now()))
-    };
-    error.kind() == io::ErrorKind::WouldBlock && (active(limits.api()) || active(limits.media()))
+    let (limits, now) = (profile.deadlines(), SystemTime::now());
+    let active =
+        |at: io::Result<Option<SystemTime>>| at.is_ok_and(|at| at.is_some_and(|at| at > now));
+    error.kind() == io::ErrorKind::WouldBlock
+        && (active(limits.api(now)) || active(limits.media(now)))
 }
 
 fn stopped(profile: &Profile) -> bool {

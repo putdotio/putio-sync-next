@@ -1664,7 +1664,7 @@ impl Profile {
             Ok(source) => source,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
-                    && self.deadlines().api()?.is_some_and(|at| at > now) =>
+                    && self.deadlines().api(now)?.is_some_and(|at| at > now) =>
             {
                 return Err(error);
             }
