@@ -218,6 +218,11 @@ pub(crate) fn key(name: &str) -> String {
         .collect()
 }
 
+/// Whether two names differ at most in how their accents are stored.
+pub fn same_text(a: &str, b: &str) -> bool {
+    a.nfd().eq(b.nfd())
+}
+
 /// Whether a file keeps its local name when its name on put.io changes like this.
 pub(crate) fn keeps_name(old: &str, new: &str) -> bool {
     old == new || key(&sanitize(old)) == key(&sanitize(new))

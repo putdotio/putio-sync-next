@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
+use sync_core::filenames::same_text;
 use sync_core::folders::{self, Kept, Reason, destination_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
@@ -781,10 +782,17 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
             "{pair}: Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
         ),
         Reason::FolderCase => {
-            let name = first.listed.file_name().unwrap_or_default().display();
-            format!(
-                "{pair}: The folder {path} has the name {name} on put.io. Rename it here to {name}. Until then, its files get no new versions."
-            )
+            let [here, name] = [&first.path, &first.listed]
+                .map(|path| path.file_name().unwrap_or_default().to_string_lossy());
+            if same_text(&here, &name) {
+                format!(
+                    "{pair}: The folder {path} has the same name on put.io, but its accents are stored differently. Rename the folder here to another name, and then to {name}. Until then, its files get no new versions."
+                )
+            } else {
+                format!(
+                    "{pair}: The folder {path} has the name {name} on put.io. Rename it here to {name}. Until then, its files get no new versions."
+                )
+            }
         }
         Reason::Linked => format!(
             "{pair}: Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
@@ -811,15 +819,27 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
 }
 
 #[test]
-fn a_folder_with_other_capitals_says_what_to_do() {
-    let folder = Kept {
-        path: "TV/Show".into(),
-        listed: "TV/SHOW".into(),
-        reason: Reason::FolderCase,
+fn a_folder_with_another_form_of_its_name_says_what_to_do() {
+    let text = |path: &str, listed: &str| {
+        let folder = Kept {
+            path: path.into(),
+            listed: listed.into(),
+            reason: Reason::FolderCase,
+        };
+        explain("films", &[folder]).expect("a text")
     };
-    let text = "films: The folder TV/Show has the name SHOW on put.io. Rename it here to SHOW. \
-                Until then, its files get no new versions.";
-    assert_eq!(explain("films", &[folder]).as_deref(), Some(text));
+    assert_eq!(
+        text("TV/Show", "TV/SHOW"),
+        "films: The folder TV/Show has the name SHOW on put.io. Rename it here to SHOW. \
+         Until then, its files get no new versions."
+    );
+    let (here, listed) = ("TV/e\u{301}te\u{301}", "TV/\u{e9}t\u{e9}");
+    assert_eq!(
+        text(here, listed),
+        "films: The folder TV/e\u{301}te\u{301} has the same name on put.io, but its accents are \
+         stored differently. Rename the folder here to another name, and then to \u{e9}t\u{e9}. \
+         Until then, its files get no new versions."
+    );
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.

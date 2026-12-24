@@ -73,7 +73,8 @@ pub enum Reason {
     NameTaken,
     /// Another item has the name of the new folder, or of one above it.
     FolderTaken,
-    /// This is a folder, and put.io has its name with other capitals. Nothing below it is followed.
+    /// This is a folder, and put.io has its name in another form: with other capitals, with accents
+    /// that are stored differently, or like `Show.` for `Show`. Nothing below it is followed.
     FolderCase,
     /// The file has a second name on this drive.
     Linked,
