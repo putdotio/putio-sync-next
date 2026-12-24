@@ -741,6 +741,7 @@ impl Downloads {
             }
             Err(_) if cancelled => {
                 profile.drop_orphans(account)?;
+                pair.aside.insert(next);
                 pair.survey = Some(Instant::now());
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
@@ -965,15 +966,50 @@ fn downloads_that_fail_together_wait_once() {
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
 }
 
-#[test]
-fn a_new_request_keeps_the_wait_after_earlier_failures() {
-    let mut pair = Pair::new(folders::Pair {
+#[cfg(test)]
+fn films() -> folders::Pair {
+    folders::Pair {
         local: "/films".into(),
         remote: 1,
         mode: folders::Mode::Download,
         download_limit_kib: None,
         exclude: Vec::new(),
-    });
+    }
+}
+
+#[test]
+fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut profile = Profile::open(dir.path())?;
+    let runtime = Runtime::new()?;
+    let mut downloads = Downloads::new(None);
+    downloads.current = Some((7, 1));
+    downloads.pairs.insert("films".into(), Pair::new(films()));
+    let handle = downloads
+        .workers
+        .spawn_on(std::future::pending(), runtime.handle());
+    let worker = Worker {
+        received: Arc::default(),
+        total: 1,
+        pair: "films".into(),
+        settings: films(),
+        request: "request".into(),
+        cancel: watch::Sender::new(true),
+    };
+    downloads.running.insert(handle.id(), worker);
+    handle.abort();
+    let ended = runtime.block_on(downloads.workers.join_next_with_id());
+    downloads.settle(&mut profile, ended.expect("a worker"))?;
+    let pair = &downloads.pairs["films"];
+    assert!(pair.survey.is_some());
+    let shown = downloads.progress("films", pair).unwrap_or_default();
+    assert_eq!((shown.running, shown.waiting), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn a_new_request_keeps_the_wait_after_earlier_failures() {
+    let mut pair = Pair::new(films());
     let (file, request) = (Next::Download(5), Next::Resume("request".into()));
     let failed = Backoff {
         failures: 3,
