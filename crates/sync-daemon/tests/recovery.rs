@@ -866,7 +866,7 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
 }
 
 #[test]
-fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<()> {
+fn a_waiting_request_never_blocks_staging() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.call(prepare(FIRST, 2))?;
@@ -884,15 +884,6 @@ fn another_reservation_blocks_staging_until_space_is_available() -> io::Result<(
     .unwrap();
     drop(db);
     let _restart = case.start()?;
-    assert!(
-        case.call(op(SECOND, Step::Stage))
-            .unwrap_err()
-            .to_string()
-            .contains("Free space")
-    );
-    assert!(!case.local.join(MOVIE).try_exists()?);
-    assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
     assert_eq!(case.status(op(SECOND, Step::Stage))?, Outcome::Staged);
     assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"old");
     Ok(())

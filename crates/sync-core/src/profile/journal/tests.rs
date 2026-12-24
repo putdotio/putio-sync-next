@@ -268,7 +268,9 @@ impl super::Journal {
             self.downloads,
             super::verify_checkpoints(&*self.db.lock()?)?
         );
-        let pending = self.reservations("")?.into_iter();
+        let pending = self
+            .reservations(self.pending_requests().map(String::as_str))?
+            .into_iter();
         let pending: BTreeMap<_, _> = pending.map(|(op, size)| (op.id, size)).collect();
         let rows: Vec<(String, u64)> = {
             let db = self.db.lock()?;

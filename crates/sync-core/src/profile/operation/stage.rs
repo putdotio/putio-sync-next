@@ -55,22 +55,27 @@ impl Profile {
         }
     }
 
-    /// Whether the missing bytes of this request fit next to those of every other request. A file
-    /// that waits because put.io refused it needs no space until its next attempt checks again.
+    /// Check that the missing bytes of this request fit next to those of the running downloads.
+    /// Waiting requests reserve nothing, so they never block each other. Each of them checks its
+    /// space again before it starts.
     pub(super) fn check_space(
         &self,
         op: &Operation,
         scratch: &File,
         prefix: u64,
     ) -> io::Result<()> {
-        let waits = |other: &Operation| {
-            other.retry.is_some_and(|retry| retry.refused()) && !self.running.contains(&other.id)
-        };
-        let staged = |other: &Operation| match waits(other) {
-            true => other.reserved(),
-            false => self.staged_bytes(other).unwrap_or(0),
-        };
-        self.journal.check_space(op, scratch, prefix, staged)
+        let staged = |other: &Operation| self.staged_bytes(other).unwrap_or(0);
+        let running = self.running.requests();
+        if self.journal.fits(op, scratch, prefix, running, staged)? {
+            return Ok(());
+        }
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        let pair = settings.pairs.get(&op.directory.pair).ok_or_else(stale)?;
+        let folder = pair.local.display();
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("Free up space on the drive with {folder}."),
+        ))
     }
 
     pub(super) fn scratch(&self, op: &Operation) -> io::Result<File> {

@@ -245,7 +245,7 @@ fn offline_cancellation_retains_stages_and_keeps_publication_claims() -> io::Res
 }
 
 #[test]
-fn only_a_verified_different_volume_can_discount_a_reservation() -> io::Result<()> {
+fn a_running_download_reserves_space_unless_its_volume_is_surely_another() -> io::Result<()> {
     use serde_json::{Value, json};
 
     #[derive(Clone, Copy)]
@@ -289,19 +289,18 @@ fn only_a_verified_different_volume_can_discount_a_reservation() -> io::Result<(
         other.identity = serde_json::to_vec(&root)?;
         other.staging = serde_json::from_value(stage)?;
         profile.journal.insert(&other)?;
-        drop(profile);
-        let prepare = pair.prepare(SECOND, b"abc");
-        let write = pair.step(FIRST, b"abc", Goal::Stage);
+        let first = profile.operation(7, FIRST)?;
+        let scratch = profile.scratch(&first)?;
+        profile.check_space(&first, &scratch, 0)?;
+        let running = profile.running.lease(THIRD, profile.deadlines());
+        let checked = profile.check_space(&first, &scratch, 0);
         if matches!(reservation, Other) {
-            prepare?;
-            assert!(matches!(write?, Outcome::Staged(_)));
-            pair.step(FIRST, b"abc", Goal::Verify)?;
-            pair.step(FIRST, b"abc", Goal::Commit)?;
-            assert_eq!(fs::read(pair.target)?, b"abc");
+            checked?;
         } else {
-            assert_eq!(prepare.unwrap_err().kind(), io::ErrorKind::StorageFull);
-            assert_eq!(write.unwrap_err().kind(), io::ErrorKind::StorageFull);
+            assert_eq!(checked.unwrap_err().kind(), io::ErrorKind::StorageFull);
         }
+        drop(running);
+        profile.check_space(&first, &scratch, 0)?;
     }
     Ok(())
 }

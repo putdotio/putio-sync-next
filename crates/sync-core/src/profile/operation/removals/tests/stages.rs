@@ -650,20 +650,39 @@ fn new_bytes_after_a_damaged_file_give_no_new_attempts() -> io::Result<()> {
     Ok(())
 }
 
-/// Two files that each need 60 % of the free space.
-fn crowded() -> io::Result<Pair> {
+/// Two files that each need 60 % of the free space, in one folder pair or in two.
+fn crowded(apart: bool) -> io::Result<(Pair, [&'static str; 2])> {
     let mut pair = Pair::new(&[])?;
     let volume = rustix::fs::statvfs(&pair.local)?;
     let size = volume.f_bavail * volume.f_frsize / 10 * 6;
-    let entries = [(2, "a"), (3, "b")].map(|(id, name)| Entry {
+    let entry = |id, parent, name: &str, version: Option<Version>| Entry {
         id: FileId::new(id),
-        parent: FileId::ROOT,
+        parent: FileId::new(parent),
         name: name.into(),
-        directory: false,
-        version: Some(Version { size, crc32: 1 }),
-    });
-    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
-    Ok(pair)
+        directory: version.is_none(),
+        version,
+    };
+    let file = Some(Version { size, crc32: 1 });
+    let (first, second) = if apart { (90, 91) } else { (0, 0) };
+    let mut entries = Vec::new();
+    if apart {
+        entries.push(entry(first, 0, "Films", None));
+        entries.push(entry(second, 0, "Shows", None));
+    }
+    entries.push(entry(2, first, "a", file));
+    entries.push(entry(3, second, "b", file));
+    let roots = [first, second].map(FileId::new);
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&roots)?;
+    if !apart {
+        return Ok((pair, ["films"; 2]));
+    }
+    let shows = pair.local.with_file_name("shows");
+    fs::create_dir(&shows)?;
+    let films = pair.films().replace("remote = 0", "remote = 90");
+    let shows =
+        format!("[folders.7.pairs.shows]\nlocal = {shows:?}\nremote = 91\nmode = 'download'\n");
+    pair.configure(&format!("{films}{shows}"))?;
+    Ok((pair, ["films", "shows"]))
 }
 
 /// Start this request at its first possible moment. `None` without enough space.
@@ -679,35 +698,82 @@ fn fits(pair: &mut Pair, request: &str) -> io::Result<Option<Fetch>> {
     }
 }
 
+/// Files that wait can hold back others only by the bytes that they already saved. Otherwise two
+/// large files could block each other until the user frees space for both.
 #[test]
-fn a_refused_file_reserves_space_only_while_it_downloads() -> io::Result<()> {
+fn only_a_running_download_reserves_space() -> io::Result<()> {
     let refused = || Err(Refusal::Missing.into());
     let cut = || Err(Retry::stream_error(io::ErrorKind::ConnectionReset.into()));
-    let mut pair = crowded()?;
-    let bad = pair.request(2)?;
-    fails(&mut pair, &bad, NEW, cut())?;
-    let error = pair.request(3).expect_err("no space");
-    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    for (apart, both, reopen) in [false, true]
+        .into_iter()
+        .flat_map(|apart| [(apart, false), (apart, true)])
+        .flat_map(|(apart, both)| [(apart, both, false), (apart, both, true)])
+    {
+        let case = format!("{apart} {both} {reopen}");
+        let (mut pair, names) = crowded(apart)?;
+        let request = |pair: &mut Pair, index: usize| {
+            let source = pair.source()?;
+            let id = [2, 3][index];
+            let profile = &mut pair.profile;
+            let request = profile.request_download(&source, names[index], id, |_| Ok(()))?;
+            Ok::<_, io::Error>(request.expect("a request"))
+        };
+        let first = request(&mut pair, 0)?;
+        fails(&mut pair, &first, NEW, refused())?;
+        let second = request(&mut pair, 1)?;
+        let running = fits(&mut pair, &second)?.expect("space for the second file");
+        assert!(fits(&mut pair, &first)?.is_none(), "{case}");
+        let retry = |pair: &mut Pair| {
+            let mut names = names.iter();
+            names.try_for_each(|name| pair.profile.retry_downloads(7, name))
+        };
+        if !both {
+            retry(&mut pair)?;
+        }
+        let end = |_: &Operation, _: u64, stage: &mut Stage<'_>| {
+            stage
+                .write_all(NEW)
+                .and(if both { refused() } else { cut() })
+        };
+        let fetched = running.run(|| false, end);
+        let now = SystemTime::now();
+        assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        if both {
+            retry(&mut pair)?;
+        }
+        if reopen {
+            pair = pair.reopen()?;
+        }
+        for (one, other) in [(&first, &second), (&second, &first)] {
+            let running = fits(&mut pair, one)?;
+            let running = running.unwrap_or_else(|| panic!("no space: {case}"));
+            assert!(fits(&mut pair, other)?.is_none(), "{case}");
+            let mut resumed = 0;
+            let write = |_: &Operation, offset: u64, _: &mut Stage<'_>| {
+                resumed = offset;
+                cut()
+            };
+            drop(running.run(|| false, write));
+            assert_eq!(resumed, NEW.len() as u64, "{case}");
+        }
+    }
+    Ok(())
+}
 
-    let mut pair = crowded()?;
-    let bad = pair.request(2)?;
-    fails(&mut pair, &bad, NEW, cut())?;
-    fails(&mut pair, &bad, b"", refused())?;
-    let mut pair = pair.reopen()?;
-    let other = pair.request(3)?;
-    let running = fits(&mut pair, &other)?.expect("space for the other file");
-    assert!(fits(&mut pair, &bad)?.is_none());
+/// Files that do not fit get no request, so they do not pile up.
+#[test]
+fn a_file_without_space_gets_no_request() -> io::Result<()> {
+    let (mut pair, _) = crowded(false)?;
+    let first = pair.request(2)?;
+    let running = fits(&mut pair, &first)?.expect("space");
+    for _ in 0..3 {
+        let error = pair.request(3).expect_err("no space");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let text = format!("Free up space on the drive with {}.", pair.local.display());
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(pair.survey()?, [Next::Download(3)]);
     drop(running);
-    fails(&mut pair, &other, b"", refused())?;
-    let running = fits(&mut pair, &bad)?.expect("space for the refused file");
-    assert!(fits(&mut pair, &other)?.is_none());
-    let mut resumed = 0;
-    let write = |_: &Operation, offset: u64, _: &mut Stage<'_>| {
-        resumed = offset;
-        cut()
-    };
-    let _ = running.run(|| false, write);
-    assert_eq!(resumed, NEW.len() as u64);
     Ok(())
 }
 
