@@ -21,6 +21,8 @@ pub struct Model {
     folders: BTreeSet<PathBuf>,
     /// The newest version that Sync put at each path.
     last: Files,
+    /// Versions that the user deleted before Sync can have saved that they arrived.
+    unsaved: Files,
 }
 
 /// The folder after Sync looked at put.io, and why each file is there or not.
@@ -50,9 +52,27 @@ impl Model {
         let folders = folders_above(path).map(Path::to_owned);
         self.folders.extend(folders);
         if !mine(bytes) {
+            self.unsaved.remove(path);
             self.last.insert(path.to_owned(), bytes.to_vec());
         }
         self.files.insert(path.to_owned(), bytes.to_vec());
+    }
+
+    /// The user deleted this version while a kill kept Sync from saving that it arrived.
+    pub fn unsaved(&mut self, path: &Path, bytes: Vec<u8>) {
+        self.unsaved.insert(path.to_owned(), bytes);
+    }
+
+    pub fn may_return(&self, path: &Path, bytes: &[u8]) -> bool {
+        self.unsaved
+            .get(path)
+            .is_some_and(|unsaved| unsaved == bytes)
+    }
+
+    /// Sync downloads this deleted version again.
+    pub fn returns(&mut self, path: &Path) {
+        self.unsaved.remove(path);
+        self.last.remove(path);
     }
 
     pub fn delete_folder(&mut self, folder: &Path) {

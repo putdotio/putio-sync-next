@@ -4,6 +4,7 @@ use crate::settled::{Files, MINE, Model, Remote, Settled, mine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
@@ -191,6 +192,10 @@ struct App {
     /// Where files go that the user deletes. A move shows exactly which bytes left the folder.
     trash: PathBuf,
     model: Model,
+    /// The files that this look brings.
+    arriving: Files,
+    /// Old versions that an interrupted update can put back.
+    replaced: Files,
     stopped: bool,
     held: bool,
     /// The daemon has no unfinished work.
@@ -248,6 +253,8 @@ impl App {
             local,
             trash,
             model: Model::default(),
+            arriving: Files::new(),
+            replaced: Files::new(),
             stopped: false,
             held: false,
             rested: false,
@@ -328,8 +335,32 @@ impl App {
         })
     }
 
+    /// Wait until the daemon saved that this file arrived. It publishes and saves in one step, so
+    /// an answer after the file was seen shows that. Return what is there, and whether it is saved.
+    fn saved(&mut self, path: &Path) -> io::Result<Option<(u64, bool)>> {
+        let target = self.local.join(path);
+        let inode = || match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            found => found.map(|found| Some(found.ino())),
+        };
+        let mut seen = inode()?;
+        while self.daemon.is_some() && seen.is_some() {
+            let answer = self.command(|| Command::Snapshot);
+            answer.map_err(|error| io::Error::other(error.message))??;
+            let now = inode()?;
+            if now == seen {
+                return Ok(seen.map(|inode| (inode, true)));
+            }
+            seen = now;
+        }
+        Ok(seen.map(|inode| (inode, false)))
+    }
+
     /// Move a file or folder out of the folder pair, and learn what it was.
     fn take(&mut self, path: &Path) -> io::Result<bool> {
+        let Some((inode, saved)) = self.saved(path)? else {
+            return Ok(false);
+        };
         let count = self.next();
         let trash = self.trash.join(count.to_string());
         match fs::rename(self.local.join(path), &trash) {
@@ -337,8 +368,17 @@ impl App {
             moved => moved?,
         }
         if trash.is_file() {
-            self.model.put(path, &fs::read(&trash)?);
+            let bytes = fs::read(&trash)?;
+            let saved = saved && fs::metadata(&trash)?.ino() == inode;
+            let old = self.model.files.get(path).cloned();
+            self.model.put(path, &bytes);
             self.model.files.remove(path);
+            // The one exception: a kill can come before Sync saves that this version arrived. Then only
+            // this version may come back.
+            if !saved && self.arriving.get(path) == Some(&bytes) {
+                self.model.unsaved(path, bytes);
+                self.replaced.extend(old.map(|old| (path.to_owned(), old)));
+            }
         } else {
             for (inside, bytes) in walk(&trash, false)? {
                 self.model.put(&path.join(inside), &bytes);
@@ -601,14 +641,49 @@ impl App {
         Ok(())
     }
 
-    fn expect(&self) -> Result<Settled, Failure> {
+    fn expect(&mut self) -> Result<Settled, Failure> {
         let remote = self.remote().map_err(broken("lab-reads-put-io"))?;
-        Ok(self.model.settle(&remote))
+        let settled = self.model.settle(&remote);
+        let files = settled.model.files.iter();
+        let arriving = files.filter(|(path, _)| settled.arrives.contains_key(*path));
+        self.arriving = arriving
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        Ok(settled)
+    }
+
+    /// A deleted version that Sync could not save as arrived is requested again.
+    fn comes_back(&mut self, id: u64, progress: &mut Progress) -> Result<(), Failure> {
+        let remote = self.remote().map_err(broken("lab-reads-put-io"))?;
+        let file = remote.iter().find(|(_, (other, _))| *other == id);
+        if let Some((path, (_, bytes))) = file
+            && self.model.may_return(path, bytes)
+        {
+            self.model.returns(path);
+            progress.settled = self.expect()?;
+            progress.wanted.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Such a version is in the folder again, or the one before it.
+    fn is_back(&mut self, found: &Files, progress: &mut Progress) -> Result<(), Failure> {
+        for (path, bytes) in found {
+            let old = self.replaced.get(path) == Some(bytes);
+            if old || self.model.may_return(path, bytes) {
+                self.replaced.remove(path);
+                self.model.put(path, bytes);
+                progress.settled = self.expect()?;
+                progress.wanted.extend(progress.settled.arrives.values());
+            }
+        }
+        Ok(())
     }
 
     fn watch(&mut self, progress: &mut Progress) -> Result<Files, Failure> {
         for line in self.requests()? {
             let Some(id) = asked(&line) else { continue };
+            self.comes_back(id, progress)?;
             if !self.markers.contains(&id) && !progress.wanted.contains(&id) {
                 let text = format!("{line}, wanted {:?}", progress.wanted);
                 return Err(Failure::assert("only-new-files-transfer", text));
@@ -618,6 +693,7 @@ impl App {
             }
         }
         let found = walk(&self.local, false).map_err(broken("local-readable"))?;
+        self.is_back(&found, progress)?;
         self.check_files(&found, &progress.settled)?;
         Ok(found)
     }
@@ -744,6 +820,7 @@ impl App {
         // The main loop records a file before it answers.
         let answer = self.command(|| Command::Snapshot)?;
         answer.map_err(broken("status-answers"))?;
+        self.arriving.clear();
         self.lab.cloud.take_unused();
         let unexpected = self.lab.cloud.take_unexpected();
         expect_eq!("known-requests", unexpected, Vec::<String>::new());
