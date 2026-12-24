@@ -223,20 +223,18 @@ impl Catalog {
 
     /// Whether an item lies anywhere below this folder.
     pub(crate) fn inside(&self, folder: u64, id: u64) -> bool {
-        self.above(folder, id).is_some()
+        let Some(top) = self.entries.get(&folder).map(|node| node.depth) else {
+            return false;
+        };
+        let mut above = self.above(id);
+        above.find(|(_, node)| node.depth <= top).map(|(id, _)| id) == Some(folder)
     }
 
-    /// The folders between this folder and an item inside it, from the bottom.
-    fn above(&self, folder: u64, id: u64) -> Option<Vec<u64>> {
-        let top = self.entries.get(&folder)?.depth;
-        let mut node = self.entries.get(&id).filter(|node| node.depth > top)?;
-        let mut found = Vec::new();
-        while node.depth > top + 1 {
-            let parent = node.parent?;
-            found.push(parent);
-            node = self.entries.get(&parent)?;
-        }
-        (node.parent == Some(folder)).then_some(found)
+    /// Every folder above an item, from the bottom.
+    fn above(&self, id: u64) -> impl Iterator<Item = (u64, &Node)> {
+        let up = |node: &Node| Some((node.parent?, self.entries.get(&node.parent?)?));
+        let first = self.entries.get(&id).and_then(up);
+        std::iter::successors(first, move |(_, node)| up(node))
     }
 
     /// The items below `top` by ID, or only those directly in it. `top` is `root` or a folder inside
@@ -277,18 +275,15 @@ impl Catalog {
         Ok(found)
     }
 
-    /// The folders between this folder and an item, from the top.
+    /// The folders between this folder and an item, from the bottom.
     pub(crate) fn folders_above(
         &self,
         root: u64,
         id: u64,
     ) -> impl Iterator<Item = (u64, &std::path::Path)> {
-        let above = self.above(root, id).into_iter().flatten().rev();
-        let base = self.entries.get(&root).map(|entry| &entry.path);
-        above.filter_map(move |folder| {
-            let path = self.entries.get(&folder)?.path.strip_prefix(base?).ok()?;
-            Some((folder, path))
-        })
+        let base = self.entries.get(&root).filter(|_| self.inside(root, id));
+        let above = self.above(id).take_while(move |(id, _)| *id != root);
+        above.filter_map(move |(id, node)| Some((id, node.path.strip_prefix(&base?.path).ok()?)))
     }
 
     pub(crate) fn versions(&self) -> impl Iterator<Item = (u64, Version)> {
