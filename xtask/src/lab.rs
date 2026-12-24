@@ -10,7 +10,11 @@ const TEAR: &str = "tear 0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
-const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test --shard I/N or lab <hunt|replay TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
+/// Milliseconds for one step of a hunt. A busy machine needs more than the ten seconds of Tear.
+const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
+const PLANS: &str = "plans";
+const DOWNLOADS: &str = "downloads";
+const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -31,14 +35,24 @@ fn options(args: &[String], seed: u64) -> Option<Vec<String>> {
     let (command, rest) = args.split_first()?;
     let (mut options, rest) = match command.as_str() {
         "hunt" => {
+            let (test, rest) = match rest.split_first() {
+                Some((test, rest)) if test == DOWNLOADS => (DOWNLOADS, rest),
+                _ => (PLANS, rest),
+            };
             let seeded = |arg: &String| arg.starts_with("--seed");
             let seed = ["--seed".into(), seed.to_string()];
             let seed = (!rest.iter().any(seeded)).then_some(seed);
-            (seed.into_iter().flatten().collect(), rest)
+            let seed = seed.into_iter().flatten();
+            let test = ["--test", test].map(String::from);
+            (test.into_iter().chain(seed).collect(), rest)
         }
         "replay" => {
+            let (test, rest) = match rest.split_first()? {
+                (test, rest) if test == DOWNLOADS => (DOWNLOADS, rest),
+                _ => (PLANS, rest),
+            };
             let (token, rest) = rest.split_first()?;
-            let fixed = ["--test", "plans", "--replay", token].map(String::from);
+            let fixed = ["--test", test, "--replay", token].map(String::from);
             (Vec::from(fixed), rest)
         }
         _ => return None,
@@ -205,6 +219,7 @@ fn hunt(options: &[String]) -> Result<ExitCode, String> {
     let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
     eprintln!("tear test {}", options.join(" "));
     let status = Command::new("tear")
+        .env(STEP[0], STEP[1])
         .args(["test", "--host", &format!("'{host}'")])
         .args(options)
         .status()
@@ -254,17 +269,22 @@ mod tests {
             options(&args, 9).map(|options| options.join(" "))
         };
         let hunt = parse("hunt --runs 5000 --seed 7");
-        assert_eq!(hunt.as_deref(), Some("--runs 5000 --seed 7"));
+        assert_eq!(hunt.as_deref(), Some("--test plans --runs 5000 --seed 7"));
         let hunt = parse("hunt --runs 5000");
-        assert_eq!(hunt.as_deref(), Some("--seed 9 --runs 5000"));
+        assert_eq!(hunt.as_deref(), Some("--test plans --seed 9 --runs 5000"));
         let hunt = parse("hunt --seeds 1..4");
-        assert_eq!(hunt.as_deref(), Some("--seeds 1..4"));
+        assert_eq!(hunt.as_deref(), Some("--test plans --seeds 1..4"));
+        let hunt = parse("hunt downloads --runs 9");
+        assert_eq!(hunt.as_deref(), Some("--test downloads --seed 9 --runs 9"));
         let replay = parse("replay tpbt1_x --twice");
         assert_eq!(
             replay.as_deref(),
             Some("--test plans --replay tpbt1_x --twice")
         );
+        let replay = parse("replay downloads tpbt1_x");
+        assert_eq!(replay.as_deref(), Some("--test downloads --replay tpbt1_x"));
         assert_eq!(parse("replay"), None);
+        assert_eq!(parse("replay downloads"), None);
         assert_eq!(parse("bench"), None);
     }
 }
