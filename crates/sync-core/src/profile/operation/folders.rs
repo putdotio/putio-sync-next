@@ -1,5 +1,8 @@
 //! Folders that follow their place on put.io, with everything inside. A rename keeps the identity
 //! of a folder. After a crash, that identity at the new place shows that only the records are left.
+//!
+//! A folder moves only when nothing recorded in it is already at the place that put.io lists. Each
+//! move then brings records to their place and takes none away, so the moves always end.
 
 use super::super::journal::scope;
 use super::{Boundary, Profile, Source, stale};
@@ -9,13 +12,16 @@ use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 /// How many files one survey records at most after their folder moved.
 pub(super) const RECORDS: usize = if cfg!(test) { 40 } else { 1_000 };
+/// How many folders one survey moves at most, so that commands get their turn.
+const FOLDERS: usize = 16;
 
 /// One folder on its way, below the paired folder.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Trip {
     from: PathBuf,
     to: PathBuf,
@@ -56,6 +62,10 @@ impl Trips {
         self.again || self.hold(path)
     }
 
+    pub fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Whether this path belongs to a folder that waits for a download before it moves.
     pub fn hold(&self, path: &Path) -> bool {
         self.waiting.iter().any(|trip| trip.covers(path))
@@ -65,6 +75,8 @@ impl Trips {
 enum Step {
     /// The folder is at its new place.
     Done,
+    /// It could move, but an unfinished download inside comes first.
+    Waits,
     /// Something else has the new place, or the old place holds another folder.
     Blocked,
 }
@@ -82,7 +94,12 @@ fn open(root: &File, path: &Path) -> io::Result<Option<File>> {
 }
 
 /// The highest folder that moved as a whole comes first, and the folder itself comes last.
-fn trips(next: &Moved, listed: &BTreeMap<&Path, u64>, moved: &[Moved]) -> Vec<Trip> {
+fn trips(
+    next: &Moved,
+    listed: &BTreeMap<&Path, u64>,
+    moved: &[Moved],
+    parted: &mut BTreeMap<Trip, bool>,
+) -> Vec<Trip> {
     let mut found = vec![Trip {
         from: next.from.clone(),
         to: next.to.clone(),
@@ -95,20 +112,21 @@ fn trips(next: &Moved, listed: &BTreeMap<&Path, u64>, moved: &[Moved]) -> Vec<Tr
         && above != new
     {
         (from, to) = (above, new);
-        let together = moved
-            .iter()
-            .filter(|other| other.from.starts_with(from))
-            .all(|other| {
-                let rest = other.from.strip_prefix(from).unwrap_or(Path::new(""));
-                join(to, rest) == other.to
-            });
-        if !together || listed.contains_key(from) {
-            break;
-        }
-        found.push(Trip {
+        let trip = Trip {
             from: from.to_owned(),
             to: to.to_owned(),
+        };
+        let parted = *parted.entry(trip.clone()).or_insert_with(|| {
+            let mut inside = moved.iter().filter(|other| other.from.starts_with(from));
+            inside.any(|other| {
+                let rest = other.from.strip_prefix(from).unwrap_or(Path::new(""));
+                join(to, rest) != other.to
+            })
         });
+        if parted || listed.contains_key(from) {
+            break;
+        }
+        found.push(trip);
     }
     found.reverse();
     found.retain(|trip| !trip.to.starts_with(&trip.from));
@@ -135,7 +153,7 @@ impl Profile {
     ) -> io::Result<Trips> {
         let key = scope(root, identity)?;
         let mut trips = Trips::default();
-        let mut moved = self.moved_folders(&key, root.parent, &source.catalog)?;
+        let (mut moved, mut home) = self.moved_folders(&key, root.parent, &source.catalog)?;
         if moved.is_empty() || !self.journal.can_resume(&key) {
             return Ok(trips);
         }
@@ -151,16 +169,29 @@ impl Profile {
         let pending: Vec<_> = self.journal.pending_in(&key).cloned().collect();
         let mut busy = Vec::new();
         for id in pending {
-            busy.push(self.journal.get(&id)?.ok_or_else(stale)?.local_path());
+            let op = self.journal.get(&id)?.ok_or_else(stale)?;
+            let path = op.place().map(|(_, path)| path);
+            if let Some(path) = path
+                && source.catalog.folder(root.parent, op.directory.parent) == Some(path)
+            {
+                home.insert(path.to_owned());
+            }
+            busy.push(op.local_path());
         }
-        let (mut done, mut batch) = (Vec::<Trip>::new(), Vec::new());
+        let is_home = |folder: &Path| {
+            let mut after = home.range::<Path, _>((Bound::Included(folder), Bound::Unbounded));
+            after.next().is_some_and(|path| path.starts_with(folder))
+        };
+        let (mut done, mut batch, mut full) = (Vec::<Trip>::new(), Vec::new(), false);
+        let mut steps = 0;
+        let mut parted = BTreeMap::new();
         let mut left: Vec<_> = moved.iter().collect();
         loop {
             let before = done.len();
-            let mut blocked = Vec::new();
+            let (mut blocked, mut refused) = (Vec::new(), BTreeSet::new());
             for next in left {
-                if batch.len() >= RECORDS {
-                    trips.again = true;
+                if batch.len() >= RECORDS || steps >= FOLDERS {
+                    full = true;
                     break;
                 }
                 let past = done.iter().chain(&trips.waiting);
@@ -171,29 +202,45 @@ impl Profile {
                     continue;
                 }
                 let mut arrived = None;
-                for trip in self::trips(next, &listed, &moved) {
-                    if busy.iter().any(|path| trip.covers(path)) {
-                        trips.waiting.push(trip.clone());
-                        arrived = Some(None);
-                        break;
+                for trip in self::trips(next, &listed, &moved, &mut parted) {
+                    if refused.contains(&trip) {
+                        continue;
                     }
                     self.running()?;
-                    let step = self.take(&dir, source, &root.pair, next, &trip, observe)?;
-                    if matches!(step, Step::Done) {
-                        arrived = Some(Some(trip));
-                        break;
+                    let step = match is_home(&trip.from) {
+                        true => Step::Blocked,
+                        false => {
+                            let waits = busy.iter().any(|path| path.starts_with(&trip.from));
+                            self.take(&dir, source, &root.pair, (next, waits), &trip, observe)?
+                        }
+                    };
+                    match step {
+                        Step::Done => arrived = Some(Some(trip)),
+                        Step::Waits => {
+                            trips.waiting.push(trip);
+                            arrived = Some(None);
+                        }
+                        Step::Blocked => {
+                            if trip.from != next.from {
+                                refused.insert(trip);
+                            }
+                            continue;
+                        }
                     }
+                    break;
                 }
                 match arrived {
                     None => blocked.push(next),
                     Some(None) => (),
                     Some(Some(trip)) => {
-                        batch.extend(self.inside(&key, &trip, &moved)?);
+                        let inside = self.inside(&key, &trip, &moved)?;
+                        steps += usize::from(!inside.is_empty());
+                        batch.extend(inside);
                         done.push(trip);
                     }
                 }
             }
-            if done.len() == before || trips.again {
+            if done.len() == before || full {
                 break;
             }
             left = blocked;
@@ -210,12 +257,17 @@ impl Profile {
             let ops = self.records(&key, batch)?;
             self.journal.follow(ops, &[], observe)?;
         }
-        trips.again = recorded;
+        trips.again = recorded || full;
         Ok(trips)
     }
 
-    /// The recorded folders that put.io lists elsewhere, parents first.
-    fn moved_folders(&self, key: &[u8], root: u64, catalog: &Catalog) -> io::Result<Vec<Moved>> {
+    /// The recorded folders that put.io lists elsewhere, parents first, and those at their place.
+    fn moved_folders(
+        &self,
+        key: &[u8],
+        root: u64,
+        catalog: &Catalog,
+    ) -> io::Result<(Vec<Moved>, BTreeSet<PathBuf>)> {
         let mut found = BTreeMap::<(&Path, u64), BTreeSet<&[u8]>>::new();
         for op in self.journal.finished_in(key) {
             if let Some((_, path)) = op.place() {
@@ -223,10 +275,13 @@ impl Profile {
                 known.insert(&op.identity);
             }
         }
-        let mut moved = Vec::new();
+        let (mut moved, mut home) = (Vec::new(), BTreeSet::new());
         for ((from, id), known) in found {
             match catalog.folder(root, id) {
-                Some(to) if to != from && !to.as_os_str().is_empty() => moved.push(Moved {
+                Some(to) if to == from => {
+                    home.insert(from.to_owned());
+                }
+                Some(to) if !to.as_os_str().is_empty() => moved.push(Moved {
                     id,
                     from: from.to_owned(),
                     to: to.to_owned(),
@@ -235,7 +290,7 @@ impl Profile {
                 _ => (),
             }
         }
-        Ok(moved)
+        Ok((moved, home))
     }
 
     /// Rename one folder without replacing anything, unless it is already at its new place.
@@ -244,7 +299,7 @@ impl Profile {
         dir: &File,
         source: &Source,
         pair: &str,
-        next: &Moved,
+        (next, waits): (&Moved, bool),
         trip: &Trip,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Step> {
@@ -268,6 +323,7 @@ impl Profile {
         let Some(old) = old else {
             let there = new.is_some().then(|| open(dir, &join(&trip.to, inner)));
             return Ok(match there {
+                Some(Ok(Some(folder))) if is_known(&folder)? && waits => Step::Waits,
                 Some(Ok(Some(folder))) if is_known(&folder)? => Step::Done,
                 _ => Step::Blocked,
             });
@@ -281,6 +337,9 @@ impl Profile {
         };
         if (new.is_some() && !same) || !is_known(&folder)? {
             return Ok(Step::Blocked);
+        }
+        if waits {
+            return Ok(Step::Waits);
         }
         let parent = trip.to.parent().unwrap_or(Path::new(""));
         if !self
@@ -304,7 +363,8 @@ impl Profile {
         Ok(Step::Done)
     }
 
-    /// The new places of all files that were ever downloaded into this folder. Files in a folder
+    /// The new places of all files that were ever downloaded into this folder. A file that
+    /// downloads elsewhere now gets its new record there. Files in a folder
     /// that put.io no longer lists come first, because only the others show later that it moved.
     fn inside(&self, key: &[u8], trip: &Trip, moved: &[Moved]) -> io::Result<Vec<Successor>> {
         let listed: BTreeSet<_> = moved
@@ -317,7 +377,12 @@ impl Profile {
             else {
                 continue;
             };
-            let Some(file) = op.receipt() else { continue };
+            let Some(file) = op
+                .receipt()
+                .filter(|_| !self.journal.is_pending(key, op.mapping.id))
+            else {
+                continue;
+            };
             let rest = path.strip_prefix(&trip.from).map_err(io::Error::other)?;
             let (mut subfolder, own) = split(&op.identity)?;
             subfolder.path = join(&trip.to, rest);

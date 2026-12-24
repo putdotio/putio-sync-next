@@ -320,7 +320,7 @@ const BUGS: [Bug; 45] = [
         breaks: FILES,
         name: "a folder moves during a download inside",
         file: TRIPS,
-        from: "busy.iter().any(|path| trip.covers(path))",
+        from: "busy.iter().any(|path| path.starts_with(&trip.from))",
         to: "false",
         catch: Catch::Core("profile::operation::removals::tests::folders::a_folder_waits_for_its_download"),
     },

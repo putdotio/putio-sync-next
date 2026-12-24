@@ -76,6 +76,7 @@ struct Undone {
 /// Requests that no longer fit and are not dropped yet, with their paths.
 #[derive(Default)]
 struct Unfit {
+    dropped: bool,
     running: BTreeMap<String, PathBuf>,
     left: BTreeMap<String, PathBuf>,
 }
@@ -483,7 +484,11 @@ impl Profile {
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut survey = Survey {
-            again: again || more || trips.again || !moved.is_empty(),
+            again: again
+                || more
+                || trips.again
+                || !moved.is_empty()
+                || (unfit.dropped && trips.waits()),
             kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
@@ -697,6 +702,7 @@ impl Profile {
                 self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
                 dropped += 1;
+                unfit.dropped = true;
             }
         }
         Ok(unfit)

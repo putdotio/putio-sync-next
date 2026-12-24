@@ -521,3 +521,361 @@ fn a_replaced_version_is_deleted_on_time_after_its_folder_moved() -> io::Result<
     assert_eq!(fs::read(pair.local.join("Series/S1/a"))?, b"second");
     Ok(())
 }
+
+impl Pair {
+    /// Survey like the daemon, without downloads, until nothing asks for another survey.
+    fn settles(&mut self, items: &[Item]) -> io::Result<Survey> {
+        self.catalog = catalog(items)?;
+        for _ in 0..12 {
+            let survey = self.once(None)?;
+            self.clean()?;
+            self.profile.reads.wait_idle();
+            if !survey.again && !survey.checking && !survey.dropping {
+                return Ok(survey);
+            }
+        }
+        panic!("the surveys never end: {:?}", self.all()?);
+    }
+}
+
+/// Two folders that traded their names, with an edited file of the first one left behind.
+fn traded() -> io::Result<(Pair, [Item<'static>; 5])> {
+    let files = [
+        (2, 11, "a", Some(&b"one"[..])),
+        (3, 12, "b", Some(&b"other"[..])),
+        (4, 11, "c", Some(&b"third"[..])),
+    ];
+    let mut pair = Pair::holds(&[
+        (11, 0, "A", None),
+        (12, 0, "B", None),
+        files[0],
+        files[1],
+        files[2],
+    ])?;
+    fs::write(pair.local.join("A/c"), b"mine")?;
+    let listed = [
+        (11, 0, "B", None),
+        (12, 0, "A", None),
+        files[0],
+        files[1],
+        files[2],
+    ];
+    pair.settles(&listed)?;
+    let expected = [
+        ("A/", ""),
+        ("A/b", "other"),
+        ("A/c", "mine"),
+        ("B/", ""),
+        ("B/a", "one"),
+    ];
+    assert_eq!(pair.all()?, all(&expected));
+    Ok((pair, listed))
+}
+
+#[test]
+fn a_folder_never_leaves_with_files_that_are_at_their_place() -> io::Result<()> {
+    let (mut pair, mut listed) = traded()?;
+    listed[0].2 = "R";
+    pair.settles(&listed)?;
+    let mut expected = all(&[
+        ("A/", ""),
+        ("A/b", "other"),
+        ("A/c", "mine"),
+        ("R/", ""),
+        ("R/a", "one"),
+    ]);
+    assert_eq!(pair.all()?, expected);
+
+    // A deleted file also has its place there.
+    fs::remove_file(pair.local.join("A/b"))?;
+    expected.remove("A/b");
+    pair.settles(&listed)?;
+    listed[0].2 = "S";
+    pair.settles(&listed)?;
+    expected.remove("R/");
+    expected.remove("R/a");
+    expected.extend(all(&[("S/", ""), ("S/a", "one")]));
+    assert_eq!(pair.all()?, expected);
+    assert_eq!(pair.place(3)?, PathBuf::from("A/b"));
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_download_never_stops_a_folder_that_stays() -> io::Result<()> {
+    let (mut pair, listed) = traded()?;
+    let mut items = listed.to_vec();
+    items.extend([
+        (5, 11, "new", Some(&b"new"[..])),
+        (6, 11, "later", Some(&b"later"[..])),
+        (7, 12, "more", Some(&b"more"[..])),
+    ]);
+    pair.catalog = catalog(&items)?;
+    let request = pair.request(5)?;
+    pair = pair.reopen()?;
+    let next = Vec::from(pair.settles(&items)?.next);
+    let resumed = Next::Resume(request);
+    assert_eq!(next, [Next::Download(7), Next::Download(6), resumed]);
+    assert_eq!(pair.sees(&items)?, [5, 6, 7]);
+    Ok(())
+}
+
+#[test]
+fn a_folder_with_a_download_for_its_new_owner_stays() -> io::Result<()> {
+    let old = (2, 11, "old", Some(&b"one"[..]));
+    let mut pair = Pair::holds(&[(11, 0, "A", None), old])?;
+    fs::write(pair.local.join("A/old"), b"mine")?;
+    fs::create_dir(pair.local.join("B"))?;
+    let new = (3, 12, "new", Some(&b"other"[..]));
+    let mut listed = [(11, 0, "B", None), (12, 0, "A", None), old, new];
+    let next = Vec::from(pair.settles(&listed)?.next);
+    assert_eq!(next, [Next::Download(3)]);
+    let request = pair.request(3)?;
+    pair = pair.reopen()?;
+    listed[0].2 = "C";
+    let next = Vec::from(pair.settles(&listed)?.next);
+    assert_eq!(next, [Next::Resume(request)]);
+    assert_eq!(pair.sees(&listed)?, [3]);
+    let files = [
+        ("A/", ""),
+        ("A/new", "other"),
+        ("A/old", "mine"),
+        ("B/", ""),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    Ok(())
+}
+
+#[test]
+fn a_running_download_holds_back_only_a_folder_that_can_move() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+    let next = (4, 11, "next", Some(&b"next"[..]));
+    pair.catalog = catalog(&[SHOW, ONE, A, next])?;
+    let request = pair.request(4)?;
+    let fetched = pair.fetch(&request, b"next")?;
+    fs::create_dir_all(pair.local.join("Series/S1"))?;
+    let new = (6, 11, "new", Some(&b"new"[..]));
+    let listed = [(10, 0, "Series", None), ONE, A, next, new];
+    let offered = Vec::from(pair.settles(&listed)?.next);
+    assert_eq!(offered, [Next::Download(6)]);
+    let now = pair.ready(&request)?;
+    pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
+    assert_eq!(pair.sees(&listed)?, [4, 6]);
+    let files = [
+        ("Series/", ""),
+        ("Series/S1/", ""),
+        ("Series/S1/a", "one"),
+        ("Series/S1/new", "new"),
+        ("Series/S1/next", "next"),
+        ("Show/", ""),
+        ("Show/S1/", ""),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    Ok(())
+}
+
+#[test]
+fn a_folder_moves_as_soon_as_its_unfinished_download_is_dropped() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, A])?;
+    let next = (4, 11, "next", Some(&b"next"[..]));
+    pair.catalog = catalog(&[SHOW, ONE, A, next])?;
+    pair.request(4)?;
+    pair = pair.reopen()?;
+    let survey = pair.settles(&[(10, 0, "Series", None), ONE, A, next])?;
+    assert_eq!(Vec::from(survey.next), [Next::Download(4)]);
+    assert!(pair.local.join("Series/S1/a").exists());
+    assert!(!pair.local.join("Show").exists());
+    Ok(())
+}
+
+#[test]
+fn a_folder_moves_while_a_file_deleted_from_it_downloads_elsewhere() -> io::Result<()> {
+    let other = (13, 0, "Other", None);
+    let mut pair = Pair::holds(&[SHOW, other, ONE, TWO, A, B])?;
+    fs::remove_file(pair.local.join("Show/S1/a"))?;
+    pair.settles(&[SHOW, other, ONE, TWO, A, B])?;
+    let moved = (2, 13, "a", Some(&b"second"[..]));
+    pair.catalog = catalog(&[SHOW, other, ONE, TWO, moved, B])?;
+    let request = pair.request(2)?;
+    let fetched = pair.fetch(&request, b"second")?;
+    let listed = [(10, 0, "Series", None), other, ONE, TWO, moved, B];
+    pair.settles(&listed)?;
+    assert!(pair.local.join("Series/S2/b").exists());
+    pair.publish(fetched)?;
+    pair.settles(&listed)?;
+    assert_eq!(pair.place(2)?, PathBuf::from("Other/a"));
+    let files = [
+        ("Other/", ""),
+        ("Other/a", "second"),
+        ("Series/", ""),
+        ("Series/S1/", ""),
+        ("Series/S2/", ""),
+        ("Series/S2/b", "other"),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn many_folders_move_in_steps() -> io::Result<()> {
+    const STEP: usize = 16;
+    let list = |prefix: &str| -> Vec<(u64, String)> {
+        let ids = 100..104 + STEP as u64;
+        ids.map(|id| (id, format!("{prefix}{id}"))).collect()
+    };
+    let items = |names: &[(u64, String)]| -> io::Result<Catalog> {
+        let folders = names.iter().map(|(id, name)| entry(*id, 0, name, None));
+        let files = names
+            .iter()
+            .map(|(id, _)| entry(id + 500, *id, "a", Some(b"same")));
+        complete(folders.chain(files))
+    };
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = items(&list("old"))?;
+    pair.follow_all(|_| b"same")?;
+    pair.catalog = items(&list("new"))?;
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        let again = pair.once(None)?.again;
+        let names = fs::read_dir(&pair.local)?.map(|item| Ok(item?.file_name()));
+        let names = names.collect::<io::Result<Vec<_>>>()?;
+        let new = names
+            .iter()
+            .filter(|name| name.to_string_lossy().starts_with("new"));
+        found.push((new.count(), again));
+    }
+    assert_eq!(found, [(STEP, true), (STEP + 4, true), (STEP + 4, false)]);
+    Ok(())
+}
+
+/// Folders change their names and parents at random, while files are edited, deleted or only partly
+/// downloaded.
+#[test]
+fn random_moves_always_end_and_keep_every_file() -> io::Result<()> {
+    let histories = std::env::var("HISTORIES").map_or(2, |count| count.parse().expect("a count"));
+    for seed in 1..=histories {
+        if let Err(error) = random_history(seed) {
+            panic!("history {seed}: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn random_history(seed: u64) -> io::Result<()> {
+    const IDS: [u64; 4] = [11, 12, 13, 14];
+    const NAMES: [&str; 5] = ["A", "B", "C", "D", "E"];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut pick = |count: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).expect("a number") % count
+    };
+    let names: Vec<_> = (0..200).map(|at| format!("f{at}")).collect();
+    let bytes: Vec<_> = (0..200)
+        .map(|at| format!("bytes {at}").into_bytes())
+        .collect();
+    let mut places: Vec<(u64, usize)> = (0..IDS.len()).map(|at| (0, at)).collect();
+    let mut files: Vec<(u64, u64)> = (0..8).map(|at| (100 + at, IDS[at as usize % 4])).collect();
+    let mut pair = Pair::new(&[])?;
+    let (mut kept, mut history) = (BTreeMap::<String, ()>::new(), Vec::new());
+    for step in 0..7 {
+        let listed: Vec<Item> = {
+            let mut order: Vec<usize> = Vec::new();
+            while order.len() < IDS.len() {
+                let known = |at: &usize| order.iter().any(|&other| IDS[other] == places[*at].0);
+                let next = (0..IDS.len())
+                    .find(|at| !order.contains(at) && (places[*at].0 == 0 || known(at)));
+                order.push(next.expect("no loops"));
+            }
+            let folders = order.into_iter().map(|at| (&IDS[at], &places[at]));
+            let folders = folders.map(|(&id, &(parent, name))| (id, parent, NAMES[name], None));
+            let files = files.iter().map(|&(id, parent)| {
+                let at = usize::try_from(id).expect("an index") - 100;
+                (id, parent, names[at].as_str(), Some(bytes[at].as_slice()))
+            });
+            folders.chain(files).collect()
+        };
+        history.push(format!("{places:?} {:?}", files.last()));
+        let survey = pair.settles(&listed)?;
+        for next in Vec::from(survey.next) {
+            let (request, id) = match next {
+                Next::Resume(request) => {
+                    let id = pair.profile.operation(7, &request)?.mapping.id;
+                    (request, id)
+                }
+                Next::Download(id) => (pair.request(id)?, id),
+            };
+            // The last new file stays unfinished for one step.
+            if step % 2 == 1 && Some(&id) == files.last().map(|(id, _)| id) {
+                pair = pair.reopen()?;
+                continue;
+            }
+            pair.complete(
+                &request,
+                &bytes[usize::try_from(id).expect("an index") - 100],
+            )?;
+            kept.insert(format!("bytes {}", id - 100), ());
+        }
+        let survey = pair.settles(&listed)?;
+        let open = usize::from(step % 2 == 1);
+        assert!(
+            survey.next.len() <= open,
+            "{seed} {step} {history:#?} {:?}",
+            survey.next
+        );
+        let found = pair.all()?;
+        for bytes in kept.keys() {
+            assert!(
+                found.values().any(|found| found == bytes),
+                "{seed} {bytes} {history:#?} {found:#?}"
+            );
+        }
+        let present: Vec<_> = found
+            .iter()
+            .filter(|(path, _)| !path.ends_with('/'))
+            .collect();
+        if !present.is_empty() {
+            let (path, old) = present[pick(present.len())];
+            match pick(3) {
+                0 => {
+                    let new = format!("mine {seed} {step}");
+                    fs::write(pair.local.join(path), &new)?;
+                    kept.remove(old);
+                    kept.insert(new, ());
+                }
+                1 => {
+                    fs::remove_file(pair.local.join(path))?;
+                    kept.remove(old);
+                    pair.settles(&listed)?;
+                }
+                _ => (),
+            }
+        }
+        files.push((100 + files.len() as u64, IDS[pick(4)]));
+        let (one, other) = (pick(4), pick(4));
+        let before = places.clone();
+        match pick(3) {
+            0 => places[one].1 = pick(NAMES.len()),
+            1 => places.swap(one, other),
+            _ => places[one].0 = [0, IDS[other]][pick(2)],
+        }
+        let unique: std::collections::BTreeSet<_> = places.iter().collect();
+        let looped = (0..4).any(|at| {
+            let mut above = places[at].0;
+            for _ in 0..5 {
+                match IDS.iter().position(|id| *id == above) {
+                    Some(next) => above = places[next].0,
+                    None => return false,
+                }
+            }
+            true
+        });
+        if unique.len() < 4 || looped {
+            places = before;
+        }
+    }
+    pair.reopen()?;
+    Ok(())
+}
