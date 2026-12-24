@@ -119,6 +119,12 @@ impl Case {
         Ok(true)
     }
 
+    fn synced_except(&self, name: &str) -> io::Result<()> {
+        let mut listed = self.listed()?;
+        listed.remove(Path::new(name));
+        self.wait("not synced", |found| Ok(*found == listed))
+    }
+
     fn synced(&self) -> io::Result<()> {
         let listed = self.listed()?;
         self.wait("not synced", |found| Ok(*found == listed))
@@ -888,6 +894,233 @@ fn a_file_that_fails_three_times_waits_for_retry() -> io::Result<()> {
     case.synced()?;
     assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
     Ok(())
+}
+
+/// One file that put.io lists but refuses, beside others. Checks follow each other quickly.
+fn refused(status: u16, others: usize) -> io::Result<(Case, u64)> {
+    let mut bad = 0;
+    let case = Case::new(2, EVERY, |library, remote| {
+        bad = library.file(remote, "bad.mkv", 100_000);
+        for index in 0..others {
+            library.file(remote, format!("{index:02}.mkv"), 100_000);
+        }
+    })?;
+    case.lab.cloud.refuse_file(bad, Some(status));
+    Ok((case, bad))
+}
+
+fn shows(daemon: &Daemon, text: &str) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let warning = daemon.call(Command::Snapshot)?.warning.unwrap_or_default();
+        if warning.contains(text) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "status says {warning:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A running check also shows a warning for a moment.
+fn no_warning(daemon: &Daemon) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while daemon.call(Command::Snapshot)?.warning.is_some() {
+        assert!(Instant::now() < deadline, "status still names the file");
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+const REFUSED: &str = "films: Cannot download bad.mkv: put.io no longer has this file.";
+const WAITS: &str = "films: bad.mkv waits after three failed attempts. put.io no longer has this file. Run folders retry.";
+const MINUTE: Duration = Duration::from_secs(60);
+/// Several checks.
+const CHECKS: Duration = Duration::from_secs(2);
+
+fn asked(case: &Case, id: u64) -> usize {
+    let route = format!("GET /v2/files/{id}/download");
+    let requests = case.lab.cloud.take_requests();
+    let asked = requests.iter().filter(|line| line.starts_with(&route));
+    asked.count()
+}
+
+/// The next attempt starts only after `least`, and before 1.5 times of it.
+fn waits_for(case: &Case, id: u64, least: Duration) -> io::Result<()> {
+    case.lab.pass(least - Duration::from_secs(30))?;
+    thread::sleep(CHECKS);
+    assert_eq!(asked(case, id), 0);
+    case.lab.pass(least / 2 + Duration::from_secs(30))?;
+    thread::sleep(CHECKS);
+    assert_eq!(asked(case, id), 1);
+    Ok(())
+}
+
+#[test]
+fn a_refused_file_waits_after_three_attempts_across_checks_and_restarts() -> io::Result<()> {
+    let (case, bad) = refused(404, 6)?;
+    let mut daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    case.wait("the other files wait", |found| Ok(found.len() == 6))?;
+    for (wait, next) in [(MINUTE, REFUSED), (MINUTE * 15, WAITS)] {
+        thread::sleep(CHECKS);
+        for _ in 0..3 {
+            shows(&daemon, REFUSED)?;
+            daemon.kill()?;
+            daemon = case.start()?;
+        }
+        shows(&daemon, REFUSED)?;
+        assert!(asked(&case, bad) <= 1);
+        waits_for(&case, bad, wait)?;
+        shows(&daemon, next)?;
+    }
+    daemon.kill()?;
+    let daemon = case.start()?;
+    shows(&daemon, WAITS)?;
+    case.lab.pass(MINUTE * 60 * 24)?;
+    case.lab.cloud.refuse_file(bad, None);
+    thread::sleep(CHECKS);
+    assert_eq!(asked(&case, bad), 0);
+    case.check(&daemon)?;
+    case.synced()?;
+    assert_eq!(asked(&case, bad), 1);
+    no_warning(&daemon)
+}
+
+#[test]
+fn retry_after_the_third_refusal_gives_three_new_attempts() -> io::Result<()> {
+    let (case, bad) = refused(404, 0)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    assert_eq!(asked(&case, bad), 1);
+    for round in 0..2 {
+        for (wait, next) in [(MINUTE, REFUSED), (MINUTE * 15, WAITS)] {
+            waits_for(&case, bad, wait)?;
+            shows(&daemon, next)?;
+        }
+        if round == 0 {
+            case.check(&daemon)?;
+            shows(&daemon, REFUSED)?;
+            thread::sleep(CHECKS);
+            assert_eq!(asked(&case, bad), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_file_is_named_again_after_another_file_recovered() -> io::Result<()> {
+    let (case, bad) = refused(404, 1)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    case.synced_except("bad.mkv")?;
+    let other = case
+        .lab
+        .cloud
+        .library(|library| library.file(case.remote, "late.mkv", 100_000));
+    case.lab.cloud.damage_file(Some("late.mkv"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while asked(&case, other) == 0 {
+        assert!(Instant::now() < deadline, "late.mkv was never requested");
+        thread::sleep(Duration::from_millis(20));
+    }
+    case.lab.cloud.damage_file(None);
+    case.synced_except("bad.mkv")?;
+    let warning = daemon.call(Command::Snapshot)?.warning;
+    assert_eq!(warning.as_deref(), Some(REFUSED));
+    assert_eq!(asked(&case, bad), 0);
+    Ok(())
+}
+
+#[test]
+fn a_file_is_not_named_while_it_downloads_again_or_after_that() -> io::Result<()> {
+    let mut bad = 0;
+    let case = Case::new(1, HOUR, |library, remote| {
+        bad = library.file(remote, "bad.mkv", 100_000);
+    })?;
+    case.lab.cloud.refuse_file(bad, Some(503));
+    let daemon = case.pair()?;
+    shows(&daemon, "Cannot download bad.mkv")?;
+    case.lab.cloud.hold();
+    case.lab.cloud.refuse_file(bad, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = daemon.call(Command::Snapshot)?;
+        let pairs = status.folders.into_iter().flat_map(|folders| folders.pairs);
+        let mut downloads = pairs.filter_map(|pair| pair.downloads);
+        if downloads.any(|found| found.running == 1 && found.received > 0) {
+            assert_eq!(status.warning, None);
+            break;
+        }
+        assert!(Instant::now() < deadline, "no second attempt");
+        thread::sleep(Duration::from_millis(20));
+    }
+    case.lab.cloud.release();
+    case.synced()?;
+    no_warning(&daemon)
+}
+
+#[test]
+fn a_refused_file_is_named_without_a_gap_during_checks() -> io::Result<()> {
+    let (case, _) = refused(404, 1)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    case.synced_except("bad.mkv")?;
+    let end = Instant::now() + CHECKS;
+    while Instant::now() < end {
+        let warning = daemon.call(Command::Snapshot)?.warning;
+        assert_eq!(warning.as_deref(), Some(REFUSED));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_file_is_named_after_a_restart_while_slow_files_download() -> io::Result<()> {
+    let (case, bad) = refused(404, 0)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    daemon.kill()?;
+    case.lab.cloud.library(|library| {
+        for index in 0..4 {
+            library.file(case.remote, format!("{index:02}.mkv"), 100_000);
+        }
+    });
+    case.lab.cloud.hold();
+    asked(&case, bad);
+    let daemon = case.start()?;
+    shows(&daemon, REFUSED)?;
+    assert_eq!(files(&case.local)?.len(), 0);
+    case.lab.cloud.release();
+    case.synced_except("bad.mkv")?;
+    assert_eq!(asked(&case, bad), 0);
+    Ok(())
+}
+
+#[test]
+fn a_refused_file_that_put_io_no_longer_lists_needs_no_retry() -> io::Result<()> {
+    let (case, bad) = refused(404, 1)?;
+    let daemon = case.pair()?;
+    shows(&daemon, REFUSED)?;
+    case.lab.cloud.library(|library| library.remove(bad))?;
+    no_warning(&daemon)?;
+    case.synced()
+}
+
+#[test]
+fn a_file_with_a_failing_server_is_named_and_uses_no_attempts() -> io::Result<()> {
+    const TEXT: &str = "films: Cannot download bad.mkv: put.io has a problem (HTTP 503).";
+    let (case, bad) = refused(503, 4)?;
+    let daemon = case.pair()?;
+    shows(&daemon, TEXT)?;
+    case.wait("the other files wait", |found| Ok(found.len() == 4))?;
+    thread::sleep(Duration::from_secs(8));
+    shows(&daemon, TEXT)?;
+    case.lab.cloud.refuse_file(bad, Some(404));
+    shows(&daemon, REFUSED)?;
+    case.lab.cloud.refuse_file(bad, Some(503));
+    case.lab.pass(MINUTE * 2)?;
+    shows(&daemon, TEXT)?;
+    case.lab.cloud.refuse_file(bad, None);
+    case.synced()
 }
 
 #[test]

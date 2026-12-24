@@ -1,3 +1,4 @@
+use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
 use crate::service::handle;
 use putio_sdk::FileId;
@@ -244,7 +245,7 @@ impl Owner {
         let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);
         auth.state
             .wait(now)
-            .filter(|_| !stopped || auth.state.linking())
+            .filter(|_| !stopped || auth.state.runs_while_stopped())
     }
 
     /// End an unused link code, and start the automatic sign-in if its time has come.
@@ -258,9 +259,15 @@ impl Owner {
 
     /// Try the saved sign-in, unless only the user can continue.
     pub(in crate::service) async fn sign_in(&mut self) -> io::Result<()> {
-        let Some(auth) = self.auth.as_mut().filter(|auth| auth.state.hopeful()) else {
+        let Some(auth) = &mut self.auth else {
             return Ok(());
         };
+        if matches!(auth.state, State::Removing) {
+            return auth.finish_logout();
+        }
+        if !auth.state.hopeful() {
+            return Ok(());
+        }
         let result = auth.sign_in(Instant::now()).await;
         result.map_err(|error| auth.why().map_or(error, io::Error::other))
     }
@@ -400,14 +407,10 @@ impl Owner {
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
-            // A failed sign-in must not keep Sync stopped, or neither the automatic tries nor
-            // `restore` and `login` could repair it. The reply says why nobody is signed in.
-            if !stopped
-                && self.sign_in().await.is_ok()
-                && let Some(auth) = self.auth.as_ref().filter(|auth| auth.account().is_some())
-            {
-                auth.ready()?;
-                self.verify_folders(profile).await?;
+            // A failure must not keep Sync stopped, or neither the automatic tries nor `restore`
+            // and `login` could repair it. The reply names the problem.
+            if !stopped {
+                let _ = self.verify_folders(profile).await;
             }
             profile.stop(stopped)?;
         } else if profile.runtime()?.1
@@ -539,7 +542,7 @@ impl Owner {
             let result = self.scan(account, &roots, scope).await;
             self.install(profile, result)?;
         }
-        let status = matches!(command, Command::Snapshot | Command::Stop);
+        let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);
         let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {

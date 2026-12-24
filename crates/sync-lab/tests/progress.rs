@@ -157,7 +157,7 @@ fn a_file_counts_once_after_its_folder_was_read_only() -> io::Result<()> {
     loop {
         let snapshot = daemon.call(Command::Snapshot)?;
         let warning = snapshot.warning.clone().unwrap_or_default();
-        if warning.contains("Cannot download a file") {
+        if warning.contains("Cannot download ") {
             assert_eq!(counts(shown(snapshot)), (0, 1, 0));
             break;
         }

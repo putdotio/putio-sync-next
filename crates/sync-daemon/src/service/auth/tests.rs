@@ -333,6 +333,12 @@ impl Vault for Memory {
         self.saved.replace(None);
         Ok(())
     }
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        if self.asks.get() {
+            return Err(Failure::Unavailable);
+        }
+        self.remove()
+    }
 }
 
 struct Reply {

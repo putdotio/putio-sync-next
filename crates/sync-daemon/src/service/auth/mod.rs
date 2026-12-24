@@ -14,7 +14,7 @@ pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
-use state::State;
+use state::{LEFT, State};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
@@ -147,7 +147,19 @@ impl Auth {
 
     pub(super) fn desktop(root: &Path, network: impl Into<Network>) -> io::Result<Self> {
         let vault = ProfileVault::new(root);
-        Ok(Self::new(Https::new(network)?, Some(Box::new(vault))))
+        Ok(Self::of_profile(Https::new(network)?, vault))
+    }
+
+    fn of_profile(transport: Https, vault: ProfileVault<impl Vault + 'static>) -> Self {
+        let state = match vault.signed_out() {
+            Some(true) => State::Out(None),
+            Some(false) => State::Removing,
+            None => State::Trying(0),
+        };
+        Self {
+            state,
+            ..Self::new(transport, Some(Box::new(vault)))
+        }
     }
 
     fn piped(transport: Https, token: AccessToken) -> Self {
@@ -193,19 +205,27 @@ impl Auth {
 
     pub(super) fn logout(&mut self) -> io::Result<()> {
         self.detach();
+        self.remove(|vault| vault.remove())
+            .map_err(|rest| io::Error::other(format!("Session stopped. {rest}")))
+    }
+
+    /// Repeat the removal of an earlier sign-out, without a question to the user.
+    fn finish_logout(&mut self) -> io::Result<()> {
+        self.remove(|vault| vault.remove_quietly())
+            .map_err(|rest| io::Error::other(format!("Not signed in. {rest}")))
+    }
+
+    fn remove(
+        &mut self,
+        remove: impl FnOnce(&dyn Vault) -> Result<(), Failure>,
+    ) -> Result<(), String> {
+        let removed = self.vault.as_deref().map_or(Ok(()), remove);
+        let rest = removed
+            .err()
+            .map(|error| format!("{LEFT} {} Retry logout.", storage(error)));
         self.piped = None;
-        self.state = State::Out(None);
-        if let Some(vault) = &self.vault {
-            vault.remove().map_err(|error| {
-                let rest = format!(
-                    "Could not remove the saved credential. {} Retry logout.",
-                    storage(error)
-                );
-                self.state = State::Out(Some(rest.clone()));
-                io::Error::other(format!("Session stopped. {rest}"))
-            })?;
-        }
-        Ok(())
+        self.state = State::Out(rest.clone());
+        rest.map_or(Ok(()), Err)
     }
 
     fn ready(&self) -> io::Result<()> {

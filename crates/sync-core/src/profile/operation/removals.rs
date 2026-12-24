@@ -448,12 +448,24 @@ impl Profile {
             }
             match self.journal.download(&key, id)? {
                 Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
-                Some(op)
+                Some(mut op)
                     if op.resumable_download()
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
-                    survey.next.push_back(Next::Resume(op.id));
+                    let now = self.now();
+                    if op.retry.as_mut().is_some_and(|retry| retry.limit(now)) {
+                        self.journal.save(&op, |_| Ok(()))?;
+                    }
+                    let refused = op.retry.filter(Retry::refused);
+                    let waits = |retry: &Retry| retry.automatic_after().is_none_or(|at| at > now);
+                    match refused.filter(waits) {
+                        Some(retry) => {
+                            let error = io::Error::other(op.advice(&retry));
+                            survey.stuck.push((op.id, error));
+                        }
+                        None => survey.next.push_back(Next::Resume(op.id)),
+                    }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
                 previous if item.action == Action::Download => {
@@ -670,7 +682,7 @@ impl Profile {
     fn keep_attempts(&mut self, op: &Operation, lost: bool) -> io::Result<()> {
         let attempts = if lost {
             let lost = (op.lost + 1).min(Retry::LIMIT);
-            let wait = Retry::wait(lost, SystemTime::now(), ReadFailure::Lost)?;
+            let wait = Retry::wait(lost, self.now(), ReadFailure::Lost)?;
             (lost, Some(wait))
         } else {
             (op.lost, op.retry)
@@ -738,16 +750,22 @@ impl Profile {
         self.running.forget_all_attempts();
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
-            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
-            if op.directory.account == account
-                && op.directory.pair == pair
-                && op.resumable_download()
-                && (op.lost > 0 || op.retry.is_some())
-                && !self.running.contains(&request)
-            {
-                (op.lost, op.retry) = (0, None);
-                self.journal.save(&op, |_| Ok(()))?;
+            let op = self.journal.get(&request)?.ok_or_else(stale)?;
+            if op.directory.account == account && op.directory.pair == pair {
+                self.renew_attempts(op)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Give one waiting download new attempts.
+    pub(super) fn renew_attempts(&mut self, mut op: Operation) -> io::Result<()> {
+        if op.resumable_download()
+            && (op.lost > 0 || op.retry.is_some())
+            && !self.running.contains(&op.id)
+        {
+            (op.lost, op.retry) = (0, None);
+            self.journal.save(&op, |_| Ok(()))?;
         }
         Ok(())
     }

@@ -6,8 +6,8 @@ mod tests;
 
 use super::stage::{Stage, failed_write};
 use super::{
-    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, stale,
-    unattended,
+    Boundary, Change, Goal, Operation, Outcome, Profile, Retry, Source, StreamFailure, counts,
+    stale, unattended,
 };
 use crate::folders::Reading;
 use crate::planner::Version;
@@ -351,8 +351,7 @@ impl Profile {
         let reading = match result {
             Ok(reading) => reading,
             Err(error) => {
-                let failed = error.get_ref();
-                if failed.is_some_and(|inner| inner.is::<StreamFailure>()) {
+                if counts(&error, current.automatic()) {
                     if grew && current.retry.is_some_and(|retry| !retry.persists()) {
                         current.retry = None;
                     }

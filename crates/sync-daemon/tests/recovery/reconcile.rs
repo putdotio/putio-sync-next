@@ -623,6 +623,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
         (3, "DROP TABLE restores; PRAGMA user_version=3"),
         (4, "DROP TABLE restores; PRAGMA user_version=4"),
         (5, "DROP TABLE restores; PRAGMA user_version=5"),
+        (6, "PRAGMA user_version=6"),
     ] {
         let case = Case::new()?;
         drop(interrupted(&case, "Backup")?);
@@ -642,7 +643,7 @@ fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
         };
         assert_eq!(version(), earlier);
         let _next = case.start()?;
-        assert_eq!(version(), 6);
+        assert_eq!(version(), 7);
         other(&case)?;
         assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
         assert!(case.plan()?.is_empty());

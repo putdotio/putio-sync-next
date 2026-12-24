@@ -20,6 +20,7 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
+const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -56,6 +57,7 @@ const DELETION: &str = "a failed listing never counts as a deletion";
 const STOP: &str = "Stop holds across a restart";
 const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
+const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
@@ -63,7 +65,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 42] = [
+const BUGS: [Bug; 43] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -332,7 +334,7 @@ const BUGS: [Bug; 42] = [
         breaks: ENDS,
         name: "a sign-out keeps the token and the tries",
         file: AUTH,
-        from: "self.piped = None;\n        self.state = State::Out(None);",
+        from: "self.piped = None;\n        self.state = State::Out(rest.clone());",
         to: "",
         catch: Catch::Test("sign_in", "a_sign_out_ends_the_tries"),
     },
@@ -364,7 +366,7 @@ const BUGS: [Bug; 42] = [
         breaks: STOP,
         name: "a stopped service signs in",
         file: DISPATCH,
-        from: "!stopped || auth.state.linking()",
+        from: "!stopped || auth.state.runs_while_stopped()",
         to: "true",
         catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
     },
@@ -372,17 +374,17 @@ const BUGS: [Bug; 42] = [
         breaks: SIGNS,
         name: "a start without a sign-in keeps Sync stopped",
         file: DISPATCH,
-        from: "&& self.sign_in().await.is_ok()",
-        to: "&& self.sign_in().await.map(|()| true)?",
+        from: "let _ = self.verify_folders(profile).await;",
+        to: "self.verify_folders(profile).await?;",
         catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
     },
     Bug {
         breaks: ENDS,
         name: "a restart undoes a sign-out with a closed store",
         file: VAULT,
-        from: "let marked = mark::set(&self.profile);\n        self.entry()?.remove()?;\n        marked",
-        to: "self.entry()?.remove()?;\n        mark::set(&self.profile)",
-        catch: Catch::Test("sign_in", "a_sign_out_holds_after_a_restart_when_the_store_was_closed"),
+        from: "let marked = mark::set(&self.profile, false);\n        self.entry()?.remove()?;\n        marked?;",
+        to: "self.entry()?.remove()?;\n        mark::set(&self.profile, false)?;",
+        catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
     },
     Bug {
         breaks: SIGNS,
@@ -399,6 +401,14 @@ const BUGS: [Bug; 42] = [
         from: "        load_restores(&tx, &mut downloads)?;\n",
         to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
         catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
+    },
+    Bug {
+        breaks: ENDLESS,
+        name: "a refusal uses no attempt",
+        file: OPERATION,
+        from: "(automatic && refused) || ",
+        to: "",
+        catch: Catch::Test("downloads", "a_refused_file_waits_after_three_attempts_across_checks_and_restarts"),
     },
 ];
 

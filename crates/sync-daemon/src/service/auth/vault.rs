@@ -37,6 +37,8 @@ pub(super) trait Vault {
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure>;
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure>;
     fn remove(&self) -> Result<(), Failure>;
+    /// Fails instead of asking the user for a password.
+    fn remove_quietly(&self) -> Result<(), Failure>;
 }
 
 pub(in super::super) struct OsVault(keyring::Entry);
@@ -46,6 +48,14 @@ impl OsVault {
         let path = profile.canonicalize().map_err(|_| Failure::Unavailable)?;
         let key = path.to_str().ok_or(Failure::Unavailable)?;
         Ok(Self(keyring::Entry::new("io.put.sync", key)?))
+    }
+
+    fn quietly<T>(&self, action: impl FnOnce(&Self) -> Result<T, Failure>) -> Result<T, Failure> {
+        #[cfg(target_os = "macos")]
+        let _quiet = macos::quiet()?;
+        #[cfg(target_os = "linux")]
+        linux::require_unlocked(&self.0)?;
+        action(self)
     }
 }
 
@@ -82,11 +92,7 @@ impl Vault for OsVault {
     }
 
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
-        #[cfg(target_os = "macos")]
-        let _quiet = macos::quiet()?;
-        #[cfg(target_os = "linux")]
-        linux::require_unlocked(&self.0)?;
-        self.load()
+        self.quietly(Self::load)
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
@@ -100,54 +106,99 @@ impl Vault for OsVault {
             Err(error) => Err(error.into()),
         }
     }
+
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        self.quietly(Self::remove)
+    }
 }
+
+type Open<V> = dyn Fn(&Path) -> Result<V, Failure>;
 
 /// The entry of one profile. It opens at first use, so that a missing service cannot stop the daemon.
 /// A sign-out holds across a restart, even when the credential could not be removed.
-pub(super) struct ProfileVault {
+pub(super) struct ProfileVault<V = OsVault> {
     profile: PathBuf,
-    entry: OnceCell<OsVault>,
+    entry: OnceCell<V>,
+    open: Box<Open<V>>,
 }
 
 impl ProfileVault {
     pub(super) fn new(profile: &Path) -> Self {
+        Self::with(profile, OsVault::open)
+    }
+}
+
+impl<V: Vault> ProfileVault<V> {
+    pub(super) fn with(
+        profile: &Path,
+        open: impl Fn(&Path) -> Result<V, Failure> + 'static,
+    ) -> Self {
         Self {
             profile: profile.to_owned(),
             entry: OnceCell::new(),
+            open: Box::new(open),
         }
     }
 
-    fn entry(&self) -> Result<&OsVault, Failure> {
+    /// `Some` after a sign-out, and whether the credential is gone. An unreadable profile fails
+    /// again, with its reason, at the first read.
+    pub(super) fn signed_out(&self) -> Option<bool> {
+        mark::read(&self.profile).ok().flatten()
+    }
+
+    /// Without this note, the next start only removes the credential again.
+    fn removed(&self) -> Result<(), Failure> {
+        let _ = mark::set(&self.profile, true);
+        Ok(())
+    }
+
+    fn entry(&self) -> Result<&V, Failure> {
         if let Some(entry) = self.entry.get() {
             return Ok(entry);
         }
-        let entry = OsVault::open(&self.profile)?;
+        let entry = (self.open)(&self.profile)?;
         Ok(self.entry.get_or_init(|| entry))
     }
 }
 
-impl Vault for ProfileVault {
+impl<V: Vault> Vault for ProfileVault<V> {
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
         mark::clear(&self.profile)?;
         self.entry()?.load()
     }
 
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure> {
-        if mark::is_set(&self.profile)? {
+        if mark::read(&self.profile)?.is_some() {
             return Err(Failure::Missing);
         }
         self.entry()?.load_quietly()
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
-        self.entry()?.save(session, token)?;
+        // The next start must never remove the new credential, even after a crash in here.
+        // A mark that cannot be read now can ask a later start for a removal.
+        let leftover = !matches!(mark::read(&self.profile), Ok(None | Some(true)));
+        if leftover {
+            mark::set(&self.profile, true)?;
+        }
+        let saved = self.entry().and_then(|entry| entry.save(session, token));
+        if saved.is_err() && leftover {
+            let _ = mark::set(&self.profile, false);
+        }
+        saved?;
         mark::clear(&self.profile)
     }
 
     fn remove(&self) -> Result<(), Failure> {
-        let marked = mark::set(&self.profile);
+        let marked = mark::set(&self.profile, false);
         self.entry()?.remove()?;
-        marked
+        marked?;
+        self.removed()
+    }
+
+    fn remove_quietly(&self) -> Result<(), Failure> {
+        self.entry()?.remove_quietly()?;
+        self.removed()
     }
 }
 

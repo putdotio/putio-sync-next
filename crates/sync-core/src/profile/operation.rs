@@ -99,6 +99,46 @@ enum ReadFailure {
     Damaged,
     /// The staged file disappeared or changed.
     Lost,
+    Refused(Refusal),
+}
+
+/// Why put.io did not send one file. Each refusal uses an attempt of that file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Refusal {
+    Missing,
+    Forbidden,
+    Status(u16),
+    Redirect,
+    /// The reply is not the listed file.
+    Reply,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("put.io no longer has this file."),
+            Self::Forbidden => f.write_str("put.io does not allow access to this file."),
+            Self::Status(status) => write!(f, "put.io refused this file (HTTP {status})."),
+            Self::Redirect => f.write_str("put.io sent Sync to an address that it does not trust."),
+            Self::Reply => f.write_str("put.io answered with something other than this file."),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(io::ErrorKind::InvalidData, refusal)
+    }
+}
+
+/// Whether this failure uses an attempt of the file. A person who repeats a refused step needs no
+/// limit.
+fn counts(error: &io::Error, automatic: bool) -> bool {
+    let inner = error.get_ref();
+    let refused = inner.is_some_and(|inner| inner.is::<Refusal>());
+    (automatic && refused) || inner.is_some_and(|inner| inner.is::<StreamFailure>())
 }
 
 #[derive(Debug)]
@@ -118,6 +158,8 @@ impl std::error::Error for StreamFailure {
 
 impl Retry {
     const LIMIT: u8 = 3;
+    /// The longest wait that `wait` can choose.
+    const LONGEST: Duration = Duration::from_secs(1350);
 
     /// Mark a transient media read failure. Never mark local writes, quota waits or integrity errors.
     pub fn stream_error(error: io::Error) -> io::Error {
@@ -142,13 +184,19 @@ impl Retry {
         self.reason == ReadFailure::Damaged
     }
 
+    pub(super) fn refused(&self) -> bool {
+        matches!(self.reason, ReadFailure::Refused(_))
+    }
+
     pub fn automatic_after(&self) -> Option<SystemTime> {
         (self.attempts < Self::LIMIT).then_some(self.after)
     }
 
     fn next(previous: Option<Self>, now: SystemTime, error: io::Error) -> io::Result<Self> {
         use io::ErrorKind;
+        let refusal = error.get_ref().and_then(|inner| inner.downcast_ref());
         let reason = match error.kind() {
+            _ if let Some(refusal) = refusal => ReadFailure::Refused(*refusal),
             ErrorKind::TimedOut => ReadFailure::Timeout,
             ErrorKind::ConnectionReset
             | ErrorKind::ConnectionAborted
@@ -170,8 +218,21 @@ impl Retry {
         Self::wait(attempts, now, reason)
     }
 
+    /// Shorten a wait that began while the clock was far ahead. Return whether it changed.
+    pub(super) fn limit(&mut self, now: SystemTime) -> bool {
+        let latest = now.checked_add(Self::LONGEST);
+        let latest = latest.filter(|latest| *latest < self.after);
+        self.after = latest.unwrap_or(self.after);
+        latest.is_some()
+    }
+
     fn wait(attempts: u8, now: SystemTime, reason: ReadFailure) -> io::Result<Self> {
-        let backoff = 1000_u64 << (attempts - 1);
+        let backoff = match (reason, attempts) {
+            // A short fault at put.io can refuse every file.
+            (ReadFailure::Refused(_), 1) => 60_000,
+            (ReadFailure::Refused(_), _) => 900_000,
+            _ => 1000_u64 << (attempts - 1),
+        };
         let jitter = getrandom::u64().map_err(|_| io::Error::other("Cannot schedule retry."))?
             % (backoff / 2);
         let after = now
@@ -184,14 +245,16 @@ impl Retry {
         })
     }
 
-    pub fn cause(&self) -> &'static str {
-        match self.reason {
+    pub fn cause(&self) -> String {
+        let text = match self.reason {
+            ReadFailure::Refused(refusal) => return refusal.to_string(),
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
             ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
             ReadFailure::Lost => "Its unfinished file disappeared or changed.",
-        }
+        };
+        text.into()
     }
 
     pub fn message(&self) -> String {
@@ -362,6 +425,15 @@ fn move_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Resul
 impl Operation {
     pub(super) fn download_only(&self) -> bool {
         self.download.is_some()
+    }
+
+    /// Sync repeats an automatic download itself, so the user needs only the cause.
+    fn advice(&self, retry: &Retry) -> String {
+        if self.automatic() {
+            retry.cause()
+        } else {
+            retry.message()
+        }
     }
 
     pub(super) fn automatic(&self) -> bool {
@@ -1372,7 +1444,7 @@ impl Profile {
         }
         if let Some(retry) = op.retry {
             if now < retry.after {
-                return Err(io::Error::other(retry.message()));
+                return Err(io::Error::other(op.advice(&retry)));
             }
             if goal == Goal::Retry && retry.attempts == Retry::LIMIT {
                 self.running()?;
@@ -1381,7 +1453,7 @@ impl Profile {
                 return Ok(false);
             }
             if retry.attempts >= Retry::LIMIT {
-                return Err(io::Error::other(retry.message()));
+                return Err(io::Error::other(op.advice(&retry)));
             }
         } else if goal == Goal::Retry {
             return Ok(false);
@@ -1570,7 +1642,7 @@ impl Profile {
         op.retry = Some(retry);
         self.journal.save(op, |_| Ok(()))?;
         observe(Boundary::Deferred)?;
-        Err(io::Error::new(kind, retry.message()))
+        Err(io::Error::new(kind, op.advice(&retry)))
     }
 
     fn inspect_local(
