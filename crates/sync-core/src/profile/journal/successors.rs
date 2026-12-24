@@ -171,6 +171,20 @@ impl Journal {
         pair.map_or_else(Renewed::default, |pair| pair.renewed(catalog))
     }
 
+    /// The files whose listed version the user cancelled.
+    pub(in crate::profile) fn cancelled(&self, key: &[u8], catalog: &Catalog) -> BTreeSet<u64> {
+        let Some(pair) = self.downloads.get(key).filter(|p| !p.cancelled.is_empty()) else {
+            return BTreeSet::new();
+        };
+        let sizes: BTreeSet<_> = pair.cancelled.values().map(|op| op.content.size).collect();
+        catalog
+            .versions()
+            .filter(|(_, version)| sizes.contains(&version.size))
+            .filter(|&(id, version)| pair.cancelled_before(id, version, catalog))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The known files that put.io no longer lists, by folded name.
     pub(in crate::profile) fn gone(&self, scope: &[u8], catalog: &Catalog) -> Gone {
         let mut gone = Gone::new();

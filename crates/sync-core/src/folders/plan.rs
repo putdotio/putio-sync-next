@@ -157,6 +157,8 @@ pub(crate) struct PairHistory {
     pub installed: BTreeMap<u64, (Receipt, PathBuf)>,
     /// Every folder that ever got a download, by its path.
     pub folders: BTreeSet<PathBuf>,
+    /// Files whose listed version the user cancelled.
+    pub cancelled: BTreeSet<u64>,
     /// Deleted files that the user wants back.
     pub restoring: BTreeSet<u64>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
@@ -744,7 +746,8 @@ impl Settings {
                         let known = removed.contains_key(&id) || installed.is_some();
                         let same =
                             known && last.is_some_and(|file| file.content.version == version);
-                        let stays = same || (folder_deleted && !history.pending.contains(&id));
+                        let unwanted = folder_deleted || (gone && history.cancelled.contains(&id));
+                        let stays = same || (unwanted && !history.pending.contains(&id));
                         if stays && last.is_some_and(|file| observed.holds(id, &file)) {
                             change.action = Action::Conflict;
                         } else if stays {

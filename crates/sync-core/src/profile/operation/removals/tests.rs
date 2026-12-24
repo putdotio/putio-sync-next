@@ -348,9 +348,9 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
     let folder = pair.local.join("Shows/Old");
     assert_eq!(std::fs::read(folder.join("a"))?, b"one");
 
-    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     pair.catalog = nested(&FILES)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
     for id in [3, 4] {
         let source = pair.source()?;
         let request = pair
@@ -359,6 +359,7 @@ fn a_download_creates_its_folder_but_not_one_that_the_user_removed() -> io::Resu
         assert_eq!(request, None);
     }
     assert!(!pair.local.join("Shows").try_exists()?);
+    assert_eq!(pair.survey()?, []);
 
     std::fs::create_dir_all(&folder)?;
     assert_eq!(pair.survey()?, [Next::Download(3), Next::Download(4)]);

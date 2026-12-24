@@ -976,6 +976,9 @@ fn a_refused_file_waits_after_three_attempts_across_checks_and_restarts() -> io:
     daemon.kill()?;
     let daemon = case.start()?;
     shows(&daemon, WAITS)?;
+    let plan = daemon.plan("films")?;
+    let items: Vec<_> = plan.iter().map(|item| (item.remote, item.action)).collect();
+    assert_eq!(items, [(Some(bad), Action::Download)]);
     case.lab.pass(MINUTE * 60 * 24)?;
     case.lab.cloud.refuse_file(bad, None);
     thread::sleep(CHECKS);

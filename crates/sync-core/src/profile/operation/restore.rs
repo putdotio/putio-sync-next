@@ -25,31 +25,28 @@ impl Poll {
                 item.action = Action::Download;
             }
         }
-        if !self.deleted.is_empty() {
-            let deleted: BTreeSet<_> = self.deleted.iter().map(|item| item.remote).collect();
-            self.items.retain(|item| !deleted.contains(&item.remote));
-            let ids = deleted.into_iter().flatten();
-            let folders: BTreeMap<_, _> =
-                ids.flat_map(|id| catalog.folders_above(root, id)).collect();
-            let others = self.items.iter().filter_map(|item| item.remote);
-            let others = others.filter(|id| !folders.contains_key(id));
-            let needed = others.flat_map(|id| catalog.folders_above(root, id));
+        let deleted: BTreeSet<_> = self.deleted.iter().map(|item| item.remote).collect();
+        self.items.retain(|item| !deleted.contains(&item.remote));
+        if self.mode == Mode::Download {
+            let files = self.items.iter().filter(|i| i.action == Action::Download);
+            let files = files.filter_map(|item| item.remote.filter(|id| !catalog.is_folder(*id)));
+            let needed = files.flat_map(|id| catalog.folders_above(root, id));
             let needed: BTreeSet<_> = needed.map(|(id, _)| id).collect();
             self.items.retain(|item| {
-                item.action != Action::Download
-                    || item
-                        .remote
-                        .is_none_or(|id| needed.contains(&id) || !folders.contains_key(&id))
+                let folder = item.remote.filter(|id| catalog.is_folder(*id));
+                item.action != Action::Download || folder.is_none_or(|id| needed.contains(&id))
             });
-            self.deleted
-                .extend(folders.into_iter().map(|(id, path)| PlanItem {
-                    path: path.to_owned(),
-                    remote: Some(id),
-                    action: Action::Download,
-                }));
-            self.deleted
-                .sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         }
+        let ids = deleted.into_iter().flatten();
+        let folders: BTreeMap<_, _> = ids.flat_map(|id| catalog.folders_above(root, id)).collect();
+        let folders = folders.into_iter().map(|(id, path)| PlanItem {
+            path: path.to_owned(),
+            remote: Some(id),
+            action: Action::Download,
+        });
+        self.deleted.extend(folders);
+        self.deleted
+            .sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         let changes = self.items.len();
         self.items.append(&mut self.deleted);
         (self.items, changes)
@@ -134,6 +131,7 @@ impl Profile {
             let removed = !scan.observed.holds(id, &place.file)
                 && !self.journal.is_pending(key, id)
                 && (version == place.file.content.version
+                    || self.journal.is_restoring(key, id)
                     || self.journal.can_download(key, id, version, catalog, gone));
             removed.then_some((id, item))
         });

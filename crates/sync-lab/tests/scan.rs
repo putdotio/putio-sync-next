@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -43,7 +44,16 @@ impl Shows {
     }
 
     fn assert_plans(&self) -> io::Result<()> {
-        let expected = self.lab.cloud.library(|library| library.tree(self.remote));
+        let (tree, items) = self
+            .lab
+            .cloud
+            .library(|library| (library.tree(self.remote), library.items(self.remote)));
+        let files = items.iter().filter(|item| !item.folder);
+        let files: BTreeSet<_> = files.map(|item| item.id).collect();
+        let paths = tree.iter().filter(|(_, id)| files.contains(id));
+        let planned: BTreeSet<_> = paths.flat_map(|(path, _)| path.ancestors()).collect();
+        let mut expected = tree.clone();
+        expected.retain(|path, _| planned.contains(path.as_path()));
         let plan = self.daemon.plan("shows")?;
         assert_eq!(plan.len(), expected.len());
         for item in plan {

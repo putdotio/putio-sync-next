@@ -1217,15 +1217,7 @@ fn a_new_version_in_a_deleted_folder_waits_for_a_restore() -> io::Result<()> {
             let id = files[0].0;
             for _ in 0..2 {
                 assert_eq!(pair.listed()?, (vec![], vec![id, 3, 6]), "{case}");
-                let source = pair.source()?;
-                for next in pair.survey()? {
-                    let Next::Download(id) = next else {
-                        panic!("{case} {next:?}");
-                    };
-                    let profile = &mut pair.profile;
-                    let request = profile.request_download(&source, "films", id, |_| Ok(()))?;
-                    assert_eq!(request, None, "{case}");
-                }
+                assert_eq!(pair.survey()?, [], "{case}");
                 pair = pair.again(reopen)?;
             }
             assert!(!pair.local.join("Show").try_exists()?, "{case}");
@@ -1378,6 +1370,131 @@ fn a_cancelled_file_in_a_deleted_folder_returns_with_a_restore() -> io::Result<(
 }
 
 impl Pair {
+    fn cancel(&mut self, id: u64) -> io::Result<()> {
+        let request = self.request(id)?;
+        let source = self.source()?;
+        let profile = &mut self.profile;
+        profile.cancel(7, &request, || Ok(source), |_| Ok(()))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cancelled_restore_can_start_again() -> io::Result<()> {
+    for (renewed, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{renewed} {reopen}");
+        let mut pair = synced()?;
+        pair.delete("Show")?;
+        let mut files = FILES.to_vec();
+        files.push((6, SHOW, "05.mkv", b"added"));
+        pair.catalog = library(&files)?;
+        pair.restore(6)?;
+        assert_eq!(pair.survey()?, [Next::Download(6)], "{case}");
+        pair.cancel(6)?;
+        assert!(pair.local.join("Show").try_exists()?, "{case}");
+        if renewed {
+            files[4].0 = 60;
+            pair.catalog = library(&files)?;
+        }
+        let id = files[4].0;
+        pair = pair.again(reopen)?;
+        for _ in 0..2 {
+            assert_eq!(pair.survey()?, [], "{case}");
+            assert_eq!(pair.listed()?, (vec![], vec![2, 3, id]), "{case}");
+        }
+        pair.restore(id)?;
+        pair = pair.again(reopen)?;
+        assert_eq!(pair.listed()?, (vec![id], vec![2, 3]), "{case}");
+        pair.arrives(id, b"added")?;
+        assert_eq!(pair.read("Show/05.mkv"), Some(b"added".to_vec()), "{case}");
+        assert_eq!(pair.listed()?, (vec![], vec![2, 3]), "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_update_returns_with_a_restore_once_the_old_file_is_deleted() -> io::Result<()> {
+    for reopen in [false, true] {
+        let mut pair = synced()?;
+        let mut files = FILES;
+        files[3].3 = b"newer";
+        pair.catalog = library(&files)?;
+        pair.cancel(5)?;
+        assert_eq!(pair.listed()?, (vec![5], vec![]));
+        let plan = pair.profile.plan(&pair.catalog, "films")?;
+        assert!(plan.iter().all(|item| item.action != Action::Conflict));
+        pair.delete("04.mkv")?;
+        pair = pair.again(reopen)?;
+        assert_eq!(pair.survey()?, []);
+        assert_eq!(pair.listed()?, (vec![], vec![5]));
+        pair.restore(5)?;
+        pair = pair.again(reopen)?;
+        pair.survey()?;
+        pair.arrives(5, b"newer")?;
+        assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
+        assert_eq!(pair.listed()?, (vec![], vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_folder_is_a_download_only_with_a_file_that_downloads() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = library(&FILES[2..])?;
+    assert_eq!(pair.listed()?, (vec![5, OTHER, 4], vec![]));
+    pair.arrives_all(&FILES[2..])?;
+    assert_eq!(pair.listed()?, (vec![], vec![]));
+
+    let mut pair = synced()?;
+    fs::rename(pair.local.join("Show/01.mkv"), pair.local.join("kept"))?;
+    pair.delete("Show")?;
+    pair.catalog = library(&[FILES[0], FILES[2], FILES[3]])?;
+    pair.reread()?;
+    assert_eq!(pair.listed()?, (vec![2], vec![]));
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_inside_a_deleted_one_stays_deleted() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("Show")?;
+    let mut entries: Vec<_> = [(SHOW, 0, "Show"), (92, SHOW, "Season"), (OTHER, 0, "Other")]
+        .map(|(id, parent, name)| (id, parent, name, None))
+        .to_vec();
+    entries.extend(FILES.map(|(id, parent, name, bytes)| (id, parent, name, Some(bytes))));
+    entries.push((6, 92, "05.mkv", Some(b"added")));
+    let entries = entries.into_iter().map(|(id, parent, name, bytes)| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory: bytes.is_none(),
+        version: bytes.map(Version::of),
+    });
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    assert_eq!(pair.survey()?, []);
+    assert_eq!(pair.listed()?, (vec![], vec![2, 3, 6]));
+    pair.restore(6)?;
+    pair.arrives(6, b"added")?;
+    assert_eq!(pair.read("Show/Season/05.mkv"), Some(b"added".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_file_requested_by_hand_is_a_download() -> io::Result<()> {
+    let mut pair = synced()?;
+    let mut files = FILES.to_vec();
+    files.push((6, SHOW, "05.mkv", b"added"));
+    pair.catalog = library(&files)?;
+    pair.cancel(6)?;
+    assert_eq!(pair.listed()?, (vec![], vec![6]));
+    let (source, revision) = (pair.source()?, pair.profile.revision);
+    let profile = &mut pair.profile;
+    profile.prepare_local(&source, revision, "films", 6, &nonce()?, |_| Ok(()))?;
+    assert_eq!(pair.listed()?, (vec![6], vec![]));
+    Ok(())
+}
+
+impl Pair {
     /// Let put.io refuse this request at the first moment when it may start. Return its attempts.
     fn refused(&mut self, request: &str) -> io::Result<u8> {
         let read = || Source::new(self.catalog.clone(), Default::default());
@@ -1452,5 +1569,55 @@ fn a_restored_file_that_put_io_refuses_waits_until_the_user_asks_again() -> io::
     pair.complete(&request, b"one")?;
     assert_eq!(pair.read("Show/01.mkv").as_deref(), Some(&b"one"[..]));
     assert_eq!(pair.waiting()?, (vec![], vec![]));
+    Ok(())
+}
+
+#[test]
+fn a_file_that_waits_for_retry_is_not_listed_as_deleted() -> io::Result<()> {
+    const WHY: &str = "put.io no longer has this file.";
+    for (cancelled, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{cancelled} {reopen}");
+        let mut pair = synced()?;
+        let mut files = FILES.to_vec();
+        files.push((6, SHOW, "05.mkv", b"added"));
+        pair.catalog = library(&files)?;
+        if cancelled {
+            pair.cancel(6)?;
+            pair.restore(6)?;
+        }
+        let request = pair.request(6)?;
+        for attempt in 1..=3 {
+            assert_eq!(pair.refused(&request)?, attempt, "{case}");
+        }
+        pair = pair.again(reopen)?;
+        for _ in 0..2 {
+            assert_eq!(pair.waiting()?, (vec![], vec![WHY.into()]), "{case}");
+            assert_eq!(pair.listed()?, (vec![6], vec![]), "{case}");
+        }
+        assert!(!pair.local.join("Show/05.mkv").try_exists()?, "{case}");
+
+        pair.profile.retry_downloads(7, "films")?;
+        let next = Next::Resume(request.clone());
+        assert_eq!(pair.waiting()?, (vec![next], vec![]), "{case}");
+        for attempt in 1..=3 {
+            assert_eq!(pair.refused(&request)?, attempt, "{case}");
+        }
+        let source = pair.source()?;
+        let profile = &mut pair.profile;
+        profile.cancel(7, &request, || Ok(source), |_| Ok(()))?;
+        pair = pair.again(reopen)?;
+        assert_eq!(pair.waiting()?, (vec![], vec![]), "{case}");
+        assert_eq!(pair.listed()?, (vec![], vec![6]), "{case}");
+
+        pair.restore(6)?;
+        let request = pair.request(6)?;
+        for attempt in 1..=3 {
+            assert_eq!(pair.refused(&request)?, attempt, "{case}");
+        }
+        pair.profile.retry_downloads(7, "films")?;
+        pair.complete(&request, b"added")?;
+        assert_eq!(pair.read("Show/05.mkv"), Some(b"added".to_vec()), "{case}");
+        assert_eq!(pair.listed()?, (vec![], vec![]), "{case}");
+    }
     Ok(())
 }
