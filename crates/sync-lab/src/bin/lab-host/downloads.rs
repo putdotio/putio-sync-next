@@ -769,6 +769,10 @@ impl App {
     /// Such a version is in the folder again, or the one before it.
     fn is_back(&mut self, found: &Files, progress: &mut Progress) -> Result<(), Failure> {
         for (path, bytes) in found {
+            // Nothing may come back over a file of the user.
+            if self.model.files.get(path).is_some_and(|here| mine(here)) {
+                continue;
+            }
             let old = self.replaced.get(path) == Some(bytes);
             let offered = self
                 .offered
@@ -1072,9 +1076,10 @@ impl App {
         seen.late = progress.late;
         self.rested = !self.held;
         self.offered = self.remote().map_err(broken("lab-reads-put-io"))?;
-        let files = &self.model.files;
-        self.offered
-            .retain(|path, _| files.get(path).is_some_and(|bytes| mine(bytes)));
+        let model = &self.model;
+        self.offered.retain(|path, (_, bytes)| {
+            model.files.get(path).is_some_and(|here| mine(here)) && !model.arrived(path, bytes)
+        });
         Ok(seen)
     }
 

@@ -58,6 +58,11 @@ impl Model {
         self.files.insert(path.to_owned(), bytes.to_vec());
     }
 
+    /// Whether Sync already put this version here.
+    pub fn arrived(&self, path: &Path, bytes: &[u8]) -> bool {
+        self.last.get(path).is_some_and(|last| last == bytes)
+    }
+
     /// The user deleted this version while a kill kept Sync from saving that it arrived.
     pub fn unsaved(&mut self, path: &Path, bytes: Vec<u8>) {
         self.unsaved.insert(path.to_owned(), bytes);
