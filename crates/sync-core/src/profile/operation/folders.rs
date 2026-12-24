@@ -8,7 +8,7 @@ use super::super::journal::scope;
 use super::{Boundary, Profile, Source, stale};
 use crate::filenames::{Directory, local_name};
 use crate::folders::{
-    Catalog, Filters, Mode, Poll, Subfolder, Successor, descendant, directory_key,
+    Catalog, Filters, Mode, Observed, Poll, Subfolder, Successor, descendant, directory_key,
 };
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +48,14 @@ struct Moved {
     to: PathBuf,
     /// The identities of the folder in the records of its files.
     known: BTreeSet<Vec<u8>>,
+}
+
+/// The folders of the records.
+struct Recorded {
+    /// At the place that put.io lists.
+    home: BTreeSet<PathBuf>,
+    /// With a file that is still somewhere in the folder pair.
+    kept: BTreeSet<PathBuf>,
 }
 
 /// Whether one of these paths is this folder or something in it.
@@ -158,7 +166,8 @@ impl Profile {
         let (root, identity) = (&scan.baseline.directory, scan.identity.as_slice());
         let key = scope(root, identity)?;
         let mut trips = Trips::default();
-        let (mut moved, mut home) = self.moved_folders(&key, root.parent, &source.catalog)?;
+        let (mut moved, Recorded { mut home, kept }) =
+            self.moved_folders(&key, root.parent, &source.catalog, &scan.observed)?;
         if moved.is_empty() || !self.journal.can_resume(&key) {
             return Ok(trips);
         }
@@ -211,8 +220,9 @@ impl Profile {
                             true => Step::Blocked,
                             false => {
                                 let waits = busy.iter().any(|path| path.starts_with(&trip.from));
-
-                                self.take(&place, (next, waits), &trip, &mut touched, observe)?
+                                let deleted = !any_inside(&kept, &trip.from);
+                                let state = (waits, deleted);
+                                self.take(&place, (next, state), &trip, &mut touched, observe)?
                             }
                         };
                     match step {
@@ -259,17 +269,22 @@ impl Profile {
         Ok(trips)
     }
 
-    /// The recorded folders that put.io lists elsewhere, parents first, and those at their place.
+    /// The recorded folders that put.io lists elsewhere, parents first, and all others.
     fn moved_folders(
         &self,
         key: &[u8],
         root: u64,
         catalog: &Catalog,
-    ) -> io::Result<(Vec<Moved>, BTreeSet<PathBuf>)> {
+        observed: &Observed,
+    ) -> io::Result<(Vec<Moved>, Recorded)> {
         let mut found = BTreeMap::<(&Path, u64), BTreeSet<&[u8]>>::new();
-
+        let mut kept = BTreeSet::<PathBuf>::new();
         for op in self.journal.finished_in(key) {
             if let Some((_, path)) = op.place() {
+                let here = |file| observed.holds(op.mapping.id, &file);
+                if !op.is_removed() && !kept.contains(path) && op.receipt().is_some_and(here) {
+                    kept.insert(path.to_owned());
+                }
                 let known = found.entry((path, op.directory.parent)).or_default();
                 known.insert(&op.identity);
             }
@@ -289,14 +304,15 @@ impl Profile {
                 _ => (),
             }
         }
-        Ok((moved, home))
+        Ok((moved, Recorded { home, kept }))
     }
 
-    /// Rename one folder without replacing anything, unless it is already at its new place.
+    /// Rename one folder without replacing anything, unless it is already at its new place. For a
+    /// folder that the user deleted here, only the records change their place.
     fn take(
         &self,
         &(dir, source, pair): &(&File, &Source, &str),
-        (next, waits): (&Moved, bool),
+        (next, (waits, deleted)): (&Moved, (bool, bool)),
         trip: &Trip,
         touched: &mut BTreeMap<u64, File>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
@@ -320,7 +336,7 @@ impl Profile {
         };
         let Some(old) = old else {
             let ours = match &new {
-                None => false,
+                None => deleted,
                 Some(_) => match open(dir, &join(&trip.to, inner)) {
                     Ok(Some(folder)) => is_known(&folder)?,
                     _ => false,

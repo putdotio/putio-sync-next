@@ -4,7 +4,7 @@ use super::moved::kept;
 use super::renewed::{complete, entry};
 use super::*;
 use crate::folders::Reason;
-use crate::planner::Action;
+use crate::planner::{Action, Side};
 use crate::profile::Survey;
 use std::collections::BTreeMap;
 use std::fs;
@@ -898,10 +898,132 @@ impl Pair {
             .filter(|&id| self.catalog.version(id).is_some())
             .collect())
     }
+
+    fn deleted(&mut self) -> io::Result<Vec<u64>> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        let items = plan.items.iter();
+        let items = items.filter(|item| item.action == Action::ReviewMissing(Side::Local));
+        let mut ids: Vec<_> = items.filter_map(|item| item.remote).collect();
+        ids.retain(|&id| self.catalog.version(id).is_some());
+        ids.sort_unstable();
+        Ok(ids)
+    }
 }
 
 const SERIES: Item = (10, 0, "Series", None);
 const NEWER: Item = (2, 11, "a", Some(b"newer"));
+const ADDED: Item = (5, 11, "added", Some(b"added"));
+const AGAIN: [Item; 2] = [(20, 0, "Show", None), (21, 20, "x", Some(b"new"))];
+
+#[test]
+fn a_deleted_folder_stays_deleted_at_its_new_place() -> io::Result<()> {
+    for recorded in [false, true] {
+        for reopen in [false, true] {
+            for choice in [None, Some(2), Some(10)] {
+                let mut pair = Pair::holds(&[SHOW, ONE, TWO, A, B])?;
+                fs::remove_dir_all(pair.local.join("Show"))?;
+                if recorded {
+                    pair.settles(&[SHOW, ONE, TWO, A, B])?;
+                }
+                let mut listed = vec![SERIES, ONE, TWO, A, B, AGAIN[0], AGAIN[1]];
+                assert_eq!(pair.sees(&listed)?, [21], "{recorded}");
+                if reopen {
+                    pair = pair.reopen()?;
+                }
+                listed[3] = NEWER;
+                listed.push(ADDED);
+                assert_eq!(pair.sees(&listed)?, [0; 0], "{recorded}");
+                let mut files = all(&[("Show/", ""), ("Show/x", "new")]);
+                assert_eq!(pair.all()?, files);
+                assert_eq!(pair.deleted()?, [2, 3, 5]);
+                assert_eq!(pair.offered()?, [0; 0]);
+                let Some(choice) = choice else { continue };
+                pair.restore(choice)?;
+                // The folder exists again, so its new files arrive too.
+                let wanted = if choice == 2 {
+                    vec![2, 5]
+                } else {
+                    vec![2, 3, 5]
+                };
+                assert_eq!(pair.sees(&listed)?, wanted);
+                files.extend(all(&[
+                    ("Series/", ""),
+                    ("Series/S1/", ""),
+                    ("Series/S1/a", "newer"),
+                    ("Series/S1/added", "added"),
+                ]));
+                if choice == 10 {
+                    files.extend(all(&[("Series/S2/", ""), ("Series/S2/b", "other")]));
+                }
+                assert_eq!(pair.all()?, files);
+                pair.reopen()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_folder_follows_every_rename_also_after_a_crash() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, TWO, A, B])?;
+    fs::remove_dir_all(pair.local.join("Show"))?;
+    pair.settles(&[SHOW, ONE, TWO, A, B])?;
+    pair.catalog = catalog(&[SERIES, ONE, TWO, A, B])?;
+    let _ = pair.once(Some((Boundary::Recording, 0)));
+    pair = pair.reopen()?;
+    assert_eq!(pair.place(2)?, PathBuf::from("Show/S1/a"));
+    for (name, inside) in [("Series", 10), ("Show", 10), ("Shows/New", 13)] {
+        let above = (13, 0, "Shows", None);
+        let show = match inside {
+            13 => (10, 13, "New", None),
+            _ => (10, 0, name, None),
+        };
+        let listed = [above, show, ONE, TWO, NEWER, B, ADDED];
+        assert_eq!(pair.sees(&listed)?, [0; 0], "{name}");
+        assert_eq!(pair.place(2)?, PathBuf::from(name).join("S1/a"));
+        assert_eq!(pair.deleted()?, [2, 3, 5], "{name}");
+        assert_eq!(pair.all()?, BTreeMap::new());
+        pair = pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_folder_follows_its_renamed_parent() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, TWO, A, B])?;
+    fs::remove_dir_all(pair.local.join("Show/S1"))?;
+    pair.settles(&[SHOW, ONE, TWO, A, B])?;
+    let listed = [SERIES, ONE, TWO, NEWER, B, ADDED];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    let files = [
+        ("Series/", ""),
+        ("Series/S2/", ""),
+        ("Series/S2/b", "other"),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    assert_eq!(pair.place(2)?, PathBuf::from("Series/S1/a"));
+    assert_eq!(pair.deleted()?, [2, 5]);
+    pair.reopen()?;
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_the_user_moved_away_is_not_deleted() -> io::Result<()> {
+    let mut pair = Pair::holds(&[SHOW, ONE, TWO, A, B])?;
+    pair.rename("Show", "mine")?;
+    fs::remove_file(pair.local.join("mine/S2/b"))?;
+    assert_eq!(pair.sees(&[SERIES, ONE, TWO, A, B])?, [0; 0]);
+    assert_eq!(pair.place(2)?, PathBuf::from("Show/S1/a"));
+    let files = [
+        ("mine/", ""),
+        ("mine/S1/", ""),
+        ("mine/S1/a", "one"),
+        ("mine/S2/", ""),
+    ];
+    assert_eq!(pair.all()?, all(&files));
+    pair.reopen()?;
+    Ok(())
+}
 
 #[test]
 fn a_file_moved_on_putio_gets_its_later_version() -> io::Result<()> {
@@ -1086,6 +1208,22 @@ fn stop_ends_the_moves_after_the_current_one() -> io::Result<()> {
 
 const ONE_TOP: Item = (11, 0, "S1", None);
 const TWO_TOP: Item = (12, 0, "S2", None);
+
+/// The new place already has another folder, so the records of the deleted one stay.
+#[test]
+fn a_deleted_folder_does_not_take_a_folder_of_the_user() -> io::Result<()> {
+    let mut pair = Pair::holds(&[ONE_TOP, A])?;
+    // First, because a drive can give a new folder the number of a deleted one.
+    fs::create_dir(pair.local.join("New"))?;
+    fs::remove_dir_all(pair.local.join("S1"))?;
+    fs::write(pair.local.join("New/own"), b"own")?;
+    let listed = [(11, 0, "New", None), A];
+    assert_eq!(pair.sees(&listed)?, [0; 0]);
+    assert_eq!(pair.place(2)?, PathBuf::from("S1/a"));
+    assert_eq!(pair.all()?, all(&[("New/", ""), ("New/own", "own")]));
+    pair.reopen()?;
+    Ok(())
+}
 
 /// One folder goes into another that also has a new place. The first one is not carried away.
 #[test]

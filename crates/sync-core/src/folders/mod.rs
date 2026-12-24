@@ -19,7 +19,7 @@ pub use local::{destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason};
 pub use plan::PlanItem;
-pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
+pub(crate) use plan::{Observed, PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
