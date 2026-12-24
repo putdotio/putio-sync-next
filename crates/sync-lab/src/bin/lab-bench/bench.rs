@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use std::{env, io, thread};
 use sync_client::{Action, Command};
 use sync_lab::meter;
-use sync_lab::{Daemon, Lab, Library, Link, WINDOW};
+use sync_lab::{Daemon, Lab, Library, WINDOW};
 use tempfile::TempDir;
 
 const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
@@ -194,16 +194,19 @@ impl Steps<'_> {
     }
 }
 
-/// Slow replies keep the startup scan open until the first status call after the sign-in. A call
-/// during the scan costs less than one after it.
+/// A status call costs less during the startup scan than after it, so nothing calls the daemon
+/// before it is quiet.
 fn launch(lab: &Lab) -> io::Result<Daemon> {
-    lab.cloud.set_link(Link {
-        delay: QUIET / 4,
-        pace: Duration::ZERO,
-    });
-    let daemon = lab.headless_every(&lab.cloud.token(), QUIET * 3 / 8);
-    lab.cloud.set_link(Link::default());
-    daemon
+    let mut daemon = lab.signing_in(&lab.cloud.token())?;
+    let deadline = Instant::now() + DEADLINE;
+    while !lab.cloud.was_asked() {
+        daemon.check_running()?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("The daemon did not sign in."));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(daemon)
 }
 
 pub fn prepare(workload: &Workload) -> (Library, u64) {
