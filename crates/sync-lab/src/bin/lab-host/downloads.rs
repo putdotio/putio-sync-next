@@ -242,6 +242,9 @@ struct App {
     replaced: Files,
     /// Files that arrived in this look before the daemon answered.
     confirmed: BTreeSet<PathBuf>,
+    /// Versions in the last listing that waited behind a file of the user. Sync may bring one until
+    /// it knows a newer listing, although put.io no longer has it.
+    offered: Remote,
     few: bool,
     stopped: bool,
     held: bool,
@@ -305,6 +308,7 @@ impl App {
             arriving: Files::new(),
             replaced: Files::new(),
             confirmed: BTreeSet::new(),
+            offered: Remote::new(),
             few: false,
             stopped: false,
             held: false,
@@ -594,6 +598,7 @@ impl App {
             thread::sleep(POLL);
         }
         self.started.clear();
+        self.offered.clear();
         self.rested = false;
         Ok(())
     }
@@ -761,7 +766,12 @@ impl App {
     fn is_back(&mut self, found: &Files, progress: &mut Progress) -> Result<(), Failure> {
         for (path, bytes) in found {
             let old = self.replaced.get(path) == Some(bytes);
-            if old || self.model.may_return(path, bytes) {
+            let offered = self
+                .offered
+                .get(path)
+                .is_some_and(|(_, offered)| offered == bytes);
+            if old || offered || self.model.may_return(path, bytes) {
+                self.offered.remove(path);
                 self.replaced.remove(path);
                 self.model.put(path, bytes);
                 progress.settled = self.expect()?;
@@ -776,7 +786,8 @@ impl App {
         for line in self.requests()? {
             let Some(id) = asked(&line) else { continue };
             self.comes_back(id, progress)?;
-            if !self.markers.contains(&id) && !progress.wanted.contains(&id) {
+            let offered = self.offered.values().any(|(other, _)| *other == id);
+            if !offered && !self.markers.contains(&id) && !progress.wanted.contains(&id) {
                 let text = format!("{line}, wanted {:?}", progress.wanted);
                 return Err(Failure::assert("only-new-files-transfer", text));
             }
@@ -800,6 +811,9 @@ impl App {
             self.confirmed.extend(new);
         }
         self.is_back(&found, progress)?;
+        if found.contains_key(&self.marker.0) {
+            self.offered.clear();
+        }
         self.check_files(&found, &progress.settled)?;
         Ok(found)
     }
@@ -939,6 +953,11 @@ impl App {
             .filter(|(_, kind)| kind.refuses())
             .map(|(skip, _)| skip);
         self.confirmed.clear();
+        let remote = self.remote().map_err(broken("lab-reads-put-io"))?;
+        self.offered.retain(|path, (id, _)| {
+            let listed = remote.get(path).is_some_and(|(other, _)| other == id);
+            !listed && !self.model.files.contains_key(path)
+        });
         let settled = self.expect()?;
         let mut seen = Seen {
             arrived: !settled.arrives.is_empty(),
@@ -1045,6 +1064,10 @@ impl App {
             }
         }
         self.rested = !self.held;
+        self.offered = self.remote().map_err(broken("lab-reads-put-io"))?;
+        let files = &self.model.files;
+        self.offered
+            .retain(|path, _| files.get(path).is_some_and(|bytes| mine(bytes)));
         Ok(seen)
     }
 
