@@ -194,12 +194,11 @@ impl<'a> View<'a, '_> {
     fn in_order(&self, mut arrived: BTreeMap<u64, Arrival<'a>>) -> Vec<Arrival<'a>> {
         let folders: BTreeSet<_> = arrived.values().map(|next| next.folder).collect();
         let holders = self.holders(|folder| folders.contains(folder));
-        let (mut names, mut claimed) = (BTreeMap::new(), BTreeSet::new());
+        let mut names = BTreeMap::new();
         for (&id, next) in &mut arrived {
             let place = (next.folder, key(&next.mapping.local));
             let holder = holders.get(&place).copied();
             let name = match holder.filter(|&holder| holder != id) {
-                _ if !claimed.insert(place) => Name::Taken,
                 None => Name::Free,
                 Some(other) if self.is_gone(other) => {
                     next.over = Some(other);
@@ -327,7 +326,7 @@ impl<'a> View<'a, '_> {
             }
         }
         let holders = self.holders(|folder| folders.contains(folder));
-        let (mut names, mut claimed) = (BTreeMap::new(), BTreeSet::new());
+        let mut names = BTreeMap::new();
         for (&id, (next, _)) in &mut ready {
             let place = (next.folder.as_path(), key(&next.mapping.local));
             let other = match (occupied.get(&place), holders.get(&place)) {
@@ -342,8 +341,7 @@ impl<'a> View<'a, '_> {
                 (None, Some(_)) => Name::Taken,
                 (None, None) => Name::Free,
             };
-            let free = open[place.0] && claimed.insert((next.folder.clone(), place.1));
-            names.insert(id, if free { other } else { Name::Taken });
+            names.insert(id, if open[place.0] { other } else { Name::Taken });
         }
         for (id, _) in in_order(&names, false) {
             if let Some((next, leaving)) = ready.remove(&id) {

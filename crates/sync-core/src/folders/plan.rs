@@ -38,6 +38,8 @@ pub(crate) struct Poll {
     pub restoring: BTreeSet<u64>,
     /// Files that the user wanted back and that already match.
     pub returned: Vec<u64>,
+    /// Whether a moved file waits for the reader, which `items` cannot always show.
+    pub checking: bool,
     /// Files that somebody moved here to the place that put.io lists, in the order in which their
     /// records can follow. `items` and `tracked` already use the new places.
     pub arrived: Vec<Successor>,
@@ -335,7 +337,7 @@ impl Settings {
         };
         let history = history(&root, &identity)?;
         let (mut stamps, mut sizes) = (BTreeMap::new(), BTreeMap::new());
-        let mut unread = VecDeque::new();
+        let (mut unread, mut checking) = (VecDeque::new(), false);
         let (mut removed, successors) = match pair.mode {
             Mode::Download => (history.removed, history.successors),
             Mode::TwoWay => Default::default(),
@@ -706,6 +708,7 @@ impl Settings {
                             inode,
                             stamp,
                         });
+                        checking = true;
                         (item.kind, item.identity) = (Kind::Unread, None);
                     } else if !files.iter().any(|(id, file)| observed.holds(*id, file)) {
                         item.identity = None;
@@ -872,6 +875,7 @@ impl Settings {
             deleted,
             restoring,
             returned,
+            checking,
             arrived: arrived.into_iter().map(|(_, next)| next).collect(),
             moves,
             tracked,

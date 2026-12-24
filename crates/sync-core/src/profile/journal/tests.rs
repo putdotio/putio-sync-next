@@ -92,10 +92,11 @@ fn downgrade(db: &Connection, version: u32) {
     if version < 3 {
         db.execute_batch("DROP TABLE digests").unwrap();
     }
-    db.execute_batch(&format!(
-        "DROP TABLE restores; PRAGMA user_version={version}"
-    ))
-    .unwrap();
+    if version < 6 {
+        db.execute_batch("DROP TABLE restores").unwrap();
+    }
+    db.execute_batch(&format!("PRAGMA user_version={version}"))
+        .unwrap();
 }
 
 fn version(dir: &Path) -> u32 {
@@ -135,7 +136,7 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
 
 #[test]
 fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
-    for earlier in [1, 2, 3, 4, 5] {
+    for earlier in [1, 2, 3, 4, 5, 6] {
         let dir = profile()?;
         downgrade(&database(dir.path()), earlier);
         drop(Profile::open(dir.path())?);
