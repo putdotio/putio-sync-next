@@ -55,7 +55,7 @@ concurrency:
 
 jobs:
   apfs:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 20
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
