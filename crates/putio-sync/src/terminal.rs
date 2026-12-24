@@ -169,7 +169,7 @@ fn render(snapshot: Snapshot) -> String {
             }
         }
         if !view.choices.is_empty() || view.preview.is_some() {
-            text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. Changes and deletions can reach both sides.");
+            text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. For now this only shows a plan and changes no files.");
         }
         if !view.choices.is_empty() {
             text.push_str("\nRemote folders:");
@@ -224,7 +224,7 @@ fn render(snapshot: Snapshot) -> String {
                     preview.token
                 ));
             }
-            text.push_str(&format!("\nExcluded copies stay in place. Apply saves settings and folder markers only.\nConfirm with: folders apply {}", preview.token));
+            text.push_str(&format!("\nExcluded copies stay in place. After you apply, download folders start to download. Two-way folders only show a plan for now.\nConfirm with: folders apply {}", preview.token));
         }
     }
     text

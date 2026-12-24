@@ -602,7 +602,10 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
 #[test]
 fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
 -> io::Result<()> {
-    let shipped = sync_daemon::Schedule::SHIPPED;
+    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+        .downloads
+        .expect("The shipped program downloads.");
+    assert_eq!(shipped.every, Duration::from_secs(15 * 60));
     let case = Case::new(shipped.at_once, shipped.every, |library, remote| {
         for index in 0..9 {
             library.file(remote, format!("{index}.mkv"), 400_000);

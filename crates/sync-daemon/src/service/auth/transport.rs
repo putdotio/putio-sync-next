@@ -39,7 +39,7 @@ impl From<ClientBuilder> for Network {
         Self {
             client,
             window: Duration::from_secs(60),
-            downloads: None,
+            downloads: (!cfg!(feature = "fixture")).then_some(Schedule::SHIPPED),
             clock: SystemTime::now,
         }
     }
