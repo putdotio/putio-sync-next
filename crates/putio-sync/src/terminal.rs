@@ -5,6 +5,37 @@ use std::time::Duration;
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
 
+/// Characters that can move the cursor, change the terminal or reorder the text around them.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Text for the terminal, with every hidden character except a line break as an escape.
+fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) && c != '\n' {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// A path or rule in quotes, on one line.
+fn quoted(text: impl AsRef<Path>) -> String {
+    let text = text.as_ref().to_string_lossy();
+    let text = text.replace('\\', r"\\").replace('"', "\\\"");
+    format!("\"{}\"", text.replace('\n', r"\n"))
+}
+
+fn rules(rules: &[String]) -> String {
+    let rules: Vec<_> = rules.iter().map(quoted).collect();
+    format!("[{}]", rules.join(", "))
+}
+
 fn progress(downloads: &Downloads) -> String {
     let mut parts = Vec::new();
     if downloads.running > 0 {
@@ -33,11 +64,13 @@ fn render_pair(text: &mut String, pair: &Pair) {
     let remote = pair
         .remote_path
         .as_ref()
-        .map(|p| format!("{p:?}"))
+        .map(quoted)
         .unwrap_or_else(|| "unavailable".into());
     text.push_str(&format!(
-        "\n{} | {mode} | {:?} {direction} {remote} (ID {})",
-        pair.name, pair.local, pair.remote
+        "\n{} | {mode} | {} {direction} {remote} (ID {})",
+        pair.name,
+        quoted(&pair.local),
+        pair.remote
     ));
     if let Some(kib) = pair.download_limit_kib {
         text.push_str(&format!(" | {kib} KiB/s"));
@@ -49,7 +82,7 @@ fn render_pair(text: &mut String, pair: &Pair) {
         text.push_str(&format!(" | Paused: {reason}"));
     }
     if !pair.exclude.is_empty() {
-        text.push_str(&format!("\n  Exclude: {:?}", pair.exclude));
+        text.push_str(&format!("\n  Exclude: {}", rules(&pair.exclude)));
     }
     if let Some(downloads) = &pair.downloads {
         text.push_str(&format!("\n  {}", progress(downloads)));
@@ -86,14 +119,22 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
 }
 
 fn render(snapshot: Snapshot) -> String {
+    visible(&describe(snapshot))
+}
+
+fn describe(snapshot: Snapshot) -> String {
     let mut text = crate::settings::summary(&snapshot);
     if snapshot.stopped {
         text.push_str("\nSync stopped. Run start to resume.");
     }
     if let Some(op) = snapshot.operation {
         text.push_str(&format!(
-            "\nRequest {} | {:?} | {} | remote {} | {:?}",
-            op.request, op.outcome, op.pair, op.remote, op.local
+            "\nRequest {} | {:?} | {} | remote {} | {}",
+            op.request,
+            op.outcome,
+            op.pair,
+            op.remote,
+            quoted(&op.local)
         ));
         if let Some(retry) = op.retry {
             let wait = retry
@@ -121,8 +162,9 @@ fn render(snapshot: Snapshot) -> String {
         && (!view.pairs.is_empty() || !view.choices.is_empty() || view.preview.is_some())
     {
         text.push_str(&format!(
-            "\nAccount {} | Exclude: {:?}",
-            view.account, view.exclude
+            "\nAccount {} | Exclude: {}",
+            view.account,
+            rules(&view.exclude)
         ));
         for pair in &view.pairs {
             render_pair(&mut text, pair);
@@ -153,7 +195,7 @@ fn render(snapshot: Snapshot) -> String {
                     Action::ReviewMissingLocal => "Review missing local copy",
                     Action::ReviewMissingRemote => "Review missing remote copy",
                 };
-                text.push_str(&format!("\n{action} | {:?}", item.path));
+                text.push_str(&format!("\n{action} | {}", quoted(&item.path)));
                 if let Some(id) = item.remote {
                     text.push_str(&format!(" | remote {id}"));
                 }
@@ -174,7 +216,7 @@ fn render(snapshot: Snapshot) -> String {
         if !view.choices.is_empty() {
             text.push_str("\nRemote folders:");
             for (id, path) in view.choices {
-                text.push_str(&format!("\n  {id}  {path:?}"));
+                text.push_str(&format!("\n  {id}  {}", quoted(path)));
             }
             text.push_str(&format!(
                 "\nOpen a folder: folders list {} ID",
@@ -193,8 +235,8 @@ fn render(snapshot: Snapshot) -> String {
         }
         if let Some(preview) = view.preview {
             text.push_str(&format!(
-                "\nProposed folders | Exclude: {:?}",
-                preview.exclude
+                "\nProposed folders | Exclude: {}",
+                rules(&preview.exclude)
             ));
             for name in preview.removed {
                 text.push_str(&format!("\nRemove pair {name} and keep both copies."));
@@ -214,8 +256,9 @@ fn render(snapshot: Snapshot) -> String {
                 };
                 let kind = if item.directory { "folder" } else { "file" };
                 text.push_str(&format!(
-                    "\n{} | {source} {kind} | {action} | {:?}",
-                    item.pair, item.path
+                    "\n{} | {source} {kind} | {action} | {}",
+                    item.pair,
+                    quoted(&item.path)
                 ));
             }
             if let Some(after) = preview.next {
@@ -276,7 +319,7 @@ fn watch(profile: &Path) -> io::Result<()> {
                         Ok(snapshot) => {
                             proposal = snapshot.folders.is_some().then_some(snapshot);
                         }
-                        Err(err) => message = format!("\n{err}"),
+                        Err(err) => message = visible(&format!("\n{err}")),
                     }
                 }
                 previous.clear();
@@ -355,7 +398,7 @@ fn login(profile: &Path) -> io::Result<()> {
     let link = call(profile, Command::Login)?
         .link
         .ok_or_else(|| io::Error::other("Missing link code."))?;
-    println!("Enter {} at https://app.put.io/link", link.code);
+    println!("Enter {} at https://app.put.io/link", visible(&link.code));
     io::stdout().flush()?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(2));
@@ -627,4 +670,86 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
         folder_command(&args),
         Ok(Command::RestoreDeleted { account: 7, name, remote: 42 }) if name == "films"
     ));
+}
+
+#[test]
+fn names_cannot_change_the_terminal_and_stay_readable() {
+    let evil = "a\u{1b}[2J\r\u{7}\u{7f}\u{9b}\u{61c}\u{200e}\u{202e}\u{2066}\u{2029}b";
+    let shown = r"a\u{1b}[2J\r\u{7}\u{7f}\u{9b}\u{61c}\u{200e}\u{202e}\u{2066}\u{2029}b";
+    let names = "Şarkı I\u{307}s\u{327} 日本語 か\u{3099} ❤\u{fe0f} 👨\u{200d}👩\u{200d}👧 עברית";
+    let name = format!("{evil} {names}");
+    let pair = || Pair {
+        name: name.clone(),
+        local: name.clone().into(),
+        remote: 1,
+        remote_path: Some(name.clone().into()),
+        mode: Mode::Download,
+        download_limit_kib: None,
+        exclude: vec![name.clone()],
+        paused: false,
+        unavailable: Some(name.clone()),
+        downloads: None,
+    };
+    let text = render(Snapshot {
+        cursor: 1,
+        stopped: false,
+        operation: Some(sync_client::Operation {
+            request: name.clone(),
+            pair: name.clone(),
+            remote: 1,
+            local: name.clone(),
+            outcome: sync_client::Outcome::Staged,
+            retry: Some(sync_client::Retry {
+                attempts: 1,
+                after: std::time::SystemTime::UNIX_EPOCH,
+                message: name.clone(),
+            }),
+        }),
+        account: Some(7),
+        link: None,
+        revision: 1,
+        download_limit_kib: 100,
+        warning: Some(format!("First {name}\nSecond {name}")),
+        folders: Some(sync_client::Folders {
+            account: 7,
+            choices: vec![(5, name.clone().into())],
+            next: None,
+            exclude: vec![name.clone()],
+            pairs: vec![pair()],
+            preview: Some(sync_client::Preview {
+                token: name.clone(),
+                exclude: vec![name.clone()],
+                pairs: vec![pair()],
+                removed: vec![name.clone()],
+                total: 1,
+                observations: vec![sync_client::Observation {
+                    pair: name.clone(),
+                    remote_id: None,
+                    path: name.clone().into(),
+                    directory: false,
+                    excluded: false,
+                }],
+                next: Some(1),
+            }),
+            plan: Some(sync_client::Plan {
+                name: name.clone(),
+                token: name.clone(),
+                total: 1,
+                items: vec![sync_client::PlanItem {
+                    path: name.clone().into(),
+                    remote: None,
+                    action: Action::Deleted,
+                }],
+                next: Some(1),
+            }),
+        }),
+    });
+    assert_eq!(text.chars().find(|c| hidden(*c) && *c != '\n'), None);
+    let escaped = text.matches(shown).count();
+    assert_eq!(text.matches(&format!("{shown} {names}")).count(), escaped);
+    assert_eq!(escaped, text.matches(names).count());
+    assert!(escaped > 20, "{escaped}: {text}");
+    let warning = format!("\nFirst {shown} {names}\nSecond {shown} {names}\n");
+    assert!(text.contains(&warning), "{text}");
+    assert_eq!(quoted("a\n\"b\"\\c"), r#""a\n\"b\"\\c""#);
 }

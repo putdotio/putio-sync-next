@@ -262,12 +262,16 @@ impl Library {
         Ok(())
     }
 
+    /// Move one item. Both folders get a new time, and the item keeps its own.
     pub fn move_to(&mut self, id: u64, parent: u64) -> io::Result<()> {
         self.clock += 1;
-        let clock = self.clock;
         let node = self.nodes.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
-        node.parent = parent;
-        node.updated = clock;
+        let old = std::mem::replace(&mut node.parent, parent);
+        for folder in [old, parent] {
+            if let Some(node) = self.nodes.get_mut(&folder) {
+                node.updated = self.clock;
+            }
+        }
         Ok(())
     }
 

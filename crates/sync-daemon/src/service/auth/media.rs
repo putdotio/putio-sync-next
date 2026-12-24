@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use sync_core::profile::{Deadlines, Refusal};
+use sync_core::profile::{Deadlines, Refusal, limit_wait};
 use tokio::sync::watch;
 
 pub(super) const ORIGIN: &str = "api.put.io";
@@ -277,11 +277,12 @@ impl<C: Fn() -> SystemTime> Media<C> {
 
     fn metadata_ready(&self) -> io::Result<()> {
         self.deadlines.require_running()?;
+        let now = (self.clock)();
         if self
             .deadlines
-            .api()?
+            .api(now)?
             .max(self.origin_limit)
-            .is_some_and(|after| after > (self.clock)())
+            .is_some_and(|after| after > now)
         {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -292,7 +293,7 @@ impl<C: Fn() -> SystemTime> Media<C> {
         self.metadata_ready()?;
         let after = self
             .deadlines
-            .media()?
+            .media((self.clock)())?
             .max(self.limit.map(|limit| limit.retry_at));
         if after.is_some_and(|deadline| deadline > (self.clock)()) {
             return Err(ErrorKind::WouldBlock.into());
@@ -354,13 +355,15 @@ impl<C: Fn() -> SystemTime> Media<C> {
         self.limit = head.rate_limit(now);
         let refused = head.status == 429;
         if let Some(limit) = &mut self.limit {
-            if refused && limit.unspecified(now) {
+            let unspecified = limit.unspecified(now);
+            limit.retry_at = limit_wait(limit.retry_at, now);
+            if refused && unspecified {
                 limit.retry_at = self.deadlines.refuse_media(ticket, now)?;
             } else if authorization.is_some() {
                 self.origin_limit = Some(limit.retry_at);
-                self.deadlines.record_api(limit.retry_at)?;
+                self.deadlines.record_api(limit.retry_at, now)?;
             } else {
-                self.deadlines.record_media(limit.retry_at)?;
+                self.deadlines.record_media(limit.retry_at, now)?;
             }
         }
         if invalid_header {

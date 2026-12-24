@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FIRST: &str = "0123456789abcdef0123456789abcdef";
 const SECOND: &str = "123456789abcdef0123456789abcdef0";
@@ -136,13 +136,13 @@ fn records_from_earlier_test_builds_are_refused_and_kept() -> io::Result<()> {
 
 #[test]
 fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
-    for earlier in [1, 2, 3, 4, 5, 6] {
+    for earlier in [1, 2, 3, 4, 5, 6, 7] {
         let dir = profile()?;
         let db = database(dir.path());
         downgrade(&db, earlier);
         drop(db);
         drop(Profile::open(dir.path())?);
-        assert_eq!(version(dir.path()), 7);
+        assert_eq!(version(dir.path()), 8);
         let count =
             database(dir.path()).query_row("SELECT COUNT(*) FROM restores", [], |row| row.get(0));
         assert_eq!(count, Ok(0), "{earlier}");
@@ -186,7 +186,7 @@ fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<
     assert_eq!(open.operation(7, FIRST)?.id, FIRST);
     drop(open);
     let (version, _, record) = saved();
-    assert_eq!((version, record), (7, data));
+    assert_eq!((version, record), (8, data));
     let again = Profile::open_with(dir.path(), |step| {
         assert_ne!(step, Boundary::Migrating);
         Ok(())
@@ -247,7 +247,7 @@ fn a_damaged_database_is_not_called_an_earlier_one() -> io::Result<()> {
 
 #[test]
 fn a_profile_from_a_newer_build_asks_for_an_update() -> io::Result<()> {
-    for version in [8, 99] {
+    for version in [9, 99] {
         let dir = profile()?;
         let db = database(dir.path());
         db.execute_batch(&format!("PRAGMA user_version={version}"))
@@ -349,4 +349,74 @@ pub(in crate::profile) mod directory_sync {
         matches!(error, Some(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == ffi::SQLITE_IOERR_DIR_FSYNC)
     }
+}
+
+#[test]
+fn a_saved_wait_ends_within_one_hour_also_after_a_clock_change() -> io::Result<()> {
+    let hour = Duration::from_secs(3600);
+    let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for far in [1_700_003_601, 1_700_000_600_000, i64::MAX] {
+        let dir = profile()?;
+        for scope in ["api", "media"] {
+            database(dir.path())
+                .execute(
+                    "INSERT INTO deadlines VALUES (?1,?2,999999999)",
+                    params![scope, far],
+                )
+                .unwrap();
+        }
+        let expect = |now, until| -> io::Result<()> {
+            let limits = Profile::open(dir.path())?.deadlines();
+            assert_eq!(limits.api(now)?, Some(until));
+            assert_eq!(limits.media(now)?, Some(until));
+            Ok(())
+        };
+        expect(start, start + hour)?;
+        expect(start + hour / 2, start + hour)?;
+        expect(start + hour, start + hour)?;
+
+        let back = start - 9_000 * hour;
+        expect(back, back + hour)?;
+        expect(back + hour / 2, back + hour)?;
+
+        let limits = Profile::open(dir.path())?.deadlines();
+        let again = back + hour;
+        let far = UNIX_EPOCH + Duration::from_secs(u64::try_from(far).unwrap());
+        limits.record_api(far, again)?;
+        limits.record_media(far, again)?;
+        drop(limits);
+        expect(again, again + hour)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_a_profile_starts_the_last_hour_of_both_saved_waits() -> io::Result<()> {
+    let dir = profile()?;
+    let seconds = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        i64::try_from(now.as_secs()).unwrap()
+    };
+    for scope in ["api", "media"] {
+        database(dir.path())
+            .execute(
+                "INSERT INTO deadlines VALUES (?1,?2,0)",
+                params![scope, seconds() + 365 * 24 * 3600],
+            )
+            .unwrap();
+    }
+    let before = seconds();
+    drop(Profile::open(dir.path())?);
+    let hour = before + 3600..=seconds() + 3600;
+    for scope in ["api", "media"] {
+        let until: i64 = database(dir.path())
+            .query_row(
+                "SELECT seconds FROM deadlines WHERE scope=?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(hour.contains(&until), "{scope}: {until} not in {hour:?}");
+    }
+    Ok(())
 }

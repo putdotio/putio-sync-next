@@ -9,6 +9,8 @@ use std::time::Instant;
 
 const OLD: &[u8] = b"old";
 const SECOND: Duration = Duration::from_secs(1);
+/// Only a hang takes this long, also on a slow machine.
+const HANG: Duration = Duration::from_secs(60);
 const DAYS_30: Duration = Duration::from_secs(2_592_000);
 
 /// An automatic update that finished, its request, the version that it replaced and when the
@@ -47,7 +49,7 @@ fn edited(profile: &Profile) -> Vec<EditedVersion> {
 
 /// Work like the daemon until the pass ends.
 fn pass(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     while profile.clean_previous(now)? {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
@@ -58,7 +60,7 @@ fn pass(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 /// Start a pass and wait until its worker has read the file.
 fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
     assert!(profile.clean_previous(now)?);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     let worker = profile.cleaning.worker.as_ref().expect("a worker");
     while !worker.thread.is_finished() {
         assert!(Instant::now() < deadline);
@@ -90,6 +92,32 @@ fn a_replaced_version_is_deleted_after_30_days() -> io::Result<()> {
         pass(&mut pair.profile, at + DAYS_30)?;
         assert_eq!(pair.survey()?, []);
         assert_eq!(edited(&pair.profile), []);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replaced_version_is_deleted_on_time_after_the_file_got_a_new_place() -> io::Result<()> {
+    for apart in [false, true] {
+        let (mut pair, request, copy, at) = updated(apart)?;
+        fs::rename(pair.local.join("a"), pair.local.join("z"))?;
+        pair.catalog = listing(&[(2, "z", b"new")])?;
+        for _ in 0..2 {
+            assert_eq!(pair.survey()?, []);
+            pair.profile.reads.wait_idle();
+        }
+        let moved = pair.profile.latest(7)?.expect("a new place");
+        assert_eq!(moved.mapping.local, "z");
+        let mut pair = pair.reopen()?;
+        let old = pair.profile.operation(7, &request)?;
+        assert_eq!(old.replaced_at, Some(at));
+        pass(&mut pair.profile, at + DAYS_30 - SECOND)?;
+        assert_eq!(fs::read(&copy)?, OLD);
+        pair.profile.cleaning.last = None;
+        pass(&mut pair.profile, at + DAYS_30)?;
+        assert!(!copy.try_exists()?);
+        assert_eq!(fs::read(pair.local.join("z"))?, b"new");
+        assert_eq!(pair.survey()?, []);
     }
     Ok(())
 }

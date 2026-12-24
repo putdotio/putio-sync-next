@@ -34,7 +34,7 @@ Last green run, 23 December 2026, 85 seconds:
 - Run one check at a time.
 - The run changes only the folder that it created. Never widen that.
 - Never empty the Trash, change account settings or delete by name.
-- Never send a create, upload, overwrite or delete again after an unclear answer. Look for the unique name.
+- Never send a create, upload, overwrite, rename, move or delete again after an unclear answer. Look for the unique name.
 
 ## Proves
 
@@ -42,6 +42,7 @@ Last green run, 23 December 2026, 85 seconds:
 - A killed daemon and a stopped one continue from the saved bytes.
 - A new version of a synced file replaces the local one, without a second copy or a new download of the other files.
 - Every SHA-256 matches, and the put.io folder is unchanged after each download.
+- A file that is renamed or moved on put.io keeps its ID, and Sync moves the same local file without a download.
 
 ## Does not prove
 

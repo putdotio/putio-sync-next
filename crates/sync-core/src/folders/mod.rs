@@ -1,20 +1,23 @@
 mod catalog;
 mod config;
 mod local;
+mod moves;
 mod plan;
 mod seen;
 
 pub(crate) use catalog::Age;
-pub use catalog::{Catalog, Entry, FileId};
+pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 pub(crate) use local::{
-    Outcome, Root, Staging, Stamp, Volume, capture, create_folders, destination_parent,
+    Outcome, Root, Staging, Stamp, Volume, capture, create_folders, descendant, destination_parent,
     directory_key, first_missing, read_existing, receipt, volume,
 };
 #[cfg(test)]
 pub(crate) use local::{READS, REUSED};
 pub use local::{destination_was_missing, root_was_missing};
+pub(crate) use moves::{Installed, Move};
+pub use moves::{Kept, Reason};
 pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
@@ -475,17 +478,13 @@ impl Preview {
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
-            let mut observe = |path: &Path, directory, remote_id| {
+            let mut observe = |path: &Path, directory, remote_id, excluded| {
                 observations.push(Observation {
                     pair: name.clone(),
                     remote_id,
                     path: path.to_owned(),
                     directory,
-                    excluded: if directory {
-                        filters.excluded_directory(path)
-                    } else {
-                        filters.excluded(path)
-                    },
+                    excluded,
                 });
             };
             local::walk(
@@ -504,23 +503,20 @@ impl Preview {
                         )));
                     }
                     budget.charge(path)?;
-                    observe(path, kind == FileType::Directory, None);
+                    let directory = kind == FileType::Directory;
+                    let excluded = if directory {
+                        filters.excluded_directory(path)
+                    } else {
+                        filters.excluded(path)
+                    };
+                    observe(path, directory, None, excluded);
                     Ok(())
                 },
             )
             .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
-            let base = &catalog.directory(pair.remote)?.path;
-            for (&id, entry) in &catalog.entries {
-                if entry.ancestors.contains(&pair.remote) {
-                    let path = entry.path.strip_prefix(base).map_err(io::Error::other)?;
-                    if !path
-                        .ancestors()
-                        .skip(1)
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .any(|parent| filters.excluded_directory(parent))
-                    {
-                        observe(path, entry.directory, Some(id));
-                    }
+            for item in catalog.below(pair.remote, pair.remote, true, &filters)? {
+                if !item.hidden {
+                    observe(item.path, item.node.directory, Some(item.id), item.excluded);
                 }
             }
         }

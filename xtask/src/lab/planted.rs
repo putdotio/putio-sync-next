@@ -1,6 +1,6 @@
 //! Known bugs that the lab must catch. Each one changes a scratch copy of the sources.
 
-use super::{HUNT_SEED, part, target, tear};
+use super::{HUNT_SEED, STEP, part, target, tear};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -16,6 +16,8 @@ const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
 const PAGES: &str = "crates/sync-daemon/src/service/folders.rs";
 const FOLDERS: &str = "crates/sync-core/src/folders/mod.rs";
 const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
+const FILENAMES: &str = "crates/sync-core/src/filenames.rs";
+const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
@@ -25,6 +27,7 @@ const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
+const MOVES: &str = "crates/sync-core/src/profile/operation/moves.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
@@ -36,6 +39,8 @@ enum Catch {
     Core(&'static str),
     /// The hunt, by any of these checks.
     Hunt(&'static [&'static str]),
+    /// The same for the hunt while the daemon downloads.
+    Downloads(&'static [&'static str]),
 }
 
 struct Bug {
@@ -63,9 +68,58 @@ const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
+const ALONE: &str = "an unusable item holds back only itself";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 43] = [
+const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ALONE,
+        name: "an odd folder takes the name of a normal folder",
+        file: NAMES,
+        from: "if !directory || safe == name {",
+        to: "if !directory || !safe.is_empty() {",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a file takes the name of a folder",
+        file: FILENAMES,
+        from: "names.sort_by_key(|(id, _)| !first(*id));",
+        to: "let _ = first;",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a file stops the folder with the same name",
+        file: PLANNER,
+        from: "|| !folders.contains_key(item.name.as_str()))",
+        to: "|| !item.name.is_empty())",
+        catch: Catch::Test("downloads", "an_odd_name_never_stops_the_item_that_has_the_name"),
+    },
+    Bug {
+        breaks: PLACE,
+        name: "a name on put.io can hold a path",
+        file: NAMES,
+        from: "c == '/' || c.is_control()",
+        to: "c.is_control()",
+        catch: Catch::Test("downloads", "odd_names_download_and_unusable_places_hold_back_only_themselves"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a very deep folder stops its folder pair",
+        file: PLAN,
+        from: "local::LEVELS.. => 0,",
+        to: "local::LEVELS.. => 1024,",
+        catch: Catch::Test("downloads", "odd_names_download_and_unusable_places_hold_back_only_themselves"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a file that moved to an unusable place counts as deleted",
+        file: NAMES,
+        from: "let node = catalog.directory(parent)?;",
+        to: "let Some(node) = catalog.directory(parent).ok().filter(|node| node.depth < 64) else { continue };",
+        catch: Catch::Test("downloads", "a_synced_file_follows_odd_names_and_stays_without_a_usable_place"),
+    },
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -112,7 +166,7 @@ const BUGS: [Bug; 43] = [
         file: LOCAL,
         from: "self.marker.is_none() || self.marker != current.marker",
         to: "current.marker.is_some() && self.marker != current.marker",
-        catch: Catch::Hunt(&["problem-is-refused"]),
+        catch: Catch::Hunt(&["problem-is-refused", "refusal-has-a-reason"]),
     },
     Bug {
         breaks: PLACE,
@@ -182,8 +236,8 @@ const BUGS: [Bug; 43] = [
         breaks: REVIEW,
         name: "a preview hides put.io files",
         file: FOLDERS,
-        from: "observe(path, entry.directory, Some(id));",
-        to: "if entry.directory { observe(path, true, Some(id)); }",
+        from: "                if !item.hidden {",
+        to: "                if !item.hidden && item.node.directory {",
         catch: Catch::Hunt(&["preview-shows-both-folders"]),
     },
     Bug {
@@ -243,12 +297,36 @@ const BUGS: [Bug; 43] = [
         catch: Catch::Test("downloads", "a_lost_network_uses_no_attempts"),
     },
     Bug {
+        breaks: WAIT,
+        name: "a wait from put.io has no upper bound",
+        file: JOURNAL,
+        from: "|latest| until.min(latest)",
+        to: "|_| until",
+        catch: Catch::Test("downloads", "a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a wait that is too long stays saved when the profile opens",
+        file: JOURNAL,
+        from: "Deadlines::read(&tx, scope, SystemTime::now())?;",
+        to: "let _ = scope;",
+        catch: Catch::Core("profile::journal::tests::opening_a_profile_starts_the_last_hour_of_both_saved_waits"),
+    },
+    Bug {
         breaks: STOPS,
         name: "Stop leaves a download running",
         file: DOWNLOADS,
         from: "self.cancel(|_| true);",
         to: "",
         catch: Catch::Test("downloads", "stop_ends_the_running_download_and_start_resumes_it"),
+    },
+    Bug {
+        breaks: "no file arrives after a sign-out",
+        name: "a download that ended around a sign-out is still published",
+        file: DOWNLOADS,
+        from: "if self.current.map(|(current, _)| current) != account {",
+        to: "if self.ended.is_empty() && self.workers.is_empty() && self.current.map(|(current, _)| current) != account {",
+        catch: Catch::Test("downloads", "a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in"),
     },
     Bug {
         breaks: WAIT,
@@ -289,6 +367,22 @@ const BUGS: [Bug; 43] = [
         from: "if reading.receipt() != old {",
         to: "if false {",
         catch: Catch::Core("profile::operation::previous::tests::an_edited_copy_is_kept_and_named"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "another file with the same inode counts as the moved file",
+        file: PLAN,
+        from: "self.content(file) == Some(Some(file.content))",
+        to: "self.content(file).is_some()",
+        catch: Catch::Core("profile::operation::removals::tests::moved::only_the_saved_bytes_at_the_listed_place_move_a_record"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a move replaces a file that just got the new name",
+        file: MOVES,
+        from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",
+        to: "renameat_with(from, name, to, target, RenameFlags::empty())",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_change_just_before_the_move_wins"),
     },
     Bug {
         breaks: "a new version replaces the old file",
@@ -410,6 +504,54 @@ const BUGS: [Bug; 43] = [
         to: "",
         catch: Catch::Test("downloads", "a_refused_file_waits_after_three_attempts_across_checks_and_restarts"),
     },
+    Bug {
+        breaks: FILES,
+        name: "a look at put.io deletes the local file of a conflict",
+        file: REMOVALS,
+        from: "            if waiting.contains(&id)\n",
+        to: "            if item.action == Action::Conflict { let _ = rustix::fs::unlinkat(&scan.dir, &item.path, AtFlags::empty()); }\n            if waiting.contains(&id)\n",
+        catch: Catch::Downloads(&["user-bytes-are-kept"]),
+    },
+    Bug {
+        breaks: "a deleted file stays deleted",
+        name: "a deleted version downloads again",
+        file: REMOVALS,
+        from: "previous if item.action == Action::Download && !deleted.contains(&id) => {",
+        to: "_ if item.action == Action::Download && self.journal.download(&key, id)?.is_some() => survey.next.push_back(Next::Download(id)),\n                previous if item.action == Action::Download && !deleted.contains(&id) => {",
+        catch: Catch::Downloads(&["only-new-files-transfer", "deleted-files-stay-deleted"]),
+    },
+    Bug {
+        breaks: STOP,
+        name: "downloads continue after Stop and a restart",
+        file: SERVICE,
+        from: "    let mut wakeups = auth::Wakeups::new(&inbox);\n",
+        to: "    let mut wakeups = auth::Wakeups::new(&inbox);\n    profile.stop(false)?;\n",
+        catch: Catch::Downloads(&["stop-holds"]),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a file that failed is never tried again",
+        file: DOWNLOADS,
+        from: "        self.survey = self.survey.into_iter().chain(later.until).min();\n",
+        to: "",
+        catch: Catch::Downloads(&["sync-settles"]),
+    },
+    Bug {
+        breaks: STOPS,
+        name: "a download finishes after Stop",
+        file: JOURNAL,
+        from: "    pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {\n",
+        to: "    pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {\n        if stopped { let db = Arc::clone(&self.db); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(50)); let _ = db.lock().map(|db| db.execute(\"UPDATE runtime SET stopped=1,cursor=cursor+1\", [])); }); return Ok(()); }\n",
+        catch: Catch::Downloads(&["stop-holds"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "publishing deletes a file that the user just saved there",
+        file: OPERATION,
+        from: "        let mut replaced = None;\n",
+        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
+        catch: Catch::Downloads(&["user-bytes-are-kept"]),
+    },
 ];
 
 impl Bug {
@@ -494,7 +636,9 @@ impl Copy {
     /// Build only what the check runs.
     fn build(&self, catch: &Catch) -> Result<(), String> {
         let mut command = match catch {
-            Catch::Hunt(_) => self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"]),
+            Catch::Hunt(_) | Catch::Downloads(_) => {
+                self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"])
+            }
             Catch::Test(file, _) => self.cargo(&["test", "--no-run", "--test", file]),
             Catch::Core(_) => self.cargo(&["test", "--no-run", "--lib"]),
         };
@@ -518,12 +662,15 @@ impl Copy {
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--lib"])
                 .args(["--", "--exact", name])
                 .output(),
-            Catch::Hunt(_) => {
+            Catch::Hunt(_) | Catch::Downloads(_) => {
+                let (test, runs) = catch.hunt();
                 let host = self.target.join("debug/lab-host");
                 let host = host.to_str().ok_or("Use a UTF-8 target path.")?;
                 Command::new("tear")
+                    .env(STEP[0], STEP[1])
                     .args(["test", "--host", &format!("'{host}'")])
-                    .args(["--runs", "300", "--seed", HUNT_SEED])
+                    .args(["--test", test, "--runs", runs, "--seed", HUNT_SEED])
+                    .arg("--no-shrink")
                     .output()
             }
         };
@@ -537,7 +684,7 @@ impl Catch {
     fn package(&self) -> &'static str {
         match self {
             Self::Core(_) => "sync-core",
-            Self::Test(..) | Self::Hunt(_) => "sync-lab",
+            Self::Test(..) | Self::Hunt(_) | Self::Downloads(_) => "sync-lab",
         }
     }
 
@@ -546,6 +693,15 @@ impl Catch {
         match self {
             Self::Test(_, name) | Self::Core(name) => name,
             Self::Hunt(_) => "hunt",
+            Self::Downloads(_) => "hunt downloads",
+        }
+    }
+
+    /// The generated test, and how often it runs. A run with downloads takes longer.
+    fn hunt(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Downloads(_) => (super::DOWNLOADS, "60"),
+            _ => (super::PLANS, "300"),
         }
     }
 
@@ -555,7 +711,7 @@ impl Catch {
             Self::Test(_, name) | Self::Core(name) => {
                 text.contains(&format!("test {name} ... FAILED"))
             }
-            Self::Hunt(checks) => text.lines().any(|line| {
+            Self::Hunt(checks) | Self::Downloads(checks) => text.lines().any(|line| {
                 let failure = line.trim().strip_prefix("failed: assert:");
                 let end = |c: char| c == '@' || c == ' ';
                 let check = failure.and_then(|failure| failure.split(end).next());
@@ -567,14 +723,17 @@ impl Catch {
     fn passed_in(&self, text: &str) -> bool {
         match self {
             Self::Test(_, name) | Self::Core(name) => text.contains(&format!("test {name} ... ok")),
-            Self::Hunt(_) => text.contains("300/300 passed"),
+            Self::Hunt(_) | Self::Downloads(_) => {
+                let (_, runs) = self.hunt();
+                text.contains(&format!("{runs}/{runs} passed"))
+            }
         }
     }
 
     fn name(&self) -> String {
         match self {
             Self::Test(_, name) | Self::Core(name) => (*name).into(),
-            Self::Hunt(checks) => checks.join(" or "),
+            Self::Hunt(checks) | Self::Downloads(checks) => checks.join(" or "),
         }
     }
 }
@@ -583,7 +742,11 @@ impl Catch {
 /// checks without a bug, and a clean hunt is slow.
 fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
     let (index, count) = part(shard)?;
-    bugs.sort_by_key(|bug| !matches!(bug.catch, Catch::Hunt(_)));
+    bugs.sort_by_key(|bug| match bug.catch {
+        Catch::Hunt(_) => 0,
+        Catch::Downloads(_) => 1,
+        _ => 2,
+    });
     let edge = |index: usize| index * bugs.len() / count;
     let bugs = bugs[edge(index)..edge(index + 1)].to_vec();
     (!bugs.is_empty()).then_some(bugs)
@@ -663,7 +826,7 @@ mod tests {
     #[test]
     fn every_planted_bug_still_fits_the_sources() {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for bug in &BUGS {
+        for bug in BUGS {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
         }

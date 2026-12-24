@@ -1,7 +1,7 @@
 use super::operation::{Operation, Outcome};
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::folders::{Age, Stamp};
+use crate::folders::{Age, Installed, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -41,6 +41,10 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    /// Before a file moves to its place on put.io.
+    Moving,
+    /// Before a new place is recorded.
+    Moved,
     ConfirmingRemoval,
     Removed,
     RollingBack,
@@ -185,6 +189,15 @@ enum Mutation<'a> {
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
+}
+
+/// How long Sync honours one wait from put.io before it asks again.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
+/// End a wait that put.io asked for after at most one hour.
+pub fn limit_wait(until: SystemTime, now: SystemTime) -> SystemTime {
+    now.checked_add(LONGEST_WAIT)
+        .map_or(until, |latest| until.min(latest))
 }
 
 #[derive(Clone)]
@@ -346,16 +359,15 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
             if op.follows().is_some() {
                 let left = pair.check_successor(&op, &key)?;
                 if !matches!(op.outcome, Outcome::Removed(_)) {
-                    files.insert(op.mapping.id, file);
-                    names.insert(op.mapping.id, op.mapping.clone());
-                    let (revision, _, names, files) = match &left.moved {
-                        Some(old) => expected.get_mut(old).ok_or_else(invalid)?,
-                        None => expected.get_mut(&key).ok_or_else(invalid)?,
-                    };
+                    let old = left.moved.as_ref().unwrap_or(&key);
+                    let (revision, _, names, files) = expected.get_mut(old).ok_or_else(invalid)?;
                     *revision += u64::from(left.moved.is_some());
                     if files.remove(&left.id) != Some(file) || names.remove(&left.id).is_none() {
                         return Err(invalid());
                     }
+                    let (_, _, names, files) = expected.get_mut(&key).ok_or_else(invalid)?;
+                    files.insert(op.mapping.id, file);
+                    names.insert(op.mapping.id, op.mapping.clone());
                 }
             } else if matches!(op.outcome, Outcome::Removed(_)) {
                 if !pair.files.contains_key(&op.mapping.id)
@@ -481,8 +493,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=7 => (),
-            8.. => return Err(io::Error::other(NEWER)),
+            1..=8 => (),
+            9.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -516,16 +528,18 @@ impl Journal {
         if version < 6 {
             tx.execute_batch(
                 "CREATE TABLE restores (scope BLOB NOT NULL, id INTEGER NOT NULL,
-                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=6;",
+                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;",
             )
             .map_err(sql)?;
         }
-        if version < 7 {
-            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
+        if version < 8 {
+            tx.execute_batch("PRAGMA user_version=8;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;
+        for scope in ["api", "media"] {
+            Deadlines::read(&tx, scope, SystemTime::now())?;
+        }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
@@ -616,13 +630,19 @@ impl Journal {
     }
 
     /// Files whose last download is still recorded as present, and where it went.
-    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, (Receipt, PathBuf)> {
+    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, Installed<'_>> {
         let files = self.downloads.get(key).into_iter();
         let files = files.flat_map(|pair| &pair.files);
         files
             .filter_map(|(&id, op)| match op.outcome {
                 Outcome::Committed(file) | Outcome::Recovered(file) => {
-                    Some((id, (file, op.local_path())))
+                    let installed = Installed {
+                        file,
+                        parent: op.directory.parent,
+                        folder: op.place().map_or(Path::new(""), |(_, path)| path),
+                        name: &op.mapping,
+                    };
+                    Some((id, installed))
                 }
                 _ => None,
             })
@@ -1298,7 +1318,8 @@ impl Deadlines {
     }
 
     fn check_api(db: &Connection) -> io::Result<()> {
-        if Self::read(db, "api")?.is_some_and(|at| at > SystemTime::now()) {
+        let now = SystemTime::now();
+        if Self::read(db, "api", now)?.is_some_and(|at| at > now) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Rate limited. Wait before trying again.",
@@ -1307,12 +1328,12 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "api", deadline)
+    pub fn record_api(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "api", limit_wait(deadline, now))
     }
 
-    pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "media", deadline)
+    pub fn record_media(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "media", limit_wait(deadline, now))
     }
 
     /// Take this before checking whether a download request may be sent.
@@ -1327,7 +1348,7 @@ impl Deadlines {
         let db = self.0.lock()?;
         let mut refusals = self.refusals();
         let late = ticket.0 != refusals.pauses;
-        if let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
+        if let Some(at) = Self::read(&db, "media", now)?.filter(|at| *at > now) {
             return Ok(at);
         }
         let doubled = if late { 0 } else { refusals.in_a_row.min(6) };
@@ -1367,15 +1388,33 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn api(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "api")
+    pub fn api(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "api", now)
     }
 
-    pub fn media(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "media")
+    pub fn media(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "media", now)
     }
 
-    fn read(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
+    /// A saved deadline can be too far ahead after an update or a clock change. Save the shorter
+    /// one, or it would move with the clock.
+    fn read(db: &Connection, scope: &str, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        let Some(saved) = Self::saved(db, scope)? else {
+            return Ok(None);
+        };
+        let at = limit_wait(saved, now);
+        if at < saved {
+            let delay = at.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+            db.execute(
+                "UPDATE deadlines SET seconds=?1,nanos=?2 WHERE scope=?3",
+                params![delay.as_secs(), delay.subsec_nanos(), scope],
+            )
+            .map_err(sql)?;
+        }
+        Ok(Some(at))
+    }
+
+    fn saved(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
         db.query_row(
             "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
             [scope],

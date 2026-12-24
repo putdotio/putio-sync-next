@@ -33,6 +33,8 @@ const LOG: &str = "daemon.log";
 const SMALL: u64 = 64 * 1024;
 /// The new version of the small file has another size.
 const REPLACED: u64 = 96 * 1024;
+/// How long the daemon must stay quiet after it followed a rename or a move.
+const QUIET: Duration = Duration::from_secs(2);
 const CLEANUP: Duration = Duration::from_secs(300);
 /// How long an interruption can wait for the answer that names the new folder.
 const CREATE: Duration = Duration::from_secs(120);
@@ -63,6 +65,12 @@ pub enum Step {
     Replace,
     /// put.io lists the new version, and the daemon has not looked yet.
     Replaced,
+    Rename,
+    /// put.io lists the new name, and the daemon has not looked yet.
+    Renamed,
+    Move,
+    /// put.io lists the file in its new folder, and the daemon has not looked yet.
+    Moved,
     /// A file is in the folder, and its bytes are not compared yet.
     Arrived,
     Checked,
@@ -90,7 +98,7 @@ pub struct Live {
     pub stopped: u64,
     /// Download speed limit of the daemon.
     pub kib: u32,
-    /// Time for the daemon to download the new version of the small file.
+    /// Time for the daemon to download the new version of the small file, and to follow each other change.
     pub update: Duration,
     /// Time for everything except the cleanup.
     pub limit: Duration,
@@ -147,7 +155,15 @@ impl Record {
     }
 }
 
+/// What the run does to a file that Sync downloaded, as a user does on put.io.
+#[derive(Clone, Copy)]
+enum Change {
+    Rename,
+    Move,
+}
+
 struct Sample {
+    /// Its path in the folder of the run and in the local folder.
     name: String,
     content: Content,
     sha256: [u8; 32],
@@ -308,6 +324,7 @@ impl Live {
             remote: &mut remote,
             record,
             say,
+            inner: None,
             samples: Vec::new(),
             summary: Vec::new(),
         };
@@ -388,6 +405,50 @@ fn remove(home: &Path) -> io::Result<()> {
     fs::remove_dir_all(home).map_err(|error| during("remove the run directory", error))
 }
 
+/// Require that the root folder holds exactly the folder of the run, and that this folder holds
+/// exactly these items under their names.
+fn holds(
+    remote: &mut Remote,
+    unique: &str,
+    folder: FileId,
+    expected: &[(FileId, &str, bool)],
+) -> io::Result<()> {
+    let root = remote.named(FileId::ROOT, unique)?;
+    let ours = |file: &File| file.folder && file.id == folder && file.name == unique;
+    if root.len() != 1 || !root.iter().all(ours) {
+        return Err(fault("The root folder does not hold exactly this folder."));
+    }
+    let listed = remote.list(folder)?;
+    for &(id, name, directory) in expected {
+        let mut inside = listed.iter().filter(|file| file.name.starts_with(name));
+        let same = |file: &File| {
+            file.folder == directory
+                && file.id == id
+                && file.name == name
+                && file.parent == Some(folder)
+        };
+        if !inside.next().is_some_and(same) || inside.next().is_some() {
+            return Err(fault("The folder does not hold exactly this file."));
+        }
+    }
+    Ok(())
+}
+
+/// The items in the folder of the run and in the folder inside it.
+fn tree(remote: &mut Remote, folder: FileId, inner: Option<&File>) -> io::Result<Vec<File>> {
+    let mut files = remote.list(folder)?;
+    if let Some(inner) = inner {
+        files.extend(remote.list(inner.id)?);
+    }
+    Ok(files)
+}
+
+/// Every listed file except the one with this ID.
+fn others(files: &[File], id: FileId) -> BTreeMap<u64, File> {
+    let files = files.iter().filter(|file| !file.folder && file.id != id);
+    files.map(|file| (file.id.get(), file.clone())).collect()
+}
+
 /// Delete exactly the recorded folder, once, and confirm that it is gone. An interruption does
 /// not end this.
 fn clean(remote: &mut Remote, record: &Record, say: &mut Say) -> io::Result<()> {
@@ -454,6 +515,8 @@ struct Run<'a, 'b> {
     remote: &'a mut Remote,
     record: Record,
     say: &'a mut Say<'b>,
+    /// The folder inside the folder of the run.
+    inner: Option<File>,
     samples: Vec<Sample>,
     summary: Vec<String>,
 }
@@ -551,7 +614,56 @@ impl Run<'_, '_> {
         }
         let text = "Only the replaced file was written again. No second copy exists.";
         (self.say)(Step::Checked, text);
-        self.unchanged(folder, &listed)
+        self.unchanged(folder, &listed)?;
+
+        let listed = self.changed(&daemon, folder, Change::Rename, &listed)?;
+        self.create_inner(folder)?;
+        self.changed(&daemon, folder, Change::Move, &listed)?;
+        Ok(())
+    }
+
+    /// Change the place of the first file on put.io, and require that Sync only moves its local
+    /// file. Return the items as put.io lists them then.
+    fn changed(
+        &mut self,
+        daemon: &Daemon,
+        folder: FileId,
+        change: Change,
+        listed: &[File],
+    ) -> io::Result<Vec<File>> {
+        let mut expected = self.identities()?;
+        let old = self.samples[0].name.clone();
+        let saved = self.part()?;
+        let listed = self.relocate(0, change, listed)?;
+        let start = Instant::now();
+        self.call(
+            daemon,
+            Command::Retry {
+                account: self.record.account,
+                name: PAIR.into(),
+            },
+        )?;
+        let (word, done) = match change {
+            Change::Rename => ("rename", "renamed"),
+            Change::Move => ("move", "moved"),
+        };
+        self.followed(daemon, 0, &old, saved, word)?;
+        self.compare(start)?;
+        if let Some(identity) = expected.remove(&old) {
+            expected.insert(self.samples[0].name.clone(), identity);
+        }
+        if self.identities()? != expected {
+            return Err(fault(format!(
+                "The daemon wrote a file again after the {word}."
+            )));
+        }
+        let text = format!(
+            "Sync {done} the same local file, received no bytes for it and wrote no other file."
+        );
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
+        self.unchanged(folder, &listed)?;
+        Ok(listed)
     }
 
     fn start(&self) -> io::Result<Daemon> {
@@ -619,7 +731,7 @@ impl Run<'_, '_> {
         }
         let (stop, until) = (self.remote.stop.take(), self.remote.until);
         self.remote.until = until.min(Instant::now() + CREATE);
-        let created = self.created(&name);
+        let created = self.created(FileId::ROOT, &name);
         (self.remote.stop, self.remote.until) = (stop, until);
         let unclear =
             |why: &str| fault(format!("It is unclear if put.io created the folder. {why}"));
@@ -638,16 +750,33 @@ impl Run<'_, '_> {
         Ok(folder.id)
     }
 
-    /// An interruption waits for the answer, because only the answer names the folder to delete.
-    fn created(&mut self, name: &str) -> Result<Option<File>, Trouble> {
-        match self.remote.create_folder(name) {
+    /// Create one empty folder inside the folder of the run. The cleanup deletes it with that one.
+    fn create_inner(&mut self, folder: FileId) -> io::Result<()> {
+        let name = format!("{}-inner", self.record.name);
+        (self.say)(
+            Step::CreateFolder,
+            &format!("Creating folder {name} in the folder of the run."),
+        );
+        let created = self.created(folder, &name).map_err(|error| match error {
+            Trouble::Refused(why) | Trouble::Unclear(why) => fault(why),
+        })?;
+        let ours = |found: &File| found.folder && found.name == name;
+        self.inner = created.filter(ours);
+        let missing = || fault("It is unclear if put.io created the inner folder.");
+        self.inner.as_ref().map(|_| ()).ok_or_else(missing)
+    }
+
+    /// Create one folder, and look for it after an unclear answer. An interruption of the first
+    /// one waits for the answer, because only the answer names the folder to delete.
+    fn created(&mut self, parent: FileId, name: &str) -> Result<Option<File>, Trouble> {
+        match self.remote.create_folder(parent, name) {
             Ok(folder) => Ok(Some(folder)),
             Err(Trouble::Refused(why)) => Err(Trouble::Refused(why)),
             Err(Trouble::Unclear(why)) => {
                 let text = format!("No clear answer: {why} Looking, without sending it again.");
                 (self.say)(Step::Problem, &text);
                 let found = self.remote.look(LOOKS, |remote| {
-                    let mut found = remote.named(FileId::ROOT, name)?;
+                    let mut found = remote.named(parent, name)?;
                     Ok(found.pop().filter(|_| found.is_empty()))
                 });
                 found.map_err(|error| Trouble::Unclear(error.to_string()))
@@ -718,19 +847,8 @@ impl Run<'_, '_> {
         content.read_at(0, &mut bytes);
         let unique = &self.record.name;
         let sent = self.remote.overwrite(folder, &name, bytes, |remote| {
-            let root = remote.named(FileId::ROOT, unique)?;
-            let ours = |file: &File| file.folder && file.id == folder && file.name == *unique;
-            if root.len() != 1 || !root.iter().all(ours) {
-                return Err(refuse("The root folder does not hold exactly this folder."));
-            }
-            let inside = remote.named(folder, &name)?;
-            let same = |file: &File| {
-                !file.folder && file.id == old && file.name == name && file.parent == Some(folder)
-            };
-            if inside.len() != 1 || !inside.iter().all(same) {
-                return Err(refuse("The folder does not hold exactly this file."));
-            }
-            Ok(())
+            holds(remote, unique, folder, &[(old, &name, false)])
+                .map_err(|error| refuse(&error.to_string()))
         });
         match sent {
             Ok(()) => (),
@@ -758,13 +876,7 @@ impl Run<'_, '_> {
             content,
         };
         let listed = self.listed(folder)?;
-        let others = |files: &[File]| {
-            let files = files.iter().filter(|file| file.name != name);
-            files
-                .map(|file| (file.id.get(), file.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        if others(before) != others(&listed) {
+        if others(before, old) != others(&listed, new.id) {
             return Err(fault("The overwrite changed another file on put.io."));
         }
         let (old, new) = (old.get(), new.id.get());
@@ -780,6 +892,92 @@ impl Run<'_, '_> {
         Ok(listed)
     }
 
+    /// Rename one file of this run on put.io, or move it into the inner folder, as a user does.
+    /// Return the items as put.io lists them then.
+    fn relocate(
+        &mut self,
+        sample: usize,
+        change: Change,
+        before: &[File],
+    ) -> io::Result<Vec<File>> {
+        let name = self.samples[sample].name.clone();
+        let done = match change {
+            Change::Rename => "renamed",
+            Change::Move => "moved",
+        };
+        let refuse = |why: &str| fault(format!("{why} {name} was not {done}."));
+        let new = match change {
+            Change::Rename => format!("{}-renamed.bin", self.record.name),
+            Change::Move => name.clone(),
+        };
+        let folder = self
+            .record
+            .owns(&name)
+            .filter(|_| self.record.owns(&new).is_some());
+        let folder = folder.ok_or_else(|| refuse("The name or the folder is not of this run."))?;
+        let old = before.iter().find(|file| file.name == name);
+        let old = old.ok_or_else(|| refuse("The file is not listed."))?.id;
+        let unique = &self.record.name;
+        let check = |error: io::Error| refuse(&error.to_string());
+        let (sent, target, path, step) = match change {
+            Change::Rename => {
+                (self.say)(Step::Rename, &format!("Renaming {name} to {new}."));
+                let sent = self.remote.rename(old, &new, |remote| {
+                    if !remote.named(folder, &new)?.is_empty() {
+                        return Err(refuse("The new name is taken."));
+                    }
+                    holds(remote, unique, folder, &[(old, &name, false)]).map_err(check)
+                });
+                (sent, folder, new.clone(), Step::Renamed)
+            }
+            Change::Move => {
+                let inner = self.inner.as_ref();
+                let inner = inner.ok_or_else(|| refuse("There is no inner folder."))?;
+                let text = format!("Moving {name} into {}.", inner.name);
+                (self.say)(Step::Move, &text);
+                let sent = self.remote.move_file(old, inner.id, |remote| {
+                    if !remote.list(inner.id)?.is_empty() {
+                        return Err(refuse("The inner folder is not empty."));
+                    }
+                    let expected = [(old, name.as_str(), false), (inner.id, &inner.name, true)];
+                    holds(remote, unique, folder, &expected).map_err(check)
+                });
+                (sent, inner.id, format!("{}/{new}", inner.name), Step::Moved)
+            }
+        };
+        match sent {
+            Ok(()) => (),
+            Err(Trouble::Refused(why)) => return Err(fault(why)),
+            Err(Trouble::Unclear(why)) => {
+                let text = format!("No clear answer: {why} Looking, without sending it again.");
+                (self.say)(Step::Problem, &text);
+            }
+        }
+        let found = self.remote.look(LOOKS, |remote| {
+            let mut found = remote.named(target, &new)?;
+            Ok(found.pop().filter(|_| found.is_empty()))
+        });
+        let found = found
+            .and_then(|found| found.ok_or_else(|| fault("put.io does not list the new place.")))
+            .map_err(|error| fault(format!("{error} It is unclear if put.io {done} {name}.")))?;
+        if found.id != old {
+            return Err(fault(format!(
+                "put.io lists another ID for the {done} file."
+            )));
+        }
+        self.samples[sample].name = path;
+        let listed = self.listed(folder)?;
+        if others(before, old) != others(&listed, old) {
+            return Err(fault(format!(
+                "Another file on put.io changed while {name} was {done}."
+            )));
+        }
+        let text = format!("put.io kept ID {} for the {done} file.", old.get());
+        (self.say)(step, &text);
+        self.summary.push(text);
+        Ok(listed)
+    }
+
     /// The folder once put.io lists every upload with its size and checksum.
     fn listed(&mut self, folder: FileId) -> io::Result<Vec<File>> {
         let expected: BTreeMap<_, _> = self
@@ -787,17 +985,24 @@ impl Run<'_, '_> {
             .iter()
             .map(|sample| (sample.name.clone(), sample.content.version()))
             .collect();
+        let inner = self.inner.as_ref();
+        let ours = |file: &&File| inner.is_none_or(|inner| file.id != inner.id);
         let listed = self.remote.look(LONG_LOOKS, |remote| {
-            let files = remote.list(folder)?;
-            let known = files.iter().all(|file| file.crc32.is_some());
-            Ok((known && files.len() == expected.len()).then_some(files))
+            let files = tree(remote, folder, inner)?;
+            let mut uploads = files.iter().filter(ours);
+            let known = uploads.all(|file| file.crc32.is_some());
+            let count = expected.len() + usize::from(inner.is_some());
+            Ok((known && files.len() == count).then_some(files))
         })?;
         let listed = listed.ok_or_else(|| fault("put.io does not list every upload."))?;
         let found: BTreeMap<_, _> = listed
             .iter()
+            .filter(ours)
             .map(|file| {
+                let inner = inner.filter(|inner| file.parent == Some(inner.id));
+                let name = inner.map(|inner| format!("{}/{}", inner.name, file.name));
                 (
-                    file.name.clone(),
+                    name.unwrap_or_else(|| file.name.clone()),
                     (file.size, file.crc32.unwrap_or_default()),
                 )
             })
@@ -814,9 +1019,15 @@ impl Run<'_, '_> {
     }
 
     fn unchanged(&mut self, folder: FileId, before: &[File]) -> io::Result<()> {
-        let after = self.remote.list(folder)?;
+        let after = tree(self.remote, folder, self.inner.as_ref())?;
+        // put.io may update the size and the time of a folder later.
         let sorted = |files: &[File]| {
-            let files = files.iter().map(|file| (file.id.get(), file.clone()));
+            let files = files.iter().cloned().map(|mut file| {
+                if file.folder {
+                    (file.size, file.updated_at) = (0, None);
+                }
+                (file.id.get(), file)
+            });
             files.collect::<BTreeMap<_, _>>()
         };
         let (before, after) = (sorted(before), sorted(&after));
@@ -937,14 +1148,27 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    /// The files in the local folder, without the private ones of Sync.
+    /// The files in the local folder by their path in it, without the private ones of Sync.
     fn local(&self) -> io::Result<BTreeMap<String, PathBuf>> {
-        let mut found = BTreeMap::new();
-        for entry in fs::read_dir(self.home.join("local"))? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(".putio-sync") {
-                found.insert(name, entry.path());
+        let root = self.home.join("local");
+        let (mut found, mut folders) = (BTreeMap::new(), vec![root.clone()]);
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".putio-sync")
+                {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(&root).map_err(io::Error::other)?;
+                    found.insert(name.to_string_lossy().into_owned(), path);
+                }
             }
         }
         Ok(found)
@@ -992,6 +1216,47 @@ impl Run<'_, '_> {
             if Instant::now() >= end {
                 return Err(fault(format!(
                     "The daemon did not finish the new version within {} s.",
+                    self.live.update.as_secs()
+                )));
+            }
+            self.late()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait until the daemon moved the local file and then has nothing to download for a while.
+    /// The file is large enough that the speed limit keeps a new download of it visible.
+    fn followed(
+        &self,
+        daemon: &Daemon,
+        sample: usize,
+        old: &str,
+        saved: Option<Part>,
+        word: &str,
+    ) -> io::Result<()> {
+        let end = Instant::now() + self.live.update;
+        let new = &self.samples[sample].name;
+        let mut quiet = None;
+        loop {
+            if self
+                .part()?
+                .is_some_and(|part| part.size > 0 && Some(part) != saved)
+            {
+                return Err(fault(format!(
+                    "The daemon downloads bytes after the {word}."
+                )));
+            }
+            let local = self.local()?;
+            if local.contains_key(new) && !local.contains_key(old) && self.idle(daemon)? {
+                if quiet.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+                    return Ok(());
+                }
+            } else {
+                quiet = None;
+            }
+            if Instant::now() >= end {
+                return Err(fault(format!(
+                    "The daemon did not follow the {word} within {} s.",
                     self.live.update.as_secs()
                 )));
             }

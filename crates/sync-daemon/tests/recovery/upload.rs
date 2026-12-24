@@ -198,7 +198,9 @@ fn idle_owner_wakes_after_restart_and_honors_cancellation() -> io::Result<()> {
         case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
         let profile = Profile::open(&case.root)?;
         let deadline = std::time::UNIX_EPOCH + Duration::from_secs(102);
-        profile.deadlines().record_api(deadline)?;
+        profile
+            .deadlines()
+            .record_api(deadline, SystemTime::now())?;
         assert_eq!(profile.upload_wakeups(7)?, [(SECOND.to_owned(), deadline)]);
         assert!(profile.upload_wakeups(8)?.is_empty());
         drop(profile);

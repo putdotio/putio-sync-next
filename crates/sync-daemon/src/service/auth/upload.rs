@@ -24,10 +24,11 @@ impl super::Auth {
         let ready = |auth: &Self| -> io::Result<()> {
             limits.require_running()?;
             auth.ready()?;
+            let now = auth.transport.now();
             if limits
-                .api()?
-                .max(limits.media()?)
-                .is_some_and(|at| at > auth.transport.now())
+                .api(now)?
+                .max(limits.media(now)?)
+                .is_some_and(|at| at > now)
             {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -224,7 +225,7 @@ impl<'a> Wakeups<'a> {
                         catalog,
                         session: Some(&|snapshot| {
                             snapshot.account = Some(account);
-                            super::dispatch::warn_if_limited(snapshot, auth.transport.ready(None));
+                            super::dispatch::warn_if_limited(snapshot, auth.transport.ready());
                         }),
                     },
                     clock,
