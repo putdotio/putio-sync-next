@@ -599,6 +599,7 @@ impl App {
     }
 
     fn launch(&mut self) -> Result<(), Failure> {
+        self.started.clear();
         let daemon = self.lab.signing_in(&self.lab.cloud.token());
         self.daemon = Some(daemon.map_err(broken("daemon-restarts"))?);
         Ok(())
@@ -622,6 +623,7 @@ impl App {
         let before = self.files()?;
         self.hush()?;
         self.requests()?;
+        self.started.clear();
         self.stopped = true;
         self.quiet(&before)
     }
@@ -769,7 +771,8 @@ impl App {
         Ok(())
     }
 
-    fn watch(&mut self, progress: &mut Progress) -> Result<Files, Failure> {
+    /// Check that the new requests ask only for files that arrive.
+    fn check_requests(&mut self, progress: &mut Progress) -> Result<(), Failure> {
         for line in self.requests()? {
             let Some(id) = asked(&line) else { continue };
             self.comes_back(id, progress)?;
@@ -781,6 +784,11 @@ impl App {
                 progress.sent.push(id);
             }
         }
+        Ok(())
+    }
+
+    fn watch(&mut self, progress: &mut Progress) -> Result<Files, Failure> {
+        self.check_requests(progress)?;
         let found = self.files()?;
         let new = self.arriving.iter().filter(|(path, bytes)| {
             found.get(*path) == Some(*bytes) && !self.confirmed.contains(*path)
@@ -867,6 +875,8 @@ impl App {
         let hit = match during {
             During::Kill { delete } => {
                 self.kill()?;
+                // These came before anything that the user does now.
+                self.check_requests(progress)?;
                 split = old.iter().any(|path| !self.local.join(path).exists());
                 self.mark().map_err(broken("remote-edit"))?;
                 self.lab.cloud.take_unused();
