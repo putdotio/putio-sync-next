@@ -640,7 +640,6 @@ impl Journal {
                         file,
                         parent: op.directory.parent,
                         folder: op.place().map_or(Path::new(""), |(_, path)| path),
-                        within: op.place().map(|_| op.identity.as_slice()),
                         name: &op.mapping,
                     };
                     Some((id, installed))

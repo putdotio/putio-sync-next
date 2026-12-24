@@ -1,7 +1,7 @@
 //! Files whose recorded place differs from the place that put.io lists. A record follows a file that
 //! is already there. Sync moves an unchanged file that is still at its old place.
 
-use super::plan::{Observed, Subfolder, room};
+use super::plan::{Observed, room};
 use super::{Catalog, Filters, PlanItem, Stamp};
 use crate::filenames::{Mapping, keeps_name, key, local_name};
 use crate::planner::{Action, Kind, Local, Receipt};
@@ -15,8 +15,6 @@ pub(crate) struct Installed<'a> {
     pub parent: u64,
     /// Below the paired folder.
     pub folder: &'a Path,
-    /// The key of its folder, unless that is the paired folder.
-    pub within: Option<&'a [u8]>,
     pub name: &'a Mapping,
 }
 
@@ -75,6 +73,8 @@ pub enum Reason {
     NameTaken,
     /// Another item has the name of the new folder, or of one above it.
     FolderTaken,
+    /// This is a folder, and put.io has its name with other capitals. Nothing below it is followed.
+    FolderCase,
     /// The file has a second name on this drive.
     Linked,
     /// Somebody moved the file here, and put.io has it at a third place.
@@ -113,7 +113,7 @@ impl Moves {
     }
 
     pub fn keep(&mut self, next: &Move, reason: Reason) {
-        if reason == Reason::FolderRemoved {
+        if matches!(reason, Reason::FolderRemoved | Reason::NameTaken) {
             // It never leaves, so a new file does not wait for its name.
             let name = next.path.file_name().and_then(|name| name.to_str());
             if let Some((folder, name)) = next.path.parent().zip(name) {
@@ -127,6 +127,34 @@ impl Moves {
         };
         self.kept.push(kept);
     }
+}
+
+/// The folders here whose names on put.io have other capitals. `missing` are the folders on put.io
+/// that are not here.
+pub(super) fn other_case(
+    missing: Vec<&Path>,
+    listed: &BTreeSet<&Path>,
+    local: &BTreeMap<PathBuf, Local>,
+) -> Vec<Kept> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let folders = local
+        .iter()
+        .filter(|(_, item)| item.kind == Kind::Directory);
+    let folders = folders.filter(|(path, _)| !listed.contains(path.as_path()));
+    let folders: BTreeMap<_, _> = folders
+        .map(|(path, item)| ((path.parent(), key(&item.name)), path))
+        .collect();
+    let found = missing.into_iter().filter_map(|folder| {
+        let name = folder.file_name()?.to_str()?;
+        Some(Kept {
+            path: (*folders.get(&(folder.parent(), key(name)))?).clone(),
+            listed: folder.to_owned(),
+            reason: Reason::FolderCase,
+        })
+    });
+    found.collect()
 }
 
 enum Name {
@@ -155,7 +183,7 @@ impl<'a> View<'a, '_> {
     /// The files that somebody moved here to the place that put.io lists. Each one comes after the
     /// file whose recorded name it takes. A file that was not read yet waits.
     pub fn arrivals(&self) -> Vec<Arrival<'a>> {
-        let (mut arrived, mut folders) = (BTreeMap::new(), BTreeMap::new());
+        let mut arrived = BTreeMap::new();
         for (&id, known) in self.installed {
             if self.busy.contains(&id) {
                 continue;
@@ -164,10 +192,7 @@ impl<'a> View<'a, '_> {
                 continue;
             };
             let home = self.observed.is_home(id, &known.file);
-            if home
-                && parent == known.parent
-                && !(self.observed.is_known(&known.file) && self.is_remade(known, &mut folders))
-            {
+            if home && parent == known.parent {
                 continue;
             }
             let Some(folder) = self.catalog.folder_of(self.root, id) else {
@@ -201,16 +226,6 @@ impl<'a> View<'a, '_> {
             return Vec::new();
         }
         self.in_order(arrived)
-    }
-
-    /// Whether another folder has the place of the recorded one, as after a copy and a rename.
-    fn is_remade(&self, known: &Installed<'a>, seen: &mut BTreeMap<&'a [u8], bool>) -> bool {
-        known.within.is_some_and(|key| {
-            *seen.entry(key).or_insert_with(|| {
-                let now = self.local.get(known.folder).and_then(|item| item.identity);
-                now.is_some() && now != Subfolder::inode(key)
-            })
-        })
     }
 
     /// The name of this file, if it is in this folder under a name that fits.

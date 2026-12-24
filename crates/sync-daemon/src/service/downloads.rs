@@ -780,6 +780,12 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
         Reason::FolderTaken => format!(
             "{pair}: Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
         ),
+        Reason::FolderCase => {
+            let name = first.listed.file_name().unwrap_or_default().display();
+            format!(
+                "{pair}: The folder {path} has the name {name} on put.io. Rename it here to {name}. Until then, its files get no new versions."
+            )
+        }
         Reason::Linked => format!(
             "{pair}: Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
         ),
@@ -798,10 +804,22 @@ fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
     };
     match kept.len() - 1 {
         0 => (),
-        1 => text.push_str(" One more file stays where it is."),
-        more => text.push_str(&format!(" {more} more files stay where they are.")),
+        1 => text.push_str(" One more item stays where it is."),
+        more => text.push_str(&format!(" {more} more items stay where they are.")),
     }
     Some(text)
+}
+
+#[test]
+fn a_folder_with_other_capitals_says_what_to_do() {
+    let folder = Kept {
+        path: "TV/Show".into(),
+        listed: "TV/SHOW".into(),
+        reason: Reason::FolderCase,
+    };
+    let text = "films: The folder TV/Show has the name SHOW on put.io. Rename it here to SHOW. \
+                Until then, its files get no new versions.";
+    assert_eq!(explain("films", &[folder]).as_deref(), Some(text));
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.

@@ -286,7 +286,7 @@ fn a_change_of_only_the_letter_case_of_a_folder_moves_nothing() -> io::Result<()
         let listed = [(id, 0, "show", None), (2, id, "a", Some(&b"newer"[..]))];
         assert_eq!(pair.sees(&listed)?, [0; 0]);
         assert_eq!(pair.all()?, all(&[("Show/", ""), ("Show/a", "one")]));
-        let stays = [("Show/a".into(), Reason::FolderTaken)];
+        let stays = [("Show".into(), Reason::FolderCase)];
         assert_eq!(kept(&mut pair)?, stays);
         assert_eq!(pair.offered()?, [0; 0]);
         pair.rename("Show", "show")?;
@@ -295,6 +295,41 @@ fn a_change_of_only_the_letter_case_of_a_folder_moves_nothing() -> io::Result<()
         assert_eq!(pair.all()?, all(&[("show/", ""), ("show/a", "newer")]));
         pair.reopen()?;
     }
+    Ok(())
+}
+
+/// The reason does not need a file that Sync could move.
+#[test]
+fn a_folder_with_other_capitals_gives_a_reason_without_any_unchanged_file() -> io::Result<()> {
+    let files = [ONE, (2, 11, "a", Some(&b"one"[..]))];
+    let listed = |show: &'static str, one: &'static str| {
+        [(10, 0, show, None), (11, 10, one, None), files[1]]
+    };
+    for (deleted, new) in [(true, false), (false, false), (true, true)] {
+        let mut pair = Pair::holds(&listed("Show", "S1"))?;
+        let path = pair.local.join("Show/S1/a");
+        match deleted {
+            true => fs::remove_file(path)?,
+            false => fs::write(path, b"my")?,
+        }
+        pair.sees(&listed("Show", "S1"))?;
+        let mut items = listed("Show", "s1").to_vec();
+        if new {
+            items.push((5, 11, "x", Some(b"new")));
+        }
+        assert_eq!(pair.sees(&items)?, [0; 0]);
+        let stays = [("Show/S1".into(), Reason::FolderCase)];
+        assert_eq!(kept(&mut pair)?, stays);
+        pair = pair.reopen()?;
+        pair.sees(&listed("SHOW", "s1"))?;
+        assert_eq!(kept(&mut pair)?, [("Show".into(), Reason::FolderCase)]);
+    }
+    // Both folders are on put.io, so neither one is a new name of the other.
+    let mut pair = Pair::holds(&listed("Show", "S1"))?;
+    let mut items = listed("Show", "S1").to_vec();
+    items.extend([(20, 0, "show", None), (5, 20, "x", Some(&b"new"[..]))]);
+    pair.sees(&items)?;
+    assert_eq!(kept(&mut pair)?, []);
     Ok(())
 }
 
@@ -614,6 +649,35 @@ fn a_file_that_cannot_leave_does_not_reserve_its_name() -> io::Result<()> {
         let files = [("Show/", ""), ("Show/a", "one"), ("Show/a-4", "added")];
         let own = [("own/", ""), ("own/b", "two")];
         assert_eq!(pair.all()?, all(&[&files[..], &own].concat()));
+    }
+    Ok(())
+}
+
+/// The old folder still has a record of a deleted file that arrived in another folder.
+#[test]
+fn a_file_with_the_name_of_an_old_record_gives_a_reason_and_frees_its_name() -> io::Result<()> {
+    let b = (3, 10, "b", Some(&b"two"[..]));
+    for reopen in [false, true] {
+        let mut pair = Pair::holds(&[SHOW, (2, 10, "a", Some(b"one")), b])?;
+        fs::remove_file(pair.local.join("Show/a"))?;
+        let other = [
+            SHOW,
+            (20, 0, "Other", None),
+            (2, 20, "a", Some(&b"newer"[..])),
+        ];
+        let mut items = other.to_vec();
+        items.push(b);
+        assert_eq!(pair.sees(&items)?, [2]);
+        if reopen {
+            pair = pair.reopen()?;
+        }
+        let mut items = other.to_vec();
+        items.extend([(3, 10, "a", b.3), (4, 10, "b", Some(&b"new"[..]))]);
+        assert_eq!(pair.sees(&items)?, [4]);
+        assert_eq!(kept(&mut pair)?, [("Show/b".into(), Reason::NameTaken)]);
+        assert_eq!(pair.all()?["Show/b"], "two");
+        assert_eq!(pair.all()?["Show/b-4"], "new");
+        pair.reopen()?;
     }
     Ok(())
 }

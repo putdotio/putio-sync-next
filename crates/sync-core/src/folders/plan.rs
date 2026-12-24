@@ -5,7 +5,7 @@
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
-use super::moves::{Arrival, Installed, Moves, View};
+use super::moves::{Arrival, Installed, Moves, View, other_case};
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
 use crate::planner::{
@@ -73,12 +73,6 @@ pub(crate) struct Subfolder {
 }
 
 impl Subfolder {
-    /// The inode of the folder with this key.
-    pub(super) fn inode(key: &[u8]) -> Option<u64> {
-        let (_, dir): (Self, Vec<u8>) = serde_json::from_slice(key).ok()?;
-        local::directory_inode(&dir)
-    }
-
     pub(crate) fn key(&self, dir: &File) -> io::Result<Vec<u8>> {
         self.key_of(local::directory_key(dir)?)
     }
@@ -483,10 +477,17 @@ impl Settings {
                 .push(item.clone());
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
+        let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
         let top = if only.is_some() { focus } else { pair.remote };
         for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
             let (path, node) = (item.path, item.node);
             let parent = node.parent.ok_or_else(incomplete)?;
+            if node.directory {
+                listed.insert(path);
+                if !item.excluded && !local.contains_key(path) {
+                    missing.push(path);
+                }
+            }
             let kind = if item.excluded {
                 Kind::Reserved
             } else if node.directory {
@@ -503,6 +504,15 @@ impl Settings {
                     .into(),
                 kind,
             });
+        }
+        if pair.mode == Mode::Download && file.is_none() {
+            let folders = other_case(missing, &listed, &local);
+            moves.kept.retain(|kept| {
+                !folders.iter().any(|folder| {
+                    kept.path.starts_with(&folder.path) && kept.listed.starts_with(&folder.listed)
+                })
+            });
+            moves.kept.splice(0..0, folders);
         }
         let mut items = Vec::new();
         let (mut deleted, mut returned) = (Vec::new(), Vec::new());

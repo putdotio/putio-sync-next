@@ -86,6 +86,7 @@ impl Profile {
         let mut folders = BTreeMap::<PathBuf, (File, Vec<u8>)>::new();
         let (mut moved, mut digests) = (Vec::new(), Vec::new());
         let mut changed = BTreeMap::<u64, File>::new();
+        let mut refused = BTreeSet::new();
         let mut ready = ready.into_iter().peekable();
         // A step creates folders only for its own files.
         while moved.is_empty() && ready.peek().is_some() {
@@ -93,6 +94,10 @@ impl Profile {
             while batch.len() < MOVES
                 && let Some(next) = ready.next()
             {
+                if refused.contains(&next.folder) && !self.journal.is_restoring(key, next.id) {
+                    scan.moves.keep(&next, Reason::FolderRemoved);
+                    continue;
+                }
                 if !folders.contains_key(&next.folder) {
                     let opened =
                         self.open_destination(source, &root.pair, next.id)
@@ -107,6 +112,7 @@ impl Profile {
                         }
                         Ok(None) => {
                             scan.moves.keep(&next, Reason::FolderRemoved);
+                            refused.insert(next.folder);
                             continue;
                         }
                         Err(error) => {
@@ -143,6 +149,10 @@ impl Profile {
                 files.insert(next.id, next);
             }
             self.keep_free_names(key, &mut batch)?;
+            let free: BTreeSet<_> = batch.iter().map(|next| next.from).collect();
+            for (_, next) in files.iter().filter(|(id, _)| !free.contains(id)) {
+                scan.moves.keep(next, Reason::NameTaken);
+            }
             for next in batch {
                 self.running()?;
                 let file = &files[&next.from];
