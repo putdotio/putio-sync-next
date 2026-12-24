@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use sync_core::folders::{self, destination_was_missing};
+use sync_core::folders::{self, Kept, Reason, destination_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -85,6 +85,8 @@ struct Pair {
     full: Option<u64>,
     space: Backoff,
     trouble: Option<String>,
+    /// The first file that does not follow its place on put.io.
+    kept: Option<String>,
 }
 
 impl Pair {
@@ -106,6 +108,7 @@ impl Pair {
             full: None,
             space: Backoff::default(),
             trouble: None,
+            kept: None,
         }
     }
 
@@ -316,7 +319,8 @@ impl Downloads {
             let trouble = pair.trouble.as_ref().or(file)?;
             Some(format!("{name}: {trouble}"))
         });
-        found.next().or_else(|| {
+        let kept = || self.pairs.values().find_map(|pair| pair.kept.clone());
+        found.next().or_else(kept).or_else(|| {
             let (account, _) = self.current?;
             let edited = profile.edited_versions(account).next()?;
             Some(format!(
@@ -758,6 +762,35 @@ fn stopped(profile: &Profile) -> bool {
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
+/// Why the first of these files does not follow its place on put.io.
+fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
+    let first = kept.first()?;
+    let (path, listed) = (first.path.display(), first.listed.display());
+    let mut text = match &first.reason {
+        Reason::Edited => format!(
+            "{pair}: You changed {path}, so Sync leaves it there. On put.io it is now {listed}."
+        ),
+        Reason::NameTaken => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because another item has that name. Rename or move that item."
+        ),
+        Reason::FolderRemoved => format!(
+            "{pair}: {path} is now {listed} on put.io. You removed that folder here, so Sync leaves the file where it is."
+        ),
+        Reason::Unusable => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because this computer cannot use that name. Change the name on put.io."
+        ),
+        Reason::Failed(error) => {
+            format!("{pair}: Sync cannot move {path} to {listed}. {error}")
+        }
+    };
+    match kept.len() - 1 {
+        0 => (),
+        1 => text.push_str(" One more file stays where it is."),
+        more => text.push_str(&format!(" {more} more files stay where they are.")),
+    }
+    Some(text)
+}
+
 fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> Vec<String> {
     pair.survey = None;
     pair.reading = false;
@@ -768,6 +801,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
+            pair.kept = explain(name, &survey.kept);
             pair.reading = survey.checking;
             pair.undoing = survey.undoing;
             let again = survey.again || survey.dropping || survey.removed.is_some();

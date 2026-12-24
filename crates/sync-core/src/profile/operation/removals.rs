@@ -8,8 +8,8 @@ use super::{
 };
 use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder, Successor,
-    create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
+    Successor, create_folders, destination_parent, first_missing, nonce, root_was_missing,
 };
 use crate::planner::{Action, Receipt};
 use rustix::fs::{AtFlags, statat};
@@ -56,8 +56,10 @@ pub struct Survey {
     pub undoing: bool,
     /// Running downloads of versions that put.io no longer has.
     pub outdated: Vec<String>,
-    /// More files have new IDs or new places than one survey records. Survey again.
+    /// Files moved, or more files have new IDs or new places than one survey records. Survey again.
     pub again: bool,
+    /// Files that do not follow their place on put.io.
+    pub kept: Vec<Kept>,
 }
 
 /// The interrupted updates of one folder pair.
@@ -148,6 +150,20 @@ impl Profile {
             batch.push(next);
         }
         self.keep_free_names(key, &mut batch)?;
+        for next in &batch {
+            waiting.remove(&next.mapping.id);
+        }
+        let ops = self.records(key, batch)?;
+        let recorded = !ops.is_empty();
+        if recorded {
+            self.journal.follow(ops, &[], observe)?;
+        }
+        Ok((waiting, again && recorded))
+    }
+
+    /// The new records of these files. A name that a file takes from one that is gone is released
+    /// first.
+    pub(super) fn records(&self, key: &[u8], batch: Vec<Successor>) -> io::Result<Vec<Operation>> {
         let mut ops = Vec::new();
         for over in batch.iter().filter_map(|next| next.over) {
             let mut op = self.journal.last_download(key, over).ok_or_else(stale)?;
@@ -158,7 +174,6 @@ impl Profile {
         }
         for next in batch {
             let mut op = self.journal.download(key, next.from)?.ok_or_else(stale)?;
-            waiting.remove(&next.mapping.id);
             op.directory = next.directory;
             op.identity = next.identity;
             op.subfolder = next.subfolder;
@@ -173,11 +188,7 @@ impl Profile {
             }
             ops.push(self.record_of(op)?);
         }
-        let recorded = !ops.is_empty();
-        if recorded {
-            self.journal.follow(ops, observe)?;
-        }
-        Ok((waiting, again && recorded))
+        Ok(ops)
     }
 
     /// A new record for a finished download, without what belongs to its request.
@@ -194,7 +205,7 @@ impl Profile {
     }
 
     /// Leave out each file whose name another record keeps.
-    fn keep_free_names(&self, key: &[u8], batch: &mut Vec<Successor>) -> io::Result<()> {
+    pub(super) fn keep_free_names(&self, key: &[u8], batch: &mut Vec<Successor>) -> io::Result<()> {
         let mut folders = BTreeMap::new();
         let mut places = Vec::new();
         for next in &*batch {
@@ -466,8 +477,10 @@ impl Profile {
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
+        let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut survey = Survey {
-            again: again || more,
+            again: again || more || !moved.is_empty(),
+            kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.items.iter().any(|i| i.action == Action::Checking),
@@ -484,7 +497,11 @@ impl Profile {
             let Some(id) = item.remote else {
                 continue;
             };
-            if waiting.contains(&id) || ending(item) {
+            if waiting.contains(&id)
+                || moved.contains(&id)
+                || ending(item)
+                || scan.moves.holds_back(item, catalog)
+            {
                 continue;
             }
             match self.journal.download(&key, id)? {
@@ -586,7 +603,12 @@ impl Profile {
 
     /// Create the folder of a new download. A missing folder that held downloads before was removed
     /// by the user and stays removed, unless the user wants this file back.
-    fn open_destination(&self, source: &Source, pair: &str, id: u64) -> io::Result<bool> {
+    pub(super) fn open_destination(
+        &self,
+        source: &Source,
+        pair: &str,
+        id: u64,
+    ) -> io::Result<bool> {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;

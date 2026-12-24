@@ -664,9 +664,9 @@ fn a_wrong_record_of_a_new_id_is_refused() -> io::Result<()> {
     for op in refused {
         let known = journal.downloads(&key).expect("downloads");
         assert!(known.check_successor(&op, &folder).is_err(), "{op:?}");
-        assert!(journal.follow(vec![op], |_| Ok(())).is_err());
+        assert!(journal.follow(vec![op], &[], |_| Ok(())).is_err());
     }
-    journal.follow(vec![right], |_| Ok(()))?;
+    journal.follow(vec![right], &[], |_| Ok(()))?;
     pair.reopen()?;
     Ok(())
 }

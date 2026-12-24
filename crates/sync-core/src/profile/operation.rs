@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
+mod moves;
 mod previous;
 mod removals;
 mod restore;

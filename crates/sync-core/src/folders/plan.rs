@@ -4,7 +4,7 @@
 //! The local walk rejects depth 64. New names use a 1024-byte path budget including the
 //! separator and terminator, and a 255-byte maximum per component.
 
-use super::moves::{Arrival, Installed, View};
+use super::moves::{Arrival, Installed, Moves, View};
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
 use crate::planner::{
@@ -42,6 +42,7 @@ pub(crate) struct Poll {
     /// Files that somebody moved here to the place that put.io lists, in the order in which their
     /// records can follow. `items` and `tracked` already use the new places.
     pub arrived: Vec<Successor>,
+    pub moves: Moves,
     /// The records of the listed files in the folders where this scan found their places.
     pub tracked: BTreeMap<u64, Tracked>,
     pub dir: File,
@@ -70,7 +71,11 @@ pub(crate) struct Subfolder {
 
 impl Subfolder {
     pub(crate) fn key(&self, dir: &File) -> io::Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&(self, local::directory_key(dir)?))?)
+        self.key_of(local::directory_key(dir)?)
+    }
+
+    pub(crate) fn key_of(&self, dir: Vec<u8>) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(self, dir))?)
     }
 }
 
@@ -134,9 +139,18 @@ impl Observed {
         self.owners.get(&file.identity) == Some(&id)
     }
 
+    pub fn owner(&self, identity: u64) -> Option<u64> {
+        self.owners.get(&identity).copied()
+    }
+
+    /// The bytes of the file with this inode, if they are known. It can be unreadable.
+    pub fn content(&self, file: &Receipt) -> Option<Option<Verified>> {
+        self.contents.get(&file.identity).copied()
+    }
+
     /// Whether the file with this inode is known to have the saved bytes.
     pub fn is_known(&self, file: &Receipt) -> bool {
-        self.contents.get(&file.identity) == Some(&Some(file.content))
+        self.content(file) == Some(Some(file.content))
     }
 
     /// Whether only the bytes of another file can tell if it is this one.
@@ -416,6 +430,7 @@ impl Settings {
             .collect();
         let mut arrivals = BTreeMap::<_, Vec<(usize, Arrival<'_>)>>::new();
         let mut leaving = BTreeMap::<_, Vec<(u64, Receipt)>>::new();
+        let mut moves = Moves::default();
         if pair.mode == Mode::Download && file.is_none() {
             let view = View {
                 catalog,
@@ -425,8 +440,12 @@ impl Settings {
                 places: &places,
                 observed: &observed,
                 busy: &busy,
+                stamps: &stamps,
+                filters: &filters,
             };
-            for (at, next) in view.arrivals().into_iter().enumerate() {
+            let found = view.arrivals();
+            moves = view.moves(&found.iter().map(|next| next.id).collect());
+            for (at, next) in found.into_iter().enumerate() {
                 observed.owners.insert(next.file.identity, next.id);
                 for id in [Some(next.id), next.over].into_iter().flatten() {
                     let known = installed[&id];
@@ -886,6 +905,7 @@ impl Settings {
             restoring,
             returned,
             arrived: arrived.into_iter().map(|(_, next)| next).collect(),
+            moves,
             tracked,
             dir,
             identity,
