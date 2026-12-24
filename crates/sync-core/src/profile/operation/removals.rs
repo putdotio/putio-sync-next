@@ -315,6 +315,11 @@ impl Profile {
             for next in survey.next {
                 if let Next::Resume(id) = next {
                     let op = self.operation(account, &id)?;
+                    for mut file in self.unread_files(&op) {
+                        if let Some(reading) = Reading::of(&mut file, || false)? {
+                            self.seen.learn(reading);
+                        }
+                    }
                     failed = self.undo(op).err().or(failed);
                 }
             }
@@ -890,10 +895,14 @@ impl Profile {
             matches!(entry, Err(rustix::io::Errno::NOENT))
         };
         if absent(&dir, target) && !absent(&scratch, &backup) {
-            move_exclusive(&scratch, &backup, &dir, target)?;
-            self.seen.moved(&dir, target)?;
+            self.move_back(&scratch, op, &dir)?;
         }
         Ok(())
+    }
+
+    fn move_back(&self, scratch: &File, op: &Operation, dir: &File) -> io::Result<()> {
+        move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;
+        self.seen.moved(dir, &op.mapping.local)
     }
 
     /// Undo the interrupted updates of a folder pair, unless their files must be read first.
@@ -1032,8 +1041,7 @@ impl Profile {
         }
         if saved.is_some() {
             if self.seen.receipt(dir, target)?.is_none() {
-                move_exclusive(&scratch, &backup, dir, target)?;
-                self.seen.moved(dir, target)?;
+                self.move_back(&scratch, op, dir)?;
             } else if saved != old {
                 return Err(edited(&backup));
             }

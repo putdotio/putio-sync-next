@@ -268,8 +268,8 @@ const BUGS: [Bug; 42] = [
         breaks: FILES,
         name: "an old file stays in private storage after an interrupted update",
         file: REMOVALS,
-        from: "move_exclusive(&scratch, &backup, dir, target)?;\n                self.seen.moved(dir, target)?;",
-        to: "",
+        from: "move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;\n        self.seen.moved(dir, &op.mapping.local)",
+        to: "Ok(())",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
     Bug {
