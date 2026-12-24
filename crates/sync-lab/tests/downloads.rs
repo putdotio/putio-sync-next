@@ -578,6 +578,105 @@ fn stop_ends_the_running_download_and_start_resumes_it() -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes in private storage of the only file that downloads.
+fn staged(case: &Case) -> io::Result<u64> {
+    let stage = stage(&case.lab.profile())?;
+    Ok(stage.map_or(0, |path| fs::metadata(path).map_or(0, |meta| meta.len())))
+}
+
+fn stages(case: &Case, bytes: u64) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while staged(case)? < bytes {
+        assert!(Instant::now() < deadline, "{bytes} bytes did not arrive");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in() -> io::Result<()> {
+    const SIZE: u64 = 200_000;
+    for (refused, update) in [(false, false), (false, true), (true, false)] {
+        let mut id = 0;
+        let case = Case::new(1, HOUR, |library, remote| {
+            id = library.file(remote, "film.mkv", if update { 1_000 } else { SIZE });
+        })?;
+        let daemon = case.lab.daemon()?;
+        daemon.sign_in(&case.lab.cloud)?;
+        case.lab.cloud.hold();
+        daemon.pair("films", &case.local, case.remote)?;
+        if update {
+            case.synced()?;
+            case.lab
+                .cloud
+                .library(|library| library.overwrite(id, SIZE))?;
+            case.check(&daemon)?;
+        }
+        stages(&case, 1)?;
+        let before = files(&case.local)?;
+        // The last bytes arrive while a command waits for put.io.
+        case.lab.cloud.set_link(Link {
+            delay: Duration::from_secs(4),
+            pace: Duration::ZERO,
+        });
+        if refused {
+            case.lab.cloud.revoke();
+        }
+        case.lab.cloud.take_requests();
+        thread::scope(|scope| -> io::Result<()> {
+            let waiting = scope.spawn(|| daemon.call(Command::Folders));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !case.lab.cloud.was_asked() {
+                assert!(Instant::now() < deadline, "put.io was not asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            case.lab.cloud.release();
+            stages(&case, SIZE)?;
+            thread::sleep(Duration::from_millis(500));
+            if !refused {
+                daemon.call(Command::Logout)?;
+            }
+            assert!(waiting.join().expect("a reply").is_err());
+            Ok(())
+        })?;
+        case.lab.cloud.set_link(Link::default());
+        assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+        thread::sleep(Duration::from_secs(1));
+        assert!(files(&case.local)? == before, "published after a sign-out");
+        assert_eq!(staged(&case)?, SIZE);
+        sent(&case.lab.cloud);
+        daemon.sign_in(&case.lab.cloud)?;
+        case.synced()?;
+        assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_uses_no_attempts() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "film.mkv", 100_000);
+    })?;
+    // Progress would renew the attempts, so sign out before the first byte arrives.
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(200),
+        pace: Duration::ZERO,
+    });
+    let daemon = case.lab.daemon()?;
+    daemon.sign_in(&case.lab.cloud)?;
+    daemon.pair("films", &case.local, case.remote)?;
+    for _ in 0..3 {
+        assert!(case.receiving()?);
+        daemon.call(Command::Logout)?;
+        // The user can start one sign-in every two seconds.
+        thread::sleep(Duration::from_millis(2_100));
+        daemon.sign_in(&case.lab.cloud)?;
+    }
+    case.synced()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
 #[test]
 fn a_lost_network_uses_no_attempts() -> io::Result<()> {
     let case = Case::new(4, HOUR, |library, remote| {
