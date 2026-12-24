@@ -2859,7 +2859,21 @@ fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Resul
             assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
             assert!(case.settled_plan()?.is_empty());
         } else {
+            // A rollback is a request by the user, like a cancel. It records no removal.
+            assert_eq!(case.plan()?, []);
+            assert_eq!(case.deleted()?, [PathBuf::from(MOVIE)]);
+            let before = case.call(Command::Snapshot)?;
+            assert_eq!(case.call(rescan(2))?.cursor, before.cursor);
+            let latest = before.operation.map(|op| op.outcome);
+            assert_eq!(latest, Some(Outcome::RolledBack));
+            case.call(Command::RestoreDeleted {
+                account: 7,
+                name: "films".into(),
+                remote: 2,
+            })?;
             assert_eq!(case.plan()?[0].action, Action::Download);
+            assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+            assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
         }
     }
     Ok(())

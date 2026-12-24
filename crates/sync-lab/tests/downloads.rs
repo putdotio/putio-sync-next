@@ -1279,3 +1279,165 @@ fn a_download_after_a_local_save_by_rename() -> io::Result<()> {
     case.check(&daemon)?;
     case.synced()
 }
+
+/// What can end or hold a running download without a request by the user to cancel it.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Kill,
+    LostStage,
+    Stop,
+    Pause,
+    SignOut,
+    Revoked,
+    DriveAway,
+    NewVersion,
+    LeftAndReturned,
+    Unpaired,
+    TwoWay,
+}
+
+/// Apply settings with this mode for the folder pair, or without the folder pair.
+fn configure(case: &Case, daemon: &Daemon, mode: Option<&str>) -> io::Result<()> {
+    let (local, remote) = (&case.local, case.remote);
+    let films = mode.map(|mode| {
+        format!("[folders.{ACCOUNT}.pairs.films]\nlocal = {local:?}\nremote = {remote}\nmode = '{mode}'\n")
+    });
+    let config = format!(
+        "download_limit_kib = 1048576\n{}",
+        films.unwrap_or_default()
+    );
+    let preview = daemon.call(Command::Preview {
+        account: ACCOUNT,
+        revision: daemon.call(Command::Snapshot)?.revision,
+        config,
+    })?;
+    let preview = preview.folders.and_then(|folders| folders.preview);
+    let token = preview.ok_or(io::ErrorKind::NotFound)?.token;
+    daemon.call(Command::Apply { token }).map(drop)
+}
+
+/// Wait until no transfer is left, and hold the next one. A held transfer cannot end.
+fn quiet(case: &Case) {
+    case.lab.cloud.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while case.lab.cloud.open() > 0 {
+        assert!(Instant::now() < deadline, "still downloading");
+        thread::sleep(Duration::from_millis(5));
+    }
+    case.lab.cloud.hold();
+}
+
+#[test]
+fn a_download_that_the_user_did_not_cancel_is_never_listed_as_deleted() -> io::Result<()> {
+    use End::*;
+    for end in [
+        Kill,
+        LostStage,
+        Stop,
+        Pause,
+        SignOut,
+        Revoked,
+        DriveAway,
+        NewVersion,
+        LeftAndReturned,
+        Unpaired,
+        TwoWay,
+    ] {
+        let mut show = 0;
+        let case = Case::new(1, HOUR, |library, remote| {
+            show = library.folder(remote, "Show");
+            library.file(show, "first.mkv", 1_000);
+        })?;
+        let mut daemon = case.pair()?;
+        case.synced()?;
+        let cloud = &case.lab.cloud;
+        let mut film = cloud.library(|library| library.file(show, "film.mkv", 3_000_000));
+        cloud.set_link(Link {
+            delay: Duration::ZERO,
+            pace: Duration::from_millis(5),
+        });
+        case.check(&daemon)?;
+        assert!(case.receiving()?, "{end:?}");
+        cloud.hold();
+        let restart = |daemon: Daemon| daemon.kill().and_then(|()| case.start());
+        let pause = |daemon: &Daemon, paused| {
+            let revision = daemon.call(Command::Snapshot)?.revision;
+            let (account, name) = (ACCOUNT, "films".into());
+            let pause = Command::Pause {
+                account,
+                revision,
+                name,
+                paused,
+            };
+            daemon.call(pause).map(drop)
+        };
+        match end {
+            Kill => daemon = restart(daemon)?,
+            LostStage => {
+                daemon.kill()?;
+                let root = case.local.parent().ok_or(io::ErrorKind::NotFound)?;
+                let found = stage(root)?.or(stage(&case.lab.profile())?);
+                fs::remove_file(found.expect("a staged file"))?;
+                daemon = case.start()?;
+            }
+            Stop => {
+                daemon.call(Command::Stop)?;
+                quiet(&case);
+                daemon.call(Command::Start)?;
+            }
+            Pause => {
+                pause(&daemon, true)?;
+                quiet(&case);
+                pause(&daemon, false)?;
+            }
+            SignOut => {
+                daemon.call(Command::Logout)?;
+                quiet(&case);
+                daemon = restart(daemon)?;
+            }
+            Revoked => {
+                cloud.revoke();
+                let _ = case.check(&daemon);
+                shows(&daemon, "Credential refused.")?;
+                daemon = restart(daemon)?;
+            }
+            DriveAway => {
+                let away = case.local.with_file_name("away");
+                fs::rename(&case.local, &away)?;
+                let _ = case.check(&daemon);
+                thread::sleep(Duration::from_secs(1));
+                fs::rename(&away, &case.local)?;
+            }
+            NewVersion => {
+                film = cloud.library(|library| library.overwrite(film, 2_000_000))?;
+            }
+            LeftAndReturned => {
+                cloud.library(|library| library.move_to(film, 0))?;
+                case.check(&daemon)?;
+                quiet(&case);
+                assert_eq!(daemon.plan("films")?, [], "{end:?}");
+                cloud.library(|library| library.move_to(film, show))?;
+            }
+            Unpaired | TwoWay => {
+                configure(&case, &daemon, matches!(end, TwoWay).then_some("two-way"))?;
+                quiet(&case);
+                configure(&case, &daemon, Some("download"))?;
+            }
+        }
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let _ = case.check(&daemon);
+            thread::sleep(Duration::from_millis(300));
+            last = daemon.settled_plan("films")?;
+            let items: Vec<_> = last.iter().map(|item| (item.remote, item.action)).collect();
+            assert_eq!(items, [(Some(film), Action::Download)], "{end:?}");
+        }
+        cloud.release();
+        cloud.set_link(Link::default());
+        let _ = case.check(&daemon);
+        case.synced()
+            .map_err(|error| io::Error::other(format!("{end:?}: {error}, {last:?}")))?;
+        assert_eq!(daemon.settled_plan("films")?, [], "{end:?}");
+    }
+    Ok(())
+}

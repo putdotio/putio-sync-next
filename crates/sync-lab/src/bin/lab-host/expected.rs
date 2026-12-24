@@ -102,8 +102,10 @@ impl Folders<'_> {
         seen
     }
 
-    /// `named` means that every folder down to here has its put.io name.
-    fn level(&self, at: &Path, parent: Option<u64>, named: bool, expected: &mut Expected) {
+    /// `named` means that every folder down to here has its put.io name. Return whether a file
+    /// downloads into this folder or below it.
+    fn level(&self, at: &Path, parent: Option<u64>, named: bool, expected: &mut Expected) -> bool {
+        let mut downloads = false;
         let local: BTreeMap<_, _> = self
             .local
             .iter()
@@ -133,7 +135,7 @@ impl Folders<'_> {
                 }
                 let bytes = self.local.get(&path).and_then(Option::as_ref);
                 if alone && *folder && item.folder {
-                    self.level(&path, Some(item.id), named, expected);
+                    downloads |= self.level(&path, Some(item.id), named, expected);
                 } else if unread && self.bytes.get(&item.id) == bytes {
                     expected.matched += 1;
                 } else {
@@ -152,17 +154,23 @@ impl Folders<'_> {
             let same = named && name == item.name;
             let path = at.join(name);
             if item.folder {
-                self.level(&path, Some(item.id), same, expected);
+                let filled = self.level(&path, Some(item.id), same, expected);
+                downloads |= filled;
+                // A download-only pair makes a folder only for a file that arrives in it.
+                if !filled && !self.two_way {
+                    continue;
+                }
             }
             let action = if named || item.folder || self.two_way {
                 Action::Download
             } else {
                 Action::FolderName
             };
+            downloads |= !item.folder && action == Action::Download;
             expected.plan.insert((path, Some(item.id)), action);
         }
         if !self.two_way {
-            return;
+            return downloads;
         }
         for (name, folder) in local {
             if name == MARKER || remote.iter().any(|item| item.name == name) {
@@ -174,5 +182,6 @@ impl Folders<'_> {
             }
             expected.plan.insert((path, None), Action::Upload);
         }
+        downloads
     }
 }

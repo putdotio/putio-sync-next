@@ -862,6 +862,15 @@ enum Then {
     Deleted,
 }
 
+impl Pair {
+    /// Sync ended the request itself, so its file is not one that the user deleted or cancelled.
+    fn lists_no_deleted_file(&mut self, case: &str) -> io::Result<()> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        assert_eq!(plan.items.len(), plan.changes, "{case}");
+        Ok(())
+    }
+}
+
 fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     use Then::{
         ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
@@ -917,6 +926,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         pair.catalog = listing(&[(2, "a", b"newest")])?;
         let films = pair.films();
         pair.configure(&films)?;
+        pair.lists_no_deleted_file(&case)?;
         for _ in 0..3 {
             for next in pair.survey()? {
                 let request = match next {
@@ -938,6 +948,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         wanted = found.clone();
     }
     assert_eq!(found, wanted, "{case}");
+    pair.lists_no_deleted_file(&case)?;
     for _ in 0..3 {
         let next = pair.survey()?;
         pair.profile.reads.wait_idle();
