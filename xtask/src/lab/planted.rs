@@ -63,7 +63,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 41] = [
+const BUGS: [Bug; 42] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -268,9 +268,17 @@ const BUGS: [Bug; 41] = [
         breaks: FILES,
         name: "an old file stays in private storage after an interrupted update",
         file: REMOVALS,
-        from: "move_exclusive(&scratch, &backup, dir, target)?;\n                self.seen.moved(dir, target)?;",
-        to: "",
+        from: "move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;\n        self.seen.moved(dir, &op.mapping.local)",
+        to: "Ok(())",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
+    },
+    Bug {
+        breaks: SIGNS,
+        name: "a pair stops after the undo of an interrupted update",
+        file: DOWNLOADS,
+        from: "        if std::mem::take(&mut self.undoing) {",
+        to: "        if false && self.undoing {",
+        catch: Catch::Test("downloads", "an_interrupted_update_ends_after_a_restart_and_the_other_files_follow"),
     },
     Bug {
         breaks: FILES,

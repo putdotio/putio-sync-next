@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -269,6 +270,101 @@ fn a_replaced_folder_downloads_only_new_bytes() -> io::Result<()> {
     assert_eq!(actions, [&[Action::Conflict][..], &deleted].concat());
     assert_eq!(sent(&case.lab.cloud).len(), 1);
     Ok(())
+}
+
+/// A locked folder stops the update after its claim is saved, as a crash there does.
+#[test]
+fn an_interrupted_update_ends_after_a_restart_and_the_other_files_follow() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        let show = library.folder(remote, "Show");
+        library.file(show, "film.mkv", 70_000);
+    })?;
+    let show = case.local.join("Show");
+    let access = |mode| fs::set_permissions(&show, PermissionsExt::from_mode(mode));
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(50),
+    });
+    let daemon = case.pair()?;
+    assert!(case.receiving()?);
+    access(0o555)?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while daemon.call(Command::Snapshot)?.warning.is_none() {
+        assert!(Instant::now() < deadline, "no failure");
+        thread::sleep(Duration::from_millis(10));
+    }
+    daemon.kill()?;
+    access(0o755)?;
+    let film = case.listed()?;
+    case.lab.cloud.library(|library| {
+        library.file(case.remote, "other.mkv", 70_000);
+    });
+    case.lab.cloud.set_link(Link::default());
+    sent(&case.lab.cloud);
+    let _daemon = case.start()?;
+    case.wait("no undo", |found| {
+        Ok(film
+            .iter()
+            .all(|(path, bytes)| found.get(path) == Some(bytes)))
+    })?;
+    case.synced()?;
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+    Ok(())
+}
+
+/// The old file is moved as a crash between the two moves leaves it. put.io then refuses the
+/// listing, so no worker can start.
+#[test]
+fn an_old_file_returns_after_a_restart_while_the_folder_is_gone_from_put_io() -> io::Result<()> {
+    let (mut show, mut film) = (0, 0);
+    let case = Case::new(1, HOUR, |library, remote| {
+        show = library.folder(remote, "Show");
+        film = library.file(show, "film.mkv", 70_000);
+    })?;
+    let daemon = case.pair()?;
+    case.synced()?;
+    let old = case.listed()?;
+    let folder = case.local.join("Show");
+    let access = |mode| fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+    case.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(50),
+    });
+    case.lab
+        .cloud
+        .library(|library| library.overwrite(film, 80_000))?;
+    case.check(&daemon)?;
+    assert!(case.receiving()?);
+    access(0o555)?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while daemon.call(Command::Snapshot)?.warning.is_none() {
+        assert!(Instant::now() < deadline, "no failure");
+        thread::sleep(Duration::from_millis(10));
+    }
+    daemon.kill()?;
+    access(0o755)?;
+    let stage = stage(&case.lab.profile())?.ok_or(io::ErrorKind::NotFound)?;
+    fs::rename(folder.join("film.mkv"), stage.with_extension("previous"))?;
+    case.lab
+        .cloud
+        .library(|library| library.remove(case.remote))?;
+    let _daemon = case.start()?;
+    case.wait("the old file is away", |found| Ok(*found == old))
+}
+
+fn stage(root: &Path) -> io::Result<Option<PathBuf>> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|end| end == "stage") {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The file is overwritten again and again while the daemon is killed. The folder never holds a

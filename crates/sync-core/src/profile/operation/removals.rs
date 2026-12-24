@@ -4,7 +4,7 @@ pub(super) mod tests;
 use super::super::journal::{RECORDS, scope};
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
-    Retry, Source, Stage, Stream, Unpublished, move_exclusive, stale, unattended,
+    Retry, Source, Stage, Stream, Unpublished, fetch::open_file, move_exclusive, stale, unattended,
 };
 use crate::filenames;
 use crate::folders::{
@@ -53,10 +53,23 @@ pub struct Survey {
     pub removed: Option<Operation>,
     /// Interrupted updates that could not be undone yet.
     pub stuck: Vec<(String, io::Error)>,
+    /// Workers read the files of interrupted updates first. Survey again after each one.
+    pub undoing: bool,
     /// Running downloads of versions that put.io no longer has.
     pub outdated: Vec<String>,
     /// More files have new IDs than one survey records. Survey again.
     pub again: bool,
+}
+
+/// The interrupted updates of one folder pair.
+#[derive(Default)]
+struct Undone {
+    changed: bool,
+    /// Some updates wait for a worker that reads their files.
+    reading: bool,
+    /// The requests that no worker has yet.
+    unread: Vec<String>,
+    stuck: Vec<(String, io::Error)>,
 }
 
 /// Requests that no longer fit and are not dropped yet, with their paths.
@@ -297,6 +310,24 @@ impl Profile {
         }
         let source = read()?;
         let mut survey = self.survey(account, pair, &source, &read, &mut observe)?;
+        if survey.undoing {
+            let mut failed = None;
+            for next in survey.next {
+                if let Next::Resume(id) = next {
+                    let op = self.operation(account, &id)?;
+                    for mut file in self.unread_files(&op) {
+                        if let Some(reading) = Reading::of(&mut file, || false)? {
+                            self.seen.learn(reading);
+                        }
+                    }
+                    failed = self.undo(op).err().or(failed);
+                }
+            }
+            survey = self.survey(account, pair, &source, &read, &mut observe)?;
+            if survey.undoing {
+                return Err(failed.unwrap_or_else(stale));
+            }
+        }
         while survey.dropping {
             survey = self.survey(account, pair, &source, &read, &mut observe)?;
         }
@@ -363,8 +394,23 @@ impl Profile {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
-        let (undone, stuck) = self.undo_interrupted(&key)?;
-        if undone {
+        let Undone {
+            changed,
+            reading,
+            unread,
+            stuck,
+        } = self.undo_interrupted(&key)?;
+        if reading {
+            // A file of an interrupted update can be in private storage, so nothing else here can
+            // tell what the user did.
+            return Ok(Survey {
+                next: unread.into_iter().map(Next::Resume).collect(),
+                undoing: true,
+                stuck,
+                ..Survey::default()
+            });
+        }
+        if changed {
             scan = self.poll(catalog, pair)?;
         }
         let renewed = self.journal.renewed(&key, catalog);
@@ -456,6 +502,9 @@ impl Profile {
             Next::Resume(request) => request,
         };
         let op = self.operation(source.catalog.account(), request)?;
+        if op.claimed() {
+            return Ok(0);
+        }
         Ok(op.content.size.saturating_sub(self.staged_bytes(&op)?))
     }
 
@@ -711,6 +760,9 @@ impl Profile {
                 continue;
             }
             let (path, claimed) = (op.local_path(), op.claimed());
+            if claimed && self.waits_for_reads(&op) {
+                continue;
+            }
             if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
                 eprintln!("Cannot undo the update of {}: {error}", path.display());
                 continue;
@@ -784,25 +836,103 @@ impl Profile {
         Ok((root.key()? == identity).then_some(pair.mode))
     }
 
-    /// Undo the interrupted updates of a folder pair. Return whether any request changed.
-    fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<(bool, Vec<(String, io::Error)>)> {
-        let (mut undone, mut stuck) = (false, Vec::new());
+    /// The files that an undo compares and nobody has read since the start. A worker reads them.
+    /// Without the files that cannot be opened: the undo reports these, and reads nothing.
+    pub(super) fn unread_files(&self, op: &Operation) -> Vec<File> {
+        let find = || -> io::Result<Vec<File>> {
+            let settings = Self::saved_settings(&self.active, op.directory.account)?;
+            if self.bound(op, &settings)? != Some(Mode::Download) {
+                return Ok(Vec::new());
+            }
+            let dir = op.destination(&self.root, &self.bindings, &settings)?;
+            let Some(scratch) = self.cancellation_scratch(op)? else {
+                return Ok(Vec::new());
+            };
+            let mut files = Vec::new();
+            for (dir, name) in [
+                (&scratch, &op.stage()),
+                (&scratch, &op.backup()),
+                (&dir, &op.mapping.local),
+            ] {
+                if self.seen.unread(dir, name)?
+                    && let Ok(file) = open_file(dir, name)
+                {
+                    files.push(file);
+                }
+            }
+            Ok(files)
+        };
+        find().unwrap_or_default()
+    }
+
+    /// Whether a worker must read files before an undo. The user's own file does not wait for
+    /// that, because the worker can wait for put.io.
+    fn waits_for_reads(&self, op: &Operation) -> bool {
+        if let Err(error) = self.running().and_then(|()| self.return_backup(op)) {
+            eprintln!("Cannot return {}: {error}", op.local_path().display());
+        }
+        !self.unread_files(op).is_empty()
+    }
+
+    /// Move the previous version back when no file has its name.
+    fn return_backup(&self, op: &Operation) -> io::Result<()> {
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
+        if !matches!(op.change, Change::Replace(_))
+            || self.bound(op, &settings)? != Some(Mode::Download)
+        {
+            return Ok(());
+        }
+        let (root, identity) = op.root();
+        self.bindings
+            .recovery_root(&self.root, &settings, &root, identity)?;
+        let dir = op.destination(&self.root, &self.bindings, &settings)?;
+        let Some(scratch) = self.cancellation_scratch(op)? else {
+            return Ok(());
+        };
+        let (backup, target) = (op.backup(), &op.mapping.local);
+        let absent = |dir: &File, name: &str| {
+            let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW);
+            matches!(entry, Err(rustix::io::Errno::NOENT))
+        };
+        if absent(&dir, target) && !absent(&scratch, &backup) {
+            self.move_back(&scratch, op, &dir)?;
+        }
+        Ok(())
+    }
+
+    fn move_back(&self, scratch: &File, op: &Operation, dir: &File) -> io::Result<()> {
+        move_exclusive(scratch, &op.backup(), dir, &op.mapping.local)?;
+        self.seen.moved(dir, &op.mapping.local)
+    }
+
+    /// Undo the interrupted updates of a folder pair, unless their files must be read first.
+    fn undo_interrupted(&mut self, key: &[u8]) -> io::Result<Undone> {
+        let mut found = Undone::default();
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
             if op.resumable_download() && op.claimed() {
+                if self.running.contains(&id) {
+                    found.reading = true;
+                    continue;
+                }
+                if self.waits_for_reads(&op) {
+                    found.reading = true;
+                    found.unread.push(id);
+                    continue;
+                }
                 match self.undo(op) {
-                    Ok(()) => undone = true,
-                    Err(error) => stuck.push((id, error)),
+                    Ok(()) => found.changed = true,
+                    Err(error) => found.stuck.push((id, error)),
                 }
             }
         }
-        Ok((undone, stuck))
+        Ok(found)
     }
 
     /// Undo an interrupted update without asking put.io. The request can publish its file again,
     /// or ends when the user changed the file in the meantime.
-    fn undo(&mut self, mut op: Operation) -> io::Result<()> {
+    pub(super) fn undo(&mut self, mut op: Operation) -> io::Result<()> {
         let settings = Self::saved_settings(&self.active, op.directory.account)?;
         if self.bound(&op, &settings)?.is_none() {
             if self.holds_backup(&op) {
@@ -911,8 +1041,7 @@ impl Profile {
         }
         if saved.is_some() {
             if self.seen.receipt(dir, target)?.is_none() {
-                move_exclusive(&scratch, &backup, dir, target)?;
-                self.seen.moved(dir, target)?;
+                self.move_back(&scratch, op, dir)?;
             } else if saved != old {
                 return Err(edited(&backup));
             }
