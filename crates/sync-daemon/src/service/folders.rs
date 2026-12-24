@@ -217,8 +217,8 @@ fn a_page_always_moves_past_a_very_long_path() {
     let items = [200_000, 5, 200_000];
     let (mut after, mut found) = (Some(0), Vec::new());
     while let Some(start) = after {
-        assert!(found.len() < items.len(), "a page repeats");
         let (shown, next) = page(&items, start, PAGE, |size| *size);
+        assert!(next.is_none_or(|next| next > start), "a page repeats");
         found.extend_from_slice(shown);
         after = next;
     }
