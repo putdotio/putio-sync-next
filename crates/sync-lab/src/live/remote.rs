@@ -205,8 +205,8 @@ impl Remote {
         }
     }
 
-    pub fn create_folder(&mut self, name: &str) -> Result<File, Trouble> {
-        self.change(async |client| client.create_folder(FileId::ROOT, name).await)
+    pub fn create_folder(&mut self, parent: FileId, name: &str) -> Result<File, Trouble> {
+        self.change(async |client| client.create_folder(parent, name).await)
     }
 
     pub fn upload(&mut self, folder: FileId, name: &str, bytes: Vec<u8>) -> Result<(), Trouble> {
@@ -247,6 +247,17 @@ impl Remote {
     ) -> Result<(), Trouble> {
         check(self).map_err(|error| Trouble::Refused(error.to_string()))?;
         self.change(async |client| client.rename(id, name).await)
+    }
+
+    /// Move one item. `check` runs right before the only request.
+    pub fn move_file(
+        &mut self,
+        id: FileId,
+        folder: FileId,
+        check: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> Result<(), Trouble> {
+        check(self).map_err(|error| Trouble::Refused(error.to_string()))?;
+        self.change(async |client| client.move_file(id, folder).await)
     }
 
     pub fn delete(&mut self, id: u64) -> Result<(), Trouble> {

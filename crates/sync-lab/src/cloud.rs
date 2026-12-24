@@ -279,7 +279,7 @@ impl Cloud {
         lock(&self.state).overwrites = true;
     }
 
-    /// Accept renames through the API. Sync must never send one, so any other run fails on it.
+    /// Accept renames and moves through the API. Sync must never send one, so any other run fails on it.
     pub fn allow_renames(&self) {
         lock(&self.state).renames = true;
     }
@@ -875,6 +875,11 @@ impl State {
                 let name = percent_decode_str(form.get("name")?).decode_utf8().ok()?;
                 Some(self.rename(form.get("file_id")?.parse().ok()?, &name))
             }
+            ("POST", "files/move") if self.renames => {
+                let form = pairs(std::str::from_utf8(&call.body).ok()?);
+                let id = form.get("file_ids")?.parse().ok()?;
+                Some(self.move_file(id, form.get("parent_id")?.parse().ok()?))
+            }
             ("POST", "files/delete") => {
                 let form = pairs(std::str::from_utf8(&call.body).ok()?);
                 let id = form.get("file_ids")?.parse().ok()?;
@@ -1037,6 +1042,39 @@ impl State {
             };
         };
         refuse(StatusCode::BAD_REQUEST, error)
+    }
+
+    /// put.io reports a problem with the item itself in a list, with the status of a success.
+    fn move_file(&mut self, id: u64, parent: u64) -> Reply {
+        let folder = self.library.node(parent);
+        if parent != ROOT && folder.is_none_or(|node| node.file.is_some()) {
+            return refuse(StatusCode::NOT_FOUND, "FileNotFound");
+        }
+        let mut above = parent;
+        while above != ROOT && above != id {
+            above = self.library.node(above).map_or(ROOT, |node| node.parent);
+        }
+        if above == id {
+            return refuse(StatusCode::FORBIDDEN, "ACCESS_DENIED");
+        }
+        let name = self.library.node(id).map(|node| node.name.clone());
+        let taken = name.as_ref().is_some_and(|name| {
+            let mut inside = self.library.children(parent);
+            inside.any(|(_, node)| node.name.to_lowercase() == name.to_lowercase())
+        });
+        let error = if taken {
+            Some(("NAME_ALREADY_EXIST", 400))
+        } else {
+            let moved = self.library.move_to(id, parent);
+            moved.err().map(|_| ("FileNotFound", 404))
+        };
+        let errors: Vec<_> = error
+            .map(|(kind, code)| {
+                json!({"id": id, "name": name, "error_type": kind, "status_code": code})
+            })
+            .into_iter()
+            .collect();
+        json(StatusCode::OK, json!({"status": "OK", "errors": errors}))
     }
 
     fn redirect(&self, call: &Call, id: u64) -> Reply {
