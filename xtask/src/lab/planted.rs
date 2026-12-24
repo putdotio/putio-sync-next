@@ -165,7 +165,7 @@ const BUGS: &[Bug] = &[
         file: LOCAL,
         from: "self.marker.is_none() || self.marker != current.marker",
         to: "current.marker.is_some() && self.marker != current.marker",
-        catch: Catch::Hunt(&["problem-is-refused"]),
+        catch: Catch::Hunt(&["problem-is-refused", "refusal-has-a-reason"]),
     },
     Bug {
         breaks: PLACE,
