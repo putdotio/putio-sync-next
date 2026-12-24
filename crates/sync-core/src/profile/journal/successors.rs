@@ -6,6 +6,7 @@ use crate::filenames::{Directory, key};
 use crate::folders::{Catalog, Successor};
 use crate::planner::{Baseline, Version};
 use crate::profile::operation::{Operation, Outcome};
+use crate::profile::reads::Digest;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -245,6 +246,7 @@ impl Journal {
     pub(in crate::profile) fn follow(
         &mut self,
         mut ops: Vec<Operation>,
+        digests: &[Digest],
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut db = self.db.lock()?;
@@ -321,6 +323,7 @@ impl Journal {
         for (key, (revision, saved)) in folders {
             Self::save_baseline(&tx, &key, revision, saved)?;
         }
+        super::Digests::insert(&tx, digests)?;
         observe(Boundary::Recording)?;
         let written = tx.commit().map_err(sql);
         drop(db);

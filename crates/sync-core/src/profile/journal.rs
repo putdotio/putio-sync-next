@@ -41,6 +41,10 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    /// Before a file moves to its place on put.io.
+    Moving,
+    /// Before a new place is recorded.
+    Moved,
     ConfirmingRemoval,
     Removed,
     RollingBack,

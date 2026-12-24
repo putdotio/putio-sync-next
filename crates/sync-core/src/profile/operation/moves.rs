@@ -1,0 +1,189 @@
+//! Files that follow their place on put.io. The rename needs no request in the journal: after a
+//! crash, the next scan finds the file at its new place and only records it.
+
+use super::{Boundary, Profile, Source, stale, unattended};
+use crate::filenames::Directory;
+use crate::folders::{
+    Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
+};
+use crate::profile::reads::Digest;
+use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// How many files one survey moves at most, so that commands and downloads get their turn.
+pub(super) const MOVES: usize = 16;
+
+fn failed(error: io::Error) -> Reason {
+    Reason::Failed(unattended(error).to_string())
+}
+
+/// The same file at another name.
+fn is_file(dir: &File, name: &str, inode: u64) -> io::Result<Option<Stamp>> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(entry) => Ok(Stamp::of(&entry).filter(|_| entry.st_ino == inode)),
+    }
+}
+
+/// Rename without replacing anything. `None` when the file changed or its new name is taken.
+fn rename(
+    (from, name): (&File, &str),
+    (to, target): (&File, &str),
+    next: &Move,
+) -> io::Result<Option<Stamp>> {
+    let inode = next.file.identity;
+    if is_file(from, name, inode)? != Some(next.stamp) {
+        return Ok(None);
+    }
+    match renameat_with(from, name, to, target, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => return Ok(None),
+        result => result.map_err(crate::folders::write_error)?,
+    }
+    let moved = is_file(to, target, inode)?
+        .filter(|now| (now.size, now.modified) == (next.stamp.size, next.stamp.modified));
+    if moved.is_none() {
+        // Somebody changed the file after the check. An edited file stays where it was.
+        let _ = renameat_with(to, target, from, name, RenameFlags::NOREPLACE);
+    }
+    Ok(moved)
+}
+
+impl Profile {
+    /// Move some files to the place that put.io lists, then record them together. Return the files
+    /// that moved.
+    pub(super) fn move_files(
+        &mut self,
+        key: &[u8],
+        scan: &mut Poll,
+        source: &Source,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<BTreeSet<u64>> {
+        let ready = std::mem::take(&mut scan.moves.ready);
+        if ready.is_empty() || !self.journal.can_resume(key) {
+            return Ok(BTreeSet::new());
+        }
+        let now = read()?;
+        if now.catalog != source.catalog {
+            return Err(stale());
+        }
+        let root = &scan.baseline.directory;
+        let account = root.account;
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let open = || {
+            self.bindings
+                .open(&self.root, &settings, account, &root.pair)
+        };
+        let (binding, dir) = open()?;
+        if binding.key()? != scan.identity || settings.pairs[&root.pair].mode != Mode::Download {
+            return Err(stale());
+        }
+        let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
+        let mut folders = BTreeMap::<PathBuf, (File, Vec<u8>)>::new();
+        for next in ready {
+            if !folders.contains_key(&next.folder) {
+                let opened = self
+                    .open_destination(source, &root.pair, next.id)
+                    .and_then(|open| match open {
+                        true => descendant(&dir, &next.folder).map(Some),
+                        false => Ok(None),
+                    });
+                match opened {
+                    Ok(Some(to)) => {
+                        let at = directory_key(&to)?;
+                        folders.insert(next.folder.clone(), (to, at));
+                    }
+                    Ok(None) => {
+                        scan.moves.keep(&next, Reason::FolderRemoved);
+                        continue;
+                    }
+                    Err(error) => {
+                        scan.moves.keep(&next, failed(error));
+                        continue;
+                    }
+                }
+            }
+            let (_, at) = &folders[&next.folder];
+            let (identity, subfolder) = if next.folder.as_os_str().is_empty() {
+                (scan.identity.clone(), None)
+            } else {
+                let subfolder = Subfolder {
+                    root: root.parent,
+                    root_identity: scan.identity.clone(),
+                    path: next.folder.clone(),
+                };
+                (subfolder.key_of(at.clone())?, Some(subfolder))
+            };
+            batch.push(Successor {
+                from: next.id,
+                directory: Directory {
+                    parent: next.parent,
+                    ..root.clone()
+                },
+                identity,
+                subfolder,
+                mapping: next.mapping.clone(),
+                file: next.file,
+                removed: false,
+                over: next.over,
+                joined: false,
+            });
+            files.insert(next.id, next);
+        }
+        self.keep_free_names(key, &mut batch)?;
+        let (mut moved, mut digests) = (Vec::new(), Vec::new());
+        let mut changed = BTreeMap::<u64, File>::new();
+        for next in batch {
+            if moved.len() == MOVES {
+                break;
+            }
+            self.running()?;
+            observe(Boundary::Moving)?;
+            let file = &files[&next.from];
+            let old = file.path.parent().unwrap_or(Path::new(""));
+            let name = file.path.file_name().and_then(|name| name.to_str());
+            let name = name.ok_or_else(stale)?;
+            let (to, _) = &folders[&file.folder];
+            let mut attempt = || {
+                let from = descendant(&dir, old)?;
+                let target = next.mapping.local.as_str();
+                let stamp = rename((&from, name), (to, target), file)?;
+                if stamp.is_some() {
+                    self.seen.moved(to, target)?;
+                    changed.insert(from.metadata()?.ino(), from);
+                    changed.insert(to.metadata()?.ino(), to.try_clone()?);
+                }
+                Ok(stamp)
+            };
+            match attempt() {
+                Ok(Some(stamp)) => {
+                    digests.push(Digest {
+                        scope: scan.scope.clone(),
+                        inode: file.file.identity,
+                        stamp,
+                        content: file.file.content,
+                    });
+                    moved.push(next);
+                }
+                Ok(None) => (),
+                Err(error) => scan.moves.keep(file, failed(error)),
+            }
+        }
+        if moved.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        for folder in changed.values() {
+            folder.sync_all()?;
+        }
+        observe(Boundary::Moved)?;
+        let ids = moved.iter().map(|next| next.from).collect();
+        let ops = self.records(key, moved)?;
+        self.journal.follow(ops, &digests, observe)?;
+        Ok(ids)
+    }
+}

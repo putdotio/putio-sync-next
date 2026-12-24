@@ -1,10 +1,10 @@
-//! Files that are no longer where Sync recorded them. put.io and the folder pair must agree on the
-//! new place before a record follows.
+//! Files whose recorded place differs from the place that put.io lists. A record follows a file that
+//! is already there. Sync moves an unchanged file that is still at its old place.
 
-use super::Catalog;
 use super::plan::Observed;
+use super::{Catalog, Filters, PlanItem, Stamp};
 use crate::filenames::{Mapping, keeps_name, key, local_name};
-use crate::planner::{Kind, Local, Receipt};
+use crate::planner::{Action, Kind, Local, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -44,6 +44,73 @@ pub(super) struct Arrival<'a> {
     pub joined: bool,
 }
 
+/// An unchanged file that Sync has to move.
+#[derive(Debug)]
+pub(crate) struct Move {
+    pub id: u64,
+    /// Below the paired folder, like `folder`.
+    pub path: PathBuf,
+    pub folder: PathBuf,
+    pub parent: u64,
+    pub mapping: Mapping,
+    pub file: Receipt,
+    pub stamp: Stamp,
+    pub over: Option<u64>,
+}
+
+/// A file that does not follow its place on put.io.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Kept {
+    pub path: PathBuf,
+    /// Where put.io has it.
+    pub listed: PathBuf,
+    pub reason: Reason,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Reason {
+    Edited,
+    NameTaken,
+    /// Somebody removed the new folder here.
+    FolderRemoved,
+    /// This computer needs another name for the file or one of its folders.
+    Unusable,
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Moves {
+    /// Each file comes after the one that has its new name.
+    pub ready: Vec<Move>,
+    pub kept: Vec<Kept>,
+    /// The folder and the folded name of each file that will move or may still move. No new file
+    /// can have that name yet.
+    pub leaving: BTreeSet<(PathBuf, String)>,
+}
+
+impl Moves {
+    /// Whether a new file waits for its name, because a file with that name will move away.
+    pub fn holds_back(&self, item: &PlanItem, catalog: &Catalog) -> bool {
+        let name = || catalog.folded_name(item.remote?);
+        item.action == Action::Download
+            && !self.leaving.is_empty()
+            && item
+                .path
+                .parent()
+                .zip(name())
+                .is_some_and(|(folder, name)| self.leaving.contains(&(folder.to_owned(), name)))
+    }
+
+    pub fn keep(&mut self, next: &Move, reason: Reason) {
+        let kept = Kept {
+            path: next.path.clone(),
+            listed: next.folder.join(&next.mapping.remote),
+            reason,
+        };
+        self.kept.push(kept);
+    }
+}
+
 enum Name {
     Free,
     Taken,
@@ -59,6 +126,8 @@ pub(super) struct View<'a, 'o> {
     pub local: &'a BTreeMap<PathBuf, Local>,
     pub places: &'a BTreeMap<u64, &'a PathBuf>,
     pub observed: &'o Observed,
+    pub stamps: &'a BTreeMap<u64, Stamp>,
+    pub filters: &'a Filters,
     /// Files with an unfinished request or an unrecorded new ID.
     pub busy: &'a BTreeSet<u64>,
 }
@@ -124,12 +193,7 @@ impl<'a> View<'a, '_> {
 
     fn in_order(&self, mut arrived: BTreeMap<u64, Arrival<'a>>) -> Vec<Arrival<'a>> {
         let folders: BTreeSet<_> = arrived.values().map(|next| next.folder).collect();
-        let mut holders = BTreeMap::<_, u64>::new();
-        for (&id, known) in self.installed {
-            if folders.contains(known.folder) {
-                holders.insert((known.folder, key(&known.name.local)), id);
-            }
-        }
+        let holders = self.holders(|folder| folders.contains(folder));
         let (mut names, mut claimed) = (BTreeMap::new(), BTreeSet::new());
         for (&id, next) in &mut arrived {
             let place = (next.folder, key(&next.mapping.local));
@@ -150,12 +214,178 @@ impl<'a> View<'a, '_> {
                 *name = Name::Taken;
             }
         }
-        let order = in_order(&names);
+        let order = in_order(&names, true);
         let order = order.into_iter().filter_map(|(id, joined)| {
             let next = arrived.remove(&id)?;
             Some(Arrival { joined, ..next })
         });
         order.collect()
+    }
+
+    /// The files that Sync has to move, and those that stay. `arrived` files are already there.
+    pub fn moves(&self, arrived: &BTreeSet<u64>) -> Moves {
+        let mut found = Moves::default();
+        let mut ready = BTreeMap::new();
+        for (&id, known) in self.installed {
+            let Some((parent, name)) = self.catalog.place(id) else {
+                continue;
+            };
+            if (parent == known.parent && name == known.name.remote)
+                || self.busy.contains(&id)
+                || arrived.contains(&id)
+            {
+                continue;
+            }
+            let Some(folder) = self.catalog.folder_of(self.root, id) else {
+                continue;
+            };
+            let keeps = keeps_name(&known.name.remote, name);
+            if folder == known.folder && keeps {
+                continue;
+            }
+            let (path, listed) = (known.path(), folder.join(name));
+            let file = self.local.get(&path);
+            if !self.observed.is_home(id, &known.file) {
+                let inode = file.and_then(|item| item.identity);
+                if inode.is_some_and(|inode| self.observed.owner(inode).is_none())
+                    && !self.observed.holds(id, &known.file)
+                    && !self.filters.excluded(&listed)
+                {
+                    let reason = Reason::Edited;
+                    found.kept.push(Kept {
+                        path,
+                        listed,
+                        reason,
+                    });
+                }
+                continue;
+            }
+            if file.is_none_or(|item| !matches!(item.kind, Kind::File(_)))
+                || self.filters.excluded(&listed)
+            {
+                continue;
+            }
+            let leaving = (known.folder.to_owned(), key(&known.name.local));
+            let content = self.observed.content(&known.file);
+            if content.is_none() && self.observed.holds(id, &known.file) {
+                found.leaving.insert(leaving);
+                continue;
+            }
+            let usable = |name: &std::ffi::OsStr| {
+                let name = name.to_str();
+                name.is_some_and(|name| local_name(name).as_deref() == Some(name))
+            };
+            let local = match keeps {
+                true => Some(known.name.local.clone()),
+                false => local_name(name),
+            };
+            let reason = match (content, local) {
+                (Some(None), _) => continue,
+                (Some(Some(content)), Some(local))
+                    if content == known.file.content && folder.iter().all(usable) =>
+                {
+                    let remote = name.to_owned();
+                    let next = Move {
+                        id,
+                        path,
+                        folder: folder.to_owned(),
+                        parent,
+                        mapping: Mapping { id, remote, local },
+                        file: known.file,
+                        stamp: self.stamps[&known.file.identity],
+                        over: None,
+                    };
+                    ready.insert(id, (next, leaving));
+                    continue;
+                }
+                (Some(Some(content)), _) if content == known.file.content => Reason::Unusable,
+                _ => Reason::Edited,
+            };
+            found.kept.push(Kept {
+                path,
+                listed,
+                reason,
+            });
+        }
+        if !ready.is_empty() {
+            self.find_names(ready, &mut found);
+        }
+        found.kept.sort_by(|a, b| a.path.cmp(&b.path));
+        found
+    }
+
+    fn find_names(&self, mut ready: BTreeMap<u64, (Move, (PathBuf, String))>, found: &mut Moves) {
+        let folders: BTreeSet<_> = ready
+            .values()
+            .map(|(next, _)| next.folder.clone())
+            .collect();
+        let open: BTreeMap<_, _> = folders
+            .iter()
+            .map(|folder| (folder.as_path(), self.can_hold(folder)))
+            .collect();
+        let mut occupied = BTreeMap::new();
+        for (path, item) in self.local {
+            if let Some(folder) = path.parent().filter(|folder| folders.contains(*folder)) {
+                occupied.insert((folder, key(&item.name)), item.identity);
+            }
+        }
+        let holders = self.holders(|folder| folders.contains(folder));
+        let (mut names, mut claimed) = (BTreeMap::new(), BTreeSet::new());
+        for (&id, (next, _)) in &mut ready {
+            let place = (next.folder.as_path(), key(&next.mapping.local));
+            let other = match (occupied.get(&place), holders.get(&place)) {
+                (Some(inode), _) => match inode.and_then(|inode| self.observed.owner(inode)) {
+                    Some(owner) => Name::After(owner),
+                    None => Name::Taken,
+                },
+                (None, Some(&holder)) if self.is_gone(holder) => {
+                    next.over = Some(holder);
+                    Name::Free
+                }
+                (None, Some(_)) => Name::Taken,
+                (None, None) => Name::Free,
+            };
+            let free = open[place.0] && claimed.insert((next.folder.clone(), place.1));
+            names.insert(id, if free { other } else { Name::Taken });
+        }
+        for (id, _) in in_order(&names, false) {
+            if let Some((next, leaving)) = ready.remove(&id) {
+                found.leaving.insert(leaving);
+                found.ready.push(next);
+            }
+        }
+        found.kept.extend(ready.into_values().map(|(next, _)| Kept {
+            listed: next.folder.join(&next.mapping.remote),
+            path: next.path,
+            reason: Reason::NameTaken,
+        }));
+    }
+
+    /// Whether this folder is here or can be created under exactly this name.
+    fn can_hold(&self, folder: &Path) -> bool {
+        let above: Vec<_> = folder.ancestors().collect();
+        for path in above.into_iter().rev().skip(1) {
+            if let Some(item) = self.local.get(path) {
+                if item.kind != Kind::Directory {
+                    return false;
+                }
+                continue;
+            }
+            let name = path.file_name().and_then(|name| name.to_str()).map(key);
+            return !self.local.iter().any(|(other, item)| {
+                other.parent() == path.parent() && Some(key(&item.name)) == name
+            });
+        }
+        true
+    }
+
+    /// The files whose records have the names in these folders.
+    fn holders(&self, wanted: impl Fn(&Path) -> bool) -> BTreeMap<(&'a Path, String), u64> {
+        let known = self.installed.iter();
+        let known = known.filter(|(_, known)| wanted(known.folder));
+        known
+            .map(|(&id, known)| ((known.folder, key(&known.name.local)), id))
+            .collect()
     }
 
     /// Whether nothing is left of a file at its recorded place. The user deleted it, or put.io no
@@ -169,9 +399,9 @@ impl<'a> View<'a, '_> {
     }
 }
 
-/// Put each file after the one that has its name. Files that trade names stay together, and files
-/// behind a taken name are left out.
-fn in_order(names: &BTreeMap<u64, Name>) -> Vec<(u64, bool)> {
+/// Put each file after the one that has its name. Files that trade names stay together or, without
+/// `trades`, are left out like the files behind a taken name.
+fn in_order(names: &BTreeMap<u64, Name>, trades: bool) -> Vec<(u64, bool)> {
     let (mut order, mut done) = (Vec::new(), BTreeMap::new());
     for &first in names.keys() {
         let (mut chain, mut seen) = (Vec::new(), BTreeMap::new());
@@ -181,6 +411,9 @@ fn in_order(names: &BTreeMap<u64, Name>) -> Vec<(u64, bool)> {
                 break free;
             }
             if let Some(&start) = seen.get(&at) {
+                if !trades {
+                    break false;
+                }
                 for (position, id) in chain.drain(start..).enumerate() {
                     order.push((id, position > 0));
                     done.insert(id, true);
@@ -208,11 +441,13 @@ fn in_order(names: &BTreeMap<u64, Name>) -> Vec<(u64, bool)> {
 #[test]
 fn each_file_waits_for_the_name_that_it_takes() {
     use Name::{After, Free, Taken};
-    let order = |names: Vec<(u64, Name)>| in_order(&names.into_iter().collect());
+    let order = |names: Vec<(u64, Name)>| in_order(&names.into_iter().collect(), true);
     let chain = order(vec![(1, After(2)), (2, After(3)), (3, Free)]);
     assert_eq!(chain, [(3, false), (2, false), (1, false)]);
     let trade = order(vec![(1, After(2)), (2, After(3)), (3, After(2))]);
     assert_eq!(trade, [(2, false), (3, true), (1, false)]);
     let taken = order(vec![(1, After(2)), (2, Taken), (3, Free), (4, After(1))]);
     assert_eq!(taken, [(3, false)]);
+    let trade = [(1, After(2)), (2, After(3)), (3, After(2)), (4, Free)];
+    assert_eq!(in_order(&trade.into_iter().collect(), false), [(4, false)]);
 }

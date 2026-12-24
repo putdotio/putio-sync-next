@@ -24,6 +24,7 @@ const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
+const MOVES: &str = "crates/sync-core/src/profile/operation/moves.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
@@ -63,7 +64,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 42] = [
+const BUGS: [Bug; 43] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -284,9 +285,17 @@ const BUGS: [Bug; 42] = [
         breaks: FILES,
         name: "another file with the same inode counts as the moved file",
         file: PLAN,
-        from: "self.contents.get(&file.identity) == Some(&Some(file.content))",
-        to: "self.contents.contains_key(&file.identity)",
+        from: "self.content(file) == Some(Some(file.content))",
+        to: "self.content(file).is_some()",
         catch: Catch::Core("profile::operation::removals::tests::moved::only_the_saved_bytes_at_the_listed_place_move_a_record"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a move replaces a file that just got the new name",
+        file: MOVES,
+        from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",
+        to: "renameat_with(from, name, to, target, RenameFlags::empty())",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_change_just_before_the_move_wins"),
     },
     Bug {
         breaks: "a new version replaces the old file",
