@@ -63,8 +63,8 @@ pub(super) struct Node {
 const MAX_NAME: usize = 4096;
 
 /// The name of an item in every path: exactly one ordinary component, so that no item can leave its
-/// folder. A folder whose name had to change also gets its ID, so that it never shares the name of
-/// another folder.
+/// folder. A folder whose name had to change also gets its ID, which keeps it apart from a normal
+/// folder with the changed name.
 pub fn listed_name(id: FileId, name: &str, directory: bool) -> Cow<'_, str> {
     let cut = &name[..name.floor_char_boundary(MAX_NAME)];
     let refused = |c: char| c == '/' || c.is_control();
