@@ -137,11 +137,14 @@ fn render(snapshot: Snapshot) -> String {
             } else {
                 text.push_str(&format!("\nChanges proposed: {}.", plan.total));
             }
+            let deleted = plan.items.iter().any(|item| item.action == Action::Deleted);
             for item in plan.items {
                 let action = match item.action {
                     Action::Checking => "Checking existing file",
                     Action::Unlisted => "Waiting for a checksum from put.io",
                     Action::FolderName => "Rename a folder in its path on put.io to download",
+                    Action::Deleted => "Deleted here, kept on put.io",
+                    Action::DeletedInside => "Folder with deleted files",
                     Action::Download => "Download",
                     Action::Upload => "Upload",
                     Action::Conflict => "Conflict: keep both copies",
@@ -154,6 +157,12 @@ fn render(snapshot: Snapshot) -> String {
                 if let Some(id) = item.remote {
                     text.push_str(&format!(" | remote {id}"));
                 }
+            }
+            if deleted {
+                text.push_str(&format!(
+                    "\nDownload again with: folders restore {} {} REMOTE\nREMOTE is the ID of a deleted file. The ID of a folder returns every deleted file below it.",
+                    view.account, plan.name
+                ));
             }
             if let Some(after) = plan.next {
                 text.push_str(&format!("\nNext page: folders more {} {after}", plan.token));
@@ -281,7 +290,7 @@ fn watch(profile: &Path) -> io::Result<()> {
 fn folder_command(args: &[String]) -> io::Result<Command> {
     let usage = || {
         io::Error::other(
-            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME | retry ACCOUNT NAME]",
+            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME | retry ACCOUNT NAME | restore ACCOUNT NAME REMOTE]",
         )
     };
     let [cmd, rest @ ..] = args else {
@@ -321,6 +330,11 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
         [op, account, name] if op == "retry" => Ok(Command::Retry {
             account: number(account)?,
             name: name.clone(),
+        }),
+        [op, account, name, remote] if op == "restore" => Ok(Command::RestoreDeleted {
+            account: number(account)?,
+            name: name.clone(),
+            remote: number(remote)?,
         }),
         [op, account, revision, name] if matches!(op.as_str(), "pause" | "resume") => {
             Ok(Command::Pause {
@@ -539,4 +553,78 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         change(&mut current);
         assert_eq!(kept(&shown, current), None);
     }
+}
+
+#[test]
+fn a_plan_lists_deleted_files_apart_from_its_changes() {
+    let item = |path: &str, remote, action| sync_client::PlanItem {
+        path: path.into(),
+        remote: Some(remote),
+        action,
+    };
+    let shown = |total, items: Vec<_>| {
+        let text = render(Snapshot {
+            cursor: 1,
+            stopped: false,
+            operation: None,
+            account: Some(7),
+            link: None,
+            revision: 1,
+            download_limit_kib: 100,
+            warning: None,
+            folders: Some(sync_client::Folders {
+                account: 7,
+                choices: Vec::new(),
+                next: None,
+                exclude: Vec::new(),
+                pairs: vec![Pair {
+                    name: "films".into(),
+                    local: "/films".into(),
+                    remote: 1,
+                    remote_path: None,
+                    mode: Mode::Download,
+                    download_limit_kib: None,
+                    exclude: Vec::new(),
+                    paused: false,
+                    unavailable: None,
+                    downloads: None,
+                }],
+                preview: None,
+                plan: Some(sync_client::Plan {
+                    name: "films".into(),
+                    token: "plan-token".into(),
+                    total,
+                    items,
+                    next: None,
+                }),
+            }),
+        });
+        let plan = text.split_once("No files changed.\n").expect("a plan").1;
+        plan.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let deleted = || item("Show/01.mkv", 42, Action::Deleted);
+    let hint = "Download again with: folders restore 7 films REMOTE";
+    let ids = "REMOTE is the ID of a deleted file. The ID of a folder returns every deleted file below it.";
+    let folder = item("Show", 41, Action::DeletedInside);
+    assert_eq!(
+        shown(
+            1,
+            vec![item("new.mkv", 43, Action::Download), folder, deleted()]
+        ),
+        [
+            "Changes proposed: 1.",
+            "Download | \"new.mkv\" | remote 43",
+            "Folder with deleted files | \"Show\" | remote 41",
+            "Deleted here, kept on put.io | \"Show/01.mkv\" | remote 42",
+            hint,
+            ids,
+        ]
+    );
+    assert_eq!(shown(0, vec![deleted()])[0], "No changes proposed.");
+    assert_eq!(shown(0, Vec::new()), ["No changes proposed."]);
+    let args = ["folders", "restore", "7", "films", "42"].map(str::to_owned);
+    assert!(matches!(
+        folder_command(&args),
+        Ok(Command::RestoreDeleted { account: 7, name, remote: 42 }) if name == "films"
+    ));
 }

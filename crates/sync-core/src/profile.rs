@@ -113,7 +113,10 @@ pub struct Planned {
     pub token: String,
     pub account: u64,
     pub name: String,
+    /// Every proposed change, then every file that was deleted here and is still on put.io.
     pub items: Vec<folders::PlanItem>,
+    /// How many of the items are proposed changes.
+    pub changes: usize,
 }
 
 pub struct Proposal {
@@ -221,6 +224,7 @@ impl Profile {
             };
             profile.commit(initial, Bindings::default())?;
         }
+        profile.end_restores_elsewhere()?;
         let scopes = profile.bindings.scopes()?;
         profile.journal.digests().keep(&scopes)?;
         Ok(profile)
@@ -305,7 +309,33 @@ impl Profile {
         Ok(())
     }
 
+    /// Forget which files the user wanted back in pairs that are gone or no longer download-only.
+    fn end_restores_elsewhere(&mut self) -> io::Result<()> {
+        if !self.journal.has_restores() {
+            return Ok(());
+        }
+        let mut pairs = std::collections::BTreeSet::new();
+        for (account, settings) in parse(&self.active)?.2 {
+            for (name, pair) in settings.pairs {
+                if pair.mode == folders::Mode::Download
+                    && let Some(root) = self.bindings.root(account, &name)
+                    && let Some(root_marker) = root.marker.clone()
+                {
+                    let directory = crate::filenames::Directory {
+                        account,
+                        pair: name,
+                        root_marker,
+                        parent: pair.remote,
+                    };
+                    pairs.insert(journal::scope(&directory, &root.key()?)?);
+                }
+            }
+        }
+        self.journal.keep_restores(&pairs)
+    }
+
     fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        self.end_restores_elsewhere()?;
         let revision = self
             .revision
             .checked_add(1)
@@ -320,6 +350,9 @@ impl Profile {
         self.active = text;
         self.revision = revision;
         self.discard_previews();
+        if let Err(error) = self.end_restores_elsewhere() {
+            eprintln!("Cannot forget old restores yet: {error}");
+        }
         Ok(())
     }
 
@@ -335,12 +368,14 @@ impl Profile {
 
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
         self.planned = None;
-        let items = self.plan(catalog, &name)?;
+        let poll = self.poll(catalog, &name)?;
+        let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
             account: catalog.account(),
             name,
             items,
+            changes,
         }))
     }
 
@@ -503,6 +538,12 @@ impl Profile {
                         None => self.journal.renewed(&key, catalog).successors,
                         Some(_) => Vec::new(),
                     },
+                    installed: if alone {
+                        Default::default()
+                    } else {
+                        self.journal.installed(&key)
+                    },
+                    restoring: self.journal.restoring(&key),
                     known: if alone {
                         Default::default()
                     } else {

@@ -1504,7 +1504,7 @@ fn interrupted_rescan_cannot_invalidate_a_later_manual_download() -> io::Result<
 }
 
 #[test]
-fn reused_stage_inode_cannot_publish_over_a_missing_baseline() -> io::Result<()> {
+fn a_download_with_the_inode_of_a_deleted_file_keeps_both_known() -> io::Result<()> {
     reused_stage_inode(false)?;
     reused_stage_inode(true)
 }
@@ -1552,29 +1552,25 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     .unwrap();
     drop(db);
     let owner = case.start()?;
-    let cursor = case.call(Command::Snapshot)?.cursor;
-    let error = case.call(commit(SECOND)).unwrap_err();
-    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
-    let target = case.local.join("other");
-    if installed {
-        assert!(error.to_string().contains("rollback"), "{error}");
-        assert_eq!(fs::read(&target)?, b"next");
-        assert_eq!(
-            case.status(op(SECOND, Step::Rollback))?,
-            Outcome::RolledBack
-        );
-        assert_eq!(fs::read(stage)?, b"next");
+    let done = if installed {
+        Outcome::Recovered
     } else {
-        assert!(error.to_string().contains("Cancel"), "{error}");
-        assert_eq!(fs::read(stage)?, b"next");
-        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
-    }
-    assert!(!target.try_exists()?);
+        Outcome::Committed
+    };
+    assert_eq!(case.status(commit(SECOND))?, done);
+    let target = case.local.join("other");
+    assert_eq!(fs::read(&target)?, b"next");
+    assert_eq!(target.metadata()?.ino(), inode);
+    assert!(!stage.try_exists()?);
     drop(owner);
     let _owner = case.start()?;
     assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
-    case.commit(THIRD, 4)?;
-    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
+    case.files(&[(2, MOVIE, b"newer"), (4, "other", b"next")])?;
+    case.commit(THIRD, 2)?;
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"newer");
+    assert_eq!(fs::read(target)?, b"next");
     assert!(case.plan()?.is_empty());
     Ok(())
 }
@@ -2297,16 +2293,17 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
         fs::write(&marker, b"")?;
     }
     let before = case.call(Command::Snapshot)?.cursor;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(Command::Snapshot)?.cursor, before);
     drop(owner);
     let owner = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     let event = case.call(rescan(2))?;
     assert_eq!(event.operation.unwrap().outcome, Outcome::RemovedLocally);
     let mut removed = event.cursor;
     assert_eq!(removed, before + 1);
     assert!(case.plan()?.is_empty());
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(rescan(2))?.cursor, removed);
     drop(owner);
     let owner = case.start()?;
@@ -2405,13 +2402,8 @@ fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
         remote: Some(2),
         action: Action::Download,
     };
-    let plan = case.plan()?;
-    assert!(plan.contains(&download));
-    assert!(plan.contains(&sync_client::PlanItem {
-        path: other.into(),
-        remote: Some(3),
-        action: Action::ReviewMissingLocal,
-    }));
+    assert!(case.plan()?.contains(&download));
+    assert_eq!(case.deleted()?, [Path::new(other)]);
     let result = case.call(rescan(2))?;
     assert_eq!(result.operation.unwrap().local, moved);
     assert_eq!(fs::read(case.local.join(moved))?, b"new");
@@ -2522,7 +2514,7 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     }
     drop(profile);
     let _restart = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
     for name in [MOVIE, "MOVIE.MP4"] {
         case.files(&[(3, name, b"old")])?;
@@ -2897,7 +2889,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
                 case.files(&[(2, MOVIE, b"new")])?;
             }
             case.release()?;
-            assert!(reply.join().unwrap().is_err());
+            assert_eq!(reply.join().unwrap().is_err(), !local);
             Ok(())
         })?;
         assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
@@ -2910,7 +2902,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
     }
     case.crash(owner, "Recording", rescan(2))?;
     let owner = case.start()?;
-    assert_eq!(case.plan()?[0].action, Action::ReviewMissingLocal);
+    assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
     case.crash(owner, "Removed", rescan(2))?;
     let _owner = case.start()?;

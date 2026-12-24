@@ -229,7 +229,8 @@ fn serve(
                 })
                 .map_err(|error| error.to_string());
             let again = match &command {
-                Command::Retry { name, .. } => Some(name.clone()),
+                Command::Retry { name, .. } => Some((name.clone(), true)),
+                Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
                 _ => None,
             };
             let work = owner.dispatch(&mut profile, root, command);
@@ -237,8 +238,10 @@ fn serve(
                 .block_on(attend(&inbox, Some(response), &pending, work))
                 .map_err(str::to_owned)
                 .and_then(|result| result.map_err(|error| error.to_string()));
-            if let (Ok(_), Some(name)) = (&result, &again) {
-                fetches.retry(name);
+            match (&result, &again) {
+                (Ok(_), Some((name, true))) => fetches.retry(name),
+                (Ok(_), Some((name, false))) => fetches.check_now(name),
+                _ => (),
             }
             let result = result.map(|mut snapshot| {
                 fetches.show(&mut snapshot);
@@ -720,12 +723,15 @@ fn handle(
     let mut preview = None;
     let mut plan = None;
     #[cfg(feature = "fixture")]
-    let replica =
-        if matches!(command, Command::Plan { .. }) && _root.join("replica.json").try_exists()? {
-            Some(recovery::source(_root)?)
-        } else {
-            None
-        };
+    let replica = if matches!(
+        command,
+        Command::Plan { .. } | Command::RestoreDeleted { .. }
+    ) && _root.join("replica.json").try_exists()?
+    {
+        Some(recovery::source(_root)?)
+    } else {
+        None
+    };
     #[cfg(feature = "fixture")]
     let mut operation = None;
     #[cfg(not(feature = "fixture"))]
@@ -821,6 +827,18 @@ fn handle(
         }
         Command::Retry { account, name } => {
             profile.retry_downloads(account, &name)?;
+            None
+        }
+        Command::RestoreDeleted {
+            account,
+            name,
+            remote,
+        } => {
+            let catalog = require()?;
+            #[cfg(feature = "fixture")]
+            let catalog = replica.as_ref().map_or(catalog, |source| &source.catalog);
+            folders::check_account(catalog, account)?;
+            profile.restore(catalog, &name, remote)?;
             None
         }
         Command::SetLimit { revision, kib } => {

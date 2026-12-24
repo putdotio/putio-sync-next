@@ -2,7 +2,7 @@
   "5,000 files": {
     "1 start": {
       "allocations": 377,
-      "database writes": 15,
+      "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
       "file opens": 21,
@@ -104,7 +104,7 @@
   "near the item limit": {
     "1 start": {
       "allocations": 377,
-      "database writes": 15,
+      "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
       "file opens": 21,

@@ -74,6 +74,12 @@ pub enum Command {
         account: u64,
         name: String,
     },
+    /// Download one file again that was deleted on this computer, or all of them in one folder.
+    RestoreDeleted {
+        account: u64,
+        name: String,
+        remote: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -160,6 +166,7 @@ pub struct Folders {
 pub struct Plan {
     pub name: String,
     pub token: String,
+    /// How many changes are proposed. Deleted files follow them and do not count.
     pub total: u64,
     pub items: Vec<PlanItem>,
     pub next: Option<u64>,
@@ -180,6 +187,10 @@ pub enum Action {
     Unlisted,
     /// The folder of the file cannot have its put.io name on this computer.
     FolderName,
+    /// The user deleted the file on this computer, and put.io still has it.
+    Deleted,
+    /// A folder with such files below it.
+    DeletedInside,
     Download,
     Upload,
     Conflict,

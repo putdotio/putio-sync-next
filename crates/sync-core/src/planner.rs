@@ -209,7 +209,8 @@ impl Baseline {
         let names = NameMap::reopen(directory.clone(), checkpoint)?;
         let mut identities = BTreeSet::new();
         for (&id, file) in &files {
-            if names.get(id).is_none() || !identities.insert(file.identity) {
+            identities.insert(file.identity);
+            if names.get(id).is_none() {
                 return Err(io::Error::other("Check the verified file baseline."));
             }
         }
@@ -222,21 +223,19 @@ impl Baseline {
         })
     }
 
-    pub(crate) fn identity_conflicts(&self, id: u64, receipt: Receipt) -> bool {
-        self.identities.contains(&receipt.identity)
-            && self
-                .files
-                .get(&id)
-                .is_none_or(|old| old.identity != receipt.identity)
+    /// Whether this item is a saved file at its own name. File systems use the inode of a deleted
+    /// or replaced file again, so the record of another file can have the same identity.
+    pub(crate) fn is_at_home(&self, item: &Local) -> bool {
+        let file = self.names.reverse(&item.name);
+        let file = file.and_then(|mapping| self.files.get(&mapping.id));
+        file.is_some_and(|file| Some(file.identity) == item.identity)
     }
 
     /// Move a saved file to its new ID on put.io. It can come from another folder ID. `false` when
-    /// another file has its local name or its identity.
+    /// another file has its local name.
     pub(crate) fn rebind(&mut self, from: u64, mapping: &Mapping, file: Receipt) -> bool {
         let named = self.names.reverse(&mapping.local);
-        if named.is_some_and(|other| other.id != from)
-            || (!self.files.contains_key(&from) && self.identities.contains(&file.identity))
-        {
+        if named.is_some_and(|other| other.id != from) {
             return false;
         }
         self.names.forget(from);
@@ -305,7 +304,9 @@ impl Baseline {
         let mut locals = BTreeMap::new();
         let mut observed_ids = BTreeSet::new();
         for item in local.entries(current, Side::Local)? {
-            if let Some(id) = item.identity {
+            if let Some(id) = item.identity
+                && !self.is_at_home(item)
+            {
                 observed_ids.insert(id);
             }
             if matches!(item.name.as_str(), "" | "." | "..")
