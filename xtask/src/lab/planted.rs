@@ -519,6 +519,22 @@ const BUGS: &[Bug] = &[
         to: "",
         catch: Catch::Downloads(&["sync-settles"]),
     },
+    Bug {
+        breaks: STOPS,
+        name: "a download finishes after Stop",
+        file: JOURNAL,
+        from: "    pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {\n",
+        to: "    pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {\n        if stopped { let db = Arc::clone(&self.db); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(50)); let _ = db.lock().map(|db| db.execute(\"UPDATE runtime SET stopped=1,cursor=cursor+1\", [])); }); return Ok(()); }\n",
+        catch: Catch::Downloads(&["stop-holds"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "publishing deletes a file that the user just saved there",
+        file: OPERATION,
+        from: "        let mut replaced = None;\n",
+        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
+        catch: Catch::Downloads(&["user-bytes-are-kept"]),
+    },
 ];
 
 impl Bug {

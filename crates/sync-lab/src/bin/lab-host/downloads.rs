@@ -850,9 +850,14 @@ impl App {
             .iter()
             .filter(|path| self.model.files.contains_key(*path));
         let old: Vec<_> = old.cloned().collect();
-        let choose = |first: &[PathBuf], item| {
-            let paths = if first.is_empty() { &all } else { first };
-            pick(paths.iter().cloned(), item)
+        // A file that is here, best one that gets a new version now.
+        let here = if old.is_empty() {
+            all.iter()
+                .filter(|path| self.local.join(path).exists())
+                .cloned()
+                .collect()
+        } else {
+            old.clone()
         };
         let mut split = false;
         if !matches!(during, During::Kill { .. }) {
@@ -865,7 +870,7 @@ impl App {
                 split = old.iter().any(|path| !self.local.join(path).exists());
                 self.mark().map_err(broken("remote-edit"))?;
                 self.lab.cloud.take_unused();
-                if let Some(path) = delete.and_then(|item| choose(&old, item)) {
+                if let Some(path) = delete.and_then(|item| pick(here.into_iter(), item)) {
                     self.take(&path).map_err(broken("local-edit"))?;
                 }
                 self.launch()?;
@@ -878,14 +883,17 @@ impl App {
                 started.map_err(broken("start-answers"))?;
                 Some(Hit::Stop)
             }
-            During::Write { item } => match choose(open, item) {
+            During::Write { item } => match pick(
+                if open.is_empty() { &all } else { open }.iter().cloned(),
+                item,
+            ) {
                 Some(path) => {
                     self.write(&path).map_err(broken("local-edit"))?;
                     Some(Hit::Write)
                 }
                 None => None,
             },
-            During::Delete { item } => match choose(&old, item) {
+            During::Delete { item } => match pick(here.into_iter(), item) {
                 Some(path) => {
                     let gone = self.take(&path).map_err(broken("local-edit"))?;
                     gone.then_some(Hit::Delete)

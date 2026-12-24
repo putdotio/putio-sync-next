@@ -124,7 +124,7 @@ cargo xtask lab hunt downloads --runs 100
 cargo xtask lab replay downloads TOKEN
 ```
 
-The first hunt checks plans and settings. The second lets the daemon download into a download-only folder, and takes about a second for each run.
+The first hunt checks plans and settings. The second lets the daemon download into a download-only folder. It takes one to five seconds for each run, and is slower on macOS.
 
 A hunt prints its seed. A failure prints a replay token for the same revision.
 A download run also depends on timing, so replay a token several times before you trust a pass. Add `--no-shrink` to stop at the first failure at once.

@@ -80,7 +80,7 @@ Keep them that way. A shared helper would share its bugs.
 A pass says nothing about live put.io. That needs `verify-sync-live` with a test account.
 The plan hunt uses one folder pair, few items and eight names. It never sends Stop, links a device, hits a rate limit or sets exclusions.
 The download hunt uses one download-only pair, three folders and three names. It never renames or moves anything, and it runs no uploads.
-It deletes a file only after Sync saved that it arrived. A delete before that can bring the version back, which is an accepted limit of [#19](https://github.com/putdotio/putio-sync-next/issues/19).
+While the daemon runs, it deletes a file only after Sync saved that it arrived. After a kill it also deletes files that Sync may not have saved yet. Only such a version may come back, which is an accepted limit of [#19](https://github.com/putdotio/putio-sync-next/issues/19).
 `lab time` misses a slowdown of 3% or less, and a scan that is only sometimes slow.
 
 ## On red
