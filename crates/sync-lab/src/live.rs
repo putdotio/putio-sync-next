@@ -1019,8 +1019,14 @@ impl Run<'_, '_> {
 
     fn unchanged(&mut self, folder: FileId, before: &[File]) -> io::Result<()> {
         let after = tree(self.remote, folder, self.inner.as_ref())?;
+        // put.io may update the size and the time of a folder later.
         let sorted = |files: &[File]| {
-            let files = files.iter().map(|file| (file.id.get(), file.clone()));
+            let files = files.iter().cloned().map(|mut file| {
+                if file.folder {
+                    (file.size, file.updated_at) = (0, None);
+                }
+                (file.id.get(), file)
+            });
             files.collect::<BTreeMap<_, _>>()
         };
         let (before, after) = (sorted(before), sorted(&after));
