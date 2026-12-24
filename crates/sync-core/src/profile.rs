@@ -25,13 +25,33 @@ const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
+/// Open a regular file of the profile. This never follows a link or waits for a pipe.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("A profile file is not a regular file."));
+    }
+    Ok(file)
+}
+
+/// Replace a file of the profile in one step that survives a crash. This never follows a link.
+pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
+    let temp = root.join(format!("{name}.new"));
+    if exists(&temp)? {
+        fs::remove_file(&temp)?;
+    }
+    write_new(&temp, text)?;
+    fs::rename(&temp, root.join(name))?;
+    File::open(root)?.sync_all()
+}
+
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)?
-        .take(limit + 1);
+    let mut file = open_regular(path)?.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
         return Err(io::Error::other("Profile file exceeds the size limit."));
@@ -312,14 +332,7 @@ impl Profile {
                 "Reduce the number or depth of folder pairs.",
             ));
         }
-        let temp = self.root.join("sync.db.new");
-        if temp.try_exists()? {
-            fs::remove_file(&temp)?;
-        }
-        write_new(&temp, &record)?;
-        fs::rename(&temp, self.root.join("sync.db"))?;
-        File::open(&self.root)?.sync_all()?;
-        Ok(())
+        replace(&self.root, "sync.db", &record)
     }
 
     /// Forget which files the user wanted back in pairs that are gone or no longer download-only.

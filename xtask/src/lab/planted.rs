@@ -65,7 +65,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 45] = [
+const BUGS: &[Bug] = &[
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -265,6 +265,14 @@ const BUGS: [Bug; 45] = [
         from: "self.cancel(|_| true);",
         to: "",
         catch: Catch::Test("downloads", "stop_ends_the_running_download_and_start_resumes_it"),
+    },
+    Bug {
+        breaks: "no file arrives after a sign-out",
+        name: "a download that ended around a sign-out is still published",
+        file: DOWNLOADS,
+        from: "if self.current.map(|(current, _)| current) != account {",
+        to: "if self.ended.is_empty() && self.workers.is_empty() && self.current.map(|(current, _)| current) != account {",
+        catch: Catch::Test("downloads", "a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in"),
     },
     Bug {
         breaks: WAIT,
@@ -679,7 +687,7 @@ mod tests {
     #[test]
     fn every_planted_bug_still_fits_the_sources() {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for bug in &BUGS {
+        for bug in BUGS {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
         }

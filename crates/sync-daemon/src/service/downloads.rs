@@ -412,13 +412,16 @@ impl Downloads {
         let Some(schedule) = self.schedule else {
             return Ok(None);
         };
+        let account = owner.account().filter(|_| !stopped(profile));
+        if self.current.map(|(current, _)| current) != account {
+            self.pause();
+        }
         let ended = self.ended.pop_front();
         if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
             self.settle(profile, ended)?;
             return Ok(NOW);
         }
-        let Some(account) = owner.account().filter(|_| !stopped(profile)) else {
-            self.pause();
+        let Some(account) = account else {
             return Ok(None);
         };
         self.reload(profile, account)?;
@@ -683,7 +686,8 @@ impl Downloads {
         true
     }
 
-    /// Publish a finished file, or decide when to continue.
+    /// Publish a finished file, or decide when to continue. After a pause, only record how the
+    /// download ended.
     fn settle(
         &mut self,
         profile: &mut Profile,
