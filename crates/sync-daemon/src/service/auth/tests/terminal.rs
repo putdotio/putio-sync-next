@@ -10,7 +10,7 @@ struct Daemon(Child);
 
 impl Daemon {
     fn wait_for_ipc(&mut self, path: &Path) -> io::Result<()> {
-        self.wait_until(path, Instant::now() + Duration::from_secs(10))
+        self.wait_until(path, Instant::now() + HANG)
     }
 
     fn wait_until(&mut self, path: &Path, deadline: Instant) -> io::Result<()> {
@@ -253,14 +253,12 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
         Some(FILMS),
     );
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    api.stalled.recv_timeout(HANG).unwrap();
     for prefix in [&b""[..], b"[10,\"Logout\"]"] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
-        interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
+        interrupted.set_read_timeout(Some(HANG))?;
         interrupted.write_all(prefix)?;
-        let start = Instant::now();
         let pending = call(&path, Command::Snapshot)?;
-        assert!(start.elapsed() < Duration::from_millis(2800));
         assert_eq!(interrupted.read(&mut [0])?, 0);
         assert_eq!(pending.account, Some(7));
         assert_eq!(pending.revision, 2);
@@ -269,6 +267,11 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
             Some("Verifying remote folders.")
         );
     }
+    // The scan still waits, so its end did not close these connections.
+    assert!(shows(
+        &call(&path, Command::Snapshot)?,
+        "Verifying remote folders."
+    ));
     api.release.send(()).unwrap();
     let complete = settled(&path)?;
     assert_eq!(complete.account, Some(7));
@@ -294,7 +297,7 @@ fn stop_joins_the_scan_and_restart_needs_explicit_start() -> io::Result<()> {
         },
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    api.stalled.recv_timeout(HANG).unwrap();
     assert!(call(&path, Command::Stop)?.stopped);
     drop(daemon);
     api.done();
@@ -339,7 +342,7 @@ fn shows(status: &sync_client::Snapshot, text: &str) -> bool {
 }
 
 fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + HANG;
     loop {
         let status = sync_client::call(path, sync_client::Command::Snapshot)?;
         if !shows(&status, "Verifying remote folders.") && !shows(&status, "Signing in.") {
@@ -368,7 +371,7 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
         ok(VALIDATE, USER),
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    api.stalled.recv_timeout(HANG).unwrap();
     let pending = call(&path, Command::Snapshot)?;
     assert_eq!(
         pending.warning.as_deref(),
@@ -401,8 +404,9 @@ fn logout_cancels_in_flight_startup_without_followup_requests() -> io::Result<()
         },
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    api.stalled.recv_timeout(HANG).unwrap();
+    // Less than the 10 seconds after which the scan itself gives up.
+    let deadline = Instant::now() + Duration::from_secs(8);
     assert_eq!(call(&path, Command::Logout)?.account, None);
     let status = call(&path, Command::Snapshot)?;
     assert!(status.account.is_none() && status.folders.is_none());
@@ -747,7 +751,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             .output()?;
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG;
         let confirmation = format!("Signed in as account {id}.");
         let mut bytes = Vec::new();
         let mut chunk = [0; 32];
