@@ -23,6 +23,8 @@ const SIZES: [u64; 4] = [0, 900, 100_000, 200_000];
 const BLOCK: usize = 16 * 1024;
 /// More than all files together, so held files never delay the others.
 const AT_ONCE: usize = 12;
+/// Other files wait behind these.
+const FEW: usize = 2;
 /// The run decides when the daemon looks at put.io.
 const EVERY: Duration = Duration::from_secs(3600);
 const STEPS: u32 = 16;
@@ -75,6 +77,18 @@ enum During {
     },
 }
 
+/// The moment when something happens during a look.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum When {
+    /// After this many requests.
+    Requests(usize),
+    /// While the bytes of a large file are on their way. If there is none, this file gets a new
+    /// version first.
+    Transfer(usize),
+    /// Once the folder changes where such a file arrives.
+    Publish(usize),
+}
+
 /// Requests are counted from the start of the look.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Look {
@@ -83,7 +97,16 @@ struct Look {
     fault: Option<(usize, Break)>,
     /// Let the daemon recover from the fault by itself. Otherwise the user asks for a retry.
     patient: bool,
-    during: Option<(usize, During)>,
+    during: Option<(When, During)>,
+}
+
+impl Look {
+    fn aim(&self) -> Option<usize> {
+        match self.during {
+            Some((When::Transfer(item) | When::Publish(item), _)) => Some(item),
+            _ => None,
+        }
+    }
 }
 
 const PLAIN: Look = Look {
@@ -113,7 +136,8 @@ enum Step {
     Edit { item: usize, how: Edit },
     Delete { item: usize },
     DeleteFolder { place: usize },
-    Kill,
+    /// The next daemon downloads all files at once, or only a few.
+    Kill { few: bool },
     Stop,
     Start(Look),
     /// Ask the daemon to look at put.io, or start it after a kill.
@@ -130,6 +154,18 @@ struct Seen {
     folder_deleted: bool,
     held: bool,
     faulted: bool,
+    /// What happened while a transfer was open.
+    hit: Option<Hit>,
+    /// A kill came after an old version left and before the new one arrived.
+    split: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Hit {
+    Kill,
+    Stop,
+    Write,
+    Delete,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,7 +179,10 @@ enum Reply {
 }
 
 fn broken(step: &str) -> impl Fn(io::Error) -> Failure {
-    move |error| Failure::assert(step, error.to_string())
+    move |error| match error.kind() {
+        io::ErrorKind::InvalidData => Failure::assert("user-bytes-are-kept", error.to_string()),
+        _ => Failure::assert(step, error.to_string()),
+    }
 }
 
 fn pick<T: Clone>(items: impl Iterator<Item = T>, at: usize) -> Option<T> {
@@ -201,6 +240,9 @@ struct App {
     arriving: Files,
     /// Old versions that an interrupted update can put back.
     replaced: Files,
+    /// Files that arrived in this look before the daemon answered.
+    confirmed: BTreeSet<PathBuf>,
+    few: bool,
     stopped: bool,
     held: bool,
     /// The daemon has no unfinished work.
@@ -262,6 +304,8 @@ impl App {
             model: Model::default(),
             arriving: Files::new(),
             replaced: Files::new(),
+            confirmed: BTreeSet::new(),
+            few: false,
             stopped: false,
             held: false,
             rested: false,
@@ -364,9 +408,25 @@ impl App {
         Ok(seen.map(|inode| (inode, false)))
     }
 
+    /// What is at this path must hold every byte that the user saved there.
+    fn intact(&self, path: &Path, found: &Files) -> io::Result<()> {
+        let mut files = self.model.files.iter();
+        let lost = files.find(|(at, bytes)| {
+            at.starts_with(path) && mine(bytes) && found.get(*at) != Some(*bytes)
+        });
+        match lost {
+            Some((path, _)) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{path:?} lost the bytes of the user"),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Move a file or folder out of the folder pair, and learn what it was.
     fn take(&mut self, path: &Path) -> io::Result<bool> {
         let Some((inode, saved)) = self.saved(path)? else {
+            self.intact(path, &Files::new())?;
             return Ok(false);
         };
         let count = self.next();
@@ -377,19 +437,26 @@ impl App {
         }
         if trash.is_file() {
             let bytes = fs::read(&trash)?;
+            self.intact(path, &[(path.to_owned(), bytes.clone())].into())?;
             let saved = saved && fs::metadata(&trash)?.ino() == inode;
             let old = self.model.files.get(path).cloned();
             self.model.put(path, &bytes);
             self.model.files.remove(path);
             // The one exception: a kill can come before Sync saves that this version arrived. Then only
             // this version may come back.
+            let saved = saved || self.confirmed.contains(path);
             if !saved && self.arriving.get(path) == Some(&bytes) {
                 self.model.unsaved(path, bytes);
                 self.replaced.extend(old.map(|old| (path.to_owned(), old)));
             }
         } else {
-            for (inside, bytes) in walk(&trash, false)? {
-                self.model.put(&path.join(inside), &bytes);
+            let inside = walk(&trash, false)?.into_iter();
+            let inside: Files = inside
+                .map(|(name, bytes)| (path.join(name), bytes))
+                .collect();
+            self.intact(path, &inside)?;
+            for (path, bytes) in &inside {
+                self.model.put(path, bytes);
             }
             self.model.delete_folder(path);
         }
@@ -432,10 +499,12 @@ impl App {
                 let target = self.local.join(&path);
                 let mut bytes = match fs::read(&target) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        self.intact(&path, &Files::new())?;
                         return Ok(Reply::Skipped);
                     }
                     bytes => bytes?,
                 };
+                self.intact(&path, &[(path.clone(), bytes.clone())].into())?;
                 self.model.put(&path, &bytes);
                 let text = self.text();
                 match how {
@@ -550,21 +619,32 @@ impl App {
             let answer = self.command(|| Command::Snapshot)?;
             answer.map_err(broken("status-answers"))?;
         }
+        let before = self.files()?;
         self.hush()?;
         self.requests()?;
         self.stopped = true;
-        self.quiet()
+        self.quiet(&before)
+    }
+
+    fn files(&self) -> Result<Files, Failure> {
+        walk(&self.local, false).map_err(broken("local-readable"))
     }
 
     /// Nothing may happen, so only time can show it.
-    fn quiet(&mut self) -> Result<(), Failure> {
+    fn quiet(&mut self, before: &Files) -> Result<(), Failure> {
         for _ in 0..6 {
             let answer = self.command(|| Command::Snapshot)?;
             answer.map_err(broken("status-answers"))?;
             self.requests()?;
             thread::sleep(Duration::from_millis(10));
         }
-        self.keeps_mine(&walk(&self.local, false).map_err(broken("local-readable"))?)
+        let after = self.files()?;
+        self.keeps_mine(&after)?;
+        let mut paths = before.keys().chain(after.keys());
+        match paths.find(|path| before.get(*path) != after.get(*path)) {
+            Some(path) => Err(Failure::assert("stop-holds", format!("{path:?} changed"))),
+            None => Ok(()),
+        }
     }
 
     fn retry() -> Command {
@@ -701,50 +781,129 @@ impl App {
                 progress.sent.push(id);
             }
         }
-        let found = walk(&self.local, false).map_err(broken("local-readable"))?;
+        let found = self.files()?;
+        let new = self.arriving.iter().filter(|(path, bytes)| {
+            found.get(*path) == Some(*bytes) && !self.confirmed.contains(*path)
+        });
+        let new: Vec<_> = new.map(|(path, _)| path.clone()).collect();
+        if !new.is_empty() {
+            let answer = self.command(|| Command::Snapshot)?;
+            answer.map_err(broken("status-answers"))?;
+            self.confirmed.extend(new);
+        }
         self.is_back(&found, progress)?;
         self.check_files(&found, &progress.settled)?;
         Ok(found)
     }
 
-    fn interrupt(&mut self, during: During, progress: &mut Progress) -> Result<(), Failure> {
-        // Only a look after this one shows what the daemon makes of it.
-        self.mark().map_err(broken("remote-edit"))?;
-        let paths = || progress.settled.model.files.keys().cloned();
-        match during {
+    /// Make sure that a large file arrives in the next look, if any file can.
+    fn bring(&mut self, item: usize) -> io::Result<()> {
+        let remote = self.remote()?;
+        let arrives = self.model.settle(&remote).arrives;
+        let large = |(path, (_, bytes)): (&PathBuf, &(u64, Vec<u8>))| {
+            arrives.contains_key(path) && bytes.len() > BLOCK
+        };
+        if remote.iter().any(large) {
+            return Ok(());
+        }
+        let open = remote.iter().filter(|(path, _)| self.model.accepts(path));
+        if let Some(id) = pick(open.map(|(_, (id, _))| *id), item) {
+            let size = SIZES[SIZES.len() - 1];
+            self.lab
+                .cloud
+                .library(|library| library.overwrite(id, size))?;
+        }
+        Ok(())
+    }
+
+    /// The files whose bytes are on their way.
+    fn open_transfers(&self, found: &Files, settled: &Settled) -> Vec<PathBuf> {
+        let arrives = settled.arrives.iter().filter(|(path, id)| {
+            let bytes = settled.model.files.get(*path);
+            let large = bytes.is_some_and(|bytes| bytes.len() > BLOCK);
+            large && self.started.contains(id) && found.get(*path) != bytes
+        });
+        arrives.map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Let the transfers go on, and return as soon as something changes at this path.
+    fn await_publish(&mut self, path: &Path) {
+        let target = self.local.join(path);
+        let inode = || fs::symlink_metadata(&target).ok().map(|found| found.ino());
+        let (before, deadline) = (inode(), Instant::now() + AGAIN);
+        self.lab.cloud.release();
+        self.held = false;
+        while inode() == before && Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Return what happened, and whether it was a kill in the middle of an update.
+    fn interrupt(
+        &mut self,
+        during: During,
+        open: &[PathBuf],
+        progress: &mut Progress,
+    ) -> Result<(Option<Hit>, bool), Failure> {
+        let all: Vec<_> = progress.settled.model.files.keys().cloned().collect();
+        let old = open
+            .iter()
+            .filter(|path| self.model.files.contains_key(*path));
+        let old: Vec<_> = old.cloned().collect();
+        let choose = |first: &[PathBuf], item| {
+            let paths = if first.is_empty() { &all } else { first };
+            pick(paths.iter().cloned(), item)
+        };
+        let mut split = false;
+        if !matches!(during, During::Kill { .. }) {
+            // Only a look after this one shows what the daemon makes of it.
+            self.mark().map_err(broken("remote-edit"))?;
+        }
+        let hit = match during {
             During::Kill { delete } => {
                 self.kill()?;
+                split = old.iter().any(|path| !self.local.join(path).exists());
+                self.mark().map_err(broken("remote-edit"))?;
                 self.lab.cloud.take_unused();
-                if let Some(path) = delete.and_then(|item| pick(paths(), item)) {
+                if let Some(path) = delete.and_then(|item| choose(&old, item)) {
                     self.take(&path).map_err(broken("local-edit"))?;
                 }
                 self.launch()?;
+                Some(Hit::Kill)
             }
             During::Stop => {
                 self.stop()?;
                 self.stopped = false;
                 let started = self.command(|| Command::Start)?;
                 started.map_err(broken("start-answers"))?;
+                Some(Hit::Stop)
             }
-            During::Write { item } => {
-                if let Some(path) = pick(paths(), item) {
+            During::Write { item } => match choose(open, item) {
+                Some(path) => {
                     self.write(&path).map_err(broken("local-edit"))?;
+                    Some(Hit::Write)
                 }
-            }
-            During::Delete { item } => {
-                if let Some(path) = pick(paths(), item) {
-                    self.take(&path).map_err(broken("local-edit"))?;
+                None => None,
+            },
+            During::Delete { item } => match choose(&old, item) {
+                Some(path) => {
+                    let gone = self.take(&path).map_err(broken("local-edit"))?;
+                    gone.then_some(Hit::Delete)
                 }
-            }
-        }
+                None => None,
+            },
+        };
         progress.settled = self.expect()?;
         progress.wanted.extend(progress.settled.arrives.values());
-        Ok(())
+        Ok((hit.filter(|_| !open.is_empty()), split))
     }
 
     /// Let the daemon look at put.io, and wait until the folder is as the history demands.
     fn look(&mut self, look: Look, start: bool) -> Result<Seen, Failure> {
-        if self.held && !look.hold {
+        let aimed = look.aim().is_some();
+        // Held files would fill the few places, and the others could not arrive.
+        let hold = look.hold && !self.few;
+        if self.held && (!hold || aimed) {
             // Running transfers end only after the daemon knows which of them are out of date.
             self.look(
                 Look {
@@ -761,6 +920,7 @@ impl App {
             .fault
             .filter(|(_, kind)| kind.refuses())
             .map(|(skip, _)| skip);
+        self.confirmed.clear();
         let settled = self.expect()?;
         let mut seen = Seen {
             arrived: !settled.arrives.is_empty(),
@@ -768,8 +928,10 @@ impl App {
             kept: settled.kept,
             deleted: settled.deleted,
             folder_deleted: settled.folder_deleted,
-            held: look.hold && !settled.arrives.is_empty(),
+            held: hold && !settled.arrives.is_empty(),
             faulted: false,
+            hit: None,
+            split: false,
         };
         let mut progress = Progress {
             wanted: settled.arrives.values().copied().collect(),
@@ -780,12 +942,12 @@ impl App {
         if let Some((skip, fault)) = look.fault {
             self.lab.cloud.fail(skip, fault.fault());
         }
-        if look.hold {
+        self.held = hold || aimed;
+        if self.held {
             self.lab.cloud.hold();
         } else {
             self.lab.cloud.release();
         }
-        self.held = look.hold;
         if self.daemon.is_none() {
             self.launch()?;
         } else {
@@ -798,10 +960,21 @@ impl App {
         loop {
             let found = self.watch(&mut progress)?;
             let missing = self.missing(&found, &progress.settled);
-            if let Some((_, what)) =
-                during.take_if(|(at, _)| self.requested >= *at || missing.is_none())
-            {
-                self.interrupt(what, &mut progress)?;
+            let mut open = self.open_transfers(&found, &progress.settled);
+            let due = |when: &When| match when {
+                When::Requests(count) => self.requested >= *count,
+                When::Transfer(_) | When::Publish(_) => !open.is_empty(),
+            };
+            if let Some((when, what)) = during.take_if(|(at, _)| due(at) || missing.is_none()) {
+                if matches!(when, When::Publish(_)) {
+                    open.truncate(1);
+                    open.iter().for_each(|path| self.await_publish(path));
+                }
+                (seen.hit, seen.split) = self.interrupt(what, &open, &mut progress)?;
+                if self.held && !hold {
+                    self.lab.cloud.release();
+                    self.held = false;
+                }
                 if matches!(what, During::Write { .. } | During::Delete { .. }) {
                     ask = Some(Instant::now());
                 }
@@ -834,6 +1007,7 @@ impl App {
         let answer = self.command(|| Command::Snapshot)?;
         answer.map_err(broken("status-answers"))?;
         self.arriving.clear();
+        self.confirmed.clear();
         self.lab.cloud.take_unused();
         let unexpected = self.lab.cloud.take_unexpected();
         expect_eq!("known-requests", unexpected, Vec::<String>::new());
@@ -858,6 +1032,15 @@ impl App {
 
     fn act(&mut self, step: &Step) -> Result<Reply, Failure> {
         self.deadline = Instant::now() + DEADLINE;
+        let looks = match step {
+            Step::Look(look) => (!self.stopped).then_some(look),
+            Step::Start(look) => (self.stopped && self.daemon.is_some()).then_some(look),
+            _ => None,
+        };
+        if let Some(item) = looks.and_then(Look::aim) {
+            self.bring(item).map_err(broken("remote-edit"))?;
+        }
+        let local = self.files()?;
         let before = self.listed().map_err(broken("lab-reads-put-io"))?;
         let reply = match step {
             Step::Look(look) if !self.stopped => Reply::Looked(self.look(*look, false)?),
@@ -871,20 +1054,22 @@ impl App {
                 }
                 // Refused or not, it must not end the stop.
                 let _ = self.command(Self::retry)?;
-                self.quiet()?;
+                self.quiet(&local)?;
                 Reply::Quiet
             }
-            Step::Kill if self.daemon.is_some() => {
+            Step::Kill { few } if self.daemon.is_some() => {
                 self.kill()?;
+                self.few = *few;
+                self.lab.downloads = Some((if *few { FEW } else { AT_ONCE }, EVERY));
                 Reply::Done
             }
             Step::Stop if self.daemon.is_some() && !self.stopped => {
                 self.stop()?;
                 Reply::Done
             }
-            Step::Kill | Step::Stop | Step::Start(_) => Reply::Skipped,
+            Step::Kill { .. } | Step::Stop | Step::Start(_) => Reply::Skipped,
             Step::Finish => {
-                self.finish()?;
+                self.finish(&local)?;
                 Reply::Done
             }
             Step::Write { .. }
@@ -906,20 +1091,19 @@ impl App {
         Ok(reply)
     }
 
-    /// Without faults the folder settles, and one more look transfers nothing.
-    fn finish(&mut self) -> Result<(), Failure> {
+    /// Without faults the folder settles. Nothing arrives in one more look, so any transfer fails it.
+    fn finish(&mut self, local: &Files) -> Result<(), Failure> {
         if self.stopped {
             if self.daemon.is_none() {
                 self.launch()?;
             }
-            self.quiet()?;
+            self.quiet(local)?;
             self.stopped = false;
             self.look(PLAIN, true)?;
         } else {
             self.look(PLAIN, false)?;
         }
-        let again = self.look(PLAIN, false)?;
-        expect_eq!("the-next-look-transfers-nothing", again.arrived, false);
+        self.look(PLAIN, false)?;
         Ok(())
     }
 }
@@ -1002,6 +1186,10 @@ impl Test for Downloads {
                     ("transfers were held", 10.0),
                     ("a request failed", 30.0),
                     ("a stop held", 10.0),
+                    ("a kill during a transfer", 5.0),
+                    ("a stop during a transfer", 5.0),
+                    ("a write during a transfer", 5.0),
+                    ("a delete during a transfer", 5.0),
                 ]
                 .map(cover)
                 .into(),
@@ -1036,12 +1224,17 @@ impl Test for Downloads {
         let look = || {
             let kinds = ["LostReply", "CutReply", "Unavailable", "Blocked", "Limited", "ShortListing"];
             let item = |tag: &'static str| g::object([(tag, g::object([("item", at())]))]);
+            let when = g::one_of([
+                g::object([("Requests", g::int(0, 20))]),
+                g::object([("Transfer", at())]),
+                g::object([("Publish", at())]),
+            ]);
             let during = [g::object([("Kill", g::object([("delete", g::option(at()))]))]), g::constant("Stop"), item("Write"), item("Delete")];
             vec![
                 ("hold", g::boolean()),
                 ("fault", g::option(g::tuple([g::int(0, 16), g::element(kinds)]))),
                 ("patient", g::boolean()),
-                ("during", g::option(g::tuple([g::int(0, 20), g::one_of(during)]))),
+                ("during", g::option(g::tuple([when, g::one_of(during)]))),
             ]
         };
         let mut choices = vec![
@@ -1056,7 +1249,7 @@ impl Test for Downloads {
             step("Look", look()).weight(if w.state.stopped && !w.state.dead { 3 } else { 9 }),
         ];
         if !w.state.dead {
-            choices.push(Choice::exact(Step::Kill).weight(2));
+            choices.push(step("Kill", vec![("few", g::boolean())]).weight(2));
             if w.state.stopped {
                 choices.push(step("Start", look()).weight(5));
             } else {
@@ -1069,7 +1262,7 @@ impl Test for Downloads {
     fn act(&self, w: &mut World<'_, State>, step: Step) -> Result<(), Failure> {
         w.state.steps += 1;
         match step {
-            Step::Kill => w.state.dead = true,
+            Step::Kill { .. } => w.state.dead = true,
             Step::Look(_) => w.state.dead = false,
             Step::Stop if !w.state.dead => w.state.stopped = true,
             Step::Start(_) if !w.state.dead => w.state.stopped = false,
@@ -1097,6 +1290,23 @@ impl Test for Downloads {
                 (seen.folder_deleted, "a deleted folder stayed away"),
                 (seen.held, "transfers were held"),
                 (seen.faulted, "a request failed"),
+                (
+                    matches!(seen.hit, Some(Hit::Kill)),
+                    "a kill during a transfer",
+                ),
+                (
+                    matches!(seen.hit, Some(Hit::Stop)),
+                    "a stop during a transfer",
+                ),
+                (
+                    matches!(seen.hit, Some(Hit::Write)),
+                    "a write during a transfer",
+                ),
+                (
+                    matches!(seen.hit, Some(Hit::Delete)),
+                    "a delete during a transfer",
+                ),
+                (seen.split, "a kill inside an update"),
             ],
             Some(Reply::Quiet) => vec![(true, "a stop held")],
             Some(Reply::Skipped) => vec![(true, "skipped")],

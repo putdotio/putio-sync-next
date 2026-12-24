@@ -88,6 +88,11 @@ impl Model {
         top.is_some_and(|top| self.last.keys().any(|path| path.starts_with(top)))
     }
 
+    /// Whether a new version of this file arrives.
+    pub fn accepts(&self, path: &Path) -> bool {
+        !self.files.get(path).is_some_and(|bytes| mine(bytes)) && !self.lost_folder(path)
+    }
+
     /// A file arrives unless the user has one there, deleted this version or deleted its folder.
     pub fn settle(&self, remote: &Remote) -> Settled {
         let mut settled = Settled {
