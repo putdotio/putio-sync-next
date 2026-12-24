@@ -9,7 +9,7 @@ use std::io;
 use unicode_normalization::UnicodeNormalization;
 
 const MARKER: &str = ".putio-sync-root";
-const MAX_BYTES: usize = 255;
+pub(crate) const MAX_BYTES: usize = 255;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +154,17 @@ impl NameMap {
         unowned: impl IntoIterator<Item = &'a str>,
         remaining: usize,
     ) -> Plan {
+        self.plan_first(|_| false, siblings, unowned, remaining)
+    }
+
+    /// Plan like `plan`, but let some siblings choose their names before the others.
+    pub(crate) fn plan_first<'a>(
+        &self,
+        first: impl Fn(u64) -> bool,
+        siblings: impl IntoIterator<Item = (u64, &'a str)>,
+        unowned: impl IntoIterator<Item = &'a str>,
+        remaining: usize,
+    ) -> Plan {
         let mut proposed = self.clone();
         let mut blocked = BTreeMap::new();
         let mut names = BTreeMap::new();
@@ -167,6 +178,8 @@ impl NameMap {
         taken.insert(key(MARKER));
         taken.extend(self.by_local.keys().map(|s| key(s)));
         let limit = remaining.min(MAX_BYTES);
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|(id, _)| !first(*id));
         for (id, remote) in names {
             if blocked.contains_key(&id) {
                 continue;

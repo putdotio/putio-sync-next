@@ -1,5 +1,7 @@
+use super::Filters;
 use crate::planner::Version;
 pub use putio_sdk::FileId;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Entry {
     pub id: FileId,
     pub parent: FileId,
+    /// Any name that put.io lists.
     pub name: String,
     pub directory: bool,
     pub version: Option<Version>,
@@ -49,10 +52,45 @@ pub struct Catalog {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Node {
-    pub ancestors: Vec<u64>,
+    pub parent: Option<u64>,
+    /// How many folders are above it.
+    pub depth: usize,
     pub path: PathBuf,
     pub directory: bool,
     pub version: Option<Version>,
+}
+
+const MAX_NAME: usize = 4096;
+
+/// The name of an item in every path: exactly one ordinary component, so that no item can leave its
+/// folder. A folder whose name had to change also gets its ID, which keeps it apart from a normal
+/// folder with the changed name.
+pub fn listed_name(id: FileId, name: &str, directory: bool) -> Cow<'_, str> {
+    let cut = &name[..name.floor_char_boundary(MAX_NAME)];
+    let refused = |c: char| c == '/' || c.is_control();
+    let safe = if matches!(cut, "" | "." | "..") {
+        "_".into()
+    } else if cut.contains(refused) {
+        cut.replace(refused, "_").into()
+    } else {
+        Cow::Borrowed(cut)
+    };
+    if !directory || safe == name {
+        return safe;
+    }
+    let suffix = format!("-{}", id.get());
+    let end = safe.floor_char_boundary(crate::filenames::MAX_BYTES - suffix.len());
+    format!("{}{suffix}", &safe[..end]).into()
+}
+
+/// An item below a folder pair, with its path in that pair.
+pub(super) struct Below<'a> {
+    pub id: u64,
+    pub node: &'a Node,
+    pub path: &'a Path,
+    /// Whether a folder above it is excluded.
+    pub hidden: bool,
+    pub excluded: bool,
 }
 
 impl Catalog {
@@ -71,7 +109,8 @@ impl Catalog {
         catalog.entries.insert(
             FileId::ROOT.get(),
             Node {
-                ancestors: vec![],
+                parent: None,
+                depth: 0,
                 path: PathBuf::from("/"),
                 directory: true,
                 version: None,
@@ -81,21 +120,16 @@ impl Catalog {
             let id = entry.id.get();
             let parent = entry.parent.get();
             let node = catalog.directory(parent)?;
-            if matches!(entry.name.as_str(), "" | "." | "..")
-                || entry.name.contains('/')
-                || entry.name.chars().any(char::is_control)
-                || node.ancestors.len() >= 64
-                || catalog.entries.contains_key(&id)
-            {
+            if catalog.entries.contains_key(&id) {
                 return Err(invalid());
             }
-            let mut ancestors = node.ancestors.clone();
-            ancestors.push(parent);
-            let path = node.path.join(entry.name);
+            let name = listed_name(entry.id, &entry.name, entry.directory);
+            let (path, depth) = (node.path.join(&*name), node.depth + 1);
             catalog.entries.insert(
                 id,
                 Node {
-                    ancestors,
+                    parent: Some(parent),
+                    depth,
                     path,
                     directory: entry.directory,
                     version: entry.version.filter(|_| !entry.directory),
@@ -123,7 +157,7 @@ impl Catalog {
     pub(crate) fn folder_of(&self, root: u64, id: u64) -> Option<&std::path::Path> {
         let entry = self.entries.get(&id)?;
         let base = &self.entries.get(&root)?.path;
-        let inside = !entry.directory && entry.ancestors.contains(&root);
+        let inside = !entry.directory && self.inside(root, id);
         entry
             .path
             .strip_prefix(base)
@@ -140,13 +174,13 @@ impl Catalog {
     pub(super) fn place(&self, id: u64) -> Option<(u64, &str)> {
         let entry = self.entries.get(&id).filter(|entry| !entry.directory)?;
         let name = entry.path.file_name()?.to_str()?;
-        Some((*entry.ancestors.last()?, name))
+        Some((entry.parent?, name))
     }
 
     /// Whether this folder lists the item itself.
     pub(crate) fn lists(&self, folder: u64, id: u64) -> bool {
         let entry = self.entries.get(&id);
-        entry.is_some_and(|entry| entry.ancestors.last() == Some(&folder))
+        entry.is_some_and(|entry| entry.parent == Some(folder))
     }
 
     pub(crate) fn contains(&self, id: u64) -> bool {
@@ -186,9 +220,9 @@ impl Catalog {
     pub(crate) fn files_in(&self, folders: &BTreeSet<u64>) -> BTreeMap<(u64, String), (u64, &str)> {
         let mut found = BTreeMap::new();
         for (&id, node) in &self.entries {
-            let parent = node.ancestors.last().filter(|id| folders.contains(id));
+            let parent = node.parent.filter(|id| folders.contains(id));
             let name = node.path.file_name().and_then(|name| name.to_str());
-            if let (Some(&parent), Some(name)) = (parent, name) {
+            if let (Some(parent), Some(name)) = (parent, name) {
                 let file = (!node.directory).then_some((id, name));
                 found
                     .entry((parent, crate::filenames::key(name)))
@@ -202,26 +236,67 @@ impl Catalog {
 
     /// Whether an item lies anywhere below this folder.
     pub(crate) fn inside(&self, folder: u64, id: u64) -> bool {
-        let entry = self.entries.get(&id);
-        entry.is_some_and(|entry| entry.ancestors.contains(&folder))
+        let Some(top) = self.entries.get(&folder).map(|node| node.depth) else {
+            return false;
+        };
+        let mut above = self.above(id);
+        above.find(|(_, node)| node.depth <= top).map(|(id, _)| id) == Some(folder)
     }
 
-    /// The folders between this folder and an item, from the top.
+    /// Every folder above an item, from the bottom.
+    fn above(&self, id: u64) -> impl Iterator<Item = (u64, &Node)> {
+        let up = |node: &Node| Some((node.parent?, self.entries.get(&node.parent?)?));
+        let first = self.entries.get(&id).and_then(up);
+        std::iter::successors(first, move |(_, node)| up(node))
+    }
+
+    /// The items below `top` by ID, or only those directly in it. `top` is `root` or a folder inside
+    /// it that is not excluded. The cost does not grow with the depth of each item.
+    pub(super) fn below(
+        &self,
+        root: u64,
+        top: u64,
+        deep: bool,
+        filters: &Filters,
+    ) -> io::Result<Vec<Below<'_>>> {
+        let base = &self.directory(root)?.path;
+        let start = self.directory(top)?.depth;
+        let wanted = |node: &Node| node.parent == Some(top) || (deep && node.depth > start);
+        let nodes = self.entries.iter().filter(|(_, node)| wanted(node));
+        let mut nodes: Vec<_> = nodes.collect();
+        nodes.sort_by_key(|(_, node)| node.depth);
+        let mut folders = BTreeMap::from([(top, false)]);
+        let mut found = Vec::with_capacity(nodes.len());
+        for (&id, node) in nodes {
+            let Some(&hidden) = node.parent.and_then(|id| folders.get(&id)) else {
+                continue;
+            };
+            let path = node.path.strip_prefix(base).map_err(io::Error::other)?;
+            let excluded = hidden || filters.matches(path, node.directory);
+            if deep && node.directory {
+                folders.insert(id, excluded);
+            }
+            found.push(Below {
+                id,
+                node,
+                path,
+                hidden,
+                excluded,
+            });
+        }
+        found.sort_unstable_by_key(|item| item.id);
+        Ok(found)
+    }
+
+    /// The folders between this folder and an item, from the bottom.
     pub(crate) fn folders_above(
         &self,
         root: u64,
         id: u64,
     ) -> impl Iterator<Item = (u64, &std::path::Path)> {
-        let above = self.entries.get(&id).map(|entry| &entry.ancestors);
-        let above = above.into_iter().flatten();
-        let base = self.entries.get(&root).map(|entry| &entry.path);
-        above
-            .skip_while(move |&&folder| folder != root)
-            .skip(1)
-            .filter_map(move |folder| {
-                let path = self.entries.get(folder)?.path.strip_prefix(base?).ok()?;
-                Some((*folder, path))
-            })
+        let base = self.entries.get(&root).filter(|_| self.inside(root, id));
+        let above = self.above(id).take_while(move |(id, _)| *id != root);
+        above.filter_map(move |(id, node)| Some((id, node.path.strip_prefix(&base?.path).ok()?)))
     }
 
     pub(crate) fn versions(&self) -> impl Iterator<Item = (u64, Version)> {
@@ -245,13 +320,13 @@ impl Catalog {
 
     pub(crate) fn occupies_name(&self, id: u64, parent: u64, name: &str) -> bool {
         let node = self.entries.get(&id);
-        node.is_some_and(|node| node.ancestors.last() == Some(&parent)) && self.has_name(id, name)
+        node.is_some_and(|node| node.parent == Some(parent)) && self.has_name(id, name)
     }
 
     pub(crate) fn matches_file(&self, id: u64, parent: u64, name: &str) -> bool {
         self.entries.get(&id).is_some_and(|node| {
             !node.directory
-                && node.ancestors.last() == Some(&parent)
+                && node.parent == Some(parent)
                 && node.path.file_name().is_some_and(|leaf| leaf == name)
         })
     }
@@ -263,7 +338,7 @@ impl Catalog {
             && self.matches_file(id, parent, name)
             && !self.entries.iter().any(|(&other, node)| {
                 other != id
-                    && node.ancestors.last() == Some(&parent)
+                    && node.parent == Some(parent)
                     && node
                         .path
                         .file_name()
@@ -294,9 +369,8 @@ impl Catalog {
         after: Option<u64>,
     ) -> io::Result<impl Iterator<Item = (u64, &std::path::Path)>> {
         self.directory(parent)?;
-        let visible = move |id, node: &Node| {
-            node.directory && (id == parent || node.ancestors.last() == Some(&parent))
-        };
+        let visible =
+            move |id, node: &Node| node.directory && (id == parent || node.parent == Some(parent));
         if let Some(id) = after
             && !visible(id, self.directory(id)?)
         {
@@ -309,13 +383,7 @@ impl Catalog {
     }
 
     pub(super) fn overlaps(&self, a: u64, b: u64) -> bool {
-        let contains = |parent, child| {
-            parent == FileId::ROOT.get()
-                || self
-                    .entries
-                    .get(&child)
-                    .is_some_and(|node| node.ancestors.contains(&parent))
-        };
+        let contains = |parent, child| parent == FileId::ROOT.get() || self.inside(parent, child);
         a == b || contains(a, b) || contains(b, a)
     }
 

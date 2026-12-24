@@ -10,7 +10,7 @@ pub struct File {
     pub id: FileId,
     /// Containing folder, absent for the root.
     pub parent: Option<FileId>,
-    /// Original server name. Validate it before using it as a local path.
+    /// Original server name, which can be empty. Validate it before using it as a local path.
     pub name: String,
     /// True for a folder.
     pub folder: bool,
@@ -60,7 +60,7 @@ impl File {
         Ok(Self {
             id,
             parent,
-            name: text(&data["name"])?.into(),
+            name: data["name"].as_str().ok_or_else(Error::contract)?.into(),
             folder,
             size: number(&data["size"])?,
             updated_at: match data.get("updated_at") {

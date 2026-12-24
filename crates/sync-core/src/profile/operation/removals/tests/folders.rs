@@ -618,6 +618,27 @@ fn a_file_that_cannot_leave_does_not_reserve_its_name() -> io::Result<()> {
     Ok(())
 }
 
+/// The new version of a deleted file arrived in another folder, which then gets the old name back.
+#[test]
+fn an_old_deletion_never_breaks_the_move_of_a_new_version() -> io::Result<()> {
+    let first = [
+        SHOW,
+        (2, 10, "a", Some(&b"one"[..])),
+        (3, 10, "b", Some(&b"two"[..])),
+    ];
+    let newer = (2, 10, "a", Some(&b"newer"[..]));
+    let mut pair = Pair::holds(&first)?;
+    fs::remove_file(pair.local.join("Show/a"))?;
+    assert_eq!(pair.sees(&[SERIES, newer, first[2]])?, [2]);
+    let listed = [SHOW, newer, first[2]];
+    pair.sees(&listed)?;
+    assert_eq!(fs::read(pair.local.join("Show/a"))?, b"newer");
+    assert_eq!(fs::read(pair.local.join("Show/b"))?, b"two");
+    assert_eq!(pair.offered()?, [0; 0]);
+    pair.reopen()?;
+    Ok(())
+}
+
 /// Folders and files change their names, places and bytes at random. Meanwhile the user edits,
 /// deletes and moves files, downloads stop halfway, and Sync dies in the middle of a move.
 #[test]
@@ -695,21 +716,22 @@ fn random_history(seed: u64) -> io::Result<()> {
     let mut pair = Pair::new(&[])?;
     // The bytes that must still be here, and the downloaded bytes of each file.
     let (mut kept, mut had) = (BTreeSet::<String>::new(), BTreeMap::<u64, String>::new());
-    // Where each file was when Sync last saw it. A new file replaces a deleted one there.
-    let mut seen = BTreeMap::<u64, (u64, String)>::new();
+    // Where put.io had each file. A new file replaces a deleted one there.
+    let mut seen = BTreeMap::<u64, BTreeSet<(u64, String)>>::new();
     let (mut history, mut next) = (Vec::new(), 0);
     // Folders that the user deleted or moved, and new files in new folders that must arrive.
     let (mut left, mut fresh) = (BTreeSet::<String>::new(), Vec::<(u64, String)>::new());
     for step in 0..8 {
         let order = listing_of(&items).expect("a tree");
+        for item in &items {
+            let place = (item.parent, item.name.clone());
+            seen.entry(item.id).or_default().insert(place);
+        }
         let list = |item: &&Remote| {
             let bytes = item.bytes.as_deref().map(str::as_bytes);
             entry(item.id, item.parent, &item.name, bytes)
         };
         pair.catalog = complete(order.iter().map(list))?;
-        for item in &items {
-            seen.insert(item.id, (item.parent, item.name.clone()));
-        }
         if step > 0 && pick(4) == 0 {
             let stop = [Boundary::Moving, Boundary::Moved, Boundary::Recording][pick(3)];
             let died = pair.once(Some((stop, pick(2)))).is_err();
@@ -763,9 +785,9 @@ fn random_history(seed: u64) -> io::Result<()> {
                     Err(error) if error.to_string().contains("checks both again") => continue,
                     done => done?,
                 };
-                for (id, (parent, name)) in &seen {
+                for (id, places) in &seen {
                     let gone = items.iter().all(|item| item.id != *id);
-                    if gone && (*parent, name) == (item.parent, &item.name) {
+                    if gone && places.contains(&(item.parent, item.name.clone())) {
                         kept.remove(had.get(id).unwrap_or(&bytes));
                     }
                 }

@@ -82,20 +82,23 @@ impl Filters {
     }
 
     pub fn excluded(&self, relative: &Path) -> bool {
-        relative.ancestors().any(|path| {
-            path.file_name().is_some_and(|name| {
-                [
-                    ".DS_Store",
-                    "Thumbs.db",
-                    "desktop.ini",
-                    super::local::MARKER,
-                ]
-                .iter()
-                .any(|item| name.eq_ignore_ascii_case(item))
-                    || super::local::staging_name(name)
-                    || self.paths.is_match(path)
-            })
-        })
+        relative.ancestors().any(|path| self.matches(path, false))
+    }
+
+    /// Whether a rule names this item itself, not a folder above it.
+    pub(super) fn matches(&self, path: &Path, directory: bool) -> bool {
+        path.file_name().is_some_and(|name| {
+            [
+                ".DS_Store",
+                "Thumbs.db",
+                "desktop.ini",
+                super::local::MARKER,
+            ]
+            .iter()
+            .any(|item| name.eq_ignore_ascii_case(item))
+                || super::local::staging_name(name)
+                || self.paths.is_match(path)
+        }) || (directory && self.subtrees.is_match(path))
     }
 
     pub fn excluded_directory(&self, relative: &Path) -> bool {

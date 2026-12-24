@@ -62,7 +62,12 @@ impl Profile {
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<BTreeSet<u64>> {
-        let ready = std::mem::take(&mut scan.moves.ready);
+        let mut ready = std::mem::take(&mut scan.moves.ready);
+        // The same survey can have recorded an older deletion of the file after its scan.
+        ready.retain(|next| {
+            let known = self.journal.last_download(key, next.id);
+            known.is_some_and(|op| !op.is_removed() && op.receipt() == Some(next.file))
+        });
         if ready.is_empty() || !self.journal.can_resume(key) {
             return Ok(BTreeSet::new());
         }

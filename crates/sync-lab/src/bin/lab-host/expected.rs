@@ -117,24 +117,25 @@ impl Folders<'_> {
             .iter()
             .filter(|item| Some(item.parent) == parent && item.name != MARKER)
             .collect();
-        remote.sort_by_key(|item| item.id);
+        // Folders get their names before files.
+        remote.sort_by_key(|item| (!item.folder, item.id));
         let mut taken: BTreeSet<_> = local.keys().map(|name| key(name)).collect();
         taken.insert(key(MARKER));
 
         for item in &remote {
-            let alone = remote
-                .iter()
-                .filter(|other| other.name == item.name)
-                .count()
-                == 1;
-            if let Some(folder) = local.get(item.name.as_str()) {
+            let folders = remote.iter().filter(|other| other.folder);
+            let folders = folders.filter(|other| other.name == item.name).count();
+            let existing = local.get(item.name.as_str());
+            // A file never competes with a folder for a folder on this computer.
+            let beside = existing == Some(&true) && !item.folder && folders > 0;
+            if let Some(folder) = existing.filter(|_| !beside) {
                 let path = at.join(&item.name);
                 let unread = self.same_size(item, &remote, &path);
                 if unread {
                     expected.unread.insert((path.clone(), Some(item.id)));
                 }
                 let bytes = self.local.get(&path).and_then(Option::as_ref);
-                if alone && *folder && item.folder {
+                if folders == 1 && *folder && item.folder {
                     downloads |= self.level(&path, Some(item.id), named, expected);
                 } else if unread && self.bytes.get(&item.id) == bytes {
                     expected.matched += 1;

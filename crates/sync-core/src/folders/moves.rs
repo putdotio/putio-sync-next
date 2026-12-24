@@ -1,7 +1,7 @@
 //! Files whose recorded place differs from the place that put.io lists. A record follows a file that
 //! is already there. Sync moves an unchanged file that is still at its old place.
 
-use super::plan::{Observed, Subfolder};
+use super::plan::{Observed, Subfolder, room};
 use super::{Catalog, Filters, PlanItem, Stamp};
 use crate::filenames::{Mapping, keeps_name, key, local_name};
 use crate::planner::{Action, Kind, Local, Receipt};
@@ -139,6 +139,7 @@ enum Name {
 pub(super) struct View<'a, 'o> {
     pub catalog: &'a Catalog,
     pub root: u64,
+    pub base: &'a Path,
     pub installed: &'a BTreeMap<u64, Installed<'a>>,
     pub local: &'a BTreeMap<PathBuf, Local>,
     pub places: &'a BTreeMap<u64, &'a PathBuf>,
@@ -330,7 +331,9 @@ impl<'a> View<'a, '_> {
             let reason = match (content, local) {
                 (Some(None), _) => continue,
                 (Some(Some(content)), Some(local))
-                    if content == known.file.content && folder.iter().all(usable) =>
+                    if content == known.file.content
+                        && folder.iter().all(usable)
+                        && local.len() <= room(self.base, folder) =>
                 {
                     let remote = name.to_owned();
                     let next = Move {

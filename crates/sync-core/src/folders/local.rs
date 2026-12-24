@@ -797,6 +797,9 @@ impl Root {
     }
 }
 
+/// A folder this many levels down fails the whole scan.
+pub(super) const LEVELS: usize = 64;
+
 pub(super) fn walk(
     dir: &File,
     prefix: &Path,
@@ -805,7 +808,7 @@ pub(super) fn walk(
     deep: bool,
     visit: &mut impl FnMut(&Path, FileType, &Stat) -> io::Result<()>,
 ) -> io::Result<()> {
-    if prefix.components().count() >= 64 {
+    if prefix.components().count() >= LEVELS {
         return Err(io::Error::other("Folder preview exceeds 64 levels."));
     }
     let possible_stage = match staging {
