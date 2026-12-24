@@ -30,11 +30,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Install rustup
-        if: runner.os == 'macOS'
-        run: |
-          brew install rustup
-          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
       - name: Fetch locked probe and packaging dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
