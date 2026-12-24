@@ -13,7 +13,7 @@ fn hosted() -> io::Result<PathBuf> {
         || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || env::var("RUNNER_OS").as_deref() != Ok("macOS")
     {
-        return Err(io::Error::other("Requires a disposable macOS runner"));
+        return Err(io::Error::other("Requires a GitHub Actions macOS runner"));
     }
     let temp = env::var_os("RUNNER_TEMP").ok_or_else(|| io::Error::other("Missing runner temp"))?;
     Path::new(&temp).canonicalize()
