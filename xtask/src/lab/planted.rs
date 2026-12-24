@@ -65,7 +65,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 44] = [
+const BUGS: &[Bug] = &[
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -241,6 +241,22 @@ const BUGS: [Bug; 44] = [
         from: "if self.shared_wait",
         to: "if false",
         catch: Catch::Test("downloads", "a_lost_network_uses_no_attempts"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a wait from put.io has no upper bound",
+        file: JOURNAL,
+        from: "|latest| until.min(latest)",
+        to: "|_| until",
+        catch: Catch::Test("downloads", "a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a wait that is too long stays saved when the profile opens",
+        file: JOURNAL,
+        from: "Deadlines::read(&tx, scope, SystemTime::now())?;",
+        to: "let _ = scope;",
+        catch: Catch::Core("profile::journal::tests::opening_a_profile_starts_the_last_hour_of_both_saved_waits"),
     },
     Bug {
         breaks: STOPS,
@@ -671,7 +687,7 @@ mod tests {
     #[test]
     fn every_planted_bug_still_fits_the_sources() {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for bug in &BUGS {
+        for bug in BUGS {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
         }

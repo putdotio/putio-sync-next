@@ -106,7 +106,7 @@ fn configured(base: &Path, pairs: &[(&str, u64)]) -> io::Result<std::path::PathB
 }
 
 fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon> {
-    spawn_at(path, api, input, 1_900_000_000)
+    spawn_at(path, api, input, 1_700_000_000)
 }
 
 fn spawn_at(path: &Path, api: &Server, input: &[u8], seconds: u64) -> io::Result<Daemon> {
@@ -161,7 +161,7 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
         );
     }
     let silent = Server::new([]);
-    let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_599)?;
+    let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_000_599)?;
     waiting.wait_for_ipc(&path)?;
     let blocked = settled(&path)?;
     assert!(blocked.warning.unwrap().contains("Rate limited"));
@@ -189,7 +189,7 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
         root(),
         ok(VALIDATE, USER),
     ]);
-    let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_900_000_600)?;
+    let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_700_000_600)?;
     restarted.wait_for_ipc(&path)?;
     assert!(settled(&path)?.stopped);
     call(&path, Command::Start)?;
@@ -202,9 +202,10 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
 }
 
 #[test]
-fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Result<()> {
+fn unusual_reset_remains_visible_and_ends_after_one_hour() -> io::Result<()> {
     use sync_client::{Command, call};
-    for reset in [1_900_086_400_u64, 1_900_000_600_000] {
+    for reset in [1_700_086_400_u64, 1_700_000_600_000] {
+        let until = 1_700_003_600;
         let dir = tempfile::tempdir()?;
         let path = configured(&dir.path().canonicalize()?, &[])?;
         let api = Server::new([Reply {
@@ -217,16 +218,16 @@ fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Res
         drop(daemon);
         api.done();
         let silent = Server::new([]);
-        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_600)?;
+        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_003_599)?;
         waiting.wait_for_ipc(&path)?;
         let warning = settled(&path)?.warning.unwrap();
-        assert!(warning.contains(&reset.to_string()), "{warning}");
+        assert!(warning.contains(&until.to_string()), "{warning}");
         assert!(warning.contains("clock"), "{warning}");
         assert!(call(&path, Command::Folders).is_err());
         drop(waiting);
         silent.done();
         let api = Server::new([ok(VALIDATE, USER)]);
-        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), reset)?;
+        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), until)?;
         restarted.wait_for_ipc(&path)?;
         assert_eq!(settled(&path)?.account, Some(7));
         drop(restarted);
@@ -464,7 +465,7 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
     let dir = tempfile::tempdir()?;
     let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
     let api = Server::new([]);
-    let mut bad = awaiting_input(&path, &api, 1_900_000_000)?;
+    let mut bad = awaiting_input(&path, &api, 1_700_000_000)?;
     let timeout = bad.wait_until(&path, Instant::now()).unwrap_err();
     assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
     assert_eq!(

@@ -876,6 +876,53 @@ fn a_long_pause_from_put_io_is_shown_until_it_ends() -> io::Result<()> {
     }
 }
 
+#[test]
+fn a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it() -> io::Result<()> {
+    const YEAR: u64 = 365 * 24 * 3600;
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let shown = |daemon: &Daemon| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let warning = daemon.call(Command::Snapshot)?.warning;
+            let warning = warning.unwrap_or_default();
+            if let Some((_, pause)) = warning.split_once("a pause of ") {
+                let minutes: u64 = pause.split(' ').next().unwrap().parse().unwrap();
+                assert!((50..=60).contains(&minutes), "{warning}");
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "no warning");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let saved = || {
+        let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+        let query = "SELECT seconds FROM deadlines WHERE scope='media'";
+        db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap()
+    };
+    case.lab.cloud.limit_media(Some(YEAR));
+    let daemon = case.pair()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+    db.execute("UPDATE deadlines SET seconds=seconds+?1", [YEAR as i64])
+        .unwrap();
+    drop(db);
+    let old = saved();
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let first = saved();
+    assert!(first < old);
+    thread::sleep(Duration::from_millis(1_100));
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    assert_eq!(saved(), first);
+    Ok(())
+}
+
 /// Seconds of processor time, as `ps` reports them.
 fn processor_time(process: u32) -> io::Result<f64> {
     let id = process.to_string();

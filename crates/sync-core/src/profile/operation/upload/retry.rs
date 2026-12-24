@@ -148,10 +148,9 @@ impl Schedule {
             return Ok(self);
         };
         let after = after.checked_add(elapsed).ok_or_else(invalid)?;
-        let minimum = limit.max(reply.rate_limit.map(|rate| rate.retry_at));
         Ok(Self::Waiting {
             failures,
-            after: after.max(minimum.unwrap_or(after)),
+            after: after.max(limit.unwrap_or(after)),
         })
     }
 }
@@ -241,7 +240,7 @@ impl Profile {
         }
         let mut waiting = self
             .journal
-            .waiting_uploads(account, self.deadlines().api()?)?;
+            .waiting_uploads(account, self.deadlines().api(self.now())?)?;
         waiting.sort_by_key(|(_, after)| *after);
         Ok(waiting)
     }
@@ -337,11 +336,8 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         let failures = progress.0.schedule.due((self.now)(), self.inspected)?;
         progress.0.schedule = Schedule::Ready;
         let current = |profile: &Profile, receipt| -> io::Result<Current> {
-            if profile
-                .deadlines()
-                .api()?
-                .is_some_and(|at| at > (self.now)())
-            {
+            let now = (self.now)();
+            if profile.deadlines().api(now)?.is_some_and(|at| at > now) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             Ok(Current::new(
@@ -356,13 +352,14 @@ impl<'a, Clock: Fn() -> SystemTime> Worker<'a, Clock> {
         let reserved = Schedule::reserve(failures, start)?;
         save(profile, progress.clone(), reserved)?;
         let failed = |profile: &Profile, error: &io::Error| {
+            let now = (self.now)();
             if let Some(rate) = sdk_error(error).and_then(|e| e.rate_limit) {
-                profile.deadlines().record_api(rate.retry_at)?;
+                profile.deadlines().record_api(rate.retry_at, now)?;
             }
             let next = reserved.failed(
                 error,
-                (self.now)().duration_since(start).unwrap_or_default(),
-                profile.deadlines().api()?,
+                now.duration_since(start).unwrap_or_default(),
+                profile.deadlines().api(now)?,
             )?;
             Ok::<_, io::Error>(if cancelled() { next.cancelled() } else { next })
         };

@@ -448,7 +448,7 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
         if partial_body {
             let profile = Profile::open(&case.root)?;
             assert_eq!(
-                profile.deadlines().api()?,
+                profile.deadlines().api(SystemTime::now())?,
                 Some(std::time::UNIX_EPOCH + Duration::from_secs(160))
             );
             set_clock(&case, 159999)?;

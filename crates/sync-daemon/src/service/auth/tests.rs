@@ -1025,3 +1025,45 @@ fn adapter_limits_origin_and_response_size() {
         api.done();
     });
 }
+
+#[test]
+fn a_huge_wait_ends_after_one_hour_without_a_restart() {
+    run(async {
+        for (status, header) in [
+            (
+                200,
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 9000000000000000000",
+            ),
+            (200, "X-RateLimit-Remaining: 0\r\nRetry-After: 31536000"),
+            (429, "Retry-After: 9000000000000000000"),
+        ] {
+            for back in [false, true] {
+                let far = || Reply {
+                    route: VALIDATE.into(),
+                    raw: format!(
+                        "HTTP/1.1 {status} Fixture\r\n{header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{USER}",
+                        USER.len()
+                    ),
+                };
+                let api = Server::new([ok(VALIDATE, USER), far(), far(), ok(VALIDATE, USER)]);
+                api.transport.set_time(1_900_000_000);
+                let mut auth = api.auth(&Memory::default());
+                auth.authenticate(read_token(TOKEN.as_bytes()).unwrap(), None)
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    assert_eq!(auth.verify().await.is_ok(), status == 200);
+                    if back {
+                        api.transport.set_time(1_800_000_000);
+                    }
+                    assert!(auth.ready().is_err());
+                    api.transport.advance(Duration::from_secs(3_599));
+                    assert!(auth.verify().await.is_err());
+                    api.transport.advance(Duration::from_secs(1));
+                }
+                auth.verify().await.unwrap();
+                api.done();
+            }
+        }
+    });
+}
