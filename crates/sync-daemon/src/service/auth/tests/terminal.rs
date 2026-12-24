@@ -202,9 +202,10 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
 }
 
 #[test]
-fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Result<()> {
+fn unusual_reset_remains_visible_and_ends_after_one_hour() -> io::Result<()> {
     use sync_client::{Command, call};
     for reset in [1_900_086_400_u64, 1_900_000_600_000] {
+        let until = 1_900_003_600;
         let dir = tempfile::tempdir()?;
         let path = configured(&dir.path().canonicalize()?, &[])?;
         let api = Server::new([Reply {
@@ -217,16 +218,16 @@ fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Res
         drop(daemon);
         api.done();
         let silent = Server::new([]);
-        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_600)?;
+        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_003_599)?;
         waiting.wait_for_ipc(&path)?;
         let warning = settled(&path)?.warning.unwrap();
-        assert!(warning.contains(&reset.to_string()), "{warning}");
+        assert!(warning.contains(&until.to_string()), "{warning}");
         assert!(warning.contains("clock"), "{warning}");
         assert!(call(&path, Command::Folders).is_err());
         drop(waiting);
         silent.done();
         let api = Server::new([ok(VALIDATE, USER)]);
-        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), reset)?;
+        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), until)?;
         restarted.wait_for_ipc(&path)?;
         assert_eq!(settled(&path)?.account, Some(7));
         drop(restarted);

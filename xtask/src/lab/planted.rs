@@ -65,7 +65,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 
 #[rustfmt::skip]
-const BUGS: [Bug; 43] = [
+const BUGS: [Bug; 44] = [
     Bug {
         breaks: FILES,
         name: "a download replaces a local file with the same name",
@@ -241,6 +241,14 @@ const BUGS: [Bug; 43] = [
         from: "if self.shared_wait",
         to: "if false",
         catch: Catch::Test("downloads", "a_lost_network_uses_no_attempts"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a wait from put.io has no upper bound",
+        file: JOURNAL,
+        from: "|latest| until.min(latest)",
+        to: "|_| until",
+        catch: Catch::Test("downloads", "a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it"),
     },
     Bug {
         breaks: STOPS,

@@ -46,8 +46,8 @@ fn range_download(
     }
     let now = sync_testkit::clock(root)?;
     if limits
-        .api()?
-        .max(limits.media()?)
+        .api(now)?
+        .max(limits.media(now)?)
         .is_some_and(|after| now < after)
     {
         return Err(io::ErrorKind::WouldBlock.into());
@@ -71,11 +71,10 @@ fn range_download(
                     .collect(),
                 body: Vec::new(),
             };
-            if let Some(limit) =
-                head.rate_limit(sync_testkit::clock(root).map_err(io::Error::other)?)
-            {
+            let now = sync_testkit::clock(root).map_err(io::Error::other)?;
+            if let Some(limit) = head.rate_limit(now) {
                 limits
-                    .record_api(limit.retry_at)
+                    .record_api(limit.retry_at, now)
                     .map_err(io::Error::other)?;
                 sync_testkit::save_barrier(root, "RangeQuota").map_err(io::Error::other)?;
             }
@@ -312,8 +311,8 @@ impl DownloadWakeups {
             }
         }
         let limits = profile.deadlines();
-        let api = limits.api()?.filter(|at| *at > now);
-        let media = limits.media()?.filter(|at| *at > now);
+        let api = limits.api(now)?.filter(|at| *at > now);
+        let media = limits.media(now)?.filter(|at| *at > now);
         let mut next = None;
         for request in pending {
             let retry = match profile.operation(account, &request)?.retry {
@@ -382,8 +381,8 @@ fn resume_stream(
     }
     let now = sync_testkit::clock(root)?;
     let limits = profile.deadlines();
-    if limits.api()?.is_some_and(|after| now < after)
-        || (limits.media()?.is_some_and(|after| now < after)
+    if limits.api(now)?.is_some_and(|after| now < after)
+        || (limits.media(now)?.is_some_and(|after| now < after)
             && profile.stream_needs_media(account, request)?)
     {
         return Ok(ControlFlow::Continue(()));
@@ -458,7 +457,7 @@ pub(super) fn dispatch(
             if root.join("range-download").try_exists()? {
                 let limits = profile.deadlines();
                 let now = sync_testkit::clock(root)?;
-                if limits.api()?.is_some_and(|after| now < after) {
+                if limits.api(now)?.is_some_and(|after| now < after) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 let expected = range_bytes(root, None)?;

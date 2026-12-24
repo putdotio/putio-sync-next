@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FIRST: &str = "0123456789abcdef0123456789abcdef";
 const SECOND: &str = "123456789abcdef0123456789abcdef0";
@@ -349,4 +349,43 @@ pub(in crate::profile) mod directory_sync {
         matches!(error, Some(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == ffi::SQLITE_IOERR_DIR_FSYNC)
     }
+}
+
+#[test]
+fn a_saved_wait_ends_within_one_hour_also_after_a_clock_change() -> io::Result<()> {
+    let hour = Duration::from_secs(3600);
+    let start = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    for far in [1_900_003_601, 1_900_000_600_000, i64::MAX] {
+        let dir = profile()?;
+        for scope in ["api", "media"] {
+            database(dir.path())
+                .execute(
+                    "INSERT INTO deadlines VALUES (?1,?2,999999999)",
+                    params![scope, far],
+                )
+                .unwrap();
+        }
+        let expect = |now, until| -> io::Result<()> {
+            let limits = Profile::open(dir.path())?.deadlines();
+            assert_eq!(limits.api(now)?, Some(until));
+            assert_eq!(limits.media(now)?, Some(until));
+            Ok(())
+        };
+        expect(start, start + hour)?;
+        expect(start + hour / 2, start + hour)?;
+        expect(start + hour, start + hour)?;
+
+        let back = start - 9_000 * hour;
+        expect(back, back + hour)?;
+        expect(back + hour / 2, back + hour)?;
+
+        let limits = Profile::open(dir.path())?.deadlines();
+        let again = back + hour;
+        let far = UNIX_EPOCH + Duration::from_secs(u64::try_from(far).unwrap());
+        limits.record_api(far, again)?;
+        limits.record_media(far, again)?;
+        drop(limits);
+        expect(again, again + hour)?;
+    }
+    Ok(())
 }

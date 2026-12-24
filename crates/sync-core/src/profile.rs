@@ -12,7 +12,7 @@ use std::time::SystemTime;
 mod journal;
 mod operation;
 mod reads;
-pub use journal::{Boundary, Deadlines, MediaTicket};
+pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
     EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
     Retry, Source, Started, Survey, upload,
