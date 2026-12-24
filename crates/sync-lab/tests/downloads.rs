@@ -802,22 +802,48 @@ fn all_downloads_share_a_limit_that_can_change_at_any_time() -> io::Result<()> {
         let revision = daemon.call(Command::Snapshot)?.revision;
         daemon.call(Command::SetLimit { revision, kib })
     };
+    let received = || -> io::Result<u64> {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+        let downloads = pairs.filter_map(|pair| pair.downloads);
+        Ok(downloads.map(|found| found.received).sum())
+    };
+    // The bytes of a moment, and how many the limit allows then. A busy machine only receives less.
+    let measure = |kib: u32| -> io::Result<(u64, u64)> {
+        let (start, before) = (Instant::now(), received()?);
+        thread::sleep(Duration::from_millis(1500));
+        let bytes = received()? - before;
+        let seconds = start.elapsed().as_secs_f64();
+        assert_eq!(files(&case.local)?.len(), 0);
+        let burst = 0.1;
+        let blocks = 5.0 * 8192.0;
+        let allowed = f64::from(kib) * 1024.0 * (seconds + burst) + blocks;
+        Ok((bytes, allowed as u64))
+    };
     limit(1000)?;
     daemon.pair("films", &case.local, case.remote)?;
     assert!(case.receiving()?);
+    let (bytes, allowed) = measure(1000)?;
+    assert!(bytes <= allowed, "{bytes} of {allowed}");
+
+    limit(250)?;
+    // The daemon can finish other work before it uses the new limit.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (bytes, allowed) = measure(250)?;
+        if (1..=allowed).contains(&bytes) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{bytes} of {allowed}");
+    }
+
+    let left = 4 * 4_096_000 - received()?;
     let start = Instant::now();
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(files(&case.local)?.len(), 0);
-    limit(500)?;
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(files(&case.local)?.len(), 0);
     limit(1_048_576)?;
     case.synced()?;
-    assert!(
-        start.elapsed() < Duration::from_secs(12),
-        "{:?}",
-        start.elapsed()
-    );
+    let slow = Duration::from_secs(left / (250 * 1024));
+    let took = start.elapsed();
+    assert!(took < slow, "{took:?}, and {slow:?} at the old limit");
     let requests = sent(&case.lab.cloud);
     assert!(
         requests.iter().all(|line| line.ends_with("bytes=0-")),
