@@ -230,10 +230,7 @@ impl<'a> View<'a, '_> {
             let Some((parent, name)) = self.catalog.place(id) else {
                 continue;
             };
-            if (parent == known.parent && name == known.name.remote)
-                || self.busy.contains(&id)
-                || arrived.contains(&id)
-            {
+            if self.busy.contains(&id) || arrived.contains(&id) {
                 continue;
             }
             let Some(folder) = self.catalog.folder_of(self.root, id) else {

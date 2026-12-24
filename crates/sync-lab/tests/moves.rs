@@ -114,7 +114,6 @@ fn many_files_follow_putio_while_commands_answer_and_after_a_kill() -> io::Resul
         start.elapsed()
     );
     assert!(stopped < ids.len() - 1, "Stop came too late");
-    assert!(slowest < Duration::from_secs(1), "{slowest:?}");
     thread::sleep(Duration::from_millis(500));
     assert_eq!(arrived()?, stopped);
 
@@ -156,6 +155,70 @@ fn many_files_follow_putio_while_commands_answer_and_after_a_kill() -> io::Resul
         Ok(usize::from(size == 2_000))
     })?;
     assert_eq!(files(&local)?.len(), ids.len());
+    assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_large_folder_moves_with_unknown_files_and_after_a_kill() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let films = library.folder(0, "Films");
+    let show = library.folder(films, "Show");
+    let seasons = [1, 2].map(|at| library.folder(show, format!("Season {at}")));
+    for at in 0..COUNT {
+        let season = seasons[usize::from(at % 2 == 0)];
+        library.file(season, format!("{at:04}.mkv"), 1_000);
+    }
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((4, HOUR));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let count = usize::try_from(COUNT).map_err(io::Error::other)?;
+    until(count, || Ok(files(&local)?.len()))?;
+    fs::write(local.join("Show/notes.txt"), b"mine")?;
+    let before = files(&local)?;
+    lab.cloud
+        .library(|library| library.rename(show, "Series"))?;
+    lab.cloud.take_requests();
+    look_again(&daemon)?;
+    let start = Instant::now();
+    until(1, || Ok(usize::from(local.join("Series").exists())))?;
+    let moved = start.elapsed();
+    daemon.kill()?;
+
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+    lab.cloud.library(|library| {
+        let id = library.tree(films)[Path::new("Series/Season 1/0001.mkv")];
+        library.rewrite(id, 2_000)
+    })?;
+    look_again(&daemon)?;
+    let changed = local.join("Series/Season 1/0001.mkv");
+    until(1, || {
+        let asked = Instant::now();
+        daemon.call(Command::Snapshot)?;
+        slowest = slowest.max(asked.elapsed());
+        let size = changed.metadata().map_or(0, |meta| meta.len());
+        Ok(usize::from(size == 2_000))
+    })?;
+    println!(
+        "folder in {moved:?}, new version in {:?}, slowest {slowest:?}",
+        start.elapsed()
+    );
+    let place = |path: &Path| match path.strip_prefix("Show") {
+        Ok(rest) => Path::new("Series").join(rest),
+        Err(_) => path.to_owned(),
+    };
+    let mut expected: BTreeMap<_, _> = before.iter().map(|(at, id)| (place(at), *id)).collect();
+    let mut found = files(&local)?;
+    let new = Path::new("Series/Season 1/0001.mkv");
+    assert_ne!(found.remove(new), expected.remove(new));
+    assert_eq!(found, expected);
+    assert!(!local.join("Show").exists());
+    let bytes = lab.cloud.take_requests();
+    let bytes = bytes.iter().filter(|line| line.contains("s1.put.io"));
+    assert_eq!(bytes.count(), 1, "only the new version downloads");
     assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }

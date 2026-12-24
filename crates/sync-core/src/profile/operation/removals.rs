@@ -414,9 +414,13 @@ impl Profile {
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
         let (undone, stuck) = self.undo_interrupted(&key)?;
-        if undone {
+        let (root, identity) = (scan.baseline.directory.clone(), scan.identity.clone());
+        let trips = self.move_folders(&root, &identity, source, &read, &mut observe)?;
+        if undone || trips.changed {
             scan = self.poll(catalog, pair)?;
         }
+        scan.moves.ready.retain(|next| !trips.keeps(&next.path));
+        scan.moves.kept.retain(|next| !trips.keeps(&next.path));
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let mut successors = renewed.successors;
@@ -433,7 +437,7 @@ impl Profile {
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut survey = Survey {
-            again: again || more || !moved.is_empty(),
+            again: again || more || trips.again || !moved.is_empty(),
             kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
@@ -454,6 +458,7 @@ impl Profile {
                 || moved.contains(&id)
                 || ending(item)
                 || scan.moves.holds_back(item, catalog)
+                || trips.hold(&item.path)
             {
                 continue;
             }
@@ -544,12 +549,26 @@ impl Profile {
     ) -> io::Result<bool> {
         let account = source.catalog.account();
         let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let remote = settings.pairs.get(pair).ok_or_else(stale)?.remote;
+        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
+        self.open_folder(source, pair, id, folder)
+    }
+
+    /// The same for a folder above this item.
+    pub(super) fn open_folder(
+        &self,
+        source: &Source,
+        pair: &str,
+        id: u64,
+        folder: &Path,
+    ) -> io::Result<bool> {
+        let account = source.catalog.account();
+        let settings = Self::checked_settings(&self.root, &self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
         let Pair { remote, mode, .. } = settings.pairs[pair];
         if mode != Mode::Download {
             return Err(stale());
         }
-        let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
         let Some(missing) = first_missing(&dir, folder)? else {
             return Ok(true);
         };
