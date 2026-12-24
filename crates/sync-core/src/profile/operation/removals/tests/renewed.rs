@@ -640,6 +640,7 @@ fn a_wrong_record_of_a_new_id_is_refused() -> io::Result<()> {
         op
     };
     let refused = [
+        change(&|op| op.mapping.id = 2),
         change(&|op| op.mapping.id = 5),
         change(&|op| op.mapping.local = "c".into()),
         change(&|op| op.outcome = Outcome::Removed(file)),

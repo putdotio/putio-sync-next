@@ -222,3 +222,44 @@ fn a_large_folder_moves_with_unknown_files_and_after_a_kill() -> io::Result<()> 
     assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }
+
+#[test]
+fn files_that_traded_names_everywhere_update_without_another_check() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let films = library.folder(0, "Films");
+    let ids = ["a", "b"].map(|name| library.file(films, name, 1_000));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((4, HOUR));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    let journal = lab.profile().join("runtime.sqlite");
+    let journal = rusqlite::Connection::open(journal).map_err(io::Error::other)?;
+    until(2, || {
+        let saved = "SELECT count(*) FROM operations WHERE data->'$.outcome.Committed' IS NOT NULL";
+        let count = journal.query_row(saved, [], |row| row.get(0));
+        count.map_err(io::Error::other)
+    })?;
+    for (from, to) in [("a", "spare"), ("b", "a"), ("spare", "b")] {
+        fs::rename(local.join(from), local.join(to))?;
+    }
+    lab.cloud.library(|library| {
+        for (id, name, size) in [
+            (ids[0], "spare", 1_000),
+            (ids[1], "a", 3_000),
+            (ids[0], "b", 2_000),
+        ] {
+            library.rename(id, name)?;
+            library.rewrite(id, size)?;
+        }
+        io::Result::Ok(())
+    })?;
+    look_again(&daemon)?;
+    until(2, || {
+        let size = |name| local.join(name).metadata().map_or(0, |meta| meta.len());
+        Ok(usize::from(size("a") == 3_000) + usize::from(size("b") == 2_000))
+    })?;
+    assert_eq!(files(&local)?.len(), 2);
+    assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
+    Ok(())
+}

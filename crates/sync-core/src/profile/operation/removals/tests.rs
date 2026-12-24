@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 mod folders;
 mod moved;
+mod places;
 mod renewed;
 mod stages;
 

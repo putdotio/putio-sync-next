@@ -487,7 +487,7 @@ impl Profile {
             kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
-            checking: scan.items.iter().any(|i| i.action == Action::Checking),
+            checking: scan.checking || scan.items.iter().any(|i| i.action == Action::Checking),
             dropping: !unfit.left.is_empty(),
             removed,
             ..Survey::default()

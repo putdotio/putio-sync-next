@@ -6,14 +6,14 @@ use crate::folders::Reason;
 use crate::planner::{Action, Side};
 use std::fs;
 
-const OLD: u64 = 90;
-const NEW: u64 = 91;
+pub(super) const OLD: u64 = 90;
+pub(super) const NEW: u64 = 91;
 /// The ID, the folder, the name and the bytes.
-type Listed<'a> = (u64, u64, &'a str, &'a [u8]);
-const A: Listed<'static> = (2, OLD, "a", b"one");
-const B: Listed<'static> = (3, OLD, "b", b"other");
+pub(super) type Listed<'a> = (u64, u64, &'a str, &'a [u8]);
+pub(super) const A: Listed<'static> = (2, OLD, "a", b"one");
+pub(super) const B: Listed<'static> = (3, OLD, "b", b"other");
 
-fn library(files: &[Listed]) -> io::Result<Catalog> {
+pub(super) fn library(files: &[Listed]) -> io::Result<Catalog> {
     let folders = [entry(OLD, 0, "Old", None), entry(NEW, 0, "New", None)];
     let files = files
         .iter()
@@ -22,7 +22,7 @@ fn library(files: &[Listed]) -> io::Result<Catalog> {
 }
 
 impl Pair {
-    fn with(files: &[Listed]) -> io::Result<Self> {
+    pub(super) fn with(files: &[Listed]) -> io::Result<Self> {
         let mut pair = Pair::new(&[])?;
         fs::create_dir(pair.local.join("New"))?;
         let ids: Vec<_> = files.iter().map(|file| file.0).collect();
@@ -31,7 +31,7 @@ impl Pair {
     }
 
     /// Act like the daemon until nothing is left to do. Return the files that it downloaded.
-    fn lists(&mut self, files: &[Listed]) -> io::Result<Vec<u64>> {
+    pub(super) fn lists(&mut self, files: &[Listed]) -> io::Result<Vec<u64>> {
         self.catalog = library(files)?;
         self.follow_all(|id| files.iter().find(|file| file.0 == id).expect("a file").3)
     }
@@ -65,7 +65,7 @@ impl Pair {
     }
 
     /// Every file, by its path.
-    fn tree(&self) -> io::Result<Vec<(String, String)>> {
+    pub(super) fn tree(&self) -> io::Result<Vec<(String, String)>> {
         let mut found = Vec::new();
         for folder in ["", "New", "Old"] {
             for item in fs::read_dir(self.local.join(folder))? {
@@ -99,7 +99,7 @@ impl Pair {
     }
 }
 
-fn tree(files: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(super) fn tree(files: &[(&str, &str)]) -> Vec<(String, String)> {
     let files = files.iter();
     files.map(|&(a, b)| (a.to_owned(), b.to_owned())).collect()
 }
@@ -342,6 +342,26 @@ fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
     }
     assert_eq!(found, [(RECORDS as u64 + 1, true), (7, false), (0, false)]);
     assert_eq!(pair.actions()?, []);
+
+    pair.rename("Old/01", "spare")?;
+    for at in 2..names.len() {
+        pair.rename(&format!("Old/{at:02}"), &format!("Old/{:02}", at - 1))?;
+    }
+    pair.rename("spare", &format!("Old/{}", names[names.len() - 1]))?;
+    let mut ring = list(OLD, 0);
+    ring.pop();
+    ring.rotate_left(1);
+    for (file, name) in ring.iter_mut().zip(&names[1..]) {
+        file.2 = name;
+    }
+    pair.catalog = library(&ring)?;
+    pair.survey()?;
+    pair.profile.reads.wait_idle();
+    let before = pair.profile.journal.runtime()?.0;
+    pair.survey()?;
+    let recorded = pair.profile.journal.runtime()?.0 - before;
+    assert_eq!(recorded, RECORDS as u64 + 7, "a ring is never split");
+    assert_eq!(pair.reopen()?.actions()?, []);
     Ok(())
 }
 
