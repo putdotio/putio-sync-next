@@ -205,6 +205,8 @@ struct App {
     counter: usize,
     /// The requests since the start of the look.
     requested: usize,
+    /// The request that fails, counted the same way.
+    failing: Option<usize>,
     deadline: Instant,
     marker: (PathBuf, u64),
     /// The IDs of all markers. The daemon can still ask for an old one.
@@ -261,6 +263,7 @@ impl App {
             started: BTreeSet::new(),
             counter: 0,
             requested: 0,
+            failing: None,
             deadline: Instant::now() + DEADLINE,
             marker: Default::default(),
             markers: BTreeSet::new(),
@@ -463,15 +466,16 @@ impl App {
     /// Take the new requests. They only read put.io, and none asks for file bytes during a stop.
     fn requests(&mut self) -> Result<Vec<String>, Failure> {
         let lines = self.lab.cloud.take_requests();
-        self.requested += lines.len();
         for line in &lines {
+            let fails = self.failing == Some(self.requested);
+            self.requested += 1;
             if !line.starts_with("GET ") && !line.starts_with("POST /v2/files/list/continue?") {
                 return Err(Failure::assert("put-io-is-only-read", line));
             }
             if self.stopped && asked(line).is_some() {
                 return Err(Failure::assert("stop-holds", line));
             }
-            if line.starts_with("GET https://s1.put.io/") {
+            if line.starts_with("GET https://s1.put.io/") && !fails {
                 self.started.extend(asked(line));
             }
         }
@@ -748,6 +752,7 @@ impl App {
         self.mark().map_err(broken("remote-edit"))?;
         self.requests()?;
         self.requested = 0;
+        self.failing = look.fault.map(|(skip, _)| skip);
         let settled = self.expect()?;
         let mut seen = Seen {
             arrived: !settled.arrives.is_empty(),
