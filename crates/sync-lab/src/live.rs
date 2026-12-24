@@ -21,11 +21,12 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sync_client::{Command, Snapshot};
+use sync_daemon::Schedule;
 
 /// Every run directory and every item on put.io starts with this.
 pub const PREFIX: &str = "sync-live-";
-/// Files at once and the time between checks, as decided for the shipped program.
-pub const SCHEDULE: (usize, Duration) = (4, Duration::from_secs(900));
+/// Files at once and the time between checks, as in the shipped program.
+pub const SCHEDULE: (usize, Duration) = (Schedule::SHIPPED.at_once, Schedule::SHIPPED.every);
 const PAIR: &str = "live";
 const RECORD: &str = "folder.json";
 const LOG: &str = "daemon.log";

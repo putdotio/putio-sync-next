@@ -1,6 +1,6 @@
 ---
 name: verify-sync-live
-description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before downloads are turned on or released, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
+description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before a release, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
 ---
 
 # Verify downloads with a real account
@@ -48,7 +48,7 @@ Last green run, 23 December 2026, 85 seconds:
 
 | Boundary | Here |
 | --- | --- |
-| Shipped settings | downloads are on, and secrets go to the run directory |
+| Shipped credential store | secrets go to the run directory |
 | A new version of a file that was edited here or is still downloading | use `verify-sync-lab` |
 | A folder that was created again with a new ID | use `verify-sync-lab` |
 | Sign-in and the system credential store | use `verify-native-vault` |
