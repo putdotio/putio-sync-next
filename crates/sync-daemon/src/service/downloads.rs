@@ -309,8 +309,9 @@ impl Downloads {
         let mut found = self.pairs.iter().filter_map(|(name, pair)| {
             let mut waiting = pair
                 .later
-                .values()
-                .filter_map(|later| later.reason.as_ref());
+                .iter()
+                .filter(|(next, _)| !self.runs(next))
+                .filter_map(|(_, later)| later.reason.as_ref());
             let file = waiting.next().or(pair.held.values().next());
             let trouble = pair.trouble.as_ref().or(file)?;
             Some(format!("{name}: {trouble}"))
@@ -325,6 +326,11 @@ impl Downloads {
                 edited.copy.display()
             ))
         })
+    }
+
+    fn runs(&self, next: &Next) -> bool {
+        let mut workers = self.running.values();
+        matches!(next, Next::Resume(id) if workers.any(|worker| worker.request == *id))
     }
 
     /// Add what each folder pair downloads.

@@ -1032,6 +1032,34 @@ fn a_refused_file_is_named_again_after_another_file_recovered() -> io::Result<()
 }
 
 #[test]
+fn a_file_is_not_named_while_it_downloads_again_or_after_that() -> io::Result<()> {
+    let mut bad = 0;
+    let case = Case::new(1, HOUR, |library, remote| {
+        bad = library.file(remote, "bad.mkv", 100_000);
+    })?;
+    case.lab.cloud.refuse_file(bad, Some(503));
+    let daemon = case.pair()?;
+    shows(&daemon, "Cannot download bad.mkv")?;
+    case.lab.cloud.hold();
+    case.lab.cloud.refuse_file(bad, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = daemon.call(Command::Snapshot)?;
+        let pairs = status.folders.into_iter().flat_map(|folders| folders.pairs);
+        let mut downloads = pairs.filter_map(|pair| pair.downloads);
+        if downloads.any(|found| found.running == 1 && found.received > 0) {
+            assert_eq!(status.warning, None);
+            break;
+        }
+        assert!(Instant::now() < deadline, "no second attempt");
+        thread::sleep(Duration::from_millis(20));
+    }
+    case.lab.cloud.release();
+    case.synced()?;
+    no_warning(&daemon)
+}
+
+#[test]
 fn a_refused_file_is_named_without_a_gap_during_checks() -> io::Result<()> {
     let (case, _) = refused(404, 1)?;
     let daemon = case.pair()?;
