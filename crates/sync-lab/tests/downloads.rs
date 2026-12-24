@@ -307,13 +307,19 @@ fn an_interrupted_update_ends_after_a_restart_and_the_other_files_follow() -> io
     });
     case.lab.cloud.set_link(Link::default());
     sent(&case.lab.cloud);
-    let _daemon = case.start()?;
-    case.wait("no undo", |found| {
-        Ok(film
-            .iter()
-            .all(|(path, bytes)| found.get(path) == Some(bytes)))
-    })?;
-    case.synced()?;
+    let daemon = case.start()?;
+    let listed = case.listed()?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut finished = false;
+    while !finished {
+        let status = daemon.call(Command::Snapshot)?;
+        let mut pairs = status.folders.iter().flat_map(|folders| &folders.pairs);
+        finished = status.warning.is_none() && pairs.all(|pair| pair.downloads.is_none());
+        assert!(Instant::now() < deadline, "{:?}", status.warning);
+    }
+    let found = files(&case.local)?;
+    assert!(film.keys().all(|path| found.contains_key(path)), "no undo");
+    assert!(found == listed, "status looks finished too early");
     assert_eq!(sent(&case.lab.cloud).len(), 1);
     Ok(())
 }
@@ -698,6 +704,40 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
     let warning = daemon.call(Command::Snapshot)?.warning;
     assert!(warning.is_some_and(|text| text.contains("put.io")));
     case.lab.cloud.set_offline(false);
+    case.synced()
+}
+
+#[test]
+fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
+-> io::Result<()> {
+    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+        .downloads
+        .expect("The shipped program downloads.");
+    assert_eq!(shipped.every, Duration::from_secs(15 * 60));
+    let case = Case::new(shipped.at_once, shipped.every, |library, remote| {
+        for index in 0..9 {
+            library.file(remote, format!("{index}.mkv"), 400_000);
+        }
+    })?;
+    // The stand-in keeps the held requests of a killed daemon open, so count new requests.
+    let four_start = || {
+        let (mut asked, deadline) = (0, Instant::now() + Duration::from_secs(20));
+        while asked < 4 {
+            assert!(Instant::now() < deadline, "{asked} files asked");
+            thread::sleep(Duration::from_millis(5));
+            asked += sent(&case.lab.cloud).len();
+        }
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(asked + sent(&case.lab.cloud).len(), 4);
+    };
+    case.lab.cloud.hold();
+    let daemon = case.pair()?;
+    four_start();
+    assert!(files(&case.local)?.is_empty());
+    drop(daemon);
+    let _daemon = case.start()?;
+    four_start();
+    case.lab.cloud.release();
     case.synced()
 }
 

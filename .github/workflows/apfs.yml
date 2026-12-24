@@ -72,10 +72,6 @@ jobs:
         run: |
           test "$CHECKED_OUT" = "$APFS_REVISION"
           echo "APFS revision=$CHECKED_OUT"
-      - name: Install rustup
-        run: |
-          brew install rustup
-          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
       - name: Install pinned Rust and fetch locked dependencies
         timeout-minutes: 8
         run: |
