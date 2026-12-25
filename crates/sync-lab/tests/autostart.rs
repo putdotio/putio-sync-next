@@ -3,10 +3,10 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use sync_lab::Library;
-use sync_lab::installed::{Answer, IDLE, Installed, answer, done, off, wait};
+use sync_lab::installed::{Answer, IDLE, Installed, LABEL, STOPPED, answer, done, off, wait};
 
 fn installed(seed: u64) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -73,5 +73,84 @@ fn a_newer_service_keeps_its_registration() -> io::Result<()> {
     let state = with_systemd(&sync, "", &["autostart", "state"])?;
     assert_eq!(state, done("Missing\n"));
     assert!(newer.try_wait()?.is_none(), "install ended a newer service");
+    Ok(())
+}
+
+/// The daemon that the client starts by itself has no login service.
+#[test]
+fn a_service_that_systemd_does_not_start_is_not_a_success() -> io::Result<()> {
+    let mut sync = installed(34)?;
+    let quoted = sync.root.with_file_name("the \"new\" one");
+    fs::rename(&sync.root, &quoted)?;
+    sync.root = quoted;
+    let broken = "start) exit 1;;\n show) echo LoadState=bad-setting;;";
+    let other = "start) exit 1;;\n show) echo LoadState=loaded;;";
+    for (cases, cause) in [
+        (broken, "does not accept a quote or a backslash"),
+        (other, "systemctl --user status"),
+    ] {
+        sync.start()?;
+        let install = with_systemd(&sync, cases, &["autostart", "install"])?;
+        assert_eq!((install.code, &*install.err), (Some(0), ""), "{install:?}");
+        assert!(
+            install.out.starts_with("Sync runs now, but "),
+            "{install:?}"
+        );
+        assert!(install.out.contains(cause), "{install:?}");
+        assert_eq!(sync.cli(&["status"])?.code, Some(0));
+        sync.kill()?;
+    }
+    Ok(())
+}
+
+/// For example a folder of root, or a full disk.
+#[test]
+fn a_unit_that_cannot_change_never_blocks_start_or_stop() -> io::Result<()> {
+    let sync = installed(35)?;
+    let folder = sync.home.path().join(".config/systemd/user");
+    fs::create_dir_all(&folder)?;
+    let unit = folder.join(format!("{LABEL}.service"));
+    sync.start()?;
+    fs::write(&unit, "an earlier unit")?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
+    let start = with_systemd(&sync, "", &["start"])?;
+    let running = sync.services()?;
+    sync.kill()?;
+    let mut earlier = sync.command("putio-sync");
+    let earlier = earlier.arg("other-version").arg(sync.profile()).arg("1");
+    let mut earlier = earlier.spawn()?;
+    wait("no earlier version", || {
+        Ok(sync.cli(&["status"])?.err.contains("Another version"))
+    })?;
+    let stop = with_systemd(&sync, "", &["stop"])?;
+    let left = earlier.try_wait()?.is_none();
+    earlier.kill()?;
+    earlier.wait()?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(start.code, Some(0), "{start:?}");
+    assert_eq!(running.len(), 1);
+    assert_eq!((stop.code, &*stop.out), (Some(0), STOPPED), "{stop:?}");
+    assert!(!left, "the earlier version still runs");
+    for text in [start.err, stop.err] {
+        assert_eq!(text.matches("Warning: ").count(), 1, "{text}");
+        assert!(text.contains(&*unit.to_string_lossy()), "{text}");
+        assert!(text.contains("You have no permission."), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_unit_that_the_user_turned_off_is_not_called_installed() -> io::Result<()> {
+    let sync = installed(36)?;
+    let state = || with_systemd(&sync, "", &["autostart", "state"]);
+    with_systemd(&sync, "", &["autostart", "install"])?;
+    assert_eq!(state()?, done("Disabled\n"));
+    let wants = sync
+        .home
+        .path()
+        .join(".config/systemd/user/default.target.wants");
+    fs::create_dir(&wants)?;
+    symlink("../unit", wants.join(format!("{LABEL}.service")))?;
+    assert_eq!(state()?, done("Installed\n"));
     Ok(())
 }

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: Full commit SHA on main
+        description: Full commit SHA to test
         required: true
         type: string
   pull_request:
@@ -45,10 +45,10 @@ jobs:
           - system: linux
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
-    # Every macOS run shares one launchd session, so they wait for each other.
+    # Each runner is new and used once, so runs share nothing.
     concurrency:
-      group: ${{ github.workflow }}-${{ matrix.system }}-${{ matrix.system == 'macos' && 'one' || github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-      cancel-in-progress: ${{ matrix.system == 'linux' && github.event_name == 'pull_request' }}
+      group: ${{ github.workflow }}-${{ matrix.system }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 20
     env:
       REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
@@ -66,6 +66,18 @@ jobs:
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-lab --test login --no-run
+      - name: Remember the linger setting and remove an earlier test unit
+        if: runner.os == 'Linux'
+        run: &forget |
+          if [ ! -f "$RUNNER_TEMP/linger" ]; then
+            if [ -e "/var/lib/systemd/linger/$USER" ]; then echo enable; else echo disable; fi > "$RUNNER_TEMP/linger"
+          fi
+          user="$(id -u)"
+          export XDG_RUNTIME_DIR="/run/user/$user"
+          systemctl --user disable --now io.put.sync.lab.service 2>/dev/null || true
+          rm -f "$HOME/.config/systemd/user/io.put.sync.lab.service"
+          systemctl --user daemon-reload || true
+          sudo loginctl "$(cat "$RUNNER_TEMP/linger")-linger" "$USER"
       - name: Follow a real launchd login
         if: runner.os == 'macOS'
         env:
@@ -96,3 +108,6 @@ jobs:
             sudo systemctl start "user@$user.service"
             cargo test --frozen -p sync-lab --test login -- --nocapture
           done
+      - name: Remove the test unit and restore the linger setting
+        if: always() && runner.os == 'Linux'
+        run: *forget

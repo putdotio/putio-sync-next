@@ -154,18 +154,17 @@ impl Service {
         command: Command,
         ends: fn(&io::Error) -> bool,
     ) -> Result<Option<Snapshot>, Failure> {
-        let mut halted = Ok(());
         let told = call_or_end(&self.profile, command, |result| {
             let useless = result.as_ref().is_err_and(ends);
             if useless {
                 // A login service would start the earlier program again.
-                halted = self
-                    .login()
-                    .and_then(|login| login.map_or(Ok(()), |login| login.halt()));
+                match self.login() {
+                    Ok(login) => login.iter().for_each(Autostart::halt),
+                    Err(failure) => eprintln!("Warning: {}", failure.text()),
+                }
             }
-            useless && halted.is_ok()
+            useless
         });
-        halted?;
         match told {
             Ok(snapshot) => Ok(Some(snapshot)),
             Err(error) if ends(&error) || self.absent(&error) => Ok(None),
@@ -383,7 +382,16 @@ impl Service {
             }
             thread::sleep(POLL);
         }
-        self.join().map(|_| runs)
+        self.join()?;
+        // Without the service, `join` starts the daemon itself.
+        let handed = Instant::now() + Duration::from_secs(3);
+        while !login.running() {
+            if Instant::now() > handed {
+                return Ok(login.refused());
+            }
+            thread::sleep(POLL);
+        }
+        Ok(runs)
     }
 
     /// Start the daemon through the login service, if the user has one.
@@ -504,7 +512,10 @@ impl Service {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
             if self.tell(Command::Start, older)?.is_some() {
-                return self.login()?.map_or(Ok(()), |login| login.repair());
+                if let Some(login) = self.login()? {
+                    login.repair();
+                }
+                return Ok(());
             }
             let saved = self
                 .saved("--clear-stopped")

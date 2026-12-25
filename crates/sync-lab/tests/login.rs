@@ -200,6 +200,58 @@ impl Login {
     }
 }
 
+impl Login {
+    fn only_systemd(&mut self) -> io::Result<()> {
+        let unit = format!("{LABEL}.service");
+        let systemctl = |args: &[&str]| -> io::Result<String> {
+            let mut command = Process::new("systemctl");
+            let output = command.arg("--user").args(args).arg(&unit).output()?;
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        systemctl(&["disable"])?;
+        assert_eq!(self.state()?, "Disabled");
+        systemctl(&["enable"])?;
+        assert_eq!(self.state()?, "Installed");
+
+        let program = self.sync.root.join("sync-daemon");
+        let away = self.sync.root.join("deleted");
+        let service = self.running("no service before a deletion")?;
+        fs::rename(&program, &away)?;
+        end(&[service]);
+        wait("systemd tries a deleted program without end", || {
+            Ok(systemctl(&["show", "-p", "ActiveState"])? == "ActiveState=inactive\n")
+        })?;
+        let tries = || systemctl(&["show", "-p", "NRestarts"]);
+        let before = tries()?;
+        thread::sleep(Duration::from_secs(12));
+        assert_eq!(tries()?, before);
+        fs::rename(&away, &program)?;
+        self.ok(&["start"])?;
+        self.running("no service after a new installation")?;
+
+        let plain = self.sync.root.clone();
+        let quoted = plain.with_file_name("the \"new\" one");
+        for (from, to) in [(&plain, &quoted), (&quoted, &plain)] {
+            self.ok(&["stop"])?;
+            fs::rename(from, to)?;
+            self.sync.root = to.clone();
+            let script = to.join("sync-daemon");
+            fs::rename(to.join("sync-daemon-real"), &script)?;
+            self.wrap()?;
+            self.ok(&["start"])?;
+            if to == &quoted {
+                let install = self.cli(&["autostart", "install"])?;
+                assert_eq!(install.code, Some(0), "{install:?}");
+                let cause = "does not accept a quote or a backslash";
+                assert!(install.out.contains(cause), "{install:?}");
+                assert!(!self.supervised()?);
+            }
+        }
+        self.running("no service in a folder with a plain name")?;
+        Ok(())
+    }
+}
+
 fn alive(program: &str) -> io::Result<bool> {
     let list = Process::new("ps").args(["-axwwo", "args="]).output()?;
     Ok(String::from_utf8_lossy(&list.stdout).contains(program))
@@ -209,12 +261,34 @@ impl Drop for Login {
     fn drop(&mut self) {
         let _ = self.cli(&["stop"]);
         let _ = self.cli(&["autostart", "remove"]);
-        if cfg!(target_os = "macos") {
-            let _ = Process::new("/bin/launchctl")
-                .args(["bootout", &target()])
-                .output();
+        let _ = forget();
+    }
+}
+
+/// Remove what a killed test left. No user has a service with the name of the lab.
+fn forget() -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        let mut unload = Process::new("/bin/launchctl");
+        unload.args(["bootout", &target()]).output()?;
+        return Ok(());
+    }
+    let unit = format!("{LABEL}.service");
+    let systemctl = |args: &[&str]| Process::new("systemctl").arg("--user").args(args).output();
+    systemctl(&["disable", "--now", &unit])?;
+    let config = std::env::var_os("HOME").ok_or(io::ErrorKind::NotFound)?;
+    let folder = Path::new(&config).join(".config/systemd/user");
+    for file in [
+        folder.join("default.target.wants").join(&unit),
+        folder.join(&unit),
+    ] {
+        match fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => (),
         }
     }
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["reset-failed", &unit])?;
+    Ok(())
 }
 
 fn target() -> String {
@@ -228,7 +302,8 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         eprintln!("Skipped: SYNC_LAB_LOGIN is not set.");
         return Ok(());
     };
-    assert!(!known()?, "{LABEL} is still registered. Remove it first.");
+    forget()?;
+    assert!(!known()?, "{LABEL} is still registered.");
     let cli = env!("CARGO_BIN_EXE_lab-cli");
     let sync = Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), Library::new(1))?;
     let mut login = Login { sync, again };
@@ -375,6 +450,10 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         thread::sleep(Duration::from_secs(12));
         assert_eq!(login.running("the earlier version is back")?, service);
         assert!(!alive(&earlier)?, "the earlier version still runs");
+    }
+
+    if cfg!(target_os = "linux") {
+        login.only_systemd()?;
     }
 
     let service = login.running("no service before the removal")?;
