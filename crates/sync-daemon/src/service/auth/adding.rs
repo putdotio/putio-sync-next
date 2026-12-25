@@ -1,8 +1,8 @@
 //! Answers `Add` and `Remove`. The preview that they make is applied like every other one.
 
 use super::catalog::is_too_large;
-use super::{Owner, Scope, changed, signed_out};
-use crate::service::folders::{addition, refusal};
+use super::{Auth, Owner, Scope, changed, signed_out};
+use crate::service::folders::{addition, path, refusal};
 use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
@@ -50,6 +50,12 @@ impl Owner {
             Ok((proposal, pair)) => Ok(Answer::Remove(Removal {
                 token: proposal.token.clone(),
                 account: proposal.preview.account(),
+                user: self.auth.as_ref().and_then(Auth::user),
+                remote_path: self
+                    .listing
+                    .catalog()
+                    .filter(|catalog| Some(catalog.account()) == active)
+                    .and_then(|catalog| path(catalog, pair.remote)),
                 name,
                 local: pair.local,
                 remote: pair.remote,

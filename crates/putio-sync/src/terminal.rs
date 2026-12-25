@@ -17,7 +17,7 @@ fn hidden(c: char) -> bool {
 }
 
 /// Text for the terminal, with every hidden character except a line break as an escape.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         if hidden(c) && c != '\n' {
@@ -483,6 +483,15 @@ enum Task {
     Login,
     Logout,
     Watch,
+    Add {
+        remote: String,
+        local: String,
+        yes: bool,
+    },
+    Remove {
+        name: String,
+        yes: bool,
+    },
     Send(Command),
 }
 
@@ -492,7 +501,24 @@ fn task(args: &[String]) -> Result<Task, Failure> {
     if let Some((command, name)) = crate::short::parse(&words) {
         return Ok(Task::Short(command, name));
     }
+    let (flags, rest): (Vec<&str>, Vec<_>) = words.iter().partition(|word| **word == "--yes");
+    let yes = flags.len() == 1;
     Ok(match words.as_slice() {
+        ["add", ..] => match rest[1..] {
+            [remote, local] if flags.len() < 2 => Task::Add {
+                remote: remote.to_owned(),
+                local: local.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
+        ["remove", ..] => match rest[1..] {
+            [name] if flags.len() < 2 => Task::Remove {
+                name: name.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
         ["status"] => Task::Status,
@@ -533,6 +559,8 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
             service.send(Command::Logout)?;
             say("Signed out. Folder pairs are paused.")
         }
+        Task::Add { remote, local, yes } => crate::folder::add(&service, &remote, &local, yes),
+        Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
         Task::Watch => {
             service.join()?;
             Ok(watch(service.profile())?)

@@ -62,6 +62,12 @@ fn near(files: &[File], wanted: &str) -> Vec<String> {
 impl Owner {
     /// List one folder for each part of the path.
     pub(super) async fn find(&mut self, path: &str) -> io::Result<Answer> {
+        // An unset shell variable gives an empty path, which must not mean everything.
+        if path.trim().is_empty() {
+            return Err(io::Error::other(
+                "Name a put.io folder. The whole account is \"/\".",
+            ));
+        }
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         auth.account().ok_or_else(signed_out)?;
         let (mut id, mut found) = (FileId::ROOT, PathBuf::from("/"));

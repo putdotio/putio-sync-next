@@ -444,8 +444,12 @@ impl Owner {
         } else if profile.runtime()?.1
             && !matches!(
                 command,
-                Command::Snapshot | Command::Logout | Command::Operation { .. }
+                Command::Snapshot
+                    | Command::Logout
+                    | Command::Operation { .. }
+                    | Command::Remove { .. }
             )
+            && !matches!(&command, Command::Apply { token } if profile.removes(token))
         {
             return Err(io::Error::other(
                 "Sync is stopped. Run \"putio-sync start\".",
