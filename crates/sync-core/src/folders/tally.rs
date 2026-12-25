@@ -54,6 +54,8 @@ fn stand<'a>(scan: &'a Poll, catalog: &Catalog, item: &'a PlanItem, id: u64) -> 
             Some(Some(_)) if same => Here,
             Some(None) if same => Held(Reason::Unreadable, &away.path),
             _ if version.is_none() => Held(Reason::Unlisted, path),
+            // Sync only reads files with one name.
+            None => Held(Reason::Linked, &away.path),
             _ if !scan.tracked.contains_key(&id) => Held(Reason::MovedFolder, &away.path),
             _ if own.is_some() || occupied => Held(Reason::Conflict, path),
             _ => Held(Reason::Moved, &away.path),
@@ -166,7 +168,8 @@ pub(crate) fn tally(
         let mut next = Kept {
             path: here.to_owned(),
             listed: match reason {
-                Reason::Moved | Reason::MovedFolder | Reason::Linked => item.path.clone(),
+                Reason::Moved | Reason::MovedFolder => item.path.clone(),
+                Reason::Linked => here.to_owned(),
                 _ => above.join(name),
             },
             remote: Some(id),

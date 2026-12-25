@@ -529,19 +529,25 @@ impl New {
 #[test]
 fn a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts() -> io::Result<()> {
     for new in [New::Rewritten, New::Overwritten] {
-        for to in ["Other/a.mkv", "Other/own.mkv", "Show/own.mkv"] {
+        for (from, to) in [
+            ("Show/a.mkv", "Other/a.mkv"),
+            ("Show/a.mkv", "Other/own.mkv"),
+            ("Show/a.mkv", "Show/own.mkv"),
+            ("a.mkv", "Other/a.mkv"),
+        ] {
             for back in [true, false] {
                 let what = format!("{new:?}, {to}, back {back}");
                 let mut film = 0;
                 let case = Case::new(|library, remote| {
                     let [show, other] = ["Show", "Other"].map(|name| library.folder(remote, name));
-                    film = library.file(show, "a.mkv", 1_000);
+                    film =
+                        library.file(if from == "a.mkv" { remote } else { show }, "a.mkv", 1_000);
                     library.file(show, "b.mkv", 1_000);
                     library.file(other, "c.mkv", 1_000);
                 })?;
                 let daemon = case.pair()?;
                 wait(&daemon, "not up to date", at(State::UpToDate))?;
-                let [old, own] = ["Show/a.mkv", to].map(|path| case.local.join(path));
+                let [old, own] = [from, to].map(|path| case.local.join(path));
                 fs::rename(&old, &own)?;
                 let id = new.put(&case, film)?;
                 look_again(&daemon)?;
@@ -550,7 +556,7 @@ fn a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts() -> io::Res
                 assert!(
                     found[0]
                         .text
-                        .contains("move yours back to Show/a.mkv or delete it")
+                        .contains(&format!("move yours back to {from} or delete it"))
                 );
                 let pair = wait(&daemon, &what, at(State::UpToDateWithProblems))?;
                 assert_eq!(counts(&pair), [3, 2, 1, 0]);
@@ -558,7 +564,7 @@ fn a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts() -> io::Res
                     true => fs::rename(own, old)?,
                     false => fs::remove_file(own)?,
                 }
-                arrives(&case, &daemon, "Show/a.mkv", id)?;
+                arrives(&case, &daemon, from, id)?;
             }
         }
     }
@@ -677,6 +683,51 @@ fn a_new_file_that_waits_for_a_failed_move_is_part_of_its_problem() -> io::Resul
     fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
     arrives(&case, &daemon, "c.mkv", new)?;
     arrives(&case, &daemon, "Show/c.mkv", old)
+}
+
+/// Sync does not read a file with two names, so it cannot tell whether the moved one is current.
+#[test]
+fn a_moved_file_with_a_hard_link_names_the_link() -> io::Result<()> {
+    for listed in ["Show/a.mkv", "Show/z.mkv", "a.mkv"] {
+        for to in ["Mine/a.mkv", "a.mkv"] {
+            for new in [New::None, New::Rewritten] {
+                let what = format!("{listed}, {to}, {new:?}");
+                let mut film = 0;
+                let case = Case::new(|library, remote| {
+                    let show = library.folder(remote, "Show");
+                    film = library.file(show, "a.mkv", 1_000);
+                    library.file(show, "b.mkv", 1_000);
+                })?;
+                let daemon = case.pair()?;
+                wait(&daemon, "not up to date", at(State::UpToDate))?;
+                fs::create_dir(case.local.join("Mine"))?;
+                let (own, link) = (case.local.join(to), case.local.with_file_name("link"));
+                fs::rename(case.local.join("Show/a.mkv"), &own)?;
+                fs::hard_link(&own, &link)?;
+                case.put(|library| match listed {
+                    "Show/z.mkv" => library.rename(film, "z.mkv"),
+                    "a.mkv" => library.move_to(film, case.remote),
+                    _ => Ok(()),
+                })?;
+                new.put(&case, film)?;
+                look_again(&daemon)?;
+                let found = finds(&daemon, &[(Reason::Linked, 1)])?;
+                assert_eq!(found[0].path.as_deref(), Some(Path::new(to)), "{what}");
+                let text = &found[0].text;
+                assert!(text.contains("Delete the other name"), "{what}: {text}");
+                fs::remove_file(link)?;
+                look_again(&daemon)?;
+                if listed == to {
+                    arrives(&case, &daemon, to, film)?;
+                } else if new == New::None && listed == "Show/a.mkv" {
+                    wait(&daemon, &what, at(State::UpToDate))?;
+                } else {
+                    finds(&daemon, &[(Reason::MovedHere, 1)])?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sync knows two files with one name, and one new file replaced both.
