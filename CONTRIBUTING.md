@@ -40,11 +40,15 @@ daemon test process. It uses a private socket, a temporary profile, loopback TLS
 The [settings fixture](crates/sync-daemon/tests/first_launch.rs) keeps its fixed catalog and refuses sign-in.
 Neither test needs a login or an unlocked keychain.
 
-The normal daemon contacts the live API for sign-in and folder operations. Keep live checks separate.
+The normal daemon contacts the live API, and downloads real files into each applied download folder. Keep live checks separate.
 Use a dedicated test profile and one sign-in at a time. Never pipe real credentials into a fixture.
 
-- Start `sync-daemon PROFILE` with a private directory (mode `0700`).
-  Run `putio-sync --profile PROFILE login` in a terminal. Enter the code at [put.io](https://app.put.io/link).
+- Build both programs, then run `putio-sync --profile PROFILE login` in a terminal. PROFILE is a private directory (mode `0700`).
+  Enter the code at [put.io](https://app.put.io/link). Without `--profile`, Sync uses the
+  [profile of your user](crates/putio-sync/src/service.rs).
+  Every command except `status` and `stop` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
+  Its output is in `sync.log` in the profile. `stop` ends the daemon and holds until `start`.
+  To watch a daemon in a terminal, run `sync-daemon PROFILE`. It keeps answering while Sync is stopped.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
   These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
@@ -79,6 +83,8 @@ runs the same library as `sync-daemon`. Offline, it replaces [two things](crates
 - Every hostname resolves to loopback, and only the lab certificate is trusted.
 - Credentials go to a file in the run's temporary directory.
 
+It downloads only when a test sets a schedule. The shipped daemon always has one.
+
 [`Cloud`](crates/sync-lab/src/cloud.rs) is a stateful put.io stand-in built from the SDK contracts.
 A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
@@ -96,7 +102,8 @@ YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account
 The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads three files (28 MiB) into it.
 It kills the daemon in one download, stops Sync in another, and requires that both resume and that every SHA-256 matches.
 Then it uploads a new version over the smallest file. It requires that the local file gets the new bytes, without a second copy or a second download of the other files.
-It says if put.io gave the new version another ID. Right before the overwrite, it checks that the root folder and the run's folder hold exactly the expected items.
+It says if put.io gave the new version another ID. Right before the overwrite, the rename and the move, it checks that the root folder and the run's folder hold exactly the expected items.
+Then it renames the first file on put.io, and moves it into a new folder inside the run's folder. Each time it requires that Sync moves the same local file and downloads nothing.
 At the end it deletes that folder, which can stay in the Trash, like the replaced file. It sends each change once. After a lost reply it looks for the unique name.
 Everything on this computer is in a private temporary directory. The run does not use your Sync profile or credential store.
 
@@ -112,7 +119,7 @@ YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clea
 
 `cargo test --frozen -p sync-lab --test live` runs the same steps against the stand-in, with the failures that the check must catch.
 
-## Hunt for plan bugs
+## Hunt for bugs
 
 Linux and macOS only. Install [Tear 0.4.0](https://github.com/anomalyco/tear/releases/tag/v0.4.0) first.
 A hunt runs generated edits, faults and restarts against the shipped daemon and a local put.io stand-in.
@@ -120,9 +127,14 @@ A hunt runs generated edits, faults and restarts against the shipped daemon and 
 ```sh
 cargo xtask lab hunt --runs 1000
 cargo xtask lab replay TOKEN --twice
+cargo xtask lab hunt downloads --runs 100
+cargo xtask lab replay downloads TOKEN
 ```
 
+The first hunt checks plans and settings. The second lets the daemon download into a download-only folder. It takes one to five seconds for each run, and is slower on macOS.
+
 A hunt prints its seed. A failure prints a replay token for the same revision.
+A download run also depends on timing, so replay a token several times before you trust a pass. Add `--no-shrink` to stop at the first failure at once.
 Exit `1` means it found a failure, or ran too few times to reach every case. Use at least 100 runs. Exit `3` means it could not run.
 
 ## Check that the lab still finds bugs
@@ -134,7 +146,7 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Add part of a name to try one bug. Use `--shard 1/5` to run one of five parts, as CI does.
+Add part of a name to try one bug. Use `--shard 1/8` to run one of eight parts, as CI does.
 Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 

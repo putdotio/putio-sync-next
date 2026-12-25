@@ -1,7 +1,7 @@
 use super::operation::{Operation, Outcome};
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
-use crate::folders::{Age, Stamp};
+use crate::folders::{Age, Installed, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -19,6 +19,7 @@ pub(super) use successors::{Gone, RECORDS};
 pub(super) mod tests;
 
 const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
+const DURABLE: &str = "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;";
 const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +42,10 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    /// Before a file moves to its place on put.io.
+    Moving,
+    /// Before a new place is recorded.
+    Moved,
     ConfirmingRemoval,
     Removed,
     RollingBack,
@@ -185,6 +190,15 @@ enum Mutation<'a> {
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
+}
+
+/// How long Sync honours one wait from put.io before it asks again.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
+/// End a wait that put.io asked for after at most one hour.
+pub fn limit_wait(until: SystemTime, now: SystemTime) -> SystemTime {
+    now.checked_add(LONGEST_WAIT)
+        .map_or(until, |latest| until.min(latest))
 }
 
 #[derive(Clone)]
@@ -346,16 +360,15 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
             if op.follows().is_some() {
                 let left = pair.check_successor(&op, &key)?;
                 if !matches!(op.outcome, Outcome::Removed(_)) {
-                    files.insert(op.mapping.id, file);
-                    names.insert(op.mapping.id, op.mapping.clone());
-                    let (revision, _, names, files) = match &left.moved {
-                        Some(old) => expected.get_mut(old).ok_or_else(invalid)?,
-                        None => expected.get_mut(&key).ok_or_else(invalid)?,
-                    };
+                    let old = left.moved.as_ref().unwrap_or(&key);
+                    let (revision, _, names, files) = expected.get_mut(old).ok_or_else(invalid)?;
                     *revision += u64::from(left.moved.is_some());
                     if files.remove(&left.id) != Some(file) || names.remove(&left.id).is_none() {
                         return Err(invalid());
                     }
+                    let (_, _, names, files) = expected.get_mut(&key).ok_or_else(invalid)?;
+                    files.insert(op.mapping.id, file);
+                    names.insert(op.mapping.id, op.mapping.clone());
                 }
             } else if matches!(op.outcome, Outcome::Removed(_)) {
                 if !pair.files.contains_key(&op.mapping.id)
@@ -409,6 +422,37 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
     Ok(())
 }
 
+/// Read the saved stop, after `change`. The caller owns the profile.
+pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
+    let path = root.canonicalize()?.join("runtime.sqlite");
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql)?;
+    db.execute_batch(DURABLE).map_err(sql)?;
+    let named = "SELECT count(*) FROM sqlite_schema WHERE name='runtime'";
+    let tables: i64 = db.query_row(named, [], |row| row.get(0)).map_err(sql)?;
+    if tables == 0 {
+        // The first start was interrupted before it saved anything.
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if let Some(stopped) = change {
+        set_stopped(&db, stopped)?;
+    }
+    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(sql)
+}
+
+fn set_stopped(db: &Connection, stopped: bool) -> io::Result<()> {
+    db.execute(
+        "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
+        [stopped],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 impl Journal {
     pub(super) fn open(
         root: &Path,
@@ -421,12 +465,7 @@ impl Journal {
         }
         owner.read_to_string(&mut expected)?;
         let directory = File::open(root)?;
-        directory.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::other("Profile already owned. Use status.")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
+        super::lock(&directory)?;
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
         let meta = OpenOptions::new()
@@ -451,10 +490,7 @@ impl Journal {
         )
         .map_err(sql)?;
         db.busy_timeout(Duration::ZERO).map_err(sql)?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;",
-        )
-        .map_err(sql)?;
+        db.execute_batch(DURABLE).map_err(sql)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
@@ -481,8 +517,8 @@ impl Journal {
                 )
                 .map_err(sql)?;
             }
-            1..=7 => (),
-            8.. => return Err(io::Error::other(NEWER)),
+            1..=8 => (),
+            9.. => return Err(io::Error::other(NEWER)),
             _ => return Err(invalid()),
         }
         let id: String = tx
@@ -516,16 +552,18 @@ impl Journal {
         if version < 6 {
             tx.execute_batch(
                 "CREATE TABLE restores (scope BLOB NOT NULL, id INTEGER NOT NULL,
-                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;
-                 PRAGMA user_version=6;",
+                    PRIMARY KEY (scope,id)) STRICT, WITHOUT ROWID;",
             )
             .map_err(sql)?;
         }
-        if version < 7 {
-            tx.execute_batch("PRAGMA user_version=7;").map_err(sql)?;
+        if version < 8 {
+            tx.execute_batch("PRAGMA user_version=8;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads)?;
+        for scope in ["api", "media"] {
+            Deadlines::read(&tx, scope, SystemTime::now())?;
+        }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
@@ -567,14 +605,7 @@ impl Journal {
     }
 
     pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {
-        self.db
-            .lock()?
-            .execute(
-                "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
-                [stopped],
-            )
-            .map_err(sql)?;
-        Ok(())
+        set_stopped(&*self.db.lock()?, stopped)
     }
 
     pub(super) fn baseline(&self, directory: Directory, identity: &[u8]) -> io::Result<Baseline> {
@@ -616,13 +647,19 @@ impl Journal {
     }
 
     /// Files whose last download is still recorded as present, and where it went.
-    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, (Receipt, PathBuf)> {
+    pub(super) fn installed(&self, key: &[u8]) -> BTreeMap<u64, Installed<'_>> {
         let files = self.downloads.get(key).into_iter();
         let files = files.flat_map(|pair| &pair.files);
         files
             .filter_map(|(&id, op)| match op.outcome {
                 Outcome::Committed(file) | Outcome::Recovered(file) => {
-                    Some((id, (file, op.local_path())))
+                    let installed = Installed {
+                        file,
+                        parent: op.directory.parent,
+                        folder: op.place().map_or(Path::new(""), |(_, path)| path),
+                        name: &op.mapping,
+                    };
+                    Some((id, installed))
                 }
                 _ => None,
             })
@@ -704,6 +741,29 @@ impl Journal {
             self.end_restores(&key, &ids)?;
         }
         Ok(())
+    }
+
+    /// Every folder pair that this account ever had, its identity and its last settings revision.
+    pub(super) fn histories(&self, account: u64) -> io::Result<Vec<(Directory, Vec<u8>, u64)>> {
+        let mut found = Vec::new();
+        for (key, pair) in &self.downloads {
+            let (directory, identity): (Directory, _) = serde_json::from_slice(key)?;
+            if directory.account == account {
+                let last = pair.files.values().chain(pair.cancelled.values());
+                let last = last.map(|op| op.revision).max().unwrap_or_default();
+                found.push((directory, identity, last));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The folder pairs with requests that can still have a staged file.
+    pub(super) fn unfinished(&self) -> io::Result<Vec<(Directory, Vec<u8>)>> {
+        let pairs = self.downloads.iter();
+        let pairs = pairs.filter(|(_, p)| !p.pending.is_empty() || !p.reclaimable.is_empty());
+        pairs
+            .map(|(key, _)| Ok(serde_json::from_slice(key)?))
+            .collect()
     }
 
     pub(super) fn pending_in(&self, key: &[u8]) -> impl Iterator<Item = &String> {
@@ -960,8 +1020,7 @@ impl Journal {
                 others = others.saturating_add(reserved.saturating_sub(staged(&other)));
             }
         }
-        let volume = rustix::fs::fstatvfs(scratch)?;
-        let free = volume.f_bavail.saturating_mul(volume.f_frsize);
+        let free = crate::folders::free(scratch)?;
         Ok(required <= free.saturating_sub(others))
     }
 
@@ -1298,7 +1357,8 @@ impl Deadlines {
     }
 
     fn check_api(db: &Connection) -> io::Result<()> {
-        if Self::read(db, "api")?.is_some_and(|at| at > SystemTime::now()) {
+        let now = SystemTime::now();
+        if Self::read(db, "api", now)?.is_some_and(|at| at > now) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Rate limited. Wait before trying again.",
@@ -1307,12 +1367,12 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn record_api(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "api", deadline)
+    pub fn record_api(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "api", limit_wait(deadline, now))
     }
 
-    pub fn record_media(&self, deadline: SystemTime) -> io::Result<()> {
-        Self::record(&*self.0.lock()?, "media", deadline)
+    pub fn record_media(&self, deadline: SystemTime, now: SystemTime) -> io::Result<()> {
+        Self::record(&*self.0.lock()?, "media", limit_wait(deadline, now))
     }
 
     /// Take this before checking whether a download request may be sent.
@@ -1327,7 +1387,7 @@ impl Deadlines {
         let db = self.0.lock()?;
         let mut refusals = self.refusals();
         let late = ticket.0 != refusals.pauses;
-        if let Some(at) = Self::read(&db, "media")?.filter(|at| *at > now) {
+        if let Some(at) = Self::read(&db, "media", now)?.filter(|at| *at > now) {
             return Ok(at);
         }
         let doubled = if late { 0 } else { refusals.in_a_row.min(6) };
@@ -1367,15 +1427,33 @@ impl Deadlines {
         Ok(())
     }
 
-    pub fn api(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "api")
+    pub fn api(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "api", now)
     }
 
-    pub fn media(&self) -> io::Result<Option<SystemTime>> {
-        Self::read(&*self.0.lock()?, "media")
+    pub fn media(&self, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        Self::read(&*self.0.lock()?, "media", now)
     }
 
-    fn read(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
+    /// A saved deadline can be too far ahead after an update or a clock change. Save the shorter
+    /// one, or it would move with the clock.
+    fn read(db: &Connection, scope: &str, now: SystemTime) -> io::Result<Option<SystemTime>> {
+        let Some(saved) = Self::saved(db, scope)? else {
+            return Ok(None);
+        };
+        let at = limit_wait(saved, now);
+        if at < saved {
+            let delay = at.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+            db.execute(
+                "UPDATE deadlines SET seconds=?1,nanos=?2 WHERE scope=?3",
+                params![delay.as_secs(), delay.subsec_nanos(), scope],
+            )
+            .map_err(sql)?;
+        }
+        Ok(Some(at))
+    }
+
+    fn saved(db: &Connection, scope: &str) -> io::Result<Option<SystemTime>> {
         db.query_row(
             "SELECT seconds,nanos FROM deadlines WHERE scope=?1",
             [scope],

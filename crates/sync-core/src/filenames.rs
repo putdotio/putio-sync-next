@@ -9,7 +9,7 @@ use std::io;
 use unicode_normalization::UnicodeNormalization;
 
 const MARKER: &str = ".putio-sync-root";
-const MAX_BYTES: usize = 255;
+pub(crate) const MAX_BYTES: usize = 255;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +154,17 @@ impl NameMap {
         unowned: impl IntoIterator<Item = &'a str>,
         remaining: usize,
     ) -> Plan {
+        self.plan_first(|_| false, siblings, unowned, remaining)
+    }
+
+    /// Plan like `plan`, but let some siblings choose their names before the others.
+    pub(crate) fn plan_first<'a>(
+        &self,
+        first: impl Fn(u64) -> bool,
+        siblings: impl IntoIterator<Item = (u64, &'a str)>,
+        unowned: impl IntoIterator<Item = &'a str>,
+        remaining: usize,
+    ) -> Plan {
         let mut proposed = self.clone();
         let mut blocked = BTreeMap::new();
         let mut names = BTreeMap::new();
@@ -167,6 +178,8 @@ impl NameMap {
         taken.insert(key(MARKER));
         taken.extend(self.by_local.keys().map(|s| key(s)));
         let limit = remaining.min(MAX_BYTES);
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|(id, _)| !first(*id));
         for (id, remote) in names {
             if blocked.contains_key(&id) {
                 continue;
@@ -177,10 +190,7 @@ impl NameMap {
                 continue;
             }
             let local = match previous {
-                Some(old)
-                    if old.remote == remote
-                        || key(&sanitize(&old.remote)) == key(&sanitize(remote)) =>
-                {
+                Some(old) if keeps_name(&old.remote, remote) => {
                     (old.local.len() <= limit).then(|| old.local.clone())
                 }
                 _ => allocate(remote, id, limit, previous, &mut taken),
@@ -206,6 +216,22 @@ pub(crate) fn key(name: &str) -> String {
         .flat_map(char::to_uppercase)
         .nfd()
         .collect()
+}
+
+/// Whether two names differ at most in how their accents are stored.
+pub fn same_text(a: &str, b: &str) -> bool {
+    a.nfd().eq(b.nfd())
+}
+
+/// Whether a file keeps its local name when its name on put.io changes like this.
+pub(crate) fn keeps_name(old: &str, new: &str) -> bool {
+    old == new || key(&sanitize(old)) == key(&sanitize(new))
+}
+
+/// The local name of a file that no other file stands in the way of.
+pub(crate) fn local_name(remote: &str) -> Option<String> {
+    let name = sanitize(remote);
+    (name.len() <= MAX_BYTES && key(&name) != key(MARKER)).then_some(name)
 }
 
 fn device(name: &str) -> bool {

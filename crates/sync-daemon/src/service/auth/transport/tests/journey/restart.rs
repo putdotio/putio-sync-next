@@ -237,10 +237,10 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                             io::ErrorKind::WouldBlock
                         );
                         assert_eq!(
-                            owner.deadlines().media()?,
+                            owner.deadlines().media(SystemTime::now())?,
                             Some(UNIX_EPOCH + Duration::from_secs(800))
                         );
-                        assert_eq!(owner.deadlines().api()?, None);
+                        assert_eq!(owner.deadlines().api(SystemTime::now())?, None);
                         assert_eq!(owner.runtime()?, before);
                     }
                     transport.set_time(800);
@@ -588,11 +588,11 @@ fn transfer_limit(root: &Path) -> io::Result<()> {
             |_, _, _, _| -> io::Result<Location> { panic!("duplicate upload") },
         );
         assert_eq!(
-            profile.deadlines().api()?,
+            profile.deadlines().api(SystemTime::now())?,
             Some(reset),
             "missing transfer deadline"
         );
-        assert_eq!(profile.deadlines().media()?, None);
+        assert_eq!(profile.deadlines().media(SystemTime::now())?, None);
         match now {
             200 | 800 => assert!(result.unwrap_err().to_string().contains("Rate limited")),
             799 | 1399 => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock),
@@ -771,7 +771,8 @@ fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result
                     let path = &root;
                     let client = scope.spawn(move || -> io::Result<()> {
                         held.recv_timeout(TIMEOUT).unwrap();
-                        deadlines.record_api(UNIX_EPOCH + Duration::from_secs(120))?;
+                        deadlines
+                            .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
                         let send = |command| -> io::Result<_> {
                             let mut stream = UnixStream::connect(path.join(SOCKET))?;
                             stream.set_read_timeout(Some(TIMEOUT))?;
@@ -831,7 +832,7 @@ fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result
     let profile = Profile::open(&root)?;
     assert!(profile.runtime()?.1);
     assert_eq!(
-        profile.deadlines().api()?,
+        profile.deadlines().api(SystemTime::now())?,
         Some(UNIX_EPOCH + Duration::from_secs(120))
     );
     assert!(profile.upload_wakeups(7)?.is_empty());

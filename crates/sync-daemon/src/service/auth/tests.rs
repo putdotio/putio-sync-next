@@ -374,6 +374,9 @@ enum Gate {
     StopBeforeLastReply(std::path::PathBuf),
 }
 
+/// A busy CI machine can stand still for several seconds. Only a real hang takes this long.
+const HANG: Duration = Duration::from_secs(30);
+
 struct Server {
     transport: Https,
     certificate: Vec<u8>,
@@ -422,8 +425,8 @@ impl Server {
         let worker = thread::spawn(move || {
             for incoming in listener.incoming() {
                 let tcp = incoming.unwrap();
-                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_read_timeout(Some(HANG)).unwrap();
+                tcp.set_write_timeout(Some(HANG)).unwrap();
                 if tcp.peek(&mut [0]).unwrap() == 0 {
                     break;
                 }
@@ -492,9 +495,7 @@ impl Server {
                 if matches!(&pause, Some(Gate::Pause(route)) if *route == expected.route) {
                     pause = None;
                     notify.send(()).unwrap();
-                    resume
-                        .recv_timeout(Duration::from_secs(8))
-                        .expect("release scan");
+                    resume.recv_timeout(HANG).expect("release scan");
                 }
                 if queue.is_empty()
                     && let Some(Gate::StopBeforeLastReply(root)) = &pause
@@ -1023,5 +1024,47 @@ fn adapter_limits_origin_and_response_size() {
             matches!(err.cause,Some(putio_sdk::Cause::Transport(e)) if e.kind()==io::ErrorKind::InvalidData)
         );
         api.done();
+    });
+}
+
+#[test]
+fn a_huge_wait_ends_after_one_hour_without_a_restart() {
+    run(async {
+        for (status, header) in [
+            (
+                200,
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 9000000000000000000",
+            ),
+            (200, "X-RateLimit-Remaining: 0\r\nRetry-After: 31536000"),
+            (429, "Retry-After: 9000000000000000000"),
+        ] {
+            for back in [false, true] {
+                let far = || Reply {
+                    route: VALIDATE.into(),
+                    raw: format!(
+                        "HTTP/1.1 {status} Fixture\r\n{header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{USER}",
+                        USER.len()
+                    ),
+                };
+                let api = Server::new([ok(VALIDATE, USER), far(), far(), ok(VALIDATE, USER)]);
+                api.transport.set_time(1_900_000_000);
+                let mut auth = api.auth(&Memory::default());
+                auth.authenticate(read_token(TOKEN.as_bytes()).unwrap(), None)
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    assert_eq!(auth.verify().await.is_ok(), status == 200);
+                    if back {
+                        api.transport.set_time(1_800_000_000);
+                    }
+                    assert!(auth.ready().is_err());
+                    api.transport.advance(Duration::from_secs(3_599));
+                    assert!(auth.verify().await.is_err());
+                    api.transport.advance(Duration::from_secs(1));
+                }
+                auth.verify().await.unwrap();
+                api.done();
+            }
+        }
     });
 }

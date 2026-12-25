@@ -307,13 +307,19 @@ fn an_interrupted_update_ends_after_a_restart_and_the_other_files_follow() -> io
     });
     case.lab.cloud.set_link(Link::default());
     sent(&case.lab.cloud);
-    let _daemon = case.start()?;
-    case.wait("no undo", |found| {
-        Ok(film
-            .iter()
-            .all(|(path, bytes)| found.get(path) == Some(bytes)))
-    })?;
-    case.synced()?;
+    let daemon = case.start()?;
+    let listed = case.listed()?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut finished = false;
+    while !finished {
+        let status = daemon.call(Command::Snapshot)?;
+        let mut pairs = status.folders.iter().flat_map(|folders| &folders.pairs);
+        finished = status.warning.is_none() && pairs.all(|pair| pair.downloads.is_none());
+        assert!(Instant::now() < deadline, "{:?}", status.warning);
+    }
+    let found = files(&case.local)?;
+    assert!(film.keys().all(|path| found.contains_key(path)), "no undo");
+    assert!(found == listed, "status looks finished too early");
     assert_eq!(sent(&case.lab.cloud).len(), 1);
     Ok(())
 }
@@ -578,6 +584,108 @@ fn stop_ends_the_running_download_and_start_resumes_it() -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes in private storage of the only file that downloads.
+fn staged(case: &Case) -> io::Result<u64> {
+    let stage = stage(&case.lab.profile())?;
+    Ok(stage.map_or(0, |path| fs::metadata(path).map_or(0, |meta| meta.len())))
+}
+
+fn stages(case: &Case, bytes: u64) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while staged(case)? < bytes {
+        assert!(Instant::now() < deadline, "{bytes} bytes did not arrive");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in() -> io::Result<()> {
+    const SIZE: u64 = 200_000;
+    for (refused, update) in [(false, false), (false, true), (true, false)] {
+        let mut id = 0;
+        let case = Case::new(1, HOUR, |library, remote| {
+            id = library.file(remote, "film.mkv", if update { 1_000 } else { SIZE });
+        })?;
+        let daemon = case.lab.daemon()?;
+        daemon.sign_in(&case.lab.cloud)?;
+        case.lab.cloud.hold();
+        daemon.pair("films", &case.local, case.remote)?;
+        if update {
+            case.synced()?;
+            case.lab
+                .cloud
+                .library(|library| library.overwrite(id, SIZE))?;
+            case.check(&daemon)?;
+        }
+        stages(&case, 1)?;
+        let before = files(&case.local)?;
+        // The last bytes arrive while a command waits for put.io.
+        case.lab.cloud.set_link(Link {
+            delay: Duration::from_secs(4),
+            pace: Duration::ZERO,
+        });
+        if refused {
+            case.lab.cloud.revoke();
+        }
+        case.lab.cloud.take_requests();
+        thread::scope(|scope| -> io::Result<()> {
+            let waiting = scope.spawn(|| daemon.call(Command::Folders));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !case.lab.cloud.was_asked() {
+                assert!(Instant::now() < deadline, "put.io was not asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            case.lab.cloud.release();
+            stages(&case, SIZE)?;
+            thread::sleep(Duration::from_millis(500));
+            if !refused {
+                daemon.call(Command::Logout)?;
+            }
+            assert!(waiting.join().expect("a reply").is_err());
+            Ok(())
+        })?;
+        case.lab.cloud.set_link(Link::default());
+        assert_eq!(daemon.call(Command::Snapshot)?.account, None);
+        thread::sleep(Duration::from_secs(1));
+        assert!(files(&case.local)? == before, "published after a sign-out");
+        assert_eq!(staged(&case)?, SIZE);
+        sent(&case.lab.cloud);
+        daemon.sign_in(&case.lab.cloud)?;
+        case.synced()?;
+        assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_uses_no_attempts() -> io::Result<()> {
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "film.mkv", 100_000);
+    })?;
+    // Progress would renew the attempts, so sign out before the first byte arrives.
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(200),
+        pace: Duration::ZERO,
+    });
+    // On a slow machine, the file must not end before the sign-out.
+    case.lab.cloud.hold();
+    let daemon = case.lab.daemon()?;
+    daemon.sign_in(&case.lab.cloud)?;
+    daemon.pair("films", &case.local, case.remote)?;
+    for _ in 0..3 {
+        assert!(case.receiving()?);
+        daemon.call(Command::Logout)?;
+        // The user can start one sign-in every two seconds.
+        thread::sleep(Duration::from_millis(2_100));
+        daemon.sign_in(&case.lab.cloud)?;
+    }
+    case.lab.cloud.release();
+    case.synced()?;
+    assert_eq!(daemon.call(Command::Snapshot)?.warning, None);
+    Ok(())
+}
+
 #[test]
 fn a_lost_network_uses_no_attempts() -> io::Result<()> {
     let case = Case::new(4, HOUR, |library, remote| {
@@ -596,6 +704,40 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
     let warning = daemon.call(Command::Snapshot)?.warning;
     assert!(warning.is_some_and(|text| text.contains("put.io")));
     case.lab.cloud.set_offline(false);
+    case.synced()
+}
+
+#[test]
+fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
+-> io::Result<()> {
+    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+        .downloads
+        .expect("The shipped program downloads.");
+    assert_eq!(shipped.every, Duration::from_secs(15 * 60));
+    let case = Case::new(shipped.at_once, shipped.every, |library, remote| {
+        for index in 0..9 {
+            library.file(remote, format!("{index}.mkv"), 400_000);
+        }
+    })?;
+    // The stand-in keeps the held requests of a killed daemon open, so count new requests.
+    let four_start = || {
+        let (mut asked, deadline) = (0, Instant::now() + Duration::from_secs(20));
+        while asked < 4 {
+            assert!(Instant::now() < deadline, "{asked} files asked");
+            thread::sleep(Duration::from_millis(5));
+            asked += sent(&case.lab.cloud).len();
+        }
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(asked + sent(&case.lab.cloud).len(), 4);
+    };
+    case.lab.cloud.hold();
+    let daemon = case.pair()?;
+    four_start();
+    assert!(files(&case.local)?.is_empty());
+    drop(daemon);
+    let _daemon = case.start()?;
+    four_start();
+    case.lab.cloud.release();
     case.synced()
 }
 
@@ -775,6 +917,53 @@ fn a_long_pause_from_put_io_is_shown_until_it_ends() -> io::Result<()> {
         assert!(Instant::now() < deadline, "no warning");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_pause_of_a_year_becomes_one_hour_also_when_an_older_build_saved_it() -> io::Result<()> {
+    const YEAR: u64 = 365 * 24 * 3600;
+    let case = Case::new(1, HOUR, |library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let shown = |daemon: &Daemon| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let warning = daemon.call(Command::Snapshot)?.warning;
+            let warning = warning.unwrap_or_default();
+            if let Some((_, pause)) = warning.split_once("a pause of ") {
+                let minutes: u64 = pause.split(' ').next().unwrap().parse().unwrap();
+                assert!((50..=60).contains(&minutes), "{warning}");
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "no warning");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let saved = || {
+        let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+        let query = "SELECT seconds FROM deadlines WHERE scope='media'";
+        db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap()
+    };
+    case.lab.cloud.limit_media(Some(YEAR));
+    let daemon = case.pair()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let db = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite")).unwrap();
+    db.execute("UPDATE deadlines SET seconds=seconds+?1", [YEAR as i64])
+        .unwrap();
+    drop(db);
+    let old = saved();
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    let first = saved();
+    assert!(first < old);
+    thread::sleep(Duration::from_millis(1_100));
+    let daemon = case.start()?;
+    shown(&daemon)?;
+    daemon.kill()?;
+    assert_eq!(saved(), first);
+    Ok(())
 }
 
 /// Seconds of processor time, as `ps` reports them.
@@ -1512,6 +1701,224 @@ fn a_download_that_the_user_did_not_cancel_is_never_listed_as_deleted() -> io::R
         case.synced()
             .map_err(|error| io::Error::other(format!("{end:?}: {error}, {last:?}")))?;
         assert_eq!(daemon.settled_plan("films")?, [], "{end:?}");
+    }
+    Ok(())
+}
+
+/// Nested folders with this name, from the top.
+fn nest(library: &mut Library, top: u64, name: &str, levels: usize) -> Vec<u64> {
+    let mut parent = top;
+    let folders = (0..levels).map(|_| {
+        parent = library.folder(parent, name);
+        parent
+    });
+    folders.collect()
+}
+
+#[test]
+fn odd_names_download_and_unusable_places_hold_back_only_themselves() -> io::Result<()> {
+    let (mut deep, mut long, mut odd) = (Vec::new(), Vec::new(), [0; 2]);
+    let case = Case::new(4, EVERY, |library, remote| {
+        for name in ["plain", "a/b", "../up", "/etc", "line\nbreak", "\u{1b}[2J"] {
+            library.file(remote, name, 1_000);
+        }
+        for (folder, file) in [("Dot", "."), ("Dots", ".."), ("Empty", "")] {
+            let folder = library.folder(remote, folder);
+            library.file(folder, file, 1_000);
+        }
+        odd = ["..", "x/\ty"].map(|name| library.folder(remote, name));
+        for folder in odd {
+            library.file(folder, "in", 1_000);
+        }
+        deep = nest(library, remote, "d", 70);
+        long = nest(library, remote, &"n".repeat(250), 20);
+        for (folder, name) in [(deep[9], "in"), (deep[69], "far"), (long[19], "far")] {
+            library.file(folder, name, 1_000);
+        }
+    })?;
+    let around = || -> io::Result<BTreeSet<_>> {
+        let parent = case.local.parent().ok_or(io::ErrorKind::NotFound)?;
+        let entries = fs::read_dir(parent)?.map(|entry| Ok(entry?.file_name()));
+        entries.collect()
+    };
+    let before = around()?;
+    let daemon = case.pair()?;
+    let up = format!("_-{}/in", odd[0]);
+    let tab = format!("x__y-{}/in", odd[1]);
+    let tenth = format!("{}in", "d/".repeat(10));
+    let expected: BTreeSet<PathBuf> = [
+        "plain",
+        "a_b",
+        ".._up",
+        "_etc",
+        "line_break",
+        "_[2J",
+        "Dot/_",
+        "Dots/_",
+        "Empty/_",
+        &up,
+        &tab,
+        &tenth,
+    ]
+    .map(PathBuf::from)
+    .into();
+    case.wait("a file is held back", |found| {
+        Ok(found.keys().cloned().collect::<BTreeSet<_>>() == expected)
+    })?;
+    let plan = daemon.plan("films")?;
+    assert!(
+        plan.iter().all(|item| item.action == Action::Blocked),
+        "{plan:?}"
+    );
+    let blocked: Vec<_> = plan.iter().filter_map(|item| item.remote).collect();
+    assert_eq!(blocked.len(), 2, "{plan:?}");
+    assert!(blocked.contains(&deep[63]), "{plan:?}");
+    assert!(blocked.iter().any(|id| long.contains(id)), "{plan:?}");
+    let mut after = around()?;
+    after.remove(std::ffi::OsStr::new("meter"));
+    assert_eq!(after, before);
+
+    sent(&case.lab.cloud);
+    drop(daemon);
+    let daemon = case.start()?;
+    assert_eq!(daemon.plan("films")?.len(), 2);
+    thread::sleep(3 * EVERY);
+    assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_synced_file_follows_odd_names_and_stays_without_a_usable_place() -> io::Result<()> {
+    let (mut ids, mut show) = (Vec::new(), 0);
+    let case = Case::new(4, HOUR, |library, remote| {
+        ids = (0..6)
+            .map(|index| library.file(remote, format!("{index}.mkv"), 1_000 + index))
+            .collect();
+        show = library.folder(remote, "Show");
+        library.file(show, "one.mkv", 2_000);
+    })?;
+    let daemon = case.pair()?;
+    case.synced()?;
+    let original = files(&case.local)?;
+    sent(&case.lab.cloud);
+    let new = case.lab.cloud.library(|library| {
+        for (id, name) in ids.iter().zip(["a/b", "..", "", "line\nbreak"]) {
+            library.rename(*id, name)?;
+        }
+        library.rename(show, "../Show")?;
+        let far = nest(library, case.remote, "d", 70)[69];
+        let long = nest(library, case.remote, &"n".repeat(250), 20)[19];
+        library.move_to(ids[4], far)?;
+        library.move_to(ids[5], long)?;
+        io::Result::Ok(library.file(case.remote, "4.mkv", 3_000))
+    })?;
+    case.check(&daemon)?;
+    case.wait("the new file waits", |found| {
+        Ok(found.len() == original.len() + 1)
+    })?;
+    let contents = |found: &Files| found.values().cloned().collect::<BTreeSet<_>>();
+    let kept = |daemon: &Daemon| -> io::Result<()> {
+        let plan = daemon.settled_plan("films")?;
+        let lost = |action| matches!(action, Action::Deleted | Action::DeletedInside);
+        assert!(!plan.iter().any(|item| lost(item.action)), "{plan:?}");
+        assert!(
+            plan.iter().any(|item| item.action == Action::Blocked),
+            "{plan:?}"
+        );
+        let found = files(&case.local)?;
+        assert_eq!(found.len(), original.len() + 1);
+        assert!(contents(&found).is_superset(&contents(&original)));
+        Ok(())
+    };
+    // Each file follows to a place that this computer can use. The others stay.
+    let folder = format!(".._Show-{show}/one.mkv");
+    let moved = ["a_b", "_", "line_break", "4.mkv", "5.mkv", &folder].map(PathBuf::from);
+    case.wait("the files move", |found| {
+        Ok(moved.iter().all(|path| found.contains_key(path)))
+    })?;
+    kept(&daemon)?;
+    drop(daemon);
+    let daemon = case.start()?;
+    case.check(&daemon)?;
+    kept(&daemon)?;
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+
+    case.lab.cloud.library(|library| {
+        for (index, id) in ids.iter().enumerate() {
+            library.move_to(*id, case.remote)?;
+            library.rename(*id, format!("{index}.mkv"))?;
+        }
+        library.remove(new)?;
+        library.rename(show, "Show")
+    })?;
+    fs::remove_file(case.local.join(format!("4-{new}.mkv")))?;
+    case.check(&daemon)?;
+    case.synced()?;
+    let plan = daemon.settled_plan("films")?;
+    assert!(
+        plan.iter().all(|item| item.action == Action::Blocked),
+        "{plan:?}"
+    );
+    assert_eq!(sent(&case.lab.cloud), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_odd_name_never_stops_the_item_that_has_the_name() -> io::Result<()> {
+    for late in [false, true] {
+        let mut normal = [0; 3];
+        let mut odd = [0; 3];
+        let add_odd = |library: &mut Library, remote: u64| {
+            let first = library.folder(remote, "a/b");
+            library.file(first, "odd", 1_000);
+            let second = library.file(remote, "c/d", 1_100);
+            let third = library.folder(remote, "e/f");
+            library.file(third, "odd", 1_200);
+            [first, second, third]
+        };
+        let case = Case::new(4, HOUR, |library, remote| {
+            if !late {
+                odd = add_odd(library, remote);
+            }
+            normal[0] = library.folder(remote, "a_b");
+            normal[1] = library.folder(remote, "c_d");
+            normal[2] = library.file(remote, "e_f", 1_300);
+            for folder in &normal[..2] {
+                library.file(*folder, "one", 1_400);
+            }
+        })?;
+        let daemon = case.pair()?;
+        if late {
+            case.synced()?;
+            odd = case
+                .lab
+                .cloud
+                .library(|library| add_odd(library, case.remote));
+        } else {
+            case.wait("a file waits", |found| Ok(found.len() == 6))?;
+        }
+        case.lab.cloud.library(|library| {
+            for folder in &normal[..2] {
+                library.file(*folder, "two", 1_500);
+            }
+        });
+        case.check(&daemon)?;
+        let expected: BTreeSet<_> = [
+            "a_b/one".into(),
+            "a_b/two".into(),
+            "c_d/one".into(),
+            "c_d/two".into(),
+            "e_f".into(),
+            format!("a_b-{}/odd", odd[0]),
+            format!("c_d-{}", odd[1]),
+            format!("e_f-{}/odd", odd[2]),
+        ]
+        .map(PathBuf::from)
+        .into();
+        case.wait("a new file waits", |found| {
+            Ok(found.keys().cloned().collect::<BTreeSet<_>>() == expected)
+        })?;
+        assert_eq!(daemon.plan("films")?, []);
     }
     Ok(())
 }

@@ -26,6 +26,7 @@ From the checkout root, with your change in place. Run `cargo fetch --locked` fi
 | Any covered file | `cargo xtask lab check` | exit 0, every planted bug caught |
 | Planner, folder plan or reading existing files | `cargo test --frozen -p sync-core --test planner --test folders` | every test passes |
 | Scan, planner, folder checks, preview or apply | `cargo xtask lab hunt --runs 1000` | exit 0, every coverage line met |
+| Downloads, local edits, Stop or restarts | `cargo xtask lab hunt downloads --runs 1000 --no-shrink` | exit 0, every coverage line met |
 | Scan, planner, requests, storage, startup, idle work | `cargo xtask lab bench` | exit 0, `Within budget.` |
 | Hot loops, buffers, concurrency | `cargo xtask lab time origin/main` | exit 0 |
 
@@ -57,8 +58,8 @@ Use `std::hint::black_box` on a planted allocation, or the compiler removes it.
 - Preview [contents](../../../crates/sync-core/src/folders/mod.rs), and apply in [Profile](../../../crates/sync-core/src/profile.rs) and [pages](../../../crates/sync-daemon/src/service/folders.rs).
 - Status, Stop, queued commands and restart in the [service](../../../crates/sync-daemon/src/service.rs), and [sign-in](../../../crates/sync-daemon/src/service/auth/mod.rs).
 
-The [expected plan](../../../crates/sync-lab/src/bin/lab-host/expected.rs) is worked out without daemon code.
-Keep it that way. A shared helper would share its bugs.
+The [expected plan](../../../crates/sync-lab/src/bin/lab-host/expected.rs) and the [expected folder](../../../crates/sync-lab/src/bin/lab-host/settled.rs) are worked out without daemon code.
+Keep them that way. A shared helper would share its bugs.
 
 ## Limits
 
@@ -70,14 +71,17 @@ Keep it that way. A shared helper would share its bugs.
 | put.io | [stand-in](../../../crates/sync-lab/src/cloud.rs) built from the SDK contracts |
 | DNS, certificates, system credential store | [replaced](../../../crates/sync-lab/src/host.rs) |
 | Request limit window | two seconds instead of one minute |
-| Downloads and uploads | the daemon refuses them until [#19](https://github.com/putdotio/putio-sync-next/issues/19) and [#20](https://github.com/putdotio/putio-sync-next/issues/20). "Sync settles" and Cancel wait for them too. The [transfer tests](../../../crates/sync-lab/tests/transfers.rs) check only the stand-in and the SDK |
+| Uploads | the daemon refuses them until [#20](https://github.com/putdotio/putio-sync-next/issues/20). Cancel waits for a later step of [#19](https://github.com/putdotio/putio-sync-next/issues/19). The [transfer tests](../../../crates/sync-lab/tests/transfers.rs) check only the stand-in and the SDK |
 | Edits or a kill in the middle of a scan | untested. The tests cover only Stop, logout and a lost client |
 | A second real volume | use `verify-drive-replacement` |
 | Keychain and Secret Service | use `verify-native-vault` |
 | Windows, power loss, live put.io | untested |
 
 A pass says nothing about live put.io. That needs `verify-sync-live` with a test account.
-The hunt uses one folder pair, few items and eight names. It never sends Stop, links a device, hits a rate limit or sets exclusions.
+The plan hunt uses one folder pair, few items and eight names. It never sends Stop, links a device, hits a rate limit or sets exclusions.
+The download hunt uses one download-only pair, three folders and three names. It never renames or moves anything, and it runs no uploads.
+While the daemon runs, it deletes a file only after Sync saved that it arrived. After a kill it also deletes files that Sync may not have saved yet. Only such a version may come back, which is an accepted limit of [#19](https://github.com/putdotio/putio-sync-next/issues/19).
+It misses a delay that ends by itself within 29 seconds while the daemon still sends requests, and a download that starts and ends within milliseconds after Stop.
 `lab time` misses a slowdown of 3% or less, and a scan that is only sometimes slow.
 
 ## On red

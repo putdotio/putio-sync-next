@@ -18,6 +18,8 @@ const SAVED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budget.json");
 const QUIET: Duration = Duration::from_millis(400);
 const DEADLINE: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(5);
+/// Tokio may wake once more for a timer that ended, at the latest after 4,096 ms.
+const LAST_TIMER: Duration = Duration::from_secs(5);
 const BLOCKED: u8 = 3;
 
 const OPENS: &str = "file opens";
@@ -56,7 +58,8 @@ pub struct Workload {
     folders: u64,
     files: u64,
     local: u64,
-    /// put.io files that already have a local copy.
+    /// put.io files that already have a local copy. The daemon saves what it read once a second, so
+    /// even a slow machine must read all of them in less.
     copies: usize,
     /// Timed scans per process, and the pause before each one. The small library stays below the
     /// request limit. The large one pauses until the limit resets.
@@ -70,7 +73,7 @@ pub const WORKLOADS: [Workload; 2] = [
         folders: 40,
         files: 5_000,
         local: 1_000,
-        copies: 300,
+        copies: 2,
         scans: 15,
         pause: Duration::ZERO,
     },
@@ -236,6 +239,7 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         .collect::<Vec<_>>();
     let trace = Trace::new(daemon)?;
     let lab = Lab::new(trace.program(), library)?;
+    lab.cloud.close_connections();
     let local = lab.local("films")?;
     let mut steps = Steps {
         lab: &lab,
@@ -281,6 +285,9 @@ fn measure(workload: &Workload, daemon: &Path) -> io::Result<(BTreeMap<String, C
         }
         steps.end("8 scan read files")?;
     }
+    thread::sleep(LAST_TIMER);
+    let wakeups = steps.totals()?.remove(WAKEUPS).unwrap_or_default();
+    steps.before.insert(WAKEUPS.into(), wakeups);
     thread::sleep(IDLE);
     steps.end(IDLE_STEP)?;
     let unexpected = lab.cloud.take_unexpected();

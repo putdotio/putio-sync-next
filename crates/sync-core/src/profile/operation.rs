@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod fetch;
+mod moves;
 mod previous;
 mod removals;
 mod restore;
@@ -314,7 +315,7 @@ pub struct Operation {
     #[serde(default)]
     download: Option<Download>,
     #[serde(default)]
-    subfolder: Option<Subfolder>,
+    pub(super) subfolder: Option<Subfolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<Staging>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -333,7 +334,7 @@ pub struct Operation {
     /// with that name replaces the other one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) overtaken: bool,
-    revision: u64,
+    pub(super) revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
     remote: [u8; 32],
@@ -505,12 +506,16 @@ impl Operation {
         }
     }
 
-    /// The old ID of a downloaded file that somebody overwrote on put.io, and its local copy.
+    /// The old ID of a downloaded file that somebody overwrote or moved, and its local copy.
     pub(super) fn follows(&self) -> Option<(u64, Receipt)> {
         match self.change {
             Change::Rebind { from, previous } if self.download_only() => Some((from, previous)),
             _ => None,
         }
+    }
+
+    fn is_removed(&self) -> bool {
+        matches!(self.outcome, Outcome::Removed(_))
     }
 
     /// The folder of this file below its folder pair, and the ID of that pair's put.io folder.
@@ -574,10 +579,9 @@ impl Operation {
     }
 
     pub(super) fn validate(&self, id: &str) -> io::Result<()> {
-        if let Some((from, previous)) = self.follows() {
+        if let Some((_, previous)) = self.follows() {
             if !matches!(self.outcome, Outcome::Recovered(_) | Outcome::Removed(_))
                 || self.receipt() != Some(previous)
-                || from == self.mapping.id
                 || self.upload.is_some()
             {
                 return Err(stale());
@@ -1660,7 +1664,7 @@ impl Profile {
             Ok(source) => source,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
-                    && self.deadlines().api()?.is_some_and(|at| at > now) =>
+                    && self.deadlines().api(now)?.is_some_and(|at| at > now) =>
             {
                 return Err(error);
             }

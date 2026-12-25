@@ -1,9 +1,44 @@
+use crate::args::{self, Request};
+use crate::failure::{Failure, reason};
+use crate::service::Service;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
+
+/// Characters that can move the cursor, change the terminal or reorder the text around them.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Text for the terminal, with every hidden character except a line break as an escape.
+fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) && c != '\n' {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// A path or rule in quotes, on one line.
+fn quoted(text: impl AsRef<Path>) -> String {
+    let text = text.as_ref().to_string_lossy();
+    let text = text.replace('\\', r"\\").replace('"', "\\\"");
+    format!("\"{}\"", text.replace('\n', r"\n"))
+}
+
+fn rules(rules: &[String]) -> String {
+    let rules: Vec<_> = rules.iter().map(quoted).collect();
+    format!("[{}]", rules.join(", "))
+}
 
 fn progress(downloads: &Downloads) -> String {
     let mut parts = Vec::new();
@@ -33,11 +68,13 @@ fn render_pair(text: &mut String, pair: &Pair) {
     let remote = pair
         .remote_path
         .as_ref()
-        .map(|p| format!("{p:?}"))
+        .map(quoted)
         .unwrap_or_else(|| "unavailable".into());
     text.push_str(&format!(
-        "\n{} | {mode} | {:?} {direction} {remote} (ID {})",
-        pair.name, pair.local, pair.remote
+        "\n{} | {mode} | {} {direction} {remote} (ID {})",
+        pair.name,
+        quoted(&pair.local),
+        pair.remote
     ));
     if let Some(kib) = pair.download_limit_kib {
         text.push_str(&format!(" | {kib} KiB/s"));
@@ -49,7 +86,7 @@ fn render_pair(text: &mut String, pair: &Pair) {
         text.push_str(&format!(" | Paused: {reason}"));
     }
     if !pair.exclude.is_empty() {
-        text.push_str(&format!("\n  Exclude: {:?}", pair.exclude));
+        text.push_str(&format!("\n  Exclude: {}", rules(&pair.exclude)));
     }
     if let Some(downloads) = &pair.downloads {
         text.push_str(&format!("\n  {}", progress(downloads)));
@@ -86,14 +123,22 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
 }
 
 fn render(snapshot: Snapshot) -> String {
+    visible(&describe(snapshot))
+}
+
+fn describe(snapshot: Snapshot) -> String {
     let mut text = crate::settings::summary(&snapshot);
     if snapshot.stopped {
         text.push_str("\nSync stopped. Run start to resume.");
     }
     if let Some(op) = snapshot.operation {
         text.push_str(&format!(
-            "\nRequest {} | {:?} | {} | remote {} | {:?}",
-            op.request, op.outcome, op.pair, op.remote, op.local
+            "\nRequest {} | {:?} | {} | remote {} | {}",
+            op.request,
+            op.outcome,
+            op.pair,
+            op.remote,
+            quoted(&op.local)
         ));
         if let Some(retry) = op.retry {
             let wait = retry
@@ -121,8 +166,9 @@ fn render(snapshot: Snapshot) -> String {
         && (!view.pairs.is_empty() || !view.choices.is_empty() || view.preview.is_some())
     {
         text.push_str(&format!(
-            "\nAccount {} | Exclude: {:?}",
-            view.account, view.exclude
+            "\nAccount {} | Exclude: {}",
+            view.account,
+            rules(&view.exclude)
         ));
         for pair in &view.pairs {
             render_pair(&mut text, pair);
@@ -153,7 +199,7 @@ fn render(snapshot: Snapshot) -> String {
                     Action::ReviewMissingLocal => "Review missing local copy",
                     Action::ReviewMissingRemote => "Review missing remote copy",
                 };
-                text.push_str(&format!("\n{action} | {:?}", item.path));
+                text.push_str(&format!("\n{action} | {}", quoted(&item.path)));
                 if let Some(id) = item.remote {
                     text.push_str(&format!(" | remote {id}"));
                 }
@@ -169,12 +215,12 @@ fn render(snapshot: Snapshot) -> String {
             }
         }
         if !view.choices.is_empty() || view.preview.is_some() {
-            text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. Changes and deletions can reach both sides.");
+            text.push_str("\nDownload to this device (recommended): download. Only local copies can change.\nKeep both folders in sync: two-way. For now this only shows a plan and changes no files.");
         }
         if !view.choices.is_empty() {
             text.push_str("\nRemote folders:");
             for (id, path) in view.choices {
-                text.push_str(&format!("\n  {id}  {path:?}"));
+                text.push_str(&format!("\n  {id}  {}", quoted(path)));
             }
             text.push_str(&format!(
                 "\nOpen a folder: folders list {} ID",
@@ -193,8 +239,8 @@ fn render(snapshot: Snapshot) -> String {
         }
         if let Some(preview) = view.preview {
             text.push_str(&format!(
-                "\nProposed folders | Exclude: {:?}",
-                preview.exclude
+                "\nProposed folders | Exclude: {}",
+                rules(&preview.exclude)
             ));
             for name in preview.removed {
                 text.push_str(&format!("\nRemove pair {name} and keep both copies."));
@@ -214,8 +260,9 @@ fn render(snapshot: Snapshot) -> String {
                 };
                 let kind = if item.directory { "folder" } else { "file" };
                 text.push_str(&format!(
-                    "\n{} | {source} {kind} | {action} | {:?}",
-                    item.pair, item.path
+                    "\n{} | {source} {kind} | {action} | {}",
+                    item.pair,
+                    quoted(&item.path)
                 ));
             }
             if let Some(after) = preview.next {
@@ -224,7 +271,7 @@ fn render(snapshot: Snapshot) -> String {
                     preview.token
                 ));
             }
-            text.push_str(&format!("\nExcluded copies stay in place. Apply saves settings and folder markers only.\nConfirm with: folders apply {}", preview.token));
+            text.push_str(&format!("\nExcluded copies stay in place. After you apply, download folders that are not paused start to download. Two-way folders only show a plan for now.\nConfirm with: folders apply {}", preview.token));
         }
     }
     text
@@ -272,11 +319,11 @@ fn watch(profile: &Path) -> io::Result<()> {
                 proposal = None;
                 if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
-                    match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
+                    match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
                             proposal = snapshot.folders.is_some().then_some(snapshot);
                         }
-                        Err(err) => message = format!("\n{err}"),
+                        Err(err) => message = visible(&format!("\n{}", err.text())),
                     }
                 }
                 previous.clear();
@@ -287,12 +334,8 @@ fn watch(profile: &Path) -> io::Result<()> {
     }
 }
 
-fn folder_command(args: &[String]) -> io::Result<Command> {
-    let usage = || {
-        io::Error::other(
-            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME | retry ACCOUNT NAME | restore ACCOUNT NAME REMOTE]",
-        )
-    };
+fn folder_command(args: &[String]) -> Result<Command, Failure> {
+    let usage = || args::wrong(args);
     let [cmd, rest @ ..] = args else {
         return Err(usage());
     };
@@ -311,9 +354,11 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
         }
         [op, account, revision, file] if op == "preview" => {
             let mut config = String::new();
-            std::fs::File::open(file)?
-                .take(65537)
-                .read_to_string(&mut config)?;
+            std::fs::File::open(file)
+                .and_then(|file| file.take(65537).read_to_string(&mut config))
+                .map_err(|error| {
+                    Failure::Failed(format!("Cannot read \"{file}\". {}", reason(&error)))
+                })?;
             Ok(Command::Preview {
                 account: number(account)?,
                 revision: number(revision)?,
@@ -348,97 +393,157 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
     }
 }
 
-fn login(profile: &Path) -> io::Result<()> {
+fn login(service: &Service) -> Result<(), Failure> {
+    let failed = |text: &str| Failure::Failed(text.into());
     if !io::stdout().is_terminal() {
-        return Err(io::Error::other("Open a terminal to display a link code."));
+        return Err(failed("Open a terminal to display a link code."));
     }
-    let link = call(profile, Command::Login)?
-        .link
-        .ok_or_else(|| io::Error::other("Missing link code."))?;
-    println!("Enter {} at https://app.put.io/link", link.code);
-    io::stdout().flush()?;
+    let link = service.send(Command::Login)?.link;
+    let link = link.ok_or_else(|| failed("put.io gave no code. Run login again."))?;
+    say(&format!("Enter {} at https://app.put.io/link", link.code))?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(2));
         let result = call(
-            profile,
+            service.profile(),
             Command::Check {
                 ticket: link.ticket.clone(),
             },
         )?;
         if result.account.is_some() {
-            println!("{}", render(result));
-            return Ok(());
+            return say(&describe(result));
         }
     }
-    Err(io::Error::other("Link expired. Run login again."))
+    Err(failed("The code expired. Run login again."))
 }
 
-pub fn run() -> io::Result<()> {
-    let usage = || {
-        io::Error::other(
-            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation rescan ACCOUNT REVISION NAME | operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
-        )
-    };
-    let args: Vec<_> = env::args().skip(1).collect();
-    let [flag, directory, rest @ ..] = args.as_slice() else {
-        return Err(usage());
-    };
-    if flag != "--profile" {
-        return Err(usage());
+/// Print one answer. A reader that has enough, such as `head`, is no failure.
+fn say(text: &str) -> Result<(), Failure> {
+    let mut out = io::stdout();
+    let written = writeln!(out, "{}", visible(text)).and_then(|()| out.flush());
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(Failure::Failed(format!(
+            "Cannot print the answer. {}",
+            reason(&error)
+        ))),
+        _ => Ok(()),
     }
-    let profile = Path::new(directory);
-    let command = match rest {
-        [cmd] if cmd == "tui" => return watch(profile),
-        [cmd] if cmd == "login" => return login(profile),
-        [cmd] if cmd == "restore" => Command::Restore,
-        [cmd] if cmd == "logout" => {
-            call(profile, Command::Logout)?;
-            println!("Signed out. Folder pairs are paused.");
-            return Ok(());
-        }
-        [cmd] if cmd == "stop" => Command::Stop,
-        [cmd] if cmd == "start" => Command::Start,
-        [cmd, action, account, revision, name] if cmd == "operation" && action == "rescan" => {
-            Command::RescanLocal {
-                account: account.parse().map_err(|_| usage())?,
-                revision: revision.parse().map_err(|_| usage())?,
-                name: name.clone(),
-            }
-        }
-        [cmd, action, account, revision, name, remote, request]
-            if cmd == "operation" && action == "prepare" =>
-        {
-            Command::PrepareLocal {
-                account: account.parse().map_err(|_| usage())?,
-                revision: revision.parse().map_err(|_| usage())?,
-                name: name.clone(),
-                remote: remote.parse().map_err(|_| usage())?,
-                request: request.clone(),
-            }
-        }
-        [cmd, action, account, request] if cmd == "operation" => Command::Operation {
-            account: account.parse().map_err(|_| usage())?,
-            request: request.clone(),
-            step: match action.as_str() {
-                "inspect" => Step::Inspect,
-                "stage" => Step::Stage,
-                "verify" => Step::Verify,
-                "commit" => Step::Commit,
-                "retry" => Step::Retry,
-                "cancel" => Step::Cancel,
-                "rollback" => Step::Rollback,
-                _ => return Err(usage()),
-            },
-        },
-        [cmd, account, name] if cmd == "plan" => Command::Plan {
-            account: account.parse().map_err(|_| usage())?,
-            name: name.clone(),
-        },
-        [cmd, ..] if cmd == "folders" => folder_command(rest)?,
-        _ => crate::settings::parse(rest).ok_or_else(usage)?,
+}
+
+/// The recovery commands of the test scenarios. A shipped service refuses them.
+fn operation(args: &[String]) -> Option<Command> {
+    let step = |action: &str| {
+        Some(match action {
+            "inspect" => Step::Inspect,
+            "stage" => Step::Stage,
+            "verify" => Step::Verify,
+            "commit" => Step::Commit,
+            "retry" => Step::Retry,
+            "cancel" => Step::Cancel,
+            "rollback" => Step::Rollback,
+            _ => return None,
+        })
     };
-    println!("{}", render(call(profile, command)?));
-    Ok(())
+    match args {
+        [action, account, revision, name] if action == "rescan" => Some(Command::RescanLocal {
+            account: account.parse().ok()?,
+            revision: revision.parse().ok()?,
+            name: name.clone(),
+        }),
+        [action, account, revision, name, remote, request] if action == "prepare" => {
+            Some(Command::PrepareLocal {
+                account: account.parse().ok()?,
+                revision: revision.parse().ok()?,
+                name: name.clone(),
+                remote: remote.parse().ok()?,
+                request: request.clone(),
+            })
+        }
+        [action, account, request] => Some(Command::Operation {
+            account: account.parse().ok()?,
+            request: request.clone(),
+            step: step(action)?,
+        }),
+        _ => None,
+    }
+}
+
+enum Task {
+    Start,
+    Stop,
+    Status,
+    Login,
+    Logout,
+    Watch,
+    Send(Command),
+}
+
+fn task(args: &[String]) -> Result<Task, Failure> {
+    let wrong = || args::wrong(args);
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    Ok(match words.as_slice() {
+        ["start"] => Task::Start,
+        ["stop"] => Task::Stop,
+        ["status"] => Task::Status,
+        ["login"] => Task::Login,
+        ["logout"] => Task::Logout,
+        ["tui"] => Task::Watch,
+        ["restore"] => Task::Send(Command::Restore),
+        ["operation", ..] => Task::Send(operation(&args[1..]).ok_or_else(wrong)?),
+        ["plan", account, name] => Task::Send(Command::Plan {
+            account: account.parse().map_err(|_| wrong())?,
+            name: (*name).to_owned(),
+        }),
+        ["folders", ..] => Task::Send(folder_command(args)?),
+        _ => Task::Send(crate::settings::parse(args).ok_or_else(wrong)?),
+    })
+}
+
+fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), Failure> {
+    let task = match task(args) {
+        Err(wrong @ Failure::Usage(_)) => return Err(wrong),
+        task => task,
+    };
+    let service = Service::new(profile)?;
+    let task = task?;
+    match task {
+        Task::Start => {
+            service.start()?;
+            say("Sync is running. You can close this terminal.")
+        }
+        Task::Stop if service.stop()? => {
+            say("Stopped. Sync stays off until you run \"putio-sync start\".")
+        }
+        Task::Stop => say("Sync was never started here, so there is nothing to stop."),
+        Task::Status => say(&describe(service.status()?)),
+        Task::Login => login(&service),
+        Task::Logout => {
+            service.send(Command::Logout)?;
+            say("Signed out. Folder pairs are paused.")
+        }
+        Task::Watch => {
+            service.join()?;
+            Ok(watch(service.profile())?)
+        }
+        Task::Send(command) => say(&describe(service.send(command)?)),
+    }
+}
+
+pub fn run() -> ExitCode {
+    let result = args::parse(env::args_os().skip(1)).and_then(|request| match request {
+        Request::Help => say(&args::help()),
+        Request::Version => say(concat!("putio-sync ", env!("CARGO_PKG_VERSION"))),
+        Request::Run { profile, args } => execute(profile, &args),
+    });
+    let Err(failure) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let text = visible(failure.text());
+    if matches!(failure, Failure::NotRunning(_)) {
+        let _ = writeln!(io::stdout(), "{text}");
+    } else {
+        let _ = writeln!(io::stderr(), "{text}");
+    }
+    ExitCode::from(failure.code())
 }
 
 #[test]
@@ -483,6 +588,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         stopped: false,
         operation: None,
         account: Some(7),
+        user: None,
         link: None,
         revision: 1,
         download_limit_kib: 100,
@@ -512,6 +618,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
             preview: None,
             plan: None,
         }),
+        answer: None,
     };
     let mut shown = snapshot(1, 0);
     let folders = shown.folders.as_mut().expect("folders");
@@ -568,6 +675,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             stopped: false,
             operation: None,
             account: Some(7),
+            user: None,
             link: None,
             revision: 1,
             download_limit_kib: 100,
@@ -598,6 +706,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
                     next: None,
                 }),
             }),
+            answer: None,
         });
         let plan = text.split_once("No files changed.\n").expect("a plan").1;
         plan.lines().map(str::to_owned).collect::<Vec<_>>()
@@ -627,4 +736,88 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
         folder_command(&args),
         Ok(Command::RestoreDeleted { account: 7, name, remote: 42 }) if name == "films"
     ));
+}
+
+#[test]
+fn names_cannot_change_the_terminal_and_stay_readable() {
+    let evil = "a\u{1b}[2J\r\u{7}\u{7f}\u{9b}\u{61c}\u{200e}\u{202e}\u{2066}\u{2029}b";
+    let shown = r"a\u{1b}[2J\r\u{7}\u{7f}\u{9b}\u{61c}\u{200e}\u{202e}\u{2066}\u{2029}b";
+    let names = "Şarkı I\u{307}s\u{327} 日本語 か\u{3099} ❤\u{fe0f} 👨\u{200d}👩\u{200d}👧 עברית";
+    let name = format!("{evil} {names}");
+    let pair = || Pair {
+        name: name.clone(),
+        local: name.clone().into(),
+        remote: 1,
+        remote_path: Some(name.clone().into()),
+        mode: Mode::Download,
+        download_limit_kib: None,
+        exclude: vec![name.clone()],
+        paused: false,
+        unavailable: Some(name.clone()),
+        downloads: None,
+    };
+    let text = render(Snapshot {
+        cursor: 1,
+        stopped: false,
+        operation: Some(sync_client::Operation {
+            request: name.clone(),
+            pair: name.clone(),
+            remote: 1,
+            local: name.clone(),
+            outcome: sync_client::Outcome::Staged,
+            retry: Some(sync_client::Retry {
+                attempts: 1,
+                after: std::time::SystemTime::UNIX_EPOCH,
+                message: name.clone(),
+            }),
+        }),
+        account: Some(7),
+        user: None,
+        link: None,
+        revision: 1,
+        download_limit_kib: 100,
+        warning: Some(format!("First {name}\nSecond {name}")),
+        folders: Some(sync_client::Folders {
+            account: 7,
+            choices: vec![(5, name.clone().into())],
+            next: None,
+            exclude: vec![name.clone()],
+            pairs: vec![pair()],
+            preview: Some(sync_client::Preview {
+                token: name.clone(),
+                exclude: vec![name.clone()],
+                pairs: vec![pair()],
+                removed: vec![name.clone()],
+                total: 1,
+                observations: vec![sync_client::Observation {
+                    pair: name.clone(),
+                    remote_id: None,
+                    path: name.clone().into(),
+                    directory: false,
+                    excluded: false,
+                }],
+                next: Some(1),
+            }),
+            plan: Some(sync_client::Plan {
+                name: name.clone(),
+                token: name.clone(),
+                total: 1,
+                items: vec![sync_client::PlanItem {
+                    path: name.clone().into(),
+                    remote: None,
+                    action: Action::Deleted,
+                }],
+                next: Some(1),
+            }),
+        }),
+        answer: None,
+    });
+    assert_eq!(text.chars().find(|c| hidden(*c) && *c != '\n'), None);
+    let escaped = text.matches(shown).count();
+    assert_eq!(text.matches(&format!("{shown} {names}")).count(), escaped);
+    assert_eq!(escaped, text.matches(names).count());
+    assert!(escaped > 20, "{escaped}: {text}");
+    let warning = format!("\nFirst {shown} {names}\nSecond {shown} {names}\n");
+    assert!(text.contains(&warning), "{text}");
+    assert_eq!(quoted("a\n\"b\"\\c"), r#""a\n\"b\"\\c""#);
 }

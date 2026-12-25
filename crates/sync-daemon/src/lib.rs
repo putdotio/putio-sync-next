@@ -41,11 +41,13 @@ pub fn pipe_fixture(shared: bool) -> std::io::Result<()> {
                         stopped: true,
                         operation: None,
                         account: None,
+                        user: None,
                         link: None,
                         revision: 1,
                         download_limit_kib: 100,
                         warning: None,
                         folders: None,
+                        answer: None,
                     }),
                     _ => Err("The Windows fixture only supports status.".into()),
                 })

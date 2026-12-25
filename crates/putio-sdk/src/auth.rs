@@ -48,6 +48,9 @@ pub struct Session {
 pub struct Account {
     /// Stable identifier for account-scoped state.
     pub user_id: u64,
+    /// The name that the user knows, unless it is blank or longer than 128 characters.
+    /// It can hold control characters.
+    pub username: Option<String>,
     download_token: String,
 }
 
@@ -84,6 +87,8 @@ redacted!(
     crate::Response,
     crate::Upload
 );
+
+const LONGEST_NAME: usize = 128;
 
 impl<T: Transport> Client<T> {
     /// Request one device link without sending an existing token.
@@ -159,6 +164,10 @@ impl<T: Transport> Client<T> {
         }
         Ok(Account {
             user_id: positive(&info["user_id"])?,
+            username: info["username"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty() && name.chars().nth(LONGEST_NAME).is_none())
+                .map(Into::into),
             download_token: token.into(),
         })
     }

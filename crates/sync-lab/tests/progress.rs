@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Downloads, Snapshot};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const HOUR: Duration = Duration::from_secs(3600);
@@ -139,6 +139,84 @@ fn a_resumed_file_counts_the_saved_bytes() -> io::Result<()> {
     limit(&daemon, FULL)?;
     wait(&daemon, "not idle", |found| found.is_none())?;
     assert_eq!(case.arrived()?, 1);
+    Ok(())
+}
+
+/// Whether status says that nothing is left to do.
+fn finished(snapshot: Snapshot) -> bool {
+    snapshot.warning.is_none() && shown(snapshot).is_none()
+}
+
+#[test]
+fn status_looks_finished_only_after_every_file_arrived() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        for index in 0..3 {
+            library.file(remote, format!("{index}.mkv"), 100_000);
+        }
+    })?;
+    case.lab.cloud.hold();
+    let daemon = case.lab.headless(&case.lab.cloud.token())?;
+    assert!(!finished(daemon.pair("films", &case.local, case.remote)?));
+    let stays = |daemon: &Daemon| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let snapshot = daemon.call(Command::Snapshot)?;
+            let started = counts(shown(snapshot.clone())) == (1, 2, 0);
+            assert!(!finished(snapshot), "looks finished");
+            if started {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "no download");
+        }
+    };
+    stays(&daemon)?;
+    daemon.call(Command::Stop)?;
+    assert!(!finished(daemon.call(Command::Start)?));
+    stays(&daemon)?;
+    daemon.kill()?;
+    let daemon = case.lab.headless(&case.lab.cloud.token())?;
+    stays(&daemon)?;
+    case.lab.cloud.release();
+    wait_for(&daemon, "never finished", finished)?;
+    assert_eq!(case.arrived()?, 3);
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_check_is_named_until_put_io_answers() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        library.file(remote, "film.mkv", 100_000);
+    })?;
+    let daemon = case.lab.headless(&case.lab.cloud.token())?;
+    // The first check is still waiting for its first answer when the network goes away.
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(500),
+        pace: Duration::ZERO,
+    });
+    daemon.pair("films", &case.local, case.remote)?;
+    case.lab.cloud.set_offline(true);
+    let named = |snapshot: Snapshot| {
+        let warning = snapshot.warning.unwrap_or_default();
+        snapshot.folders.is_some() && warning.contains("films: Cannot check put.io")
+    };
+    wait_for(&daemon, "no problem", named)?;
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        assert!(named(daemon.call(Command::Snapshot)?));
+    }
+    case.lab.cloud.set_offline(false);
+    case.lab.cloud.set_link(Link::default());
+    wait_for(&daemon, "not idle", finished)?;
+    assert_eq!(case.arrived()?, 1);
+    Ok(())
+}
+
+fn wait_for(daemon: &Daemon, what: &str, done: impl Fn(Snapshot) -> bool) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done(daemon.call(Command::Snapshot)?) {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 

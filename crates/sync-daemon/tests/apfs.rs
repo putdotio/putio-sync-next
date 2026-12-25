@@ -393,8 +393,7 @@ fn drive_replacement_boundary() -> io::Result<()> {
         .output()?;
     assert_eq!(refused.status.code(), Some(101));
     assert!(
-        String::from_utf8_lossy(&refused.stderr)
-            .contains("Requires a standard hosted macOS runner")
+        String::from_utf8_lossy(&refused.stderr).contains("Requires a GitHub Actions macOS runner")
     );
     eprintln!("APFS verified=refused-outside-hosted-macos");
     Ok(())

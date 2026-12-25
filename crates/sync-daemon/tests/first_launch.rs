@@ -88,6 +88,11 @@ fn preview_preconfigured_folders_in_a_terminal_then_confirm_from_cli() -> io::Re
             .map(Process)
     };
     let daemon = start()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sync_client::call(&root, sync_client::Command::Snapshot).is_err() {
+        assert!(Instant::now() < deadline, "the daemon does not answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let pty = openpty(None, None)?;
     fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;

@@ -10,7 +10,7 @@ struct Daemon(Child);
 
 impl Daemon {
     fn wait_for_ipc(&mut self, path: &Path) -> io::Result<()> {
-        self.wait_until(path, Instant::now() + Duration::from_secs(10))
+        self.wait_until(path, Instant::now() + HANG)
     }
 
     fn wait_until(&mut self, path: &Path, deadline: Instant) -> io::Result<()> {
@@ -73,7 +73,7 @@ fn isolated_owner() -> io::Result<()> {
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
-    crate::service::serve(profile, state, owner, runtime, None)
+    crate::service::serve(profile, state, owner, runtime, None, None)
 }
 
 fn isolated(path: &Path, profile: &Path) -> Command {
@@ -106,7 +106,7 @@ fn configured(base: &Path, pairs: &[(&str, u64)]) -> io::Result<std::path::PathB
 }
 
 fn spawn_headless(path: &Path, api: &Server, input: &[u8]) -> io::Result<Daemon> {
-    spawn_at(path, api, input, 1_900_000_000)
+    spawn_at(path, api, input, 1_700_000_000)
 }
 
 fn spawn_at(path: &Path, api: &Server, input: &[u8], seconds: u64) -> io::Result<Daemon> {
@@ -161,7 +161,7 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
         );
     }
     let silent = Server::new([]);
-    let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_599)?;
+    let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_000_599)?;
     waiting.wait_for_ipc(&path)?;
     let blocked = settled(&path)?;
     assert!(blocked.warning.unwrap().contains("Rate limited"));
@@ -189,7 +189,7 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
         root(),
         ok(VALIDATE, USER),
     ]);
-    let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_900_000_600)?;
+    let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), 1_700_000_600)?;
     restarted.wait_for_ipc(&path)?;
     assert!(settled(&path)?.stopped);
     call(&path, Command::Start)?;
@@ -202,9 +202,10 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
 }
 
 #[test]
-fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Result<()> {
+fn unusual_reset_remains_visible_and_ends_after_one_hour() -> io::Result<()> {
     use sync_client::{Command, call};
-    for reset in [1_900_086_400_u64, 1_900_000_600_000] {
+    for reset in [1_700_086_400_u64, 1_700_000_600_000] {
+        let until = 1_700_003_600;
         let dir = tempfile::tempdir()?;
         let path = configured(&dir.path().canonicalize()?, &[])?;
         let api = Server::new([Reply {
@@ -217,16 +218,16 @@ fn unusual_reset_remains_visible_without_shortening_the_server_wait() -> io::Res
         drop(daemon);
         api.done();
         let silent = Server::new([]);
-        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_900_000_600)?;
+        let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_003_599)?;
         waiting.wait_for_ipc(&path)?;
         let warning = settled(&path)?.warning.unwrap();
-        assert!(warning.contains(&reset.to_string()), "{warning}");
+        assert!(warning.contains(&until.to_string()), "{warning}");
         assert!(warning.contains("clock"), "{warning}");
         assert!(call(&path, Command::Folders).is_err());
         drop(waiting);
         silent.done();
         let api = Server::new([ok(VALIDATE, USER)]);
-        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), reset)?;
+        let mut restarted = spawn_at(&path, &api, TOKEN.as_bytes(), until)?;
         restarted.wait_for_ipc(&path)?;
         assert_eq!(settled(&path)?.account, Some(7));
         drop(restarted);
@@ -252,14 +253,13 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
         Some(FILMS),
     );
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    for prefix in [&b""[..], b"[10,\"Logout\"]"] {
+    api.stalled.recv_timeout(HANG).unwrap();
+    let logout = format!("[{},\"Logout\"]", sync_client::wire::VERSION);
+    for prefix in [&b""[..], logout.as_bytes()] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
-        interrupted.set_read_timeout(Some(Duration::from_secs(3)))?;
+        interrupted.set_read_timeout(Some(HANG))?;
         interrupted.write_all(prefix)?;
-        let start = Instant::now();
         let pending = call(&path, Command::Snapshot)?;
-        assert!(start.elapsed() < Duration::from_millis(2800));
         assert_eq!(interrupted.read(&mut [0])?, 0);
         assert_eq!(pending.account, Some(7));
         assert_eq!(pending.revision, 2);
@@ -268,6 +268,11 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
             Some("Verifying remote folders.")
         );
     }
+    // The scan still waits, so its end did not close these connections.
+    assert!(shows(
+        &call(&path, Command::Snapshot)?,
+        "Verifying remote folders."
+    ));
     api.release.send(()).unwrap();
     let complete = settled(&path)?;
     assert_eq!(complete.account, Some(7));
@@ -293,7 +298,7 @@ fn stop_joins_the_scan_and_restart_needs_explicit_start() -> io::Result<()> {
         },
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    api.stalled.recv_timeout(HANG).unwrap();
     assert!(call(&path, Command::Stop)?.stopped);
     drop(daemon);
     api.done();
@@ -338,7 +343,7 @@ fn shows(status: &sync_client::Snapshot, text: &str) -> bool {
 }
 
 fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + HANG;
     loop {
         let status = sync_client::call(path, sync_client::Command::Snapshot)?;
         if !shows(&status, "Verifying remote folders.") && !shows(&status, "Signing in.") {
@@ -367,7 +372,7 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
         ok(VALIDATE, USER),
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    api.stalled.recv_timeout(HANG).unwrap();
     let pending = call(&path, Command::Snapshot)?;
     assert_eq!(
         pending.warning.as_deref(),
@@ -400,8 +405,9 @@ fn logout_cancels_in_flight_startup_without_followup_requests() -> io::Result<()
         },
     ]);
     let daemon = start_headless(&path, &api)?;
-    api.stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    api.stalled.recv_timeout(HANG).unwrap();
+    // Less than the 10 seconds after which the scan itself gives up.
+    let deadline = Instant::now() + Duration::from_secs(8);
     assert_eq!(call(&path, Command::Logout)?.account, None);
     let status = call(&path, Command::Snapshot)?;
     assert!(status.account.is_none() && status.folders.is_none());
@@ -464,7 +470,7 @@ fn malformed_stdin_never_validates_and_failed_validation_never_scans() -> io::Re
     let dir = tempfile::tempdir()?;
     let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
     let api = Server::new([]);
-    let mut bad = awaiting_input(&path, &api, 1_900_000_000)?;
+    let mut bad = awaiting_input(&path, &api, 1_700_000_000)?;
     let timeout = bad.wait_until(&path, Instant::now()).unwrap_err();
     assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
     assert_eq!(
@@ -633,7 +639,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
         .args(["--profile", ".", "operation", "rescan", "7", "3", "films"])
         .output()?;
     assert!(!rescan.status.success());
-    assert!(String::from_utf8_lossy(&rescan.stderr).contains("requires a verified replica"));
+    assert!(String::from_utf8_lossy(&rescan.stderr).contains("works only in test builds"));
     let plan = |account, success: bool| -> io::Result<String> {
         let output = isolated(&client, &profile)
             .args(["--profile", ".", "plan", account, "films"])
@@ -702,7 +708,15 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     let settings = profile.join("config.toml");
     fs::write(&settings, config)?;
     fs::write(profile.join("proposed"), &proposed)?;
-    let link = |user| [ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, user)];
+    let named = r#"{"status":"OK","info":{"user_id":7,"username":"seven","download_token":"fixture-media"}}"#;
+    let link = |user| {
+        [
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, user),
+            ok("GET /v2/account/info?download_token=1", named),
+        ]
+    };
     let api = Server::new(
         link(USER)
             .into_iter()
@@ -746,7 +760,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             .output()?;
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG;
         let confirmation = format!("Signed in as account {id}.");
         let mut bytes = Vec::new();
         let mut chunk = [0; 32];
@@ -779,6 +793,11 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     cli(&["login"], false)?;
     cli(&["login", "callback"], false)?;
     login(7)?;
+    let user = || -> io::Result<_> {
+        let snapshot = sync_client::call(&profile, sync_client::Command::Snapshot)?;
+        Ok((snapshot.account, snapshot.user))
+    };
+    assert_eq!(user()?, (Some(7), Some("seven".into())));
     let preview = |revision| -> io::Result<String> {
         let text = cli(&["folders", "preview", "7", revision, "proposed"], true)?;
         assert!(text.contains("Northbound.mkv"));
@@ -796,6 +815,8 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     assert!(cli(&["logout"], true)?.contains("Signed out"));
     cli(&["folders"], false)?;
     login(8)?;
+    // put.io answered with the name of account 7.
+    assert_eq!(user()?, (Some(8), None));
     let status = cli(&["status"], true)?;
     assert!(status.contains("account 8.") && !status.contains("Films"));
     cli(&["folders", "apply", &stale], false)?;

@@ -4,6 +4,7 @@ use putio_sdk::{Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::time::Duration;
+use sync_core::folders::listed_name;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -28,8 +29,25 @@ fn limited(error: &putio_sdk::Error) -> bool {
         || matches!(&error.cause, Some(Cause::Transport(cause)) if cause.kind() == io::ErrorKind::WouldBlock)
 }
 
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Folder scan exceeded its limit. Select a smaller folder.")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 fn too_large() -> io::Error {
-    io::Error::other("Folder scan exceeded its limit. Select a smaller folder.")
+    io::Error::other(TooLarge)
+}
+
+pub(super) fn is_too_large(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<TooLarge>())
 }
 
 #[derive(Default)]
@@ -60,9 +78,10 @@ impl Tree {
         } else {
             *self.paths.get(&parent).ok_or_else(incomplete)?
         };
-        let size = prefix + file.name.len() + 1;
+        let listed = listed_name(file.id, &file.name, file.folder);
+        let size = prefix + listed.len().max(file.name.len()) + 1;
         self.bytes += size;
-        if self.entries.len() >= MAX_ITEMS || size > 4096 || self.bytes > 32 * 1024 * 1024 {
+        if self.entries.len() >= MAX_ITEMS || self.bytes > 32 * 1024 * 1024 {
             return Err(too_large());
         }
         self.paths.insert(file.id, size);
@@ -98,6 +117,13 @@ impl Auth {
         }
     }
 
+    /// Everything directly in one folder.
+    pub(super) async fn level(&mut self, parent: FileId) -> io::Result<Vec<File>> {
+        self.ready()?;
+        let files = self.patiently(async |client| client.files(parent, MAX_PAGES).await);
+        files.await.map_err(|error| self.failure(error))
+    }
+
     async fn ancestors(
         &mut self,
         tree: &mut Tree,
@@ -107,7 +133,7 @@ impl Auth {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
-            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > 64 {
+            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > MAX_DIRECTORIES {
                 return Err(incomplete());
             }
             let optional_root = !required && chain.is_empty();
@@ -227,6 +253,7 @@ impl Auth {
                         refused = None;
                         (parent, files)
                     }
+                    Err(error) if error.kind == ErrorKind::PageLimit => return Err(too_large()),
                     Err(error) => {
                         if limited(&error) {
                             if began >= resumed {

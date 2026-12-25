@@ -69,6 +69,25 @@ fn device_link_and_download_authorization_are_separate() {
 }
 
 #[test]
+fn an_empty_or_very_long_name_is_no_name() {
+    let long = "\u{e9}".repeat(128);
+    for (name, wanted) in [
+        ("altay", Some("altay")),
+        (&long, Some(long.as_str())),
+        (&format!("{long}n"), None),
+        ("", None),
+        (" ", None),
+    ] {
+        let net = Network::default();
+        net.ok(&format!(
+            r#"{{"status":"OK","info":{{"user_id":7,"username":"{name}","download_token":"fixture-media"}}}}"#
+        ));
+        let account = ready(net.client().account()).unwrap();
+        assert_eq!(account.username.as_deref(), wanted, "{} bytes", name.len());
+    }
+}
+
+#[test]
 fn failures_keep_causes_without_echoing_private_data() {
     let net = Network::default();
     let mut client = net.client();

@@ -2048,6 +2048,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "security-framework 3.7.0",
  "serde_json",
@@ -2077,6 +2078,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "putio-sdk",
+ "putio-sync",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -2140,7 +2142,7 @@ dependencies = [
 [[package]]
 name = "tear-host"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?rev=5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+source = "git+https://github.com/anomalyco/tear?rev=ab17cee201c8c607b4086440f67ea47860666756#ab17cee201c8c607b4086440f67ea47860666756"
 dependencies = [
  "libc",
  "serde",
@@ -2151,7 +2153,7 @@ dependencies = [
 [[package]]
 name = "tear-protocol"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?rev=5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+source = "git+https://github.com/anomalyco/tear?rev=ab17cee201c8c607b4086440f67ea47860666756#ab17cee201c8c607b4086440f67ea47860666756"
 dependencies = [
  "serde",
  "serde_json",

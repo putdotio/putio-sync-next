@@ -1,0 +1,36 @@
+//! The shipped command line client, built next to the lab daemon.
+//! `lab-cli other-version PROFILE` plays a running service of another version.
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
+    use std::fs::{self, File};
+    use std::io::{BufRead, BufReader, Write};
+    let lock = File::options()
+        .write(true)
+        .open(profile.join("owner.lock"))?;
+    lock.lock()?;
+    let socket = profile.join(sync_client::SOCKET);
+    let _ = fs::remove_file(&socket);
+    for stream in std::os::unix::net::UnixListener::bind(socket)?.incoming() {
+        let mut stream = stream?;
+        BufReader::new(&stream).read_line(&mut String::new())?;
+        stream.write_all(b"[1,{\"Err\":\"Restart the service.\"}]\n")?;
+    }
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        match args.as_slice() {
+            [command, profile] if command == "other-version" => {
+                other_version(profile.as_ref()).expect("another version");
+                std::process::ExitCode::SUCCESS
+            }
+            _ => putio_sync::run(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    std::process::ExitCode::FAILURE
+}

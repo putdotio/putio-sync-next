@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use sync_client::{Folders, Mode, Observation, Pair, Preview};
 use sync_core::folders::{self, Catalog};
-use sync_core::profile::{Planned, Profile, Proposal};
+use sync_core::profile::{Added, Planned, Profile, Proposal};
 
 #[cfg(any(feature = "fixture", test))]
 pub(super) fn fixture() -> io::Result<Catalog> {
@@ -38,9 +38,15 @@ pub(super) fn fixture() -> io::Result<Catalog> {
     ])
 }
 
-fn page<T>(items: &[T], after: u64, path: impl Fn(&T) -> usize) -> (&[T], Option<u64>) {
+const PAGE: usize = 128 * 1024;
+
+fn page<T>(
+    items: &[T],
+    after: u64,
+    mut budget: usize,
+    path: impl Fn(&T) -> usize,
+) -> (&[T], Option<u64>) {
     let start = usize::try_from(after).map_or(items.len(), |at| at.min(items.len()));
-    let mut budget = 128 * 1024_usize;
     let count = items[start..]
         .iter()
         .take_while(|item| match budget.checked_sub(path(item) + 128) {
@@ -50,7 +56,9 @@ fn page<T>(items: &[T], after: u64, path: impl Fn(&T) -> usize) -> (&[T], Option
             }
             None => false,
         })
-        .count();
+        .count()
+        .max(1)
+        .min(items.len() - start);
     let end = start + count;
     (
         &items[start..end],
@@ -62,7 +70,9 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     use sync_client::{Action, Plan, PlanItem};
     use sync_core::planner::{Action as Core, Side};
     let mut items = Vec::new();
-    let (page, next) = page(&planned.items, after, |item| item.path.as_os_str().len());
+    let (page, next) = page(&planned.items, after, PAGE, |item| {
+        item.path.as_os_str().len()
+    });
     let first = usize::try_from(after).unwrap_or(usize::MAX);
     for (index, item) in page.iter().enumerate() {
         let action = match item.action {
@@ -124,7 +134,7 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
 
 pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Preview {
     let preview = &proposal.preview;
-    let (page, next) = page(&preview.observations, after, |item| {
+    let (page, next) = page(&preview.observations, after, PAGE, |item| {
         item.path.as_os_str().len() + item.pair.len()
     });
     Preview {
@@ -162,6 +172,62 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Pre
     }
 }
 
+pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition {
+    use folders::Skipped as Core;
+    use sync_client::{Amount, Skipped};
+    let amount = |amount: folders::Amount| Amount {
+        files: amount.files,
+        bytes: amount.bytes,
+    };
+    let reason = |reason| match reason {
+        Core::Conflict => Skipped::Conflict,
+        Core::Name => Skipped::Name,
+        Core::NoChecksum => Skipped::NoChecksum,
+        Core::Deleted => Skipped::Deleted,
+        Core::Excluded => Skipped::Excluded,
+    };
+    let mut folders = catalog.directories();
+    let remote_path = folders.find(|(id, _)| *id == added.pair.remote);
+    let skipped = added.totals.skipped.into_iter();
+    sync_client::Addition {
+        fits: added.totals.download.bytes <= added.free,
+        token: added.token,
+        name: added.name,
+        local: added.pair.local,
+        remote: added.pair.remote,
+        remote_path: remote_path.map_or_else(PathBuf::new, |(_, path)| path.to_owned()),
+        create: added.create,
+        total: amount(added.totals.total),
+        present: amount(added.totals.present),
+        download: amount(added.totals.download),
+        skipped: skipped.map(|(why, files)| (reason(why), files)).collect(),
+        free: added.free,
+    }
+}
+
+/// The answer for an error that has one. Any other error stays an error.
+pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
+    use folders::Forbidden as Core;
+    use sync_client::Refusal;
+    Ok(match folders::forbidden(&error).cloned().ok_or(error)? {
+        Core::Path => Refusal::Path,
+        Core::NotFolder(path) => Refusal::NotFolder { path },
+        Core::NotWritable(path) => Refusal::NotWritable { path },
+        Core::Profile => Refusal::Profile,
+        Core::LocalOverlap(pair) => Refusal::LocalOverlap { pair },
+        Core::RemoteOverlap(pair) => Refusal::RemoteOverlap { pair },
+        Core::OtherAccount => Refusal::OtherAccount,
+        Core::Contents(reason) => Refusal::Contents { reason },
+        Core::Link(path) => Refusal::Link { path },
+        Core::Copied(path) => Refusal::Copied { path },
+        Core::Nested(path) => Refusal::Nested { path },
+        Core::OtherPair(pair, reason) => Refusal::OtherPair { pair, reason },
+        Core::NameTaken(pair) => Refusal::NameTaken { pair },
+        Core::SettingsChanged => Refusal::SettingsChanged,
+        Core::NoPair(name) => Refusal::NoPair { name },
+    })
+}
+
 pub(super) fn view(
     profile: &Profile,
     catalog: &Catalog,
@@ -173,13 +239,14 @@ pub(super) fn view(
     let mut choices = Vec::new();
     let mut next = None;
     if let Some((parent, after)) = page {
-        let mut remaining = catalog.choices(parent, after)?;
-        choices = remaining
-            .by_ref()
-            .take(64)
-            .map(|(id, path)| (id, path.to_owned()))
+        let listed: Vec<_> = catalog.choices(parent, after)?.take(65).collect();
+        let (shown, _) = self::page(&listed, 0, 4 * PAGE, |(_, path)| path.as_os_str().len());
+        let shown = &shown[..shown.len().min(64)];
+        choices = shown
+            .iter()
+            .map(|&(id, path)| (id, path.to_owned()))
             .collect();
-        if remaining.next().is_some() {
+        if shown.len() < listed.len() {
             next = choices.last().map(|(id, _)| (parent, *id));
         }
     }
@@ -199,4 +266,18 @@ pub(super) fn view(
         preview,
         plan,
     })
+}
+
+#[test]
+fn a_page_always_moves_past_a_very_long_path() {
+    let items = [200_000, 5, 200_000];
+    let (mut after, mut found) = (Some(0), Vec::new());
+    while let Some(start) = after {
+        let (shown, next) = page(&items, start, PAGE, |size| *size);
+        assert!(next.is_none_or(|next| next > start), "a page repeats");
+        found.extend_from_slice(shown);
+        after = next;
+    }
+    assert_eq!(found, items);
+    assert_eq!(page(&items[..0], 0, PAGE, |size| *size), (&[][..], None));
 }

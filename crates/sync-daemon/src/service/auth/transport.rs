@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
-use sync_core::profile::Deadlines;
+use sync_core::profile::{Deadlines, limit_wait};
 use tokio::time::Instant;
 
 #[cfg(test)]
@@ -39,7 +39,7 @@ impl From<ClientBuilder> for Network {
         Self {
             client,
             window: Duration::from_secs(60),
-            downloads: None,
+            downloads: (!cfg!(feature = "fixture")).then_some(Schedule::SHIPPED),
             clock: SystemTime::now,
         }
     }
@@ -139,11 +139,9 @@ impl Https {
         self.time.trusted(self.now(), Instant::now())
     }
 
-    pub(super) fn defer(&self, limit: Option<RateLimit>) {
-        if let Some(limit) = limit {
-            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
-            *retry = (*retry).max(Some(limit.retry_at));
-        }
+    fn defer(&self, until: SystemTime) {
+        let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+        *retry = (*retry).max(Some(until));
     }
 
     async fn pace(&self, url: &str) {
@@ -173,7 +171,7 @@ impl Https {
 
     /// Wait out a short server deadline. Refuse a longer one.
     pub(super) async fn settle(&self) -> io::Result<()> {
-        while let Err(limited) = self.ready(None) {
+        while let Err(limited) = self.ready() {
             let wait = self
                 .deadline()?
                 .and_then(|at| at.duration_since(self.now()).ok())
@@ -187,19 +185,24 @@ impl Https {
     }
 
     fn deadline(&self) -> io::Result<Option<SystemTime>> {
-        let local = *self.retry.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now();
+        let local = {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            *retry = retry.map(|at| limit_wait(at, now));
+            *retry
+        };
         let saved = self
             .deadlines
             .get()
-            .map(Deadlines::api)
+            .map(|deadlines| deadlines.api(now))
             .transpose()?
             .flatten();
         Ok(local.max(saved))
     }
 
-    pub(super) fn ready(&self, client: Option<RateLimit>) -> io::Result<()> {
+    pub(super) fn ready(&self) -> io::Result<()> {
         let now = self.now();
-        if let Some(at) = self.deadline()?.max(client.map(|limit| limit.retry_at))
+        if let Some(at) = self.deadline()?
             && at > now
         {
             let deadline = at
@@ -250,12 +253,17 @@ impl Transport for Https {
         *self.clock.lock().unwrap()
     }
 
+    /// `send` already noted this limit, so the shared deadline can end it.
+    fn holds(&self, limit: &RateLimit) -> bool {
+        limit.retry_at > self.now() && self.ready().is_err()
+    }
+
     async fn send(&mut self, request: Request) -> io::Result<Response> {
         if uploads(&request.url) && !self.uploads_allowed() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.pace(&request.url).await;
-        self.ready(None)?;
+        self.ready()?;
         let (method, url) = destination(request.method, &request.url)?;
         let mut outgoing = self.client.request(method, url);
         if !uploads(&request.url) {
@@ -288,10 +296,12 @@ impl Transport for Https {
         {
             self.time.heard(date, Instant::now());
         }
-        let limit = response.rate_limit(self.now());
-        self.defer(limit);
-        if let (Some(deadlines), Some(limit)) = (self.deadlines.get(), limit) {
-            deadlines.record_api(limit.retry_at)?;
+        let now = self.now();
+        if let Some(limit) = response.rate_limit(now) {
+            self.defer(limit_wait(limit.retry_at, now));
+            if let Some(deadlines) = self.deadlines.get() {
+                deadlines.record_api(limit.retry_at, now)?;
+            }
         }
         if invalid_header {
             return Err(io::ErrorKind::InvalidInput.into());

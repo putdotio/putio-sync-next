@@ -1,6 +1,6 @@
 ---
 name: verify-sync-live
-description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before downloads are turned on or released, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
+description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before a release, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
 ---
 
 # Verify downloads with a real account
@@ -9,15 +9,16 @@ This changes files on a real account. Get the account owner's approval for each 
 Pass `verify-sync-lab` first. Commands and exit codes are in
 [CONTRIBUTING](../../../CONTRIBUTING.md#check-downloads-with-a-real-account).
 
-synced-at: `4006f40287cf8543d97e1b085cb6607354250c0b`
+synced-at: `2fe57d8a9dd9fcfe1716a5d115dea882fa5f750a`
 
-Last green run, 23 December 2026, 85 seconds:
+Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, right before a change of texts only:
 
 | Step | Result |
 | --- | --- |
-| Killed | resumed at 6.01 of 16 MiB within 0.6 s |
-| Stopped | resumed at 4.60 of 12 MiB within 0.5 s |
+| Killed | resumed at 6.05 of 16 MiB within 0.5 s |
+| Stopped | resumed at 4.52 of 12 MiB within 0.7 s |
 | Overwritten on put.io | new ID, and the local copy was updated within 2.0 s |
+| Renamed, then moved on put.io | same ID, the same local file followed within 2.7 s and 3.1 s, no bytes received |
 | Files | 3 of 3 match by SHA-256, no second copy |
 | put.io folder | unchanged by Sync, then deleted |
 
@@ -34,7 +35,7 @@ Last green run, 23 December 2026, 85 seconds:
 - Run one check at a time.
 - The run changes only the folder that it created. Never widen that.
 - Never empty the Trash, change account settings or delete by name.
-- Never send a create, upload, overwrite or delete again after an unclear answer. Look for the unique name.
+- Never send a create, upload, overwrite, rename, move or delete again after an unclear answer. Look for the unique name.
 
 ## Proves
 
@@ -42,12 +43,13 @@ Last green run, 23 December 2026, 85 seconds:
 - A killed daemon and a stopped one continue from the saved bytes.
 - A new version of a synced file replaces the local one, without a second copy or a new download of the other files.
 - Every SHA-256 matches, and the put.io folder is unchanged after each download.
+- A file that is renamed or moved on put.io keeps its ID, and Sync moves the same local file without a download.
 
 ## Does not prove
 
 | Boundary | Here |
 | --- | --- |
-| Shipped settings | downloads are on, and secrets go to the run directory |
+| Shipped credential store | secrets go to the run directory |
 | A new version of a file that was edited here or is still downloading | use `verify-sync-lab` |
 | A folder that was created again with a new ID | use `verify-sync-lab` |
 | Sign-in and the system credential store | use `verify-native-vault` |

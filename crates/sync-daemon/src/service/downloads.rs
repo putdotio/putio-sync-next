@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use sync_core::folders::{self, destination_was_missing};
+use sync_core::filenames::same_text;
+use sync_core::folders::{self, Kept, Reason, destination_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -30,6 +31,14 @@ pub struct Schedule {
     pub at_once: usize,
     /// How often to look for changes on put.io.
     pub every: Duration,
+}
+
+impl Schedule {
+    /// What the shipped program uses.
+    pub const SHIPPED: Self = Self {
+        at_once: 4,
+        every: Duration::from_secs(900),
+    };
 }
 
 /// Wait longer after each failure in a row.
@@ -85,6 +94,8 @@ struct Pair {
     full: Option<u64>,
     space: Backoff,
     trouble: Option<String>,
+    /// The first file that does not follow its place on put.io.
+    kept: Option<String>,
 }
 
 impl Pair {
@@ -106,6 +117,7 @@ impl Pair {
             full: None,
             space: Backoff::default(),
             trouble: None,
+            kept: None,
         }
     }
 
@@ -212,6 +224,11 @@ impl Pair {
         }
     }
 
+    /// The folders were never compared, or are compared next.
+    fn looks(&self) -> bool {
+        self.source.is_none() || self.survey.is_some_and(|at| at <= Instant::now())
+    }
+
     fn recovered(&mut self) {
         if self.full.is_none() && self.checks.failures == 0 {
             self.trouble = None;
@@ -273,6 +290,8 @@ pub(super) struct Downloads {
     surveyed: bool,
 }
 
+const LOOKING: &str = "Looking for changes on put.io.";
+
 /// More work is ready.
 const NOW: Option<Duration> = Some(Duration::ZERO);
 
@@ -295,8 +314,9 @@ impl Downloads {
     }
 
     pub(super) fn warning(&self, profile: &Profile) -> Option<String> {
-        let limit = profile.deadlines().media().ok().flatten();
-        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let now = SystemTime::now();
+        let limit = profile.deadlines().media(now).ok().flatten();
+        let limit = limit.and_then(|at| at.duration_since(now).ok());
         if let Some(wait) = limit.filter(|_| !self.pairs.is_empty()) {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             return Some(format!(
@@ -316,7 +336,8 @@ impl Downloads {
             let trouble = pair.trouble.as_ref().or(file)?;
             Some(format!("{name}: {trouble}"))
         });
-        found.next().or_else(|| {
+        let kept = || self.pairs.values().find_map(|pair| pair.kept.clone());
+        found.next().or_else(kept).or_else(|| {
             let (account, _) = self.current?;
             let edited = profile.edited_versions(account).next()?;
             Some(format!(
@@ -338,15 +359,31 @@ impl Downloads {
         let Some(folders) = snapshot.folders.as_mut().filter(|_| !snapshot.stopped) else {
             return;
         };
-        if self.current.map(|(account, _)| account) != Some(folders.account) {
-            return;
-        }
         for shown in folders.pairs.iter_mut().filter(|shown| !shown.paused) {
-            let pair = self.pairs.get(&shown.name).filter(|pair| {
-                pair.settings.local == shown.local && pair.settings.remote == shown.remote
-            });
+            let pair = self.pair(folders.account, shown);
             shown.downloads = pair.and_then(|pair| self.progress(&shown.name, pair));
         }
+    }
+
+    fn pair(&self, account: u64, shown: &sync_client::Pair) -> Option<&Pair> {
+        self.current.filter(|(current, _)| *current == account)?;
+        self.pairs.get(&shown.name).filter(|pair| {
+            pair.settings.local == shown.local && pair.settings.remote == shown.remote
+        })
+    }
+
+    /// Say that Sync does not know yet what has to arrive.
+    pub(super) fn looking(&self, snapshot: &sync_client::Snapshot) -> Option<String> {
+        self.schedule?;
+        let folders = snapshot.folders.as_ref()?;
+        let loaded = self.current == Some((folders.account, snapshot.revision));
+        let mut pairs = folders.pairs.iter().filter(|shown| !shown.paused);
+        let looking = pairs.any(|shown| {
+            let unknown = !loaded && shown.mode == sync_client::Mode::Download;
+            let pair = self.pair(folders.account, shown);
+            pair.map_or(unknown, Pair::looks)
+        });
+        looking.then(|| LOOKING.into())
     }
 
     fn progress(&self, name: &str, pair: &Pair) -> Option<sync_client::Downloads> {
@@ -411,13 +448,16 @@ impl Downloads {
         let Some(schedule) = self.schedule else {
             return Ok(None);
         };
+        let account = owner.account().filter(|_| !stopped(profile));
+        if self.current.map(|(current, _)| current) != account {
+            self.pause();
+        }
         let ended = self.ended.pop_front();
         if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
             self.settle(profile, ended)?;
             return Ok(NOW);
         }
-        let Some(account) = owner.account().filter(|_| !stopped(profile)) else {
-            self.pause();
+        let Some(account) = account else {
             return Ok(None);
         };
         self.reload(profile, account)?;
@@ -482,9 +522,9 @@ impl Downloads {
         if self.running.len() >= schedule.at_once {
             return Ok(None);
         }
-        let limits = profile.deadlines();
-        let limit = limits.api()?.max(limits.media()?);
-        let limit = limit.and_then(|at| at.duration_since(SystemTime::now()).ok());
+        let (limits, now) = (profile.deadlines(), SystemTime::now());
+        let limit = limits.api(now)?.max(limits.media(now)?);
+        let limit = limit.and_then(|at| at.duration_since(now).ok());
         let offline = self.offline.until.filter(|_| self.offline.waits());
         if let Some(wait) = limit.or_else(|| offline.map(remaining)) {
             return Ok(Some(wait.max(Duration::from_millis(1))));
@@ -554,7 +594,7 @@ impl Downloads {
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let looking = || Some("Looking for changes on put.io.".into());
+        let looking = || Some(LOOKING.into());
         pending.warning = pending.warning.or(warning).or_else(looking);
         let start = Instant::now();
         let listing = owner.listing(profile, pair.settings.remote);
@@ -682,7 +722,8 @@ impl Downloads {
         true
     }
 
-    /// Publish a finished file, or decide when to continue.
+    /// Publish a finished file, or decide when to continue. After a pause, only record how the
+    /// download ended.
     fn settle(
         &mut self,
         profile: &mut Profile,
@@ -723,6 +764,7 @@ impl Downloads {
             }
             Err(_) if cancelled => {
                 profile.drop_orphans(account)?;
+                pair.aside.insert(next);
                 pair.survey = Some(Instant::now());
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
@@ -746,15 +788,90 @@ fn remaining(at: Instant) -> Duration {
 
 /// The deadline of the account already delays every download.
 fn limited(profile: &Profile, error: &io::Error) -> bool {
-    let limits = profile.deadlines();
-    let active = |at: io::Result<Option<SystemTime>>| {
-        at.is_ok_and(|at| at.is_some_and(|at| at > SystemTime::now()))
-    };
-    error.kind() == io::ErrorKind::WouldBlock && (active(limits.api()) || active(limits.media()))
+    let (limits, now) = (profile.deadlines(), SystemTime::now());
+    let active =
+        |at: io::Result<Option<SystemTime>>| at.is_ok_and(|at| at.is_some_and(|at| at > now));
+    error.kind() == io::ErrorKind::WouldBlock
+        && (active(limits.api(now)) || active(limits.media(now)))
 }
 
 fn stopped(profile: &Profile) -> bool {
     profile.runtime().map_or(true, |(_, stopped)| stopped)
+}
+
+/// Why the first of these files does not follow its place on put.io.
+fn explain(pair: &str, kept: &[Kept]) -> Option<String> {
+    let first = kept.first()?;
+    let (path, listed) = (first.path.display(), first.listed.display());
+    let mut text = match &first.reason {
+        Reason::Edited => format!(
+            "{pair}: You changed {path}, so Sync leaves it there. On put.io it is now {listed}."
+        ),
+        Reason::NameTaken => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because another item has that name. Rename or move that item."
+        ),
+        Reason::FolderTaken => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
+        ),
+        Reason::FolderCase => {
+            let [here, name] = [&first.path, &first.listed]
+                .map(|path| path.file_name().unwrap_or_default().to_string_lossy());
+            if same_text(&here, &name) {
+                format!(
+                    "{pair}: The folder {path} has the same name on put.io, but its accents are stored differently. Rename the folder here to another name, and then to {name}. Until then, its files get no new versions."
+                )
+            } else {
+                format!(
+                    "{pair}: The folder {path} has the name {name} on put.io. Rename it here to {name}. Until then, its files get no new versions."
+                )
+            }
+        }
+        Reason::Linked => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
+        ),
+        Reason::Elsewhere => format!(
+            "{pair}: {path} has another place on put.io now: {listed}. Sync leaves a file that was moved here where it is."
+        ),
+        Reason::FolderRemoved => format!(
+            "{pair}: {path} is now {listed} on put.io. You removed that folder here, so Sync leaves the file where it is."
+        ),
+        Reason::Unusable => format!(
+            "{pair}: Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. Change it on put.io."
+        ),
+        Reason::Failed(error) => {
+            format!("{pair}: Sync cannot move {path} to {listed}. {error}")
+        }
+    };
+    match kept.len() - 1 {
+        0 => (),
+        1 => text.push_str(" One more item stays where it is."),
+        more => text.push_str(&format!(" {more} more items stay where they are.")),
+    }
+    Some(text)
+}
+
+#[test]
+fn a_folder_with_another_form_of_its_name_says_what_to_do() {
+    let text = |path: &str, listed: &str| {
+        let folder = Kept {
+            path: path.into(),
+            listed: listed.into(),
+            reason: Reason::FolderCase,
+        };
+        explain("films", &[folder]).expect("a text")
+    };
+    assert_eq!(
+        text("TV/Show", "TV/SHOW"),
+        "films: The folder TV/Show has the name SHOW on put.io. Rename it here to SHOW. \
+         Until then, its files get no new versions."
+    );
+    let (here, listed) = ("TV/e\u{301}te\u{301}", "TV/\u{e9}t\u{e9}");
+    assert_eq!(
+        text(here, listed),
+        "films: The folder TV/e\u{301}te\u{301} has the same name on put.io, but its accents are \
+         stored differently. Rename the folder here to another name, and then to \u{e9}t\u{e9}. \
+         Until then, its files get no new versions."
+    );
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
@@ -768,6 +885,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
+            pair.kept = explain(name, &survey.kept);
             pair.reading = survey.checking;
             pair.undoing = survey.undoing;
             let again = survey.again || survey.dropping || survey.removed.is_some();
@@ -871,15 +989,50 @@ fn downloads_that_fail_together_wait_once() {
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
 }
 
-#[test]
-fn a_new_request_keeps_the_wait_after_earlier_failures() {
-    let mut pair = Pair::new(folders::Pair {
+#[cfg(test)]
+fn films() -> folders::Pair {
+    folders::Pair {
         local: "/films".into(),
         remote: 1,
         mode: folders::Mode::Download,
         download_limit_kib: None,
         exclude: Vec::new(),
-    });
+    }
+}
+
+#[test]
+fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut profile = Profile::open(dir.path())?;
+    let runtime = Runtime::new()?;
+    let mut downloads = Downloads::new(None);
+    downloads.current = Some((7, 1));
+    downloads.pairs.insert("films".into(), Pair::new(films()));
+    let handle = downloads
+        .workers
+        .spawn_on(std::future::pending(), runtime.handle());
+    let worker = Worker {
+        received: Arc::default(),
+        total: 1,
+        pair: "films".into(),
+        settings: films(),
+        request: "request".into(),
+        cancel: watch::Sender::new(true),
+    };
+    downloads.running.insert(handle.id(), worker);
+    handle.abort();
+    let ended = runtime.block_on(downloads.workers.join_next_with_id());
+    downloads.settle(&mut profile, ended.expect("a worker"))?;
+    let pair = &downloads.pairs["films"];
+    assert!(pair.survey.is_some());
+    let shown = downloads.progress("films", pair).unwrap_or_default();
+    assert_eq!((shown.running, shown.waiting), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn a_new_request_keeps_the_wait_after_earlier_failures() {
+    let mut pair = Pair::new(films());
     let (file, request) = (Next::Download(5), Next::Resume("request".into()));
     let failed = Backoff {
         failures: 3,

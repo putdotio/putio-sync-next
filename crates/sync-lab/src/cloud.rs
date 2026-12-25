@@ -114,6 +114,7 @@ struct State {
     received: usize,
     blocks: usize,
     held: watch::Receiver<bool>,
+    closes: bool,
     open: usize,
     peak: usize,
     faults: BTreeMap<usize, Fault>,
@@ -129,8 +130,11 @@ struct State {
     stuck: Option<String>,
     damaged: Option<String>,
     refused_files: HashMap<u64, StatusCode>,
+    name: String,
+    name_fault: Option<Fault>,
     hiding: bool,
     overwrites: bool,
+    renames: bool,
     page: usize,
 }
 
@@ -181,6 +185,7 @@ impl Cloud {
             received: 0,
             blocks: 0,
             held,
+            closes: false,
             open: 0,
             peak: 0,
             faults: BTreeMap::new(),
@@ -196,8 +201,11 @@ impl Cloud {
             stuck: None,
             damaged: None,
             refused_files: HashMap::new(),
+            name: "altay".into(),
+            name_fault: None,
             hiding: false,
             overwrites: false,
+            renames: false,
             page: 1000,
         }));
         let (stop, stopped) = oneshot::channel();
@@ -277,6 +285,11 @@ impl Cloud {
         lock(&self.state).overwrites = true;
     }
 
+    /// Accept renames and moves through the API. Sync must never send one, so any other run fails on it.
+    pub fn allow_renames(&self) {
+        lock(&self.state).renames = true;
+    }
+
     /// Send only the first block of files with this name.
     pub fn hold_file(&self, name: &str) {
         lock(&self.state).stuck = Some(name.into());
@@ -287,6 +300,16 @@ impl Cloud {
         lock(&self.state).damaged = name.map(Into::into);
     }
 
+    /// The name of the account owner.
+    pub fn set_name(&self, name: impl Into<String>) {
+        lock(&self.state).name = name.into();
+    }
+
+    /// Schedule a fault for the next request for the account name and the download token.
+    pub fn fail_name(&self, fault: Fault) {
+        lock(&self.state).name_fault = Some(fault);
+    }
+
     /// Answer every download of this file with this status, although listings still show it.
     pub fn refuse_file(&self, id: u64, status: Option<u16>) {
         let status = status.and_then(|status| StatusCode::from_u16(status).ok());
@@ -295,6 +318,12 @@ impl Cloud {
             Some(status) => files.insert(id, status),
             None => files.remove(&id),
         };
+    }
+
+    /// Close every new connection after one reply. A client that keeps connections opens more or
+    /// fewer of them, whichever is ready first: a new one or a returning one.
+    pub fn close_connections(&self) {
+        lock(&self.state).closes = true;
     }
 
     /// The number of requests being answered now.
@@ -404,6 +433,7 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
         if lock(&state).offline {
             continue;
         }
+        let keeps = !lock(&state).closes;
         let _ = stream.set_nodelay(true);
         let (tls, state) = (tls.clone(), state.clone());
         tokio::spawn(async move {
@@ -412,6 +442,7 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
             };
             let service = service_fn(move |request| answer(state.clone(), request));
             let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(keeps)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -564,6 +595,9 @@ async fn answer(
         if fault == Some(Fault::ShortListing) && !call.path.starts_with("/v2/files/list") {
             state.faults.entry(at + 1).or_insert(Fault::ShortListing);
             fault = None;
+        }
+        if call.path == "/v2/account/info" {
+            fault = state.name_fault.take().or(fault);
         }
         if call.host == MEDIA {
             fault = state.media_limit.map(Fault::Limited).or(fault);
@@ -863,6 +897,16 @@ impl State {
                 let parent = form.get("parent_id")?.parse().ok()?;
                 Some(self.create_folder(parent, &name))
             }
+            ("POST", "files/rename") if self.renames => {
+                let form = pairs(std::str::from_utf8(&call.body).ok()?);
+                let name = percent_decode_str(form.get("name")?).decode_utf8().ok()?;
+                Some(self.rename(form.get("file_id")?.parse().ok()?, &name))
+            }
+            ("POST", "files/move") if self.renames => {
+                let form = pairs(std::str::from_utf8(&call.body).ok()?);
+                let id = form.get("file_ids")?.parse().ok()?;
+                Some(self.move_file(id, form.get("parent_id")?.parse().ok()?))
+            }
             ("POST", "files/delete") => {
                 let form = pairs(std::str::from_utf8(&call.body).ok()?);
                 let id = form.get("file_ids")?.parse().ok()?;
@@ -873,7 +917,9 @@ impl State {
             }
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
-                ok(json!({"status": "OK", "info": {"user_id": ACCOUNT, "download_token": token}}))
+                ok(
+                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": self.name, "download_token": token}}),
+                )
             }
             ("GET", path) => {
                 let id = path.strip_prefix("files/")?.parse().ok()?;
@@ -1001,6 +1047,63 @@ impl State {
         let id = self.library.folder(parent, name);
         let folder = self.library.node(id).map(|node| describe(id, node));
         json(StatusCode::OK, json!({"status": "OK", "file": folder}))
+    }
+
+    fn rename(&mut self, id: u64, name: &str) -> Reply {
+        let Some(parent) = self.library.node(id).map(|node| node.parent) else {
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
+        };
+        let same = |(other, node): (u64, &Node)| {
+            other != id && node.name.to_lowercase() == name.to_lowercase()
+        };
+        let error = if name.trim().is_empty() {
+            "EMPTY_NAME"
+        } else if name.contains('/') {
+            "SLASH_IN_NAME"
+        } else if name.chars().count() > 255 {
+            "NAME_TOO_LONG"
+        } else if self.library.children(parent).any(same) {
+            "NAME_ALREADY_EXIST"
+        } else {
+            return match self.library.rename(id, name) {
+                Ok(()) => json(StatusCode::OK, json!({"status": "OK"})),
+                Err(_) => refuse(StatusCode::NOT_FOUND, "NotFound"),
+            };
+        };
+        refuse(StatusCode::BAD_REQUEST, error)
+    }
+
+    /// put.io reports a problem with the item itself in a list, with the status of a success.
+    fn move_file(&mut self, id: u64, parent: u64) -> Reply {
+        let folder = self.library.node(parent);
+        if parent != ROOT && folder.is_none_or(|node| node.file.is_some()) {
+            return refuse(StatusCode::NOT_FOUND, "FileNotFound");
+        }
+        let mut above = parent;
+        while above != ROOT && above != id {
+            above = self.library.node(above).map_or(ROOT, |node| node.parent);
+        }
+        if above == id {
+            return refuse(StatusCode::FORBIDDEN, "ACCESS_DENIED");
+        }
+        let name = self.library.node(id).map(|node| node.name.clone());
+        let taken = name.as_ref().is_some_and(|name| {
+            let mut inside = self.library.children(parent);
+            inside.any(|(_, node)| node.name.to_lowercase() == name.to_lowercase())
+        });
+        let error = if taken {
+            Some(("NAME_ALREADY_EXIST", 400))
+        } else {
+            let moved = self.library.move_to(id, parent);
+            moved.err().map(|_| ("FileNotFound", 404))
+        };
+        let errors: Vec<_> = error
+            .map(|(kind, code)| {
+                json!({"id": id, "name": name, "error_type": kind, "status_code": code})
+            })
+            .into_iter()
+            .collect();
+        json(StatusCode::OK, json!({"status": "OK", "errors": errors}))
     }
 
     fn redirect(&self, call: &Call, id: u64) -> Reply {
