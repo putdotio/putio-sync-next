@@ -2,6 +2,7 @@ name: Rune probe
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - testing/environments/rune/**
       - .github/workflows/rune.yml
@@ -11,6 +12,7 @@ permissions:
 
 jobs:
   native:
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
