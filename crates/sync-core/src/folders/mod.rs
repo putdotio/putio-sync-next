@@ -457,7 +457,11 @@ impl Preview {
             let mut before = previous.pairs.values();
             let downloads = |spec: &Pair| spec.local == pair.local && spec.mode == Mode::Download;
             if pair.mode == Mode::Download && !before.any(downloads) {
-                check_drive(&nearest(&pair.local)?).map_err(|e| named(name, &e))?;
+                let checked = match &dir {
+                    Some(dir) => check_drive(dir),
+                    None => check_drive(&nearest(&pair.local)?),
+                };
+                checked.map_err(|e| named(name, &e))?;
             }
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {

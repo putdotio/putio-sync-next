@@ -837,22 +837,31 @@ fn a_file_that_put_io_renamed_meanwhile_counts_as_here() -> io::Result<()> {
     let films = library.folder(0, "Films");
     let file = library.file(films, "old.mkv", 40);
     library.file(films, "same.mkv", 50);
+    let one = library.file(films, "one.mkv", 60);
+    let two = library.file(films, "two.mkv", 70);
     let mut lab = Lab::new(DAEMON, library)?;
     lab.downloads = Some((2, EVERY));
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     apply(&daemon, &add(&daemon, films, &local)?.token)?;
     wait("the files did not arrive", || {
-        local.join("old.mkv").exists() && local.join("same.mkv").exists()
+        ["old.mkv", "same.mkv", "one.mkv", "two.mkv"]
+            .iter()
+            .all(|name| local.join(name).exists())
     });
     thread::sleep(EVERY);
     end(&daemon, "Films")?;
-    lab.cloud
-        .library(|library| library.rename(file, "new.mkv"))?;
+    lab.cloud.library(|library| {
+        library.rename(file, "new.mkv")?;
+        // Sync does not follow files that trade their names, but both are here.
+        library.rename(one, "between.mkv")?;
+        library.rename(two, "one.mkv")?;
+        library.rename(one, "two.mkv")
+    })?;
     let added = add(&daemon, films, &local)?;
     assert_eq!(
         (added.present, added.download),
-        (amount(2, 90), amount(0, 0))
+        (amount(4, 220), amount(0, 0))
     );
     assert_eq!(added.skipped, []);
     apply(&daemon, &added.token)?;
