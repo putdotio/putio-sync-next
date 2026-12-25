@@ -10,8 +10,8 @@ pub mod wire;
 pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end, check_profile, received,
-    request, respond,
+    LOG, OWNED, PATIENCE, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end, check_profile,
+    received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -300,6 +300,8 @@ mod unix {
     pub const SOCKET: &str = "owner.sock";
     /// The output of a service that runs in the background.
     pub const LOG: &str = "sync.log";
+    /// How long a client waits for a sign of life. The lab sets a shorter time.
+    pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
@@ -380,7 +382,7 @@ mod unix {
     fn exchange(mut stream: UnixStream, command: Command) -> io::Result<Snapshot> {
         let ends = matches!(command, Command::End);
         send(&mut stream, command).map_err(ended)?;
-        let idle = Duration::from_secs(60);
+        let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
         let mut stream = TimedStream {
             stream: &stream,
             deadline: Instant::now() + idle,
@@ -413,6 +415,8 @@ mod unix {
             if id > 1 && ends(error) {
                 let id = nix::unistd::Pid::from_raw(id);
                 let _ = kill(id, Signal::SIGTERM);
+                // A suspended process takes the signal only when it goes on.
+                let _ = kill(id, Signal::SIGCONT);
             }
         })
     }

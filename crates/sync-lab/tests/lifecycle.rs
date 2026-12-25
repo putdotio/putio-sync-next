@@ -194,6 +194,21 @@ fn only_stop_ends_a_newer_service() -> io::Result<()> {
 }
 
 #[test]
+fn stop_ends_a_frozen_service() -> io::Result<()> {
+    let sync = installed(Library::new(15))?;
+    sync.start()?;
+    let service = sync.services()?[0];
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(service, libc::SIGSTOP) };
+    let mut stop = sync.command("putio-sync");
+    let stop = stop.env("SYNC_LAB_PATIENCE", "2").arg("stop").spawn()?;
+    assert_eq!(answer(stop)?, done(STOPPED));
+    sync.settles("the frozen service stays", 0)?;
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    sync.start()
+}
+
+#[test]
 fn a_failed_test_leaves_no_process() -> io::Result<()> {
     let sync = installed(Library::new(16))?;
     sync.start()?;

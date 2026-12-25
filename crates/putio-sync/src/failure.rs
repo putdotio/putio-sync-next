@@ -35,7 +35,10 @@ impl From<io::Error> for Failure {
             io::ErrorKind::Unsupported => {
                 "Another version of Sync still runs. Run \"putio-sync start\" to replace it.".into()
             }
-            io::ErrorKind::TimedOut => "Sync did not answer in time. Try again.".into(),
+            io::ErrorKind::TimedOut => {
+                "Sync did not answer in time. Run \"putio-sync stop\", then \"putio-sync start\"."
+                    .into()
+            }
             io::ErrorKind::UnexpectedEof
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused => {

@@ -1,5 +1,6 @@
 //! The shipped command line client, built next to the lab daemon.
 //! `lab-cli other-version PROFILE VERSION` plays a running service of another version.
+//! `SYNC_LAB_PATIENCE` is the time in seconds that the client waits for an answer.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()> {
@@ -22,6 +23,10 @@ fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()
 fn main() -> std::process::ExitCode {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let patience = std::env::var("SYNC_LAB_PATIENCE").ok();
+        if let Some(seconds) = patience.and_then(|text| text.parse().ok()) {
+            let _ = sync_client::PATIENCE.set(std::time::Duration::from_secs(seconds));
+        }
         let args: Vec<_> = std::env::args().skip(1).collect();
         match args.as_slice() {
             [command, profile, version] if command == "other-version" => {

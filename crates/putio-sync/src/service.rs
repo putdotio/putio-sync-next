@@ -291,19 +291,22 @@ impl Service {
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
     pub fn stop(&self) -> Result<bool, Failure> {
-        let other = |error: &io::Error| error.kind() == io::ErrorKind::Unsupported;
-        let deadline = Instant::now() + DEADLINE;
-        while Instant::now() < deadline {
-            if self.tell(Command::End, other)?.is_some() {
+        let useless = |error: &io::Error| {
+            [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
+        };
+        let mut deadline = None;
+        loop {
+            if self.tell(Command::End, useless)?.is_some() {
                 return Ok(true);
             }
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);
             match self.saved("--set-stopped")? {
-                Saved::Busy => thread::sleep(POLL),
+                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
+                Saved::Busy => return Err(slow()),
                 Saved::Unused => return Ok(false),
                 _ => return Ok(true),
             }
         }
-        Err(slow())
     }
 
     pub fn status(&self) -> Result<Snapshot, Failure> {
