@@ -254,7 +254,7 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
     );
     let daemon = start_headless(&path, &api)?;
     api.stalled.recv_timeout(HANG).unwrap();
-    for prefix in [&b""[..], b"[10,\"Logout\"]"] {
+    for prefix in [&b""[..], b"[11,\"Logout\"]"] {
         let mut interrupted = UnixStream::connect(path.join(SOCKET))?;
         interrupted.set_read_timeout(Some(HANG))?;
         interrupted.write_all(prefix)?;
