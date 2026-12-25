@@ -600,7 +600,7 @@ const BUGS: &[Bug] = &[
         name: "a removed folder is added under another name and its deleted files return",
         file: PROFILE,
         from: "last = latest.map(|(directory, ..)| directory.pair.clone());",
-        to: "last = latest.and(None);",
+        to: "last = latest.and(None::<String>);",
         catch: Catch::Test("add", "a_deleted_file_stays_deleted_when_the_folder_would_get_another_name"),
     },
     Bug {

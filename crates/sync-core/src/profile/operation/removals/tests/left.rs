@@ -108,37 +108,37 @@ fn a_removal_without_its_drive_keeps_what_a_later_add_needs() -> io::Result<()> 
 
 #[test]
 fn a_private_folder_that_is_not_ours_is_never_deleted() -> io::Result<()> {
-    for case in ["other folder", "other marker", "own file"] {
+    for case in ["ours", "other folder", "other marker", "own file"] {
         let (mut pair, _, stage) = Pair::stopped(State::Allocated, true)?;
         let private = stage.parent().unwrap();
-        let kept = match case {
+        let mine = private.join("mine");
+        fs::write(&mine, "mine")?;
+        pair.remove(None)?;
+        pair.tidy()?;
+        // No request is left, so only the check of the folder itself protects it.
+        assert!(!stage.exists() && pair.profile.journal.unfinished()?.is_empty());
+        match case {
+            "ours" => fs::remove_file(&mine)?,
             "other folder" => {
                 fs::rename(private, pair.local.join("moved"))?;
                 fs::create_dir(private)?;
                 fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
-                private.to_owned()
             }
             "other marker" => {
-                fs::remove_file(&stage)?;
+                fs::remove_file(&mine)?;
                 let marker = private.join(".putio-sync-root");
-                fs::write(&marker, "0123456789abcdef0123456789abcdef")?;
-                marker
+                fs::write(marker, "0123456789abcdef0123456789abcdef")?;
             }
-            _ => {
-                fs::write(private.join("mine"), "mine")?;
-                private.join("mine")
-            }
-        };
-        pair.remove(None)?;
+            _ => (),
+        }
         for _ in 0..2 {
             pair.tidy()?;
-            assert!(kept.exists(), "{case}");
+            assert_eq!(private.exists(), case != "ours", "{case}");
             pair = pair.reopen()?;
         }
         if case == "own file" {
-            assert!(!stage.exists());
             pair.returns()?;
-            assert!(kept.exists());
+            assert_eq!(fs::read(&mine)?, b"mine");
         }
     }
     Ok(())
