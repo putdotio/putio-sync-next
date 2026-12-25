@@ -631,7 +631,10 @@ fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::R
         let survey = pair.survey_once()?;
         assert!(survey.undoing && survey.removed.is_none());
         assert!(survey.next.is_empty(), "{step:?}");
-        assert!(matches!(pair.publish(fetched)?, Outcome::Committed(_)));
+        let outcome = pair.publish(fetched)?;
+        let arrived = step == Boundary::Installed;
+        assert_eq!(matches!(outcome, Outcome::Recovered(_)), arrived);
+        assert_eq!(matches!(outcome, Outcome::Committed(_)), !arrived);
         assert_eq!(reads(), before, "{replaces} {step:?}");
         assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
         assert_eq!(pair.survey()?, [], "{step:?}");
@@ -673,7 +676,7 @@ fn an_old_file_returns_with_its_folder_before_any_worker() -> io::Result<()> {
 
 #[test]
 fn an_undo_never_runs_after_stop() -> io::Result<()> {
-    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;
     let fetched = pair.fetch_apart(&request, b"unused")?;
     pair.profile.stop(true)?;
     let now = SystemTime::now();
@@ -681,10 +684,75 @@ fn an_undo_never_runs_after_stop() -> io::Result<()> {
     let read = || Source::new(pair.catalog.clone(), Default::default());
     let started = pair.profile.start_fetch(7, &request, now, read, |_| Ok(()));
     assert!(started.is_err());
-    assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+    assert!(!pair.local.join("a").try_exists()?);
     pair.profile.stop(false)?;
     assert_eq!(pair.survey()?, [Next::Resume(request)]);
     assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn a_file_in_its_place_is_never_recorded_after_stop() -> io::Result<()> {
+    for replaces in [false, true] {
+        let (mut pair, request) = Pair::interrupted(replaces, Boundary::Installed)?;
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        pair.profile.stop(true)?;
+        let now = SystemTime::now();
+        assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let started = pair.profile.start_fetch(7, &request, now, read, |_| Ok(()));
+        assert!(started.is_err());
+        assert!(pair.profile.operation(7, &request)?.claimed());
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        pair.profile.stop(false)?;
+        assert_eq!(pair.survey()?, []);
+        let outcome = pair.profile.operation(7, &request)?.outcome;
+        assert!(matches!(outcome, Outcome::Recovered(_)), "{outcome:?}");
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+    }
+    Ok(())
+}
+
+/// The new file is still in private storage, so nothing at its name can hold back the undo.
+#[test]
+fn an_odd_item_at_the_name_never_blocks_an_undo_before_the_move() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    for (replaces, item) in [
+        (false, "folder"),
+        (false, "symlink"),
+        (false, "unreadable"),
+        (true, "folder"),
+        (true, "symlink"),
+        (true, "unreadable"),
+        (true, "hard link"),
+    ] {
+        let case = format!("{replaces} {item}");
+        let (mut pair, request) = Pair::interrupted(replaces, Boundary::Ambiguous)?;
+        let (file, other) = (pair.local.join("a"), pair.local.with_file_name("other"));
+        if item != "hard link" {
+            let _ = std::fs::remove_file(&file);
+        }
+        match item {
+            "folder" => std::fs::create_dir(&file)?,
+            "symlink" => {
+                std::fs::write(&other, b"mine")?;
+                symlink(&other, &file)?;
+            }
+            "unreadable" => {
+                std::fs::write(&file, b"mine")?;
+                std::fs::set_permissions(&file, PermissionsExt::from_mode(0o000))?;
+            }
+            _ => std::fs::hard_link(&file, &other)?,
+        }
+        let inode = || std::fs::symlink_metadata(&file).map(|found| found.ino());
+        let before = inode()?;
+        for _ in 0..2 {
+            assert_eq!(pair.stuck()?, [""; 0], "{case}");
+            assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
+            pair = pair.reopen()?;
+        }
+        assert_eq!(inode()?, before, "{case}");
+    }
     Ok(())
 }
 
@@ -725,7 +793,7 @@ fn a_file_that_cannot_be_opened_keeps_the_reads_of_an_undo_in_the_worker() -> io
     assert_eq!(reads(), before);
     access(0o600)?;
     assert_eq!(pair.stuck()?, [""; 0]);
-    assert_eq!(std::fs::read(&file)?, b"old");
+    assert_eq!(std::fs::read(&file)?, b"new");
     Ok(())
 }
 
@@ -865,7 +933,9 @@ enum Then {
     PausedFirst,
     ConfigEdited,
     Edited,
+    Replaced,
     Deleted,
+    MovedAway,
 }
 
 impl Pair {
@@ -879,11 +949,13 @@ impl Pair {
 
 fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     use Then::{
-        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+        ConfigEdited, Deleted, Edited, Gone, MovedAway, NewVersion, Nothing, PausedFirst, Replaced,
+        TwoWay, Unpaired,
     };
     let case = format!("{replaces} {step:?} {then:?}");
     let (mut pair, request) = Pair::interrupted(replaces, step)?;
-    let file = pair.local.join("a");
+    let (file, away) = (pair.local.join("a"), pair.local.with_file_name("away"));
+    let before = std::fs::read(&file).ok();
     match then {
         Nothing => (),
         Unpaired => {
@@ -903,7 +975,12 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         NewVersion => pair.catalog = listing(&[(2, "a", b"newest")])?,
         Gone => pair.catalog = listing(&[])?,
         Edited => std::fs::write(&file, b"mine")?,
+        Replaced => {
+            std::fs::write(&away, b"mine")?;
+            std::fs::rename(&away, &file)?;
+        }
         Deleted => drop(std::fs::remove_file(&file)),
+        MovedAway => drop(std::fs::rename(&file, &away)),
         TwoWay => {
             let films = format!(
                 "[folders.7.pairs.films]\nlocal = {:?}\nremote = 0\nmode = 'two-way'\n",
@@ -946,11 +1023,12 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
         assert_eq!(std::fs::read(&file)?, b"newest", "{case}");
         return Ok(());
     }
-    let mut wanted = old;
-    if then == Edited {
+    let arrived = step == Boundary::Installed;
+    let mut wanted = if arrived { Some(b"new".to_vec()) } else { old };
+    if matches!(then, Edited | Replaced) {
         wanted = Some(b"mine".to_vec());
     }
-    if then == Deleted {
+    if matches!(then, Deleted | MovedAway) {
         wanted = found.clone();
     }
     assert_eq!(found, wanted, "{case}");
@@ -978,12 +1056,16 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
     }
     assert_eq!(std::fs::read(&file).ok(), wanted, "{case}");
     let expected: Option<&[u8]> = match then {
-        Nothing | Deleted => Some(b"new"),
+        Nothing | Deleted | MovedAway => Some(b"new"),
         NewVersion => Some(b"newest"),
-        Edited => Some(b"mine"),
+        Edited | Replaced => Some(b"mine"),
+        _ if arrived => Some(b"new"),
         _ => replaces.then_some(b"old"),
     };
     assert_eq!(wanted.as_deref(), expected, "{case}");
+    if then == MovedAway {
+        assert_eq!(std::fs::read(&away).ok(), before, "{case}");
+    }
     assert_eq!(pair.survey()?, [], "{case}");
     Ok(())
 }
@@ -993,7 +1075,8 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
 #[test]
 fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
     use Then::{
-        ConfigEdited, Deleted, Edited, Gone, NewVersion, Nothing, PausedFirst, TwoWay, Unpaired,
+        ConfigEdited, Deleted, Edited, Gone, MovedAway, NewVersion, Nothing, PausedFirst, Replaced,
+        TwoWay, Unpaired,
     };
     let steps = [
         (false, Boundary::Ambiguous),
@@ -1014,13 +1097,74 @@ fn an_interrupted_update_never_hides_a_file_or_blocks_the_next_one() {
                     PausedFirst,
                     ConfigEdited,
                     Edited,
+                    Replaced,
                     Deleted,
+                    MovedAway,
                 ] {
                     interrupt(replaces, step, then).expect("an undone update");
                 }
             });
         }
     });
+}
+
+/// Another program holds the journal, so the record fails until the next start.
+#[test]
+fn a_file_in_its_place_stays_there_until_it_is_recorded() -> io::Result<()> {
+    for replaces in [false, true] {
+        let (mut pair, request) = Pair::interrupted(replaces, Boundary::Installed)?;
+        let file = pair.local.join("a");
+        for _ in 0..2 {
+            let fetched = pair.fetch_apart(&request, b"unused")?;
+            let journal = rusqlite::Connection::open(pair.private("runtime.sqlite"));
+            let journal = journal.expect("the journal");
+            journal.execute_batch("BEGIN IMMEDIATE").expect("a lock");
+            let now = SystemTime::now();
+            assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+            assert_eq!(std::fs::read(&file)?, b"new");
+            drop(journal);
+            pair = pair.reopen()?;
+            assert!(pair.profile.operation(7, &request)?.claimed());
+        }
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        let now = SystemTime::now();
+        let outcome = pair.profile.finish_fetch(fetched, now, |_| Ok(()))?.outcome;
+        assert!(matches!(outcome, Outcome::Recovered(_)), "{outcome:?}");
+        assert_eq!(std::fs::read(&file)?, b"new");
+        // The recovery saved what it read, so no later scan reads the file again.
+        let mut pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, []);
+        pair.profile.reads.wait_idle();
+        assert_eq!(pair.profile.reads.attempts(), 0, "{replaces}");
+    }
+    Ok(())
+}
+
+/// The edit has no name in the folder, so only the list of problems shows it.
+#[test]
+fn an_edited_old_version_stays_named_until_the_user_moves_it() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let (file, backup) = (pair.local.join("a"), format!("{request}.previous"));
+    let mut program = std::fs::File::options().append(true).open(&file)?;
+    std::fs::write(pair.private(&backup), b"own")?;
+    for bytes in [&b"new"[..], b"new", b"newest"] {
+        pair.catalog = listing(&[(2, "a", bytes)])?;
+        for _ in 0..2 {
+            let stuck = pair.stuck()?;
+            assert!(stuck.len() == 1 && stuck[0].contains(&backup), "{stuck:?}");
+        }
+        assert_eq!(std::fs::read(&file)?, b"new");
+        pair = pair.reopen()?;
+    }
+    program.write_all(b" and an edit")?;
+    assert!(pair.stuck()?[0].contains(&backup));
+    std::fs::rename(pair.private(&backup), pair.local.join("saved"))?;
+    assert_eq!(pair.stuck()?, [""; 0]);
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.survey()?, []);
+    assert_eq!(std::fs::read(pair.local.join("saved"))?, b"own");
+    assert_eq!(std::fs::read(&file)?, b"new and an edit");
+    Ok(())
 }
 
 /// A program that still has a file open can change it after Sync moved it.
@@ -1031,17 +1175,27 @@ fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
             let (mut pair, request) = Pair::interrupted(true, step)?;
             let (file, backup) = (pair.local.join("a"), format!("{request}.previous"));
             std::fs::write(pair.private(&backup), b"mine")?;
+            let arrived = step == Boundary::Installed && !occupied;
             if occupied {
                 std::fs::write(&file, b"other")?;
+            }
+            if occupied || arrived {
                 let stuck = pair.stuck()?;
                 assert!(stuck[0].contains(&backup), "{stuck:?}");
-                assert_eq!(std::fs::read(&file)?, b"other");
                 std::fs::rename(pair.private(&backup), pair.local.join("saved"))?;
             }
             assert_eq!(pair.stuck()?, [""; 0]);
-            let kept = if occupied { "saved" } else { "a" };
+            let moved = occupied || arrived;
+            let kept = if moved { "saved" } else { "a" };
             assert_eq!(std::fs::read(pair.local.join(kept))?, b"mine", "{step:?}");
-            assert_eq!(std::fs::read(&file)?.len(), if occupied { 5 } else { 4 });
+            let bytes: &[u8] = match (occupied, arrived) {
+                (true, _) => b"other",
+                (_, true) => b"new",
+                _ => b"mine",
+            };
+            assert_eq!(std::fs::read(&file)?, bytes);
+            let outcome = pair.profile.operation(7, &request)?.outcome;
+            assert_eq!(matches!(outcome, Outcome::Recovered(_)), arrived);
         }
     }
     let (mut pair, request) = Pair::interrupted(true, Boundary::Backup)?;

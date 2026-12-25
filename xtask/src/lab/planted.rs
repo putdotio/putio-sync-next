@@ -69,6 +69,7 @@ struct Bug {
 
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
 const FILES: &str = "local files are never lost";
+const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
 const REMOTE: &str = "download-only never changes put.io";
 const DELETION: &str = "a failed listing never counts as a deletion";
@@ -738,6 +739,30 @@ const BUGS: &[Bug] = &[
         from: "} else if shown.problems > 0 || downloads.held > 0 {",
         to: "} else if false {",
         catch: Catch::Test("status", "one_cause_is_one_problem_with_the_number_of_its_files"),
+    },
+    Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version out of the folder",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Test("downloads", "a_file_in_its_place_never_leaves_it_after_a_kill"),
+    },
+    Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version away at some moment of a kill",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Downloads(&["arrived-files-stay", "only-new-files-transfer"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a restart takes a file of the user for the downloaded one",
+        file: REMOVALS,
+        from: "if self.seen.receipt(dir, &op.mapping.local)? != Some(file)\n",
+        to: "if self.seen.receipt(dir, &op.mapping.local)?.is_none()\n",
+        catch: Catch::Core("profile::operation::removals::tests::an_interrupted_update_never_hides_a_file_or_blocks_the_next_one"),
     },
     Bug {
         breaks: FILES,
