@@ -508,6 +508,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: DONE,
+        name: "a moved file without a new version counts as deleted",
+        file: PLAN,
+        from: "&& version.is_some_and(|version| version != file.content.version)",
+        to: "&& version.is_some()",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_moved_file_without_a_new_version_never_counts_as_deleted"),
+    },
+    Bug {
+        breaks: DONE,
         name: "a folder without a birth time counts as a new one",
         file: LOCAL,
         from: "born.is_some_and(|born| born > file.changed)",
