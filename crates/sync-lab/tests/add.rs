@@ -938,6 +938,40 @@ fn a_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
     Ok(())
 }
 
+/// Sync does not replace such a file, so its new version is not here and does not arrive.
+#[test]
+fn a_new_version_of_a_file_with_a_hard_link_does_not_count_as_here() -> io::Result<()> {
+    let mut library = Library::new(59);
+    let films = library.folder(0, "Films");
+    let other = library.folder(films, "Other");
+    let file = library.file(films, "old.mkv", 40);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the file did not arrive", || local.join("old.mkv").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    fs::hard_link(local.join("old.mkv"), local.with_file_name("link"))?;
+    lab.cloud.library(|library| library.rewrite(file, 70))?;
+    for step in 0..3 {
+        lab.cloud.library(|library| match step {
+            0 => Ok(()),
+            1 => library.rename(file, "new.mkv"),
+            _ => library.move_to(file, other),
+        })?;
+        let added = add(&daemon, films, &local)?;
+        assert_eq!(
+            (added.present, added.download),
+            (amount(0, 0), amount(0, 0)),
+            "{step}"
+        );
+        assert_eq!(added.skipped, [(Skipped::Conflict, 1)], "{step}");
+    }
+    Ok(())
+}
+
 /// What the summary promises arrives, and the next summary counts it as here.
 #[test]
 fn only_one_of_two_folders_with_one_name_is_a_download() -> io::Result<()> {
@@ -1038,9 +1072,10 @@ fn a_new_version_of_a_deleted_file_counts_as_a_download() -> io::Result<()> {
     let added = add(&daemon, films, &local)?;
     assert_eq!(
         (added.present, added.download),
-        (amount(1, 90), amount(1, 70))
+        (amount(0, 0), amount(1, 70))
     );
-    assert_eq!(added.skipped, [(Skipped::Deleted, 1)]);
+    let skipped = [(Skipped::Conflict, 1), (Skipped::Deleted, 1)];
+    assert_eq!(added.skipped, skipped);
     apply(&daemon, &added.token)?;
     wait("the new version did not arrive", || {
         fs::metadata(local.join("a.mkv")).is_ok_and(|file| file.len() == 70)

@@ -1,5 +1,6 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
+use super::catalog::Below;
 use super::plan::{PairHistory, PlanItem, Poll, Request};
 use super::tally::linked_here;
 use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
@@ -345,6 +346,12 @@ impl Preview {
             own.get(&id)
                 .is_some_and(|item| linked_here(poll, &self.catalog, item, id))
         };
+        // Whether the file here had the listed version when it arrived.
+        let is_listed = |item: &Below<'_>| {
+            let own = poll.tracked.get(&item.id).map(|own| own.file);
+            let own = own.or_else(|| Some(poll.away.get(&item.id)?.file));
+            own.is_some_and(|file| Some(file.content.version) == item.node.version)
+        };
         let places = poll.moves.ready.iter();
         let places = places.map(|next| (next.folder.as_path(), key(&next.mapping.local)));
         let places: BTreeSet<_> = places.collect();
@@ -383,8 +390,10 @@ impl Preview {
                     totals.download.add(size);
                     continue;
                 }
-                // The user moved the file, so it is here at another place.
-                _ if poll.away.contains_key(&item.id) => None,
+                // The user moved the file, so nothing arrives.
+                _ if poll.away.contains_key(&item.id) => {
+                    (!is_listed(item)).then_some(Skipped::Conflict)
+                }
                 // The user deleted the old version, and this one is new.
                 Some(Action::ReviewMissing(Side::Local)) => {
                     totals.download.add(size);
@@ -401,7 +410,7 @@ impl Preview {
                 }
                 Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
                 // The file is here, perhaps under its old name.
-                _ if linked.contains(&item.id) || has_links(item.id) => None,
+                _ if is_listed(item) && (linked.contains(&item.id) || has_links(item.id)) => None,
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };

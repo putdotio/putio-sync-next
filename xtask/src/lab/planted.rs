@@ -749,7 +749,7 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "a file with a hard link counts as skipped",
         file: ADDITION,
-        from: "_ if linked.contains(&item.id) || has_links(item.id) => None,",
+        from: "_ if is_listed(item) && (linked.contains(&item.id) || has_links(item.id)) => None,",
         to: "",
         catch: Catch::Test("add", "a_file_with_a_hard_link_counts_as_here"),
     },
@@ -800,6 +800,14 @@ const BUGS: &[Bug] = &[
         from: "!matches!(change.action, Action::Conflict | Action::Blocked(_))",
         to: "!matches!(change.action, Action::Blocked(_))",
         catch: Catch::Test("status", "a_folder_that_waits_itself_is_not_named_as_the_cause"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a new version of a file with a hard link counts as here",
+        file: ADDITION,
+        from: "_ if is_listed(item) && (linked",
+        to: "_ if (linked",
+        catch: Catch::Test("add", "a_new_version_of_a_file_with_a_hard_link_does_not_count_as_here"),
     },
     Bug {
         breaks: DONE,
