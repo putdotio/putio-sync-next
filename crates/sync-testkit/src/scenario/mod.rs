@@ -6,6 +6,7 @@ mod resume;
 use process::{Process, Terminal, Worker, binary, cli, home, isolated, wait};
 use serde_json::json;
 use std::io::{self, BufRead, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -107,6 +108,10 @@ fn owner(root: &Path, expected: &str) -> io::Result<Process> {
             owner.0.try_wait()?.is_none(),
             "Daemon exited before startup.",
         )?;
+        // Without a service, `status` owns the profile for a moment.
+        if UnixStream::connect(root.join("owner.sock")).is_err() {
+            return Ok(false);
+        }
         let status = cli(root, &["status"])?.output()?;
         if !status.status.success() {
             return Ok(false);

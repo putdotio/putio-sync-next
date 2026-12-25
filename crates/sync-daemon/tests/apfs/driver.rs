@@ -102,7 +102,7 @@ fn nested_control(temp: &Path) -> io::Result<()> {
     }
     let source = copy.path().join("crates/sync-core/src/folders/local.rs");
     let original = fs::read_to_string(&source)?;
-    let guard = "if opened.dev() != dir.metadata()?.dev() {\n                return Err(io::Error::other(\"Select nested volumes separately.\"));\n            }";
+    let guard = "if opened.dev() != dir.metadata()?.dev() {\n                    return Err(io::Error::other(\"Select nested volumes separately.\"));\n                }";
     if original.matches(guard).count() != 1 {
         return Err(io::Error::other("Expected exactly one nested volume guard"));
     }
