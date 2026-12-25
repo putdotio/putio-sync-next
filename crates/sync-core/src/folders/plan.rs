@@ -5,6 +5,7 @@
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
+use super::catalog::Below;
 use super::moves::{Arrival, Installed, Moves, View, other_case};
 use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Shared, Stamp, local};
 use crate::filenames::{Directory, Mapping, key};
@@ -253,6 +254,45 @@ fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
     }
 }
 
+/// The folders whose exact name another folder beside them has here. A name belongs to the folder
+/// whose files Sync put there, or else to the first one.
+fn namesakes(
+    catalog: &Catalog,
+    listed: &[Below<'_>],
+    installed: &BTreeMap<u64, Installed<'_>>,
+    observed: &Observed,
+) -> BTreeSet<u64> {
+    let folders = listed.iter();
+    let folders = folders.filter(|item| item.node.directory && !item.excluded);
+    let mut folders: Vec<_> = folders
+        .map(|item| (item.node.parent, item.path, item.id))
+        .collect();
+    folders.sort_unstable();
+    let mut found = BTreeSet::new();
+    for same in folders.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let [(_, path, first), _, ..] = *same else {
+            continue;
+        };
+        let (mut home, mut recorded) = (BTreeSet::new(), BTreeSet::new());
+        for (&id, known) in installed {
+            if known.folder.starts_with(path) {
+                let above = catalog.above(known.parent).map(|(id, _)| id);
+                let above = above.chain([known.parent]);
+                match observed.is_home(id, &known.file) {
+                    true => home.extend(above),
+                    false => recorded.extend(above),
+                }
+            }
+        }
+        let ids = || same.iter().map(|(.., id)| *id);
+        let owner = ids().find(|id| home.contains(id));
+        let owner = owner.or_else(|| ids().find(|id| recorded.contains(id)));
+        let owner = owner.unwrap_or(first);
+        found.extend(ids().filter(|id| *id != owner));
+    }
+    found
+}
+
 /// The item that has the name of each folder with another name here.
 fn displaced(catalog: &Catalog, changes: &[Change]) -> Vec<(u64, u64)> {
     let away = changes.iter().filter_map(|change| {
@@ -479,6 +519,12 @@ impl Settings {
                 .map(|(&inode, &(_, content))| (inode, content))
                 .collect(),
         };
+        let top = if only.is_some() { focus } else { pair.remote };
+        let below = catalog.below(pair.remote, top, only.is_none(), &filters)?;
+        let namesakes = match pair.mode {
+            Mode::Download => namesakes(catalog, &below, &installed, &observed),
+            Mode::TwoWay => BTreeSet::new(),
+        };
         let places = local.iter();
         let places: BTreeMap<_, _> = places
             .filter(|(_, item)| matches!(item.kind, Kind::File(_)))
@@ -497,6 +543,7 @@ impl Settings {
                 places: &places,
                 observed: &observed,
                 busy: &busy,
+                namesakes: &namesakes,
                 stamps: &stamps,
                 filters: &filters,
             };
@@ -537,8 +584,7 @@ impl Settings {
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
         let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
         let mut files = Vec::new();
-        let top = if only.is_some() { focus } else { pair.remote };
-        for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
+        for item in below {
             let (path, node) = (item.path, item.node);
             let parent = node.parent.ok_or_else(incomplete)?;
             if node.directory {
@@ -844,7 +890,8 @@ impl Settings {
             }
             let room = room(&pair.local, &prefix);
             let mut plan = saved
-                .plan(
+                .plan_without(
+                    &namesakes,
                     &generation,
                     &Observation::Complete(generation.clone(), observations),
                     &Observation::Complete(generation.clone(), children),

@@ -938,6 +938,45 @@ fn a_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
     Ok(())
 }
 
+/// What the summary promises arrives, and the next summary counts it as here.
+#[test]
+fn only_one_of_two_folders_with_one_name_is_a_download() -> io::Result<()> {
+    let mut library = Library::new(61);
+    let films = library.folder(0, "Films");
+    for name in ["a", "b"] {
+        let show = library.folder(films, "Show");
+        let season = library.folder(show, "Season 1");
+        for (folder, part) in [(show, 1), (season, 2), (season, 3)] {
+            library.file(folder, format!("{name}{part}.mkv"), 40);
+        }
+    }
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(0, 0), amount(3, 120))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 3)]);
+    apply(&daemon, &added.token)?;
+    wait("the files did not arrive", || {
+        let files = ["a1.mkv", "Season 1/a2.mkv", "Season 1/a3.mkv"];
+        let mut files = files.iter();
+        files.all(|name| local.join("Show").join(name).exists())
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(3, 120), amount(0, 0))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 3)]);
+    Ok(())
+}
+
 /// A file that Sync is about to rename takes the name of the new folder.
 #[test]
 fn a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download() -> io::Result<()> {

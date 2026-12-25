@@ -136,7 +136,8 @@ pub(crate) struct Moves {
     /// Each file comes after the one that has its new name.
     pub ready: Vec<Move>,
     pub kept: Vec<Kept>,
-    /// The IDs of the `kept` files. Nothing arrives at their new places.
+    /// The IDs of the `kept` files, and of those that wait for a folder name. Nothing
+    /// arrives at their new places.
     pub staying: BTreeSet<u64>,
     /// The folder and the folded name of each file that will move or may still move. No new file
     /// can have that name yet.
@@ -225,6 +226,7 @@ pub(super) struct View<'a, 'o> {
     pub filters: &'a Filters,
     /// Files with an unfinished request or an unrecorded new ID.
     pub busy: &'a BTreeSet<u64>,
+    pub namesakes: &'a BTreeSet<u64>,
 }
 
 impl<'a> View<'a, '_> {
@@ -332,6 +334,11 @@ impl<'a> View<'a, '_> {
             };
             let keeps = keeps_name(&known.name.remote, name);
             if folder == known.folder && keeps {
+                continue;
+            }
+            let mut above = self.catalog.above(id);
+            if !self.namesakes.is_empty() && above.any(|(id, _)| self.namesakes.contains(&id)) {
+                found.staying.insert(id);
                 continue;
             }
             let (path, listed) = (known.path(), folder.join(name));

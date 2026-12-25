@@ -642,6 +642,96 @@ fn the_advice_for_two_folders_with_one_name_works() -> io::Result<()> {
     Ok(())
 }
 
+const SHOWS: &str = "put.io has several folders with the path Show. On put.io, rename all but one.";
+
+/// The first folder has its files here, and the second one waits, also after more checks and a
+/// restart.
+#[test]
+fn a_folder_that_is_here_stays_with_its_own_namesake() -> io::Result<()> {
+    for renamed in [0, 1] {
+        let mut folders = Vec::new();
+        let case = Case::new(|library, remote| {
+            for name in ["a", "b"] {
+                let show = library.folder(remote, "Show");
+                let season = library.folder(show, "Season 1");
+                for (folder, part) in [(show, 1), (show, 2), (season, 3), (season, 4)] {
+                    library.file(folder, format!("{name}{part}.mkv"), 500);
+                }
+                folders.push(show);
+            }
+        })?;
+        let mut daemon = case.pair()?;
+        for round in 0..4 {
+            let here = 4 + round;
+            wait(&daemon, "not here", |pair| {
+                counts(pair) == [here + 4, here, 4, 0]
+            })?;
+            assert_eq!(finds(&daemon, &[(Reason::FolderName, 4)])?[0].text, SHOWS);
+            if round == 1 {
+                daemon.kill()?;
+                daemon = case.lab.headless(&case.lab.cloud.token())?;
+            }
+            case.put(|library| library.file(folders[0], format!("new{round}.mkv"), 500));
+            look_again(&daemon)?;
+        }
+        wait(&daemon, "not here", |pair| counts(pair) == [12, 8, 4, 0])?;
+        case.put(|library| library.rename(folders[renamed], "Series"))?;
+        look_again(&daemon)?;
+        let pair = wait(&daemon, "still waits", at(State::UpToDate))?;
+        assert_eq!(counts(&pair), [12, 12, 0, 0]);
+        for (at, name) in ["a", "b"].into_iter().enumerate() {
+            let folder = case
+                .local
+                .join(if at == renamed { "Series" } else { "Show" });
+            for path in ["1.mkv", "2.mkv"] {
+                assert!(
+                    folder.join(format!("{name}{path}")).exists(),
+                    "{name}{path}"
+                );
+            }
+            let season = folder.join("Season 1");
+            assert!(season.join(format!("{name}3.mkv")).exists());
+            assert!(season.join(format!("{name}4.mkv")).exists());
+        }
+    }
+    Ok(())
+}
+
+/// The older folder gets the name later, so its files stay where they are.
+#[test]
+fn a_folder_that_gets_the_name_of_another_one_waits() -> io::Result<()> {
+    let mut folders = Vec::new();
+    let case = Case::new(|library, remote| {
+        for (folder, name) in [("Extras", "a.mkv"), ("Show", "b.mkv")] {
+            let folder = library.folder(remote, folder);
+            library.file(folder, name, 500);
+            folders.push(folder);
+        }
+    })?;
+    let mut daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    case.put(|library| library.rename(folders[0], "Show"))?;
+    for round in 0..3 {
+        case.put(|library| library.file(folders[1], format!("new{round}.mkv"), 500));
+        look_again(&daemon)?;
+        let here = 2 + round;
+        wait(&daemon, "not here", |pair| {
+            counts(pair) == [here + 1, here, 1, 0]
+        })?;
+        assert_eq!(finds(&daemon, &[(Reason::FolderName, 1)])?[0].text, SHOWS);
+        assert!(case.local.join("Extras/a.mkv").exists());
+        if round == 1 {
+            daemon.kill()?;
+            daemon = case.lab.headless(&case.lab.cloud.token())?;
+        }
+    }
+    case.put(|library| library.rename(folders[1], "Series"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate))?;
+    assert!(case.local.join("Show/a.mkv").exists() && case.local.join("Series/b.mkv").exists());
+    Ok(())
+}
+
 /// Only an item that keeps the other one away is named.
 #[test]
 fn an_item_that_is_not_the_cause_is_not_named() -> io::Result<()> {
