@@ -108,11 +108,11 @@ fn owner(root: &Path, expected: &str) -> io::Result<Process> {
             owner.0.try_wait()?.is_none(),
             "Daemon exited before startup.",
         )?;
-        // Without a service, `status` owns the profile for a moment.
+        // Without a service, `snapshot` owns the profile for a moment.
         if UnixStream::connect(root.join("owner.sock")).is_err() {
             return Ok(false);
         }
-        let status = cli(root, &["status"])?.output()?;
+        let status = cli(root, &["snapshot"])?.output()?;
         if !status.status.success() {
             return Ok(false);
         }
@@ -311,7 +311,7 @@ fn exercise(
     tui.expect(RACE)?;
     tui.quit()?;
     trace.push("staged save recovered; terminal restored");
-    expect_cli(root, &["status"], RACE)?;
+    expect_cli(root, &["snapshot"], RACE)?;
     let intact = INITIAL.replace("100", "444");
     require(
         fs::read_to_string(config)? == intact

@@ -356,7 +356,11 @@ impl Profile {
     }
 
     fn config(&self) -> io::Result<String> {
-        read(&self.root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
+        Self::read_config(&self.root)
+    }
+
+    fn read_config(root: &Path) -> io::Result<String> {
+        read(&root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => missing(),
             _ => error,
         })
@@ -553,9 +557,12 @@ impl Profile {
     }
 
     fn checked_settings(root: &Path, active: &str, account: u64) -> io::Result<Settings> {
-        if root.join("config.pending").try_exists()?
-            || read(&root.join("config.toml"), MAX_CONFIG)? != active
-        {
+        if root.join("config.pending").try_exists()? {
+            return Err(io::Error::other(STALE));
+        }
+        let text = Self::read_config(root)?;
+        if text != active {
+            parse(&text)?;
             return Err(io::Error::other(STALE));
         }
         Self::saved_settings(active, account)

@@ -179,8 +179,8 @@ fn a_command_starts_the_service_and_it_outlives_the_terminal() -> io::Result<()>
     // SAFETY: kill takes no pointers, and this test made the group.
     unsafe { libc::kill(-group, libc::SIGHUP) };
     thread::sleep(Duration::from_millis(100));
-    let status = sync.cli(&["status"])?;
-    assert!(status.out.contains("250 KiB/s"), "{status:?}");
+    let status = call(&sync.profile(), Command::Snapshot)?;
+    assert_eq!(status.download_limit_kib, 250);
     sync.settles("the service ended with its terminal", 1)?;
     let service = sync.services()?[0];
     // SAFETY: getsid takes no pointers.
