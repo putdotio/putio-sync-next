@@ -120,7 +120,7 @@ fn failures_keep_causes_without_echoing_private_data() {
     redacted(api);
     for (body, code) in [
         (r#"{"error_type":"FileNotFound"}"#, ApiCode::FileNotFound),
-        (r#"{"error_type":"NotFound"}"#, ApiCode::Other),
+        (r#"{"error_type":"NotFound"}"#, ApiCode::FileNotFound),
         ("<html>fixture-api", ApiCode::Other),
     ] {
         net.reply(404, &[], body);

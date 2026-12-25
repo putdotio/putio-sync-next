@@ -32,7 +32,7 @@ pub enum ApiCode {
     InvalidToken,
     /// The token cannot perform this operation.
     InvalidScope,
-    /// No item has the requested ID.
+    /// No item that this user can read has the requested ID.
     FileNotFound,
     /// The requested file is unavailable.
     FileLost,

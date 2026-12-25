@@ -892,10 +892,7 @@ fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
             (Scope::Browse(FileId::new(1)), vec![regular(1, FILMS)]),
             (
                 Scope::Browse(FileId::ROOT),
-                vec![
-                    reply(FILMS, 404, r#"{"error_type":"FileNotFound"}"#),
-                    root(),
-                ],
+                vec![reply(FILMS, 404, r#"{"error_type":"NotFound"}"#), root()],
             ),
         ] {
             let api = Server::new(
