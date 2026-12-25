@@ -562,7 +562,13 @@ impl Profile {
 
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
         self.planned = None;
-        let poll = self.poll(catalog, &name)?;
+        let mut poll = self.poll(catalog, &name)?;
+        if poll.mode == folders::Mode::Download {
+            let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
+            let gone = self.journal.gone(&key, catalog);
+            self.journal
+                .hold_shared(&key, catalog, &gone, &mut poll.items);
+        }
         let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,

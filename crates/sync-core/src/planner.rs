@@ -153,6 +153,8 @@ pub enum Action {
     Unlisted,
     /// Wait until the folder has the same name on both sides.
     FolderName,
+    /// Wait until put.io lists one file with this path. One of several could be a new version.
+    SamePath,
     RenameLocal,
     Conflict,
     ReviewMissing(Side),

@@ -612,7 +612,7 @@ fn the_log_has_a_size_limit() -> io::Result<()> {
             .write_all(&full)?;
         wait("the log stays full", || {
             sync.cli(&["status"])?;
-            Ok(fs::metadata(&log).is_ok_and(|meta| meta.len() < 1_000_000))
+            Ok(fs::metadata(&log).is_ok_and(|log| log.len() < 1_000_000))
         })?;
     }
     let mut logs = Vec::new();

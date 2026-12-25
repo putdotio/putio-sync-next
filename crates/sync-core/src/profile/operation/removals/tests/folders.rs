@@ -202,7 +202,7 @@ fn a_taken_place_is_never_replaced() -> io::Result<()> {
     assert_eq!(pair.sees(&listed)?, [0; 0]);
     assert_eq!(fs::read(pair.local.join("Series"))?, b"mine");
     assert_eq!(fs::read(pair.local.join("Show/S1/a"))?, b"one");
-    let stays = [("Show/S1/a".into(), Reason::FolderTaken)];
+    let stays = [("Series".into(), Reason::FolderTaken)];
     assert_eq!(kept(&mut pair)?, stays);
 
     let mut pair = Pair::holds(&[SHOW, ONE, A])?;

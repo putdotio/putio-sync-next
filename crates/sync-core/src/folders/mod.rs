@@ -6,6 +6,7 @@ mod local;
 mod moves;
 mod plan;
 mod seen;
+mod tally;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
 pub(crate) use addition::{folder_name, forbid, free, known, pair_name, with_pair, without_pair};
@@ -21,7 +22,7 @@ pub(crate) use local::{
 };
 #[cfg(test)]
 pub(crate) use local::{READS, REUSED};
-pub use local::{destination_was_missing, root_was_missing};
+pub use local::{closed_folder, destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason};
 pub use plan::PlanItem;
@@ -32,6 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+pub use tally::Tally;
+pub(crate) use tally::tally;
 
 const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
 
