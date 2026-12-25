@@ -85,6 +85,14 @@ const EDITED: &str = "an edit of the settings never stops downloads or changes a
 const BUGS: &[Bug] = &[
     Bug {
         breaks: EDITED,
+        name: "a list goes on after an edit of the settings",
+        file: DISPATCH,
+        from: "                | Command::More { .. }\n                | Command::Retry { .. }",
+        to: "                | Command::Retry { .. }",
+        catch: Catch::Test("browse", "a_list_expires_when_settings_change_or_the_next_scan_fails"),
+    },
+    Bug {
+        breaks: EDITED,
         name: "an edit that waits stops downloads",
         file: PROFILE,
         from: "let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",

@@ -633,6 +633,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
         ])
         .chain(scan())
         .chain(scan())
+        .chain(scan())
         .chain(scan()),
     );
     let daemon = start_headless(&profile, &api)?;
@@ -679,9 +680,14 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
     fs::rename(&away, &local)?;
     fs::remove_file(local.join("new"))?;
     assert_eq!(first, plan("7", true)?);
-    fs::write(&settings, format!("{config}\n"))?;
-    plan("7", false)?;
-    assert_eq!(fs::read_to_string(settings)?, format!("{config}\n"));
+    let edited = format!("speed = 3\n{config}");
+    fs::write(&settings, &edited)?;
+    let changes = |text: &str| {
+        text.split_once("Read-only")
+            .map(|(_, rest)| rest.to_owned())
+    };
+    assert_eq!(changes(&plan("7", true)?), changes(&first));
+    assert_eq!(fs::read_to_string(settings)?, edited);
     assert_eq!(fs::read(profile.join("sync.db"))?, database);
     assert_eq!(fs::read(local.join(".putio-sync-root"))?, marker);
     assert_eq!(fs::read(local.join(movie))?, bytes);

@@ -2457,11 +2457,6 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
         })
         .is_err()
     );
-    let path = case.root.join("config.toml");
-    let original = fs::read_to_string(&path)?;
-    fs::write(&path, format!("{original}exclude = ['{MOVIE}']\n"))?;
-    assert!(case.call(rescan(2)).is_err());
-    fs::write(&path, original)?;
     case.files(&[])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     case.files(&[(2, MOVIE, b"old")])?;

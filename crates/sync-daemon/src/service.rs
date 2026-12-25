@@ -719,11 +719,13 @@ impl UploadIo<'_> {
                 );
                 let profile = control.profile();
                 let account = self.catalog.account();
-                let warning = profile
+                let lost = profile
                     .operation(account, active)
                     .and_then(|op| profile.plan_root(account, &op.directory.pair))
-                    .err()
-                    .map(|err| err.to_string());
+                    .err();
+                let warning = profile
+                    .unused()
+                    .or_else(|| lost.map(|error| error.to_string()));
                 #[cfg(feature = "fixture")]
                 let operation = profile.latest(account)?.map(recovery::view);
                 #[cfg(not(feature = "fixture"))]

@@ -392,7 +392,7 @@ fn lease(seed: u64) -> io::Result<()> {
         record.requests
             == [
                 TOKEN, TOKEN, LIST, RANGE, RANGE, CREATE, APPEND, APPEND, OFFSET, APPEND,
-                TRANSFERS, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE,
+                TRANSFERS, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE, VALIDATE,
             ],
         "Unexpected API trace.",
     )?;

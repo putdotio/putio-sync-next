@@ -498,7 +498,10 @@ impl Owner {
         }
         if matches!(
             command,
-            Command::Plan { .. } | Command::Retry { .. } | Command::RestoreDeleted { .. }
+            Command::Plan { .. }
+                | Command::More { .. }
+                | Command::Retry { .. }
+                | Command::RestoreDeleted { .. }
         ) {
             // These go on with the settings in use.
             let _ = profile.refresh();
