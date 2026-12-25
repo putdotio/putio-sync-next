@@ -389,6 +389,64 @@ fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
     Ok(())
 }
 
+/// `remove` and `stop` work without a service, so they meet the same causes themselves.
+#[test]
+fn a_command_for_a_stopped_sync_names_the_cause_once() -> io::Result<()> {
+    let sync = installed(Library::new(24))?;
+    sync.start()?;
+    sync.stop()?;
+    let profile = sync.profile();
+    let folder = profile.display().to_string();
+    let files = saved_files(&profile)?;
+    let closed = format!("Run: chmod 600 \"{folder}/sync.db\"");
+    let damage = || fs::write(profile.join("sync.db"), "x");
+    let close = || fs::set_permissions(profile.join("sync.db"), Permissions::from_mode(0o000));
+    let newer = || sql(&profile, "PRAGMA user_version=100");
+    type Break<'a> = &'a dyn Fn() -> io::Result<()>;
+    let cases: [(Break, &str, usize); 3] = [
+        (&damage, "is damaged.", 1),
+        (&close, &closed, 2),
+        (&newer, "Update Sync.", 1),
+    ];
+    for (change, wanted, folders) in cases {
+        change()?;
+        let remove = sync.cli(&["remove", "films", "--yes"])?;
+        assert_eq!(remove.code, Some(1), "{remove:?}");
+        let text = remove.err.replace("/private/tmp/", "/tmp/");
+        assert!(text.contains(wanted), "{text}");
+        assert!(!text.contains("putio-sync start"), "{text}");
+        assert_eq!(text.matches(&folder).count(), folders, "{text}");
+        restore(&profile, &files)?;
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+    }
+    fs::write(profile.join("runtime.sqlite"), [7; 5000])?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(!stop.err.contains("putio-sync start"), "{stop:?}");
+    restore(&profile, &files)?;
+
+    let mut newer = other_version(&sync, "9999")?;
+    let remove = sync.cli(&["remove", "films", "--yes"])?;
+    assert!(remove.err.contains("Update putio-sync"), "{remove:?}");
+    assert!(newer.try_wait()?.is_none(), "remove ended a newer service");
+    newer.kill()?;
+    newer.wait()?;
+
+    sync.start()?;
+    let frozen = sync.services()?[0];
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(frozen, libc::SIGSTOP) };
+    let mut remove = sync.command("putio-sync");
+    let remove = remove.env("SYNC_LAB_PATIENCE", "2");
+    let remove = answer(remove.args(["remove", "films", "--yes"]).spawn()?)?;
+    assert!(
+        remove.err.contains("Run \"putio-sync stop\", then"),
+        "{remove:?}"
+    );
+    assert_eq!(sync.services()?, [frozen]);
+    Ok(())
+}
+
 #[test]
 fn a_cause_that_can_pass_ends_the_service_with_a_failure() -> io::Result<()> {
     let sync = installed(Library::new(23))?;

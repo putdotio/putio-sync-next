@@ -176,7 +176,7 @@ pub fn refusal(root: &Path, error: &io::Error) -> Unopened {
     let why = why.split(" (os error").next().unwrap_or(&why);
     let end = if why.ends_with('.') { "" } else { "." };
     Unopened {
-        text: format!("{why}{end} Then run \"putio-sync start\"."),
+        text: format!("{why}{end}"),
         stays,
     }
 }

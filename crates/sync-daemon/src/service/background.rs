@@ -106,7 +106,8 @@ pub(super) fn refused(root: &Path, error: io::Error) -> io::Result<()> {
         return Err(error);
     }
     let refusal = refusal(root, &error);
-    eprintln!("{REFUSED}{}", refusal.text);
+    let text = refusal.text;
+    eprintln!("{REFUSED}{text} Then run \"putio-sync start\".");
     if refusal.stays { Ok(()) } else { exit(1) }
 }
 

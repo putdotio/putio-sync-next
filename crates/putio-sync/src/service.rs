@@ -182,6 +182,17 @@ impl Service {
         Ok(command)
     }
 
+    /// The reason of a daemon that ended. Some name the folder already.
+    fn told(&self, output: &[u8]) -> Failure {
+        let line = last_line(output);
+        let real = fs::canonicalize(&self.profile).unwrap_or_default();
+        if line.contains(&*real.to_string_lossy()) {
+            Failure::Failed(line)
+        } else {
+            self.unusable(&line)
+        }
+    }
+
     /// Read or change the saved stop without a service.
     fn saved(&self, flag: &str) -> Result<Saved, Failure> {
         if !self.profile.is_dir() {
@@ -194,15 +205,7 @@ impl Service {
             Some(STOPPED) => Ok(Saved::Stopped),
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
-            _ => {
-                let line = last_line(&output.stderr);
-                let real = fs::canonicalize(&self.profile).unwrap_or_default();
-                Err(if line.contains(&*real.to_string_lossy()) {
-                    Failure::Failed(line)
-                } else {
-                    self.unusable(&line)
-                })
-            }
+            _ => Err(self.told(&output.stderr)),
         }
     }
 
@@ -466,7 +469,7 @@ impl Link<'_> {
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
             Some(OWNED) => Ok(None),
-            _ => Err(self.service.unusable(&last_line(&output.stderr))),
+            _ => Err(self.service.told(&output.stderr)),
         }
     }
 }
