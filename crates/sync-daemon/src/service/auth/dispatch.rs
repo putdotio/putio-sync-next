@@ -538,6 +538,11 @@ impl Owner {
                 let answer = self.remove(profile, account, name)?;
                 (Command::Snapshot, Some(answer))
             }
+            Command::Review => (Command::Snapshot, Some(self.edits(profile).await?)),
+            Command::WriteBack => {
+                profile.write_back()?;
+                (Command::Snapshot, None)
+            }
             command => (command, None),
         };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
@@ -588,6 +593,8 @@ impl Owner {
             | Command::RescanLocal { .. }
             | Command::Find { .. }
             | Command::Add { .. }
+            | Command::Review
+            | Command::WriteBack
             | Command::Remove { .. } => {
                 return Err(io::Error::other(
                     "This command works only in test builds of Sync.",

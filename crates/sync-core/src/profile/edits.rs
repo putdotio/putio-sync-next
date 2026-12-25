@@ -10,7 +10,7 @@ use std::{fs, io};
 const EVERY: Duration = Duration::from_secs(1);
 
 /// This is the only place that says how to continue with folder changes.
-const FOLDERS: &str = "config.toml has folder changes. Sync does not use them and keeps the old settings. Undo them, then use \"putio-sync add\" or \"putio-sync remove\".";
+const FOLDERS: &str = "config.toml has folder changes. Sync keeps the old settings until you run \"putio-sync apply\".";
 
 /// The inode, size and times of a file.
 type Stamp = Option<(u64, u64, [i64; 4])>;
@@ -115,11 +115,7 @@ impl Profile {
         }
         let text = self.config().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => {
-                let path = self.root.join("config.toml");
-                let path = path.display();
-                let text = format!(
-                    "config.toml is missing. Sync keeps the old settings. Put the file back at \"{path}\". Without a copy, write it again from the list of \"putio-sync folders\"."
-                );
+                let text = "config.toml is missing. Sync keeps the old settings. Run \"putio-sync apply\" to write it back.";
                 io::Error::new(error.kind(), text)
             }
             _ => unusable(&error),

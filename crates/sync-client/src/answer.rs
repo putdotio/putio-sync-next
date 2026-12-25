@@ -1,4 +1,4 @@
-//! What the daemon answers to `Find`, `Add` and `Remove`. `Display` is the sentence for the user.
+//! What the daemon answers to `Find`, `Add`, `Remove` and `Review`. `Display` is the sentence for the user.
 //! Names and paths are not escaped.
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,11 @@ pub enum Answer {
     Found(Found),
     Add(Addition),
     Remove(Removal),
+    Review(Review),
+    /// The settings file has no folder changes.
+    Unchanged,
+    /// The settings file is gone, and `WriteBack` can repair that.
+    Missing,
     /// Nothing changed, and there is nothing to apply.
     Refused(Refusal),
 }
@@ -91,8 +96,48 @@ pub struct Removal {
     pub remote_path: Option<PathBuf>,
 }
 
+/// Apply the token to use every change in the settings file, all or none.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Review {
+    pub token: String,
+    /// New pairs, and pairs with another folder or mode.
+    pub changed: Vec<Changed>,
+    /// The old and the new name. Sync keeps what it knows about these folders.
+    pub renamed: Vec<(String, String)>,
+    pub removed: Vec<Removed>,
+    /// Limits or exclude patterns change too.
+    pub rules: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Changed {
+    pub now: Addition,
+    /// Sync shows only a plan for it.
+    pub two_way: bool,
+    pub paused: bool,
+    /// `None` for a new pair.
+    pub before: Option<Removed>,
+    /// Files that the user deleted in the folder before, and that download again.
+    pub again: u64,
+}
+
+/// The folders of a pair before the change.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Removed {
+    pub name: String,
+    pub local: PathBuf,
+    pub remote: u64,
+    /// `None` when put.io no longer has it.
+    pub remote_path: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Refusal {
+    /// The reason of one pair among several.
+    Pair {
+        name: String,
+        reason: Box<Refusal>,
+    },
     Path,
     WholeDrive,
     /// The local path has characters that the settings cannot store.
@@ -140,7 +185,6 @@ pub enum Refusal {
     NameTaken {
         pair: String,
     },
-    SettingsChanged,
     NoPair {
         name: String,
         /// The names that exist.
@@ -172,6 +216,7 @@ impl fmt::Display for Found {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Pair { name, reason } => write!(f, "{name}: {reason}"),
             Self::Path => f.write_str("Choose an absolute folder path without \"..\"."),
             Self::WholeDrive => f.write_str("Choose a folder, not the whole drive."),
             Self::Characters => f.write_str(
@@ -224,9 +269,6 @@ impl fmt::Display for Refusal {
                 f,
                 "Sync knows this folder as {pair}, and another folder pair has that name now. With a new name, files that you deleted here would come back. Remove {pair} first, or choose another local folder."
             ),
-            Self::SettingsChanged => {
-                f.write_str("config.toml has folder changes that are not applied.")
-            }
             Self::NoPair { name, known } if known.is_empty() => {
                 write!(f, "There is no folder named {name}, and no other one to remove.")
             }

@@ -76,6 +76,10 @@ impl NameMap {
         })
     }
 
+    pub(crate) fn rename(&mut self, pair: String) {
+        self.directory.pair = pair;
+    }
+
     pub fn checkpoint(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&Checkpoint {
             version: 1,

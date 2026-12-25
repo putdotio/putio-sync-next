@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod carry;
 mod successors;
+pub(super) use carry::Carry;
 pub(super) use successors::{Gone, RECORDS};
 #[cfg(test)]
 pub(super) mod tests;
@@ -829,7 +831,7 @@ impl Journal {
         let mut found = Vec::new();
         for (key, pair) in &self.downloads {
             let (directory, identity): (Directory, _) = serde_json::from_slice(key)?;
-            if directory.account == account {
+            if directory.account == account && !directory.pair.contains('.') {
                 let last = pair.files.values().chain(pair.cancelled.values());
                 let last = last.map(|op| op.revision).max().unwrap_or_default();
                 found.push((directory, identity, last));

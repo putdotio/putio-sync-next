@@ -8,11 +8,11 @@ mod plan;
 mod seen;
 mod tally;
 
-pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
-use addition::{check_drive, named, unusable};
+pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place, refused_pair};
 pub(crate) use addition::{
-    folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
+    about, folder_name, forbid, free, known, named, nearest, pair_name, with_pair, without_pair,
 };
+use addition::{check_drive, unusable};
 pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
@@ -181,39 +181,80 @@ pub struct Preview {
     pub settings: Settings,
     pub reviewed: BTreeSet<String>,
     pub removed: Vec<String>,
+    /// The old name of each pair that only got a new one.
+    pub(crate) renamed: BTreeMap<String, String>,
     pub observations: Vec<Observation>,
     bindings: Bindings,
     catalog: Catalog,
 }
 
+/// What a preview accepts beyond a change of one existing pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Edit,
+    /// The local folder of the new pair can be missing.
+    Add,
+    /// Local only.
+    Remove,
+    /// Everything that the user wrote in the settings file. A local folder can be missing.
+    File,
+}
+
 pub(crate) struct ReviewPlan {
     reviewed: BTreeSet<String>,
     rebind: bool,
+    /// The old name of each pair that only got a new one.
+    renamed: BTreeMap<String, String>,
 }
 
 impl ReviewPlan {
-    pub(crate) fn remote_trees(previous: &Settings, next: &Settings) -> Vec<FileId> {
-        Self::between(previous, next)
+    pub(crate) fn remote_trees(
+        previous: &Settings,
+        next: &Settings,
+        change: Change,
+    ) -> Vec<FileId> {
+        Self::between(previous, next, change)
             .reviewed
             .iter()
             .map(|name| FileId::new(next.pairs[name].remote))
             .collect()
     }
 
-    fn between(previous: &Settings, next: &Settings) -> Self {
-        let full = next == previous || next.exclude != previous.exclude;
+    /// The pairs that a change of the settings file asks about.
+    pub(crate) fn names(previous: &Settings, next: &Settings) -> impl Iterator<Item = String> {
+        let plan = Self::between(previous, next, Change::File);
+        plan.reviewed.into_iter()
+    }
+
+    fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
+        let file = change == Change::File;
+        let full = !file && (next == previous || next.exclude != previous.exclude);
         let mut reviewed = BTreeSet::new();
         let mut rebind = false;
+        let mut renamed = BTreeMap::new();
         for (name, pair) in &next.pairs {
             let before = previous.pairs.get(name);
-            if full || before != Some(pair) {
+            let same = |old: &Pair| old.is_same(pair);
+            if file && !before.is_some_and(same) {
+                let mut old = previous.pairs.iter();
+                if let Some((old, _)) = old.find(|(_, old)| same(old)) {
+                    renamed.insert(name.clone(), old.clone());
+                    rebind = true;
+                    continue;
+                }
+            }
+            if full || before.is_none_or(|old| old != pair && !(file && same(old))) {
                 reviewed.insert(name.clone());
             }
             if before.is_none_or(|old| old.local != pair.local || old.remote != pair.remote) {
                 rebind = true;
             }
         }
-        Self { reviewed, rebind }
+        Self {
+            reviewed,
+            rebind,
+            renamed,
+        }
     }
 }
 
@@ -223,7 +264,7 @@ fn overlap(name: &str, other: &str, side: &str) -> io::Error {
         _ => Forbidden::LocalOverlap(other.to_owned()),
     };
     let text = format!("{name} overlaps {other}. Choose separate {side} folders.");
-    forbid(reason, io::Error::other(text))
+    about(name, reason, io::Error::other(text))
 }
 
 impl Bindings {
@@ -410,7 +451,7 @@ impl Preview {
         mut current: Accounts,
         mut next: Accounts,
         bindings: &Bindings,
-        create: bool,
+        change: Change,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
@@ -420,8 +461,10 @@ impl Preview {
                 "Change folders only for the signed-in account.",
             ));
         }
-        let plan = ReviewPlan::between(&previous, &settings);
+        let plan = ReviewPlan::between(&previous, &settings, change);
+        let file = change == Change::File;
         let mut roots = BTreeMap::new();
+        let mut found = BTreeMap::new();
         let mut handles = BTreeMap::new();
         let mut proposed = bindings.clone();
         let mut saved = BTreeMap::new();
@@ -436,23 +479,38 @@ impl Preview {
                     let reason = Forbidden::OtherPair(name.clone(), error.to_string());
                     forbid(reason, io::Error::other(format!("{name}: {error}")))
                 };
-                let remote = catalog.directory(pair.remote);
-                remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
-                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
-                    .map_err(other)?;
-                roots.insert(name.clone(), root);
+                // A pair that goes away can have lost its folders.
+                let stays = |same: fn(&Pair, &Pair) -> bool| {
+                    !file || settings.pairs.values().any(|next| same(next, pair))
+                };
+                if stays(|a, b| a.remote == b.remote) {
+                    let remote = catalog.directory(pair.remote);
+                    remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
+                }
+                if stays(|a, b| a.local == b.local) {
+                    let saved = &saved_pair(name)?.root;
+                    let (root, _) =
+                        Root::inspect(&pair.local, profile, Some(saved)).map_err(other)?;
+                    found.insert(name.clone(), root);
+                }
             }
+        }
+        if !file {
+            roots.append(&mut found);
         }
         for (name, pair) in &settings.pairs {
             if !plan.reviewed.contains(name) {
-                let binding = saved_pair(name)?;
+                let old = plan.renamed.get(name).unwrap_or(name);
+                let binding = saved_pair(old)?;
+                roots.extend(found.remove(old).map(|root| (name.clone(), root)));
                 roots
                     .entry(name.clone())
                     .or_insert_with(|| binding.root.clone());
                 saved.insert(name.clone(), binding.clone());
                 continue;
             }
-            catalog.directory(pair.remote)?;
+            let listed = catalog.directory(pair.remote);
+            listed.map_err(|error| if file { named(name, &error) } else { error })?;
             let existing = previous
                 .pairs
                 .iter()
@@ -463,7 +521,9 @@ impl Preview {
                 Some(binding) => binding
                     .inspect(&pair.local, profile)
                     .map(|(root, dir)| (root, Some(dir))),
-                None if create => Root::expect(&pair.local, profile),
+                None if matches!(change, Change::Add | Change::File) => {
+                    Root::expect(&pair.local, profile)
+                }
                 None => {
                     Root::inspect(&pair.local, profile, None).map(|(root, dir)| (root, Some(dir)))
                 }
@@ -487,7 +547,7 @@ impl Preview {
                         || (existing.is_none() && root.overlaps_location(&spec.local))
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
-                        return Err(forbid(Forbidden::OtherAccount, io::Error::other(text)));
+                        return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
                     }
                 }
             }
@@ -506,7 +566,10 @@ impl Preview {
             saved.insert(
                 name.clone(),
                 Binding {
-                    paused: old.and_then(|m| m.get(name)).is_some_and(|b| b.paused),
+                    paused: existing
+                        .filter(|_| file)
+                        .or_else(|| old?.get(name))
+                        .is_some_and(|b| b.paused),
                     staging: existing.and_then(|b| b.staging.clone()),
                     root: root.clone(),
                 },
@@ -543,7 +606,7 @@ impl Preview {
                         let text =
                             format!("Exclude the link or special file {path:?} before previewing.");
                         let reason = Forbidden::Link(path.to_owned());
-                        return Err(forbid(reason, io::Error::other(text)));
+                        return Err(about(name, reason, io::Error::other(text)));
                     }
                     budget.charge(path)?;
                     let directory = kind == FileType::Directory;
@@ -574,9 +637,11 @@ impl Preview {
         let removed = previous
             .pairs
             .into_keys()
-            .filter(|n| !settings.pairs.contains_key(n))
+            .filter(|name| !settings.pairs.contains_key(name))
+            .filter(|name| !plan.renamed.values().any(|old| old == name))
             .collect();
         Ok(Self {
+            renamed: plan.renamed,
             settings,
             reviewed: plan.reviewed,
             removed,
@@ -604,10 +669,16 @@ impl Preview {
             settings,
             reviewed: BTreeSet::new(),
             removed: vec![name.to_owned()],
+            renamed: BTreeMap::new(),
             observations: Vec::new(),
             bindings,
             catalog: Catalog::new(account, [])?,
         })
+    }
+
+    /// The folder of a pair after this change.
+    pub(crate) fn root(&self, name: &str) -> Option<&Root> {
+        self.bindings.root(self.catalog.account, name)
     }
 
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {

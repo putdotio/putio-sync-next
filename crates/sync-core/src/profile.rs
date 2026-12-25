@@ -1,5 +1,5 @@
 use crate::folders::{
-    self, Accounts, Bindings, Catalog, FileId, Forbidden, Preview, Settings, Status, Totals,
+    self, Accounts, Bindings, Catalog, Change, FileId, Forbidden, Preview, Settings, Status, Totals,
 };
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -15,12 +15,14 @@ mod edits;
 mod journal;
 mod operation;
 mod reads;
+mod review;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
     EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
     Retry, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
+pub use review::{Review, Reviewed, Waiting};
 
 const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const EXPIRED: &str =
@@ -314,6 +316,7 @@ pub struct Profile {
     revision: u64,
     bindings: Bindings,
     left: Vec<folders::Left>,
+    carry: Vec<journal::Carry>,
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
     clock: fn() -> SystemTime,
@@ -327,6 +330,9 @@ struct Checkpoint {
     prepared: Option<(String, Bindings)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     left: Vec<folders::Left>,
+    /// The new names of the last change. A crash can come before their records follow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carry: Vec<journal::Carry>,
 }
 
 pub struct Planned {
@@ -346,15 +352,7 @@ pub struct Proposal {
     text: String,
     observed: String,
     change: Change,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
-    Edit,
-    /// The local folder of the new pair can be missing.
-    Add,
-    /// Local only.
-    Remove,
+    carry: Vec<journal::Carry>,
 }
 
 /// What a new download-only pair would do. Its proposal has the token.
@@ -397,42 +395,47 @@ impl Profile {
     ) -> io::Result<Self> {
         let lock = own(root)?;
         let broken = || damaged("Invalid checkpoint.");
-        let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
-        {
-            Ok(record) => {
-                let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
-                let checkpoint = match active.strip_prefix('\0') {
-                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(|_| broken())?,
-                    None => Checkpoint {
-                        active: active.to_owned(),
-                        bindings: Bindings::default(),
-                        prepared: None,
-                        left: Vec::new(),
-                    },
-                };
-                let accounts = parse(&checkpoint.active).map_err(|_| broken())?.2;
-                checkpoint.bindings.check(&accounts).map_err(|_| broken())?;
-                (
-                    revision.parse().map_err(|_| broken())?,
-                    checkpoint.active,
-                    checkpoint.bindings,
-                    checkpoint.prepared,
-                    checkpoint.left,
-                )
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                start_new(root, &lock)?;
-                (0, String::new(), Bindings::default(), None, Vec::new())
-            }
-            Err(error)
-                if !is_lasting(&error)
-                    && error.raw_os_error().is_none()
-                    && error.kind() != io::ErrorKind::PermissionDenied =>
-            {
-                return Err(broken());
-            }
-            Err(error) => return Err(error),
-        };
+        let (revision, active, bindings, prepared, left, carry) =
+            match read(&root.join("sync.db"), MAX_DB) {
+                Ok(record) => {
+                    let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
+                    let checkpoint = match active.strip_prefix('\0') {
+                        Some(json) => {
+                            serde_json::from_str::<Checkpoint>(json).map_err(|_| broken())?
+                        }
+                        None => Checkpoint {
+                            active: active.to_owned(),
+                            bindings: Bindings::default(),
+                            prepared: None,
+                            left: Vec::new(),
+                            carry: Vec::new(),
+                        },
+                    };
+                    let accounts = parse(&checkpoint.active).map_err(|_| broken())?.2;
+                    checkpoint.bindings.check(&accounts).map_err(|_| broken())?;
+                    (
+                        revision.parse().map_err(|_| broken())?,
+                        checkpoint.active,
+                        checkpoint.bindings,
+                        checkpoint.prepared,
+                        checkpoint.left,
+                        checkpoint.carry,
+                    )
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    start_new(root, &lock)?;
+                    let (none, all) = (Bindings::default(), Vec::new());
+                    (0, String::new(), none, None, all, Vec::new())
+                }
+                Err(error)
+                    if !is_lasting(&error)
+                        && error.raw_os_error().is_none()
+                        && error.kind() != io::ErrorKind::PermissionDenied =>
+                {
+                    return Err(broken());
+                }
+                Err(error) => return Err(error),
+            };
         let journal = journal::Journal::open(root, lock, observe)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
@@ -446,11 +449,13 @@ impl Profile {
             revision,
             bindings,
             left,
+            carry,
             proposals: Default::default(),
             planned: None,
             clock: SystemTime::now,
             edits: edits::Edits::new(root),
         };
+        profile.carry_records()?;
         let pending = root.join("config.pending");
         let mut conflict = pending.try_exists()?;
         if conflict {
@@ -524,8 +529,23 @@ impl Profile {
         bindings: &Bindings,
         prepared: Option<(String, Bindings)>,
     ) -> io::Result<()> {
+        let record = self.record(revision, text, bindings, prepared)?;
+        replace(&self.root, "sync.db", &record)
+    }
+
+    fn record(
+        &self,
+        revision: u64,
+        text: &str,
+        bindings: &Bindings,
+        prepared: Option<(String, Bindings)>,
+    ) -> io::Result<String> {
         let mut record = format!("{revision}\n");
-        if bindings == &Bindings::default() && prepared.is_none() && self.left.is_empty() {
+        if bindings == &Bindings::default()
+            && prepared.is_none()
+            && self.left.is_empty()
+            && self.carry.is_empty()
+        {
             record.push_str(text);
         } else {
             record.push('\0');
@@ -534,6 +554,7 @@ impl Profile {
                 bindings: bindings.clone(),
                 prepared,
                 left: self.left.clone(),
+                carry: self.carry.clone(),
             })?);
         }
         if record.len() > MAX_DB as usize {
@@ -541,7 +562,7 @@ impl Profile {
                 "Reduce the number or depth of folder pairs.",
             ));
         }
-        replace(&self.root, "sync.db", &record)
+        Ok(record)
     }
 
     /// Forget which files the user wanted back in pairs that are gone or no longer download-only.
@@ -570,13 +591,45 @@ impl Profile {
     }
 
     fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        self.save(text, bindings, Vec::new(), |_| Ok(()))
+    }
+
+    /// Finish a change of names whose records did not follow yet.
+    fn carry_records(&mut self) -> io::Result<()> {
+        self.journal.carry(&self.carry, || Ok(()))?
+    }
+
+    fn save(
+        &mut self,
+        text: String,
+        bindings: Bindings,
+        carry: Vec<journal::Carry>,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.carry_records()?;
         self.end_restores_elsewhere()?;
         let revision = self
             .revision
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Revision exhausted."))?;
         bindings.check(&parse(&text)?.2)?;
-        self.persist(revision, &text, &bindings, None)?;
+        observe(SavePhase::Staged)?;
+        let before = std::mem::replace(&mut self.carry, carry);
+        let carried = {
+            let record = self.record(revision, &text, &bindings, None);
+            let (root, carry) = (&self.root, &self.carry);
+            self.journal.carry(carry, || {
+                replace(root, "sync.db", &record?)?;
+                observe(SavePhase::Checked)
+            })
+        };
+        let carried = match carried {
+            Ok(carried) => carried,
+            Err(error) => {
+                self.carry = before;
+                return Err(error);
+            }
+        };
         self.reads.retain(|account, name| {
             let root = bindings.active(account, name);
             root.is_some() && root == self.bindings.root(account, name)
@@ -585,10 +638,11 @@ impl Profile {
         self.active = text;
         self.revision = revision;
         self.discard_previews();
+        carried?;
         if let Err(error) = self.end_restores_elsewhere() {
             eprintln!("Cannot forget old restores yet: {error}");
         }
-        Ok(())
+        observe(SavePhase::Exchanged)
     }
 
     pub fn discard_previews(&mut self) {
@@ -634,6 +688,10 @@ impl Profile {
     }
 
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
         let mut accounts = parse(config.unwrap_or(&self.active))?.2;
         let settings = accounts.remove(&account).unwrap_or_default();
         if config.is_some() {
@@ -644,7 +702,9 @@ impl Profile {
                     "Change folders only for the signed-in account.",
                 ));
             }
-            return Ok(folders::ReviewPlan::remote_trees(&previous, &settings));
+            return Ok(folders::ReviewPlan::remote_trees(
+                &previous, &settings, change,
+            ));
         }
         Ok(settings
             .pairs
@@ -656,7 +716,7 @@ impl Profile {
     pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.remote_roots(account, Some(&proposal.text))
+        self.roots(account, Some(&proposal.text), proposal.change)
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
@@ -840,13 +900,13 @@ impl Profile {
     fn inspect(&self, catalog: &Catalog, text: &str, change: Change) -> io::Result<Preview> {
         let (limit, _, accounts) = parse(&self.active)?;
         let (next, _, proposed) = parse(text)?;
-        if next != limit {
+        if next != limit && change != Change::File {
             return Err(io::Error::other(
                 "Edit the global download limit separately.",
             ));
         }
-        let (bindings, create) = (&self.bindings, change == Change::Add);
-        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, create)
+        let bindings = &self.bindings;
+        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, change)
     }
 
     pub fn preview(
@@ -867,9 +927,14 @@ impl Profile {
         preview: Preview,
     ) -> io::Result<&Proposal> {
         let observed = self.config()?;
-        if revision != self.revision || (observed != self.active && observed != text) {
+        let known = observed == self.active && change != Change::File;
+        if revision != self.revision || !(known || observed == text) {
             return Err(io::Error::other(STALE));
         }
+        let carry = match change {
+            Change::File => self.carries(&preview)?,
+            _ => Vec::new(),
+        };
         let mut reviewed = preview.observations.len();
         let recent = self.proposals.iter().rev().take(7).take_while(|proposal| {
             reviewed += proposal.preview.observations.len();
@@ -884,6 +949,7 @@ impl Profile {
             text,
             observed,
             change,
+            carry,
         });
         self.proposals.back().ok_or_else(|| io::Error::other(STALE))
     }
@@ -1058,6 +1124,9 @@ impl Profile {
             if current != proposal.preview {
                 return Err(stale());
             }
+            if proposal.change == Change::File && self.carries(&current)? != proposal.carry {
+                return Err(stale());
+            }
         }
         if proposal.text == self.active {
             return Ok(());
@@ -1072,7 +1141,7 @@ impl Profile {
             if self.config()? != proposal.text {
                 return Err(stale());
             }
-            return self.commit(proposal.text, bindings);
+            return self.save(proposal.text, bindings, proposal.carry, observe);
         }
         self.exchange(proposal.text, Some(bindings), observe)
     }

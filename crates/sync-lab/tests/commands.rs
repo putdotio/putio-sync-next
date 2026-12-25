@@ -895,3 +895,281 @@ fn a_home_folder_that_is_not_known_is_refused() -> io::Result<()> {
     assert_eq!((settings(lab)?, fs::read_dir(home)?.count()), (original, 0));
     Ok(())
 }
+
+/// Three pairs whose files arrived. The user deleted one file in each.
+struct Pairs {
+    lab: Lab,
+    home: PathBuf,
+    daemon: Daemon,
+    films: u64,
+    shows: u64,
+}
+
+const HERE: &str = "films   2 of 3 files, 1 deleted here";
+
+impl Pairs {
+    fn new(seed: u64) -> io::Result<Self> {
+        let mut library = Library::new(seed);
+        let [films, music, old, shows] =
+            ["Films", "Music", "Old", "Shows"].map(|name| library.folder(0, name));
+        for folder in [films, music, old, shows] {
+            for name in ["a.mkv", "b.mkv", "c.mkv"] {
+                library.file(folder, name, 1000);
+            }
+        }
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((2, EVERY));
+        let home = lab.local("home")?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        for (name, id) in [("films", films), ("music", music), ("old", old)] {
+            let local = home.join(name);
+            fs::create_dir(&local)?;
+            daemon.pair(name, &local, id)?;
+            wait("the files", || {
+                ["a.mkv", "b.mkv", "c.mkv"]
+                    .iter()
+                    .all(|file| local.join(file).exists())
+            });
+        }
+        let pairs = Self {
+            lab,
+            home,
+            daemon,
+            films,
+            shows,
+        };
+        pairs.settles(3, "up to date")?;
+        for name in ["films", "music", "old"] {
+            fs::remove_file(pairs.home.join(name).join("a.mkv"))?;
+        }
+        pairs.settles(3, "deleted here")?;
+        Ok(pairs)
+    }
+
+    /// Wait until the status has this text so often.
+    fn settles(&self, count: usize, what: &str) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let shown = text(&piped(&self.lab, &self.home, &["status"], "")?.stdout);
+            if shown.matches(what).count() == count {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{what}: {shown}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn save(&self, text: &str) -> io::Result<()> {
+        fs::write(self.lab.profile().join("config.toml"), text)
+    }
+
+    fn ask(&self) -> io::Result<Terminal> {
+        Ok(Terminal::open(&self.lab, &self.home, &["apply"])?.asks("[y/N] "))
+    }
+
+    fn table(&self, name: &str, local: &str, remote: u64) -> String {
+        let local = self.home.join(local);
+        format!(
+            "\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+        )
+    }
+
+    /// The names of the files in a local folder.
+    fn files(&self, local: &str) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.home.join(local))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(".putio") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+}
+
+const REVIEW: &str = "Changed: films
+  The local folder was ~/films.
+  Files that are here already stay, also in the folder from before.
+  Download /Films to ~/drive/films: 3 files, 3 KB.
+  ~/drive/films does not exist yet. Sync creates it.
+  Deleted here before, and downloaded again: 1 file.
+
+New: shows
+  Download /Shows to ~/shows: 3 files, 3 KB.
+  ~/shows does not exist yet. Sync creates it.
+
+Renamed: music is now tunes
+  Nothing downloads again. Files that you deleted here stay deleted.
+
+Removed: old
+  New files no longer arrive in ~/old. Both copies stay, here and on put.io.
+
+Limits or exclude patterns change too.
+Nothing on put.io will change.
+Apply? [y/N] ";
+
+#[test]
+fn apply_shows_every_folder_change_and_does_what_it_says() -> io::Result<()> {
+    let pairs = Pairs::new(61)?;
+    let before = settings(&pairs.lab)?;
+    let (kept, old) = before.split_at(before.find("pairs.old").expect("a pair"));
+    assert!(old.contains("remote"));
+    let kept = kept.trim_end_matches(|c| c != '\n');
+    let edited = kept
+        .replace("pairs.music", "pairs.tunes")
+        .replace("home/films", "home/drive/films")
+        .replace("download_limit_kib = 1048576", "download_limit_kib = 90000");
+    assert_ne!(edited, kept);
+    let edited = edited + &pairs.table("shows", "shows", pairs.shows);
+    pairs.save(&edited)?;
+    // Both answers and Ctrl-C change nothing.
+    for (keys, end) in [("n\n", "\nNothing changed.\n"), ("\u{3}", "")] {
+        let (status, shown) = pairs.ask()?.types(keys)?;
+        assert!(shown.starts_with(REVIEW), "{shown}");
+        assert!(!status.success() && shown.ends_with(end), "{shown}");
+        assert_eq!(settings(&pairs.lab)?, edited);
+        assert!(!pairs.home.join("drive").exists() && !pairs.home.join("shows").exists());
+    }
+    let output = piped(&pairs.lab, &pairs.home, &["apply"], "y\n")?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("Add --yes to confirm."));
+
+    let (status, shown) = pairs.ask()?.types("y\n")?;
+    assert_eq!(
+        shown,
+        format!("{REVIEW}y\nApplied. You can close this terminal.\n")
+    );
+    assert!(status.success());
+    let all = ["a.mkv", "b.mkv", "c.mkv"];
+    wait("the new folders", || {
+        ["drive/films", "shows"]
+            .iter()
+            .all(|name| pairs.files(name).is_ok_and(|files| files == all))
+    });
+    pairs.settles(2, "up to date")?;
+    thread::sleep(3 * EVERY);
+    for name in ["films", "music", "old"] {
+        assert_eq!(pairs.files(name)?, all[1..], "{name}");
+    }
+    assert_eq!(settings(&pairs.lab)?, edited);
+    let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
+    assert_eq!(text(&output.stdout), "Nothing to apply.\n");
+    assert!(output.status.success());
+    let plan = text(&piped(&pairs.lab, &pairs.home, &["plan", "tunes"], "")?.stdout);
+    assert!(plan.contains("Deleted here, kept on put.io:"), "{plan}");
+    assert_eq!(pairs.lab.cloud.take_unexpected(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn apply_never_does_something_else_than_it_showed() -> io::Result<()> {
+    let pairs = Pairs::new(62)?;
+    let before = settings(&pairs.lab)?;
+    let added = before.clone() + &pairs.table("shows", "shows", pairs.shows);
+    fs::create_dir(pairs.home.join("shows"))?;
+    pairs.save(&added)?;
+    let mut open = pairs.ask()?;
+    let changed = "y\nSomething changed after this preview, so nothing was applied.\n\n";
+    let other = added.replace("/shows\"", "/series\"");
+    let steps: [(&str, &dyn Fn() -> io::Result<()>); 3] = [
+        ("Download /Shows to ~/shows: 4 files, 3 KB.", &|| {
+            let file = |library: &mut Library| library.file(pairs.shows, "d.mkv", 10);
+            pairs.lab.cloud.library(file);
+            Ok(())
+        }),
+        ("Here already: 1 file, 5 bytes.", &|| {
+            fs::write(pairs.home.join("shows/d.mkv"), "mine!")
+        }),
+        ("Download /Shows to ~/series: 4 files, 3 KB.", &|| {
+            pairs.save(&other)
+        }),
+    ];
+    for (line, step) in steps {
+        step()?;
+        open.press(b"y\n")?;
+        let start = open.shown.lock().unwrap().len();
+        wait(line, || {
+            open.shown.lock().unwrap().len() > start + changed.len() + 60
+        });
+        open = open.asks("[y/N] ");
+        let shown = open.shown.lock().unwrap().clone();
+        let last = shown.rsplit_once(changed).map(|(_, last)| last.to_owned());
+        assert!(last.is_some_and(|last| last.contains(line)), "{shown}");
+        let folders = pairs.daemon.call(sync_client::Command::Snapshot)?.folders;
+        assert_eq!(folders.expect("the folders").pairs.len(), 3);
+    }
+    // The user takes the change back.
+    pairs.save(&before)?;
+    let (status, shown) = open.types("y\n")?;
+    assert!(
+        shown.ends_with(&format!("{changed}Nothing to apply.\n")),
+        "{shown}"
+    );
+    assert!(status.success());
+    assert!(!pairs.home.join("series").exists());
+    assert_eq!(pairs.files("shows")?, ["d.mkv"]);
+    Ok(())
+}
+
+#[test]
+fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result<()> {
+    let pairs = Pairs::new(63)?;
+    let before = settings(&pairs.lab)?;
+    let run = || piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "");
+    let lines = before.lines().count();
+    let inside = pairs.home.join("films");
+    for (edit, error) in [
+        (
+            format!("{before}exclude = [\n"),
+            format!(
+                "Sync cannot use config.toml and keeps the old settings. Line {}: this is not valid TOML.\n",
+                lines + 1
+            ),
+        ),
+        (
+            before.clone() + &pairs.table("shows", "films/shows", pairs.shows),
+            "shows: This folder is inside the folder of films, or holds it.\n".into(),
+        ),
+        (
+            before.clone() + &pairs.table("shows", "shows", pairs.films),
+            "shows: This put.io folder is inside the one of films, or holds it.\n".into(),
+        ),
+        (
+            before.clone() + &pairs.table("shows", "shows", 987_654),
+            "shows: put.io has no folder with the ID 987654.\n".into(),
+        ),
+    ] {
+        pairs.save(&edit)?;
+        let output = run()?;
+        assert_eq!(text(&output.stderr), error);
+        assert_eq!(
+            (output.status.code(), text(&output.stdout)),
+            (Some(1), String::new())
+        );
+        assert_eq!(settings(&pairs.lab)?, edit);
+        assert!(inside.join("b.mkv").exists() && !inside.join("shows").exists());
+    }
+
+    let path = pairs.lab.profile().join("config.toml");
+    pairs.save(&before)?;
+    pairs.daemon.call(sync_client::Command::Snapshot)?;
+    fs::remove_file(&path)?;
+    let question = "config.toml is missing. Sync still has its last text, with your comments.\nWrite it back? [y/N] ";
+    let (_, shown) = pairs.ask()?.types("n\n")?;
+    assert_eq!(shown, format!("{question}n\nNothing changed.\n"));
+    assert!(!path.exists());
+    // A file that comes back during the question stays.
+    let open = pairs.ask()?;
+    pairs.save("mine")?;
+    let (status, shown) = open.types("y\n")?;
+    assert_eq!(status.code(), Some(1), "{shown}");
+    assert_eq!(settings(&pairs.lab)?, "mine");
+    fs::remove_file(&path)?;
+    let (status, shown) = pairs.ask()?.types("y\n")?;
+    let written = "Written back. The settings did not change.\n";
+    assert_eq!(shown, format!("{question}y\n{written}"));
+    assert!(status.success());
+    assert_eq!(settings(&pairs.lab)?, before);
+    Ok(())
+}

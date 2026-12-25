@@ -42,9 +42,9 @@ pub enum Forbidden {
     NoPair(String, Vec<String>),
 }
 
-/// Keeps the text and the kind of the error.
+/// Keeps the text and the kind of the error, and the folder pair that it is about.
 #[derive(Debug)]
-struct Reasoned(Forbidden, io::Error);
+struct Reasoned(Forbidden, io::Error, Option<String>);
 
 impl std::fmt::Display for Reasoned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -63,16 +63,28 @@ pub(crate) fn forbid(reason: Forbidden, error: io::Error) -> io::Error {
     if forbidden(&error).is_some() {
         return error;
     }
-    io::Error::new(error.kind(), Reasoned(reason, error))
+    io::Error::new(error.kind(), Reasoned(reason, error, None))
 }
 
 /// Put the name of a folder pair before an error.
-pub(super) fn named(name: &str, error: &io::Error) -> io::Error {
+pub(crate) fn named(name: &str, error: &io::Error) -> io::Error {
     let text = io::Error::new(error.kind(), format!("{name}: {error}"));
     match forbidden(error) {
-        Some(reason) => forbid(reason.clone(), text),
+        Some(reason) => about(name, reason.clone(), text),
         None => text,
     }
+}
+
+/// Give an error its reason and its folder pair.
+pub(crate) fn about(name: &str, reason: Forbidden, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    io::Error::new(kind, Reasoned(reason, error, Some(name.to_owned())))
+}
+
+/// The folder pair that this refusal is about, if it is known.
+pub fn refused_pair(error: &io::Error) -> Option<&str> {
+    let refused = error.get_ref()?.downcast_ref::<Reasoned>()?;
+    refused.2.as_deref()
 }
 
 pub fn forbidden(error: &io::Error) -> Option<&Forbidden> {

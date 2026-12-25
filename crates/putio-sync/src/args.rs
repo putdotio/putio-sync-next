@@ -11,6 +11,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "remove NAME [--yes]",
         "Forget a folder and keep both copies",
     ),
+    ("apply [--yes]", "Use the folder changes in config.toml"),
     ("restore", "Sign in again with the saved sign-in"),
     ("start", "Start Sync, also after \"stop\""),
     ("stop", "End Sync and keep it off until \"start\""),
@@ -57,7 +58,7 @@ pub fn help() -> String {
         text.push_str(&format!("  {usage:<40}{purpose}\n"));
     }
     text.push_str(
-        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  --yes            Confirm \"add\" or \"remove\" without a question\n  --json           One JSON document. Accept new fields and values in it\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run\n            (status and problems)",
+        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  --yes            Confirm \"add\", \"remove\" or \"apply\", no question\n  --json           One JSON document. Accept new fields and values in it\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run\n            (status and problems)",
     );
     text
 }
