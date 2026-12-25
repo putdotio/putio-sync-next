@@ -31,7 +31,6 @@ If Cargo fails before xtask starts, check the linker and repeat locked setup.
 It splits the lab tests from `verify` with `--without-lab` and runs them in parts with `cargo xtask lab test --shard 1/4`.
 A push to `main` builds the Linux job from nothing. Other jobs, and pull requests, start from saved dependency builds.
 The Mac jobs skip draft pull requests. Mark a pull request ready when its Linux jobs pass.
-The [APFS job](.github/workflows/apfs.yml) runs the unit tests of `sync-core` every night and when you start it by hand. Linux runs them on every change.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline
@@ -51,6 +50,9 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
   Every command except `status` and `stop` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
   Its output is in `sync.log` in the profile. `stop` ends the daemon and holds until `start`.
   To watch a daemon in a terminal, run `sync-daemon PROFILE`. It keeps answering while Sync is stopped.
+- The [start at login](crates/putio-sync/src/autostart.rs) registers with launchd or systemd.
+  Its [test](crates/sync-lab/tests/login.rs) registers a service of its own for your user, so it does nothing without `SYNC_LAB_LOGIN`.
+  Run it only in [CI](.github/workflows/login.yml) or on a disposable machine.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
   These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
