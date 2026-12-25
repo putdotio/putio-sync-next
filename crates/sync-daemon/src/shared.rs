@@ -116,6 +116,7 @@ impl Settings {
             warning: None,
             problems: 0,
             folders: None,
+            answer: None,
         })
     }
 }

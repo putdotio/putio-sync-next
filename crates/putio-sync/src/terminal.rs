@@ -569,6 +569,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
             plan: None,
             problems: None,
         }),
+        answer: None,
     };
     let mut shown = snapshot(1, 0);
     let folders = shown.folders.as_mut().expect("folders");
@@ -661,6 +662,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
                 }),
                 problems: None,
             }),
+            answer: None,
         });
         let plan = text.split_once("No files changed.\n").expect("a plan").1;
         plan.lines().map(str::to_owned).collect::<Vec<_>>()
@@ -769,6 +771,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
             }),
             problems: None,
         }),
+        answer: None,
     });
     assert_eq!(text.chars().find(|c| hidden(*c) && *c != '\n'), None);
     let escaped = text.matches(shown).count();
