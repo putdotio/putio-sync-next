@@ -23,7 +23,7 @@ sha2 = "0.10"
 signal-hook-registry = "1"
 sync-client = { path = "../sync-client" }
 sync-daemon = { path = "../sync-daemon" }
-tear-host = { git = "https://github.com/anomalyco/tear", rev = "ab17cee201c8c607b4086440f67ea47860666756" }
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "12c83345fa300d68f1a4670fad0b87b501dbd55c" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
