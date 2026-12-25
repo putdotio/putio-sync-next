@@ -631,6 +631,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: LEAVES,
+        name: "a sign-out outlives its client",
+        file: SERVICE,
+        from: "let _guard = matches!(command, Command::Logout).then(background::end_with_client);",
+        to: "let _guard = false.then(background::end_with_client);",
+        catch: Catch::Test("lifecycle", "a_sign_out_that_the_user_leaves_does_not_hold_the_profile"),
+    },
+    Bug {
+        breaks: LEAVES,
         name: "a sign-out only reads the token",
         file: VAULT,
         from: "match self.0.delete_credential() {",

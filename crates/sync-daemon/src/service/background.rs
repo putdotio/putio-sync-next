@@ -86,6 +86,7 @@ pub(super) fn end_with_client() -> impl Drop {
     std::thread::spawn(move || {
         let input = io::stdin();
         while !seen.load(Ordering::Relaxed) {
+            // macOS reports the hang-up only when IN is asked for.
             let mut fds = [PollFd::new(&input, PollFlags::IN)];
             let none = Timespec::default();
             let polled = poll(&mut fds, Some(&none));
