@@ -33,7 +33,9 @@ impl From<io::Error> for Failure {
                 "Another version of Sync still runs. Run \"putio-sync start\" to replace it.".into()
             }
             io::ErrorKind::TimedOut => "Sync did not answer in time. Try again.".into(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused => {
                 "Sync ended before it answered. Run \"putio-sync status\", then try again.".into()
             }
             _ => reason(&error),
@@ -52,4 +54,12 @@ pub fn reason(error: &io::Error) -> String {
         (_, io::ErrorKind::IsADirectory) => "It is a folder.".into(),
         _ => format!("The system says: {error}."),
     }
+}
+
+#[test]
+fn a_service_that_is_gone_is_no_system_error() {
+    let error = io::Error::from_raw_os_error(if cfg!(target_os = "macos") { 61 } else { 111 });
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    let failure = Failure::from(error);
+    assert!(failure.text().starts_with("Sync ended"), "{failure:?}");
 }

@@ -1,11 +1,13 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Child;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Snapshot, call};
@@ -185,6 +187,50 @@ fn a_failed_test_leaves_no_process() -> io::Result<()> {
     let ended = other.try_wait()?;
     other.kill()?;
     assert!(ended.is_some(), "a process of the lab stays");
+    Ok(())
+}
+
+/// Run the client in a terminal of its own, and collect what the user sees.
+fn in_terminal(sync: &Installed, args: &[&str]) -> io::Result<(Child, File, Arc<Mutex<String>>)> {
+    let (mut main, mut side) = (0, 0);
+    let none = std::ptr::null_mut();
+    // SAFETY: openpty fills the two numbers, and accepts null for the rest.
+    if unsafe { libc::openpty(&mut main, &mut side, none, none.cast(), none.cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openpty gave both descriptors, and nothing else owns them.
+    let (main, side) = unsafe { (File::from_raw_fd(main), File::from_raw_fd(side)) };
+    let mut client = sync.command("putio-sync");
+    let client = client
+        .args(args)
+        .stdin(side.try_clone()?)
+        .stdout(side)
+        .spawn()?;
+    let seen = Arc::new(Mutex::new(String::new()));
+    let (mut reader, screen) = (main.try_clone()?, Arc::clone(&seen));
+    thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(count @ 1..) = reader.read(&mut bytes) {
+            let text = String::from_utf8_lossy(&bytes[..count]);
+            screen.lock().expect("screen").push_str(&text);
+        }
+    });
+    Ok((client, main, seen))
+}
+
+fn shows(screen: &Mutex<String>, text: &str) -> io::Result<()> {
+    wait(text, || Ok(screen.lock().expect("screen").contains(text)))
+}
+
+#[test]
+fn a_login_without_its_service_ends_with_a_plain_text() -> io::Result<()> {
+    let sync = installed(Library::new(19))?;
+    let (client, _terminal, screen) = in_terminal(&sync, &["login"])?;
+    shows(&screen, "app.put.io/link")?;
+    sync.kill()?;
+    let login = answer(client)?;
+    assert_eq!(login.code, Some(1), "{login:?}");
+    assert!(login.err.starts_with("Sync ended"), "{login:?}");
     Ok(())
 }
 
