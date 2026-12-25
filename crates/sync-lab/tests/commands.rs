@@ -95,9 +95,11 @@ impl Terminal {
             .stdin(theirs.try_clone()?)
             .stdout(theirs.try_clone()?)
             .stderr(theirs);
-        // SAFETY: both calls are safe between fork and exec.
+        // SAFETY: these calls are safe between fork and exec.
         unsafe {
             command.pre_exec(|| {
+                // A test run in the background ignores Ctrl-C, and a new process inherits that.
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -149,7 +151,15 @@ impl Terminal {
     }
 
     fn ends(mut self) -> io::Result<(ExitStatus, String)> {
-        let status = self.child.wait()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            let shown = self.shown.lock().unwrap().clone();
+            assert!(Instant::now() < deadline, "the client goes on: {shown}");
+            thread::sleep(Duration::from_millis(10));
+        };
         self.reader.join().expect("the screen");
         let shown = self.shown.lock().unwrap().clone();
         Ok((status, shown))
