@@ -552,6 +552,32 @@ fn a_folder_with_the_name_of_a_deleted_file_says_so() -> io::Result<()> {
     wait(&daemon, "still waits", at(State::UpToDate)).map(drop)
 }
 
+/// A deleted file is no deleted folder, so the new folder with its name arrives.
+#[test]
+fn a_new_folder_with_the_name_of_a_deleted_file_arrives() -> io::Result<()> {
+    for seen in [false, true] {
+        let case = Case::new(|library, remote| {
+            library.file(remote, "Show", 1_000);
+        })?;
+        let daemon = case.pair()?;
+        wait(&daemon, "not up to date", at(State::UpToDate))?;
+        fs::remove_file(case.local.join("Show"))?;
+        if seen {
+            look_again(&daemon)?;
+            wait(&daemon, "not deleted", |pair| counts(pair) == [0, 0, 0, 1])?;
+        }
+        let inside = case.put(|library| {
+            let folder = library.folder(case.remote, "Show");
+            library.file(folder, "in.mkv", 500)
+        });
+        look_again(&daemon)?;
+        arrives(&case, &daemon, "Show/in.mkv", inside)?;
+        let pair = wait(&daemon, "not settled", at(State::UpToDate))?;
+        assert_eq!(counts(&pair), [1, 1, 0, 1]);
+    }
+    Ok(())
+}
+
 #[test]
 fn the_advice_for_two_folders_with_one_name_works() -> io::Result<()> {
     for renamed in [0, 1] {

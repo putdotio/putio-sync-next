@@ -770,6 +770,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("status", "an_item_that_is_not_the_cause_is_not_named"),
     },
     Bug {
+        breaks: DONE,
+        name: "a deleted file counts as a deleted folder",
+        file: JOURNAL,
+        from: "path.parent().is_some_and(|path| path.starts_with(folder))",
+        to: "path.starts_with(folder)",
+        catch: Catch::Test("status", "a_new_folder_with_the_name_of_a_deleted_file_arrives"),
+    },
+    Bug {
         breaks: REVIEW,
         name: "Enter alone starts a download",
         file: FOLDER,
