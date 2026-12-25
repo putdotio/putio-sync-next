@@ -12,8 +12,13 @@ use sync_core::profile::Profile;
 
 pub(in crate::service) struct Owner {
     pub(super) auth: Option<Auth>,
-    listing: Listing,
+    pub(super) listing: Listing,
+    /// The folders that the listing has in full, for the first download check after a change.
+    pub(super) fresh: Option<(Vec<FileId>, Instant)>,
 }
+
+/// A download check does not list a folder again that was listed this shortly before.
+pub(super) const FRESH: Duration = Duration::from_secs(10);
 
 fn warn(snapshot: &mut Snapshot, message: String) {
     let warning = snapshot.warning.get_or_insert_with(|| message.clone());
@@ -29,14 +34,14 @@ pub(super) fn warn_if_limited(snapshot: &mut Snapshot, ready: io::Result<()>) {
     }
 }
 
-enum Listing {
+pub(super) enum Listing {
     Unverified,
     Verified(Catalog),
     Paused(String),
 }
 
 impl Listing {
-    fn catalog(&self) -> Option<&Catalog> {
+    pub(super) fn catalog(&self) -> Option<&Catalog> {
         match self {
             Self::Verified(catalog) => Some(catalog),
             Self::Unverified | Self::Paused(_) => None,
@@ -198,6 +203,7 @@ impl Owner {
         Self {
             auth: Some(auth),
             listing: Listing::Unverified,
+            fresh: None,
         }
     }
 
@@ -215,6 +221,7 @@ impl Owner {
             return Ok(Self {
                 auth: None,
                 listing: Listing::Verified(catalog),
+                fresh: None,
             });
         }
         if headless {
@@ -325,6 +332,7 @@ impl Owner {
         profile: &mut Profile,
         result: io::Result<Catalog>,
     ) -> io::Result<()> {
+        self.fresh = None;
         match result {
             Ok(catalog) => {
                 self.listing = Listing::Verified(catalog);
@@ -351,7 +359,18 @@ impl Owner {
         let scope = Scope::Review {
             existing: Vec::new(),
         };
-        let catalog = self.scan(account, &[FileId::new(remote)], scope).await?;
+        let roots = [FileId::new(remote)];
+        let fresh =
+            |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
+        let fresh = self.fresh.take_if(|found| fresh(found)).is_some();
+        let known = self
+            .listing
+            .catalog()
+            .filter(|catalog| fresh && catalog.account() == account);
+        let catalog = match known {
+            Some(catalog) => catalog.clone(),
+            None => self.scan(account, &roots, scope).await?,
+        };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let route = match auth.client.account().await {
             Ok(account) => {
@@ -373,7 +392,12 @@ impl Owner {
         }
     }
 
-    async fn scan(&mut self, account: u64, roots: &[FileId], scope: Scope) -> io::Result<Catalog> {
+    pub(super) async fn scan(
+        &mut self,
+        account: u64,
+        roots: &[FileId],
+        scope: Scope,
+    ) -> io::Result<Catalog> {
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let complete = matches!(scope, Scope::Review { .. });
         let files = auth.catalog(account, roots, scope).await?;
@@ -438,11 +462,25 @@ impl Owner {
                 | Command::Pause { .. }
                 | Command::Retry { .. }
                 | Command::Find { .. }
-        ) {
+                | Command::Add { .. }
+        ) && !matches!(&command, Command::Apply { token } if profile.removes(token))
+        {
             self.sign_in().await?;
         }
         let (command, answer) = match command {
             Command::Find { path } => (Command::Snapshot, Some(self.find(&path).await?)),
+            Command::Add {
+                account,
+                remote,
+                local,
+            } => {
+                let answer = self.add(profile, account, remote, &local).await?;
+                (Command::Snapshot, Some(answer))
+            }
+            Command::Remove { account, name } => {
+                let answer = self.remove(profile, account, name)?;
+                (Command::Snapshot, Some(answer))
+            }
             command => (command, None),
         };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
@@ -490,7 +528,9 @@ impl Owner {
             Command::PrepareLocal { .. }
             | Command::Operation { .. }
             | Command::RescanLocal { .. }
-            | Command::Find { .. } => {
+            | Command::Find { .. }
+            | Command::Add { .. }
+            | Command::Remove { .. } => {
                 return Err(io::Error::other(
                     "Local recovery requires a verified replica.",
                 ));
@@ -534,6 +574,7 @@ impl Owner {
                 ));
                 command
             }
+            Command::Apply { token } if profile.removes(token) => command,
             Command::Apply { token } => {
                 let account = active()?;
                 refresh = Some((
@@ -559,6 +600,8 @@ impl Owner {
         if let Some((account, roots, scope)) = refresh {
             let result = self.scan(account, &roots, scope).await;
             self.install(profile, result)?;
+            let applies = matches!(command, Command::Apply { .. });
+            self.fresh = applies.then(|| (roots, Instant::now()));
         }
         let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);
         let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;

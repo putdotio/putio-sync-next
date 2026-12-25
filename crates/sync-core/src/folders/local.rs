@@ -139,13 +139,27 @@ impl Staging {
         Self::allocate(root, owner, seed, Mode::RWXU)
     }
 
-    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
+    fn nonce(seed: &str) -> [u8; 16] {
         let mut nonce = [0; 16];
         let digest = Sha256::new()
             .chain_update(STAGING)
             .chain_update(seed)
             .finalize();
         nonce.copy_from_slice(&digest[..16]);
+        nonce
+    }
+
+    /// The private folder that already has the name that a new pair of this folder needs.
+    pub(crate) fn in_the_way(root: &File, marker: &str) -> io::Result<Option<String>> {
+        let name = Self::leaf(Self::nonce(marker));
+        match statat(root, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            found => Ok(found.map(|_| Some(name))?),
+        }
+    }
+
+    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
+        let nonce = Self::nonce(seed);
         let name = Self::leaf(nonce);
         match rustix::fs::mkdirat(root, &name, mode) {
             Err(rustix::io::Errno::EXIST) => {
@@ -188,6 +202,33 @@ impl Staging {
             return Err(io::Error::other("Restore the original staging directory."));
         }
         Ok(dir)
+    }
+
+    /// Delete this folder if only its marker is in it. Return whether it is gone.
+    pub(super) fn discard(&self, root: &File, owner: &File) -> io::Result<bool> {
+        let dir = match Self::private(root, owner, &self.name()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            result => result?,
+        };
+        // A crash can end an earlier call after it deleted the marker.
+        let marker = marker(&dir)?;
+        let other = marker.as_ref().is_some_and(|marker| *marker != self.marker);
+        if identity(&dir)? != self.id || other {
+            return Err(io::Error::other("Restore the original staging directory."));
+        }
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            if ![&b"."[..], b"..", MARKER.as_bytes()].contains(&entry.file_name().to_bytes()) {
+                return Ok(false);
+            }
+        }
+        if marker.is_some() {
+            rustix::fs::unlinkat(&dir, MARKER, AtFlags::empty())?;
+            dir.sync_all()?;
+        }
+        rustix::fs::unlinkat(root, self.name(), AtFlags::REMOVEDIR)?;
+        root.sync_all()?;
+        Ok(true)
     }
 
     pub(super) fn next(&self, root: &File, owner: &File) -> io::Result<Self> {
@@ -697,6 +738,33 @@ fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     Ok((dir, parents))
 }
 
+/// The nearest folder above a missing one.
+fn above(path: &Path) -> io::Result<Option<(&Path, File, Vec<Identity>)>> {
+    for folder in path.ancestors().skip(1) {
+        match open(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            result => return result.map(|(dir, parents)| Some((folder, dir, parents))),
+        }
+    }
+    Ok(None)
+}
+
+fn in_profile() -> io::Error {
+    super::forbid(
+        super::Forbidden::Profile,
+        io::Error::other("Choose a folder separate from the Sync profile."),
+    )
+}
+
+fn writable(dir: &File) -> io::Result<()> {
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    accessat(dir, ".", access, AtFlags::empty()).map_err(super::write_error)?;
+    if dir.metadata()?.permissions().readonly() {
+        return Err(super::write_error(rustix::io::Errno::ACCESS));
+    }
+    Ok(())
+}
+
 fn marker(dir: &File) -> io::Result<Option<String>> {
     let fd = match openat(dir, MARKER, SAFE | OFlags::RDONLY, Mode::empty()) {
         Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -750,20 +818,9 @@ impl Root {
         let (owner, ancestors) = open(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
         if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
-            return Err(io::Error::other(
-                "Choose a folder separate from the Sync profile.",
-            ));
+            return Err(in_profile());
         }
-        accessat(
-            &dir,
-            ".",
-            Access::WRITE_OK | Access::EXEC_OK,
-            AtFlags::empty(),
-        )
-        .map_err(super::write_error)?;
-        if dir.metadata()?.permissions().readonly() {
-            return Err(super::write_error(rustix::io::Errno::ACCESS));
-        }
+        writable(&dir)?;
         let root = Self {
             id,
             parents,
@@ -778,6 +835,53 @@ impl Root {
             original.check(&root)?;
         }
         Ok((root, dir))
+    }
+
+    /// Like [`Self::inspect`] for a new pair. A missing folder gives the identity of a folder that
+    /// is still to be created, and no handle.
+    pub(super) fn expect(path: &Path, profile: &Path) -> io::Result<(Self, Option<File>)> {
+        let missing = match Self::inspect(path, profile, None) {
+            Err(error) if root_was_missing(&error) => error,
+            result => return result.map(|(root, dir)| (root, Some(dir))),
+        };
+        let (_, dir, mut parents) = above(path)?.ok_or(missing)?;
+        parents.push(identity(&dir)?);
+        if parents.contains(&identity(&open(&profile.canonicalize()?)?.0)?) {
+            return Err(in_profile());
+        }
+        writable(&dir)?;
+        let id = Identity {
+            inode: 0,
+            ..identity(&dir)?
+        };
+        let root = Self {
+            id,
+            parents,
+            marker: None,
+        };
+        Ok((root, None))
+    }
+
+    /// Whether this is a folder that is still to be created.
+    pub(super) fn is_new(&self) -> bool {
+        self.id.inode == 0
+    }
+
+    /// Create the folder that [`Self::expect`] did not find.
+    pub(super) fn create(&self, path: &Path, profile: &Path) -> io::Result<Self> {
+        let changed = || io::Error::other("Folder changed. Preview again.");
+        let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
+        parents.push(identity(&dir)?);
+        if !parents.starts_with(&self.parents) {
+            return Err(changed());
+        }
+        let missing = path.strip_prefix(found).map_err(io::Error::other)?;
+        create_folders(&dir, missing, |_, _| Ok(false))?;
+        let (root, _) = Self::inspect(path, profile, None)?;
+        if root.marker.is_some() {
+            return Err(changed());
+        }
+        Ok(root)
     }
 
     pub fn overlaps_location(&self, path: &Path) -> bool {
@@ -886,13 +990,36 @@ pub(super) fn walk(
                     return Err(io::Error::other("Folder changed. Preview again."));
                 }
                 if marker(&sub)?.is_some() {
-                    return Err(nested_marker());
+                    let nested = super::Forbidden::Nested(path.clone());
+                    return Err(super::forbid(nested, nested_marker()));
                 }
                 walk(&sub, &path, filters, staging, deep, visit)
             };
             enter().map_err(|error| closed(&path, error))?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_is_never_created_below_a_replaced_parent() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let (profile, media) = (base.join("profile"), base.join("Media"));
+    fs::create_dir(&profile)?;
+    fs::create_dir(&media)?;
+    let local = media.join("New/Films");
+    let (planned, dir) = Root::expect(&local, &profile)?;
+    assert!(planned.is_new() && dir.is_none());
+    fs::rename(&media, base.join("away"))?;
+    fs::create_dir(&media)?;
+    let error = planned.create(&local, &profile).unwrap_err();
+    assert_eq!(error.to_string(), "Folder changed. Preview again.");
+    assert_eq!(fs::read_dir(&media)?.count(), 0);
+    fs::remove_dir(&media)?;
+    fs::rename(base.join("away"), &media)?;
+    assert!(!planned.create(&local, &profile)?.is_new());
     Ok(())
 }
 

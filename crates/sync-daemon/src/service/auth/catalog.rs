@@ -29,8 +29,25 @@ fn limited(error: &putio_sdk::Error) -> bool {
         || matches!(&error.cause, Some(Cause::Transport(cause)) if cause.kind() == io::ErrorKind::WouldBlock)
 }
 
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Folder scan exceeded its limit. Select a smaller folder.")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 fn too_large() -> io::Error {
-    io::Error::other("Folder scan exceeded its limit. Select a smaller folder.")
+    io::Error::other(TooLarge)
+}
+
+pub(super) fn is_too_large(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<TooLarge>())
 }
 
 #[derive(Default)]
@@ -236,6 +253,7 @@ impl Auth {
                         refused = None;
                         (parent, files)
                     }
+                    Err(error) if error.kind == ErrorKind::PageLimit => return Err(too_large()),
                     Err(error) => {
                         if limited(&error) {
                             if began >= resumed {

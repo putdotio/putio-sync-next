@@ -334,7 +334,7 @@ pub struct Operation {
     /// with that name replaces the other one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) overtaken: bool,
-    revision: u64,
+    pub(super) revision: u64,
     pub(super) baseline: u64,
     local: [u8; 32],
     remote: [u8; 32],
