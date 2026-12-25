@@ -304,6 +304,18 @@ fn a_profile_that_cannot_open_ends_the_service_with_a_reason() -> io::Result<()>
     Ok(())
 }
 
+#[test]
+fn status_names_a_missing_part() -> io::Result<()> {
+    let sync = installed(Library::new(18))?;
+    sync.start()?;
+    sync.kill()?;
+    fs::remove_file(sync.root.join("sync-daemon"))?;
+    let status = sync.cli(&["status"])?;
+    assert_eq!(status.code, Some(3), "{status:?}");
+    assert!(status.out.contains("Install Sync again."), "{status:?}");
+    Ok(())
+}
+
 /// Run the client in a terminal of its own, and collect what the user sees.
 fn in_terminal(sync: &Installed, args: &[&str]) -> io::Result<(Child, File, Arc<Mutex<String>>)> {
     let (mut main, mut side) = (0, 0);

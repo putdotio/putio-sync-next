@@ -348,11 +348,12 @@ impl Service {
                     continue;
                 }
                 Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.".into(),
-                _ => idle(
+                Ok(_) => idle(
                     self.refused((0, 0))
                         .as_deref()
                         .unwrap_or("Run \"putio-sync start\"."),
                 ),
+                Err(failure) => idle(failure.text()),
             };
             return Err(Failure::NotRunning(text));
         }
