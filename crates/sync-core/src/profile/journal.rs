@@ -20,7 +20,8 @@ pub(super) mod tests;
 
 const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
 const DURABLE: &str = "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;";
-const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
+pub(super) const NEWER: &str =
+    "A newer version of Sync saved this profile. Nothing was changed. Update Sync.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Boundary {
@@ -242,7 +243,69 @@ impl Database {
 }
 
 fn invalid() -> io::Error {
-    io::Error::other("Check the profile journal and owner identity before restarting.")
+    super::damaged("Check the profile journal and owner identity before restarting.")
+}
+
+/// What a failure of the database means. See [`super::refusal`].
+pub(super) fn kind(error: &rusqlite::Error) -> io::ErrorKind {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::CannotOpen | ErrorCode::PermissionDenied | ErrorCode::ReadOnly) => {
+            io::ErrorKind::PermissionDenied
+        }
+        // A missing table or a wrong value.
+        None | Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt | ErrorCode::Unknown) => {
+            io::ErrorKind::InvalidData
+        }
+        Some(_) => io::ErrorKind::Other,
+    }
+}
+
+/// Whether a later version saved this profile. Its other files can look damaged to this one.
+pub(super) fn is_newer(root: &Path) -> bool {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let path = root.canonicalize().map(|root| root.join("runtime.sqlite"));
+    let db = path.map(|path| Connection::open_with_flags(path, flags));
+    let version = db.map(|db| db?.query_row("PRAGMA user_version", [], |row| row.get(0)));
+    matches!(version, Ok(Ok(9_i64..)))
+}
+
+/// Contents that this version cannot read. The database and the system keep their own errors.
+fn unreadable(error: io::Error) -> io::Error {
+    let sqlite = error
+        .get_ref()
+        .is_some_and(|source| source.is::<rusqlite::Error>());
+    if sqlite || super::is_lasting(&error) || error.raw_os_error().is_some() {
+        error
+    } else {
+        invalid()
+    }
+}
+
+/// A copy, or a disk that is connected in another way. The second one can pass.
+fn moved(root: &Path) -> io::Error {
+    let path = root.display();
+    io::Error::other(format!(
+        "Sync does not recognize the folder \"{path}\", so it changed nothing. If only its disk is connected in another way, connect it as before. If the folder is a copy or comes from a backup, rename it, and add your folders again after the start. Your files stay, but files that you deleted on this computer can download again. Sync tells you if you must sign in again."
+    ))
+}
+
+fn check_file(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(super::occupied(path));
+    }
+    let path = path.display();
+    if meta.nlink() != 1 {
+        return Err(super::lasting(format!(
+            "\"{path}\" has a second name (hard link). Put a plain copy of the file there."
+        )));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(super::lasting(format!(
+            "Other users can open \"{path}\". Run: chmod 600 \"{path}\""
+        )));
+    }
+    Ok(())
 }
 
 fn sql(error: rusqlite::Error) -> io::Error {
@@ -335,7 +398,7 @@ fn verify_checkpoints(db: &Connection) -> io::Result<BTreeMap<Vec<u8>, Downloads
         );
         let op = match op {
             Ok(op) => op,
-            Err(_) if Earlier::wrote_all(db)? => return Err(io::Error::other(EARLIER)),
+            Err(_) if Earlier::wrote_all(db)? => return Err(super::lasting(EARLIER)),
             Err(error) => return Err(error),
         };
         if op.claimed()
@@ -425,6 +488,7 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
 /// Read the saved stop, after `change`. The caller owns the profile.
 pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
     let path = root.canonicalize()?.join("runtime.sqlite");
+    super::check_place(&path)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -460,14 +524,16 @@ impl Journal {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut expected = String::new();
-        if owner.metadata()?.nlink() != 1 || owner.metadata()?.len() > 32 {
+        check_file(&root.join("owner.lock"), &owner.metadata()?)?;
+        if owner.metadata()?.len() > 32 {
             return Err(invalid());
         }
-        owner.read_to_string(&mut expected)?;
+        owner.read_to_string(&mut expected).map_err(unreadable)?;
         let directory = File::open(root)?;
         super::lock(&directory)?;
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
+        super::check_place(&path)?;
         let meta = OpenOptions::new()
             .read(true)
             .write(true)
@@ -479,11 +545,13 @@ impl Journal {
                     .bits()
                     .cast_signed(),
             )
-            .open(&path)?
+            .open(&path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => invalid(),
+                _ => super::name_closed(&path, error),
+            })?
             .metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-            return Err(invalid());
-        }
+        check_file(&path, &meta)?;
         let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -518,22 +586,28 @@ impl Journal {
                 .map_err(sql)?;
             }
             1..=8 => (),
-            9.. => return Err(io::Error::other(NEWER)),
+            9.. => return Err(super::lasting(NEWER)),
             _ => return Err(invalid()),
         }
-        let id: String = tx
+        let id: Option<String> = tx
             .query_row(
                 "SELECT id FROM runtime WHERE location=?1",
                 [location],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql)?
-            .ok_or_else(invalid)?;
+            .map_err(sql)?;
+        let Some(id) = id else {
+            let rows = tx.query_row("SELECT count(*) FROM runtime", [], |row| row.get(0));
+            return Err(match rows.map_err(sql)? {
+                0_i64 => invalid(),
+                _ => moved(root),
+            });
+        };
         if id.len() != 32 || (!expected.is_empty() && expected != id) {
             return Err(invalid());
         }
-        let mut downloads = verify_checkpoints(&tx)?;
+        let mut downloads = verify_checkpoints(&tx).map_err(unreadable)?;
         if version == 1 {
             tx.execute_batch(
                 "DROP INDEX committing;
@@ -560,9 +634,9 @@ impl Journal {
             tx.execute_batch("PRAGMA user_version=8;").map_err(sql)?;
             observe(Boundary::Migrating)?;
         }
-        load_restores(&tx, &mut downloads)?;
+        load_restores(&tx, &mut downloads).map_err(unreadable)?;
         for scope in ["api", "media"] {
-            Deadlines::read(&tx, scope, SystemTime::now())?;
+            Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;
         }
         tx.commit().map_err(sql)?;
         if expected.is_empty() {

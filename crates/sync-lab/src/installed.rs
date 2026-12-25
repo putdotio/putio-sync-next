@@ -79,13 +79,7 @@ impl Installed {
 
     /// Every service process of this installation.
     pub fn services(&self) -> io::Result<Vec<i32>> {
-        let program = self.root.join("sync-daemon");
-        let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
-        assert!(list.status.success());
-        let list = String::from_utf8_lossy(&list.stdout).into_owned();
-        let ours = |line: &&str| line.contains(&*program.to_string_lossy());
-        let id = |line: &str| line.split_whitespace().next()?.parse().ok();
-        Ok(list.lines().filter(ours).filter_map(id).collect())
+        processes(&self.root.join("sync-daemon"))
     }
 
     pub fn kill(&self) -> io::Result<()> {
@@ -116,8 +110,22 @@ impl Installed {
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        let _ = self.kill();
+        // The folder of this lab is unique, also when a test moved the installation in it.
+        let folder = self.root.parent().unwrap_or(&self.root).join("");
+        if let Ok(left) = processes(&folder) {
+            end(&left);
+        }
     }
+}
+
+/// Every process with this path in its arguments.
+fn processes(path: &std::path::Path) -> io::Result<Vec<i32>> {
+    let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
+    assert!(list.status.success());
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    let ours = |line: &&str| line.contains(&*path.to_string_lossy());
+    let id = |line: &str| line.split_whitespace().next()?.parse().ok();
+    Ok(list.lines().filter(ours).filter_map(id).collect())
 }
 
 pub fn end(services: &[i32]) {

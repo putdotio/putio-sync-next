@@ -18,12 +18,12 @@ pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 pub(crate) use left::Left;
+#[cfg(test)]
+pub(crate) use local::{BORN, READS, REUSED};
 pub(crate) use local::{
     Outcome, Root, Staging, Stamp, Volume, capture, create_folders, descendant, destination_parent,
     directory_key, first_missing, read_existing, receipt, volume,
 };
-#[cfg(test)]
-pub(crate) use local::{READS, REUSED};
 pub use local::{RECONNECT, access, closed_folder, destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason, Taken, Twin};

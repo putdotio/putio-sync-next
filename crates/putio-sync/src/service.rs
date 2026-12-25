@@ -9,10 +9,11 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile,
-    end_other_version, wire,
+    Command, LOG, OWNED, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
+    check_profile, wire,
 };
 
+const THEN: &str = "Then run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -24,20 +25,23 @@ pub struct Service {
 }
 
 /// Why no service answers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum Off {
     Stopped,
     Idle,
+    /// It ended with this reason.
+    Because(String),
     /// A service starts or ends at this moment.
     Changing,
 }
 
 impl Off {
-    pub fn text(self) -> &'static str {
+    pub fn text(&self) -> String {
         match self {
-            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".",
-            Self::Idle => "Sync is not running. Run \"putio-sync start\".",
-            Self::Changing => "Sync starts or ends now. Try again in a moment.",
+            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".".into(),
+            Self::Idle => "Sync is not running. Run \"putio-sync start\".".into(),
+            Self::Because(why) => format!("Sync is not running. {}", then_start(why)),
+            Self::Changing => "Sync starts or ends now. Try again in a moment.".into(),
         }
     }
 }
@@ -132,18 +136,16 @@ impl Service {
         }
     }
 
-    /// Like [`Self::ask`], but a service of another version gets a signal to end.
-    fn tell(&self, command: Command) -> Result<Option<Snapshot>, Failure> {
-        let error = match call(&self.profile, command) {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                end_other_version(&self.profile).err()
-            }
-            Err(error) => Some(error),
-            Ok(snapshot) => return Ok(Some(snapshot)),
-        };
-        match error.filter(|error| !self.absent(error)) {
-            Some(error) => Err(self.explain(error)),
-            None => Ok(None),
+    /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
+    fn tell(
+        &self,
+        command: Command,
+        ends: fn(&io::Error) -> bool,
+    ) -> Result<Option<Snapshot>, Failure> {
+        match call_or_end(&self.profile, command, ends) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error) if ends(&error) || self.absent(&error) => Ok(None),
+            Err(error) => Err(self.explain(error)),
         }
     }
 
@@ -201,6 +203,17 @@ impl Service {
         Ok(command)
     }
 
+    /// The reason of a daemon that ended. Some name the folder already.
+    fn told(&self, output: &[u8]) -> Failure {
+        let line = last_line(output);
+        let real = fs::canonicalize(&self.profile).unwrap_or_default();
+        if line.contains(&*real.to_string_lossy()) {
+            Failure::Failed(line)
+        } else {
+            self.unusable(&line)
+        }
+    }
+
     /// Read or change the saved stop without a service.
     fn saved(&self, flag: &str) -> Result<Saved, Failure> {
         if !self.profile.is_dir() {
@@ -213,7 +226,7 @@ impl Service {
             Some(STOPPED) => Ok(Saved::Stopped),
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
-            _ => Err(self.unusable(&last_line(&output.stderr))),
+            _ => Err(self.told(&output.stderr)),
         }
     }
 
@@ -229,28 +242,75 @@ impl Service {
         meta.map_or((0, 0), |meta| (meta.ino(), meta.len()))
     }
 
+    /// `Ok` when another try can help.
     fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
-        match status.code() {
-            Some(OWNED) => Ok(()),
-            Some(0) => Err(Failure::Failed(Off::Stopped.text().into())),
-            _ => Err(self.log_says(log)),
+        if status.code() == Some(OWNED) {
+            return Ok(());
+        }
+        if let Some(why) = self.refused(log) {
+            return Err(Failure::Failed(format!("{REFUSED}{why}")));
+        }
+        if status.code() != Some(0) {
+            return Err(self.log_says(log));
+        }
+        match self.saved("--is-stopped")? {
+            Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
+            _ => Ok(()),
         }
     }
 
-    /// Why the service that started after `log` ended.
-    fn log_says(&self, (file, end): (u64, u64)) -> Failure {
+    /// The last line of the log after this end.
+    fn log_line(&self, (file, end): (u64, u64)) -> Result<String, Failure> {
         let path = self.profile.join(LOG);
         let meta = fs::symlink_metadata(&path);
         if meta.as_ref().is_ok_and(|meta| !meta.is_file()) {
-            return self.taken(LOG);
+            return Err(self.taken(LOG));
+        }
+        let path = path.display();
+        let user = fs::metadata(&self.profile).map(|meta| meta.uid());
+        let own = match (&meta, user) {
+            (Ok(meta), Ok(user)) => meta.uid() == user,
+            _ => true,
+        };
+        let closed = || {
+            let text = if own {
+                format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"")
+            } else {
+                format!(
+                    "Sync has no access to \"{path}\", because it belongs to another user. Run: sudo chown \"$(id -un)\" \"{path}\""
+                )
+            };
+            Failure::Failed(format!("{text}. {THEN}"))
+        };
+        if meta.as_ref().is_ok_and(|meta| meta.mode() & 0o600 != 0o600) {
+            return Err(closed());
         }
         let start = if meta.is_ok_and(|meta| meta.ino() == file) {
             end
         } else {
             0
         };
-        let line = last_line(&tail(&path, start).unwrap_or_default());
-        failed(&format!("{line}\nMore: \"{}\"", path.display()))
+        match tail(&self.profile.join(LOG), start) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(closed()),
+            text => Ok(last_line(&text.unwrap_or_default())),
+        }
+    }
+
+    /// Why the service that started after `log` ended.
+    fn log_says(&self, log: (u64, u64)) -> Failure {
+        let path = self.profile.join(LOG);
+        self.log_line(log).map_or_else(
+            |failure| failure,
+            |line| failed(&format!("{line}\nMore: \"{}\"", path.display())),
+        )
+    }
+
+    /// Why the last service could not use its profile.
+    fn refused(&self, log: (u64, u64)) -> Option<String> {
+        match self.log_line(log) {
+            Ok(line) => line.strip_prefix(REFUSED).map(str::to_owned),
+            Err(failure) => Some(failure.text().into()),
+        }
     }
 
     /// Join the service, or start it. Of several that start together, one stays.
@@ -331,10 +391,16 @@ impl Service {
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if self.tell(Command::Start)?.is_some() {
+            let older = |error: &io::Error| {
+                error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
+            };
+            if self.tell(Command::Start, older)?.is_some() {
                 return Ok(());
             }
-            match self.saved("--clear-stopped")? {
+            let saved = self
+                .saved("--clear-stopped")
+                .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
+            match saved {
                 Saved::Busy => thread::sleep(POLL),
                 _ => return self.join().map(drop),
             }
@@ -344,18 +410,31 @@ impl Service {
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
     pub fn stop(&self) -> Result<bool, Failure> {
-        let deadline = Instant::now() + DEADLINE;
-        while Instant::now() < deadline {
-            if self.tell(Command::End)?.is_some() {
+        let useless = |error: &io::Error| {
+            [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
+        };
+        let mut deadline = None;
+        loop {
+            if self.tell(Command::End, useless)?.is_some() {
                 return Ok(true);
             }
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);
             match self.saved("--set-stopped")? {
-                Saved::Busy => thread::sleep(POLL),
+                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
+                Saved::Busy => return Err(slow()),
                 Saved::Unused => return Ok(false),
                 _ => return Ok(true),
             }
         }
-        Err(slow())
+    }
+
+    pub fn off(&self) -> Off {
+        match self.saved("--is-stopped") {
+            Ok(Saved::Stopped) => Off::Stopped,
+            Ok(Saved::Busy) => Off::Changing,
+            Ok(_) => self.refused((0, 0)).map_or(Off::Idle, Off::Because),
+            Err(failure) => Off::Because(failure.text().into()),
+        }
     }
 
     pub fn status(&self) -> Result<Result<Snapshot, Off>, Failure> {
@@ -364,15 +443,10 @@ impl Service {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
                 return Ok(Ok(snapshot));
             }
-            return Ok(Err(match self.saved("--is-stopped") {
-                Ok(Saved::Stopped) => Off::Stopped,
-                Ok(Saved::Busy) if Instant::now() < deadline => {
-                    thread::sleep(POLL);
-                    continue;
-                }
-                Ok(Saved::Busy) => Off::Changing,
-                _ => Off::Idle,
-            }));
+            match self.off() {
+                Off::Changing if Instant::now() < deadline => thread::sleep(POLL),
+                off => return Ok(Err(off)),
+            }
         }
     }
 }
@@ -417,7 +491,7 @@ impl Link<'_> {
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
             Some(OWNED) => Ok(None),
-            _ => Err(self.service.unusable(&last_line(&output.stderr))),
+            _ => Err(self.service.told(&output.stderr)),
         }
     }
 }
@@ -428,6 +502,15 @@ impl Drop for Link<'_> {
             drop(child.stdin.take());
             let _ = child.wait();
         }
+    }
+}
+
+/// End a reason with the command that the user needs after the repair.
+fn then_start(why: &str) -> String {
+    if why.contains("\"putio-sync start\"") {
+        why.to_owned()
+    } else {
+        format!("{why} {THEN}")
     }
 }
 
