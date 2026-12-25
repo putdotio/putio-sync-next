@@ -101,9 +101,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: ${{ steps.cargo.outputs.cache-primary-key }}
+      - name: Put temporary files on an APFS RAM disk
+        run: |
+          disk="$(hdiutil attach -nomount ram://8388608 | awk '{print $1}')"
+          diskutil apfs create "$disk" sync-tests
+          sudo diskutil enableOwnership /Volumes/sync-tests
+          sudo chown "$(id -u):$(id -g)" /Volumes/sync-tests
+          mkdir -m 700 /Volumes/sync-tests/tmp
+          mount | grep -F ' on /Volumes/sync-tests (apfs'
       - name: Check folder policy and planning offline
         env:
           CARGO_NET_OFFLINE: 'true'
+          TMPDIR: /Volumes/sync-tests/tmp
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal
@@ -113,6 +122,7 @@ jobs:
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           CARGO_NET_OFFLINE: 'true'
+          TMPDIR: /Volumes/sync-tests/tmp
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-core --lib
