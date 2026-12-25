@@ -142,7 +142,7 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Add part of a name to try one bug. Use `--shard 1/5` to run one of five parts, as CI does.
+Add part of a name to try one bug. Use `--shard 1/8` to run one of eight parts, as CI does.
 Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 
