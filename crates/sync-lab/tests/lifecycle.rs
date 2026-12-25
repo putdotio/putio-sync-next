@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, REFUSED, Snapshot, State, call};
+use sync_lab::host::Store;
 use sync_lab::installed::{Answer, IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
 use sync_lab::{ACCOUNT, Library};
 
@@ -960,6 +961,80 @@ fn stop_ends_a_download_and_start_resumes_it() -> io::Result<()> {
         "{ranges:?}"
     );
     assert_eq!(cli("stop")?, done(STOPPED));
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_without_a_service_sends_nothing_and_resumes_nothing() -> io::Result<()> {
+    let mut library = Library::new(10);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 1_600_000);
+    let sync = installed(library)?;
+    let films = sync.lab.local("films")?;
+    let path = sync.lab.profile().to_string_lossy().into_owned();
+    let cli = |command: &str| sync.cli(&["--profile", &path, command]);
+    let daemon = sync.lab.daemon()?;
+    daemon.sign_in(&sync.lab.cloud)?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 16 })?;
+    daemon.pair("films", &films, remote)?;
+    drop(daemon);
+    for stopped in [true, false] {
+        assert_eq!(cli("start")?.code, Some(0));
+        wait("not signed in", || {
+            Ok(cli("status")?.out.contains("Signed in"))
+        })?;
+        if stopped {
+            assert_eq!(cli("stop")?, done(STOPPED));
+        } else {
+            sync.kill()?;
+        }
+        let before = cli("status")?;
+        assert_eq!(before, off(if stopped { OFF } else { IDLE }));
+        sync.lab.cloud.take_requests();
+
+        sync.lab.set_store(Store::Locked)?;
+        let kept = cli("logout")?;
+        assert_eq!(kept.code, Some(1), "{kept:?}");
+        assert!(
+            kept.err.contains("Run \"putio-sync logout\" again."),
+            "{kept:?}"
+        );
+        sync.lab.set_store(Store::Open)?;
+        assert_eq!(
+            cli("logout")?,
+            done("Signed out. Folder pairs are paused.\n")
+        );
+        assert_eq!(cli("status")?, before);
+        assert!(sync.services()?.is_empty());
+
+        assert_eq!(cli("start")?.code, Some(0));
+        wait("still signed in", || {
+            Ok(cli("status")?
+                .out
+                .contains("Not signed in. Run \"putio-sync login\"."))
+        })?;
+        assert_eq!(cli("stop")?, done(STOPPED));
+        assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
+        assert!(!films.join("film.mkv").exists());
+
+        let daemon = sync.lab.daemon()?;
+        daemon.call(Command::Start)?;
+        daemon.sign_in(&sync.lab.cloud)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sign_out_before_the_first_start_leaves_no_profile() -> io::Result<()> {
+    let sync = installed(Library::new(11))?;
+    assert_eq!(sync.cli(&["logout"])?.code, Some(0));
+    assert!(!sync.profile().exists());
+    let empty = sync.lab.profile();
+    let path = empty.to_string_lossy();
+    let answer = sync.cli(&["--profile", &path, "logout"])?;
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
     Ok(())
 }
 
