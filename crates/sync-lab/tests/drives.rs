@@ -15,7 +15,7 @@ use tempfile::TempDir;
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const EVERY: Duration = Duration::from_millis(100);
 const REPLACED: &str = "Restore the original drive";
-const MISSING: &str = "Reconnect the original folder";
+const MISSING: &str = "Sync cannot find the folder that it knows";
 /// How often to try for a number that the kernel gives out.
 const TRIES: usize = 32;
 
