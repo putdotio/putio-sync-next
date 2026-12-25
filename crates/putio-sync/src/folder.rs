@@ -303,7 +303,8 @@ pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
     say(&farewell(&removed))?;
     confirm("Remove?", yes)?;
     let mut link = service.link()?;
-    if step {
+    // The preview of a process or service that has ended is gone.
+    if step || link.is_step() {
         let again = removal(&mut link, name)?;
         let shown = |removed: &Removal| (removed.account, removed.local.clone(), removed.remote);
         if shown(&again) != shown(&removed) {

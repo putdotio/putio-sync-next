@@ -114,7 +114,16 @@ fn step(
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             command => command?,
         };
-        let reply = runtime.block_on(owner.dispatch(&mut profile, root, command));
+        let allowed = match &command {
+            Command::Snapshot | Command::Remove { .. } | Command::Logout => true,
+            Command::Apply { token } => profile.removes(token),
+            _ => false,
+        };
+        let reply = if allowed {
+            runtime.block_on(owner.dispatch(&mut profile, root, command))
+        } else {
+            Err(io::Error::other("A stopped Sync cannot do this."))
+        };
         wire::send(io::stdout(), reply.map_err(|error| error.to_string()))?;
     }
 }

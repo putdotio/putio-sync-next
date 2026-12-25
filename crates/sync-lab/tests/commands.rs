@@ -674,3 +674,163 @@ fn remove_works_while_sync_is_stopped_and_starts_nothing() -> io::Result<()> {
     assert_eq!(lab.cloud.take_requests(), [""; 0]);
     Ok(())
 }
+
+/// An installation with these folder pairs, signed in, with Sync stopped.
+fn stopped(seed: u64, names: &[&str]) -> io::Result<Installed> {
+    let mut library = Library::new(seed);
+    let folders: Vec<_> = names.iter().map(|name| library.folder(0, *name)).collect();
+    let sync = Installed::new(CLI, DAEMON, library)?;
+    let daemon = sync.lab.daemon()?;
+    daemon.sign_in(&sync.lab.cloud)?;
+    for (name, remote) in names.iter().zip(folders) {
+        let local = sync.lab.local(name)?;
+        let account = ACCOUNT;
+        let added = daemon.call(sync_client::Command::Add {
+            account,
+            remote,
+            local,
+        })?;
+        let Some(sync_client::Answer::Add(added)) = added.answer else {
+            panic!("{added:?}");
+        };
+        let token = added.token;
+        daemon.call(sync_client::Command::Apply { token })?;
+    }
+    drop(daemon);
+    assert_eq!(
+        run(&sync, &["stop"])?.wait_with_output()?.status.code(),
+        Some(0)
+    );
+    sync.lab.cloud.take_requests();
+    Ok(sync)
+}
+
+fn run(sync: &Installed, args: &[&str]) -> io::Result<Child> {
+    let mut command = sync.command("putio-sync");
+    command
+        .arg("--profile")
+        .arg(sync.lab.profile())
+        .args(args)
+        .spawn()
+}
+
+/// Speaks to `sync-daemon --step` as the client does.
+struct Step(Child);
+
+impl Step {
+    fn open(sync: &Installed) -> io::Result<Self> {
+        let mut command = sync.command("sync-daemon");
+        command.arg(sync.lab.profile()).arg("--step");
+        Ok(Self(command.stdin(Stdio::piped()).spawn()?))
+    }
+
+    fn ask(&mut self, command: sync_client::Command) -> io::Result<sync_client::Reply> {
+        sync_client::wire::send(self.0.stdin.as_mut().expect("a pipe"), command)?;
+        sync_client::wire::receive(self.0.stdout.as_mut().expect("a pipe"))
+    }
+
+    fn end(mut self) -> io::Result<ExitStatus> {
+        drop(self.0.stdin.take());
+        self.0.wait()
+    }
+}
+
+#[test]
+fn a_step_accepts_only_what_a_stopped_sync_may_do() -> io::Result<()> {
+    use sync_client::Command as Ask;
+    let sync = stopped(60, &["films"])?;
+    let before = settings(&sync.lab)?;
+    let mut step = Step::open(&sync)?;
+    let revision = step.ask(Ask::Snapshot)?.expect("a state").revision;
+    for refused in [
+        Ask::Start,
+        Ask::Stop,
+        Ask::Restore,
+        Ask::Login,
+        Ask::Folders,
+        Ask::Find { path: "/".into() },
+        Ask::SetLimit { revision, kib: 5 },
+        Ask::Apply { token: "x".into() },
+    ] {
+        let name = format!("{refused:?}");
+        let reply = step.ask(refused)?;
+        assert_eq!(reply.expect_err(&name), "A stopped Sync cannot do this.");
+    }
+    let state = step.ask(Ask::Snapshot)?.expect("a state");
+    assert_eq!((state.stopped, state.account), (true, None));
+    let account = None;
+    let name = "films".into();
+    let removed = step.ask(Ask::Remove { account, name })?.expect("a preview");
+    let Some(sync_client::Answer::Remove(removed)) = removed.answer else {
+        panic!("{removed:?}");
+    };
+    assert_eq!(settings(&sync.lab)?, before);
+    let token = removed.token;
+    step.ask(Ask::Apply { token })?.expect("the removal");
+    assert!(!settings(&sync.lab)?.contains("films"));
+    step.ask(Ask::Logout)?.expect("the sign-out");
+    assert!(step.end()?.success());
+    assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_step_has_its_own_session_so_that_ctrl_c_cannot_end_it() -> io::Result<()> {
+    let sync = stopped(61, &["films"])?;
+    let mut step = Step::open(&sync)?;
+    step.ask(sync_client::Command::Snapshot)?.expect("a state");
+    let id = step.0.id().cast_signed();
+    // SAFETY: getsid takes no pointers.
+    assert_eq!(unsafe { libc::getsid(id) }, id);
+    assert!(step.end()?.success());
+    Ok(())
+}
+
+#[test]
+fn removals_at_once_wait_for_each_other_while_sync_is_stopped() -> io::Result<()> {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let sync = stopped(62, &names)?;
+    let all: io::Result<Vec<_>> = names
+        .iter()
+        .map(|name| run(&sync, &["remove", name, "--yes"]))
+        .collect();
+    for (child, name) in all?.into_iter().zip(names) {
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{name}: {output:?}");
+    }
+    assert!(!settings(&sync.lab)?.contains("pairs"));
+    assert_eq!(
+        sync.cli(&["--profile", &sync.lab.profile().to_string_lossy(), "status"])?,
+        off(OFF)
+    );
+    assert!(sync.services()?.is_empty());
+    assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_stop_during_the_question_does_not_lose_the_answer() -> io::Result<()> {
+    let sync = stopped(63, &["films"])?;
+    assert_eq!(
+        run(&sync, &["start"])?.wait_with_output()?.status.code(),
+        Some(0)
+    );
+    let mut command = sync.command("putio-sync");
+    command.arg("--profile").arg(sync.lab.profile());
+    command.args(["remove", "films"]);
+    let question = Terminal::run(command)?.asks("[y/N] ");
+    assert_eq!(
+        run(&sync, &["stop"])?.wait_with_output()?.status.code(),
+        Some(0)
+    );
+    sync.lab.cloud.take_requests();
+    let (status, shown) = question.types("y\n")?;
+    assert!(
+        shown.ends_with("y\nRemoved. Both copies stay.\n"),
+        "{shown}"
+    );
+    assert!(status.success() && !settings(&sync.lab)?.contains("films"));
+    assert!(sync.services()?.is_empty());
+    assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
+    Ok(())
+}

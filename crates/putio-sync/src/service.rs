@@ -278,17 +278,35 @@ impl Service {
     /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
     /// saved state and ends with the link.
     pub fn link(&self) -> Result<Link<'_>, Failure> {
-        let mut step = None;
-        if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
-            let mut command = self.command("--step")?;
-            let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
-            let child = command.stderr(Stdio::piped()).spawn();
-            step = Some(child.map_err(|error| failed(&reason(&error)))?);
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            let mut link = Link {
+                service: self,
+                step: None,
+            };
+            if self.ask(Command::Snapshot)?.is_some() {
+                return Ok(link);
+            }
+            match self.saved("--is-stopped")? {
+                Saved::Busy => (),
+                Saved::Stopped => {
+                    link.step = Some(self.step()?);
+                    if link.opens()? {
+                        return Ok(link);
+                    }
+                }
+                Saved::Allowed | Saved::Unused => return Ok(link),
+            }
+            thread::sleep(POLL);
         }
-        Ok(Link {
-            service: self,
-            step,
-        })
+        Err(slow())
+    }
+
+    fn step(&self) -> Result<Child, Failure> {
+        let mut command = self.command("--step")?;
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn();
+        child.map_err(|error| failed(&reason(&error)))
     }
 
     pub fn start(&self) -> Result<(), Failure> {
@@ -353,24 +371,35 @@ impl Link<'_> {
     }
 
     pub fn send(&mut self, command: Command) -> Result<Snapshot, Failure> {
-        let Some(child) = &mut self.step else {
+        if self.step.is_none() {
             return self.service.send(command);
-        };
+        }
+        let reply = self.exchange(command)?;
+        reply.unwrap_or_else(|| Err(slow()))
+    }
+
+    /// Whether the process got the profile. Another one can own it for a moment.
+    fn opens(&mut self) -> Result<bool, Failure> {
+        let reply = self.exchange(Command::Snapshot)?;
+        reply.transpose().map(|reply| reply.is_some())
+    }
+
+    /// `None` when another process owns the profile.
+    fn exchange(&mut self, command: Command) -> Result<Option<Result<Snapshot, Failure>>, Failure> {
+        let mut child = self.step.take().ok_or_else(slow)?;
         let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
             return Err(slow());
         };
         let reply = wire::send(input, command).and_then(|()| wire::receive::<Reply>(output));
-        match reply {
-            Ok(reply) => Ok(reply.map_err(io::Error::other)?),
-            Err(_) => {
-                let child = self.step.take().ok_or_else(slow)?;
-                let output = child.wait_with_output();
-                let output = output.map_err(|error| failed(&reason(&error)))?;
-                Err(match output.status.code() {
-                    Some(OWNED) => slow(),
-                    _ => self.service.unusable(&last_line(&output.stderr)),
-                })
-            }
+        if let Ok(reply) = reply {
+            self.step = Some(child);
+            return Ok(Some(reply.map_err(|text| io::Error::other(text).into())));
+        }
+        let output = child.wait_with_output();
+        let output = output.map_err(|error| failed(&reason(&error)))?;
+        match output.status.code() {
+            Some(OWNED) => Ok(None),
+            _ => Err(self.service.unusable(&last_line(&output.stderr))),
         }
     }
 }

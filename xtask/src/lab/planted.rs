@@ -678,6 +678,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: REVIEW,
+        name: "a step obeys every command",
+        file: "crates/sync-daemon/src/service.rs",
+        from: "let reply = if allowed {",
+        to: "let reply = if allowed || true {",
+        catch: Catch::Test("commands", "a_step_accepts_only_what_a_stopped_sync_may_do"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a stop during the question loses the answer",
+        file: "crates/putio-sync/src/folder.rs",
+        from: "if step || link.is_step()",
+        to: "if step",
+        catch: Catch::Test("commands", "a_stop_during_the_question_does_not_lose_the_answer"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "a removal while stopped takes a folder that the user did not see",
         file: FOLDER,
         from: "if shown(&again) != shown(&removed)",
