@@ -97,8 +97,8 @@ const BUGS: &[Bug] = &[
         breaks: APPLIED,
         name: "a preview hides that deleted files download again",
         file: JOURNAL,
-        from: "Some(Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)) => true,",
-        to: "Some(Outcome::Committed(_) | Outcome::Recovered(_)) => true,",
+        from: "Some(Committed(_) | Recovered(_) | Removed(_))",
+        to: "Some(Committed(_) | Recovered(_))",
         catch: Catch::Core("profile::operation::removals::tests::renamed::a_crash_leaves_the_old_settings_or_the_new_ones"),
     },
     Bug {

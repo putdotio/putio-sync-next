@@ -851,9 +851,10 @@ impl Journal {
         let downloads: BTreeSet<_> = downloads.filter_map(|item| item.remote).collect();
         for (key, pair) in &self.downloads {
             let (directory, _): (Directory, Vec<u8>) = serde_json::from_slice(key)?;
-            let arrived = |id| match pair.files.get(id).map(|op| op.outcome) {
-                Some(Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)) => true,
-                _ => false,
+            let outcome = |id| pair.files.get(id).map(|op| op.outcome);
+            let arrived = |id| {
+                use Outcome::{Committed, Recovered, Removed};
+                matches!(outcome(id), Some(Committed(_) | Recovered(_) | Removed(_)))
             };
             if directory.account == account && downloads.iter().any(arrived) {
                 return Ok(true);
