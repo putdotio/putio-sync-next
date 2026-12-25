@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
+const FIND: &str = "crates/sync-daemon/src/service/auth/find.rs";
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
@@ -452,8 +453,8 @@ const BUGS: &[Bug] = &[
         breaks: FIRST,
         name: "a command waits for the next automatic sign-in",
         file: DISPATCH,
-        from: "| Command::Retry { .. }\n        ) {",
-        to: "| Command::Retry { .. }\n        ) && false {",
+        from: "            self.sign_in().await?;\n        }\n        let (command, answer) = match command {",
+        to: "            let _ = self.sign_in();\n        }\n        let (command, answer) = match command {",
         catch: Catch::Test("sign_in", "commands_work_at_once_during_a_wait"),
     },
     Bug {
@@ -551,6 +552,14 @@ const BUGS: &[Bug] = &[
         from: "        let mut replaced = None;\n",
         to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "one of two put.io folders with the same name is chosen",
+        file: FIND,
+        from: "match matching(&files, part)[..] {",
+        to: "match matching(&files, part).get(..1).unwrap_or_default() {",
+        catch: Catch::Test("find", "a_path_finds_its_folder_with_one_request_for_each_level"),
     },
 ];
 

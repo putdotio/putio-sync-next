@@ -100,6 +100,13 @@ impl Auth {
         }
     }
 
+    /// Everything directly in one folder.
+    pub(super) async fn level(&mut self, parent: FileId) -> io::Result<Vec<File>> {
+        self.ready()?;
+        let files = self.patiently(async |client| client.files(parent, MAX_PAGES).await);
+        files.await.map_err(|error| self.failure(error))
+    }
+
     async fn ancestors(
         &mut self,
         tree: &mut Tree,
