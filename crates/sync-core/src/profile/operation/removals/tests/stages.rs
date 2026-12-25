@@ -643,7 +643,7 @@ fn new_bytes_after_a_damaged_file_give_no_new_attempts() -> io::Result<()> {
     let request = pair.request(2)?;
     let retry = fails(&mut pair, &request, b"bad bytes", Ok(()))?;
     assert_eq!(retry.attempts, 1);
-    assert!(retry.cause().contains("other bytes"));
+    assert!(retry.cause().contains("Its bytes differ"));
     let cut = Retry::stream_error(io::ErrorKind::ConnectionReset.into());
     let retry = fails(&mut pair, &request, &NEW[..3], Err(cut))?;
     assert_eq!(retry.attempts, 2);

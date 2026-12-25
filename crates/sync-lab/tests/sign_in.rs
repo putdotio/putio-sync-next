@@ -131,6 +131,11 @@ fn a_refused_sign_in_ends_the_tries_and_asks_for_a_new_one() -> io::Result<()> {
     assert_eq!(films.lab.cloud.take_requests().len(), 1);
     thread::sleep(QUIET);
     assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+    let error = daemon.call(Command::Restore).unwrap_err().to_string();
+    let advice = "Not signed in. Credential refused. Run \"putio-sync login\".";
+    assert_eq!(error, advice);
+    // The user can start one sign-in every two seconds.
+    thread::sleep(Duration::from_millis(2_100));
     films.add("second.mkv");
     daemon.sign_in(&films.lab.cloud)?;
     films.downloads("second.mkv");
@@ -435,7 +440,10 @@ fn a_limited_name_request_never_holds_up_the_folders_of_a_sign_in() -> io::Resul
         let signed_in = daemon.sign_in(&films.lab.cloud)?;
         assert_eq!(signed_in.user.as_deref(), name, "{fault:?}");
         let warning = signed_in.warning.unwrap_or_default();
-        assert!(!warning.contains("Rate limited"), "{fault:?}: {warning}");
+        assert!(
+            !warning.contains("asked for a pause"),
+            "{fault:?}: {warning}"
+        );
         let folders = signed_in.folders.expect("the folders");
         assert_eq!(folders.pairs[0].remote_path, Some("/Films".into()));
     }

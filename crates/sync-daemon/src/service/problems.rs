@@ -7,10 +7,10 @@ use super::folders::{PAGE, page};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{Kept, RECONNECT, Reason as Cause};
+use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause};
 use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
@@ -38,6 +38,28 @@ pub(super) fn missing_folder(local: &Path) -> String {
     format!(
         "Sync cannot find the folder that it knows at {local}. Reconnect its drive, or put the original folder back."
     )
+}
+
+/// Why Sync cannot use a paired folder that is there. `None` when access is not the reason.
+pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
+    let error = folders::access(local).err()?;
+    let shown = local.display();
+    read_only(error.kind()).then(|| match std::fs::read_dir(local) {
+        Err(_) => (
+            Reason::Unreadable,
+            format!("Sync cannot open {shown}. Restore access to it."),
+        ),
+        Ok(_) => (
+            Reason::ReadOnly,
+            format!("Sync cannot write to {shown}. Restore write access to it."),
+        ),
+    })
+}
+
+/// What put.io asked for when it refused more requests.
+pub(super) fn asked(wait: Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60).max(1);
+    format!("put.io asked for a pause of {minutes} min.")
 }
 
 /// A problem of a whole folder pair.
@@ -264,11 +286,12 @@ impl Downloads {
             ..problem(reason, text.into())
         };
         let now = SystemTime::now();
-        let limit = profile.deadlines().media(now).ok().flatten();
+        let deadlines = profile.deadlines();
+        let limits = [deadlines.api(now), deadlines.media(now)];
+        let limit = limits.into_iter().filter_map(|at| at.ok().flatten()).max();
         let limit = limit.filter(|_| !self.pairs.is_empty());
         if let Some(wait) = limit.and_then(|at| at.duration_since(now).ok()) {
-            let minutes = wait.as_secs().div_ceil(60).max(1);
-            let text = format!("Downloads wait. put.io asked for a pause of {minutes} min.");
+            let text = format!("Downloads wait. {}", asked(wait));
             found.push(everywhere(Reason::Limited, &text, limit));
         }
         if self.offline.failures > 0 {
@@ -299,12 +322,18 @@ impl Downloads {
             if pair.surveys.reason.is_none() && pair.checks.reason.is_none() {
                 let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
                 let mut shown = shown.filter(|shown| shown.name == *name);
-                let text = shown.find_map(|shown| match shown.unavailable.as_deref()? {
-                    RECONNECT => Some(missing_folder(&shown.local)),
-                    text => Some(text.to_owned()),
+                let found = shown.find_map(|shown| {
+                    let text = shown.unavailable.as_deref()?;
+                    Some(denied(&shown.local).unwrap_or_else(|| {
+                        let text = match text {
+                            RECONNECT => missing_folder(&shown.local),
+                            text => text.to_owned(),
+                        };
+                        (Reason::FolderMissing, text)
+                    }))
                 });
-                if let Some(text) = text {
-                    add(&problem(Reason::FolderMissing, text), missing(pair), next);
+                if let Some((reason, text)) = found {
+                    add(&problem(reason, text), missing(pair), next);
                 }
             }
             if let Some(reason) = &pair.space.reason {
@@ -415,6 +444,7 @@ impl Downloads {
                     _ if stopped => Some(State::Stopped),
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
+                    Some(pair) if pair.is_gone() => Some(State::Unavailable),
                     Some(pair) => Some(self.state(shown, pair, held, loaded)),
                     None => (self.is_on() && !loaded).then_some(State::Looking),
                 };

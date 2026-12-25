@@ -257,7 +257,7 @@ fn throttled_scan_discards_stale_evidence_until_the_deadline() {
                 .unwrap();
             assert_eq!(paused.account, Some(7));
             assert!(paused.folders.is_none());
-            assert!(paused.warning.unwrap().contains("Rate limited"));
+            assert!(paused.warning.unwrap().contains("asked for a pause"));
             assert!(
                 owner
                     .dispatch(&mut profile, &path, stale)
@@ -282,7 +282,7 @@ fn throttled_scan_discards_stale_evidence_until_the_deadline() {
                         .await
                         .unwrap_err()
                         .to_string()
-                        .contains("Rate limited")
+                        .contains("asked for a pause")
                 );
             }
             let retry = if logout {
@@ -298,7 +298,7 @@ fn throttled_scan_discards_stale_evidence_until_the_deadline() {
                             .await
                             .unwrap_err()
                             .to_string()
-                            .contains("Rate limited")
+                            .contains("asked for a pause")
                     );
                 }
                 Command::Restore

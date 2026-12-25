@@ -863,7 +863,7 @@ fn a_check_after_an_outage_keeps_every_folder_pair_available() -> io::Result<()>
         let folders = daemon.call(Command::Snapshot)?.folders;
         if let Some(folders) = folders {
             let text = format!("{folders:?}");
-            assert!(!text.contains("Select an available"), "{text}");
+            assert!(!text.contains(" is gone"), "{text}");
             return Ok(());
         }
         assert!(Instant::now() < deadline, "no check");

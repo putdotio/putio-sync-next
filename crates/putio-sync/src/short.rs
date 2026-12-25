@@ -83,11 +83,12 @@ pub fn parse(args: &[&str]) -> Option<(Short, String)> {
         }
         _ => return None,
     };
-    Some((command, (*name).to_owned()))
+    // A name of an option is a mistake, and must not start Sync.
+    (!name.starts_with("--")).then(|| (command, (*name).to_owned()))
 }
 
 /// The account and revision, once this folder is known. This starts Sync and signs in if needed.
-fn find(service: &Service, name: &str) -> Result<(u64, u64), Failure> {
+fn find(service: &Service, command: &Short, name: &str) -> Result<(u64, u64), Failure> {
     let mut seen = service.send(Command::Snapshot)?;
     if seen.account.is_none() || seen.folders.is_none() {
         seen = service.send(Command::Folders)?;
@@ -102,7 +103,14 @@ fn find(service: &Service, name: &str) -> Result<(u64, u64), Failure> {
         .flatten()
         .map(|pair: &Pair| &*pair.name)
         .collect();
-    if names.contains(&name) {
+    let found = pairs.iter().flatten().find(|pair| pair.name == name);
+    if let Some(pair) = found {
+        let any = matches!(command, Short::Change(Change::Pause | Change::Resume));
+        if pair.paused && !any {
+            return Err(Failure::Failed(format!(
+                "{name} is paused. First run \"putio-sync folders resume {name}\"."
+            )));
+        }
         return Ok((account, seen.revision));
     }
     let mut text = format!("There is no folder named {}.", one_line(name));
@@ -163,7 +171,7 @@ fn plan_text(name: &str, items: &[PlanItem]) -> String {
 }
 
 pub fn run(service: &Service, command: Short, name: String) -> Result<(), Failure> {
-    let (account, revision) = find(service, &name)?;
+    let (account, revision) = find(service, &command, &name)?;
     let change = match command {
         Short::Change(change) => change,
         Short::Plan => {
