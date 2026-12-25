@@ -938,6 +938,41 @@ fn a_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
     Ok(())
 }
 
+/// A file that Sync is about to rename takes the name of the new folder.
+#[test]
+fn a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download() -> io::Result<()> {
+    let mut library = Library::new(47);
+    let films = library.folder(0, "Films");
+    let file = library.file(films, "old", 40);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the file did not arrive", || local.join("old").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    lab.cloud.library(|library| {
+        library.rename(file, "Show")?;
+        let folder = library.folder(films, "Show");
+        library.file(folder, "in.mkv", 50);
+        let other = library.folder(films, "Other");
+        library.file(other, "Show", 60);
+        io::Result::Ok(())
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(1, 40), amount(1, 60))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 1)]);
+    apply(&daemon, &added.token)?;
+    wait("the files did not arrive", || {
+        local.join("Show").is_file() && local.join("Other/Show").exists()
+    });
+    Ok(())
+}
+
 #[test]
 fn files_in_a_folder_that_put_io_renamed_count_as_here() -> io::Result<()> {
     let mut library = Library::new(39);

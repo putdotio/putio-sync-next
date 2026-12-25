@@ -1,9 +1,9 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
-use super::plan::{PairHistory, Poll, Request};
+use super::plan::{PairHistory, PlanItem, Poll, Request};
 use super::tally::linked_here;
 use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
-use crate::filenames::Directory;
+use crate::filenames::{Directory, key};
 use crate::planner::{Action, Baseline};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -345,6 +345,18 @@ impl Preview {
             own.get(&id)
                 .is_some_and(|item| linked_here(poll, &self.catalog, item, id))
         };
+        let places = poll.moves.ready.iter();
+        let places = places.map(|next| (next.folder.as_path(), key(&next.mapping.local)));
+        let places: BTreeSet<_> = places.collect();
+        // A file that moves first takes the name of a new folder.
+        let loses_name = |item: &PlanItem| {
+            let mut above = item.path.ancestors().skip(1);
+            above.any(|path| {
+                let name = path.file_name().and_then(|name| name.to_str());
+                let place = path.parent().zip(name.map(key));
+                place.is_some_and(|place| places.contains(&place))
+            })
+        };
         let mut totals = Totals::default();
         for item in listed.iter().filter(|item| !item.node.directory) {
             let size = item.node.version.map_or(0, |version| version.size);
@@ -361,6 +373,12 @@ impl Preview {
                 _ if item.excluded => Some(Skipped::Excluded),
                 _ if deleted.contains(&item.id) => Some(Skipped::Deleted),
                 Some(Action::Unlisted) => Some(Skipped::NoChecksum),
+                Some(Action::Download)
+                    if !places.is_empty()
+                        && own.get(&item.id).is_some_and(|item| loses_name(item)) =>
+                {
+                    Some(Skipped::Name)
+                }
                 Some(Action::Download) => {
                     totals.download.add(size);
                     continue;

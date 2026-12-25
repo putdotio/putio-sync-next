@@ -787,6 +787,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: REVIEW,
+        name: "files in a folder that loses its name count as a download",
+        file: ADDITION,
+        from: "place.is_some_and(|place| places.contains(&place))",
+        to: "place.is_none()",
+        catch: Catch::Test("add", "a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "Enter alone starts a download",
         file: FOLDER,
         from: "\"y\" | \"yes\"",
