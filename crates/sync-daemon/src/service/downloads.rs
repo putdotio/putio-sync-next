@@ -425,6 +425,11 @@ impl Downloads {
         self.check_now(name);
     }
 
+    /// No worker runs, and every result is in the journal.
+    pub(super) fn ended(&self) -> bool {
+        self.running.is_empty() && self.ended.is_empty()
+    }
+
     /// Ready once a worker ended.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self.workers.poll_join_next_with_id(cx) {

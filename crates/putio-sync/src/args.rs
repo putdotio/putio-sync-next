@@ -1,0 +1,135 @@
+use crate::failure::Failure;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// Name, arguments and purpose of each command that the help shows.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("login", "", "Sign in to put.io"),
+    ("logout", "", "Sign out and pause every folder"),
+    ("restore", "", "Sign in again with the saved sign-in"),
+    ("start", "", "Start Sync, also after \"stop\""),
+    ("stop", "", "End Sync and keep it off until \"start\""),
+    ("status", "", "Show what Sync does now"),
+    ("folders", "[...]", "Show or change the folders to sync"),
+    (
+        "plan",
+        "ACCOUNT NAME",
+        "Show what Sync would change in one folder",
+    ),
+    (
+        "set-limit",
+        "KIB REVISION",
+        "Limit the download speed, in KiB per second",
+    ),
+    ("tui", "", "Watch Sync in this terminal"),
+];
+
+const HINT: &str = "Run \"putio-sync --help\".";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Help,
+    Version,
+    Run {
+        profile: Option<PathBuf>,
+        args: Vec<String>,
+    },
+}
+
+pub fn help() -> String {
+    let mut text = "Download put.io folders to this computer and keep them up to date.\n\nUsage: putio-sync [--profile DIR] COMMAND\n\nCommands:\n".to_owned();
+    for (name, args, purpose) in COMMANDS {
+        let usage = format!("{name} {args}");
+        text.push_str(&format!("  {usage:<24}{purpose}\n"));
+    }
+    text.push_str(
+        "\nOptions:\n  --profile DIR           Use this private folder for settings and state\n  -h, --help              Show this help\n  -V, --version           Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
+    );
+    text
+}
+
+/// What is wrong with the arguments of this command.
+pub fn wrong(args: &[String]) -> Failure {
+    let name = args.first().map_or("", String::as_str);
+    Failure::Usage(match COMMANDS.iter().find(|(known, ..)| *known == name) {
+        Some((_, "", _)) => format!("\"{name}\" takes no arguments. {HINT}"),
+        Some((_, usage, _)) => {
+            format!("Wrong arguments. Use: putio-sync {name} {usage}\n{HINT}")
+        }
+        None if name == "operation" => "Wrong arguments for \"operation\".".into(),
+        None if name.starts_with('-') => format!("Unknown option \"{name}\". {HINT}"),
+        None => format!("Unknown command \"{name}\". {HINT}"),
+    })
+}
+
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request, Failure> {
+    let mut args: Vec<_> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Request::Help);
+    }
+    let mut profile = None;
+    if args.first().is_some_and(|arg| arg == "--profile") {
+        if args.len() < 2 || args[1].is_empty() {
+            return Err(Failure::Usage(format!(
+                "\"--profile\" needs a folder. {HINT}"
+            )));
+        }
+        profile = Some(args.remove(1).into());
+        args.remove(0);
+    }
+    let args = args.into_iter().map(OsString::into_string);
+    let args: Vec<String> = args.collect::<Result<_, _>>().map_err(|arg| {
+        let shown = arg.to_string_lossy();
+        Failure::Usage(format!("\"{shown}\" is not valid text (UTF-8)."))
+    })?;
+    match args.first().map(String::as_str) {
+        None => Err(Failure::Usage(format!(
+            "Usage: putio-sync [--profile DIR] COMMAND\n{HINT}"
+        ))),
+        Some("help") => Ok(Request::Help),
+        Some("--version" | "-V") => Ok(Request::Version),
+        Some(_) => Ok(Request::Run { profile, args }),
+    }
+}
+
+#[test]
+fn arguments_select_help_the_version_or_a_command() {
+    let parse = |args: &[&str]| parse(args.iter().map(OsString::from));
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["help"],
+        &["help", "stop"],
+        &["stop", "--help"],
+        &["--profile", "p", "stop", "-h"],
+    ] {
+        assert_eq!(parse(args), Ok(Request::Help), "{args:?}");
+    }
+    assert_eq!(parse(&["--version"]), Ok(Request::Version));
+    let run = |profile: Option<&str>| Request::Run {
+        profile: profile.map(PathBuf::from),
+        args: vec!["stop".into()],
+    };
+    assert_eq!(parse(&["stop"]), Ok(run(None)));
+    assert_eq!(parse(&["--profile", "p", "stop"]), Ok(run(Some("p"))));
+    for args in [
+        &[][..],
+        &["--profile"],
+        &["--profile", ""],
+        &["--profile", "p"],
+    ] {
+        assert!(matches!(parse(args), Err(Failure::Usage(_))), "{args:?}");
+    }
+}
+
+#[test]
+fn the_help_fits_a_terminal_and_hides_test_commands() {
+    let help = help();
+    assert!(!help.contains("operation"));
+    assert!(
+        help.lines().all(|line| line.chars().count() <= 80),
+        "{help}"
+    );
+    let text = wrong(&["sotp".into()]).text().to_owned();
+    assert_eq!(text, "Unknown command \"sotp\". Run \"putio-sync --help\".");
+}

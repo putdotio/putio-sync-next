@@ -7,13 +7,17 @@ use std::path::PathBuf;
 pub mod pipe;
 pub mod wire;
 #[cfg(unix)]
-pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
+pub use unix::{
+    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, check_profile, received, request, respond,
+};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
     Stop,
     Start,
+    /// Stop, wait for the transfers to end, and end the service. The reply comes last.
+    End,
     RescanLocal {
         account: u64,
         revision: u64,
@@ -271,6 +275,14 @@ mod unix {
     use wire::send;
 
     pub const SOCKET: &str = "owner.sock";
+    /// The output of a service that runs in the background.
+    pub const LOG: &str = "sync.log";
+    /// Exit code of `sync-daemon`: another process owns the profile now.
+    pub const OWNED: i32 = 3;
+    /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
+    pub const STOPPED: i32 = 4;
+    /// Exit code of `sync-daemon`: no service ever ran with this profile.
+    pub const UNUSED: i32 = 5;
 
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
@@ -319,8 +331,13 @@ mod unix {
     pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
         check_profile(profile)?;
         let mut stream = UnixStream::connect(profile.join(SOCKET))?;
-        check_peer(&stream)?;
-        send(&mut stream, command)?;
+        // The service may end at any moment, and each system reports that in its own way.
+        let ended = |error: io::Error| match error.raw_os_error() {
+            Some(_) => io::Error::new(io::ErrorKind::ConnectionReset, error),
+            None => error,
+        };
+        check_peer(&stream).map_err(ended)?;
+        send(&mut stream, command).map_err(ended)?;
         let idle = Duration::from_secs(60);
         wire::receive::<Reply>(TimedStream {
             stream: &stream,

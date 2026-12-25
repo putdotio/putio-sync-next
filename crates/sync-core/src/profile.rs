@@ -76,6 +76,53 @@ fn missing() -> io::Error {
     )
 }
 
+fn owned() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "Profile already owned. Use status.",
+    )
+}
+
+pub(crate) fn lock(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => owned(),
+        std::fs::TryLockError::Error(error) => error,
+    })
+}
+
+/// Become the only owner of the profile. `ResourceBusy` when another process owns it.
+fn own(root: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    lock(&file)?;
+    Ok(file)
+}
+
+/// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
+pub fn saved_stop(root: &Path) -> io::Result<bool> {
+    let _owner = own_used(root)?;
+    journal::saved_stop(root, None)
+}
+
+/// Save whether Sync stays stopped, without a daemon. `NotFound` when none ever ran here.
+pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
+    let _owner = own_used(root)?;
+    journal::saved_stop(root, Some(stopped)).map(drop)
+}
+
+fn own_used(root: &Path) -> io::Result<File> {
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    own(root)
+}
+
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -175,20 +222,7 @@ impl Profile {
         root: &Path,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .mode(0o600)
-            .open(root.join("owner.lock"))?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::other("Profile already owned. Use status.")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
+        let lock = own(root)?;
         let (revision, active, bindings, prepared) = match read(&root.join("sync.db"), MAX_DB) {
             Ok(record) => {
                 let (revision, active) = record

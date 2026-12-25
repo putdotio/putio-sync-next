@@ -73,7 +73,7 @@ fn isolated_owner() -> io::Result<()> {
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
-    crate::service::serve(profile, state, owner, runtime, None)
+    crate::service::serve(profile, state, owner, runtime, None, None)
 }
 
 fn isolated(path: &Path, profile: &Path) -> Command {
@@ -638,7 +638,7 @@ fn plan_polls_both_trees_without_changing_the_profile_or_files() -> io::Result<(
         .args(["--profile", ".", "operation", "rescan", "7", "3", "films"])
         .output()?;
     assert!(!rescan.status.success());
-    assert!(String::from_utf8_lossy(&rescan.stderr).contains("requires a verified replica"));
+    assert!(String::from_utf8_lossy(&rescan.stderr).contains("works only in test builds"));
     let plan = |account, success: bool| -> io::Result<String> {
         let output = isolated(&client, &profile)
             .args(["--profile", ".", "plan", account, "films"])

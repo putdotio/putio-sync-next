@@ -1,0 +1,103 @@
+//! How the CLI and the login service run the daemon: without a terminal, and only while the user
+//! has not stopped Sync.
+
+use super::{Network, USAGE, open};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::exit;
+use std::time::Duration;
+use sync_client::{LOG, OWNED, SOCKET, STOPPED, UNUSED, check_profile};
+use sync_core::profile::{save_stop, saved_stop};
+
+const LONGEST: u64 = 1024 * 1024;
+
+pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
+    check_profile(root)?;
+    let result = match flag.to_str() {
+        Some("--background") => {
+            let mut log = Log::open(root)?;
+            log.trim();
+            own(root).and_then(|()| open(root, network, false, Some(log)))
+        }
+        Some("--is-stopped") => saved_stop(root).map(|stopped| {
+            if stopped {
+                exit(STOPPED);
+            }
+        }),
+        Some("--set-stopped") => save_stop(root, true),
+        Some("--clear-stopped") => save_stop(root, false),
+        _ => return Err(io::Error::other(USAGE)),
+    };
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+            eprintln!("{error}");
+            exit(OWNED)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && flag != "--background" => {
+            exit(UNUSED)
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            exit(1)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+/// A command that reads or saves the stop owns the profile for a moment. Outlast it, unless a
+/// service already answers.
+fn own(root: &Path) -> io::Result<()> {
+    for _ in 0..20 {
+        match saved_stop(root) {
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                if UnixStream::connect(root.join(SOCKET)).is_ok() {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// The private log file of the profile. It takes the place of the standard output and errors.
+pub(super) struct Log {
+    path: PathBuf,
+    file: File,
+}
+
+impl Log {
+    fn open(root: &Path) -> io::Result<Self> {
+        let path = root.join(LOG);
+        let file = Self::redirect(&path)?;
+        Ok(Self { path, file })
+    }
+
+    fn redirect(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .mode(0o600)
+            .open(path)?;
+        rustix::stdio::dup2_stdout(&file)?;
+        rustix::stdio::dup2_stderr(&file)?;
+        Ok(file)
+    }
+
+    /// Keep one full older file next to the current one.
+    pub(super) fn trim(&mut self) {
+        let full = |file: &File| file.metadata().is_ok_and(|meta| meta.len() > LONGEST);
+        if full(&self.file)
+            && fs::rename(&self.path, self.path.with_extension("old.log")).is_ok()
+            && let Ok(file) = Self::redirect(&self.path)
+        {
+            self.file = file;
+        }
+    }
+}

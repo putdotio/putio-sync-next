@@ -22,6 +22,7 @@ const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
 pub use auth::Network;
+mod background;
 mod downloads;
 pub use downloads::Schedule;
 mod folders;
@@ -31,16 +32,30 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-/// Serve the profile named in the arguments until the process ends.
+const USAGE: &str = "Use sync-daemon PROFILE [--token-stdin | --background | --is-stopped | --set-stopped | --clear-stopped].";
+
+/// Serve the profile named in the arguments until the process ends or a client ends it.
 /// The HTTPS policy overrides conflicting settings on [`Network::client`].
 pub fn run(network: Network) -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (directory, headless) = match args.as_slice() {
-        [directory] => (directory, false),
-        [directory, flag] if flag == "--token-stdin" => (directory, true),
-        _ => return Err(io::Error::other("Use sync-daemon PROFILE [--token-stdin].")),
+    let [directory, flags @ ..] = args.as_slice() else {
+        return Err(io::Error::other(USAGE));
     };
     let root = Path::new(directory);
+    match flags {
+        [] => open(root, network, false, None),
+        [flag] if flag == "--token-stdin" => open(root, network, true, None),
+        [flag] => background::run(root, flag, network),
+        _ => Err(io::Error::other(USAGE)),
+    }
+}
+
+fn open(
+    root: &Path,
+    network: Network,
+    headless: bool,
+    log: Option<background::Log>,
+) -> io::Result<()> {
     check_profile(root)?;
     #[cfg(feature = "fixture")]
     if env::var_os("FIXTURE_SUPERVISED").is_some() {
@@ -54,6 +69,10 @@ pub fn run(network: Network) -> io::Result<()> {
         .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
     #[cfg(not(feature = "fixture"))]
     let profile = Profile::open(root)?;
+    if log.is_some() && profile.runtime()?.1 {
+        eprintln!("Sync is stopped by the user. The service ends.");
+        return Ok(());
+    }
     #[cfg(feature = "fixture")]
     let catalog = {
         sync_testkit::connect_fixture(root)
@@ -69,7 +88,7 @@ pub fn run(network: Network) -> io::Result<()> {
         .enable_all()
         .build()?;
     let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
-    serve(root, profile, owner, runtime, schedule)
+    serve(root, profile, owner, runtime, schedule, log)
 }
 
 fn serve(
@@ -78,6 +97,7 @@ fn serve(
     mut owner: auth::Owner,
     runtime: tokio::runtime::Runtime,
     schedule: Option<Schedule>,
+    mut log: Option<background::Log>,
 ) -> io::Result<()> {
     let socket = root.join(SOCKET);
     match fs::symlink_metadata(&socket) {
@@ -86,7 +106,7 @@ fn serve(
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(socket)?;
+    let listener = UnixListener::bind(&socket)?;
     #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
@@ -102,7 +122,17 @@ fn serve(
     let mut wakeups = auth::Wakeups::new(&inbox);
     let mut fetches = downloads::Downloads::new(schedule);
     let mut told = String::new();
+    let mut ending: Option<(sync_client::Reply, Vec<Responder>)> = None;
     loop {
+        if let Some(log) = &mut log {
+            log.trim();
+        }
+        if let Some((_, clients)) = &mut ending {
+            if fetches.ended() {
+                break;
+            }
+            clients.retain_mut(|client| client.beat().is_ok());
+        }
         if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
             if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
                 let text = error.to_string();
@@ -152,6 +182,10 @@ fn serve(
             delay.into_iter().chain(fetch).chain(sign_in).min()
         } else {
             None
+        };
+        let delay = match ending {
+            Some(_) => Some(delay.map_or(BEAT, |delay| delay.min(BEAT))),
+            None => delay,
         };
         let incoming = if let Some(pair) = inbox.pop() {
             Ok(pair)
@@ -264,13 +298,35 @@ fn serve(
             result
         };
         let result = incoming.and_then(|(command, mut response)| {
-            let reply = dispatch(command, &mut response);
+            let ends = matches!(command, Command::End);
+            match &mut ending {
+                Some((_, clients)) if ends => {
+                    clients.push(response);
+                    return Ok(());
+                }
+                // The client sees that the service ended, and can start a new one.
+                Some(_) if !matches!(command, Command::Snapshot) => return Ok(()),
+                _ => (),
+            }
+            let reply = dispatch(if ends { Command::Stop } else { command }, &mut response);
+            if ends && reply.as_ref().is_ok_and(|snapshot| snapshot.stopped) {
+                ending = Some((reply, vec![response]));
+                return Ok(());
+            }
             response.reply(reply)
         });
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
+    fs::remove_file(&socket)?;
+    runtime.shutdown_timeout(BEAT);
+    drop((owner, profile));
+    let (reply, clients) = ending.ok_or(io::ErrorKind::NotFound)?;
+    for client in clients {
+        let _ = client.reply(reply.clone());
+    }
+    Ok(())
 }
 
 /// Sign in without a client, then look at the folder pairs. A command goes before the sign-in.
@@ -403,6 +459,7 @@ impl Inbox {
             let control = matches!(
                 command,
                 Command::Stop
+                    | Command::End
                     | Command::Logout
                     | Command::Operation {
                         step: sync_client::Step::Cancel,
@@ -570,6 +627,14 @@ impl UploadIo<'_> {
                 let (op, warning) = control.profile().inspect_operation(*account, request)?;
                 (Some(recovery::view(op)), warning.map(str::to_owned))
             }
+            Command::End => {
+                control.stop()?;
+                inbox.supersede(
+                    |command| matches!(command, Command::Start),
+                    "Start superseded by Stop.",
+                );
+                return Ok(None);
+            }
             Command::Stop => {
                 control.stop()?;
                 inbox.supersede(
@@ -652,14 +717,14 @@ async fn attend_or_yield<T>(
         let result = request.and_then(|(command, response)| {
             let cancelled = match command {
                 Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
-                Command::Stop => "Cancelled by stop.",
+                Command::Stop | Command::End => "Cancelled by stop.",
                 Command::Logout => "Cancelled by sign-out.",
                 _ => {
                     let deferred = inbox.defer(command, response);
                     return deferred.map(|()| yields.then_some("Cancelled by a command."));
                 }
             };
-            if matches!(command, Command::Stop) {
+            if matches!(command, Command::Stop | Command::End) {
                 inbox.supersede(
                     |command| matches!(command, Command::Start),
                     "Start superseded by Stop.",
@@ -740,7 +805,7 @@ fn handle(
     #[cfg(not(feature = "fixture"))]
     let operation = None;
     let warning = match command {
-        Command::Snapshot | Command::Stop | Command::Start => {
+        Command::Snapshot | Command::Stop | Command::Start | Command::End => {
             #[cfg(feature = "fixture")]
             if let Some(catalog) = catalog {
                 operation = profile.latest(catalog.account())?.map(recovery::view);
@@ -756,7 +821,7 @@ fn handle(
         #[cfg(not(feature = "fixture"))]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
             return Err(io::Error::other(
-                "Local recovery requires a verified replica.",
+                "This command works only in test builds of Sync.",
             ));
         }
         Command::Login | Command::Check { .. } | Command::Restore | Command::Logout => {
