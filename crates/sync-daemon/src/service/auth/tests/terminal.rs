@@ -707,7 +707,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     let settings = profile.join("config.toml");
     fs::write(&settings, config)?;
     fs::write(profile.join("proposed"), &proposed)?;
-    let named = r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#;
+    let named = r#"{"status":"OK","info":{"user_id":7,"username":"seven","download_token":"fixture-media"}}"#;
     let link = |user| {
         [
             ok(START, CODE),
@@ -792,6 +792,11 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     cli(&["login"], false)?;
     cli(&["login", "callback"], false)?;
     login(7)?;
+    let user = || -> io::Result<_> {
+        let snapshot = sync_client::call(&profile, sync_client::Command::Snapshot)?;
+        Ok((snapshot.account, snapshot.user))
+    };
+    assert_eq!(user()?, (Some(7), Some("seven".into())));
     let preview = |revision| -> io::Result<String> {
         let text = cli(&["folders", "preview", "7", revision, "proposed"], true)?;
         assert!(text.contains("Northbound.mkv"));
@@ -809,6 +814,8 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     assert!(cli(&["logout"], true)?.contains("Signed out"));
     cli(&["folders"], false)?;
     login(8)?;
+    // put.io answered with the name of account 7.
+    assert_eq!(user()?, (Some(8), None));
     let status = cli(&["status"], true)?;
     assert!(status.contains("account 8.") && !status.contains("Films"));
     cli(&["folders", "apply", &stale], false)?;

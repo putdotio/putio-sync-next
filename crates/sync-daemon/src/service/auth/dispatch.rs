@@ -445,6 +445,7 @@ impl Owner {
         let now = Instant::now();
         let active = || auth.account().ok_or_else(signed_out);
         let mut refresh = None;
+        let mut ready = None;
         let command = match &command {
             Command::Login => {
                 let attempt = auth.begin(now).await?;
@@ -456,8 +457,12 @@ impl Owner {
             }
             Command::Check { ticket } => {
                 auth.poll(ticket, now).await?;
-                auth.learn_name().await;
                 self.finish_login(profile).await?;
+                if let Some(auth) = &mut self.auth {
+                    // A limit on the name request is no problem of this sign-in.
+                    ready = Some(auth.ready());
+                    auth.learn_name().await;
+                }
                 Command::Snapshot
             }
             Command::Restore if auth.account().is_some() => Command::Snapshot,
@@ -556,7 +561,7 @@ impl Owner {
             });
         }
         if status && let Some(auth) = &self.auth {
-            warn_if_limited(&mut snapshot, auth.ready());
+            warn_if_limited(&mut snapshot, ready.unwrap_or_else(|| auth.ready()));
         }
         snapshot.link = link;
         snapshot.account = self.account();

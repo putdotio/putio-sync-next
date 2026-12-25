@@ -130,7 +130,8 @@ struct State {
     stuck: Option<String>,
     damaged: Option<String>,
     refused_files: HashMap<u64, StatusCode>,
-    nameless: bool,
+    name: String,
+    name_fault: Option<Fault>,
     hiding: bool,
     overwrites: bool,
     renames: bool,
@@ -200,7 +201,8 @@ impl Cloud {
             stuck: None,
             damaged: None,
             refused_files: HashMap::new(),
-            nameless: false,
+            name: "altay".into(),
+            name_fault: None,
             hiding: false,
             overwrites: false,
             renames: false,
@@ -298,9 +300,14 @@ impl Cloud {
         lock(&self.state).damaged = name.map(Into::into);
     }
 
-    /// Refuse every request for the account name and the download token.
-    pub fn refuse_name(&self, refuse: bool) {
-        lock(&self.state).nameless = refuse;
+    /// The name of the account owner.
+    pub fn set_name(&self, name: impl Into<String>) {
+        lock(&self.state).name = name.into();
+    }
+
+    /// Schedule a fault for the next request for the account name and the download token.
+    pub fn fail_name(&self, fault: Fault) {
+        lock(&self.state).name_fault = Some(fault);
     }
 
     /// Answer every download of this file with this status, although listings still show it.
@@ -588,6 +595,9 @@ async fn answer(
         if fault == Some(Fault::ShortListing) && !call.path.starts_with("/v2/files/list") {
             state.faults.entry(at + 1).or_insert(Fault::ShortListing);
             fault = None;
+        }
+        if call.path == "/v2/account/info" {
+            fault = state.name_fault.take().or(fault);
         }
         if call.host == MEDIA {
             fault = state.media_limit.map(Fault::Limited).or(fault);
@@ -905,13 +915,10 @@ impl State {
                     Err(_) => Some(refuse(StatusCode::NOT_FOUND, "NotFound")),
                 }
             }
-            ("GET", "account/info") if self.nameless => {
-                Some(refuse(StatusCode::SERVICE_UNAVAILABLE, "Unavailable"))
-            }
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
                 ok(
-                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": "altay", "download_token": token}}),
+                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": self.name, "download_token": token}}),
                 )
             }
             ("GET", path) => {

@@ -119,17 +119,19 @@ mod tests {
     fn framing_rejects_truncation_version_drift_and_excess_bytes() -> io::Result<()> {
         let mut encoded = Vec::new();
         send(&mut encoded, Command::Snapshot)?;
-        assert_eq!(encoded, b"[11,\"Snapshot\"]\n");
-        for input in [
-            b"[9,\"Snapshot\"]\n".as_slice(),
-            b"[11,{\"Later\":1}]\n",
-            b"[11,\"Snapshot\"]",
+        let frame = |version: u16, rest: &str| format!("[{version},{rest}").into_bytes();
+        assert_eq!(encoded, frame(VERSION, "\"Snapshot\"]\n"));
+        for (input, other_version) in [
+            (frame(VERSION - 1, "\"Snapshot\"]\n"), true),
+            (frame(VERSION + 1, "\"Snapshot\"]\n"), true),
+            (frame(VERSION + 1, "{\"Later\":1}]\n"), true),
+            (frame(VERSION, "{\"Later\":1}]\n"), false),
+            (frame(VERSION, "\"Snapshot\"]"), false),
         ] {
             let (reader, mut writer) = io::pipe()?;
-            writer.write_all(input)?;
+            writer.write_all(&input)?;
             drop(writer);
             let error = receive::<Command>(reader).unwrap_err();
-            let other_version = !input.starts_with(b"[11,");
             assert_eq!(error.kind() == io::ErrorKind::Unsupported, other_version);
         }
         let mut padded = vec![b' '; MAX_FRAME - encoded.len()];

@@ -40,6 +40,9 @@ struct Pending {
     expires: Instant,
 }
 
+/// How long a sign-in by the user waits for the name.
+const NAME_PATIENCE: Duration = Duration::from_secs(3);
+
 pub(super) struct Auth {
     transport: Https,
     client: Client<Https>,
@@ -192,7 +195,8 @@ impl Auth {
     /// Ask for the name right after a sign-in by the user, who can do without it.
     async fn learn_name(&mut self) {
         if self.account().is_some()
-            && let Ok(account) = self.client.account().await
+            && let Ok(Ok(account)) =
+                tokio::time::timeout(NAME_PATIENCE, self.client.account()).await
         {
             self.name(&account);
         }
@@ -213,9 +217,10 @@ impl Auth {
         })
     }
 
-    /// Drop the credential of the current client.
+    /// Drop the credential of the current client and the name that came with it.
     fn detach(&mut self) {
         self.client = Client::new(self.transport.clone(), None);
+        self.named = None;
     }
 
     /// End the session. Only the user can continue.
