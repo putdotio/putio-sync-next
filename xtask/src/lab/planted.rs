@@ -664,6 +664,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("add", "files_that_wait_for_a_name_are_not_a_download"),
     },
     Bug {
+        breaks: REVIEW,
+        name: "a renamed file with a hard link counts as skipped",
+        file: ADDITION,
+        from: "_ if linked.contains(&item.id) => None,",
+        to: "",
+        catch: Catch::Test("add", "a_renamed_file_with_a_hard_link_counts_as_here"),
+    },
+    Bug {
         breaks: ALONE,
         name: "an item that waits for a name does not name the other one",
         file: TALLY,

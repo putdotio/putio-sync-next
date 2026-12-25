@@ -1,7 +1,7 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
 use super::plan::{PairHistory, Poll, Request};
-use super::{Catalog, FileId, Filters, Preview, Root, Settings, accounts};
+use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
 use crate::filenames::Directory;
 use crate::planner::{Action, Baseline};
 use std::collections::{BTreeMap, BTreeSet};
@@ -332,6 +332,9 @@ impl Preview {
         let listed = self
             .catalog
             .below(pair.remote, pair.remote, true, &filters)?;
+        let linked = poll.moves.kept.iter();
+        let linked = linked.filter(|kept| kept.reason == Reason::Linked);
+        let linked: BTreeSet<_> = linked.filter_map(|kept| kept.remote).collect();
         let mut totals = Totals::default();
         for item in listed.iter().filter(|item| !item.node.directory) {
             let size = item.node.version.map_or(0, |version| version.size);
@@ -362,6 +365,8 @@ impl Preview {
                     None
                 }
                 Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
+                // The file is here under its old name.
+                _ if linked.contains(&item.id) => None,
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };
