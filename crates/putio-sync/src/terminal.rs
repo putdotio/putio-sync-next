@@ -1,5 +1,7 @@
 use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
+use crate::folder::closing;
+use crate::hold::Hold;
 use crate::service::{Off, Service};
 use crate::short::{Short, one_line};
 use crate::status::{problems, status};
@@ -580,7 +582,11 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
     match task {
         Task::Start => {
             service.start()?;
-            say("Sync is running. You can close this terminal.")
+            let login = service.has_promise().then(|| {
+                let _hold = Hold::new();
+                service.hand_over()
+            });
+            say(&closing(&service, "Sync is running.", login))
         }
         Task::Stop if service.stop()? => {
             say("Stopped. Sync stays off until you run \"putio-sync start\".")

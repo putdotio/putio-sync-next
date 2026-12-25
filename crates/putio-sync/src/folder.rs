@@ -1,6 +1,8 @@
 //! `add` and `remove`: show what will happen, ask, then apply.
 
+use crate::autostart::Runs;
 use crate::failure::{Failure, reason};
+use crate::hold::Hold;
 use crate::service::{Link, Service};
 use crate::short::{count, one_line};
 use crate::terminal::{say, visible};
@@ -256,14 +258,67 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         return Err(unexpected());
     };
     say(&summary(&added))?;
+    // Only the first folder pair, so a service that the user removed never comes back by itself.
+    let first = found
+        .folders
+        .is_some_and(|folders| folders.pairs.is_empty());
+    let login = if first { service.offer() } else { None };
+    if let Some(Ok(runs)) = &login {
+        say(runs.plan())?;
+    }
     confirm("Start?", yes)?;
-    apply(|command| service.send(command), added.token)?;
-    // Install Service::autostart() from cli/22-login here, and announce it in `summary`.
-    say(if added.download.files > 0 {
-        "Downloading. You can close this terminal."
+    let hold = matches!(login, Some(Ok(_))).then(Hold::new);
+    if hold.is_some() {
+        service.promise();
+    }
+    let applied = apply(|command| service.send(command), added.token);
+    if applied.is_err() && hold.is_some() {
+        service.forget_promise();
+    }
+    applied?;
+    let started = if added.download.files > 0 {
+        "Downloading."
     } else {
-        "Started. New files arrive by themselves. You can close this terminal."
-    })
+        "Started. New files arrive by themselves."
+    };
+    // The folder pair is saved, so nothing after this is a failure of `add`.
+    let Some(offer) = login else {
+        return say(&closing(service, started, None));
+    };
+    let login = offer.and_then(|_| service.hand_over());
+    let off = match service.status() {
+        Ok(Ok(_)) => return say(&closing(service, started, Some(login))),
+        Ok(Err(off)) => off.text(),
+        Err(failure) => failure.text().to_owned(),
+    };
+    let mut text = format!("Added. {off}");
+    if let Err(failure) = login {
+        text.push_str(&format!("\n{}", one_line(failure.text())));
+    }
+    say(&text)
+}
+
+/// `text` and what the user must know before they leave. `login` is the result of a handover to
+/// the start at login.
+pub fn closing(service: &Service, text: &str, login: Option<Result<Runs, Failure>>) -> String {
+    let runs =
+        login.map(|login| login.unwrap_or_else(|failure| Runs::Refused(failure.text().into())));
+    let ends = match runs {
+        Some(Runs::WhileLoggedIn) => Some(true),
+        _ => service.ends_at_logout(),
+    };
+    let stays = match ends {
+        Some(false) => " You can close this terminal.",
+        _ => "",
+    };
+    let runs = runs.or((ends == Some(true)).then_some(Runs::WhileLoggedIn));
+    let line = runs.map(|runs| {
+        let line = runs
+            .hint()
+            .unwrap_or("Sync starts when this computer starts.");
+        format!("\n{}", one_line(line))
+    });
+    format!("{text}{stays}{}", line.unwrap_or_default())
 }
 
 fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {

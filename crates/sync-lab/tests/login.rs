@@ -6,6 +6,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command as Process};
 use std::thread;
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 use sync_client::REFUSED;
 use sync_lab::Library;
 use sync_lab::installed::{IDLE, Installed, LABEL, OFF, answer, done, end, off, wait};
+
+const WHILE_LOGGED_IN: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger";
 
 struct Login {
     sync: Installed,
@@ -68,6 +71,10 @@ impl Login {
     }
 
     fn spawn(&self, args: &[&str]) -> io::Result<Child> {
+        self.command(args).spawn()
+    }
+
+    fn command(&self, args: &[&str]) -> Process {
         let mut command = self.sync.command("putio-sync");
         if cfg!(target_os = "linux") {
             // systemd reads the units of the real home. The profile stays in the lab.
@@ -84,7 +91,8 @@ impl Login {
             }
         }
         command.env("SYNC_LAB_PATIENCE", "10");
-        command.args(args).spawn()
+        command.args(args);
+        command
     }
 
     fn state(&self) -> io::Result<String> {
@@ -274,6 +282,87 @@ impl Login {
     }
 }
 
+impl Login {
+    /// The first `add` hands its running download to systemd, also when the user presses Ctrl-C
+    /// at the moment when systemd gets the service.
+    fn first_add(&self, always: bool, interrupted: bool) -> io::Result<()> {
+        let cloud = &self.sync.lab.cloud;
+        let (film, here) = cloud.library(|library| {
+            let movies = library.folder(0, format!("Movies {interrupted}"));
+            let film = library.file(movies, "film.mkv", 3_000_000);
+            (film, library.file(movies, "here.mkv", 2_000_000))
+        });
+        let name = format!("Movies {interrupted}");
+        let local = self.sync.home.path().join(&name);
+        fs::create_dir(&local)?;
+        let bytes = cloud.library(|library| library.bytes(here))?;
+        fs::write(local.join("here.mkv"), bytes)?;
+        self.ok(&["stop"])?;
+        self.ok(&["autostart", "remove"])?;
+        self.ok(&["start"])?;
+        if !interrupted {
+            self.sync.sign_in()?;
+        }
+        cloud.set_link(sync_lab::Link {
+            delay: Duration::ZERO,
+            pace: Duration::from_millis(20),
+        });
+        cloud.take_requests();
+        let path = local.display().to_string();
+        let remote = format!("/{name}");
+        let mut add = self.command(&["add", &remote, &path, "--yes"]);
+        if interrupted {
+            let tools = self.sync.root.join("tools");
+            fs::create_dir(&tools)?;
+            let tool = tools.join("systemctl");
+            let earlier = std::env::var("PATH").map_err(io::Error::other)?;
+            fs::write(
+                &tool,
+                format!(
+                    "#!/bin/sh\nPATH='{earlier}'\n[ \"$2\" = enable ] && kill -s INT -- -$PPID\nexec systemctl \"$@\"\n"
+                ),
+            )?;
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
+            add.env("PATH", format!("{}:{earlier}", tools.display()));
+            add.process_group(0);
+        }
+        let added = answer(add.spawn()?)?;
+        let code = (!interrupted).then_some(0);
+        assert_eq!((added.code, &*added.err), (code, ""), "{added:?}");
+        let end = if always {
+            "Downloading. You can close this terminal.\nSync starts when this computer starts.\n"
+                .into()
+        } else {
+            format!("Downloading.\n{WHILE_LOGGED_IN}\n")
+        };
+        let plan = if always {
+            "Sync will start when this computer starts."
+        } else {
+            "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
+        };
+        let end = format!("{plan}\n{end}");
+        assert!(added.out.ends_with(&end), "{added:?}");
+        assert_eq!(self.state()?, "Installed");
+        let service = self.running("add does not hand the daemon over")?;
+        wait("the download does not go on", || {
+            Ok(local.join("film.mkv").exists())
+        })?;
+        let bytes = cloud.library(|library| library.bytes(film))?;
+        assert!(fs::read(local.join("film.mkv"))? == bytes);
+        assert_eq!(self.running("the service changed")?, service);
+        let requests = cloud.take_requests();
+        let again = format!("/download/{here}");
+        assert!(
+            !requests.iter().any(|line| line.contains(&again)),
+            "{requests:?}"
+        );
+        self.login()?;
+        self.running("no service at the login after add")?;
+        self.ok(&["remove", &name.replace(' ', "-"), "--yes"])?;
+        Ok(())
+    }
+}
+
 fn alive(program: &str) -> io::Result<bool> {
     let list = Process::new("ps").args(["-axwwo", "args="]).output()?;
     Ok(String::from_utf8_lossy(&list.stdout).contains(program))
@@ -336,9 +425,9 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     assert!(!login.supervised()?);
     assert_eq!(login.state()?, "Missing", "start added a service");
     let first = login.sync.services()?;
-    let hint = "Sync ends when you log out. To keep it on, run: loginctl enable-linger\n";
+    let hint = format!("{WHILE_LOGGED_IN}\n");
     let always = cfg!(target_os = "macos") || lingers()?;
-    let hint = done(if always { "" } else { hint });
+    let hint = done(if always { "" } else { &hint });
     assert_eq!(login.cli(&["autostart", "install"])?, hint);
     assert_eq!(login.state()?, "Installed");
     let handed = login.running("install does not hand the daemon over")?;
@@ -482,5 +571,10 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     assert_eq!(login.sync.services()?, [service], "remove ended Sync");
     login.login()?;
     wait("a removed service starts", || Ok(!login.supervised()?))?;
+    if cfg!(target_os = "linux") {
+        for interrupted in [false, true] {
+            login.first_add(always, interrupted)?;
+        }
+    }
     Ok(())
 }
