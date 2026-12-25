@@ -271,7 +271,7 @@ impl Profile {
 
     pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
         let op = self.operation(account, request)?;
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         op.destination(&self.root, &self.bindings, &settings)?;
         Ok(())
     }
@@ -651,7 +651,7 @@ impl Profile {
         id: u64,
     ) -> io::Result<bool> {
         let account = source.catalog.account();
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
         let Pair { remote, mode, .. } = settings.pairs[pair];
         if mode != Mode::Download {
@@ -689,7 +689,9 @@ impl Profile {
         Ok(true)
     }
 
-    /// Drop some requests that no longer fit, or that got the name of an overwritten file.
+    /// Drop some requests that no longer fit, or that got the name of an overwritten file. A
+    /// running one ends only for a new version or an exclude rule. Every other mismatch can pass
+    /// before its last byte, and the end checks again.
     fn drop_unfit(
         &mut self,
         key: &[u8],
@@ -704,7 +706,11 @@ impl Profile {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
             let renewed = renewed.contains(&op.mapping.id);
             let current = catalog.version(op.mapping.id) == Some(op.content) && !renewed;
-            if self.running.contains(&id) && !current {
+            let folder = op.subfolder.as_ref();
+            let root = folder.map_or(op.directory.parent, |folder| folder.root);
+            let excluded = catalog.folder_of(root, op.mapping.id).is_some()
+                && !scan.files.contains(&op.mapping.id);
+            if self.running.contains(&id) && (!current || excluded) {
                 unfit.running.insert(id, op.local_path());
             } else if op.resumable_download()
                 && !op.claimed()
@@ -743,7 +749,7 @@ impl Profile {
         if !planned {
             return Ok(false);
         }
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         match op.destination(&self.root, &self.bindings, &settings) {
             Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
             _ => Ok(true),
@@ -846,7 +852,7 @@ impl Profile {
     /// Give the waiting downloads of one folder pair new attempts.
     pub fn retry_downloads(&mut self, account: u64, pair: &str) -> io::Result<()> {
         self.running()?;
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         if !settings.pairs.contains_key(pair) {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
@@ -875,7 +881,7 @@ impl Profile {
 
     /// Drop automatic downloads of folder pairs that are no longer configured.
     pub fn drop_orphans(&mut self, account: u64) -> io::Result<()> {
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;

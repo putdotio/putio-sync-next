@@ -219,7 +219,10 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
 pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
     use folders::Forbidden as Core;
     use sync_client::Refusal;
-    Ok(match folders::forbidden(&error).cloned().ok_or(error)? {
+    let Some(reason) = folders::forbidden(&error).cloned() else {
+        return Err(error);
+    };
+    Ok(match reason {
         Core::Path => Refusal::Path,
         Core::WholeDrive => Refusal::WholeDrive,
         Core::Characters => Refusal::Characters,
@@ -238,7 +241,8 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::Nested(path) => Refusal::Nested { path },
         Core::OtherPair(pair, reason) => Refusal::OtherPair { pair, reason },
         Core::NameTaken(pair) => Refusal::NameTaken { pair },
-        Core::SettingsChanged => Refusal::SettingsChanged,
+        // The daemon alone has this text.
+        Core::SettingsChanged => return Err(error),
         Core::NoPair(name, known) => Refusal::NoPair { name, known },
     })
 }

@@ -644,7 +644,7 @@ impl Downloads {
         profile: &mut Profile,
         after: Option<u64>,
     ) -> io::Result<Snapshot> {
-        let mut snapshot = owner.look(profile)?;
+        let mut snapshot = owner.peek(profile)?;
         let line = self.show(profile, &mut snapshot);
         snapshot.warning = snapshot.warning.or(line);
         if after.is_none() {

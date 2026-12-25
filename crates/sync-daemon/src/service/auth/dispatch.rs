@@ -309,10 +309,9 @@ impl Owner {
     }
 
     /// The state now, also with what is wrong in the settings.
-    pub(in crate::service) fn look(&self, profile: &mut Profile) -> io::Result<Snapshot> {
-        let broken = profile.refresh().err().map(|error| error.to_string());
+    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
         let mut snapshot = self.glance(profile)?;
-        snapshot.warning = snapshot.warning.or(broken);
+        snapshot.warning = snapshot.warning.or_else(|| profile.unused());
         Ok(snapshot)
     }
 
@@ -474,6 +473,7 @@ impl Owner {
             // A failure must not keep Sync stopped, or neither the automatic tries nor `restore`
             // and `login` could repair it. The reply names the problem.
             if !stopped {
+                let _ = profile.refresh();
                 let _ = self.verify_folders(profile).await;
             }
             profile.stop(stopped)?;
@@ -491,8 +491,21 @@ impl Owner {
                 "Sync is stopped. Run \"putio-sync start\".",
             ));
         }
+        if matches!(
+            command,
+            Command::Plan { .. }
+                | Command::More { .. }
+                | Command::Retry { .. }
+                | Command::RestoreDeleted { .. }
+        ) {
+            // These go on with the settings in use.
+            let _ = profile.refresh();
+        }
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
+        }
+        if let Command::Apply { token } = &command {
+            profile.check_preview(token)?;
         }
         if matches!(
             command,

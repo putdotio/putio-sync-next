@@ -201,9 +201,15 @@ fn serve(
     let mut wakeups = auth::Wakeups::new(&inbox);
     let mut fetches = downloads::Downloads::new(schedule);
     let mut told = String::new();
+    // An edit from the time without Sync comes before the first download.
+    let _ = profile.refresh();
     loop {
         if let Some(log) = &mut log {
             log.trim();
+        }
+        if fetches.is_on() {
+            // `event` may never look while many small files arrive.
+            let _ = profile.watch();
         }
         if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
             if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
@@ -262,7 +268,7 @@ fn serve(
             if delay.is_some() {
                 sync_testkit::save_barrier(root, "UploadTimer")?;
             }
-            match runtime.block_on(event(&inbox, &mut fetches, delay)) {
+            match runtime.block_on(event(&inbox, &mut fetches, &mut profile, delay)) {
                 Some(incoming) => incoming,
                 None => continue,
             }
@@ -350,6 +356,10 @@ fn serve(
                 Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
                 _ => None,
             };
+            if !fetches.is_on() && matches!(command, Command::Snapshot) {
+                // Without downloads, nobody looks for edits.
+                let _ = profile.refresh();
+            }
             let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
                 .block_on(attend(&inbox, Some(response), &pending, work))
@@ -423,14 +433,18 @@ fn sign_in(
     }
 }
 
-/// Wait for the next command. `None` when a worker ended or the delay is over.
+/// Wait for the next command. `None` when a worker ended, the delay is over or the user edited the
+/// settings.
 async fn event(
     inbox: &Inbox,
     fetches: &mut downloads::Downloads,
+    profile: &mut Profile,
     delay: Option<Duration>,
 ) -> Option<io::Result<(Command, Responder)>> {
     let delay = delay.map(|delay| delay.min(Duration::from_secs(60)));
     let mut timer = std::pin::pin!(tokio::time::sleep(delay.unwrap_or_default()));
+    let mut look = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let looks = fetches.is_on();
     std::future::poll_fn(|cx| {
         if let Poll::Ready(incoming) = inbox.poll_request(cx) {
             return Poll::Ready(Some(incoming));
@@ -439,6 +453,12 @@ async fn event(
             || (delay.is_some() && timer.as_mut().poll(cx).is_ready())
         {
             return Poll::Ready(None);
+        }
+        while looks && look.as_mut().poll(cx).is_ready() {
+            let Some(next) = profile.watch() else {
+                return Poll::Ready(None);
+            };
+            look.as_mut().reset(tokio::time::Instant::now() + next);
         }
         Poll::Pending
     })
@@ -710,11 +730,13 @@ impl UploadIo<'_> {
                 );
                 let profile = control.profile();
                 let account = self.catalog.account();
-                let warning = profile
+                let lost = profile
                     .operation(account, active)
                     .and_then(|op| profile.plan_root(account, &op.directory.pair))
-                    .err()
-                    .map(|err| err.to_string());
+                    .err();
+                let warning = profile
+                    .unused()
+                    .or_else(|| lost.map(|error| error.to_string()));
                 #[cfg(feature = "fixture")]
                 let operation = profile.latest(account)?.map(recovery::view);
                 #[cfg(not(feature = "fixture"))]
@@ -881,7 +903,8 @@ fn handle(
             if let Some(catalog) = catalog {
                 operation = profile.latest(catalog.account())?.map(recovery::view);
             }
-            profile.refresh().err().map(|err| err.to_string())
+            // Clients ask often, and an editor can save in several steps.
+            profile.unused()
         }
         #[cfg(feature = "fixture")]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
