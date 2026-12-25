@@ -61,6 +61,15 @@ jobs:
         with:
           ref: ${{ env.REVISION }}
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-macos-
       - name: Fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
