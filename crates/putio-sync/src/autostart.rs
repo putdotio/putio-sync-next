@@ -7,9 +7,12 @@ use crate::failure::{Failure, reason};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Once, OnceLock};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 /// The lab sets another name, so that its test never changes the service of a user.
 pub static LABEL: OnceLock<&str> = OnceLock::new();
@@ -42,13 +45,24 @@ pub enum Runs {
 }
 
 impl Runs {
+    /// What will happen, before the user agrees to it.
+    pub fn plan(&self) -> &str {
+        match self {
+            Self::Always => "Sync will start when this computer starts.",
+            Self::WhileLoggedIn => {
+                "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
+            }
+            Self::Refused(why) => why,
+        }
+    }
+
     /// What the user can change, in one line.
     pub fn hint(&self) -> Option<&str> {
         match self {
             Self::Always => None,
-            Self::WhileLoggedIn => {
-                Some("Sync ends when you log out. To keep it on, run: loginctl enable-linger")
-            }
+            Self::WhileLoggedIn => Some(
+                "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger",
+            ),
             Self::Refused(why) => Some(why),
         }
     }
@@ -81,9 +95,37 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
     fs::rename(staged, path)
 }
 
-fn quiet(program: &str, args: &[&str]) -> bool {
+/// A tool of the system, out of reach of a Ctrl-C in the terminal of the client.
+fn tool(program: &str, args: &[&str]) -> Process {
     let mut command = Process::new(program);
-    command.args(args).stdin(Stdio::null());
+    command.args(args).stdin(Stdio::null()).process_group(0);
+    command
+}
+
+/// Whether a question to the system succeeds, and its text. `None` when the answer takes too long.
+#[cfg(target_os = "linux")]
+fn ask(program: &str, args: &[&str]) -> Option<(bool, String)> {
+    let mut command = tool(program, args);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return Some((false, String::new()));
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Some((output.status.success(), text))
+}
+
+fn quiet(program: &str, args: &[&str]) -> bool {
+    let mut command = tool(program, args);
     let status = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     status.is_ok_and(|status| status.success())
 }
@@ -136,14 +178,38 @@ impl Autostart {
         self.state() != State::Missing
     }
 
-    /// Register the service from the next login on. This never starts or ends a daemon.
     /// The error says what to do on a system without login services. Sync works without one.
+    pub(crate) fn check(&self) -> Result<Runs, Failure> {
+        manager::check().map(|()| self.runs())
+    }
+
+    /// When the system runs this service.
+    pub(crate) fn runs(&self) -> Runs {
+        if self.lingers() == Some(true) {
+            Runs::Always
+        } else {
+            Runs::WhileLoggedIn
+        }
+    }
+
+    /// Whether the service outlives a logout. `None` when the system does not answer soon.
+    pub(crate) fn lingers(&self) -> Option<bool> {
+        manager::lingers(self)
+    }
+
+    /// Like [`Self::running`], but `None` when the system does not answer soon.
+    pub(crate) fn active(&self) -> Option<bool> {
+        manager::active(self)
+    }
+
+    /// Register the service from the next login on. This never starts or ends a daemon.
     pub(crate) fn register(&self) -> Result<Runs, Failure> {
-        manager::check()?;
+        let runs = self.check()?;
         self.write()?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
-        })
+        })?;
+        Ok(runs)
     }
 
     /// Whether the system runs the daemon of this service now.
@@ -220,8 +286,7 @@ impl Autostart {
 
 #[cfg(target_os = "macos")]
 mod manager {
-    use super::{Autostart, Failure, Runs, label, quiet};
-    use std::process::Command as Process;
+    use super::{Autostart, Failure, label, quiet, tool};
     use std::time::Duration;
 
     pub const ENDING: &str = ".plist";
@@ -237,8 +302,9 @@ mod manager {
 
     /// What launchd knows about the loaded agent.
     fn loaded(service: &Autostart) -> Option<String> {
-        let mut command = Process::new(LAUNCHCTL);
-        let output = command.args(["print", &target(service)]).output().ok()?;
+        let output = tool(LAUNCHCTL, &["print", &target(service)])
+            .output()
+            .ok()?;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         output.status.success().then_some(text)
     }
@@ -306,8 +372,17 @@ mod manager {
     }
 
     /// launchd reads the folder at the next login.
-    pub fn register(_: &Autostart) -> Result<Runs, Failure> {
-        Ok(Runs::Always)
+    pub fn register(_: &Autostart) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    /// The end of a terminal is no logout here.
+    pub fn lingers(_: &Autostart) -> Option<bool> {
+        Some(true)
+    }
+
+    pub fn active(service: &Autostart) -> Option<bool> {
+        Some(running(service))
     }
 
     /// An unload ends the daemon, so an agent with a running one stays loaded until the logout.
@@ -350,8 +425,7 @@ mod manager {
 
 #[cfg(target_os = "linux")]
 mod manager {
-    use super::{Autostart, Failure, Runs, label, quiet};
-    use std::process::Command as Process;
+    use super::{Autostart, Failure, ask, label, quiet, tool};
 
     pub const ENDING: &str = ".service";
     const SYSTEMCTL: &str = "systemctl";
@@ -389,8 +463,10 @@ mod manager {
 
     pub fn refuses(service: &Autostart) -> bool {
         service.program.contains(['"', '\'', '\\']) && {
-            let mut command = Process::new(SYSTEMCTL);
-            command.args(["--user", "show", "--property=LoadState", &unit()]);
+            let mut command = tool(
+                SYSTEMCTL,
+                &["--user", "show", "--property=LoadState", &unit()],
+            );
             let state = command.output().map(|output| output.stdout);
             state.is_ok_and(|state| state.trim_ascii() == b"LoadState=bad-setting")
         }
@@ -410,20 +486,22 @@ mod manager {
         }
     }
 
-    pub fn register(service: &Autostart) -> Result<Runs, Failure> {
+    pub fn register(_: &Autostart) -> Result<(), Failure> {
         reload();
         if !quiet(SYSTEMCTL, &["--user", "enable", &unit()]) {
             return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login.".into()));
         }
-        let mut command = Process::new("loginctl");
-        command.args(["show-user", &service.user.to_string(), "--property=Linger"]);
-        let output = command.output();
-        let lingers = output.is_ok_and(|output| output.stdout.trim_ascii() == b"Linger=yes");
-        Ok(if lingers {
-            Runs::Always
-        } else {
-            Runs::WhileLoggedIn
-        })
+        Ok(())
+    }
+
+    pub fn lingers(service: &Autostart) -> Option<bool> {
+        let user = service.user.to_string();
+        let (_, text) = ask("loginctl", &["show-user", &user, "--property=Linger"])?;
+        Some(text == "Linger=yes")
+    }
+
+    pub fn active(_: &Autostart) -> Option<bool> {
+        ask(SYSTEMCTL, &["--user", "is-active", &unit()]).map(|(active, _)| active)
     }
 
     pub fn running(_: &Autostart) -> bool {
