@@ -919,7 +919,7 @@ impl State {
                 let id = form.get("file_ids")?.parse().ok()?;
                 match self.library.remove(id) {
                     Ok(()) => ok(json!({"status": "OK", "skipped": 0, "cursor": null})),
-                    Err(_) => Some(refuse(StatusCode::NOT_FOUND, "FileNotFound")),
+                    Err(_) => Some(refuse(StatusCode::NOT_FOUND, "NotFound")),
                 }
             }
             ("GET", "account/info") => {
@@ -938,7 +938,7 @@ impl State {
                     None if id == ROOT => {
                         json(StatusCode::OK, json!({"status": "OK", "file": root()}))
                     }
-                    None => refuse(StatusCode::NOT_FOUND, "FileNotFound"),
+                    None => refuse(StatusCode::NOT_FOUND, "NotFound"),
                 })
             }
             _ => None,
@@ -1013,7 +1013,7 @@ impl State {
         let folder = match self.library.node(parent) {
             Some(node) if node.file.is_none() => describe(parent, node),
             None if parent == ROOT => root(),
-            _ => return refuse(StatusCode::NOT_FOUND, "FileNotFound"),
+            _ => return refuse(StatusCode::NOT_FOUND, "NotFound"),
         };
         let mut items: Vec<_> = self.library.children(parent).collect();
         items.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
@@ -1041,7 +1041,7 @@ impl State {
     fn create_folder(&mut self, parent: u64, name: &str) -> Reply {
         let folder = self.library.node(parent);
         if parent != ROOT && folder.is_none_or(|node| node.file.is_some()) {
-            return refuse(StatusCode::NOT_FOUND, "FileNotFound");
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
         }
         if name.is_empty()
             || self
@@ -1058,7 +1058,7 @@ impl State {
 
     fn rename(&mut self, id: u64, name: &str) -> Reply {
         let Some(parent) = self.library.node(id).map(|node| node.parent) else {
-            return refuse(StatusCode::NOT_FOUND, "FileNotFound");
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
         };
         let same = |(other, node): (u64, &Node)| {
             other != id && node.name.to_lowercase() == name.to_lowercase()
@@ -1074,7 +1074,7 @@ impl State {
         } else {
             return match self.library.rename(id, name) {
                 Ok(()) => json(StatusCode::OK, json!({"status": "OK"})),
-                Err(_) => refuse(StatusCode::NOT_FOUND, "FileNotFound"),
+                Err(_) => refuse(StatusCode::NOT_FOUND, "NotFound"),
             };
         };
         refuse(StatusCode::BAD_REQUEST, error)
@@ -1118,7 +1118,7 @@ impl State {
             return refuse(StatusCode::UNAUTHORIZED, "invalid_token");
         }
         if self.library.node(id).is_none_or(|node| node.file.is_none()) {
-            return refuse(StatusCode::NOT_FOUND, "FileNotFound");
+            return refuse(StatusCode::NOT_FOUND, "NotFound");
         }
         let mut reply = json(StatusCode::FOUND, Value::Null);
         let location = format!("https://{MEDIA}/download/{id}?u=lab&oauth_token={DOWNLOAD_TOKEN}");

@@ -98,6 +98,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: "a problem says what helps",
+        name: "a deleted put.io folder is a failed request",
+        file: CLIENT,
+        from: "Some(\"FileNotFound\" | \"NotFound\") =>",
+        to: "Some(\"FileNotFound\") =>",
+        catch: Catch::Test("short", "a_deleted_folder_does_not_stop_the_others"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
         name: "a web page can say that a put.io folder is gone",
         file: CATALOG,
         from: "== (Some(404), Some(ApiCode::FileNotFound)) =>",

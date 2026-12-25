@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, thread};
-use sync_client::{Command, Problem, Reason, State};
+use sync_client::{Command, Problem, Reason, Snapshot, State};
 use sync_lab::installed::{Answer, IDLE, Installed, OFF, answer, done, off};
 use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library, Link};
 
@@ -478,5 +478,65 @@ fn a_failed_command_keeps_the_folders() -> io::Result<()> {
         .library(|library| library.restore(case.remote))?;
     Gone::reaches(&daemon, State::UpToDate)?;
     assert!(case.local.join("a.mkv").exists());
+    Ok(())
+}
+
+#[test]
+fn a_deleted_folder_does_not_stop_the_others() -> io::Result<()> {
+    let mut library = Library::new(27);
+    let [films, shows] = ["Films", "shows"].map(|name| library.folder(0, name));
+    library.file(films, "a.mkv", 1_000);
+    library.file(shows, "b.mkv", 1_000);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, Duration::from_millis(100)));
+    let mut daemon = lab.headless(&lab.cloud.token())?;
+    let (deleted, healthy) = (lab.local("films")?, lab.local("shows")?);
+    daemon.pair("films", &deleted, films)?;
+    let added = daemon.call(Command::Add {
+        account: ACCOUNT,
+        remote: shows,
+        local: healthy.clone(),
+    })?;
+    let Some(sync_client::Answer::Add(added)) = added.answer else {
+        panic!("{added:?}");
+    };
+    daemon.call(Command::Apply { token: added.token })?;
+    let waits = |daemon: &Daemon, wanted: [State; 2]| -> io::Result<Snapshot> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let seen = daemon.call(Command::Snapshot)?;
+            let pairs = seen.folders.iter().flat_map(|all| &all.pairs);
+            let states: Vec<_> = pairs.map(|pair| pair.state).collect();
+            if states == wanted.map(Some) {
+                return Ok(seen);
+            }
+            assert!(Instant::now() < deadline, "{seen:?}, not {wanted:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    waits(&daemon, [State::UpToDate; 2])?;
+
+    lab.cloud.library(|library| library.remove(films))?;
+    for (restart, name) in [(false, "c.mkv"), (true, "d.mkv")] {
+        if restart {
+            drop(daemon);
+            daemon = lab.headless(&lab.cloud.token())?;
+        }
+        waits(&daemon, [State::Unavailable, State::UpToDate])?;
+        lab.cloud
+            .library(|library| library.file(shows, name, 1_000));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !healthy.join(name).exists() {
+            assert!(Instant::now() < deadline, "{name} did not arrive");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seen = waits(&daemon, [State::Unavailable, State::UpToDate])?;
+        let warning = seen.warning.expect("a problem");
+        let advice = "is gone. Restore it there, or run \"putio-sync remove films\".";
+        assert!(warning.ends_with(advice), "{warning}");
+        assert_eq!(seen.problems, 1);
+        assert!(deleted.join("a.mkv").exists() && healthy.join("b.mkv").exists());
+    }
+    assert!(healthy.join("c.mkv").exists());
     Ok(())
 }
