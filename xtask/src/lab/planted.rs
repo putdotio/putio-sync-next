@@ -453,8 +453,8 @@ const BUGS: &[Bug] = &[
         breaks: FIRST,
         name: "a command waits for the next automatic sign-in",
         file: DISPATCH,
-        from: "| Command::Retry { .. }\n        ) {",
-        to: "| Command::Retry { .. }\n        ) && false {",
+        from: "            self.sign_in().await?;\n        }\n        let (command, answer) = match command {",
+        to: "            let _ = self.sign_in();\n        }\n        let (command, answer) = match command {",
         catch: Catch::Test("sign_in", "commands_work_at_once_during_a_wait"),
     },
     Bug {
