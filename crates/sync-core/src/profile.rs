@@ -26,6 +26,9 @@ const CONFLICT: &str =
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
+const DAMAGED: &str = "Its saved state is damaged. To begin again, rename the folder of Sync and run start. Files that you deleted on this computer can download again.";
+const NO_ACCESS: &str =
+    "It has no access to the files in its folder. Check their owner, and allow it with chmod 600.";
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
@@ -114,6 +117,39 @@ fn own(root: &Path) -> io::Result<File> {
         .open(root.join("owner.lock"))?;
     lock(&file)?;
     Ok(file)
+}
+
+/// Why the profile does not open until somebody changes it. `None` when a later try can succeed.
+pub fn refusal(error: &io::Error) -> Option<String> {
+    use rustix::io::Errno;
+    if let Some(error) = error.get_ref().and_then(|error| error.downcast_ref()) {
+        return journal::refusal(error).map(str::to_owned);
+    }
+    let passes = matches!(
+        error.kind(),
+        io::ErrorKind::ResourceBusy
+            | io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+            | io::ErrorKind::OutOfMemory
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || matches!(
+        Errno::from_io_error(error),
+        Some(Errno::IO | Errno::MFILE | Errno::NFILE)
+    );
+    let denied = error.raw_os_error().is_some() && error.kind() == io::ErrorKind::PermissionDenied;
+    (!passes).then(|| {
+        if denied {
+            NO_ACCESS.into()
+        } else {
+            error.to_string()
+        }
+    })
+}
+
+fn damaged<E>(_: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, DAMAGED)
 }
 
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
@@ -263,11 +299,9 @@ impl Profile {
         let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
         {
             Ok(record) => {
-                let (revision, active) = record
-                    .split_once('\n')
-                    .ok_or_else(|| io::Error::other("Invalid checkpoint."))?;
+                let (revision, active) = record.split_once('\n').ok_or_else(|| damaged(()))?;
                 let checkpoint = match active.strip_prefix('\0') {
-                    Some(json) => serde_json::from_str::<Checkpoint>(json)?,
+                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(damaged)?,
                     None => Checkpoint {
                         active: active.to_owned(),
                         bindings: Bindings::default(),
@@ -277,7 +311,7 @@ impl Profile {
                 };
                 checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
                 (
-                    revision.parse().map_err(io::Error::other)?,
+                    revision.parse().map_err(damaged)?,
                     checkpoint.active,
                     checkpoint.bindings,
                     checkpoint.prepared,

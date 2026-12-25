@@ -10,19 +10,24 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Duration;
-use sync_client::{LOG, OWNED, SOCKET, STOPPED, UNUSED, check_profile};
-use sync_core::profile::{save_stop, saved_stop};
+use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
+use sync_core::profile::{refusal, save_stop, saved_stop};
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
 const LONGEST: u64 = 1024 * 1024;
 
 pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
-    check_profile(root)?;
+    if flag != "--background" {
+        check_profile(root)?;
+    }
     let result = match flag.to_str() {
         Some("--background") => {
             // Leave the terminal of the client. The login service already gives a session.
             let _ = rustix::process::setsid();
-            let mut log = Log::open(root)?;
+            let mut log = match check_profile(root).and_then(|()| Log::open(root)) {
+                Ok(log) => log,
+                Err(error) => return refused(error),
+            };
             log.trim();
             // The other files of a damaged profile must not bring a stopped service back.
             match stopped(root) {
@@ -52,11 +57,19 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             exit(UNUSED)
         }
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{}", refusal(&error).unwrap_or_else(|| error.to_string()));
             exit(1)
         }
         Ok(()) => Ok(()),
     }
+}
+
+/// End without a failure when only a change of the profile helps, because a login service starts
+/// the daemon again after each failure.
+pub(super) fn refused(error: io::Error) -> io::Result<()> {
+    let why = refusal(&error).ok_or(error)?;
+    eprintln!("{REFUSED}{why}");
+    Ok(())
 }
 
 /// Whether the user stopped Sync. A command that reads or saves the stop owns the profile for a

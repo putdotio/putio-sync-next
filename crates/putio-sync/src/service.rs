@@ -9,7 +9,8 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end, check_profile, wire,
+    Command, LOG, OWNED, REFUSED, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
+    check_profile, wire,
 };
 
 const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
@@ -211,25 +212,49 @@ impl Service {
     fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
         match status.code() {
             Some(OWNED) => Ok(()),
-            Some(0) => Err(Failure::Failed(STOPPED_TEXT.into())),
+            Some(0) => Err(Failure::Failed(match self.refused(log) {
+                Some(why) => format!("{REFUSED}{why}"),
+                None => STOPPED_TEXT.into(),
+            })),
             _ => Err(self.log_says(log)),
         }
     }
 
-    /// Why the service that started after `log` ended.
-    fn log_says(&self, (file, end): (u64, u64)) -> Failure {
+    /// The last line of the log after this end.
+    fn log_line(&self, (file, end): (u64, u64)) -> Result<String, Failure> {
         let path = self.profile.join(LOG);
         let meta = fs::symlink_metadata(&path);
         if meta.as_ref().is_ok_and(|meta| !meta.is_file()) {
-            return self.taken(LOG);
+            return Err(self.taken(LOG));
         }
         let start = if meta.is_ok_and(|meta| meta.ino() == file) {
             end
         } else {
             0
         };
-        let line = last_line(&tail(&path, start).unwrap_or_default());
-        failed(&format!("{line}\nMore: \"{}\"", path.display()))
+        match tail(&path, start) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Err(self.unusable(&format!("It has no access to \"{LOG}\" there.")))
+            }
+            text => Ok(last_line(&text.unwrap_or_default())),
+        }
+    }
+
+    /// Why the service that started after `log` ended.
+    fn log_says(&self, log: (u64, u64)) -> Failure {
+        let path = self.profile.join(LOG);
+        self.log_line(log).map_or_else(
+            |failure| failure,
+            |line| failed(&format!("{line}\nMore: \"{}\"", path.display())),
+        )
+    }
+
+    /// Why the last service could not use its profile.
+    fn refused(&self, log: (u64, u64)) -> Option<String> {
+        match self.log_line(log) {
+            Ok(line) => line.strip_prefix(REFUSED).map(str::to_owned),
+            Err(failure) => Some(failure.text().into()),
+        }
     }
 
     /// Join the service, or start it. Of several that start together, one stays.
@@ -315,16 +340,21 @@ impl Service {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
                 return Ok(snapshot);
             }
+            let idle = |why: &str| format!("Sync is not running. {why}");
             let text = match self.saved("--is-stopped") {
-                Ok(Saved::Stopped) => STOPPED_TEXT,
+                Ok(Saved::Stopped) => STOPPED_TEXT.into(),
                 Ok(Saved::Busy) if Instant::now() < deadline => {
                     thread::sleep(POLL);
                     continue;
                 }
-                Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.",
-                _ => "Sync is not running. Run \"putio-sync start\".",
+                Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.".into(),
+                _ => idle(
+                    self.refused((0, 0))
+                        .as_deref()
+                        .unwrap_or("Run \"putio-sync start\"."),
+                ),
             };
-            return Err(Failure::NotRunning(text.into()));
+            return Err(Failure::NotRunning(text));
         }
     }
 }

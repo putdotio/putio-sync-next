@@ -65,13 +65,20 @@ fn open(
         });
     }
     #[cfg(feature = "fixture")]
-    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))
-        .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
+    let opened = Profile::open_with(root, |phase| recovery::barrier(root, phase))
+        .inspect_err(|_| eprintln!("Opening fixture profile failed."));
     #[cfg(not(feature = "fixture"))]
-    let profile = Profile::open(root)?;
-    if log.is_some() && profile.runtime()?.1 {
-        eprintln!("{}", background::ENDS);
-        return Ok(());
+    let opened = Profile::open(root);
+    let profile = match opened {
+        Err(error) if log.is_some() => return background::refused(error),
+        opened => opened?,
+    };
+    if log.is_some() {
+        if profile.runtime()?.1 {
+            eprintln!("{}", background::ENDS);
+            return Ok(());
+        }
+        eprintln!("Sync starts.");
     }
     #[cfg(feature = "fixture")]
     let catalog = {

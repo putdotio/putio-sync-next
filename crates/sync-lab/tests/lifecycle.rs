@@ -222,6 +222,88 @@ fn a_failed_test_leaves_no_process() -> io::Result<()> {
     Ok(())
 }
 
+/// A login service starts the daemon again after each failure, so only a failure that can pass may
+/// end with one.
+#[test]
+fn a_profile_that_cannot_open_ends_the_service_with_a_reason() -> io::Result<()> {
+    const DAMAGED: &str = "Its saved state is damaged. To begin again, rename the folder";
+    let sync = installed(Library::new(17))?;
+    let profile = sync.profile();
+    let write = |name: &str, bytes: &[u8]| fs::write(profile.join(name), bytes);
+    let version = |change: i64| -> io::Result<()> {
+        let db = rusqlite::Connection::open(profile.join("runtime.sqlite"));
+        let db = db.map_err(io::Error::other)?;
+        let now: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        db.pragma_update(None, "user_version", now + change)
+            .map_err(io::Error::other)
+    };
+    let lock = |mode| {
+        let mode = Permissions::from_mode(mode);
+        fs::set_permissions(profile.join("owner.lock"), mode)
+    };
+    for case in [
+        "sync.db",
+        "runtime.sqlite",
+        "owner.lock",
+        "newer",
+        "sync.log",
+    ] {
+        sync.start()?;
+        sync.kill()?;
+        let (saved, wanted) = match case {
+            "owner.lock" => {
+                lock(0o000)?;
+                (Vec::new(), "allow it with chmod 600")
+            }
+            "newer" => {
+                version(100)?;
+                (Vec::new(), "Update Sync")
+            }
+            "sync.log" => {
+                fs::remove_file(profile.join(case))?;
+                fs::create_dir(profile.join(case))?;
+                (Vec::new(), "Another file has the name \"sync.log\"")
+            }
+            name => {
+                let saved = fs::read(profile.join(name))?;
+                write(name, &[7; 5000])?;
+                (saved, DAMAGED)
+            }
+        };
+        let mut service = sync.command("sync-daemon");
+        let service = service.arg(&profile).arg("--background").spawn()?;
+        assert_eq!(answer(service)?.code, Some(0), "{case}");
+        let status = sync.cli(&["status"])?;
+        assert_eq!(status.code, Some(3), "{case}: {status:?}");
+        assert!(status.out.contains(wanted), "{case}: {status:?}");
+        let start = sync.cli(&["start"])?;
+        assert_eq!(start.code, Some(1), "{case}: {start:?}");
+        assert!(start.err.contains(wanted), "{case}: {start:?}");
+        match case {
+            "owner.lock" => lock(0o600)?,
+            "newer" => version(-100)?,
+            "sync.log" => fs::remove_dir(profile.join(case))?,
+            name => write(name, &saved)?,
+        }
+        sync.start()?;
+        sync.kill()?;
+        assert_eq!(sync.cli(&["status"])?, off(IDLE), "{case}");
+    }
+    fs::set_permissions(&profile, Permissions::from_mode(0o755))?;
+    let mut service = sync.command("sync-daemon");
+    let service = service.arg(&profile).arg("--background").spawn()?;
+    assert_eq!(answer(service)?.code, Some(0), "an open folder");
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    let mut service = sync.command("sync-daemon");
+    let service = service.arg(&profile).arg("--background").spawn()?;
+    sync.settles("no service", 1)?;
+    sync.kill_once()?;
+    assert_ne!(answer(service)?.code, Some(0), "a crash looks like an end");
+    Ok(())
+}
+
 /// Run the client in a terminal of its own, and collect what the user sees.
 fn in_terminal(sync: &Installed, args: &[&str]) -> io::Result<(Child, File, Arc<Mutex<String>>)> {
     let (mut main, mut side) = (0, 0);

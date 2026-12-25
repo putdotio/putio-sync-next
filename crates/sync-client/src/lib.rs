@@ -10,8 +10,8 @@ pub mod wire;
 pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, PATIENCE, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end, check_profile,
-    received, request, respond,
+    LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
+    check_profile, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -300,6 +300,8 @@ mod unix {
     pub const SOCKET: &str = "owner.sock";
     /// The output of a service that runs in the background.
     pub const LOG: &str = "sync.log";
+    /// The log line of a background service that cannot use its profile begins with this.
+    pub const REFUSED: &str = "Sync could not start. ";
     /// How long a client waits for a sign of life. The lab sets a shorter time.
     pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.

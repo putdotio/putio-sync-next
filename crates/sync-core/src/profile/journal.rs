@@ -245,6 +245,24 @@ fn invalid() -> io::Error {
     io::Error::other("Check the profile journal and owner identity before restarting.")
 }
 
+/// See [`super::refusal`].
+pub(super) fn refusal(error: &rusqlite::Error) -> Option<&'static str> {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(
+            ErrorCode::DiskFull
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::OutOfMemory
+            | ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked,
+        ) => None,
+        Some(ErrorCode::CannotOpen | ErrorCode::PermissionDenied | ErrorCode::ReadOnly) => {
+            Some(super::NO_ACCESS)
+        }
+        _ => Some(super::DAMAGED),
+    }
+}
+
 fn sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
