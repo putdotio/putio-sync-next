@@ -1,4 +1,4 @@
-use super::Filters;
+use super::{Filters, Twin};
 use crate::planner::Version;
 pub use putio_sdk::FileId;
 use std::borrow::Cow;
@@ -232,6 +232,33 @@ impl Catalog {
         }
         let found = found.into_iter();
         found.filter_map(|(at, file)| Some((at, file?))).collect()
+    }
+
+    /// Another item in the same folder that needs the same name here, for each of these items.
+    pub(super) fn twins(&self, root: u64, ids: &BTreeSet<u64>) -> BTreeMap<u64, Twin> {
+        let place = |node: &Node| {
+            let name = node.path.file_name()?.to_str()?;
+            Some((node.parent?, crate::filenames::local_key(name)))
+        };
+        let wanted = ids.iter().filter_map(|id| self.entries.get(id));
+        let parents: BTreeSet<_> = wanted.filter_map(|node| node.parent).collect();
+        let mut places = BTreeMap::<_, Vec<_>>::new();
+        for (&id, node) in &self.entries {
+            if node.parent.is_some_and(|parent| parents.contains(&parent))
+                && let Some(place) = place(node)
+            {
+                places.entry(place).or_default().push((id, node));
+            }
+        }
+        let base = self.entries.get(&root).map(|node| &node.path);
+        let twin = |&id: &u64| {
+            let near = places.get(&place(self.entries.get(&id)?)?)?;
+            let (_, node) = near.iter().find(|(other, _)| *other != id)?;
+            let listed = node.path.strip_prefix(base?).ok()?.to_owned();
+            let folder = node.directory;
+            Some((id, Twin { listed, folder }))
+        };
+        ids.iter().filter_map(twin).collect()
     }
 
     /// Whether an item lies anywhere below this folder.

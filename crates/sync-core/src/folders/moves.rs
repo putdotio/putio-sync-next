@@ -70,6 +70,13 @@ pub struct Kept {
     pub reason: Reason,
 }
 
+/// Another put.io item in the same folder that needs the same name here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Twin {
+    pub listed: PathBuf,
+    pub folder: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reason {
     Edited,
@@ -106,9 +113,9 @@ pub enum Reason {
     /// Nothing tells why the file is not here. The next comparison can.
     Unclear,
     /// This computer needs another name for the folder, or another item has its name.
-    FolderName,
+    FolderName(Option<Twin>),
     /// put.io lists several items with this path, or one that can replace several known files.
-    SamePath,
+    SamePath(Option<Twin>),
     /// put.io lists no checksum yet.
     Unlisted,
 }

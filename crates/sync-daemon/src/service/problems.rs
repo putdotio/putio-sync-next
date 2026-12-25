@@ -6,10 +6,11 @@ use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::time::{Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{Kept, Reason as Cause};
+use sync_core::folders::{Kept, Reason as Cause, Twin};
 use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
@@ -40,6 +41,26 @@ pub(super) fn trouble(action: &str, reason: Reason, error: &io::Error) -> Proble
 
 fn clock(at: Instant) -> SystemTime {
     SystemTime::now() + at.saturating_duration_since(Instant::now())
+}
+
+/// Two put.io items that need the same name here.
+fn clash(listed: &Path, folder: bool, twin: &Twin) -> String {
+    let kind = |folder| if folder { "folder" } else { "file" };
+    let (one, other) = (kind(folder), kind(twin.folder));
+    let (path, name) = (listed.display(), twin.listed.display());
+    let same = same_text(&path.to_string(), &name.to_string());
+    let items = match (same, folder == twin.folder) {
+        (true, true) => format!("put.io has several {one}s with the path {path}"),
+        (true, false) => format!("put.io has a file and a folder with the path {path}"),
+        _ => format!("The {one} {path} and the {other} {name} on put.io need the same name here"),
+    };
+    if folder || twin.folder {
+        format!("{items}, and only one can have it. Rename one of them on put.io.")
+    } else {
+        format!(
+            "{items}, and Sync cannot tell which one replaces the file here. Rename all but one on put.io."
+        )
+    }
 }
 
 /// Why the last survey left something alone, and what the user can do.
@@ -172,22 +193,19 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 "Sync cannot tell yet why {path} is not here. It compares the folders again at the next check."
             ),
         ),
-        Cause::FolderName => (
+        Cause::FolderName(Some(twin)) => (Reason::FolderName, clash(&kept.listed, true, twin)),
+        Cause::FolderName(None) => (
             Reason::FolderName,
             format!(
                 "The folder {listed} cannot have that name here, or another item has it. Rename the folder on put.io."
             ),
         ),
-        Cause::SamePath => (
+        Cause::SamePath(Some(twin)) => (Reason::SamePath, clash(&kept.listed, false, twin)),
+        Cause::SamePath(None) => (
             Reason::SamePath,
-            match kept.files {
-                1 => format!(
-                    "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
-                ),
-                _ => format!(
-                    "put.io has several items with the path {path}. Rename all but one on put.io."
-                ),
-            },
+            format!(
+                "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
+            ),
         ),
         Cause::Unlisted => (
             Reason::NoChecksum,

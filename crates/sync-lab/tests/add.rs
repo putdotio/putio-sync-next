@@ -4,7 +4,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
-use sync_client::{Addition, Amount, Answer, Command, Refusal, Removal, Skipped};
+use sync_client::{Action, Addition, Amount, Answer, Command, Refusal, Removal, Skipped};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -867,6 +867,47 @@ fn a_file_that_put_io_renamed_meanwhile_counts_as_here() -> io::Result<()> {
     apply(&daemon, &added.token)?;
     wait("the file did not get its new name", || {
         local.join("new.mkv").exists() && !local.join("old.mkv").exists()
+    });
+    Ok(())
+}
+
+#[test]
+fn files_that_wait_for_a_name_are_not_a_download() -> io::Result<()> {
+    let mut library = Library::new(41);
+    let films = library.folder(0, "Films");
+    library.file(films, "other.mkv", 10);
+    let old = library.file(films, "film.mkv", 20);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    let sizes = |name: &str| fs::metadata(local.join(name)).map_or(0, |file| file.len());
+    wait("the files did not arrive", || {
+        (sizes("film.mkv"), sizes("other.mkv")) == (20, 10)
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    let second = lab.cloud.library(|library| {
+        library.remove(old)?;
+        library.file(films, "film.mkv", 30);
+        io::Result::Ok(library.file(films, "Film.mkv", 40))
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(1, 10), amount(0, 0))
+    );
+    assert_eq!(added.skipped, [(Skipped::Conflict, 2)]);
+    apply(&daemon, &added.token)?;
+    let plan = daemon.settled_plan("Films")?;
+    let waits = plan.iter().filter(|item| item.action == Action::SamePath);
+    assert_eq!(waits.count(), 2, "{plan:?}");
+    assert_eq!(sizes("film.mkv"), 20);
+    lab.cloud
+        .library(|library| library.rename(second, "second.mkv"))?;
+    wait("the files still wait", || {
+        (sizes("film.mkv"), sizes("second.mkv")) == (30, 40)
     });
     Ok(())
 }

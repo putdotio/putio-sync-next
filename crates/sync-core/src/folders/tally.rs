@@ -133,8 +133,8 @@ pub(crate) fn tally(
             Action::Conflict | Action::Blocked(Blocked::Occupied) if folder => Reason::FolderTaken,
             Action::Blocked(Blocked::InvalidEntry | Blocked::PathLimit) => Reason::Unusable,
             Action::Unlisted => Reason::Unlisted,
-            Action::FolderName => Reason::FolderName,
-            Action::SamePath => Reason::SamePath,
+            Action::FolderName => Reason::FolderName(None),
+            Action::SamePath => Reason::SamePath(None),
             _ if folder => continue,
             // A copy at the old place of a file that put.io lists elsewhere now.
             Action::ReviewMissing(Side::Remote) => continue,
@@ -189,12 +189,12 @@ pub(crate) fn tally(
         let new = kept.len();
         let at = match next.reason {
             Reason::Unlisted => *unlisted.get_or_insert(new),
-            Reason::SamePath => {
+            Reason::SamePath(_) => {
                 next.path.clone_from(&next.listed);
                 let folded = catalog.folded_name(id);
                 *paths.entry((above.to_owned(), folded)).or_insert(new)
             }
-            Reason::FolderName => {
+            Reason::FolderName(_) => {
                 let here = item.path.parent().unwrap_or(Path::new(""));
                 (next.path, next.listed) = renamed(here, above);
                 let mut above = catalog.folders_above(root, id);
@@ -237,6 +237,18 @@ pub(crate) fn tally(
     }
     let mut at = 0..;
     kept.retain(|_| at.next().is_none_or(|at| !merged.contains(&at)));
+    let shared = kept.iter_mut().filter_map(|kept| match &mut kept.reason {
+        Reason::SamePath(twin) | Reason::FolderName(twin) => Some((kept.remote?, twin)),
+        _ => None,
+    });
+    let mut shared: Vec<_> = shared.collect();
+    if !shared.is_empty() {
+        let ids = shared.iter().map(|(id, _)| *id).collect();
+        let mut twins = catalog.twins(root, &ids);
+        for (id, twin) in &mut shared {
+            **twin = twins.remove(id);
+        }
+    }
     let total = scan.files.len() - deleted.len();
     debug_assert!(checking.len() + blocked.len() + missing.len() <= total);
     Tally {

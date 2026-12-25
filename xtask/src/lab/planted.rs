@@ -657,6 +657,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: REVIEW,
+        name: "files that wait for a name count as a download",
+        file: PROFILE,
+        from: "self.hold_shared(catalog, &mut poll)?;\n        Ok(Added {",
+        to: "Ok(Added {",
+        catch: Catch::Test("add", "files_that_wait_for_a_name_are_not_a_download"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "an item that waits for a name does not name the other one",
+        file: TALLY,
+        from: "**twin = twins.remove(id);",
+        to: "twins.remove(id);",
+        catch: Catch::Test("status", "items_with_one_name_here_name_each_other"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "Enter alone starts a download",
         file: FOLDER,
         from: "\"y\" | \"yes\"",

@@ -359,6 +359,101 @@ fn two_new_files_with_the_path_of_a_known_one_say_why_they_wait() -> io::Result<
     Ok(())
 }
 
+/// The items at `first` and `second` have one name here, and Sync knows an older file with it.
+#[test]
+fn items_with_one_name_here_name_each_other() -> io::Result<()> {
+    let cases = [
+        (
+            "film.mkv",
+            "film.mkv",
+            "film.mkv",
+            false,
+            ["several files", "film.mkv"],
+        ),
+        (
+            "film.mkv",
+            "Film.mkv",
+            "film.mkv",
+            false,
+            ["file Film.mkv", "file film.mkv"],
+        ),
+        (
+            "caf\u{e9}.mkv",
+            "caf\u{e9}.mkv",
+            "cafe\u{301}.mkv",
+            false,
+            ["several files", "caf"],
+        ),
+        (
+            "a_b.mkv",
+            "a_b.mkv",
+            "a\u{1}b.mkv",
+            false,
+            ["several files", "a_b.mkv"],
+        ),
+        ("Show", "Show", "SHOW", true, ["file Show", "folder SHOW"]),
+    ];
+    for (known, first, second, folder, names) in cases {
+        let what = format!("{first:?} and {second:?}");
+        let mut old = 0;
+        let case = Case::new(|library, remote| old = library.file(remote, known, 1_000))?;
+        let daemon = case.pair()?;
+        wait(&daemon, &what, at(State::UpToDate))?;
+        let before = fs::read(case.local.join(known))?;
+        let other = case.put(|library| {
+            library.remove(old)?;
+            library.file(case.remote, first, 2_000);
+            if !folder {
+                return io::Result::Ok(library.file(case.remote, second, 3_000));
+            }
+            let other = library.folder(case.remote, second);
+            library.file(other, "in.mkv", 3_000);
+            Ok(other)
+        })?;
+        look_again(&daemon)?;
+        let wanted: &[_] = match folder {
+            true => &[(Reason::FolderName, 1), (Reason::SamePath, 1)],
+            false => &[(Reason::SamePath, 2)],
+        };
+        let found = finds(&daemon, wanted)?;
+        for problem in &found {
+            let named = names.iter().all(|name| problem.text.contains(name));
+            assert!(named, "{what}: {}", problem.text);
+        }
+        assert_eq!(fs::read(case.local.join(known))?, before, "{what}");
+        case.put(|library| library.rename(other, "renamed"))?;
+        look_again(&daemon)?;
+        wait(&daemon, &what, at(State::UpToDate))?;
+        assert!(case.local.join("renamed").exists(), "{what}");
+        assert_ne!(fs::read(case.local.join(known))?, before, "{what}");
+    }
+    Ok(())
+}
+
+/// A folder that comes later cannot have the name of a file here.
+#[test]
+fn a_folder_with_the_name_of_a_file_names_the_file() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "Show", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let folder = case.put(|library| {
+        let folder = library.folder(case.remote, "Show");
+        library.file(folder, "in.mkv", 500);
+        folder
+    });
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
+    let text = &found[0].text;
+    assert!(text.contains("a file and a folder"), "{text}");
+    case.put(|library| library.rename(folder, "Series"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate))?;
+    assert!(case.local.join("Series/in.mkv").exists());
+    Ok(())
+}
+
 #[test]
 fn a_file_that_stays_at_its_old_place_is_one_problem() -> io::Result<()> {
     let mut ids = Vec::new();

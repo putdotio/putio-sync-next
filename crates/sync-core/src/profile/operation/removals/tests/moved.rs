@@ -378,7 +378,7 @@ pub(super) fn kept(pair: &mut Pair) -> io::Result<Vec<(String, Reason)>> {
     let read = || Ok(source.clone());
     let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
     let text = |path: PathBuf| path.to_str().expect("a path").to_owned();
-    let blocks = |reason: &Reason| matches!(reason, Reason::Conflict | Reason::FolderName);
+    let blocks = |reason: &Reason| matches!(reason, Reason::Conflict | Reason::FolderName(_));
     let kept = survey.kept.into_iter().filter(|kept| !blocks(&kept.reason));
     Ok(kept.map(|kept| (text(kept.path), kept.reason)).collect())
 }

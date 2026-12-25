@@ -473,12 +473,7 @@ impl Profile {
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
         self.planned = None;
         let mut poll = self.poll(catalog, &name)?;
-        if poll.mode == folders::Mode::Download {
-            let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
-            let gone = self.journal.gone(&key, catalog);
-            self.journal
-                .hold_shared(&key, catalog, &gone, &mut poll.items);
-        }
+        self.hold_shared(catalog, &mut poll)?;
         let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
@@ -487,6 +482,16 @@ impl Profile {
             items,
             changes,
         }))
+    }
+
+    fn hold_shared(&self, catalog: &Catalog, poll: &mut folders::Poll) -> io::Result<()> {
+        if poll.mode == folders::Mode::Download {
+            let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
+            let gone = self.journal.gone(&key, catalog);
+            self.journal
+                .hold_shared(&key, catalog, &gone, &mut poll.items);
+        }
+        Ok(())
     }
 
     fn unchanged(&self, observed: &str) -> bool {
@@ -797,7 +802,7 @@ impl Profile {
             .proposal(&token)
             .ok_or_else(|| io::Error::other(STALE))?;
         let preview = &proposal.preview;
-        let poll = preview.poll(
+        let mut poll = preview.poll(
             &self.root,
             folders::Request {
                 name: &name,
@@ -811,6 +816,7 @@ impl Profile {
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| self.history(catalog, root, identity, None, false),
         )?;
+        self.hold_shared(catalog, &mut poll)?;
         Ok(Added {
             create: preview.creates(&name),
             totals: preview.totals(&name, &poll)?,
