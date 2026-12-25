@@ -7,7 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
 use sync_lab::{Library, Link};
 
@@ -35,7 +35,7 @@ fn command(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Command> 
     script(&tools.join("systemctl"), &cases)?;
     script(
         &tools.join("loginctl"),
-        "[ -e \"$HOME/lingers\" ] && echo Linger=yes || echo Linger=no",
+        "[ -e \"$HOME/frozen\" ] && exec sleep 30\n[ -e \"$HOME/lingers\" ] && echo Linger=yes || echo Linger=no",
     )?;
     let path = format!("{}:/usr/bin:/bin", tools.display());
     let mut command = sync.command("putio-sync");
@@ -419,6 +419,78 @@ fn a_signal_never_ends_the_handover_halfway() -> io::Result<()> {
         assert_eq!(sync.cli(&["status"])?.code, Some(0), "{point}");
         assert!(!sync.profile().join("login.promised").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn a_service_that_starts_while_signals_wait_still_obeys_them() -> io::Result<()> {
+    let (sync, _) = signed_in(57, 10)?;
+    let first = sync.services()?;
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let added = with_systemd(&sync, " start) exit 1;;", &add)?;
+    assert_eq!(added.code, Some(0), "{added:?}");
+    let services = sync.services()?;
+    assert_eq!(services.len(), 1);
+    assert_ne!(services, first);
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(services[0], libc::SIGTERM) };
+    sync.settles("the service ignores SIGTERM", 0)
+}
+
+/// Sync runs already, so nothing but these questions can take long.
+#[test]
+fn a_system_that_does_not_answer_delays_nobody() -> io::Result<()> {
+    let (sync, _) = signed_in(58, 10)?;
+    let systemd = working(&sync, "");
+    let frozen = format!(" is-active) exec sleep 30;;\n{systemd}");
+    let soon = |systemd: &str, args: &[&str]| {
+        let start = Instant::now();
+        let answer = with_systemd(&sync, systemd, args)?;
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(15), "{args:?}: {time:?}");
+        Ok::<_, io::Error>(answer)
+    };
+    let running = done("Sync is running.\n");
+    assert_eq!(soon(&frozen, &["start"])?, running);
+    let logind = sync.home.path().join("frozen");
+    fs::write(&logind, "")?;
+    assert_eq!(soon(&systemd, &["start"])?, running);
+    let first = soon(&systemd, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(first, done(&format!("{MOVIES}{PLAN}Downloading.\n{ENDS}")));
+    let second = soon(&systemd, &["add", "/Music", "~/Music", "--yes"])?;
+    assert_eq!(second, done(&format!("{MUSIC}Downloading.\n")));
+    fs::remove_file(logind)?;
+    assert_eq!(soon(&frozen, &["start"])?, running);
+    Ok(())
+}
+
+/// The kill leaves a complete service, which the next login starts.
+#[test]
+fn a_login_after_a_killed_handover_ends_the_promise() -> io::Result<()> {
+    let (sync, _) = signed_in(59, 10)?;
+    let systemd = working(&sync, "");
+    let wants = sync.home.path().join(WANTS);
+    let link = wants.join(format!("{LABEL}.service"));
+    // systemd still completes the registration for the killed client.
+    let kill = format!(
+        "kill -s KILL $PPID; mkdir -p '{}'; ln -sf ../unit '{}'; exit",
+        wants.display(),
+        link.display()
+    );
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let killed = with_systemd(&sync, &at(&systemd, "enable", &kill), &add)?;
+    assert_eq!(killed.code, None, "{killed:?}");
+    wait("no registration", || Ok(link.symlink_metadata().is_ok()))?;
+    let promise = sync.profile().join("login.promised");
+    assert!(promise.exists());
+    // The login: systemd runs the service.
+    fs::write(sync.root.join("active"), "")?;
+    let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
+    assert_eq!(cli(&["status"])?.code, Some(0));
+    assert!(!promise.exists());
+    fs::remove_dir_all(&wants)?;
+    assert_eq!(cli(&["start"])?.code, Some(0));
+    assert_eq!(cli(&["autostart", "state"])?, done("Disabled\n"));
     Ok(())
 }
 

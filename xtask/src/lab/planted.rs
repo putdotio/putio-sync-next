@@ -1125,8 +1125,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "add says that a terminal can close whose logout ends Sync",
         file: FOLDER,
-        from: "let stays = if ends {",
-        to: "let stays = if false {",
+        from: "Some(false) => \" You can close",
+        to: "Some(_) => \" You can close",
         catch: Catch::Test("autostart", "only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close"),
     },
     Bug {
@@ -1141,8 +1141,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "a signal ends the handover halfway",
         file: HOLD,
-        from: "libc::SIG_BLOCK",
-        to: "libc::SIG_UNBLOCK",
+        from: "libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), &mut earlier)",
+        to: "libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals(), &mut earlier)",
         catch: Catch::Test("autostart", "a_signal_never_ends_the_handover_halfway"),
     },
     Bug {
@@ -1152,6 +1152,14 @@ const BUGS: &[Bug] = &[
         from: "self.own && self.profile.join(PROMISE).exists()",
         to: "false && self.own && self.profile.join(PROMISE).exists()",
         catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a service that add starts ignores every polite kill",
+        file: REACH,
+        from: "libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());",
+        to: "",
+        catch: Catch::Test("autostart", "a_service_that_starts_while_signals_wait_still_obeys_them"),
     },
 ];
 

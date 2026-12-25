@@ -276,7 +276,6 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         service.forget_promise();
     }
     applied?;
-    hold.iter().for_each(Hold::renew);
     let started = if added.download.files > 0 {
         "Downloading."
     } else {
@@ -304,13 +303,15 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
 pub fn closing(service: &Service, text: &str, login: Option<Result<Runs, Failure>>) -> String {
     let runs =
         login.map(|login| login.unwrap_or_else(|failure| Runs::Refused(failure.text().into())));
-    let ends = runs == Some(Runs::WhileLoggedIn) || service.ends_at_logout();
-    let stays = if ends {
-        ""
-    } else {
-        " You can close this terminal."
+    let ends = match runs {
+        Some(Runs::WhileLoggedIn) => Some(true),
+        _ => service.ends_at_logout(),
     };
-    let runs = runs.or(ends.then_some(Runs::WhileLoggedIn));
+    let stays = match ends {
+        Some(false) => " You can close this terminal.",
+        _ => "",
+    };
+    let runs = runs.or((ends == Some(true)).then_some(Runs::WhileLoggedIn));
     let line = runs.map(|runs| {
         let line = runs
             .hint()

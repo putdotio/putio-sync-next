@@ -1,6 +1,6 @@
 //! Find, start, join and end the service of one profile. The service owns every decision.
 
-use crate::autostart::{Autostart, Runs};
+use crate::autostart::{Autostart, Runs, State};
 use crate::failure::{Failure, reason};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -119,6 +119,14 @@ impl Service {
             Err(error) if own && error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(service.unusable(&reason(&error))),
             Ok(_) => check_profile(&service.profile)?,
+        }
+        // The next login can complete a killed handover. After that, only the user decides.
+        if service.has_promise()
+            && let Ok(Some(login)) = service.login()
+            && login.state() == State::Installed
+            && login.active() == Some(true)
+        {
+            service.forget_promise();
         }
         Ok(service)
     }
@@ -271,11 +279,15 @@ impl Service {
     fn launch(&self) -> Result<Child, Failure> {
         let mut command = self.command("--background")?;
         command.stderr(Stdio::null());
-        // SAFETY: setsid is safe between fork and exec. The daemon leaves the terminal before a
-        // Ctrl-C for the client can reach it.
+        // SAFETY: these calls are safe between fork and exec, and the set lives through them. The
+        // daemon leaves the terminal before a Ctrl-C for the client can reach it, and never
+        // inherits the signals that a [`Hold`](crate::hold::Hold) blocks.
         unsafe {
             command.pre_exec(|| {
                 libc::setsid();
+                let mut none = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
                 Ok(())
             })
         };
@@ -408,6 +420,8 @@ impl Service {
         // Another version is refused before anything changes.
         self.ask(Command::Snapshot)?;
         let runs = login.register()?;
+        // `start` completes the rest without the promise.
+        self.forget_promise();
         if login.running() {
             return Ok(runs);
         }
@@ -469,11 +483,13 @@ impl Service {
     }
 
     /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
-    /// SSH connection.
-    pub fn ends_at_logout(&self) -> bool {
+    /// SSH connection. `None` when the system does not answer soon.
+    pub fn ends_at_logout(&self) -> Option<bool> {
         // The service can run on without its file.
-        let login = self.autostart().ok().flatten();
-        login.is_some_and(|login| login.runs() == Runs::WhileLoggedIn && login.running())
+        match self.autostart() {
+            Ok(Some(login)) if !login.lingers()? => login.active(),
+            _ => Some(false),
+        }
     }
 
     /// Start the daemon through the login service, if the user has one.
