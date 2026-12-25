@@ -293,11 +293,13 @@ fn watch(service: &Service) -> io::Result<()> {
     let mut previous = String::new();
     let mut message = String::new();
     let mut proposal: Option<Snapshot> = None;
-    let mut lost: Option<(Instant, &str)> = None;
+    let mut lost: Option<(Instant, String)> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
-                lost = None;
+                if lost.take().is_some() {
+                    message.clear();
+                }
                 let shown = proposal.as_ref();
                 if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
                     render(shown)
@@ -308,16 +310,16 @@ fn watch(service: &Service) -> io::Result<()> {
             }
             Err(_) => {
                 proposal = None;
-                let fresh = lost.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
-                let seen = fresh.unwrap_or_else(|| {
-                    let stopped = service.stopped();
-                    (
-                        Instant::now(),
-                        stopped.unwrap_or("Disconnected. Reconnecting…"),
-                    )
+                let fresh = lost.take();
+                let fresh = fresh.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
+                let (since, why) = fresh.unwrap_or_else(|| {
+                    let why = service.off();
+                    let why = why.unwrap_or_else(|| "Disconnected. Reconnecting…".into());
+                    (Instant::now(), why)
                 });
-                lost = Some(seen);
-                seen.1.to_owned()
+                let shown = format!("{}{message}", visible(&why));
+                lost = Some((since, why));
+                shown
             }
         };
         if previous != current {
@@ -329,7 +331,9 @@ fn watch(service: &Service) -> io::Result<()> {
             Ok(line) => {
                 message.clear();
                 proposal = None;
-                if line.trim() != "status" {
+                if lost.is_some() {
+                    message.push_str("\nThis command was not sent, because Sync is not running.");
+                } else if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {

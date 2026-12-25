@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Snapshot, call};
-use sync_lab::Library;
 use sync_lab::installed::{IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
+use sync_lab::{ACCOUNT, Library};
 
 fn installed(library: Library) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -222,85 +222,278 @@ fn a_failed_test_leaves_no_process() -> io::Result<()> {
     Ok(())
 }
 
-/// A login service starts the daemon again after each failure, so only a failure that can pass may
-/// end with one.
+fn background(sync: &Installed, profile: &Path) -> io::Result<Option<i32>> {
+    let mut service = sync.command("sync-daemon");
+    let service = service.arg(profile).arg("--background").spawn()?;
+    Ok(answer(service)?.code)
+}
+
+fn sql(profile: &Path, text: &str) -> io::Result<()> {
+    let db = rusqlite::Connection::open(profile.join("runtime.sqlite"));
+    db.and_then(|db| db.execute_batch(text))
+        .map_err(io::Error::other)
+}
+
+/// The files of a profile, to undo what a test did to them.
+fn saved_files(profile: &Path) -> io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push((entry.path(), fs::read(entry.path())?));
+        }
+    }
+    Ok(files)
+}
+
+fn restore(profile: &Path, files: &[(std::path::PathBuf, Vec<u8>)]) -> io::Result<()> {
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for (path, bytes) in files {
+        fs::write(path, bytes)?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// A login service starts the daemon again after each failure.
 #[test]
-fn a_profile_that_cannot_open_ends_the_service_with_a_reason() -> io::Result<()> {
-    const DAMAGED: &str = "Its saved state is damaged. To begin again, rename the folder";
+fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
     let sync = installed(Library::new(17))?;
+    sync.start()?;
+    sync.kill()?;
     let profile = sync.profile();
-    let write = |name: &str, bytes: &[u8]| fs::write(profile.join(name), bytes);
-    let version = |change: i64| -> io::Result<()> {
-        let db = rusqlite::Connection::open(profile.join("runtime.sqlite"));
-        let db = db.map_err(io::Error::other)?;
-        let now: i64 = db
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(io::Error::other)?;
-        db.pragma_update(None, "user_version", now + change)
-            .map_err(io::Error::other)
+    let folder = profile.display();
+    let file = |name: &str| profile.join(name);
+    let write = |name: &str, bytes: &[u8]| fs::write(file(name), bytes);
+    let mode = |name: &str, mode| fs::set_permissions(file(name), Permissions::from_mode(mode));
+    let instead = |name: &str| {
+        let _ = fs::remove_file(file(name));
+        fs::create_dir(file(name))
     };
-    let lock = |mode| {
-        let mode = Permissions::from_mode(mode);
-        fs::set_permissions(profile.join("owner.lock"), mode)
+    let damaged = format!("The saved state of Sync in \"{folder}\" is damaged.");
+    let closed = |name: &str| {
+        format!("Sync has no access to \"{folder}/{name}\". Run: chmod 600 \"{folder}/{name}\"")
     };
-    for case in [
-        "sync.db",
-        "runtime.sqlite",
-        "owner.lock",
-        "newer",
-        "sync.log",
-    ] {
-        sync.start()?;
-        sync.kill()?;
-        let (saved, wanted) = match case {
-            "owner.lock" => {
-                lock(0o000)?;
-                (Vec::new(), "allow it with chmod 600")
-            }
-            "newer" => {
-                version(100)?;
-                (Vec::new(), "Update Sync")
-            }
-            "sync.log" => {
-                fs::remove_file(profile.join(case))?;
-                fs::create_dir(profile.join(case))?;
-                (Vec::new(), "Another file has the name \"sync.log\"")
-            }
-            name => {
-                let saved = fs::read(profile.join(name))?;
-                write(name, &[7; 5000])?;
-                (saved, DAMAGED)
-            }
-        };
-        let mut service = sync.command("sync-daemon");
-        let service = service.arg(&profile).arg("--background").spawn()?;
-        assert_eq!(answer(service)?.code, Some(0), "{case}");
+    let taken = |name: &str| format!("Another file has the name \"{name}\"");
+    let newer = "A newer version of Sync saved this profile.".to_owned();
+    type Break<'a> = &'a dyn Fn() -> io::Result<()>;
+    let cases: [(&str, Break, String); 14] = [
+        (
+            "broken sync.db",
+            &|| write("sync.db", b"x"),
+            damaged.clone(),
+        ),
+        (
+            "no text",
+            &|| write("sync.db", &[0xff; 50]),
+            damaged.clone(),
+        ),
+        (
+            "broken journal",
+            &|| write("runtime.sqlite", &[7; 5000]),
+            damaged.clone(),
+        ),
+        (
+            "no journal",
+            &|| fs::remove_file(file("runtime.sqlite")),
+            damaged.clone(),
+        ),
+        (
+            "no table",
+            &|| sql(&profile, "DROP TABLE deadlines"),
+            damaged.clone(),
+        ),
+        (
+            "other owner",
+            &|| write("owner.lock", &[b'0'; 32]),
+            damaged.clone(),
+        ),
+        (
+            "long owner",
+            &|| write("owner.lock", &[b'0'; 99]),
+            damaged.clone(),
+        ),
+        (
+            "closed lock",
+            &|| mode("owner.lock", 0o000),
+            closed("owner.lock"),
+        ),
+        (
+            "closed sync.db",
+            &|| mode("sync.db", 0o000),
+            closed("sync.db"),
+        ),
+        (
+            "read-only log",
+            &|| mode("sync.log", 0o400),
+            closed("sync.log"),
+        ),
+        ("taken log", &|| instead("sync.log"), taken("sync.log")),
+        (
+            "taken socket",
+            &|| instead("owner.sock"),
+            taken("owner.sock"),
+        ),
+        (
+            "newer",
+            &|| sql(&profile, "PRAGMA user_version=100"),
+            newer.clone(),
+        ),
+        (
+            "newer with other files",
+            &|| {
+                write("sync.db", b"another format")?;
+                sql(&profile, "PRAGMA user_version=100")
+            },
+            newer,
+        ),
+    ];
+    let files = saved_files(&profile)?;
+    for (case, damage, wanted) in &cases {
+        damage()?;
+        assert_eq!(background(&sync, &profile)?, Some(0), "{case}");
         let status = sync.cli(&["status"])?;
-        assert_eq!(status.code, Some(3), "{case}: {status:?}");
-        assert!(status.out.contains(wanted), "{case}: {status:?}");
         let start = sync.cli(&["start"])?;
         assert_eq!(start.code, Some(1), "{case}: {start:?}");
-        assert!(start.err.contains(wanted), "{case}: {start:?}");
-        match case {
-            "owner.lock" => lock(0o600)?,
-            "newer" => version(-100)?,
-            "sync.log" => fs::remove_dir(profile.join(case))?,
-            name => write(name, &saved)?,
+        for text in [start.err, format!("{}{}", status.out, status.err)] {
+            // macOS has two names for this folder.
+            let text = text.replace("/private/tmp/", "/tmp/");
+            assert!(text.contains(wanted), "{case}: {text}");
+            assert!(!text.contains("is stopped"), "{case}: {text}");
+            let folders = |text: &str| text.matches(&*folder.to_string()).count().max(1);
+            assert_eq!(folders(&text), folders(wanted), "{case}: {text}");
         }
+        if *case != "taken socket" {
+            assert_eq!(status.code, Some(3), "{case}: {status:?}");
+            let end = "Then run \"putio-sync start\".\n";
+            assert!(status.out.ends_with(end), "{case}: {status:?}");
+        }
+        restore(&profile, &files)?;
         sync.start()?;
         sync.kill()?;
-        assert_eq!(sync.cli(&["status"])?, off(IDLE), "{case}");
+        restore(&profile, &files)?;
     }
-    fs::set_permissions(&profile, Permissions::from_mode(0o755))?;
-    let mut service = sync.command("sync-daemon");
-    let service = service.arg(&profile).arg("--background").spawn()?;
-    assert_eq!(answer(service)?.code, Some(0), "an open folder");
-    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    for mode in [0o755, 0o500, 0o600, 0o000] {
+        fs::set_permissions(&profile, Permissions::from_mode(mode))?;
+        let code = background(&sync, &profile);
+        fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        assert_eq!(code?, Some(0), "{mode:o}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cause_that_can_pass_ends_the_service_with_a_failure() -> io::Result<()> {
+    let sync = installed(Library::new(23))?;
+    let missing = sync.root.join("not mounted");
+    assert_eq!(background(&sync, &missing)?, Some(1));
+    fs::create_dir(&missing)?;
+    fs::set_permissions(&missing, Permissions::from_mode(0o755))?;
+    assert_eq!(
+        background(&sync, &missing)?,
+        Some(1),
+        "an empty mount point"
+    );
+
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let files = saved_files(&profile)?;
+    sql(&profile, "UPDATE runtime SET location=x'00'")?;
+    assert_eq!(background(&sync, &profile)?, Some(1), "another disk");
+    for text in [sync.cli(&["status"])?.out, sync.cli(&["start"])?.err] {
+        assert!(text.contains("does not recognize the folder"), "{text}");
+        assert!(text.ends_with("Then run \"putio-sync start\".\n"), "{text}");
+        for wrong in ["damaged", "ename", "new one"] {
+            assert!(!text.contains(wrong), "{text}");
+        }
+    }
+    restore(&profile, &files)?;
+
     let mut service = sync.command("sync-daemon");
     let service = service.arg(&profile).arg("--background").spawn()?;
     sync.settles("no service", 1)?;
     sync.kill_once()?;
     assert_ne!(answer(service)?.code, Some(0), "a crash looks like an end");
+    Ok(())
+}
+
+#[test]
+fn a_folder_without_access_never_gets_the_advice_for_a_file() -> io::Result<()> {
+    let sync = installed(Library::new(21))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let wanted = format!("chmod 700 \"{}\"", profile.display());
+    for mode in [0o000, 0o400, 0o500, 0o600] {
+        fs::set_permissions(&profile, Permissions::from_mode(mode))?;
+        let answers = [sync.cli(&["start"])?, sync.cli(&["status"])?];
+        fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        for answer in answers {
+            assert!(answer.err.contains(&wanted), "{mode:o}: {answer:?}");
+            assert!(!answer.err.contains("600"), "{mode:o}: {answer:?}");
+        }
+    }
+    sync.start()
+}
+
+/// The text for a damaged profile promises this.
+#[test]
+fn a_renamed_profile_keeps_the_sign_in_and_the_files() -> io::Result<()> {
+    let mut library = Library::new(22);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 100);
+    let sync = installed(library)?;
+    let films = sync.lab.local("films")?;
+    let profile = sync.lab.profile();
+    let path = profile.to_string_lossy().into_owned();
+    let cli = |command: &str| sync.cli(&["--profile", &path, command]);
+    let daemon = sync.lab.daemon()?;
+    daemon.sign_in(&sync.lab.cloud)?;
+    daemon.pair("films", &films, remote)?;
+    wait("no film", || Ok(films.join("film.mkv").exists()))?;
+    drop(daemon);
+    let healthy = fs::read(profile.join("sync.db"))?;
+    fs::write(profile.join("sync.db"), "damaged")?;
+    let start = cli("start")?;
+    for promise in [
+        "keeps your sign-in and your files",
+        "add your folders again",
+    ] {
+        assert!(start.err.contains(promise), "{start:?}");
+    }
+    // The daemon of a signed-in user writes no other line.
+    fs::write(profile.join("sync.db"), healthy)?;
+    assert_eq!(cli("start")?.code, Some(0));
+    end(&sync.services()?);
+    sync.settles("the service stays", 0)?;
+    assert_eq!(cli("status")?, off(IDLE), "an old reason is back");
+    fs::write(profile.join("sync.db"), "damaged")?;
+
+    fs::rename(&profile, profile.with_file_name("renamed"))?;
+    fs::create_dir(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    let daemon = sync.lab.daemon()?;
+    let mut now = daemon.call(Command::Snapshot)?;
+    wait("the sign-in is gone", || {
+        now = daemon.call(Command::Snapshot)?;
+        Ok(now.account == Some(ACCOUNT))
+    })?;
+    assert!(now.folders.is_none_or(|folders| folders.pairs.is_empty()));
+    assert!(films.join("film.mkv").exists());
+    sync.lab.cloud.library(|library| {
+        library.file(remote, "second.mkv", 100);
+    });
+    daemon.pair("films", &films, remote)?;
+    wait("no second film", || Ok(films.join("second.mkv").exists()))?;
+    assert!(films.join("film.mkv").exists());
     Ok(())
 }
 
@@ -367,9 +560,19 @@ fn the_tui_shows_a_stop_and_comes_back() -> io::Result<()> {
     shows(&screen, "Download limit")?;
     sync.stop()?;
     shows(&screen, "Sync is stopped. Run \"putio-sync start\".")?;
+    terminal.write_all(b"folders\n")?;
+    shows(&screen, "This command was not sent")?;
     screen.lock().expect("screen").clear();
     sync.start()?;
     shows(&screen, "Download limit")?;
+    thread::sleep(Duration::from_millis(500));
+    let shown = screen.lock().expect("screen").clone();
+    let (_, shown) = shown.rsplit_once("\u{1b}[2J").expect("a screen");
+    assert!(!shown.contains("not sent"), "{shown}");
+    sync.kill()?;
+    fs::write(sync.profile().join("sync.db"), "damaged")?;
+    assert_eq!(sync.cli(&["start"])?.code, Some(1));
+    shows(&screen, "is damaged.")?;
     terminal.write_all(b"q\n")?;
     assert_eq!(answer(client)?.code, Some(0));
     Ok(())

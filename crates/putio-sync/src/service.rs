@@ -14,6 +14,7 @@ use sync_client::{
 };
 
 const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
+const THEN: &str = "Then run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -193,7 +194,15 @@ impl Service {
             Some(STOPPED) => Ok(Saved::Stopped),
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
-            _ => Err(self.unusable(&last_line(&output.stderr))),
+            _ => {
+                let line = last_line(&output.stderr);
+                let real = fs::canonicalize(&self.profile).unwrap_or_default();
+                Err(if line.contains(&*real.to_string_lossy()) {
+                    Failure::Failed(line)
+                } else {
+                    self.unusable(&line)
+                })
+            }
         }
     }
 
@@ -209,14 +218,20 @@ impl Service {
         meta.map_or((0, 0), |meta| (meta.ino(), meta.len()))
     }
 
+    /// `Ok` when another try can help.
     fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
-        match status.code() {
-            Some(OWNED) => Ok(()),
-            Some(0) => Err(Failure::Failed(match self.refused(log) {
-                Some(why) => format!("{REFUSED}{why}"),
-                None => STOPPED_TEXT.into(),
-            })),
-            _ => Err(self.log_says(log)),
+        if status.code() == Some(OWNED) {
+            return Ok(());
+        }
+        if let Some(why) = self.refused(log) {
+            return Err(Failure::Failed(format!("{REFUSED}{why}")));
+        }
+        if status.code() != Some(0) {
+            return Err(self.log_says(log));
+        }
+        match self.saved("--is-stopped")? {
+            Saved::Stopped => Err(Failure::Failed(STOPPED_TEXT.into())),
+            _ => Ok(()),
         }
     }
 
@@ -227,15 +242,21 @@ impl Service {
         if meta.as_ref().is_ok_and(|meta| !meta.is_file()) {
             return Err(self.taken(LOG));
         }
+        let path = path.display();
+        let closed = || {
+            let text = format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"");
+            Failure::Failed(format!("{text}. {THEN}"))
+        };
+        if meta.as_ref().is_ok_and(|meta| meta.mode() & 0o600 != 0o600) {
+            return Err(closed());
+        }
         let start = if meta.is_ok_and(|meta| meta.ino() == file) {
             end
         } else {
             0
         };
-        match tail(&path, start) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                Err(self.unusable(&format!("It has no access to \"{LOG}\" there.")))
-            }
+        match tail(&self.profile.join(LOG), start) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(closed()),
             text => Ok(last_line(&text.unwrap_or_default())),
         }
     }
@@ -334,9 +355,21 @@ impl Service {
         }
     }
 
-    /// What a screen shows while the user keeps Sync stopped.
-    pub fn stopped(&self) -> Option<&'static str> {
-        matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)).then_some(STOPPED_TEXT)
+    /// Why no service runs. `None` while one starts or ends.
+    pub fn off(&self) -> Option<String> {
+        let why = match self.saved("--is-stopped") {
+            Ok(Saved::Stopped) => return Some(STOPPED_TEXT.into()),
+            Ok(Saved::Busy) => return None,
+            Ok(_) => self.refused((0, 0)),
+            Err(failure) => Some(failure.text().into()),
+        };
+        let why = why.unwrap_or_else(|| "Run \"putio-sync start\".".into());
+        let then = if why.contains("\"putio-sync start\"") {
+            String::new()
+        } else {
+            format!(" {THEN}")
+        };
+        Some(format!("Sync is not running. {why}{then}"))
     }
 
     pub fn status(&self) -> Result<Snapshot, Failure> {
@@ -345,20 +378,13 @@ impl Service {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
                 return Ok(snapshot);
             }
-            let idle = |why: &str| format!("Sync is not running. {why}");
-            let text = match self.saved("--is-stopped") {
-                Ok(Saved::Stopped) => STOPPED_TEXT.into(),
-                Ok(Saved::Busy) if Instant::now() < deadline => {
+            let text = match self.off() {
+                Some(text) => text,
+                None if Instant::now() < deadline => {
                     thread::sleep(POLL);
                     continue;
                 }
-                Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.".into(),
-                Ok(_) => idle(
-                    self.refused((0, 0))
-                        .as_deref()
-                        .unwrap_or("Run \"putio-sync start\"."),
-                ),
-                Err(failure) => idle(failure.text()),
+                None => "Sync starts or ends now. Try again in a moment.".into(),
             };
             return Err(Failure::NotRunning(text));
         }

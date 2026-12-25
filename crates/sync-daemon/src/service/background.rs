@@ -5,13 +5,13 @@ use super::{Network, USAGE, open};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
-use sync_core::profile::{refusal, save_stop, saved_stop};
+use sync_core::profile::{lasting, refusal, save_stop, saved_stop};
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
 const LONGEST: u64 = 1024 * 1024;
@@ -24,9 +24,9 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         Some("--background") => {
             // Leave the terminal of the client. The login service already gives a session.
             let _ = rustix::process::setsid();
-            let mut log = match check_profile(root).and_then(|()| Log::open(root)) {
+            let mut log = match prepare(root) {
                 Ok(log) => log,
-                Err(error) => return refused(error),
+                Err(error) => return refused(root, error),
             };
             log.trim();
             // The other files of a damaged profile must not bring a stopped service back.
@@ -57,19 +57,51 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             exit(UNUSED)
         }
         Err(error) => {
-            eprintln!("{}", refusal(&error).unwrap_or_else(|| error.to_string()));
+            eprintln!("{}", refusal(root, &error).text);
             exit(1)
         }
         Ok(()) => Ok(()),
     }
 }
 
-/// End without a failure when only a change of the profile helps, because a login service starts
-/// the daemon again after each failure.
-pub(super) fn refused(error: io::Error) -> io::Result<()> {
-    let why = refusal(&error).ok_or(error)?;
-    eprintln!("{REFUSED}{why}");
-    Ok(())
+/// Check the folder and open its log.
+fn prepare(root: &Path) -> io::Result<Log> {
+    check_profile(root).map_err(|error| if is_ours(root) { lasting(error) } else { error })?;
+    Log::open(root).map_err(|error| place_taken(root, LOG).unwrap_or(error))
+}
+
+/// A mount point without its disk can have any owner and permissions.
+fn is_ours(root: &Path) -> bool {
+    let own = |meta: fs::Metadata| {
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && (meta.mode() & 0o100 == 0 || root.join("owner.lock").exists())
+    };
+    fs::symlink_metadata(root).is_ok_and(own)
+}
+
+/// A folder, a link or a special file has the name of a file of Sync.
+fn place_taken(root: &Path, name: &str) -> Option<io::Error> {
+    let meta = fs::symlink_metadata(root.join(name)).ok()?;
+    (!meta.is_file()).then(|| taken(root, name))
+}
+
+pub(super) fn taken(root: &Path, name: &str) -> io::Error {
+    let root = root.display();
+    lasting(format!(
+        "Another file has the name \"{name}\" in \"{root}\". Move it away."
+    ))
+}
+
+/// Log why the daemon cannot start. A login service starts it again after a failure, so a cause
+/// that stays ends without one.
+pub(super) fn refused(root: &Path, error: io::Error) -> io::Result<()> {
+    if error.kind() == io::ErrorKind::ResourceBusy {
+        return Err(error);
+    }
+    let refusal = refusal(root, &error);
+    eprintln!("{REFUSED}{}", refusal.text);
+    if refusal.stays { Ok(()) } else { exit(1) }
 }
 
 /// Whether the user stopped Sync. A command that reads or saves the stop owns the profile for a

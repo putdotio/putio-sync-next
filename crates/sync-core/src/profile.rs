@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,9 +26,6 @@ const CONFLICT: &str =
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
-const DAMAGED: &str = "Its saved state is damaged. To begin again, rename the folder of Sync and run start. Files that you deleted on this computer can download again.";
-const NO_ACCESS: &str =
-    "It has no access to the files in its folder. Check their owner, and allow it with chmod 600.";
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
@@ -60,9 +57,9 @@ fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
     let file = open_regular(path).map_err(|error| match error.kind() {
         io::ErrorKind::PermissionDenied => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let text = format!("Sync has no permission to read {name} in its folder.");
-            io::Error::new(error.kind(), format!("{text} Allow it with chmod 600."))
+            let path = path.display();
+            let text = format!("Sync has no access to \"{path}\". Try: chmod 600 \"{path}\"");
+            io::Error::new(error.kind(), text)
         }
         _ => error,
     })?;
@@ -85,10 +82,8 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn missing() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "config.toml is missing from this profile. Restore the file.",
-    )
+    let text = "config.toml is missing from this profile. Restore the file.";
+    io::Error::new(io::ErrorKind::NotFound, Lasting::Told(text.into()))
 }
 
 fn owned() -> io::Error {
@@ -119,37 +114,90 @@ fn own(root: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Why the profile does not open until somebody changes it. `None` when a later try can succeed.
-pub fn refusal(error: &io::Error) -> Option<String> {
-    use rustix::io::Errno;
-    if let Some(error) = error.get_ref().and_then(|error| error.downcast_ref()) {
-        return journal::refusal(error).map(str::to_owned);
-    }
-    let passes = matches!(
-        error.kind(),
-        io::ErrorKind::ResourceBusy
-            | io::ErrorKind::StorageFull
-            | io::ErrorKind::QuotaExceeded
-            | io::ErrorKind::OutOfMemory
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::WouldBlock
-    ) || matches!(
-        Errno::from_io_error(error),
-        Some(Errno::IO | Errno::MFILE | Errno::NFILE)
-    );
-    let denied = error.raw_os_error().is_some() && error.kind() == io::ErrorKind::PermissionDenied;
-    (!passes).then(|| {
-        if denied {
-            NO_ACCESS.into()
-        } else {
-            error.to_string()
-        }
-    })
+/// A cause that stays until the user changes something.
+#[derive(Debug)]
+enum Lasting {
+    Damaged(&'static str),
+    Told(String),
 }
 
-fn damaged<E>(_: E) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, DAMAGED)
+impl std::fmt::Display for Lasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Damaged(text) => text,
+            Self::Told(text) => text,
+        })
+    }
+}
+
+impl std::error::Error for Lasting {}
+
+/// An error that stays until the user follows this text.
+pub fn lasting(text: impl std::fmt::Display) -> io::Error {
+    io::Error::other(Lasting::Told(text.to_string()))
+}
+
+fn damaged(text: &'static str) -> io::Error {
+    io::Error::other(Lasting::Damaged(text))
+}
+
+/// Why the profile does not open.
+pub struct Unopened {
+    pub text: String,
+    /// A later try cannot succeed. Only for a known cause: a login service gives up then.
+    pub stays: bool,
+}
+
+pub fn refusal(root: &Path, error: &io::Error) -> Unopened {
+    let source = error.get_ref();
+    let mut kind = error.kind();
+    let mut broken = false;
+    let mut told = false;
+    if let Some(lasting) = source.and_then(|source| source.downcast_ref()) {
+        broken = matches!(lasting, Lasting::Damaged(_));
+        told = !broken;
+    } else if let Some(error) = source.and_then(|source| source.downcast_ref()) {
+        kind = journal::kind(error);
+        broken = kind == io::ErrorKind::InvalidData;
+    }
+    let path = root.display();
+    let closed = (kind == io::ErrorKind::PermissionDenied).then(|| closed_file(root));
+    let (why, stays) = match closed.flatten() {
+        Some(text) => (text, true),
+        None if broken && journal::is_newer(root) => (journal::NEWER.into(), true),
+        None if broken => (
+            format!(
+                "The saved state of Sync in \"{path}\" is damaged. A new one keeps your sign-in and your files, but you add your folders again, and files that you deleted on this computer can download again. Rename this folder."
+            ),
+            true,
+        ),
+        None => (error.to_string(), told),
+    };
+    let why = why.split(" (os error").next().unwrap_or(&why);
+    let end = if why.ends_with('.') { "" } else { "." };
+    Unopened {
+        text: format!("{why}{end} Then run \"putio-sync start\"."),
+        stays,
+    }
+}
+
+/// Name the file, because the folder of the profile needs other permissions than its files.
+fn closed_file(root: &Path) -> Option<String> {
+    let user = fs::metadata(root).ok().map(|meta| meta.uid());
+    let entries = fs::read_dir(root).into_iter().flatten().flatten();
+    let closed = entries.filter_map(|entry| {
+        let meta = entry.metadata().ok()?;
+        let own = Some(meta.uid()) == user;
+        let open = own && meta.mode() & 0o600 == 0o600;
+        (meta.is_file() && !open).then(|| (entry.path(), own))
+    });
+    let (path, own) = closed.min()?;
+    let path = path.display();
+    Some(if own {
+        format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"")
+    } else {
+        format!("Sync has no access to \"{path}\", because it belongs to another user.")
+    })
 }
 
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
@@ -296,12 +344,13 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
         let lock = own(root)?;
+        let broken = || damaged("Invalid checkpoint.");
         let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
         {
             Ok(record) => {
-                let (revision, active) = record.split_once('\n').ok_or_else(|| damaged(()))?;
+                let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
                 let checkpoint = match active.strip_prefix('\0') {
-                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(damaged)?,
+                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(|_| broken())?,
                     None => Checkpoint {
                         active: active.to_owned(),
                         bindings: Bindings::default(),
@@ -309,9 +358,10 @@ impl Profile {
                         left: Vec::new(),
                     },
                 };
-                checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
+                let accounts = parse(&checkpoint.active).map_err(|_| broken())?.2;
+                checkpoint.bindings.check(&accounts).map_err(|_| broken())?;
                 (
-                    revision.parse().map_err(damaged)?,
+                    revision.parse().map_err(|_| broken())?,
                     checkpoint.active,
                     checkpoint.bindings,
                     checkpoint.prepared,
@@ -321,6 +371,12 @@ impl Profile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 start_new(root, &lock)?;
                 (0, String::new(), Bindings::default(), None, Vec::new())
+            }
+            Err(error)
+                if error.raw_os_error().is_none()
+                    && error.kind() != io::ErrorKind::PermissionDenied =>
+            {
+                return Err(broken());
             }
             Err(error) => return Err(error),
         };
@@ -345,7 +401,7 @@ impl Profile {
         if pending.try_exists()? {
             if profile.config()? != profile.active && read(&pending, MAX_CONFIG)? != profile.active
             {
-                return Err(io::Error::other(CONFLICT));
+                return Err(lasting(CONFLICT));
             }
             fs::remove_file(pending)?;
         }
@@ -358,7 +414,7 @@ impl Profile {
         }
         if profile.revision == 0 {
             let text = profile.config()?;
-            let (limit, _, accounts) = parse(&text)?;
+            let (limit, _, accounts) = parse(&text).map_err(lasting)?;
             let initial = if accounts.is_empty() {
                 text
             } else {
@@ -1067,6 +1123,44 @@ impl Profile {
 }
 
 #[test]
+fn only_a_known_cause_stays() -> io::Result<()> {
+    use rusqlite::{Error, ffi};
+    let root = tempfile::tempdir()?;
+    drop(Profile::open(root.path())?);
+    let sqlite = |code| io::Error::other(Error::SqliteFailure(ffi::Error::new(code), None));
+    let system = |errno: rustix::io::Errno| io::Error::from(errno);
+    use rustix::io::Errno;
+    for error in [
+        sqlite(ffi::SQLITE_CANTOPEN),
+        sqlite(ffi::SQLITE_FULL),
+        sqlite(ffi::SQLITE_IOERR),
+        sqlite(ffi::SQLITE_NOMEM),
+        sqlite(ffi::SQLITE_BUSY),
+        system(Errno::NOSPC),
+        system(Errno::DQUOT),
+        system(Errno::IO),
+        system(Errno::MFILE),
+        system(Errno::NFILE),
+        system(Errno::NOENT),
+        system(Errno::ACCESS),
+        system(Errno::ROFS),
+        io::Error::other("something new"),
+    ] {
+        let refusal = refusal(root.path(), &error);
+        assert!(!refusal.stays, "{}", refusal.text);
+    }
+    for error in [sqlite(ffi::SQLITE_NOTADB), sqlite(ffi::SQLITE_CORRUPT)] {
+        assert!(refusal(root.path(), &error).stays);
+    }
+    let lock = root.path().join("owner.lock");
+    fs::set_permissions(lock, std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+    for error in [sqlite(ffi::SQLITE_CANTOPEN), system(Errno::ACCESS)] {
+        assert!(refusal(root.path(), &error).stays, "a named file");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir()?;
@@ -1074,7 +1168,8 @@ fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()>
     let config = root.path().join("config.toml");
     fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
     let text = profile.refresh().unwrap_err().to_string();
-    assert!(text.contains("no permission to read config.toml"), "{text}");
+    let named = format!("chmod 600 \"{}\"", config.display());
+    assert!(text.contains(&named), "{text}");
     assert!(!text.contains("os error"), "{text}");
     Ok(())
 }

@@ -322,6 +322,8 @@ mod unix {
             "It belongs to another user.".into()
         } else if meta.mode() & 0o077 != 0 {
             format!("Other users can open it. Try: chmod 700 \"{path}\"")
+        } else if meta.mode() & 0o700 != 0o700 {
+            format!("You have no access to it. Try: chmod 700 \"{path}\"")
         } else {
             return Ok(());
         };

@@ -70,15 +70,12 @@ fn open(
     #[cfg(not(feature = "fixture"))]
     let opened = Profile::open(root);
     let profile = match opened {
-        Err(error) if log.is_some() => return background::refused(error),
+        Err(error) if log.is_some() => return background::refused(root, error),
         opened => opened?,
     };
-    if log.is_some() {
-        if profile.runtime()?.1 {
-            eprintln!("{}", background::ENDS);
-            return Ok(());
-        }
-        eprintln!("Sync starts.");
+    if log.is_some() && profile.runtime()?.1 {
+        eprintln!("{}", background::ENDS);
+        return Ok(());
     }
     #[cfg(feature = "fixture")]
     let catalog = {
@@ -95,25 +92,36 @@ fn open(
         .enable_all()
         .build()?;
     let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
-    serve(root, profile, owner, runtime, schedule, log)
+    let listener = match listen(root) {
+        Err(error) if log.is_some() => return background::refused(root, error),
+        listener => listener?,
+    };
+    if log.is_some() {
+        eprintln!("Sync starts.");
+    }
+    serve(root, listener, profile, owner, runtime, schedule, log)
+}
+
+fn listen(root: &Path) -> io::Result<UnixListener> {
+    let socket = root.join(SOCKET);
+    match fs::symlink_metadata(&socket) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
+        Ok(_) => return Err(background::taken(root, SOCKET)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    UnixListener::bind(socket)
 }
 
 fn serve(
     root: &Path,
+    listener: UnixListener,
     mut profile: Profile,
     mut owner: auth::Owner,
     runtime: tokio::runtime::Runtime,
     schedule: Option<Schedule>,
     mut log: Option<background::Log>,
 ) -> io::Result<()> {
-    let socket = root.join(SOCKET);
-    match fs::symlink_metadata(&socket) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
-        Ok(_) => return Err(io::Error::other("The service socket path is occupied.")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(socket)?;
     #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
