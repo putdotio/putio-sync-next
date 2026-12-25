@@ -504,6 +504,9 @@ impl Owner {
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
         }
+        if let Command::Apply { token } = &command {
+            profile.check_preview(token)?;
+        }
         if matches!(
             command,
             Command::Folders

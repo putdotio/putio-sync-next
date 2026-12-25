@@ -592,8 +592,9 @@ fn a_restart_goes_on_with_the_last_settings() -> io::Result<()> {
     fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
     case.arrive("a.mkv");
     case.arrive("last.mkv");
-    let _daemon = case.start()?;
+    let daemon = case.start()?;
     until("last.mkv", || Ok(case.has("last.mkv")))?;
+    case.settle(&daemon)?;
     assert!(!case.has("a.mkv"));
     Ok(())
 }
@@ -635,10 +636,14 @@ fn each_advice_works_as_printed() -> io::Result<()> {
     let more = case.local.with_file_name("more");
     let first = text.lines().next().expect("a line");
     let follow = || -> io::Result<String> {
-        let status = case.cli(&["status"])?.out;
-        let advice = status.split("\"putio-sync ").nth(1);
-        let advice = advice.and_then(|rest| rest.split('"').next());
-        let answer = case.cli(&[advice.expect("a command"), "--yes"])?;
+        let mut advice = None;
+        until("a command", || {
+            let status = case.cli(&["status"])?.out;
+            let rest = status.split("\"putio-sync ").nth(1);
+            advice = rest.and_then(|rest| Some(rest.split('"').next()?.to_owned()));
+            Ok(advice.is_some())
+        })?;
+        let answer = case.cli(&[advice.as_deref().expect("a command"), "--yes"])?;
         assert_eq!(answer.code, Some(0), "{answer:?}");
         Ok(answer.out)
     };

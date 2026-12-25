@@ -638,6 +638,12 @@ impl Profile {
         self.unchanged(&proposal.observed).then_some(proposal)
     }
 
+    /// The error when an edit or another command ended this preview.
+    pub fn check_preview(&self, token: &str) -> io::Result<()> {
+        let proposal = self.proposal(token);
+        proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
+    }
+
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
         self.roots(account, config, Change::Edit)
     }
