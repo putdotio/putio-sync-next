@@ -29,6 +29,10 @@ struct Case {
 impl Case {
     /// One folder pair whose files already arrived.
     fn new(files: usize, every: Duration) -> io::Result<(Self, Daemon)> {
+        Self::new_in(&std::env::temp_dir(), files, every)
+    }
+
+    fn new_in(parent: &Path, files: usize, every: Duration) -> io::Result<(Self, Daemon)> {
         let mut library = Library::new(31);
         let films = library.folder(0, "Films");
         let shows = library.folder(0, "Shows");
@@ -36,7 +40,7 @@ impl Case {
         for at in 0..files {
             library.file(films, format!("{at}.mkv"), 1_000);
         }
-        let mut lab = Lab::new(DAEMON, library)?;
+        let mut lab = Lab::new_in(parent, DAEMON, library)?;
         lab.downloads = Some((2, every));
         lab.cloud.set_name("altay");
         let local = lab.local("films")?;
@@ -307,9 +311,10 @@ fn a_harmless_edit_applies_without_a_command() -> io::Result<()> {
         assert_eq!(case.text()?, edit);
     }
     case.settle(&daemon)?;
-    // A command does not wait for the second look.
+    // A command that needs the settings does not wait for the second look.
     fs::write(case.config(), limited(&text))?;
-    assert_eq!(daemon.call(Command::Snapshot)?.download_limit_kib, 90_000);
+    let list = case.cli(&["folders"])?.out;
+    assert!(list.contains("Download limit: 90000 "), "{list}");
     fs::write(case.config(), format!("{text}exclude = ['0.mkv']\n"))?;
     let plan = case.cli(&["plan", "films"])?;
     assert_eq!(plan, done("No changes for films.\n"));
@@ -317,27 +322,162 @@ fn a_harmless_edit_applies_without_a_command() -> io::Result<()> {
     Ok(())
 }
 
+/// The size of the largest unfinished file below the private and the local folder.
+fn partial(case: &Case) -> io::Result<u64> {
+    let (mut largest, mut left) = (0, vec![case.lab.profile(), case.local.clone()]);
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(dir)?.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                left.push(entry.path());
+            } else if !entry.file_name().to_string_lossy().contains("sqlite") {
+                largest = largest.max(meta.len());
+            }
+        }
+    }
+    Ok(largest)
+}
+
 #[test]
 fn a_pattern_stops_its_running_download_until_it_is_gone() -> io::Result<()> {
+    const SIZE: u64 = 8_000_000;
+    for account in [false, true] {
+        let (case, _daemon) = Case::new(1, OFTEN)?;
+        let text = case.text()?;
+        let excluded = match account {
+            false => format!("{text}exclude = ['big*']\n"),
+            true => with(
+                &text,
+                "[folders.7.pairs.films]",
+                "[folders.7]\nexclude = ['big*']\n[folders.7.pairs.films]",
+            ),
+        };
+        // The file needs about ten seconds.
+        case.lab.cloud.set_link(Link {
+            delay: Duration::ZERO,
+            pace: Duration::from_millis(20),
+        });
+        let big = |library: &mut Library| library.file(case.films, "big.mkv", SIZE);
+        case.lab.cloud.library(big);
+        until("the transfer runs", || {
+            Ok(partial(&case)? > 1_000_000 && case.lab.cloud.open() == 1)
+        })?;
+        fs::write(case.config(), excluded)?;
+        let start = Instant::now();
+        until("the transfer ends", || Ok(case.lab.cloud.open() == 0))?;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "{account} took {took:?}");
+        until("no partial file", || Ok(partial(&case)? < 1_000_000))?;
+        case.status("films   1 file, up to date\nSigned in as altay.\n")?;
+        assert_eq!(case.cli(&["problems"])?, done("No problems.\n"));
+        case.lab.cloud.set_link(Link::default());
+        case.arrive("next.mkv");
+        until("another file", || Ok(case.has("next.mkv")))?;
+        assert!(!case.has("big.mkv"));
+
+        fs::write(case.config(), &text)?;
+        until("the file", || Ok(case.has("big.mkv")))?;
+        assert_eq!(fs::metadata(case.local.join("big.mkv"))?.len(), SIZE);
+        case.status("films   3 files, up to date\nSigned in as altay.\n")?;
+    }
+    Ok(())
+}
+
+fn unsaved(case: &Case, help: &str) -> String {
+    let help = help.replace("PATH", &format!("{:?}", case.lab.profile()));
+    format!("Sync cannot save your change of config.toml and keeps the old settings. {help}")
+}
+
+#[test]
+fn an_edit_that_sync_cannot_save_is_named_and_tried_again() -> io::Result<()> {
     let (case, _daemon) = Case::new(1, OFTEN)?;
     let text = case.text()?;
-    case.lab.cloud.hold_file("big.mkv");
-    case.arrive("big.mkv");
-    until("big.mkv runs", || {
-        Ok(case.cli(&["status"])?.out.contains("1 downloading"))
-    })?;
-    fs::write(case.config(), format!("{text}exclude = ['big*']\n"))?;
-    until("the download ends", || Ok(case.lab.cloud.open() == 0))?;
+    let block = case.lab.profile().join("sync.db.new");
+    fs::create_dir(&block)?;
+    fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
+    let notice = unsaved(&case, "Check the folder PATH and its drive.");
+    case.status(&format!(
+        "films   1 file, up to date\n{notice}\nSigned in as altay.\n"
+    ))?;
+    assert_eq!(case.cli(&["problems"])?, done(&format!("{notice}\n")));
+    fs::remove_dir(&block)?;
+    // Clients that ask often cause no write.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        assert!(case.cli(&["status"])?.out.contains(&notice));
+        thread::sleep(Duration::from_millis(100));
+    }
+    until("taken", || Ok(case.taken().contains("a*")))?;
     case.status("films   1 file, up to date\nSigned in as altay.\n")?;
     assert_eq!(case.cli(&["problems"])?, done("No problems.\n"));
-    case.lab.cloud.hold_file("");
+    case.arrive("a.mkv");
     case.arrive("next.mkv");
-    until("another file", || Ok(case.has("next.mkv")))?;
-    assert!(!case.has("big.mkv"));
+    until("next.mkv", || Ok(case.has("next.mkv")))?;
+    assert!(!case.has("a.mkv"));
 
+    // A command tries at once.
+    fs::create_dir(&block)?;
     fs::write(case.config(), &text)?;
-    until("the file", || Ok(case.has("big.mkv")))?;
-    case.status("films   3 files, up to date\nSigned in as altay.\n")
+    until("named", || Ok(case.cli(&["status"])?.out.contains(&notice)))?;
+    fs::remove_dir(&block)?;
+    assert_eq!(case.cli(&["folders", "retry", "films"])?.code, Some(0));
+    assert!(!case.taken().contains("a*"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn an_edit_on_a_full_drive_waits_for_space() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    let (case, daemon) = Case::new_in(Path::new(&drive), 1, OFTEN)?;
+    let text = case.text()?;
+    let filler = case.local.with_file_name("filler");
+    let mut file = fs::File::create(&filler)?;
+    while io::Write::write_all(&mut file, &[1; 512]).is_ok() {}
+    drop(file);
+    fs::write(case.config(), format!("{text}exclude = ['big*']\n"))?;
+    let notice = unsaved(&case, "Free up space on the drive with PATH.");
+    until("named", || Ok(case.cli(&["status"])?.out.contains(&notice)))?;
+    assert!(case.cli(&["problems"])?.out.contains(&notice));
+    fs::remove_file(&filler)?;
+    until("taken", || Ok(case.taken().contains("big*")))?;
+    case.arrive("big.mkv");
+    case.arrive("next.mkv");
+    until("next.mkv", || Ok(case.has("next.mkv")))?;
+    assert!(!case.has("big.mkv"));
+    case.status("films   2 files, up to date\nSigned in as altay.\n")?;
+    drop(daemon);
+    Ok(())
+}
+
+/// An app asks for the state all the time, and an editor saves in two steps.
+#[test]
+fn a_client_that_asks_often_takes_no_half_saved_file() -> io::Result<()> {
+    let (case, daemon) = Case::new(1, OFTEN)?;
+    let text = case.text()?;
+    let full = format!("{text}exclude = ['a*']\n");
+    fs::write(case.config(), &full)?;
+    until("taken", || Ok(case.taken().contains("a*")))?;
+    case.arrive("a.mkv");
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    for _ in 0..20 {
+        fs::write(case.config(), &text)?;
+        for _ in 0..10 {
+            assert_eq!(daemon.call(Command::Snapshot)?.revision, revision);
+            assert_eq!(case.cli(&["problems"])?, done("No problems.\n"));
+        }
+        fs::write(case.config(), &full)?;
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!case.has("a.mkv"));
+    // A pause right after an edit takes it, and does not call it a conflict.
+    fs::write(case.config(), limited(&text))?;
+    let paused = case.cli(&["folders", "pause", "films"])?;
+    assert_eq!(paused.code, Some(0), "{paused:?}");
+    assert_eq!(daemon.call(Command::Snapshot)?.download_limit_kib, 90_000);
+    Ok(())
 }
 
 #[test]
@@ -531,7 +671,7 @@ fn a_missing_file_can_be_written_again_without_a_copy() -> io::Result<()> {
         case.config(),
         limited(&format!("{text}exclude = ['a*', 'b/**']\n")),
     )?;
-    case.settle(&daemon)?;
+    until("taken", || Ok(case.taken().contains("b/**")))?;
     let settings = |text: &str| text.split_once("bindings").map(|(_, rest)| rest.to_owned());
     let known = settings(&case.taken());
     fs::remove_file(case.config())?;

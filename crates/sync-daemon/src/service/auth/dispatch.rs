@@ -309,12 +309,6 @@ impl Owner {
     }
 
     /// The state now, also with what is wrong in the settings.
-    pub(in crate::service) fn look(&self, profile: &mut Profile) -> io::Result<Snapshot> {
-        let _ = profile.refresh();
-        self.peek(profile)
-    }
-
-    /// The same, without taking an edit of the settings.
     pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
         let mut snapshot = self.glance(profile)?;
         snapshot.warning = snapshot.warning.or_else(|| profile.unused());
@@ -479,6 +473,7 @@ impl Owner {
             // A failure must not keep Sync stopped, or neither the automatic tries nor `restore`
             // and `login` could repair it. The reply names the problem.
             if !stopped {
+                let _ = profile.refresh();
                 let _ = self.verify_folders(profile).await;
             }
             profile.stop(stopped)?;
