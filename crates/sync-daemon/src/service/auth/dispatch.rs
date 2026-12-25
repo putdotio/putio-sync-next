@@ -295,6 +295,7 @@ impl Owner {
         };
         let mut snapshot = crate::service::glance(profile, self.listing.catalog(), None, warning)?;
         snapshot.account = self.account();
+        snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
         Ok(snapshot)
     }
@@ -353,10 +354,13 @@ impl Owner {
         let catalog = self.scan(account, &[FileId::new(remote)], scope).await?;
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let route = match auth.client.account().await {
-            Ok(account) => super::Route {
-                transport: auth.transport.clone(),
-                account: account.into(),
-            },
+            Ok(account) => {
+                auth.name(&account);
+                super::Route {
+                    transport: auth.transport.clone(),
+                    account: account.into(),
+                }
+            }
             Err(error) => return Err(auth.failure(error)),
         };
         Ok((catalog, route))
@@ -446,6 +450,7 @@ impl Owner {
         let now = Instant::now();
         let active = || auth.account().ok_or_else(signed_out);
         let mut refresh = None;
+        let mut ready = None;
         let command = match &command {
             Command::Login => {
                 let attempt = auth.begin(now).await?;
@@ -458,6 +463,11 @@ impl Owner {
             Command::Check { ticket } => {
                 auth.poll(ticket, now).await?;
                 self.finish_login(profile).await?;
+                if let Some(auth) = &mut self.auth {
+                    // A limit on the name request is no problem of this sign-in.
+                    ready = Some(auth.ready());
+                    auth.learn_name().await;
+                }
                 Command::Snapshot
             }
             Command::Restore if auth.account().is_some() => Command::Snapshot,
@@ -557,11 +567,12 @@ impl Owner {
             });
         }
         if status && let Some(auth) = &self.auth {
-            warn_if_limited(&mut snapshot, auth.ready());
+            warn_if_limited(&mut snapshot, ready.unwrap_or_else(|| auth.ready()));
         }
         snapshot.answer = answer;
         snapshot.link = link;
         snapshot.account = self.account();
+        snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
         Ok(snapshot)
     }

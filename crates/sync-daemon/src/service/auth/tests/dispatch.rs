@@ -371,7 +371,13 @@ fn a_large_directory_crosses_ipc_in_bounded_pages() {
 #[test]
 fn find_without_an_account_sends_nothing_and_keeps_a_pending_login() {
     run(async {
-        let api = Server::new([ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, USER)]);
+        let named = r#"{"status":"OK","info":{"user_id":7,"username":"seven","download_token":"fixture-media"}}"#;
+        let api = Server::new([
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, USER),
+            ok("GET /v2/account/info?download_token=1", named),
+        ]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("profile");
         fs::create_dir(&path).unwrap();
