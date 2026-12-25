@@ -308,6 +308,19 @@ fn check_file(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
+/// Why this profile does not belong to its folder. Linux builds once saved a device number.
+fn misplaced(db: &Connection, root: &Path) -> io::Error {
+    let saved = db.query_row("SELECT location FROM runtime", [], |row| {
+        row.get::<_, Vec<u8>>(0)
+    });
+    match saved {
+        Ok(saved) if saved.starts_with(br#"{"device":"#) => super::lasting(EARLIER),
+        Ok(_) => moved(root),
+        Err(rusqlite::Error::QueryReturnedNoRows) => invalid(),
+        Err(error) => sql(error),
+    }
+}
+
 fn sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
@@ -589,21 +602,15 @@ impl Journal {
             9.. => return Err(super::lasting(NEWER)),
             _ => return Err(invalid()),
         }
-        let id: Option<String> = tx
+        let id: String = tx
             .query_row(
                 "SELECT id FROM runtime WHERE location=?1",
                 [location],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql)?;
-        let Some(id) = id else {
-            let rows = tx.query_row("SELECT count(*) FROM runtime", [], |row| row.get(0));
-            return Err(match rows.map_err(sql)? {
-                0_i64 => invalid(),
-                _ => moved(root),
-            });
-        };
+            .map_err(sql)?
+            .ok_or_else(|| misplaced(&tx, root))?;
         if id.len() != 32 || (!expected.is_empty() && expected != id) {
             return Err(invalid());
         }
