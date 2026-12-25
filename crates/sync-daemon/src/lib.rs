@@ -47,6 +47,7 @@ pub fn pipe_fixture(shared: bool) -> std::io::Result<()> {
                         download_limit_kib: 100,
                         warning: None,
                         folders: None,
+                        answer: None,
                     }),
                     _ => Err("The Windows fixture only supports status.".into()),
                 })

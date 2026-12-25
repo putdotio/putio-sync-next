@@ -437,9 +437,14 @@ impl Owner {
                 | Command::Apply { .. }
                 | Command::Pause { .. }
                 | Command::Retry { .. }
+                | Command::Find { .. }
         ) {
             self.sign_in().await?;
         }
+        let (command, answer) = match command {
+            Command::Find { path } => (Command::Snapshot, Some(self.find(&path).await?)),
+            command => (command, None),
+        };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let mut link = None;
         let now = Instant::now();
@@ -484,7 +489,8 @@ impl Owner {
             }
             Command::PrepareLocal { .. }
             | Command::Operation { .. }
-            | Command::RescanLocal { .. } => {
+            | Command::RescanLocal { .. }
+            | Command::Find { .. } => {
                 return Err(io::Error::other(
                     "Local recovery requires a verified replica.",
                 ));
@@ -563,6 +569,7 @@ impl Owner {
         if status && let Some(auth) = &self.auth {
             warn_if_limited(&mut snapshot, ready.unwrap_or_else(|| auth.ready()));
         }
+        snapshot.answer = answer;
         snapshot.link = link;
         snapshot.account = self.account();
         snapshot.user = self.auth.as_ref().and_then(Auth::user);

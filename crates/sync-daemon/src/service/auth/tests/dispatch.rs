@@ -367,3 +367,42 @@ fn a_large_directory_crosses_ipc_in_bounded_pages() {
     assert_eq!(ids, (0..=600).collect::<Vec<_>>());
     api.done();
 }
+
+#[test]
+fn find_without_an_account_sends_nothing_and_keeps_a_pending_login() {
+    run(async {
+        let named = r#"{"status":"OK","info":{"user_id":7,"username":"seven","download_token":"fixture-media"}}"#;
+        let api = Server::new([
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, USER),
+            ok("GET /v2/account/info?download_token=1", named),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("profile");
+        fs::create_dir(&path).unwrap();
+        let mut profile = Profile::open(&path).unwrap();
+        let (nobody, waiting) = (Memory::default(), Memory::default());
+        let mut user = owner(&api, &nobody);
+        let restore = user.dispatch(&mut profile, &path, Command::Restore);
+        assert!(restore.await.is_err());
+        let mut other = owner(&api, &waiting);
+        let login = other.dispatch(&mut profile, &path, Command::Login).await;
+        let ticket = login.unwrap().link.unwrap().ticket;
+        for owner in [&mut user, &mut other] {
+            for typed in ["/Films", "/"] {
+                let find = Command::Find { path: typed.into() };
+                let error = owner.dispatch(&mut profile, &path, find).await.unwrap_err();
+                assert_eq!(error.to_string(), signed_out().to_string());
+            }
+        }
+        let State::Linking(pending, _) = &mut other.auth.as_mut().unwrap().state else {
+            panic!("the link is gone");
+        };
+        pending.next = Instant::now();
+        let check = Command::Check { ticket };
+        let done = other.dispatch(&mut profile, &path, check).await.unwrap();
+        assert_eq!(done.account, Some(7));
+        api.done();
+    });
+}

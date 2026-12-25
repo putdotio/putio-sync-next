@@ -3,9 +3,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
+pub use answer::{Answer, Found};
 #[cfg(unix)]
 pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
 
@@ -55,6 +57,10 @@ pub enum Command {
         account: u64,
         revision: u64,
         config: String,
+    },
+    /// Find a put.io folder by its path from the root.
+    Find {
+        path: String,
     },
     More {
         token: String,
@@ -151,6 +157,8 @@ pub struct Snapshot {
     pub download_limit_kib: u32,
     pub warning: Option<String>,
     pub folders: Option<Folders>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

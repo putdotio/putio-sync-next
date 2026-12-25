@@ -180,6 +180,7 @@ fn serve(
                         download_limit_kib: kib,
                         warning: None,
                         folders: None,
+                        answer: None,
                     });
                 }
                 if let Some(snapshot) = &volatile {
@@ -698,6 +699,7 @@ fn glance(
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, None, None, None))
             .transpose()?,
+        answer: None,
     })
 }
 
@@ -761,7 +763,11 @@ fn handle(
                 "Local recovery requires a verified replica.",
             ));
         }
-        Command::Login | Command::Check { .. } | Command::Restore | Command::Logout => {
+        Command::Login
+        | Command::Check { .. }
+        | Command::Restore
+        | Command::Logout
+        | Command::Find { .. } => {
             return Err(io::Error::other(
                 "Sign-in is unavailable in the settings fixture.",
             ));
@@ -866,5 +872,6 @@ fn handle(
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, choices, preview, plan))
             .transpose()?,
+        answer: None,
     })
 }

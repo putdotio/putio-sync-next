@@ -380,7 +380,7 @@ fn disconnected_client_does_not_repeat_a_pending_range() -> io::Result<()> {
     fs::write(case.root.join("endpoint"), &case._fixture.address)?;
     let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
     partial.set_read_timeout(Some(Duration::from_secs(1)))?;
-    partial.write_all(b"[10,")?;
+    partial.write_all(format!("[{},", sync_client::wire::VERSION).as_bytes())?;
     partial.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(partial.read(&mut [0])?, 0);
     let bytes = 42u64.to_be_bytes();
@@ -422,7 +422,7 @@ fn stalled_range_yields_to_stop_and_cancel_without_spending_a_retry() -> io::Res
             case.release()?;
             let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
             partial.set_read_timeout(Some(Duration::from_secs(1)))?;
-            partial.write_all(b"[10,")?;
+            partial.write_all(format!("[{},", sync_client::wire::VERSION).as_bytes())?;
             partial.shutdown(std::net::Shutdown::Write)?;
             assert_eq!(partial.read(&mut [0])?, 0);
         }
@@ -550,7 +550,7 @@ fn disconnected_client_during_verification_keeps_recovery_scheduled() -> io::Res
         let (owner, id, inode) = paused_download(&case, "Verified")?;
         let target = case.local.join(MOVIE);
         let mut partial = UnixStream::connect(case.root.join(sync_client::SOCKET))?;
-        partial.write_all(b"[10,")?;
+        partial.write_all(format!("[{},", sync_client::wire::VERSION).as_bytes())?;
         drop(partial);
         let control = stop.then(|| send(&case, Command::Stop)).transpose()?;
         case.release()?;

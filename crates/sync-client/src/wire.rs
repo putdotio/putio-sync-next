@@ -8,7 +8,7 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
@@ -95,6 +95,7 @@ mod tests {
                     download_limit_kib: 100,
                     warning: None,
                     folders: None,
+                    answer: None,
                 }),
             )
         });
