@@ -222,7 +222,7 @@ Each run has a private directory and a cleanup process that watches a pipe from 
 Only the fixture daemon watches the lease pipe. Closing a client leaves the daemon running.
 The save tests cover process death before and after file exchange. They cannot establish power-loss durability.
 If an editor replaces the file during the exchange, compare `config.pending` with `config.toml`.
-Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside and restart.
+Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside. Until then the daemon uses the old settings.
 
 ### Replay a bundle in another checkout
 

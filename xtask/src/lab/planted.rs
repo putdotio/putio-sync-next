@@ -25,6 +25,7 @@ const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
+const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -78,9 +79,82 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
+const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: EDITED,
+        name: "an edit that waits stops downloads",
+        file: PROFILE,
+        from: "let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        to: "if self.unused().is_some() { return Err(io::Error::other(STALE)); }\n        let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a half-saved file can remove a folder",
+        file: EDITS,
+        from: "if places(&accounts) != places(&previous) {",
+        to: "if false && places(&accounts) != places(&previous) {",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "one look is enough to take an edit",
+        file: EDITS,
+        from: "(self.seen, self.read) = (now, false);\n            return false;",
+        to: "(self.seen, self.read) = (now, false);",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync never looks at the settings by itself",
+        file: EDITS,
+        from: "if self.edits.settled() {",
+        to: "if false && self.edits.settled() {",
+        catch: Catch::Test("edits", "a_harmless_edit_applies_without_a_command"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit from the time without Sync comes too late",
+        file: SERVICE,
+        from: "let _ = profile.refresh();\n    loop {",
+        to: "loop {",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a kept edit beside the settings stops the start",
+        file: PROFILE,
+        from: "} else if profile.revision == 0 {",
+        to: "} else {",
+        catch: Catch::Test("edits", "a_kept_edit_beside_the_settings_never_stops_downloads"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a command writes over an edit of the same moment",
+        file: PROFILE,
+        from: "if read(&pending, MAX_CONFIG)? != self.active {",
+        to: "if false && read(&pending, MAX_CONFIG)? != self.active {",
+        catch: Catch::Core("profile::tests::editor_and_process_exit_at_each_save_boundary"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a new pattern hides the old file of an update",
+        file: EDITS,
+        from: "self.return_files()?;",
+        to: "",
+        catch: Catch::Core("profile::operation::removals::tests::a_new_pattern_returns_the_old_file_of_an_interrupted_update"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a look costs work without an edit",
+        file: EDITS,
+        from: "!std::mem::replace(&mut self.read, true)",
+        to: "true",
+        catch: Catch::Test("edits", "an_idle_sync_writes_nothing"),
+    },
     Bug {
         breaks: "a problem says what helps",
         name: "a deleted put.io folder is only a failed check",

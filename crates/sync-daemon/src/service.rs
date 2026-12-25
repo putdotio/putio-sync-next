@@ -198,6 +198,8 @@ fn serve(
     let mut wakeups = auth::Wakeups::new(&inbox);
     let mut fetches = downloads::Downloads::new(schedule);
     let mut told = String::new();
+    // An edit from the time without Sync comes before the first download.
+    let _ = profile.refresh();
     loop {
         if let Some(log) = &mut log {
             log.trim();
@@ -259,7 +261,7 @@ fn serve(
             if delay.is_some() {
                 sync_testkit::save_barrier(root, "UploadTimer")?;
             }
-            match runtime.block_on(event(&inbox, &mut fetches, delay)) {
+            match runtime.block_on(event(&inbox, &mut fetches, &mut profile, delay)) {
                 Some(incoming) => incoming,
                 None => continue,
             }
@@ -420,14 +422,18 @@ fn sign_in(
     }
 }
 
-/// Wait for the next command. `None` when a worker ended or the delay is over.
+/// Wait for the next command. `None` when a worker ended, the delay is over or the user edited the
+/// settings.
 async fn event(
     inbox: &Inbox,
     fetches: &mut downloads::Downloads,
+    profile: &mut Profile,
     delay: Option<Duration>,
 ) -> Option<io::Result<(Command, Responder)>> {
     let delay = delay.map(|delay| delay.min(Duration::from_secs(60)));
     let mut timer = std::pin::pin!(tokio::time::sleep(delay.unwrap_or_default()));
+    let mut look = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let looks = fetches.is_on();
     std::future::poll_fn(|cx| {
         if let Poll::Ready(incoming) = inbox.poll_request(cx) {
             return Poll::Ready(Some(incoming));
@@ -436,6 +442,12 @@ async fn event(
             || (delay.is_some() && timer.as_mut().poll(cx).is_ready())
         {
             return Poll::Ready(None);
+        }
+        while looks && look.as_mut().poll(cx).is_ready() {
+            let Some(next) = profile.watch() else {
+                return Poll::Ready(None);
+            };
+            look.as_mut().reset(tokio::time::Instant::now() + next);
         }
         Poll::Pending
     })

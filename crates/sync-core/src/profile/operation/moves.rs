@@ -75,7 +75,7 @@ impl Profile {
         if read()?.catalog != source.catalog {
             return Err(stale());
         }
-        let settings = Self::checked_settings(&self.root, &self.active, root.account)?;
+        let settings = Self::saved_settings(&self.active, root.account)?;
         let open = self
             .bindings
             .open(&self.root, &settings, root.account, &root.pair);

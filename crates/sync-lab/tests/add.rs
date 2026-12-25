@@ -424,9 +424,10 @@ fn a_preview_expires_when_anything_changes_and_no_pair_is_lost() -> io::Result<(
     let edited = settings.replace("mode = \"download\"", "mode = \"two-way\"");
     assert_ne!(edited, settings);
     fs::write(config(&lab), &edited)?;
-    assert_eq!(
-        refused(&daemon, films, &films_here)?,
-        Refusal::SettingsChanged
+    let error = ask(&daemon, films, &films_here).unwrap_err().to_string();
+    assert!(
+        error.starts_with("config.toml has folder changes."),
+        "{error}"
     );
     assert_eq!(fs::read_to_string(config(&lab))?, edited);
     fs::write(config(&lab), settings)?;

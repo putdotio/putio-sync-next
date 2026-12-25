@@ -271,7 +271,7 @@ impl Profile {
 
     pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
         let op = self.operation(account, request)?;
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         op.destination(&self.root, &self.bindings, &settings)?;
         Ok(())
     }
@@ -650,7 +650,7 @@ impl Profile {
         id: u64,
     ) -> io::Result<bool> {
         let account = source.catalog.account();
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
         let Pair { remote, mode, .. } = settings.pairs[pair];
         if mode != Mode::Download {
@@ -742,7 +742,7 @@ impl Profile {
         if !planned {
             return Ok(false);
         }
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         match op.destination(&self.root, &self.bindings, &settings) {
             Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
             _ => Ok(true),
@@ -845,7 +845,7 @@ impl Profile {
     /// Give the waiting downloads of one folder pair new attempts.
     pub fn retry_downloads(&mut self, account: u64, pair: &str) -> io::Result<()> {
         self.running()?;
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         if !settings.pairs.contains_key(pair) {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
@@ -874,7 +874,7 @@ impl Profile {
 
     /// Drop automatic downloads of folder pairs that are no longer configured.
     pub fn drop_orphans(&mut self, account: u64) -> io::Result<()> {
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;

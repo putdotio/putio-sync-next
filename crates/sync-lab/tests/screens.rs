@@ -467,7 +467,8 @@ fn a_notice_of_sync_is_never_hidden() -> io::Result<()> {
     case.status(&up_to_date("2 files"))?;
     let config = case.lab.profile().join("config.toml");
     let good = fs::read(&config)?;
-    let notice = "Fix TOML syntax in config.toml.";
+    let notice =
+        "Sync cannot use config.toml and keeps the old settings. Line 1: this is not valid TOML.";
     fs::write(&config, "broken")?;
     let shown = format!("films   2 files, up to date\n{notice}\n{SIGNED_IN}");
     case.status(&shown)?;
@@ -487,11 +488,18 @@ fn a_notice_of_sync_is_never_hidden() -> io::Result<()> {
     assert!(list.ends_with(&end), "{list}");
 
     drop(daemon);
-    let _daemon = case.start()?;
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_secs(2),
+        ..Link::default()
+    });
+    let daemon = case.start()?;
     let shown = format!("films   Looking for changes\n{notice}\nSigned in.\n");
     case.status(&shown)?;
     let both = format!("{notice} {LOOKS}");
     assert_eq!(case.cli(&["problems"])?, done(&format!("{both}\n")));
+    drop(daemon);
+    let _daemon = case.start()?;
+    case.status(&shown)?;
     assert_eq!(case.json("problems")?["message"], json!(both));
     Ok(())
 }
@@ -637,20 +645,16 @@ fn a_failed_plan_hides_no_folder() -> io::Result<()> {
 }
 
 #[test]
-fn broken_settings_are_named_by_every_command() -> io::Result<()> {
+fn broken_settings_are_named_by_every_command_that_writes_them() -> io::Result<()> {
     let case = Case::new(|library, remote| {
         library.file(remote, "a.mkv", 1_000);
     })?;
     let daemon = case.pair()?;
     case.status(&up_to_date("1 file"))?;
-    let notice = "Fix TOML syntax in config.toml.";
+    let notice =
+        "Sync cannot use config.toml and keeps the old settings. Line 1: this is not valid TOML.";
     fs::write(case.lab.profile().join("config.toml"), "broken")?;
-    for args in [
-        &["plan", "films"][..],
-        &["folders", "retry", "films"],
-        &["folders", "pause", "films"],
-        &["folders", "restore", "films", "5"],
-    ] {
+    for args in [&["remove", "films", "--yes"][..], &["set-limit", "5", "2"]] {
         assert_eq!(case.cli(args)?, failed(&format!("{notice}\n")), "{args:?}");
     }
     daemon.call(Command::Logout)?;

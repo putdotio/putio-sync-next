@@ -1060,6 +1060,21 @@ fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
 }
 
 #[test]
+fn a_new_pattern_returns_the_old_file_of_an_interrupted_update() -> io::Result<()> {
+    let (mut pair, _) = Pair::interrupted(true, Boundary::Backup)?;
+    let file = pair.local.join("a");
+    assert!(!file.exists());
+    let config = pair.private("config.toml");
+    let text = std::fs::read_to_string(&config)?;
+    std::fs::write(&config, format!("{text}exclude = ['a']\n"))?;
+    pair.profile.refresh()?;
+    assert_eq!(std::fs::read(&file)?, b"old");
+    assert!(pair.survey()?.is_empty());
+    assert_eq!(std::fs::read(&file)?, b"old");
+    Ok(())
+}
+
+#[test]
 fn an_edit_in_private_storage_returns_before_its_pair_is_removed() -> io::Result<()> {
     for pause in [false, true] {
         let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;

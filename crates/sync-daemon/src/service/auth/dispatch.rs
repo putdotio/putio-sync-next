@@ -310,9 +310,14 @@ impl Owner {
 
     /// The state now, also with what is wrong in the settings.
     pub(in crate::service) fn look(&self, profile: &mut Profile) -> io::Result<Snapshot> {
-        let broken = profile.refresh().err().map(|error| error.to_string());
+        let _ = profile.refresh();
+        self.peek(profile)
+    }
+
+    /// The same, without taking an edit of the settings.
+    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
         let mut snapshot = self.glance(profile)?;
-        snapshot.warning = snapshot.warning.or(broken);
+        snapshot.warning = snapshot.warning.or_else(|| profile.unused());
         Ok(snapshot)
     }
 
@@ -490,6 +495,13 @@ impl Owner {
             return Err(io::Error::other(
                 "Sync is stopped. Run \"putio-sync start\".",
             ));
+        }
+        if matches!(
+            command,
+            Command::Plan { .. } | Command::Retry { .. } | Command::RestoreDeleted { .. }
+        ) {
+            // These go on with the settings in use.
+            let _ = profile.refresh();
         }
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);

@@ -19,6 +19,7 @@ const FIRST: &str = "Revision 1 | Download limit: 100 KiB/s";
 const SAVED: &str = "Revision 2 | Download limit: 250 KiB/s";
 const MANUAL: &str = "Revision 3 | Download limit: 333 KiB/s";
 const RACE: &str = "Revision 4 | Download limit: 444 KiB/s";
+const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const LOST: &str = "lost acknowledged revision 2 after restart: observed revision 1";
 
 fn require(ok: bool, reason: &str) -> io::Result<()> {
@@ -189,8 +190,7 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     fs::remove_file(root.join("hold"))?;
     let rejected = client.output()?;
     require(
-        !rejected.status.success()
-            && String::from_utf8_lossy(&rejected.stderr).contains("Concurrent save"),
+        !rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains(CONFLICT),
         "Exchange lost the editor save.",
     )?;
     let both_versions = || -> io::Result<()> {
@@ -203,13 +203,10 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     };
     both_versions()?;
     daemon.kill()?;
-    let reopen = Process::spawn(isolated(root, &binary("sync-daemon")?).arg("."))?.output()?;
-    require(
-        !reopen.status.success()
-            && String::from_utf8_lossy(&reopen.stderr).contains("Concurrent save"),
-        "Restart ignored pending conflict.",
-    )?;
+    let kept = format!("Revision 5 | Download limit: 999 KiB/s\n{CONFLICT}");
+    let mut daemon = owner(root, &kept)?;
     both_versions()?;
+    daemon.kill()?;
     fs::rename(&config, root.join("client-copy.toml"))?;
     fs::rename(pending, &config)?;
     let _daemon = owner(root, "Revision 6 | Download limit: 666 KiB/s")?;
@@ -273,7 +270,7 @@ fn exercise(
     tui.expect(MANUAL)?;
     trace.push("observed manual edit");
     edit(root, "false")?;
-    tui.expect(&format!("{MANUAL}\r\nSet download_limit_kib"))?;
+    tui.expect(&format!("{MANUAL}\r\nSync cannot use config.toml"))?;
     let rejected = cli(root, &["set-limit", "555", "3"])?.output()?;
     require(
         !rejected.status.success()
@@ -282,7 +279,7 @@ fn exercise(
     )?;
     daemon.kill()?;
     tui.expect("Disconnected")?;
-    let warning = "Set download_limit_kib to an integer from 1 to 1048576.";
+    let warning = "Sync cannot use config.toml and keeps the old settings. Set download_limit_kib to an integer from 1 to 1048576.";
     let mut daemon = owner(root, &format!("{MANUAL}\n{warning}"))?;
     tui.expect(&format!("{MANUAL}\r\n{warning}"))?;
     edit(root, "333")?;
