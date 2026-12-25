@@ -97,6 +97,8 @@ pub enum Reason {
     OwnVersion,
     /// The user moved the file here, and put.io has a new version. `listed` is its place here.
     Moved,
+    /// The same, but the folder where Sync downloaded it is not at its place here.
+    MovedFolder,
     /// Sync cannot read the file here.
     Unreadable,
     /// The user deleted the file here, and put.io lists no checksum for it now.

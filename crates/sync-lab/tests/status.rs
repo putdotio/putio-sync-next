@@ -565,6 +565,120 @@ fn a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts() -> io::Res
     Ok(())
 }
 
+#[test]
+fn a_new_version_waits_while_its_folder_has_another_place_here() -> io::Result<()> {
+    for new in [New::Rewritten, New::Overwritten] {
+        for way in ["rename back", "move back", "create", "create after delete"] {
+            let what = format!("{new:?}, {way}");
+            let mut film = 0;
+            let case = Case::new(|library, remote| {
+                let show = library.folder(remote, "Show");
+                let season = library.folder(show, "Season");
+                film = library.file(season, "a.mkv", 1_000);
+            })?;
+            let daemon = case.pair()?;
+            wait(&daemon, "not up to date", at(State::UpToDate))?;
+            let [show, mine] = ["Show", "Mine"].map(|name| case.local.join(name));
+            let own = Path::new("Mine/Season/a.mkv");
+            let copy = case.local.join(own);
+            if way == "create after delete" {
+                fs::create_dir_all(mine.join("Season"))?;
+                fs::rename(show.join("Season/a.mkv"), &copy)?;
+                fs::remove_dir_all(&show)?;
+            } else {
+                fs::rename(&show, &mine)?;
+            }
+            let id = new.put(&case, film)?;
+            look_again(&daemon)?;
+            let found = finds(&daemon, &[(Reason::MovedHere, 1)])?;
+            assert_eq!(found[0].path.as_deref(), Some(own), "{what}");
+            let text = &found[0].text;
+            for part in [
+                "put.io has a new version",
+                "move the folder back to Show/Season, or create that folder again.",
+            ] {
+                assert!(text.contains(part), "{what}: {text}");
+            }
+            let pair = wait(&daemon, &what, at(State::UpToDateWithProblems))?;
+            assert_eq!(counts(&pair), [1, 0, 1, 0], "{what}");
+            match way {
+                "rename back" => fs::rename(mine, show)?,
+                "move back" => {
+                    fs::create_dir(&show)?;
+                    fs::rename(mine.join("Season"), show.join("Season"))?;
+                }
+                _ => fs::create_dir_all(show.join("Season"))?,
+            }
+            arrives(&case, &daemon, "Show/Season/a.mkv", id)?;
+            if way.starts_with("create") {
+                assert_eq!(fs::metadata(copy)?.len(), 1_000, "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_file_is_named_where_it_is() -> io::Result<()> {
+    for (to, renamed) in [("c.mkv", false), ("z.mkv", true), ("Show/c.mkv", true)] {
+        for new in [New::None, New::Rewritten] {
+            let what = format!("{to}, {new:?}");
+            let (mut film, mut show) = (0, 0);
+            let case = Case::new(|library, remote| {
+                show = library.folder(remote, "Show");
+                library.file(show, "a.mkv", 1_000);
+                film = library.file(remote, "c.mkv", 1_000);
+            })?;
+            let daemon = case.pair()?;
+            wait(&daemon, "not up to date", at(State::UpToDate))?;
+            let path = case.local.join("c.mkv");
+            fs::set_permissions(&path, Permissions::from_mode(0o000))?;
+            case.put(|library| match to {
+                "z.mkv" => library.rename(film, "z.mkv"),
+                "Show/c.mkv" => library.move_to(film, show),
+                _ => Ok(()),
+            })?;
+            new.put(&case, film)?;
+            look_again(&daemon)?;
+            let found = finds(&daemon, &[(Reason::Unreadable, 1)])?;
+            assert_eq!(found[0].path.as_deref(), Some(Path::new("c.mkv")), "{what}");
+            assert!(found[0].text.contains("Sync cannot read c.mkv"), "{what}");
+            wait(&daemon, &what, at(State::UpToDateWithProblems))?;
+            fs::set_permissions(&path, Permissions::from_mode(0o644))?;
+            arrives(&case, &daemon, to, film)?;
+            assert_eq!(path.try_exists()?, !renamed, "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_file_that_waits_for_a_failed_move_is_part_of_its_problem() -> io::Result<()> {
+    let (mut old, mut show) = (0, 0);
+    let case = Case::new(|library, remote| {
+        show = library.folder(remote, "Show");
+        library.file(show, "a.mkv", 1_000);
+        old = library.file(remote, "c.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let folder = case.local.join("Show");
+    fs::set_permissions(&folder, Permissions::from_mode(0o500))?;
+    let new = case.put(|library| {
+        library.move_to(old, show)?;
+        io::Result::Ok(library.file(case.remote, "c.mkv", 2_000))
+    })?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::CannotMove, 2)])?;
+    assert_eq!(found[0].path.as_deref(), Some(Path::new("c.mkv")));
+    assert!(found[0].text.contains("Restore write access"), "{found:?}");
+    let pair = wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
+    assert_eq!(counts(&pair), [3, 1, 2, 0]);
+    fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
+    arrives(&case, &daemon, "c.mkv", new)?;
+    arrives(&case, &daemon, "Show/c.mkv", old)
+}
+
 /// Sync knows two files with one name, and one new file replaced both.
 #[test]
 fn a_file_that_replaced_two_known_ones_says_why_it_waits() -> io::Result<()> {

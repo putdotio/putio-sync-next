@@ -147,6 +147,13 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 "You moved a file to {path}, and put.io has a new version of it. Sync does not update a file that was moved here. To get the new version, move yours back to {listed} or delete it."
             ),
         ),
+        Cause::MovedFolder => (
+            Reason::MovedHere,
+            format!(
+                "You moved or renamed {path} or a folder above it here, and put.io has a new version of the file. To get it, move the folder back to {}, or create that folder again.",
+                kept.listed.parent().unwrap_or(&kept.listed).display()
+            ),
+        ),
         Cause::Unreadable => (
             Reason::Unreadable,
             format!(

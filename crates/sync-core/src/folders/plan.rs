@@ -99,16 +99,14 @@ pub(crate) struct Tracked {
     pub subfolder: Option<Subfolder>,
     pub mapping: Mapping,
     pub file: Receipt,
-    /// Whether anything has its name here.
-    pub here: bool,
+    /// Its recorded path, if anything has that name here.
+    pub here: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Away {
     pub path: PathBuf,
     pub file: Receipt,
-    /// Whether the folder that put.io lists for it is here.
-    pub folder: bool,
 }
 
 /// Every local item, and what is known about its content.
@@ -495,15 +493,9 @@ impl Settings {
         let found = found.filter_map(|(path, item)| Some((item.identity?, path)));
         let found: BTreeMap<_, _> = found.filter(|(id, _)| inodes.contains(id)).collect();
         let away = left.into_iter().filter_map(|(&id, known)| {
-            let folder = catalog.folder_of(pair.remote, id);
-            let away = Away {
-                path: (*found.get(&known.file.identity)?).clone(),
-                file: known.file,
-                folder: folder.is_some_and(|folder| {
-                    folder.as_os_str().is_empty() || local.contains_key(folder)
-                }),
-            };
-            Some((id, away))
+            let path = (*found.get(&known.file.identity)?).clone();
+            let file = known.file;
+            Some((id, Away { path, file }))
         });
         let away: BTreeMap<_, _> = away.collect();
         let mut arrived = Vec::new();
@@ -945,7 +937,8 @@ impl Settings {
                             subfolder: subfolder.clone(),
                             mapping: mapping.clone(),
                             file,
-                            here: local.contains_key(&prefix.join(&mapping.local)),
+                            here: Some(prefix.join(&mapping.local))
+                                .filter(|path| local.contains_key(path)),
                         };
                         tracked.insert(id, place);
                     }
