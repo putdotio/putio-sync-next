@@ -69,7 +69,7 @@ pub(crate) fn forbid(reason: Forbidden, error: io::Error) -> io::Error {
 }
 
 /// Put the name of a folder pair before an error.
-pub(crate) fn named(name: &str, error: &io::Error) -> io::Error {
+pub fn named(name: &str, error: &io::Error) -> io::Error {
     let text = io::Error::new(error.kind(), format!("{name}: {error}"));
     match forbidden(error) {
         Some(reason) => about(name, reason.clone(), text),

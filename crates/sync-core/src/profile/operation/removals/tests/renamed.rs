@@ -191,3 +191,134 @@ fn several_new_folders_may_be_missing_but_never_share_a_place() -> io::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn only_arrivals_of_sync_keep_a_preview() -> io::Result<()> {
+    for (case, applies) in [
+        ("arrived", true),
+        ("another put.io folder", true),
+        ("two-way", true),
+        ("edited", false),
+        ("a file of the user", false),
+        ("a folder of the user", false),
+        ("in the way", false),
+        ("an edit of the settings", false),
+    ] {
+        let mut pair = Pair::new(&[])?;
+        let folder = |id, parent, name: &str| Entry {
+            id: FileId::new(id),
+            parent: FileId::new(parent),
+            name: name.into(),
+            directory: true,
+            version: None,
+        };
+        let file = |id, parent, name: &str, bytes: &[u8]| Entry {
+            directory: false,
+            version: Some(Version::of(bytes)),
+            ..folder(id, parent, name)
+        };
+        let entries = [
+            folder(1, 0, "Films"),
+            folder(2, 1, "Show"),
+            file(3, 2, "a", b"one"),
+            folder(4, 0, "Other"),
+            file(5, 4, "b", b"two"),
+            folder(6, 0, "Twin"),
+            folder(7, 6, "show"),
+            file(8, 7, "A", b"new"),
+        ];
+        let trees = [1, 4, 6].map(FileId::new);
+        pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&trees)?;
+        let films = pair.films().replace("remote = 0", "remote = 1");
+        pair.configure(&films)?;
+        let edited = match case {
+            "two-way" => films.replace("download'", "two-way'"),
+            "another put.io folder" => films.replace("remote = 1", "remote = 4"),
+            "in the way" => films.replace("remote = 1", "remote = 6"),
+            _ => films.replace("pairs.films", "pairs.cinema"),
+        };
+        let text = format!("download_limit_kib = 100\n{edited}");
+        let config = pair.profile.root.join("config.toml");
+        fs::write(&config, &text)?;
+        let token = pair.profile.review(&pair.catalog, text.clone())?.token;
+        pair.gets("films", 3, b"one")?;
+        match case {
+            "edited" => fs::write(pair.local.join("Show/a"), "two")?,
+            "a file of the user" => fs::write(pair.local.join("Show/mine"), "one")?,
+            "a folder of the user" => fs::create_dir(pair.local.join("Mine"))?,
+            "an edit of the settings" => fs::write(&config, text + "# mine\n")?,
+            _ => (),
+        }
+        let before = pair.profile.active.clone();
+        let result = pair.profile.apply(&pair.catalog, &token, |_| Ok(()));
+        assert_eq!(result.is_ok(), applies, "{case}: {result:?}");
+        assert_eq!(pair.profile.active != before, applies, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edit_right_before_the_save_ends_it() -> io::Result<()> {
+    let (mut pair, _) = deleted()?;
+    let text = pair.profile.active.replace("pairs.films", "pairs.cinema");
+    fs::write(pair.profile.root.join("config.toml"), "mine")?;
+    let bindings = pair.profile.bindings.clone();
+    let profile = &mut pair.profile;
+    assert!(
+        profile
+            .save(text.clone(), text, bindings, |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(pair.name()?, "films");
+    Ok(())
+}
+
+#[test]
+fn new_folders_on_one_drive_share_its_space() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    let drive = fs::File::open(&pair.local)?;
+    let size = crate::folders::free(&drive)? / 3 * 2;
+    let folder = |id, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let file = |id, parent| Entry {
+        parent: FileId::new(parent),
+        directory: false,
+        version: Some(Version { size, crc32: 1 }),
+        ..folder(id, "a")
+    };
+    let entries = [
+        folder(1, "Shows"),
+        folder(2, "Music"),
+        file(3, 1),
+        file(4, 2),
+    ];
+    pair.catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    for (names, fits) in [(&["shows"][..], true), (&["shows", "music"], false)] {
+        let mut text = pair.profile.active.clone();
+        for (name, remote) in names.iter().zip(1..) {
+            let local = pair.local.with_file_name(name);
+            text =
+                crate::folders::with_pair(&text, 7, name, local.to_str().expect("a path"), remote);
+        }
+        let text = text
+            .replace("remote = 0", "remote = 9")
+            .replace("pairs.films", "pairs.gone");
+        let text = text
+            .split("[folders.7.pairs.gone]")
+            .map(|part| part.split_once("\n\n").map_or(part, |(_, rest)| rest));
+        let text = format!(
+            "download_limit_kib = 100\n\n{}",
+            text.skip(1).collect::<String>()
+        );
+        fs::write(pair.profile.root.join("config.toml"), &text)?;
+        let review = pair.profile.review(&pair.catalog, text)?;
+        assert_eq!(review.pairs.len(), names.len());
+        assert!(review.pairs.iter().all(|pair| pair.added.fits == fits));
+    }
+    Ok(())
+}

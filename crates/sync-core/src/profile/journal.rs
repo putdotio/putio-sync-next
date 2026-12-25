@@ -92,6 +92,9 @@ impl Drop for Ownership {
     }
 }
 
+/// Files with their IDs, and folders.
+type Arrived = (BTreeMap<PathBuf, (u64, Receipt)>, BTreeSet<PathBuf>);
+
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Downloads {
@@ -861,6 +864,34 @@ impl Journal {
             }
         }
         Ok(false)
+    }
+
+    /// The files that Sync put into this local folder, and every folder that it needed for them.
+    pub(super) fn arrived(
+        &self,
+        account: u64,
+        marker: &str,
+        identity: &[u8],
+    ) -> io::Result<Arrived> {
+        let (mut files, mut folders) = (BTreeMap::new(), BTreeSet::new());
+        for (key, pair) in &self.downloads {
+            let (directory, root): (Directory, Vec<u8>) = serde_json::from_slice(key)?;
+            if (directory.account, &*directory.root_marker, &*root) != (account, marker, identity) {
+                continue;
+            }
+            let mut ops: Vec<_> = pair.files.values().cloned().collect();
+            for id in pair.pending.values().flatten() {
+                ops.extend(self.get(id)?);
+            }
+            for op in ops {
+                let path = op.local_path();
+                folders.extend(path.ancestors().skip(1).map(PathBuf::from));
+                if let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome {
+                    files.insert(path, (op.mapping.id, file));
+                }
+            }
+        }
+        Ok((files, folders))
     }
 
     /// The folder pairs with requests that can still have a staged file.

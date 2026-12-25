@@ -1,10 +1,13 @@
 //! Everything that `apply` does with the folder changes in `config.toml`.
 
 use super::{Added, Change, Profile, STALE, parse, unwritten, write_new};
-use crate::folders::{self, Catalog, FileId, Forbidden, Pair};
+use crate::filenames::key;
+use crate::folders::{self, Catalog, FileId, Forbidden, Observation, Pair, Preview};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
+use std::path::Path;
 
 /// What the settings file asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +77,57 @@ impl Profile {
         self.roots(account, Some(text), Change::File)
     }
 
+    /// Take what Sync itself downloaded since a preview out of a later one. Every other difference
+    /// stays, also an arrived file that was edited, or that is in the way of the new put.io folder.
+    pub(super) fn forgive_arrivals(&self, seen: &Preview, now: &mut Preview) -> io::Result<()> {
+        if now.observations == seen.observations {
+            return Ok(());
+        }
+        let mut all = std::mem::take(&mut now.observations);
+        for name in &now.reviewed {
+            let pair = &now.settings.pairs[name];
+            let Some((marker, identity, dir)) = folders::known(&pair.local, &self.root) else {
+                continue;
+            };
+            let (files, folders) = self.journal.arrived(now.account(), &marker, &identity)?;
+            let place = |path: &Path| key(&path.to_string_lossy());
+            let items = all.iter().filter(|item| item.pair == *name);
+            let listed = items.filter_map(|item| Some((place(&item.path), item.remote_id?)));
+            let listed: BTreeMap<_, _> = listed.collect();
+            let ours = |item: &Observation| {
+                let other = listed.get(&place(&item.path));
+                if item.directory {
+                    return folders.contains(&item.path)
+                        && other.is_none_or(|id| now.is_folder(*id));
+                }
+                let Some((id, file)) = files.get(&item.path) else {
+                    return false;
+                };
+                let above = item.path.parent().unwrap_or(Path::new(""));
+                let name = item.path.file_name().and_then(|name| name.to_str());
+                let found = folders::descendant(&dir, above)
+                    .and_then(|dir| self.seen.receipt(&dir, name.unwrap_or_default()));
+                other.is_none_or(|other| other == id)
+                    && found.is_ok_and(|found| found == Some(*file))
+            };
+            all.retain(|item| {
+                let new = item.pair == *name && item.remote_id.is_none();
+                !(new && seen.observations.binary_search(item).is_err() && ours(item))
+            });
+        }
+        now.observations = all;
+        Ok(())
+    }
+
+    /// The name of the pair with this put.io folder in a text.
+    pub fn pair_of(&self, account: u64, text: &str, remote: FileId) -> io::Result<Option<String>> {
+        let settings = parse(text)?.2.remove(&account).unwrap_or_default();
+        let mut pairs = settings.pairs.into_iter();
+        Ok(pairs
+            .find(|(_, pair)| pair.remote == remote.get())
+            .map(|(name, _)| name))
+    }
+
     pub fn review(&mut self, catalog: &Catalog, text: String) -> io::Result<Review> {
         let account = catalog.account();
         let (limit, _, mut before) = parse(&self.active)?;
@@ -98,6 +152,14 @@ impl Profile {
                 paused: preview.paused(name),
                 again,
             });
+        }
+        // The files of all these pairs share the space of their drive.
+        let mut needed = BTreeMap::<u64, u64>::new();
+        for Reviewed { added, .. } in &pairs {
+            *needed.entry(added.drive).or_default() += added.totals.download.bytes;
+        }
+        for Reviewed { added, .. } in &mut pairs {
+            added.fits = needed[&added.drive] <= added.free;
         }
         let settings = &preview.settings;
         let rules = |pair: &Pair| (pair.download_limit_kib, pair.exclude.clone());

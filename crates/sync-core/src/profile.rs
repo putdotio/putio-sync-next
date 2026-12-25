@@ -363,6 +363,8 @@ pub struct Added {
     pub totals: Totals,
     /// Free bytes on the drive of the local folder.
     pub free: u64,
+    pub fits: bool,
+    drive: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,9 +664,7 @@ impl Profile {
             let mut active = parse(&self.active)?.2;
             let previous = active.remove(&account).unwrap_or_default();
             if active != accounts {
-                return Err(io::Error::other(
-                    "Change folders only for the signed-in account.",
-                ));
+                return Err(folders::other_account(&active, &accounts));
             }
             return Ok(folders::ReviewPlan::remote_trees(
                 &previous, &settings, change,
@@ -965,10 +965,14 @@ impl Profile {
             totals = preview.totals(name, &poll)?;
             again = self.journal.were_here(catalog.account(), &poll.items)?;
         }
+        let nearest = folders::nearest(&pair.local)?;
+        let free = folders::free(&nearest)?;
         let added = Added {
             create: preview.creates(name),
+            fits: totals.download.bytes <= free,
             totals,
-            free: folders::free(&folders::nearest(&pair.local)?)?,
+            free,
+            drive: nearest.metadata()?.dev(),
             pair,
             token: token.to_owned(),
             name: name.to_owned(),
@@ -1089,7 +1093,8 @@ impl Profile {
         }
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
-            let current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            let mut current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            self.forgive_arrivals(&proposal.preview, &mut current)?;
             if current != proposal.preview {
                 return Err(stale());
             }
@@ -1111,9 +1116,9 @@ impl Profile {
         mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         self.clear_left()?;
-        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         self.left.extend(leaving);
+        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
         if observed == text {
             if self.config()? != text {
                 return Err(io::Error::other(EXPIRED));

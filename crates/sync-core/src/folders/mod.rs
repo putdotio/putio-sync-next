@@ -8,9 +8,9 @@ mod plan;
 mod seen;
 mod tally;
 
-pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place, refused_pair};
+pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, named, place, refused_pair};
 pub(crate) use addition::{
-    about, folder_name, forbid, free, known, named, nearest, pair_name, with_pair, without_pair,
+    about, folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
 };
 use addition::{check_drive, unusable};
 pub(crate) use catalog::{Age, Shared};
@@ -234,6 +234,19 @@ impl ReviewPlan {
     }
 }
 
+/// Name a changed pair of an account that is not signed in.
+pub(crate) fn other_account(before: &Accounts, after: &Accounts) -> io::Error {
+    let pair =
+        |all: &Accounts, id, name: &str| all.get(id).and_then(|s| s.pairs.get(name)).cloned();
+    let all = before.iter().chain(after);
+    let mut all = all.flat_map(|(id, settings)| settings.pairs.keys().map(move |name| (id, name)));
+    let changed = all.find(|(id, name)| pair(before, id, name) != pair(after, id, name));
+    let name = changed.map_or(String::new(), |(_, name)| format!("{name}: "));
+    io::Error::other(format!(
+        "{name}Change folders only for the signed-in account."
+    ))
+}
+
 fn overlap(name: &str, other: &str, side: &str) -> io::Error {
     let reason = match side {
         "remote" => Forbidden::RemoteOverlap(other.to_owned()),
@@ -426,6 +439,10 @@ impl Preview {
         self.catalog.account
     }
 
+    pub(crate) fn is_folder(&self, id: u64) -> bool {
+        self.catalog.is_folder(id)
+    }
+
     pub fn paused(&self, name: &str) -> bool {
         self.bindings
             .0
@@ -446,9 +463,7 @@ impl Preview {
         let previous = current.remove(&account).unwrap_or_default();
         let settings = next.remove(&account).unwrap_or_default();
         if current != next {
-            return Err(io::Error::other(
-                "Change folders only for the signed-in account.",
-            ));
+            return Err(other_account(&current, &next));
         }
         let plan = ReviewPlan::between(&previous, &settings, change);
         let file = change == Change::File;

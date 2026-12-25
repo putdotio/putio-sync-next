@@ -1152,7 +1152,7 @@ fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result
         ),
         (
             before.clone() + &pairs.table("shows", "shows", 987_654),
-            "put.io has no folder with the ID 987654.\n".into(),
+            "shows: put.io has no folder with the ID 987654.\n".into(),
         ),
     ] {
         pairs.save(&edit)?;
@@ -1385,5 +1385,79 @@ fn apply_on_a_full_drive_says_what_helps() -> io::Result<()> {
     let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(settings(&pairs.lab)?, last);
+    Ok(())
+}
+
+#[test]
+fn apply_works_while_files_arrive() -> io::Result<()> {
+    for (from, to, applies) in [
+        ("pairs.films", "pairs.cinema", true),
+        ("remote = 1\n", "remote = SHOWS\n", true),
+        ("pairs.films", "pairs.cinema", false),
+    ] {
+        let mut library = Library::new(68);
+        let films = library.folder(0, "Films");
+        let shows = library.folder(0, "Shows");
+        library.file(shows, "show.mkv", 1_000);
+        for at in 0..8 {
+            let season = library.folder(films, format!("Season {at}"));
+            for at in 0..15 {
+                library.file(season, format!("{at}.mkv"), 1_000);
+            }
+        }
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((2, EVERY));
+        lab.cloud.set_link(Link {
+            delay: Duration::from_millis(50),
+            pace: Duration::ZERO,
+        });
+        let home = lab.local("home")?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        fs::create_dir(home.join("films"))?;
+        daemon.pair("films", &home.join("films"), films)?;
+        let count = || {
+            let seasons = (0..8).map(|at| home.join(format!("films/Season {at}")));
+            let files = seasons.filter_map(|season| fs::read_dir(season).ok());
+            files.map(Iterator::count).sum::<usize>()
+        };
+        wait("the first files", || count() > 5);
+        let from = from.replace("= 1\n", &format!("= {films}\n"));
+        let to = to.replace("SHOWS", &shows.to_string());
+        let text = settings(&lab)?.replace('"', "'");
+        let edited = text.replace(&from, &to);
+        assert_ne!(edited, text, "{from}");
+        fs::write(lab.profile().join("config.toml"), &edited)?;
+        let open = Terminal::open(&lab, &home, &["apply"])?.asks("[y/N] ");
+        let before = count();
+        wait("more files", || count() > before + 8);
+        if applies {
+            let (status, shown) = open.types("y\n")?;
+            assert!(status.success() && count() < 120, "{to}: {shown}");
+            assert_eq!(shown.matches("[y/N]").count(), 1, "{to}: {shown}");
+            continue;
+        }
+        fs::write(home.join("films/mine.mkv"), "mine")?;
+        let mut open = open;
+        open.press(b"y\n")?;
+        let text = "Something changed after this preview, so nothing was applied.";
+        wait(text, || open.shown.lock().unwrap().contains(text));
+    }
+    Ok(())
+}
+
+#[test]
+fn apply_changes_nothing_while_sync_is_stopped() -> io::Result<()> {
+    let sync = stopped(69, &["films"])?;
+    let edited = settings(&sync.lab)?.replace("pairs.films", "pairs.cinema");
+    fs::write(sync.lab.profile().join("config.toml"), &edited)?;
+    let output = run(&sync, &["apply", "--yes"])?.wait_with_output()?;
+    assert_eq!(
+        (output.status.code(), text(&output.stderr)),
+        (Some(1), OFF.into())
+    );
+    assert_eq!(settings(&sync.lab)?, edited);
+    let saved = fs::read_to_string(sync.lab.profile().join("sync.db"))?;
+    assert!(!saved.contains("cinema"), "{saved}");
+    assert!(sync.services()?.is_empty());
     Ok(())
 }

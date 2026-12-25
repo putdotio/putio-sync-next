@@ -28,6 +28,7 @@ const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
 const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
+const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -87,6 +88,70 @@ const APPLIED: &str = "apply does only what it showed";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: APPLIED,
+        name: "a file that arrives ends every preview",
+        file: PROFILE,
+        from: "self.forgive_arrivals(&proposal.preview, &mut current)?;",
+        to: "",
+        catch: Catch::Test("commands", "apply_works_while_files_arrive"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit of an arrived file keeps the preview",
+        file: REVIEW_FILE,
+        from: "found.is_ok_and(|found| found == Some(*file))",
+        to: "found.is_ok()",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an arrived file in the way keeps the preview",
+        file: REVIEW_FILE,
+        from: "other.is_none_or(|other| other == id)",
+        to: "true",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a copy of a pair on another drive is accepted",
+        file: REVIEW_FILE,
+        from: "let checked = self.check_copy(account, &preview.settings.pairs[name].local);",
+        to: "let checked = Ok::<(), io::Error>(());",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair on another drive counts as a copy",
+        file: STAGE,
+        from: "&& !self.bindings.owns(account, &dir, &File::open(&self.root)?)",
+        to: "",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a changed pair needs its old folder",
+        file: FOLDERS,
+        from: "if file && !next.is_some_and(|next| next.is_same(pair)) {",
+        to: "if false && !next.is_some_and(|next| next.is_same(pair)) {",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit right before the save is lost",
+        file: PROFILE,
+        from: "if self.config()? != text {",
+        to: "if false {",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::an_edit_right_before_the_save_ends_it"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "two new folders each count the whole drive",
+        file: REVIEW_FILE,
+        from: "added.fits = needed[&added.drive] <= added.free;",
+        to: "let _ = (&added.fits, &needed);",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::new_folders_on_one_drive_share_its_space"),
+    },
     Bug {
         breaks: EDITED,
         name: "an edit that Sync cannot read for a moment is forgotten",

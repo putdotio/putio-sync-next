@@ -199,7 +199,7 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
     };
     let skipped = added.totals.skipped.into_iter();
     sync_client::Addition {
-        fits: added.totals.download.bytes <= added.free,
+        fits: added.fits,
         token: added.token,
         name: added.name,
         local: added.pair.local,

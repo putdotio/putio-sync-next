@@ -80,6 +80,15 @@ impl Bindings {
         }
     }
 
+    /// Whether a private folder in this folder belongs to a pair. A copy has another identity.
+    pub(crate) fn owns(&self, account: u64, root: &File, profile: &File) -> bool {
+        let mut pairs = self.0.get(&account).into_iter().flat_map(|m| m.values());
+        pairs.any(|binding| {
+            let staging = binding.staging.as_ref();
+            staging.is_some_and(|staging| staging.open(root, profile).is_ok())
+        })
+    }
+
     pub(crate) fn uses(&self, left: &Left) -> bool {
         self.has(left.account, &left.staging)
     }

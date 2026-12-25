@@ -1,13 +1,13 @@
 //! Answers `Add`, `Remove` and `Review`. The preview that they make is applied like every other one.
 
-use super::catalog::is_too_large;
+use super::catalog::{is_too_large, lost};
 use super::{Auth, Owner, Scope, changed, signed_out};
 use crate::service::folders::{addition, path, refusal};
 use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
 use sync_client::{Answer, Changed, Refusal, Removal, Review};
-use sync_core::folders::{Mode, Pair, place, refused_pair};
+use sync_core::folders::{Mode, Pair, named, place, refused_pair};
 use sync_core::profile::{Profile, Waiting};
 
 impl Owner {
@@ -78,7 +78,15 @@ impl Owner {
         self.sign_in().await?;
         let account = self.account().ok_or_else(signed_out)?;
         let roots = profile.reviewed_roots(account, &text)?;
-        if !self.lists(profile, account, &roots).await? {
+        let listed = self.lists(profile, account, &roots).await;
+        let listed = listed.map_err(|error| {
+            let name = lost(&error).and_then(|id| profile.pair_of(account, &text, id).ok()?);
+            match name {
+                Some(name) => named(&name, &error),
+                None => error,
+            }
+        });
+        if !listed? {
             return Ok(Answer::Refused(Refusal::TooLarge));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
