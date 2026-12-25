@@ -23,7 +23,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 173490,
+      "allocations": 163661,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -56,7 +56,7 @@
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 186833,
+      "allocations": 177018,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 186902,
+      "allocations": 177057,
       "database writes": 10,
       "deletes": 1,
       "disk syncs": 5,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 186843,
+      "allocations": 177011,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -125,7 +125,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1239813,
+      "allocations": 1177866,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
