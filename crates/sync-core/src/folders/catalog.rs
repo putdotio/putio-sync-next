@@ -1,4 +1,4 @@
-use super::Filters;
+use super::{Filters, Twin};
 use crate::planner::Version;
 pub use putio_sdk::FileId;
 use std::borrow::Cow;
@@ -61,6 +61,9 @@ pub(super) struct Node {
 }
 
 const MAX_NAME: usize = 4096;
+
+/// The items that share a place, by folder and folded name.
+pub(crate) type Shared = BTreeMap<(u64, String), Vec<u64>>;
 
 /// The name of an item in every path: exactly one ordinary component, so that no item can leave its
 /// folder. A folder whose name had to change also gets its ID, which keeps it apart from a normal
@@ -236,22 +239,55 @@ impl Catalog {
     }
 
     /// The files in these folders, by folder and folded name. A name that two items share names
-    /// no file.
-    pub(crate) fn files_in(&self, folders: &BTreeSet<u64>) -> BTreeMap<(u64, String), (u64, &str)> {
-        let mut found = BTreeMap::new();
+    /// no file, but a `known` file leaves its name to an unknown one.
+    pub(crate) fn files_in(
+        &self,
+        folders: &BTreeSet<u64>,
+        known: impl Fn(u64) -> bool,
+    ) -> BTreeMap<(u64, String), (u64, &str)> {
+        let mut found = BTreeMap::<_, (bool, Option<(u64, &str)>)>::new();
         for (&id, node) in &self.entries {
             let parent = node.parent.filter(|id| folders.contains(id));
             let name = node.path.file_name().and_then(|name| name.to_str());
             if let (Some(parent), Some(name)) = (parent, name) {
-                let file = (!node.directory).then_some((id, name));
+                let next = (known(id), (!node.directory).then_some((id, name)));
                 found
                     .entry((parent, crate::filenames::key(name)))
-                    .and_modify(|other| *other = None)
-                    .or_insert(file);
+                    .and_modify(|other| match (other.0, next.0) {
+                        (true, false) => *other = next,
+                        (false, true) => (),
+                        _ => other.1 = None,
+                    })
+                    .or_insert(next);
             }
         }
         let found = found.into_iter();
-        found.filter_map(|(at, file)| Some((at, file?))).collect()
+        found
+            .filter_map(|(at, (_, file))| Some((at, file?)))
+            .collect()
+    }
+
+    /// Every item at these places, by folder and folded name.
+    pub(crate) fn items_at(&self, places: BTreeSet<(u64, String)>) -> Shared {
+        let parents: BTreeSet<_> = places.iter().map(|(parent, _)| *parent).collect();
+        let mut found: Shared = places.into_iter().map(|at| (at, Vec::new())).collect();
+        for (&id, node) in &self.entries {
+            if let Some(parent) = node.parent.filter(|id| parents.contains(id))
+                && let Some(name) = self.folded_name(id)
+                && let Some(items) = found.get_mut(&(parent, name))
+            {
+                items.push(id);
+            }
+        }
+        found
+    }
+
+    pub(super) fn twin(&self, root: u64, id: u64) -> Option<Twin> {
+        let (node, base) = (self.entries.get(&id)?, self.entries.get(&root)?);
+        Some(Twin {
+            listed: node.path.strip_prefix(&base.path).ok()?.to_owned(),
+            folder: node.directory,
+        })
     }
 
     /// Whether an item lies anywhere below this folder.

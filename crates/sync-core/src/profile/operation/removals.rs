@@ -498,7 +498,8 @@ impl Profile {
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
-        self.journal
+        scan.shared = self
+            .journal
             .hold_shared(&key, catalog, &gone, &mut scan.items);
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;

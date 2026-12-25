@@ -14,7 +14,7 @@ use addition::{check_drive, named, unusable};
 pub(crate) use addition::{
     folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
 };
-pub(crate) use catalog::Age;
+pub(crate) use catalog::{Age, Shared};
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
@@ -27,7 +27,7 @@ pub(crate) use local::{
 };
 pub use local::{RECONNECT, access, closed_folder, destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
-pub use moves::{Kept, Reason};
+pub use moves::{Kept, Reason, Taken, Twin};
 pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
