@@ -31,6 +31,14 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-rune-${{ runner.os }}-${{ hashFiles('testing/environments/rune/Cargo.lock', '.github/workflows/rune.yml') }}
+          restore-keys: cargo-rune-${{ runner.os }}-
       - name: Fetch locked probe and packaging dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
