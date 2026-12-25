@@ -8,6 +8,7 @@ on:
         required: true
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: &inputs
       - .github/workflows/login.yml
       - Cargo.lock
@@ -45,12 +46,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - system: macos
-            runner: ${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}
-          - system: linux
-            runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+        # The macOS runner is shared, so it skips drafts.
+        system: ${{ fromJSON(github.event.pull_request.draft && '["linux"]' || '["macos", "linux"]') }}
+    runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || vars.CI_RUNNER_MACOS || 'zci-macos' }}
     # Each runner is new and used once, so runs share nothing.
     concurrency:
       group: ${{ github.workflow }}-${{ matrix.system }}-${{ github.event.pull_request.number || github.run_id }}
