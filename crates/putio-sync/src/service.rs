@@ -363,7 +363,7 @@ impl Service {
 
     /// The registered start at login.
     fn login(&self) -> Result<Option<Autostart>, Failure> {
-        // Without its folder, no service can be registered.
+        // Without its folder, Sync cannot find a registered service and goes on as if none exists.
         if login_folder().is_err() {
             return Ok(None);
         }
