@@ -595,8 +595,9 @@ fn a_restart_goes_on_with_the_last_settings() -> io::Result<()> {
     fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
     case.arrive("a.mkv");
     case.arrive("last.mkv");
-    let _daemon = case.start()?;
+    let daemon = case.start()?;
     until("last.mkv", || Ok(case.has("last.mkv")))?;
+    case.settle(&daemon)?;
     assert!(!case.has("a.mkv"));
     Ok(())
 }
@@ -675,8 +676,8 @@ fn a_missing_file_can_be_written_again_without_a_copy() -> io::Result<()> {
     let settings = |text: &str| text.split_once("bindings").map(|(_, rest)| rest.to_owned());
     let known = settings(&case.taken());
     fs::remove_file(case.config())?;
-    let status = case.cli(&["status"])?.out;
-    assert!(status.contains("the list of \"putio-sync folders\"."));
+    let advice = "the list of \"putio-sync folders\".";
+    until(advice, || Ok(case.cli(&["status"])?.out.contains(advice)))?;
     let list = case.cli(&["folders"])?;
     assert_eq!(list.code, Some(0), "{list:?}");
     let list = list.out;

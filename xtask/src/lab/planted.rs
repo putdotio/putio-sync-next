@@ -161,8 +161,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "one look is enough to take an edit",
         file: EDITS,
-        from: "(self.seen, self.read) = (now, false);\n            return false;",
-        to: "(self.seen, self.read) = (now, false);",
+        from: "self.failed = None;\n            return false;",
+        to: "self.failed = None;",
         catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
     },
     Bug {
@@ -201,8 +201,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "a new pattern hides the old file of an update",
         file: EDITS,
-        from: "self.return_files()?;",
-        to: "",
+        from: "true => self.return_files(),",
+        to: "true => Ok(()),",
         catch: Catch::Core("profile::operation::removals::tests::a_new_pattern_returns_the_old_file_of_an_interrupted_update"),
     },
     Bug {

@@ -350,7 +350,7 @@ fn serve(
                 Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
                 _ => None,
             };
-            if !fetches.is_on() {
+            if !fetches.is_on() && matches!(command, Command::Snapshot) {
                 // Without downloads, nobody looks for edits.
                 let _ = profile.refresh();
             }

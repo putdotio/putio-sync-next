@@ -1,7 +1,7 @@
 {
   "5,000 files": {
     "1 start": {
-      "allocations": 374,
+      "allocations": 388,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
@@ -12,18 +12,18 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 218417,
+      "allocations": 218451,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
-      "file opens": 53,
+      "file opens": 55,
       "new folders": 0,
       "renames": 3,
       "requests": 90,
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 173490,
+      "allocations": 173609,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1403,
+      "allocations": 1413,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -45,18 +45,18 @@
       "truncations": 0
     },
     "5 status": {
-      "allocations": 209,
+      "allocations": 224,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
-      "file opens": 19,
+      "file opens": 20,
       "new folders": 0,
       "renames": 0,
       "requests": 0,
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 186833,
+      "allocations": 186990,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 186902,
+      "allocations": 187021,
       "database writes": 10,
       "deletes": 1,
       "disk syncs": 5,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 186843,
+      "allocations": 186974,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -103,7 +103,7 @@
   },
   "near the item limit": {
     "1 start": {
-      "allocations": 374,
+      "allocations": 388,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
@@ -114,18 +114,18 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 1596351,
+      "allocations": 1596479,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
-      "file opens": 53,
+      "file opens": 55,
       "new folders": 0,
       "renames": 3,
       "requests": 1410,
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1239813,
+      "allocations": 1242622,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1401,
+      "allocations": 1413,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -147,11 +147,11 @@
       "truncations": 0
     },
     "5 status": {
-      "allocations": 209,
+      "allocations": 224,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
-      "file opens": 19,
+      "file opens": 20,
       "new folders": 0,
       "renames": 0,
       "requests": 0,

@@ -755,13 +755,18 @@ fn a_folder_can_be_removed_without_put_io() -> io::Result<()> {
     daemon = lab.headless(&lab.cloud.token())?;
     assert_eq!(daemon.call(Command::Snapshot)?.account, None);
     fs::rename(home.join("films"), home.join("away"))?;
-    let (account, name) = (None, "Films".into());
-    let Answer::Remove(removal) = answer(&daemon, Command::Remove { account, name })? else {
-        panic!("not removed")
-    };
-    fs::write(config(&lab), settings()? + "# edited\n")?;
-    let error = apply(&daemon, &removal.token).unwrap_err();
-    assert_eq!(error.to_string(), EXPIRED);
+    for seen in [false, true] {
+        let (account, name) = (None, "Films".into());
+        let Answer::Remove(removal) = answer(&daemon, Command::Remove { account, name })? else {
+            panic!("not removed")
+        };
+        fs::write(config(&lab), settings()? + "# edited\n")?;
+        if seen {
+            daemon.call(Command::Snapshot)?;
+        }
+        let error = apply(&daemon, &removal.token).unwrap_err();
+        assert_eq!(error.to_string(), EXPIRED, "{seen}");
+    }
     let (account, name) = (None, "Films".into());
     let Answer::Remove(removal) = answer(&daemon, Command::Remove { account, name })? else {
         panic!("not removed")
