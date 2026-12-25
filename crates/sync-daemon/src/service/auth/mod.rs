@@ -42,6 +42,9 @@ struct Pending {
     expires: Instant,
 }
 
+/// How long a sign-in by the user waits for the name.
+const NAME_PATIENCE: Duration = Duration::from_secs(3);
+
 pub(super) struct Auth {
     transport: Https,
     client: Client<Https>,
@@ -50,6 +53,8 @@ pub(super) struct Auth {
     piped: Option<AccessToken>,
     state: State,
     next_login: Option<Instant>,
+    /// The last known name of an account.
+    named: Option<(u64, String)>,
 }
 
 /// The credential cannot work again.
@@ -144,6 +149,7 @@ impl Auth {
             piped: None,
             state: State::Trying(0),
             next_login: None,
+            named: None,
         }
     }
 
@@ -183,6 +189,27 @@ impl Auth {
         }
     }
 
+    fn name(&mut self, account: &putio_sdk::Account) {
+        let name = account.username.clone();
+        self.named = name.map(|name| (account.user_id, name));
+    }
+
+    /// Ask for the name right after a sign-in by the user, who can do without it.
+    async fn learn_name(&mut self) {
+        if self.account().is_some()
+            && let Ok(Ok(account)) =
+                tokio::time::timeout(NAME_PATIENCE, self.client.account()).await
+        {
+            self.name(&account);
+        }
+    }
+
+    /// The name of the signed-in user.
+    pub(super) fn user(&self) -> Option<String> {
+        let (account, name) = self.named.as_ref()?;
+        (self.account() == Some(*account)).then(|| name.clone())
+    }
+
     fn vault(&self) -> io::Result<&dyn Vault> {
         self.vault.as_deref().ok_or_else(|| {
             io::Error::new(
@@ -192,9 +219,10 @@ impl Auth {
         })
     }
 
-    /// Drop the credential of the current client.
+    /// Drop the credential of the current client and the name that came with it.
     fn detach(&mut self) {
         self.client = Client::new(self.transport.clone(), None);
+        self.named = None;
     }
 
     /// End the session. Only the user can continue.

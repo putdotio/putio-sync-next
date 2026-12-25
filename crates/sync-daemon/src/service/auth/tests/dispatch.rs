@@ -483,7 +483,13 @@ fn a_download_check_reuses_only_a_recent_listing_of_its_own_folder() {
 #[test]
 fn commands_without_an_account_send_nothing_and_keep_a_pending_login() {
     run(async {
-        let api = Server::new([ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, USER)]);
+        let named = r#"{"status":"OK","info":{"user_id":7,"username":"seven","download_token":"fixture-media"}}"#;
+        let api = Server::new([
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, USER),
+            ok("GET /v2/account/info?download_token=1", named),
+        ]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("profile");
         fs::create_dir(&path).unwrap();

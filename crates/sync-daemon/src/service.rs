@@ -174,6 +174,7 @@ fn serve(
                         stopped: false,
                         operation: None,
                         account: None,
+                        user: None,
                         link: None,
                         revision: revision + 1,
                         download_limit_kib: kib,
@@ -693,6 +694,7 @@ fn glance(
         warning,
         operation,
         account: None,
+        user: None,
         link: None,
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, None, None, None))
@@ -868,6 +870,7 @@ fn handle(
         stopped,
         operation,
         account: None,
+        user: None,
         link: None,
         revision,
         download_limit_kib,
