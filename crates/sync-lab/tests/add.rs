@@ -229,6 +229,15 @@ fn an_added_folder_arrives_and_a_removed_one_keeps_both_copies() -> io::Result<(
         fs::read(local.join("late.mkv")).is_ok_and(|found| found == late)
     });
     assert!(here());
+
+    end(&daemon, "Movies")?;
+    fs::remove_file(&files[1])?;
+    let last = add(&daemon, id, &local)?;
+    assert_eq!(last.skipped, [(Skipped::Deleted, 1)]);
+    assert_eq!((last.present.files, last.download.files), (2, 0));
+    apply(&daemon, &last.token)?;
+    thread::sleep(3 * EVERY);
+    assert!(!files[1].exists());
     assert_eq!(lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }
