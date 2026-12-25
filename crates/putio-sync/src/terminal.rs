@@ -1,6 +1,6 @@
 use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
-use crate::service::Service;
+use crate::service::{Off, STOPPED_TEXT, Service};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -8,6 +8,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
+
+const LOST: &str = "Disconnected. Reconnecting…";
 
 /// Characters that can move the cursor, change the terminal or reorder the text around them.
 fn hidden(c: char) -> bool {
@@ -318,11 +320,14 @@ fn watch(service: &Service) -> io::Result<()> {
                 let fresh = lost.take();
                 let fresh = fresh.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
                 let (since, why) = fresh.unwrap_or_else(|| {
-                    let why = service.off();
-                    let why = why.unwrap_or_else(|| "Disconnected. Reconnecting…".into());
+                    let why = match service.off() {
+                        Off::Stopped => STOPPED_TEXT.into(),
+                        Off::Because(why) => format!("{LOST}\n{}", visible(&why)),
+                        Off::Ended | Off::Changing => LOST.into(),
+                    };
                     (Instant::now(), why)
                 });
-                let shown = format!("{}{message}", visible(&why));
+                let shown = format!("{why}{message}");
                 lost = Some((since, why));
                 shown
             }
