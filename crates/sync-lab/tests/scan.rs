@@ -303,7 +303,10 @@ fn the_folder_limit_plans_and_one_more_is_refused() -> io::Result<()> {
         .cloud
         .library(|library| library.folder(shows.remote, "One more"));
     let error = shows.daemon.plan("shows").unwrap_err().to_string();
-    assert_eq!(error, "The put.io folder /Shows has more than 4,096 folders.");
+    assert_eq!(
+        error,
+        "The put.io folder /Shows has more than 4,096 folders."
+    );
     Ok(())
 }
 
