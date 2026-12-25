@@ -1192,6 +1192,14 @@ const BUGS: &[Bug] = &[
         to: "if true || needed.contains(&parent) {",
         catch: Catch::Test("large", "a_small_folder_inside_a_very_large_one_can_be_added"),
     },
+    Bug {
+        breaks: GROWS,
+        name: "a stopped folder looks fine during each check",
+        file: DOWNLOADS,
+        from: "pair.surveys.end();",
+        to: "pair.surveys = Backoff::default();",
+        catch: Catch::Test("large", "own_files_can_fill_a_folder_and_leave_it_again"),
+    },
 ];
 
 impl Bug {

@@ -653,7 +653,7 @@ impl Downloads {
                 pair.check = Instant::now() + schedule.every;
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
-                pair.surveys = Backoff::default();
+                pair.surveys.end();
                 pair.later.values_mut().for_each(Backoff::end);
                 self.route = Some(route);
                 self.offline = Backoff::default();

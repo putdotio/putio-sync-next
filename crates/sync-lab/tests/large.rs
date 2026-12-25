@@ -103,7 +103,8 @@ impl Case {
         let shown = self.cli("status")?;
         assert!(shown.contains(&format!("Films   {STOPPED}\n")), "{shown}");
         assert!(shown.contains("Music   "), "{shown}");
-        assert!(self.cli("problems")?.contains(text));
+        let shown = self.cli("problems")?;
+        assert!(shown.contains(text), "{shown}");
         Ok(())
     }
 }
@@ -329,6 +330,14 @@ fn own_files_can_fill_a_folder_and_leave_it_again() -> io::Result<()> {
         here.display()
     );
     case.stops(&daemon, 0, &text)?;
+    // Sync checks put.io several times meanwhile.
+    let end = Instant::now() + 6 * EVERY;
+    while Instant::now() < end {
+        pair(&daemon, "Films", |pair| {
+            assert!(pair.too_large && pair.problems == 1, "{pair:?}");
+            true
+        })?;
+    }
     case.others_go_on("a.mp3");
     assert!(!here.join("late.mkv").exists());
     assert_eq!(contents(&here)?.len(), 22);
