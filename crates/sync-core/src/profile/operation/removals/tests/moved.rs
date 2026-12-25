@@ -715,6 +715,75 @@ fn a_new_version_waits_unless_the_folder_is_surely_younger() -> io::Result<()> {
     Ok(())
 }
 
+/// Act as if the folder of a moved file was created again and got its old inode.
+fn younger(pair: &Pair, copy: &str) -> io::Result<()> {
+    let changed = changed(&pair.local.join(copy))?;
+    BORN.set(Some(Some(changed + Duration::from_nanos(1))));
+    Ok(())
+}
+
+#[test]
+fn a_moved_file_without_a_new_version_never_counts_as_deleted() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/z")?;
+    younger(&pair, "New/z")?;
+    let files = tree(&[("New/z", "one"), ("Old/b", "other")]);
+    for _ in 0..2 {
+        assert_eq!(pair.lists(&[A, B])?, [0; 0]);
+        let survey = pair.survey_once()?;
+        assert!(survey.removed.is_none() && survey.kept.is_empty());
+        let tally = survey.tally.expect("the numbers");
+        assert_eq!((tally.total, tally.deleted, tally.blocked), (2, 0, 0));
+        assert!(tally.missing.is_empty());
+        let error = pair.restore(2).unwrap_err().to_string();
+        assert!(error.contains("was deleted on this computer"), "{error}");
+        assert_eq!(pair.tree()?, files);
+        pair = pair.reopen()?;
+    }
+    assert_eq!(pair.lists(&[(2, OLD, "a", b"second"), B])?, [2]);
+    BORN.set(None);
+    Ok(())
+}
+
+#[test]
+fn a_new_version_in_a_younger_folder_is_never_a_problem_first() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.rename("Old/a", "New/z")?;
+    younger(&pair, "New/z")?;
+    pair.lists(&[A, B])?;
+    pair.catalog = library(&[(2, OLD, "a", b"second"), B])?;
+    let survey = pair.survey_once()?;
+    assert!(survey.removed.is_some());
+    assert_eq!(survey.kept, []);
+    let tally = survey.tally.expect("the numbers");
+    assert_eq!(tally.blocked, 0);
+    assert_eq!(tally.missing.keys().copied().collect::<Vec<_>>(), [2]);
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    BORN.set(None);
+    Ok(())
+}
+
+#[test]
+fn a_file_moved_on_both_sides_waits_also_in_a_younger_folder() -> io::Result<()> {
+    for (folder, name, read) in [(OLD, "c", true), (NEW, "a", true), (NEW, "a", false)] {
+        let case = format!("{folder} {name} {read}");
+        let mut pair = Pair::with(&[A, B])?;
+        pair.rename("Old/a", "z")?;
+        if read {
+            pair.lists(&[A, B])?;
+        }
+        younger(&pair, "z")?;
+        let listed = [(2, folder, name, &b"second"[..]), B];
+        assert_eq!(pair.lists(&listed)?, [0; 0], "{case}");
+        assert_eq!(pair.tree()?, tree(&[("Old/b", "other"), ("z", "one")]));
+        let kept = pair.survey_once()?.kept;
+        let kept: Vec<_> = kept.iter().map(|kept| &kept.reason).collect();
+        assert_eq!(kept, [&Reason::Elsewhere], "{case}");
+        BORN.set(None);
+    }
+    Ok(())
+}
+
 /// Only some file systems, such as ext4 and XFS, use an inode again.
 #[cfg(target_os = "linux")]
 #[test]
@@ -735,6 +804,10 @@ fn a_new_version_arrives_in_a_folder_with_a_used_inode() -> io::Result<()> {
     }
     if !folder.exists() {
         eprintln!("This file system did not use the inode again.");
+        return Ok(());
+    }
+    if fs::metadata(&folder)?.created().is_err() {
+        eprintln!("This file system has no birth time, so Sync waits.");
         return Ok(());
     }
     assert_eq!(pair.lists(&[(2, OLD, "a", b"second")])?, [2]);

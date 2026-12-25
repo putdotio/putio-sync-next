@@ -12,6 +12,8 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -55,7 +57,8 @@ const SAFE: OFlags = OFlags::NOFOLLOW
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Identity {
     #[cfg(target_os = "linux")]
-    device: u64,
+    #[serde(alias = "device")]
+    volume: u64,
     #[cfg(target_os = "macos")]
     volume_uuid: Option<[u8; 16]>,
     inode: u64,
@@ -74,7 +77,7 @@ impl Identity {
         }
         #[cfg(target_os = "linux")]
         {
-            (self.device != 0).then_some(self.device)
+            (self.volume != 0).then_some(self.volume)
         }
     }
 }
@@ -87,7 +90,7 @@ fn identity(file: &File) -> io::Result<Identity> {
     let meta = file.metadata()?;
     Ok(Identity {
         #[cfg(target_os = "linux")]
-        device: meta.dev(),
+        volume: linux::volume_id(file)?,
         #[cfg(target_os = "macos")]
         volume_uuid: Some(macos::volume_uuid(file)?),
         inode: meta.ino(),
@@ -550,6 +553,17 @@ impl std::error::Error for RootOpen {
     }
 }
 
+fn root_error(error: io::Error) -> io::Error {
+    #[cfg(target_os = "linux")]
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<linux::Unidentified>())
+    {
+        return error;
+    }
+    io::Error::new(error.kind(), RootOpen(error))
+}
+
 pub fn root_was_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound && error.get_ref().is_some_and(|e| e.is::<RootOpen>())
 }
@@ -836,7 +850,7 @@ impl Root {
         if path.iter().any(staging_name) {
             return Err(io::Error::other("Choose a folder outside private staging."));
         }
-        let (dir, parents) = open(path).map_err(|e| io::Error::new(e.kind(), RootOpen(e)))?;
+        let (dir, parents) = open(path).map_err(root_error)?;
         let id = identity(&dir)?;
         if let Some(original) = expected {
             original.check_identity(&id)?;

@@ -54,11 +54,20 @@ pub struct Lab {
 impl Lab {
     /// `program` is the `lab-daemon` executable.
     pub fn new(program: impl Into<PathBuf>, library: Library) -> io::Result<Self> {
+        Self::new_in(std::env::temp_dir(), program, library)
+    }
+
+    /// Keep the profile and the local folders in a new directory below `parent`.
+    pub fn new_in(
+        parent: impl AsRef<Path>,
+        program: impl Into<PathBuf>,
+        library: Library,
+    ) -> io::Result<Self> {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
             program: program.into(),
-            root: TempDir::new()?,
+            root: TempDir::new_in(parent)?,
         };
         fs::create_dir(lab.profile())?;
         fs::set_permissions(lab.profile(), Permissions::from_mode(0o700))?;
