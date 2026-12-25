@@ -219,7 +219,7 @@ impl Login {
         fs::rename(&program, &away)?;
         end(&[service]);
         wait("systemd tries a deleted program without end", || {
-            Ok(systemctl(&["show", "-p", "ActiveState"])? == "ActiveState=inactive\n")
+            Ok(systemctl(&["show", "-p", "ActiveState"])? == "ActiveState=failed\n")
         })?;
         let tries = || systemctl(&["show", "-p", "NRestarts"]);
         let before = tries()?;
@@ -227,7 +227,15 @@ impl Login {
         assert_eq!(tries()?, before);
         fs::rename(&away, &program)?;
         self.ok(&["start"])?;
-        self.running("no service after a new installation")?;
+        let service = self.running("no service after a new installation")?;
+        fs::rename(&program, &away)?;
+        end(&[service]);
+        wait("systemd tries a deleted program again", || {
+            Ok(systemctl(&["show", "-p", "ActiveState"])? == "ActiveState=failed\n")
+        })?;
+        fs::rename(&away, &program)?;
+        self.login()?;
+        self.running("no service at the login after a new installation")?;
 
         let plain = self.sync.root.clone();
         let quoted = plain.with_file_name("the \"new\" one");
@@ -245,6 +253,7 @@ impl Login {
                 let cause = "does not accept a quote or a backslash";
                 assert!(install.out.contains(cause), "{install:?}");
                 assert!(!self.supervised()?);
+                assert_eq!(self.state()?, "Refused");
             }
         }
         self.running("no service in a folder with a plain name")?;

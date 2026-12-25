@@ -88,6 +88,15 @@ fn own_profile() -> Result<PathBuf, Failure> {
     Ok(parent.join(NAME))
 }
 
+fn login_folder() -> Result<PathBuf, Failure> {
+    let folder = home("XDG_CONFIG_HOME", "Library", ".config")?;
+    Ok(folder.join(if cfg!(target_os = "macos") {
+        "LaunchAgents"
+    } else {
+        "systemd/user"
+    }))
+}
+
 /// No service took the connection.
 fn unreached(error: &io::Error) -> bool {
     matches!(
@@ -342,12 +351,11 @@ impl Service {
             return Ok(None);
         }
         self.create()?;
-        let folder = home("XDG_CONFIG_HOME", "Library", ".config")?;
-        let folder = folder.join(if cfg!(target_os = "macos") {
-            "LaunchAgents"
-        } else {
-            "systemd/user"
-        });
+        let folder = login_folder().map_err(|_| {
+            Failure::Failed(
+                "HOME is not set, so Sync cannot start at login. Set HOME, then try again.".into(),
+            )
+        })?;
         let user = self.profile.metadata();
         let user = user.map_err(|error| self.unusable(&reason(&error)))?.uid();
         Autostart::new(&folder, user, &self.program()?, &self.profile).map(Some)
@@ -355,6 +363,10 @@ impl Service {
 
     /// The registered start at login.
     fn login(&self) -> Result<Option<Autostart>, Failure> {
+        // Without its folder, no service can be registered.
+        if login_folder().is_err() {
+            return Ok(None);
+        }
         Ok(self.autostart()?.filter(Autostart::exists))
     }
 
