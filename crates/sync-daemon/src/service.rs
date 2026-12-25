@@ -33,7 +33,7 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-const USAGE: &str = "Use sync-daemon PROFILE [--token-stdin | --background | --is-stopped | --set-stopped | --clear-stopped].";
+const USAGE: &str = "Use sync-daemon PROFILE [--token-stdin | --background | --is-stopped | --set-stopped | --clear-stopped | --step].";
 
 /// Serve the profile named in the arguments until the process ends or a client ends it.
 /// The HTTPS policy overrides conflicting settings on [`Network::client`].
@@ -44,19 +44,24 @@ pub fn run(network: Network) -> io::Result<()> {
     };
     let root = Path::new(directory);
     match flags {
-        [] => open(root, network, false, None),
-        [flag] if flag == "--token-stdin" => open(root, network, true, None),
+        [] => open(root, network, Mode::Plain),
+        [flag] if flag == "--token-stdin" => open(root, network, Mode::Token),
         [flag] => background::run(root, flag, network),
         _ => Err(io::Error::other(USAGE)),
     }
 }
 
-fn open(
-    root: &Path,
-    network: Network,
-    headless: bool,
-    log: Option<background::Log>,
-) -> io::Result<()> {
+enum Mode {
+    Plain,
+    /// One API token comes from the standard input.
+    Token,
+    Background(background::Log),
+    /// Change the saved state for a client while Sync is stopped, without a listener and without a
+    /// request to put.io.
+    Step,
+}
+
+fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
     check_profile(root)?;
     #[cfg(feature = "fixture")]
     if env::var_os("FIXTURE_SUPERVISED").is_some() {
@@ -70,11 +75,12 @@ fn open(
         .inspect_err(|_| eprintln!("Opening fixture profile failed."));
     #[cfg(not(feature = "fixture"))]
     let opened = Profile::open(root);
+    let background = matches!(mode, Mode::Background(_));
     let profile = match opened {
-        Err(error) if log.is_some() => return background::refused(root, error),
+        Err(error) if background => return background::refused(root, error),
         opened => opened?,
     };
-    if log.is_some() && profile.runtime()?.1 {
+    if background && profile.runtime()?.1 {
         eprintln!("{}", background::ENDS);
         return Ok(());
     }
@@ -92,7 +98,13 @@ fn open(
         .worker_threads(1)
         .enable_all()
         .build()?;
+    let headless = matches!(mode, Mode::Token);
     let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
+    let log = match mode {
+        Mode::Step => return step(root, profile, owner, &runtime),
+        Mode::Background(log) => Some(log),
+        Mode::Plain | Mode::Token => None,
+    };
     let listener = match listen(root) {
         Err(error) if log.is_some() => return background::refused(root, error),
         listener => listener?,
@@ -112,6 +124,32 @@ fn listen(root: &Path) -> io::Result<UnixListener> {
         Err(error) => return Err(error),
     }
     UnixListener::bind(socket)
+}
+
+/// Answer the commands on the standard input until the client closes it.
+fn step(
+    root: &Path,
+    mut profile: Profile,
+    mut owner: auth::Owner,
+    runtime: &tokio::runtime::Runtime,
+) -> io::Result<()> {
+    loop {
+        let command = match wire::receive(io::stdin()) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            command => command?,
+        };
+        let allowed = match &command {
+            Command::Snapshot | Command::Remove { .. } | Command::Logout => true,
+            Command::Apply { token } => profile.removes(token),
+            _ => false,
+        };
+        let reply = if allowed {
+            runtime.block_on(owner.dispatch(&mut profile, root, command))
+        } else {
+            Err(io::Error::other("A stopped Sync cannot do this."))
+        };
+        wire::send(io::stdout(), reply.map_err(|error| error.to_string()))?;
+    }
 }
 
 fn serve(

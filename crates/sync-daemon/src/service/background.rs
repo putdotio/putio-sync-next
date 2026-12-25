@@ -1,7 +1,7 @@
 //! How the CLI and the login service run the daemon: without a terminal, and only while the user
 //! has not stopped Sync.
 
-use super::{Network, USAGE, open};
+use super::{Mode, Network, USAGE, open};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -35,7 +35,7 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                     eprintln!("{ENDS}");
                     Ok(())
                 }
-                Ok(false) => open(root, network, false, Some(log)),
+                Ok(false) => open(root, network, Mode::Background(log)),
                 Err(error) => Err(error),
             }
         }
@@ -44,6 +44,12 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                 exit(STOPPED);
             }
         }),
+        Some("--step") => {
+            // Ctrl-C in the client must not end a change halfway.
+            let _ = rustix::process::setsid();
+            // A profile without a saved state must not get one now.
+            saved_stop(root).and_then(|_| open(root, network, Mode::Step))
+        }
         Some("--set-stopped") => save_stop(root, true),
         Some("--clear-stopped") => save_stop(root, false),
         _ => return Err(io::Error::other(USAGE)),

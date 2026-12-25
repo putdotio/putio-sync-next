@@ -9,7 +9,7 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, REFUSED, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
+    Command, LOG, OWNED, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
     check_profile, wire,
 };
 
@@ -318,6 +318,41 @@ impl Service {
         }
     }
 
+    /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
+    /// saved state and ends with the link. `None` when Sync never ran here, and that stays so.
+    pub fn link(&self) -> Result<Option<Link<'_>>, Failure> {
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            let mut link = Link {
+                service: self,
+                step: None,
+            };
+            if self.ask(Command::Snapshot)?.is_some() {
+                return Ok(Some(link));
+            }
+            match self.saved("--is-stopped")? {
+                Saved::Busy => (),
+                Saved::Stopped => {
+                    link.step = Some(self.step()?);
+                    if link.opens()? {
+                        return Ok(Some(link));
+                    }
+                }
+                Saved::Allowed => return Ok(Some(link)),
+                Saved::Unused => return Ok(None),
+            }
+            thread::sleep(POLL);
+        }
+        Err(slow())
+    }
+
+    fn step(&self) -> Result<Child, Failure> {
+        let mut command = self.command("--step")?;
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn();
+        child.map_err(|error| failed(&reason(&error)))
+    }
+
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
@@ -387,6 +422,60 @@ impl Service {
                 None => "Sync starts or ends now. Try again in a moment.".into(),
             };
             return Err(Failure::NotRunning(text));
+        }
+    }
+}
+
+pub struct Link<'a> {
+    service: &'a Service,
+    step: Option<Child>,
+}
+
+impl Link<'_> {
+    /// Whether the previews of this link end with it.
+    pub fn is_step(&self) -> bool {
+        self.step.is_some()
+    }
+
+    pub fn send(&mut self, command: Command) -> Result<Snapshot, Failure> {
+        if self.step.is_none() {
+            return self.service.send(command);
+        }
+        let reply = self.exchange(command)?;
+        reply.unwrap_or_else(|| Err(slow()))
+    }
+
+    /// Whether the process got the profile. Another one can own it for a moment.
+    fn opens(&mut self) -> Result<bool, Failure> {
+        let reply = self.exchange(Command::Snapshot)?;
+        reply.transpose().map(|reply| reply.is_some())
+    }
+
+    /// `None` when another process owns the profile.
+    fn exchange(&mut self, command: Command) -> Result<Option<Result<Snapshot, Failure>>, Failure> {
+        let mut child = self.step.take().ok_or_else(slow)?;
+        let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
+            return Err(slow());
+        };
+        let reply = wire::send(input, command).and_then(|()| wire::receive::<Reply>(output));
+        if let Ok(reply) = reply {
+            self.step = Some(child);
+            return Ok(Some(reply.map_err(|text| io::Error::other(text).into())));
+        }
+        let output = child.wait_with_output();
+        let output = output.map_err(|error| failed(&reason(&error)))?;
+        match output.status.code() {
+            Some(OWNED) => Ok(None),
+            _ => Err(self.service.unusable(&last_line(&output.stderr))),
+        }
+    }
+}
+
+impl Drop for Link<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.step {
+            drop(child.stdin.take());
+            let _ = child.wait();
         }
     }
 }

@@ -126,7 +126,7 @@ impl State {
             Self::Out(None) if piped => {
                 "Not signed in. Restart the daemon to supply a credential.".into()
             }
-            Self::Out(None) => "Not signed in. Run login.".into(),
+            Self::Out(None) => "Not signed in. Run \"putio-sync login\".".into(),
         })
     }
 }

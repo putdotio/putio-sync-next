@@ -334,6 +334,7 @@ fn a_folder_that_cannot_be_paired_is_refused_and_nothing_changes() -> io::Result
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
     let gone = Refusal::NoPair {
         name: "films".into(),
+        known: vec!["Films".into()],
     };
     assert_eq!(remove(&daemon, "films")?, Answer::Refused(gone));
 
@@ -827,5 +828,157 @@ fn the_first_download_check_uses_the_listing_of_apply() -> io::Result<()> {
     let list = format!("GET /v2/files/list?parent_id={inner}&");
     let listed = requests.iter().filter(|line| line.starts_with(&list));
     assert_eq!(listed.count(), 1, "{requests:?}");
+    Ok(())
+}
+
+#[test]
+fn a_file_that_put_io_renamed_meanwhile_counts_as_here() -> io::Result<()> {
+    let mut library = Library::new(37);
+    let films = library.folder(0, "Films");
+    let file = library.file(films, "old.mkv", 40);
+    library.file(films, "same.mkv", 50);
+    let one = library.file(films, "one.mkv", 60);
+    let two = library.file(films, "two.mkv", 70);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the files did not arrive", || {
+        ["old.mkv", "same.mkv", "one.mkv", "two.mkv"]
+            .iter()
+            .all(|name| local.join(name).exists())
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    lab.cloud.library(|library| {
+        library.rename(file, "new.mkv")?;
+        // Sync does not follow files that trade their names, but both are here.
+        library.rename(one, "between.mkv")?;
+        library.rename(two, "one.mkv")?;
+        library.rename(one, "two.mkv")
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(4, 220), amount(0, 0))
+    );
+    assert_eq!(added.skipped, []);
+    apply(&daemon, &added.token)?;
+    wait("the file did not get its new name", || {
+        local.join("new.mkv").exists() && !local.join("old.mkv").exists()
+    });
+    Ok(())
+}
+
+#[test]
+fn files_in_a_folder_that_put_io_renamed_count_as_here() -> io::Result<()> {
+    let mut library = Library::new(39);
+    let films = library.folder(0, "Films");
+    let old = library.folder(films, "Old");
+    library.file(old, "a.mkv", 40);
+    library.file(old, "b.mkv", 50);
+    let changed = library.file(old, "c.mkv", 60);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the files did not arrive", || {
+        ["a.mkv", "b.mkv", "c.mkv"]
+            .iter()
+            .all(|name| local.join("Old").join(name).exists())
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    lab.cloud.library(|library| {
+        library.file(old, "new.mkv", 7);
+        library.rewrite(changed, 61)?;
+        library.rename(old, "New")
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(added.skipped, []);
+    assert_eq!(
+        (added.present, added.download),
+        (amount(2, 90), amount(2, 68))
+    );
+    apply(&daemon, &added.token)?;
+    wait("the folder did not get its new name", || {
+        ["a.mkv", "b.mkv", "new.mkv"]
+            .iter()
+            .all(|name| local.join("New").join(name).exists())
+            && fs::metadata(local.join("New/c.mkv")).is_ok_and(|file| file.len() == 61)
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    lab.cloud.library(|library| library.rename(old, "NEW"))?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(added.skipped, [(Skipped::Name, 4)]);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_drive_with_an_unusable_format_is_refused() -> io::Result<()> {
+    use std::process::Command as Process;
+    struct Drive(PathBuf);
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let _ = hdiutil(&["detach", "-force"], &self.0);
+        }
+    }
+    fn hdiutil(args: &[&str], path: &Path) -> io::Result<()> {
+        let mut command = Process::new("/usr/bin/hdiutil");
+        let output = command.args(args).arg(path).output()?;
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(io::Error::other(format!("{output:?}"))),
+        }
+    }
+    let mut library = Library::new(38);
+    let films = library.folder(0, "Films");
+    library.file(films, "a.mkv", 30);
+    let lab = Lab::new(DAEMON, library)?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let before = fs::read(config(&lab))?;
+    for (kind, format) in [("ExFAT", "ExFAT"), ("MS-DOS FAT32", "FAT")] {
+        let base = lab.local(format)?;
+        let (image, drive) = (base.join("drive.dmg"), base.join("drive"));
+        fs::create_dir(&drive)?;
+        hdiutil(&["create", "-quiet", "-size", "64m", "-fs", kind], &image)?;
+        let mount = drive.to_str().expect("a path");
+        hdiutil(
+            &["attach", "-quiet", "-nobrowse", "-mountpoint", mount],
+            &image,
+        )?;
+        let drive = Drive(drive);
+        for local in [drive.0.clone(), drive.0.join("new/films")] {
+            let format = format.into();
+            assert_eq!(refused(&daemon, films, &local)?, Refusal::Drive { format });
+        }
+        let text = format!(
+            "download_limit_kib = 100\n[folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {films}\nmode = 'download'\n",
+            drive.0
+        );
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        let limit = daemon.call(Command::Snapshot)?.download_limit_kib;
+        let config = text.replace("= 100\n", &format!("= {limit}\n"));
+        let account = ACCOUNT;
+        let error = daemon
+            .call(Command::Preview {
+                account,
+                revision,
+                config,
+            })
+            .expect_err("a refusal");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("because its format is {format}.")),
+            "{error}"
+        );
+        assert!(!drive.0.join("new").exists() && !drive.0.join(".putio-sync-root").exists());
+    }
+    assert_eq!(fs::read(config(&lab))?, before);
     Ok(())
 }

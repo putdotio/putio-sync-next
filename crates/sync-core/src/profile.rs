@@ -878,6 +878,7 @@ impl Profile {
             let reason = Forbidden::NameTaken(pair);
             return Err(folders::forbid(reason, io::Error::other(text)));
         }
+        let drive = folders::nearest(&local)?;
         self.clear_left()?;
         self.check_copy(account, &local)?;
         let token = self.propose(self.revision, text, Change::Add, preview)?;
@@ -900,9 +901,6 @@ impl Profile {
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| self.history(catalog, root, identity, None, false),
         )?;
-        let mut existing = local.ancestors().map(File::open);
-        let drive = existing.find_map(Result::ok);
-        let drive = drive.ok_or(io::ErrorKind::NotFound)?;
         Ok(Added {
             create: preview.creates(&name),
             totals: preview.totals(&name, &poll)?,
@@ -963,7 +961,11 @@ impl Profile {
             [(id, pair)] => (id, pair.clone()),
             [] => {
                 let error = io::Error::other("Choose a configured folder pair.");
-                return Err(folders::forbid(Forbidden::NoPair(name.to_owned()), error));
+                let mine = |id: &u64| account.is_none_or(|account| account == *id);
+                let known = accounts.iter().filter(|(id, _)| mine(id));
+                let known = known.flat_map(|(_, settings)| settings.pairs.keys().cloned());
+                let reason = Forbidden::NoPair(name.to_owned(), known.collect());
+                return Err(folders::forbid(reason, error));
             }
             _ => {
                 return Err(io::Error::other(format!(

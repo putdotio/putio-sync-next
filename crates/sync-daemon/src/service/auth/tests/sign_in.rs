@@ -98,7 +98,10 @@ fn only_the_user_continues_after_sign_out_or_a_refusal() {
         vault.locked.set(false);
         auth.logout().unwrap();
         assert_eq!(auth.state.wait(now + far), NEVER);
-        assert_eq!(auth.why().as_deref(), Some("Not signed in. Run login."));
+        assert_eq!(
+            auth.why().as_deref(),
+            Some("Not signed in. Run \"putio-sync login\".")
+        );
     });
 }
 
@@ -165,7 +168,11 @@ fn a_start_removes_a_leftover_credential_once_without_a_dialog() {
             assert_eq!(vault.dialogs.get(), 0);
             let status = owner.glance(&profile).unwrap().warning.unwrap();
             assert_eq!(status.contains("still in secure storage"), asks, "{status}");
-            assert_eq!(status.contains("Run login."), !asks, "{status}");
+            assert_eq!(
+                status.contains("Run \"putio-sync login\"."),
+                !asks,
+                "{status}"
+            );
             api.done();
         }
     });

@@ -90,7 +90,7 @@ fn expired() -> io::Error {
 }
 
 fn signed_out() -> io::Error {
-    io::Error::other("Sign in before accessing folders.")
+    io::Error::other("Not signed in. Run \"putio-sync login\".")
 }
 
 fn changed() -> io::Error {

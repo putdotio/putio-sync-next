@@ -16,7 +16,7 @@ fn hidden(c: char) -> bool {
 }
 
 /// Text for the terminal, with every hidden character except a line break as an escape.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         if hidden(c) && c != '\n' {
@@ -438,7 +438,7 @@ fn login(service: &Service) -> Result<(), Failure> {
 }
 
 /// Print one answer. A reader that has enough, such as `head`, is no failure.
-fn say(text: &str) -> Result<(), Failure> {
+pub fn say(text: &str) -> Result<(), Failure> {
     let mut out = io::stdout();
     let written = writeln!(out, "{}", visible(text)).and_then(|()| out.flush());
     match written {
@@ -495,13 +495,39 @@ enum Task {
     Login,
     Logout,
     Watch,
+    Add {
+        remote: String,
+        local: String,
+        yes: bool,
+    },
+    Remove {
+        name: String,
+        yes: bool,
+    },
     Send(Command),
 }
 
 fn task(args: &[String]) -> Result<Task, Failure> {
     let wrong = || args::wrong(args);
     let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let (flags, rest): (Vec<&str>, Vec<_>) = words.iter().partition(|word| **word == "--yes");
+    let yes = flags.len() == 1;
     Ok(match words.as_slice() {
+        ["add", ..] => match rest[1..] {
+            [remote, local] if flags.len() < 2 => Task::Add {
+                remote: remote.to_owned(),
+                local: local.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
+        ["remove", ..] => match rest[1..] {
+            [name] if flags.len() < 2 => Task::Remove {
+                name: name.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
         ["status"] => Task::Status,
@@ -541,6 +567,8 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
             service.send(Command::Logout)?;
             say("Signed out. Folder pairs are paused.")
         }
+        Task::Add { remote, local, yes } => crate::folder::add(&service, &remote, &local, yes),
+        Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
         Task::Watch => {
             service.join()?;
             Ok(watch(&service)?)
