@@ -55,7 +55,15 @@ pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
-    let mut file = open_regular(path)?.take(limit + 1);
+    let file = open_regular(path).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let text = format!("Sync has no permission to read {name} in its folder.");
+            io::Error::new(error.kind(), format!("{text} Allow it with chmod 600."))
+        }
+        _ => error,
+    })?;
+    let mut file = file.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
         return Err(io::Error::other("Profile file exceeds the size limit."));
@@ -78,6 +86,53 @@ fn missing() -> io::Error {
         io::ErrorKind::NotFound,
         "config.toml is missing from this profile. Restore the file.",
     )
+}
+
+fn owned() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "Profile already owned. Use status.",
+    )
+}
+
+pub(crate) fn lock(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => owned(),
+        std::fs::TryLockError::Error(error) => error,
+    })
+}
+
+/// Become the only owner of the profile. `ResourceBusy` when another process owns it.
+fn own(root: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    lock(&file)?;
+    Ok(file)
+}
+
+/// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
+pub fn saved_stop(root: &Path) -> io::Result<bool> {
+    let _owner = own_used(root)?;
+    journal::saved_stop(root, None)
+}
+
+/// Save whether Sync stays stopped, without a daemon. `NotFound` when none ever ran here.
+pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
+    let _owner = own_used(root)?;
+    journal::saved_stop(root, Some(stopped)).map(drop)
+}
+
+fn own_used(root: &Path) -> io::Result<File> {
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    own(root)
 }
 
 fn exists(path: &Path) -> io::Result<bool> {
@@ -204,20 +259,7 @@ impl Profile {
         root: &Path,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .mode(0o600)
-            .open(root.join("owner.lock"))?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::other("Profile already owned. Use status.")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
+        let lock = own(root)?;
         let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
         {
             Ok(record) => {
@@ -994,6 +1036,19 @@ impl Profile {
         }
         self.commit(next, bindings.unwrap_or_else(|| self.bindings.clone()))
     }
+}
+
+#[test]
+fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let mut profile = Profile::open(root.path())?;
+    let config = root.path().join("config.toml");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
+    let text = profile.refresh().unwrap_err().to_string();
+    assert!(text.contains("no permission to read config.toml"), "{text}");
+    assert!(!text.contains("os error"), "{text}");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 16;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
@@ -35,7 +35,10 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
         let limit = remaining.min(buf.len());
         let n = stream.read(&mut buf[..limit])?;
         if n == 0 {
-            return Err(io::Error::other("Incomplete service message."));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Incomplete service message.",
+            ));
         }
         if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
             bytes.extend_from_slice(&buf[..=end]);

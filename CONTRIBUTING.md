@@ -43,8 +43,12 @@ Neither test needs a login or an unlocked keychain.
 The normal daemon contacts the live API, and downloads real files into each applied download folder. Keep live checks separate.
 Use a dedicated test profile and one sign-in at a time. Never pipe real credentials into a fixture.
 
-- Start `sync-daemon PROFILE` with a private directory (mode `0700`).
-  Run `putio-sync --profile PROFILE login` in a terminal. Enter the code at [put.io](https://app.put.io/link).
+- Build both programs, then run `putio-sync --profile PROFILE login` in a terminal. PROFILE is a private directory (mode `0700`).
+  Enter the code at [put.io](https://app.put.io/link). Without `--profile`, Sync uses the
+  [profile of your user](crates/putio-sync/src/service.rs).
+  Every command except `status` and `stop` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
+  Its output is in `sync.log` in the profile. `stop` ends the daemon and holds until `start`.
+  To watch a daemon in a terminal, run `sync-daemon PROFILE`. It keeps answering while Sync is stopped.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
   These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
@@ -142,7 +146,7 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Add part of a name to try one bug. Use `--shard 1/5` to run one of five parts, as CI does.
+Add part of a name to try one bug. Use `--shard 1/8` to run one of eight parts, as CI does.
 Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 

@@ -532,7 +532,7 @@ impl Owner {
             | Command::Add { .. }
             | Command::Remove { .. } => {
                 return Err(io::Error::other(
-                    "Local recovery requires a verified replica.",
+                    "This command works only in test builds of Sync.",
                 ));
             }
             Command::Preview { account, .. }
@@ -550,6 +550,7 @@ impl Owner {
             | Command::Problems { .. }
             | Command::SetLimit { .. }
             | Command::Stop
+            | Command::End
             | Command::Start
             | Command::Retry { .. } => command,
             Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {

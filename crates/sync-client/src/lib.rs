@@ -10,13 +10,18 @@ pub mod pipe;
 pub mod wire;
 pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
 #[cfg(unix)]
-pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
+pub use unix::{
+    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, check_profile, end_other_version,
+    received, request, respond,
+};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
     Stop,
     Start,
+    /// Stop and end the service. The connection closes when its process has ended.
+    End,
     RescanLocal {
         account: u64,
         revision: u64,
@@ -416,13 +421,32 @@ mod unix {
     use wire::send;
 
     pub const SOCKET: &str = "owner.sock";
+    /// The output of a service that runs in the background.
+    pub const LOG: &str = "sync.log";
+    /// Exit code of `sync-daemon`: another process owns the profile now.
+    pub const OWNED: i32 = 3;
+    /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
+    pub const STOPPED: i32 = 4;
+    /// Exit code of `sync-daemon`: no service ever ran with this profile.
+    pub const UNUSED: i32 = 5;
 
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
-        if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::other("Use a private profile directory (0700)."));
-        }
-        Ok(())
+        let path = profile.display();
+        let why = if meta.is_symlink() {
+            "It is a link. Use the folder that it names.".into()
+        } else if !meta.is_dir() {
+            "It is not a folder.".into()
+        } else if meta.uid() != geteuid().as_raw() {
+            "It belongs to another user.".into()
+        } else if meta.mode() & 0o077 != 0 {
+            format!("Other users can open it. Try: chmod 700 \"{path}\"")
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "Sync cannot use the folder \"{path}\". {why}"
+        )))
     }
 
     fn check_peer(stream: &UnixStream) -> io::Result<()> {
@@ -461,18 +485,62 @@ mod unix {
         }
     }
 
-    pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
+    fn connect(profile: &Path) -> io::Result<UnixStream> {
         check_profile(profile)?;
-        let mut stream = UnixStream::connect(profile.join(SOCKET))?;
-        check_peer(&stream)?;
-        send(&mut stream, command)?;
+        let stream = UnixStream::connect(profile.join(SOCKET))?;
+        check_peer(&stream).map_err(ended)?;
+        Ok(stream)
+    }
+
+    /// The service may end at any moment, and each system reports that in its own way.
+    fn ended(error: io::Error) -> io::Error {
+        match error.raw_os_error() {
+            Some(_) => io::Error::new(io::ErrorKind::ConnectionReset, error),
+            None => error,
+        }
+    }
+
+    fn exchange(mut stream: UnixStream, command: Command) -> io::Result<Snapshot> {
+        let ends = matches!(command, Command::End);
+        send(&mut stream, command).map_err(ended)?;
         let idle = Duration::from_secs(60);
-        wire::receive::<Reply>(TimedStream {
+        let mut stream = TimedStream {
             stream: &stream,
             deadline: Instant::now() + idle,
             idle: Some(idle),
-        })?
-        .map_err(io::Error::other)
+        };
+        let reply = wire::receive::<Reply>(&mut stream)?;
+        // The system closes the connection when the process of the service ends.
+        while ends && stream.read(&mut [0]).is_ok_and(|count| count > 0) {}
+        reply.map_err(io::Error::other)
+    }
+
+    pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
+        exchange(connect(profile)?, command)
+    }
+
+    /// Ask the service of another version to end. A service of this version goes on.
+    pub fn end_other_version(profile: &Path) -> io::Result<()> {
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::socket::{getsockopt, sockopt};
+        let stream = connect(profile)?;
+        #[cfg(target_os = "macos")]
+        let id = getsockopt(&stream, sockopt::LocalPeerPid)?;
+        #[cfg(target_os = "linux")]
+        let id = getsockopt(&stream, sockopt::PeerCredentials)?.pid();
+        match exchange(stream, Command::Snapshot) {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => (),
+            result => return result.map(drop),
+        }
+        if id <= 1 {
+            return Err(io::Error::other(
+                "Another version of Sync still runs, and this program cannot end it. Restart the computer.",
+            ));
+        }
+        match kill(nix::unistd::Pid::from_raw(id), Signal::SIGTERM) {
+            Err(nix::errno::Errno::ESRCH) => Ok(()),
+            result => Ok(result?),
+        }
     }
 
     pub struct Responder(UnixStream);
@@ -485,6 +553,12 @@ mod unix {
 
         pub fn reply(mut self, reply: Reply) -> io::Result<()> {
             send(&mut self.0, reply)
+        }
+
+        /// Reply and end this process. The connection stays open until the process has ended.
+        pub fn reply_last(mut self, reply: Reply) -> ! {
+            let _ = send(&mut self.0, reply);
+            std::process::exit(0)
         }
     }
 
@@ -537,6 +611,23 @@ mod unix {
             let mut reply = String::new();
             caller.read_to_string(&mut reply)?;
             assert!(reply.contains("different versions"), "{reply}");
+            Ok(())
+        }
+
+        #[test]
+        fn only_an_end_lasts_until_the_connection_closes() -> io::Result<()> {
+            for (command, waits) in [(Command::End, true), (Command::Stop, false)] {
+                let (caller, server) = UnixStream::pair()?;
+                let (returned, wait) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || -> io::Result<bool> {
+                    let (_, mut response) = request(server)?;
+                    send(&mut response.0, Reply::Err("done".into()))?;
+                    Ok(wait.recv_timeout(Duration::from_millis(500)).is_err())
+                });
+                assert!(exchange(caller, command).is_err());
+                let _ = returned.send(());
+                assert_eq!(worker.join().expect("worker")?, waits);
+            }
             Ok(())
         }
 
