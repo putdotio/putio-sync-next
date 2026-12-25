@@ -225,7 +225,7 @@ fn add_and_remove_ask_first_and_then_do_what_they_say() -> io::Result<()> {
 put.io account: al\\u{{1b}}tay ({ACCOUNT})
 Both copies stay, here and on put.io. New files no longer arrive.
 Files that you deleted here do not come back if you add it to ~/Movies again.
-To get them back, first run \"putio-sync plan {ACCOUNT} Movies\".
+To get them back, first run \"putio-sync plan Movies\".
 Remove? [y/N] "
     );
     let open = || Terminal::open(lab, home, &["remove", "Movies"]).map(|open| open.asks("[y/N] "));
@@ -248,10 +248,17 @@ Remove? [y/N] "
     for line in [
         "Download /Movies to ~/Movies: 0 files, 0 bytes.\n",
         "Here already: 1 file, 1.2 KB.",
-        "Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan 7 Movies\" shows how to get them back.\n",
+        "Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan Movies\" shows how to get them back.\n",
         "Started. New files arrive by themselves.",
     ] {
         assert!(shown.contains(line), "{line}: {shown}");
+    }
+    let plan = text(&piped(lab, home, &["plan", "Movies"], "")?.stdout);
+    for line in [
+        "Deleted here, kept on put.io:\n",
+        "   a.mkv\nTo download one again: putio-sync folders restore Movies ID\n",
+    ] {
+        assert!(plan.contains(line), "{line}: {plan}");
     }
     let output = piped(lab, home, &["remove", "Nothing", "--yes"], "")?;
     assert_eq!(

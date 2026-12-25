@@ -683,7 +683,7 @@ const BUGS: &[Bug] = &[
     Bug {
         breaks: REVIEW,
         name: "a put.io name writes its own line in the terminal",
-        file: FOLDER,
+        file: SHORT,
         from: "text.replace('\\n', r\"\\n\")",
         to: "text.to_owned()",
         catch: Catch::Test("commands", "add_says_why_it_refuses_and_no_name_changes_the_terminal"),
