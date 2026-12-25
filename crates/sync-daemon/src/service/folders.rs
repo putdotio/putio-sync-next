@@ -172,6 +172,13 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Pre
     }
 }
 
+/// Where put.io has this folder.
+pub(super) fn path(catalog: &Catalog, id: u64) -> Option<PathBuf> {
+    let mut folders = catalog.directories();
+    let (_, path) = folders.find(|(found, _)| *found == id)?;
+    Some(path.to_owned())
+}
+
 pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition {
     use folders::Skipped as Core;
     use sync_client::{Amount, Skipped};
@@ -186,8 +193,6 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
         Core::Deleted => Skipped::Deleted,
         Core::Excluded => Skipped::Excluded,
     };
-    let mut folders = catalog.directories();
-    let remote_path = folders.find(|(id, _)| *id == added.pair.remote);
     let skipped = added.totals.skipped.into_iter();
     sync_client::Addition {
         fits: added.totals.download.bytes <= added.free,
@@ -195,7 +200,7 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
         name: added.name,
         local: added.pair.local,
         remote: added.pair.remote,
-        remote_path: remote_path.map_or_else(PathBuf::new, |(_, path)| path.to_owned()),
+        remote_path: path(catalog, added.pair.remote).unwrap_or_default(),
         create: added.create,
         total: amount(added.totals.total),
         present: amount(added.totals.present),
@@ -211,6 +216,8 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
     use sync_client::Refusal;
     Ok(match folders::forbidden(&error).cloned().ok_or(error)? {
         Core::Path => Refusal::Path,
+        Core::WholeDrive => Refusal::WholeDrive,
+        Core::Characters => Refusal::Characters,
         Core::NotFolder(path) => Refusal::NotFolder { path },
         Core::NotWritable(path) => Refusal::NotWritable { path },
         Core::Profile => Refusal::Profile,
@@ -227,7 +234,7 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::OtherPair(pair, reason) => Refusal::OtherPair { pair, reason },
         Core::NameTaken(pair) => Refusal::NameTaken { pair },
         Core::SettingsChanged => Refusal::SettingsChanged,
-        Core::NoPair(name) => Refusal::NoPair { name },
+        Core::NoPair(name, known) => Refusal::NoPair { name, known },
     })
 }
 

@@ -8,10 +8,10 @@ mod plan;
 mod seen;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
+use addition::{check_drive, named, unusable};
 pub(crate) use addition::{
-    check_drive, folder_name, forbid, free, known, pair_name, with_pair, without_pair,
+    folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
 };
-use addition::{named, unusable};
 pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
@@ -454,6 +454,11 @@ impl Preview {
                 }
             }
             .map_err(|e| named(name, &unusable(&pair.local, e)))?;
+            let mut before = previous.pairs.values();
+            let downloads = |spec: &Pair| spec.local == pair.local && spec.mode == Mode::Download;
+            if pair.mode == Mode::Download && !before.any(downloads) {
+                check_drive(&nearest(&pair.local)?).map_err(|e| named(name, &e))?;
+            }
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
                     let saved = bindings.0.get(other).and_then(|m| m.get(key));

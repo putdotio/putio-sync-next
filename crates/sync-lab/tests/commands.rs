@@ -8,7 +8,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, ptr, thread};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
@@ -46,6 +46,35 @@ fn piped(lab: &Lab, home: &Path, args: &[&str], input: &str) -> io::Result<Outpu
     child.wait_with_output()
 }
 
+/// Our end and the end of the client.
+fn terminal() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut ours, mut theirs) = (0, 0);
+    // SAFETY: both numbers live through the call, and the other arguments can be null.
+    if unsafe {
+        libc::openpty(
+            &raw mut ours,
+            &raw mut theirs,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openpty just made both, and nothing else owns them.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    // SAFETY: the descriptor is open.
+    unsafe {
+        libc::fcntl(
+            std::os::fd::AsRawFd::as_raw_fd(&ours),
+            libc::F_SETFD,
+            libc::FD_CLOEXEC,
+        )
+    };
+    Ok((ours, theirs))
+}
+
 /// The client in its own terminal.
 struct Terminal {
     child: Child,
@@ -56,30 +85,7 @@ struct Terminal {
 
 impl Terminal {
     fn open(lab: &Lab, home: &Path, args: &[&str]) -> io::Result<Self> {
-        let (mut ours, mut theirs) = (0, 0);
-        // SAFETY: both numbers live through the call, and the other arguments can be null.
-        if unsafe {
-            libc::openpty(
-                &raw mut ours,
-                &raw mut theirs,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: openpty just made both, and nothing else owns them.
-        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        // SAFETY: the descriptor is open.
-        unsafe {
-            libc::fcntl(
-                std::os::fd::AsRawFd::as_raw_fd(&ours),
-                libc::F_SETFD,
-                libc::FD_CLOEXEC,
-            )
-        };
+        let (ours, theirs) = terminal()?;
         let mut command = client(lab, home, args);
         command
             .stdin(theirs.try_clone()?)
@@ -119,6 +125,10 @@ impl Terminal {
     fn asks(self, question: &str) -> Self {
         wait(question, || self.shown.lock().unwrap().ends_with(question));
         self
+    }
+
+    fn press(&mut self, keys: &[u8]) -> io::Result<()> {
+        self.keys.write_all(keys)
     }
 
     /// Type this and wait for the end of the client.
@@ -193,8 +203,8 @@ fn add_and_remove_ask_first_and_then_do_what_they_say() -> io::Result<()> {
         "Remove Movies: /Movies to ~/Movies.
 put.io account: al\\u{{1b}}tay ({ACCOUNT})
 Both copies stay, here and on put.io. New files no longer arrive.
-Files that you deleted here stay deleted, also when you add the folder again.
-To get them back, run \"putio-sync plan {ACCOUNT} Movies\" before you remove it.
+Files that you deleted here do not come back if you add it to ~/Movies again.
+To get them back, first run \"putio-sync plan {ACCOUNT} Movies\".
 Remove? [y/N] "
     );
     let open = || Terminal::open(lab, home, &["remove", "Movies"]).map(|open| open.asks("[y/N] "));
@@ -217,13 +227,16 @@ Remove? [y/N] "
     for line in [
         "Download /Movies to ~/Movies: 0 files, 0 bytes.\n",
         "Here already: 1 file, 1.2 KB.",
-        "Not downloaded, because you deleted them here before: 1 file.\n",
+        "Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan 7 Movies\" shows how to get them back.\n",
         "Started. New files arrive by themselves.",
     ] {
         assert!(shown.contains(line), "{line}: {shown}");
     }
     let output = piped(lab, home, &["remove", "Nothing", "--yes"], "")?;
-    assert_eq!(text(&output.stderr), "There is no folder named Nothing.\n");
+    assert_eq!(
+        text(&output.stderr),
+        "There is no folder named Nothing. Sync has: Movies.\n"
+    );
     Ok(())
 }
 
@@ -357,5 +370,221 @@ fn add_says_why_it_refuses_and_no_name_changes_the_terminal() -> io::Result<()> 
             "{args:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn an_empty_argument_never_means_everything() -> io::Result<()> {
+    let setup = setup(53)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let daemon = start(&setup)?;
+    let original = settings(lab)?;
+    for args in [
+        &["add", "", "", "--yes"][..],
+        &["add", "", "Movies", "--yes"],
+        &["add", "/Movies", "", "--yes"],
+        &["add", " ", "Movies", "--yes"],
+        &["remove", "", "--yes"],
+    ] {
+        let output = piped(lab, home, args, "")?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            text(&output.stderr).contains("empty argument"),
+            "{output:?}"
+        );
+    }
+    for path in ["", " "] {
+        let path = path.into();
+        assert!(daemon.call(sync_client::Command::Find { path }).is_err());
+    }
+    assert_eq!((settings(lab)?, fs::read_dir(home)?.count()), (original, 0));
+    let output = piped(lab, home, &["add", "/", ".", "--yes"], "")?;
+    assert!(
+        text(&output.stdout).starts_with("Download / to ~: "),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_an_answer_to_the_question_counts() -> io::Result<()> {
+    let setup = setup(54)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let _daemon = start(&setup)?;
+    let original = settings(lab)?;
+    let args = ["add", "/Movies", "Movies"];
+    let slow = |delay| {
+        let link = Link {
+            delay: Duration::from_millis(delay),
+            ..Link::default()
+        };
+        lab.cloud.set_link(link);
+    };
+    slow(700);
+    let mut early = Terminal::open(lab, home, &args)?;
+    early.press(b"y\n")?;
+    let (status, shown) = early.asks("[y/N] ").types("n\n")?;
+    assert!(shown.ends_with("n\nNothing changed.\n"), "{shown}");
+    assert_eq!(status.code(), Some(1));
+    for keys in [&b"y\x04\x04"[..], b"\xff\n"] {
+        let mut open = Terminal::open(lab, home, &args)?.asks("[y/N] ");
+        open.press(keys)?;
+        let (status, shown) = open.ends()?;
+        assert!(shown.ends_with("\nNothing changed.\n"), "{shown}");
+        assert_eq!(status.code(), Some(1));
+    }
+    let (_ours, theirs) = terminal()?;
+    let output = client(lab, home, &args).stdin(theirs).output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(settings(lab)?, original);
+
+    let mut open = Terminal::open(lab, home, &args)?.asks("[y/N] ");
+    slow(5000);
+    open.press(b"y\n")?;
+    thread::sleep(Duration::from_millis(500));
+    let (status, shown) = open.types("\u{3}")?;
+    let last = "Sync can still finish this. Check with \"putio-sync status\".\n";
+    assert!(shown.ends_with(last), "{shown}");
+    assert!(!shown.contains("Downloading"), "{shown}");
+    assert_eq!(status.code(), Some(130));
+    Ok(())
+}
+
+#[test]
+fn the_name_in_sync_is_shown_and_remove_lists_the_names() -> io::Result<()> {
+    let setup = setup(55)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let _daemon = start(&setup)?;
+    let run = |args: &[&str]| {
+        piped(lab, home, args, "").map(|output| {
+            (
+                output.status.code(),
+                text(&output.stdout),
+                text(&output.stderr),
+            )
+        })
+    };
+    let (_, _, shown) = run(&["remove", "Movies", "--yes"])?;
+    assert_eq!(
+        shown,
+        "There is no folder named Movies, and no other one to remove.\n"
+    );
+    let (code, shown, _) = run(&["add", "/Movies", "one", "--yes"])?;
+    assert!(code == Some(0) && !shown.contains("Sync calls"), "{shown}");
+    wait("the files did not arrive", || {
+        home.join("one/a.mkv").exists() && home.join("one/b.mkv").exists()
+    });
+    assert_eq!(run(&["remove", "Movies", "--yes"])?.0, Some(0));
+    let (_, shown, _) = run(&["add", "/Movies", "two", "--yes"])?;
+    assert!(
+        shown.contains("\nSync calls this folder Movies-2.\n"),
+        "{shown}"
+    );
+    let (_, _, shown) = run(&["remove", "Movies", "--yes"])?;
+    assert_eq!(
+        shown,
+        "There is no folder named Movies. Sync has: Movies-2.\n"
+    );
+
+    let open = Terminal::open(lab, home, &["remove", "Movies-2"])?.asks("[y/N] ");
+    let changed = settings(lab)? + "# edited\n";
+    fs::write(lab.profile().join("config.toml"), &changed)?;
+    let (status, shown) = open.types("y\n")?;
+    assert!(
+        shown.contains("Preview expired.") && !shown.contains("Removed."),
+        "{shown}"
+    );
+    assert_eq!((status.code(), settings(lab)?), (Some(1), changed));
+    Ok(())
+}
+
+#[test]
+fn a_local_path_means_what_the_shell_would_mean() -> io::Result<()> {
+    let setup = setup(56)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let _daemon = start(&setup)?;
+    fs::create_dir_all(home.join("deep/dir"))?;
+    std::os::unix::fs::symlink(home.join("deep/dir"), home.join("link"))?;
+    for (local, why) in [
+        (
+            "~bob/Movies",
+            "Cannot use \"~bob/Movies\". Write the whole path",
+        ),
+        ("/", "Choose a folder, not the whole drive."),
+        (
+            "a\nb",
+            "a line break, a tab or another character that Sync cannot store",
+        ),
+        (
+            "a\tb",
+            "a line break, a tab or another character that Sync cannot store",
+        ),
+    ] {
+        let output = piped(lab, home, &["add", "/Movies", local, "--yes"], "")?;
+        let shown = text(&output.stderr);
+        assert!(
+            output.status.code() == Some(1) && shown.contains(why),
+            "{local}: {shown}"
+        );
+    }
+    let output = piped(
+        lab,
+        home,
+        &["add", "/Movies", "link/../Movies", "--yes"],
+        "",
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(home.join("deep/Movies").is_dir() && !home.join("Movies").exists());
+    Ok(())
+}
+
+#[test]
+fn a_file_that_differs_stays_and_the_text_says_so() -> io::Result<()> {
+    let setup = setup(57)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let _daemon = start(&setup)?;
+    let local = home.join("Movies");
+    fs::create_dir(&local)?;
+    fs::write(local.join("a.mkv"), [7; 300])?;
+    let output = piped(lab, home, &["add", "/Movies", "Movies", "--yes"], "")?;
+    let shown = text(&output.stdout);
+    assert!(shown.contains("Here already: 1 file, 300 bytes. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.\n"), "{shown}");
+    wait("the other file did not arrive", || {
+        local.join("b.mkv").exists()
+    });
+    thread::sleep(3 * EVERY);
+    assert_eq!(fs::read(local.join("a.mkv"))?, [7; 300]);
+    Ok(())
+}
+
+#[test]
+fn a_signed_out_removal_promises_only_what_works() -> io::Result<()> {
+    let setup = setup(58)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let daemon = start(&setup)?;
+    let local = home.join("Movies").display().to_string();
+    assert!(
+        piped(lab, home, &["add", "/Movies", &local, "--yes"], "")?
+            .status
+            .success()
+    );
+    wait("the files did not arrive", || {
+        home.join("Movies/b.mkv").exists()
+    });
+    daemon.kill()?;
+    let _daemon = lab.daemon()?;
+    let (_, shown) = Terminal::open(lab, home, &["remove", "Movies"])?
+        .asks("[y/N] ")
+        .types("y\n")?;
+    let expected = format!(
+        "Remove Movies: ~/Movies.
+put.io account: {ACCOUNT}
+Both copies stay, here and on put.io. New files no longer arrive.
+Files that you deleted here do not come back if you add it to ~/Movies again.
+Remove? [y/N] y
+Removed. Both copies stay.
+"
+    );
+    assert_eq!(shown, expected);
     Ok(())
 }

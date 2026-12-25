@@ -14,6 +14,9 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forbidden {
     Path,
+    WholeDrive,
+    /// The path has characters that the settings cannot store.
+    Characters,
     NotFolder(PathBuf),
     NotWritable(PathBuf),
     Profile,
@@ -35,7 +38,8 @@ pub enum Forbidden {
     /// Sync knows the files of this folder under the name of another pair.
     NameTaken(String),
     SettingsChanged,
-    NoPair(String),
+    /// No pair has the first name. The others exist.
+    NoPair(String, Vec<String>),
 }
 
 /// Keeps the text and the kind of the error.
@@ -97,16 +101,16 @@ pub(crate) fn known(local: &Path, profile: &Path) -> Option<(String, Vec<u8>, Fi
 
 /// Follow the links in a path that the user typed. The end of the path can be missing.
 pub fn place(path: &Path) -> io::Result<PathBuf> {
-    let invalid = || {
-        forbid(
-            Forbidden::Path,
-            io::Error::other("Choose an absolute folder path without '..'."),
-        )
+    let invalid = |reason| forbid(reason, io::Error::other("Choose another folder path."));
+    let usable = |path: &Path| {
+        path.to_str()
+            .is_some_and(|text| !text.chars().any(char::is_control))
     };
-    let text = path.to_str().ok_or_else(invalid)?;
-    let up = path.components().any(|part| part == Component::ParentDir);
-    if !path.is_absolute() || up || text.chars().any(char::is_control) {
-        return Err(invalid());
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(Forbidden::Path));
+    }
+    if !usable(path) {
+        return Err(invalid(Forbidden::Characters));
     }
     let mut missing = Vec::new();
     for above in path.ancestors() {
@@ -124,12 +128,22 @@ pub fn place(path: &Path) -> io::Result<PathBuf> {
                     return Err(unusable(above, error));
                 }
                 found.extend(missing.iter().rev());
-                let whole = found.parent().is_some() && found.to_str().is_some();
-                return if whole { Ok(found) } else { Err(invalid()) };
+                return match found.parent() {
+                    None => Err(invalid(Forbidden::WholeDrive)),
+                    Some(_) if !usable(&found) => Err(invalid(Forbidden::Characters)),
+                    Some(_) => Ok(found),
+                };
             }
         }
     }
-    Err(invalid())
+    Err(invalid(Forbidden::Path))
+}
+
+/// The folder itself, or the closest one above it that exists.
+pub(crate) fn nearest(local: &Path) -> io::Result<File> {
+    let mut existing = local.ancestors().map(File::open);
+    let found = existing.find_map(Result::ok);
+    found.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// Refuse a drive that cannot hold unfinished downloads: its file numbers change, or it has no
@@ -151,7 +165,9 @@ pub(crate) fn check_drive(dir: &File) -> io::Result<()> {
         0x4d44 => "FAT",
         _ => return Ok(()),
     };
-    let error = io::Error::other(format!("Choose a drive with another format than {format}."));
+    let error = io::Error::other(format!(
+        "Sync cannot download to this drive yet, because its format is {format}. Choose a folder on another drive."
+    ));
     Err(forbid(Forbidden::Drive(format), error))
 }
 
@@ -311,6 +327,8 @@ impl Preview {
             .filter_map(|item| Some((item.remote?, item.action)))
             .collect();
         let deleted: BTreeSet<_> = poll.deleted.iter().filter_map(|item| item.remote).collect();
+        let moving = poll.moves.ready.iter();
+        let moving: BTreeMap<_, _> = moving.map(|next| (next.id, next.file)).collect();
         let listed = self
             .catalog
             .below(pair.remote, pair.remote, true, &filters)?;
@@ -335,6 +353,14 @@ impl Preview {
                     continue;
                 }
                 Some(Action::Checking | Action::Matched | Action::RenameLocal) => None,
+                // The folder of this file has a new name.
+                _ if let Some(file) = moving.get(&item.id) => {
+                    if Some(file.content.version) != item.node.version {
+                        totals.download.add(size);
+                        continue;
+                    }
+                    None
+                }
                 Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
@@ -438,8 +464,8 @@ mod tests {
         for (path, reason) in [
             (PathBuf::from("Movies"), Forbidden::Path),
             (base.join("../x"), Forbidden::Path),
-            (base.join("a\nb"), Forbidden::Path),
-            ("/".into(), Forbidden::Path),
+            (base.join("a\nb"), Forbidden::Characters),
+            ("/".into(), Forbidden::WholeDrive),
             (base.join("file"), Forbidden::NotFolder(base.join("file"))),
             (
                 base.join("file/a"),

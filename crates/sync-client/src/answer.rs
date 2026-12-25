@@ -86,11 +86,17 @@ pub struct Removal {
     pub name: String,
     pub local: PathBuf,
     pub remote: u64,
+    /// The user name of the account and the put.io path. `None` when Sync does not know them now.
+    pub user: Option<String>,
+    pub remote_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Refusal {
     Path,
+    WholeDrive,
+    /// The local path has characters that the settings cannot store.
+    Characters,
     NotFolder {
         path: PathBuf,
     },
@@ -137,6 +143,8 @@ pub enum Refusal {
     SettingsChanged,
     NoPair {
         name: String,
+        /// The names that exist.
+        known: Vec<String>,
     },
 }
 
@@ -165,6 +173,10 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path => f.write_str("Choose an absolute folder path without \"..\"."),
+            Self::WholeDrive => f.write_str("Choose a folder, not the whole drive."),
+            Self::Characters => f.write_str(
+                "The path of the local folder has a line break, a tab or another character that Sync cannot store. Choose another folder.",
+            ),
             Self::NotFolder { path } => {
                 write!(f, "{} is not a folder. Choose a folder.", path.display())
             }
@@ -215,7 +227,14 @@ impl fmt::Display for Refusal {
             Self::SettingsChanged => {
                 f.write_str("config.toml has folder changes that are not applied.")
             }
-            Self::NoPair { name } => write!(f, "There is no folder named {name}."),
+            Self::NoPair { name, known } if known.is_empty() => {
+                write!(f, "There is no folder named {name}, and no other one to remove.")
+            }
+            Self::NoPair { name, known } => write!(
+                f,
+                "There is no folder named {name}. Sync has: {}.",
+                known.join(", ")
+            ),
         }
     }
 }

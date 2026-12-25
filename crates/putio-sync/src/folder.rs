@@ -3,6 +3,7 @@
 use crate::failure::{Failure, reason};
 use crate::service::Service;
 use crate::terminal::{say, visible};
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
@@ -15,6 +16,16 @@ fn failed(text: impl ToString) -> Failure {
 /// A name can hold a line break, and must not look like a line of this program.
 fn one_line(text: &str) -> String {
     text.replace('\n', r"\n")
+}
+
+/// A script with an unset variable gives an empty argument, which must not mean everything.
+fn check_filled(args: &[&str]) -> Result<(), Failure> {
+    if args.iter().all(|arg| !arg.trim().is_empty()) {
+        return Ok(());
+    }
+    Err(Failure::Usage(
+        "This command got an empty argument. Nothing changed.".into(),
+    ))
 }
 
 /// Fail before anything is listed when nobody can answer the question.
@@ -32,18 +43,37 @@ fn confirm(question: &str, yes: bool) -> Result<(), Failure> {
     if yes {
         return Ok(());
     }
+    // SAFETY: this has no memory effects. Keys from before the question are no answer to it.
+    unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     let mut out = io::stdout();
     let shown = write!(out, "{} [y/N] ", visible(question)).and_then(|()| out.flush());
     shown.map_err(|error| failed(reason(&error)))?;
     let mut answer = String::new();
     let read = io::stdin().read_line(&mut answer);
-    if !answer.ends_with('\n') {
+    let whole = answer.ends_with('\n');
+    if !whole {
         say("")?;
     }
-    if read.is_ok() && matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+    if whole && read.is_ok() && matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
         return Ok(());
     }
     Err(failed("Nothing changed."))
+}
+
+/// Ctrl-C ends this program, but the service can have the request already.
+fn apply(service: &Service, token: String) -> Result<(), Failure> {
+    extern "C" fn interrupted(_: libc::c_int) {
+        let text = b"\nSync can still finish this. Check with \"putio-sync status\".\n";
+        // SAFETY: a signal handler can call both, and the text outlives the call.
+        unsafe {
+            libc::write(2, text.as_ptr().cast(), text.len());
+            libc::_exit(130);
+        }
+    }
+    let handler = interrupted as extern "C" fn(libc::c_int);
+    // SAFETY: the handler calls only functions that a signal handler can call.
+    unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
+    service.send(Command::Apply { token }).map(drop)
 }
 
 /// The absolute form of a typed path. The service follows the links in it.
@@ -52,6 +82,11 @@ fn absolute(typed: &str) -> Result<PathBuf, Failure> {
     let home = env::var_os("HOME").filter(|home| !home.is_empty());
     let mut path = env::current_dir().map_err(unusable)?;
     let mut rest = Path::new(typed);
+    if typed.starts_with('~') && !rest.starts_with("~") {
+        return Err(failed(format!(
+            "Cannot use \"{typed}\". Write the whole path of the folder, or \"./{typed}\" if this is its name."
+        )));
+    }
     if let (Ok(below), Some(home)) = (rest.strip_prefix("~"), home) {
         path.push(home);
         rest = below;
@@ -135,36 +170,36 @@ fn summary(added: &Addition, account: u64) -> String {
         one_line(&remote),
         amount(added.download)
     );
+    if added.remote_path.file_name() != Some(OsStr::new(&added.name)) {
+        text.push_str(&format!("\nSync calls this folder {}.", added.name));
+    }
     if added.create {
         text.push_str(&format!("\n{local} does not exist yet. Sync creates it."));
     }
     if added.present.files > 0 {
         text.push_str(&format!(
-            "\nHere already: {}. Sync checks first, and does not download matching files again.",
+            "\nHere already: {}. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.",
             amount(added.present)
         ));
     }
     for (why, count) in &added.skipped {
-        let why = match why {
-            Skipped::Conflict => {
-                "Skipped, because something else has the same name here or on put.io"
+        let count = files(*count);
+        text.push_str(&match why {
+            Skipped::Conflict => format!(
+                "\nSkipped, because another file or folder is in the way, here or on put.io: {count}."
+            ),
+            Skipped::Name => format!(
+                "\nSkipped, because the name does not work here, or a folder here has it in other capitals: {count}."
+            ),
+            Skipped::NoChecksum => format!("\nLater, when put.io has checked them: {count}."),
+            Skipped::Excluded => {
+                format!("\nSkipped by the exclude rules in your settings: {count}.")
             }
-            Skipped::Name => "Skipped, because this computer cannot use the name or path",
-            Skipped::NoChecksum => "Later, when put.io has checked them",
-            Skipped::Excluded => "Skipped by the exclude rules in your settings",
-            Skipped::Deleted => "Not downloaded, because you deleted them here before",
-        };
-        text.push_str(&format!("\n{why}: {}.", files(*count)));
-    }
-    if added
-        .skipped
-        .iter()
-        .any(|(why, _)| *why == Skipped::Deleted)
-    {
-        text.push_str(&format!(
-            "\nTo get deleted files back, run \"putio-sync plan {account} {}\" after the start.",
-            added.name
-        ));
+            Skipped::Deleted => format!(
+                "\nNot downloaded, because you deleted them here before: {count}. After the start, \"putio-sync plan {account} {}\" shows how to get them back.",
+                added.name
+            ),
+        });
     }
     if !added.fits {
         text.push_str(&format!(
@@ -176,25 +211,27 @@ fn summary(added: &Addition, account: u64) -> String {
     text
 }
 
-fn farewell(removed: &Removal, seen: &Snapshot) -> String {
-    let (name, account) = (one_line(&removed.name), removed.account);
-    let folders = seen.folders.as_ref();
-    let folders = folders.filter(|folders| folders.account == account);
-    let mut pairs = folders.into_iter().flat_map(|folders| &folders.pairs);
-    let remote = pairs
-        .find(|pair| pair.name == removed.name)
-        .and_then(|pair| pair.remote_path.as_ref())
-        .map_or("its put.io folder".into(), |path| {
-            one_line(&path.display().to_string())
-        });
-    let user = seen.user.as_ref().filter(|_| seen.account == Some(account));
-    let user = user.map_or(account.to_string(), |user| {
-        format!("{} ({account})", one_line(user))
+fn farewell(removed: &Removal) -> String {
+    let (name, local) = (&removed.name, short(&removed.local));
+    let mut text = format!("Remove {name}: ");
+    if let Some(path) = &removed.remote_path {
+        text.push_str(&format!("{} to ", one_line(&path.display().to_string())));
+    }
+    text.push_str(&format!("{local}.\nput.io account: "));
+    let account = removed.account;
+    text.push_str(&match &removed.user {
+        Some(user) => format!("{} ({account})", one_line(user)),
+        None => account.to_string(),
     });
-    format!(
-        "Remove {name}: {remote} to {}.\nput.io account: {user}\nBoth copies stay, here and on put.io. New files no longer arrive.\nFiles that you deleted here stay deleted, also when you add the folder again.\nTo get them back, run \"putio-sync plan {account} {name}\" before you remove it.",
-        short(&removed.local)
-    )
+    text.push_str(&format!(
+        "\nBoth copies stay, here and on put.io. New files no longer arrive.\nFiles that you deleted here do not come back if you add it to {local} again."
+    ));
+    if removed.remote_path.is_some() {
+        text.push_str(&format!(
+            "\nTo get them back, first run \"putio-sync plan {account} {name}\"."
+        ));
+    }
+    text
 }
 
 fn answer(snapshot: &mut Snapshot) -> Result<Answer, Failure> {
@@ -210,6 +247,7 @@ fn unexpected() -> Failure {
 }
 
 pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<(), Failure> {
+    check_filled(&[remote, local])?;
     check_terminal(yes)?;
     let local = absolute(local)?;
     let path = remote.to_owned();
@@ -230,7 +268,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     };
     say(&summary(&added, account))?;
     confirm("Start?", yes)?;
-    service.send(Command::Apply { token: added.token })?;
+    apply(service, added.token)?;
     // Install Service::autostart() from cli/22-login here, and announce it in `summary`.
     say(if added.download.files > 0 {
         "Downloading. You can close this terminal."
@@ -240,6 +278,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
 }
 
 pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
+    check_filled(&[name])?;
     check_terminal(yes)?;
     let mut seen = service.send(Command::Remove {
         account: None,
@@ -248,10 +287,9 @@ pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
     let Answer::Remove(removed) = answer(&mut seen)? else {
         return Err(unexpected());
     };
-    say(&farewell(&removed, &seen))?;
+    say(&farewell(&removed))?;
     confirm("Remove?", yes)?;
-    let token = removed.token;
-    service.send(Command::Apply { token })?;
+    apply(service, removed.token)?;
     say("Removed. Both copies stay.")
 }
 
@@ -310,11 +348,11 @@ fn the_summary_says_everything_that_differs_from_a_plain_download() {
     assert_eq!(
         summary(&added, 7),
         "Download /Mov\\nies to /drive/Movies: 214 files, 380 GB.
+Sync calls this folder Movies.
 /drive/Movies does not exist yet. Sync creates it.
-Here already: 1 file, 20 bytes. Sync checks first, and does not download matching files again.
-Skipped, because something else has the same name here or on put.io: 2 files.
-Not downloaded, because you deleted them here before: 1 file.
-To get deleted files back, run \"putio-sync plan 7 Movies\" after the start.
+Here already: 1 file, 20 bytes. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+Skipped, because another file or folder is in the way, here or on put.io: 2 files.
+Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan 7 Movies\" shows how to get them back.
 Not enough space: only 100 GB are free there. Sync downloads until the drive is full.
 Nothing on put.io will change."
     );

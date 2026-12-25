@@ -430,10 +430,10 @@ fn a_removal_names_its_account_and_never_guesses_between_two() {
         let ask = user.dispatch(&mut profile, &path, remove(None, "both"));
         assert_eq!(account(ask.await), 7);
         let ask = user.dispatch(&mut profile, &path, remove(None, "theirs"));
-        let name = String::from("theirs");
+        let (name, known) = ("theirs".into(), vec!["both".into()]);
         assert_eq!(
             ask.await.unwrap().answer,
-            Some(Answer::Refused(Refusal::NoPair { name }))
+            Some(Answer::Refused(Refusal::NoPair { name, known }))
         );
         for name in ["both", "theirs"] {
             let ask = user.dispatch(&mut profile, &path, remove(Some(8), name));
@@ -530,7 +530,10 @@ fn commands_without_an_account_send_nothing_and_keep_a_pending_login() {
                 .await
                 .unwrap()
                 .answer;
-            let expected = sync_client::Refusal::NoPair { name };
+            let expected = sync_client::Refusal::NoPair {
+                name,
+                known: Vec::new(),
+            };
             assert_eq!(answer, Some(sync_client::Answer::Refused(expected)));
         }
         let State::Linking(pending, _) = &mut other.auth.as_mut().unwrap().state else {
