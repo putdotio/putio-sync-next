@@ -14,6 +14,7 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const REACH: &str = "crates/putio-sync/src/service.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
 const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
@@ -74,6 +75,7 @@ const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
+const LEAVES: &str = "a sign-out removes the saved sign-in without starting Sync";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
@@ -618,6 +620,22 @@ const BUGS: &[Bug] = &[
         from: "let _ = self.verify_folders(profile).await;",
         to: "self.verify_folders(profile).await?;",
         catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out without a profile does nothing",
+        file: REACH,
+        from: "            if self.ask(Command::Logout)?.is_some() {",
+        to: "            if matches!(self.saved(\"--is-stopped\")?, Saved::Unused) || self.ask(Command::Logout)?.is_some() {",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_profile_removes_the_saved_sign_in"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out only reads the token",
+        file: VAULT,
+        from: "match self.0.delete_credential() {",
+        to: "match self.0.get_password().map(drop) {",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_service_sends_nothing_and_resumes_nothing"),
     },
     Bug {
         breaks: ENDS,

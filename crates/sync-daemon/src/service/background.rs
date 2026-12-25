@@ -2,6 +2,7 @@
 //! has not stopped Sync.
 
 use super::{Mode, Network, USAGE, open};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -9,6 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
 use sync_core::profile::{lasting, refusal, save_stop, saved_stop};
@@ -47,8 +50,7 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         Some("--step") => {
             // Ctrl-C in the client must not end a change halfway.
             let _ = rustix::process::setsid();
-            // A profile without a saved state must not get one now.
-            saved_stop(root).and_then(|_| open(root, network, Mode::Step))
+            open(root, network, Mode::Step)
         }
         Some("--set-stopped") => save_stop(root, true),
         Some("--clear-stopped") => save_stop(root, false),
@@ -68,6 +70,32 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         }
         Ok(()) => Ok(()),
     }
+}
+
+/// End this process when its client is gone, for example during a password dialog. Only for a
+/// sign-out: it saves its mark first, so the next start completes it.
+pub(super) fn end_with_client() -> impl Drop {
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&done);
+    std::thread::spawn(move || {
+        let input = io::stdin();
+        while !seen.load(Ordering::Relaxed) {
+            let mut fds = [PollFd::new(&input, PollFlags::IN)];
+            let none = Timespec::default();
+            let polled = poll(&mut fds, Some(&none));
+            if polled.is_ok() && fds[0].revents().contains(PollFlags::HUP) {
+                exit(1);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Done(done)
 }
 
 /// Check the folder and open its log.

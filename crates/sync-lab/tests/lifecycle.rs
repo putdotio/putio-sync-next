@@ -6,7 +6,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Command as Process};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +14,8 @@ use sync_client::{Command, REFUSED, Snapshot, State, call};
 use sync_lab::host::Store;
 use sync_lab::installed::{Answer, IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
 use sync_lab::{ACCOUNT, Library};
+
+const SIGNED_OUT: &str = "Signed out. Folder pairs are paused.\n";
 
 fn installed(library: Library) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -1001,10 +1003,9 @@ fn a_sign_out_without_a_service_sends_nothing_and_resumes_nothing() -> io::Resul
             "{kept:?}"
         );
         sync.lab.set_store(Store::Open)?;
-        assert_eq!(
-            cli("logout")?,
-            done("Signed out. Folder pairs are paused.\n")
-        );
+        assert!(sync.lab.has_secret()?);
+        assert_eq!(cli("logout")?, done(SIGNED_OUT));
+        assert!(!sync.lab.has_secret()?, "the token is still saved");
         assert_eq!(cli("status")?, before);
         assert!(sync.services()?.is_empty());
 
@@ -1025,16 +1026,104 @@ fn a_sign_out_without_a_service_sends_nothing_and_resumes_nothing() -> io::Resul
     Ok(())
 }
 
+/// The saved sign-in belongs to the path of the profile, so it outlives the folder.
+fn sign_out_without_a_profile(store: Store) -> io::Result<()> {
+    for renamed in [true, false] {
+        let sync = installed(Library::new(11))?;
+        let profile = if renamed {
+            sync.lab.profile()
+        } else {
+            sync.profile()
+        };
+        let path = profile.to_string_lossy().into_owned();
+        let args = |command| match renamed {
+            true => vec!["--profile", &*path, command],
+            false => vec![command],
+        };
+        let cli = |command| sync.cli(&args(command));
+        assert_eq!(cli("start")?.code, Some(0));
+        let link = call(&profile, Command::Login)?.link.expect("a code");
+        sync.lab.cloud.approve(&link.code)?;
+        wait("not signed in", || {
+            let ticket = link.ticket.clone();
+            Ok(call(&profile, Command::Check { ticket })?.account.is_some())
+        })?;
+        assert_eq!(cli("stop")?, done(STOPPED));
+        assert!(sync.lab.has_secret()?);
+        if renamed {
+            fs::rename(&profile, profile.with_file_name("renamed"))?;
+            fs::create_dir(&profile)?;
+            fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        } else {
+            fs::remove_dir_all(&profile)?;
+        }
+
+        sync.lab.set_store(store)?;
+        sync.lab.cloud.take_requests();
+        let out = cli("logout")?;
+        assert_eq!(cli("status")?, off(IDLE), "{out:?}");
+        assert!(sync.services()?.is_empty());
+        if store == Store::Open {
+            assert_eq!(out, done(SIGNED_OUT));
+            assert!(!sync.lab.has_secret()?, "the token is still saved");
+        } else {
+            assert_eq!(out.code, Some(1), "{out:?}");
+            assert!(
+                out.err.contains("Run \"putio-sync logout\" again."),
+                "{out:?}"
+            );
+            sync.lab.set_store(Store::Open)?;
+            assert!(sync.lab.has_secret()?);
+        }
+        assert_eq!(cli("start")?.code, Some(0));
+        wait("signed in again", || {
+            Ok(cli("status")?
+                .out
+                .contains("Not signed in. Run \"putio-sync login\"."))
+        })?;
+        wait("the token stays", || Ok(!sync.lab.has_secret()?))?;
+        assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
+    }
+    Ok(())
+}
+
 #[test]
-fn a_sign_out_before_the_first_start_leaves_no_profile() -> io::Result<()> {
-    let sync = installed(Library::new(11))?;
-    assert_eq!(sync.cli(&["logout"])?.code, Some(0));
-    assert!(!sync.profile().exists());
-    let empty = sync.lab.profile();
-    let path = empty.to_string_lossy();
-    let answer = sync.cli(&["--profile", &path, "logout"])?;
-    assert_eq!(answer.code, Some(0), "{answer:?}");
-    assert_eq!(fs::read_dir(&empty)?.count(), 0);
+fn a_sign_out_without_a_profile_removes_the_saved_sign_in() -> io::Result<()> {
+    sign_out_without_a_profile(Store::Open)
+}
+
+#[test]
+fn a_sign_out_without_a_profile_reports_a_locked_store() -> io::Result<()> {
+    sign_out_without_a_profile(Store::Locked)
+}
+
+/// The store waits like an open password dialog.
+#[test]
+fn a_sign_out_that_the_user_leaves_does_not_hold_the_profile() -> io::Result<()> {
+    let sync = installed(Library::new(12))?;
+    let daemon = sync.lab.daemon()?;
+    daemon.sign_in(&sync.lab.cloud)?;
+    drop(daemon);
+    let store = sync.lab.profile().with_file_name("secrets.json");
+    let kept = store.with_extension("kept");
+    fs::rename(&store, &kept)?;
+    assert!(Process::new("mkfifo").arg(&store).status()?.success());
+    let path = sync.lab.profile().to_string_lossy().into_owned();
+    let mut client = sync.spawn(&["--profile", &path, "logout"])?;
+    let mark = sync.lab.profile().join("signed-out");
+    wait("no sign-out", || Ok(mark.exists()))?;
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(client.try_wait()?, None);
+    assert_eq!(sync.services()?.len(), 1);
+    client.kill()?;
+    client.wait()?;
+    let left = sync.settles("the sign-out holds the profile", 0);
+    fs::rename(&kept, &store)?;
+    left?;
+    assert_eq!(sync.cli(&["--profile", &path, "stop"])?, done(STOPPED));
+    let out = sync.cli(&["--profile", &path, "logout"])?;
+    assert_eq!(out, done(SIGNED_OUT));
+    assert!(!sync.lab.has_secret()?);
     Ok(())
 }
 

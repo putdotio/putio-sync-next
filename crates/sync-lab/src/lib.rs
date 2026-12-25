@@ -89,6 +89,12 @@ impl Lab {
         store.save(&self.root.path().join("secrets.json"))
     }
 
+    /// Whether the credential store holds the sign-in of any profile.
+    pub fn has_secret(&self) -> io::Result<bool> {
+        let secrets = fs::read_to_string(self.root.path().join("secrets.json"))?;
+        Ok(secrets.contains("io.put.sync"))
+    }
+
     /// Let this time pass for downloads that wait. A daemon notices it at its next check.
     pub fn pass(&self, time: Duration) -> io::Result<()> {
         host::pass(&self.root.path().join("secrets.json"), time)

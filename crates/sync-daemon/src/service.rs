@@ -165,6 +165,7 @@ fn step(
             Command::Apply { token } => profile.removes(token),
             _ => false,
         };
+        let _guard = matches!(command, Command::Logout).then(background::end_with_client);
         let reply = if allowed {
             runtime.block_on(owner.dispatch(&mut profile, root, command))
         } else {
