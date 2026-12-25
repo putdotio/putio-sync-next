@@ -467,6 +467,9 @@ impl Owner {
         root: &Path,
         command: Command,
     ) -> io::Result<Snapshot> {
+        if let Command::Apply { token } = &command {
+            profile.check_preview(token)?;
+        }
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
@@ -504,9 +507,6 @@ impl Owner {
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
         }
-        if let Command::Apply { token } = &command {
-            profile.check_preview(token)?;
-        }
         if matches!(
             command,
             Command::Folders
@@ -535,6 +535,11 @@ impl Owner {
             Command::Remove { account, name } => {
                 let answer = self.remove(profile, account, name)?;
                 (Command::Snapshot, Some(answer))
+            }
+            Command::Review => (Command::Snapshot, Some(self.edits(profile).await?)),
+            Command::WriteBack => {
+                profile.write_back()?;
+                (Command::Snapshot, None)
             }
             command => (command, None),
         };
@@ -586,6 +591,8 @@ impl Owner {
             | Command::RescanLocal { .. }
             | Command::Find { .. }
             | Command::Add { .. }
+            | Command::Review
+            | Command::WriteBack
             | Command::Remove { .. } => {
                 return Err(io::Error::other(
                     "This command works only in test builds of Sync.",

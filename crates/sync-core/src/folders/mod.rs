@@ -9,11 +9,11 @@ mod seen;
 mod size;
 mod tally;
 
-pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
-use addition::{check_drive, named, unusable};
+pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, named, place, refused_pair};
 pub(crate) use addition::{
-    folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
+    about, folder_name, forbid, free, known, nearest, pair_name, with_pair, without_pair,
 };
+use addition::{check_drive, unusable};
 pub(crate) use catalog::{Age, Shared};
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
@@ -188,27 +188,44 @@ pub struct Preview {
     catalog: Catalog,
 }
 
+/// What a preview accepts beyond a change of one existing pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Edit,
+    /// The local folder of the new pair can be missing.
+    Add,
+    /// Local only.
+    Remove,
+    /// Everything that the user wrote in the settings file. A local folder can be missing.
+    File,
+}
+
 pub(crate) struct ReviewPlan {
     reviewed: BTreeSet<String>,
     rebind: bool,
 }
 
 impl ReviewPlan {
-    pub(crate) fn remote_trees(previous: &Settings, next: &Settings) -> Vec<FileId> {
-        Self::between(previous, next)
+    pub(crate) fn remote_trees(
+        previous: &Settings,
+        next: &Settings,
+        change: Change,
+    ) -> Vec<FileId> {
+        Self::between(previous, next, change)
             .reviewed
             .iter()
             .map(|name| FileId::new(next.pairs[name].remote))
             .collect()
     }
 
-    fn between(previous: &Settings, next: &Settings) -> Self {
-        let full = next == previous || next.exclude != previous.exclude;
+    fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
+        let file = change == Change::File;
+        let full = !file && (next == previous || next.exclude != previous.exclude);
         let mut reviewed = BTreeSet::new();
         let mut rebind = false;
         for (name, pair) in &next.pairs {
             let before = previous.pairs.get(name);
-            if full || before != Some(pair) {
+            if full || before.is_none_or(|old| old != pair && !(file && old.is_same(pair))) {
                 reviewed.insert(name.clone());
             }
             if before.is_none_or(|old| old.local != pair.local || old.remote != pair.remote) {
@@ -219,13 +236,26 @@ impl ReviewPlan {
     }
 }
 
+/// Name a changed pair of an account that is not signed in.
+pub(crate) fn other_account(before: &Accounts, after: &Accounts) -> io::Error {
+    let pair =
+        |all: &Accounts, id, name: &str| all.get(id).and_then(|s| s.pairs.get(name)).cloned();
+    let all = before.iter().chain(after);
+    let mut all = all.flat_map(|(id, settings)| settings.pairs.keys().map(move |name| (id, name)));
+    let changed = all.find(|(id, name)| pair(before, id, name) != pair(after, id, name));
+    let name = changed.map_or(String::new(), |(_, name)| format!("{name}: "));
+    io::Error::other(format!(
+        "{name}Change folders only for the signed-in account."
+    ))
+}
+
 fn overlap(name: &str, other: &str, side: &str) -> io::Error {
     let reason = match side {
         "remote" => Forbidden::RemoteOverlap(other.to_owned()),
         _ => Forbidden::LocalOverlap(other.to_owned()),
     };
     let text = format!("{name} overlaps {other}. Choose separate {side} folders.");
-    forbid(reason, io::Error::other(text))
+    about(name, reason, io::Error::other(text))
 }
 
 impl Bindings {
@@ -372,6 +402,19 @@ fn charge(budget: &mut Budget, path: &Path) -> io::Result<()> {
     budget.charge(bytes, false).map_err(size::too_large)
 }
 
+fn nested(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// macOS gives two names that differ only in capitals to one new folder.
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        crate::filenames::key(&path.to_string_lossy()).into()
+    } else {
+        path.to_owned()
+    }
+}
+
 fn check_overlap(
     name: &str,
     settings: &Settings,
@@ -383,12 +426,12 @@ fn check_overlap(
         if other == name {
             continue;
         }
-        if pair.local.starts_with(&spec.local)
-            || spec.local.starts_with(&pair.local)
-            || roots
-                .get(name)
-                .zip(roots.get(other))
-                .is_some_and(|(a, b)| a.overlaps(b))
+        let both = roots.get(name).zip(roots.get(other));
+        if nested(&pair.local, &spec.local)
+            || both.is_some_and(|(a, b)| {
+                let new = a.is_new() && b.is_new();
+                a.overlaps(b) || (new && nested(&folded(&pair.local), &folded(&spec.local)))
+            })
         {
             return Err(overlap(name, other, "local"));
         }
@@ -402,6 +445,10 @@ fn check_overlap(
 impl Preview {
     pub fn account(&self) -> u64 {
         self.catalog.account
+    }
+
+    pub(crate) fn is_folder(&self, id: u64) -> bool {
+        self.catalog.is_folder(id)
     }
 
     pub fn paused(&self, name: &str) -> bool {
@@ -418,18 +465,17 @@ impl Preview {
         mut current: Accounts,
         mut next: Accounts,
         bindings: &Bindings,
-        create: bool,
+        change: Change,
         limits: Limits,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
         let settings = next.remove(&account).unwrap_or_default();
         if current != next {
-            return Err(io::Error::other(
-                "Change folders only for the signed-in account.",
-            ));
+            return Err(other_account(&current, &next));
         }
-        let plan = ReviewPlan::between(&previous, &settings);
+        let plan = ReviewPlan::between(&previous, &settings, change);
+        let file = change == Change::File;
         let mut roots = BTreeMap::new();
         let mut handles = BTreeMap::new();
         let mut proposed = bindings.clone();
@@ -445,6 +491,11 @@ impl Preview {
                     let reason = Forbidden::OtherPair(name.clone(), error.to_string());
                     forbid(reason, io::Error::other(format!("{name}: {error}")))
                 };
+                // A pair that goes away or gets other folders can have lost the old ones.
+                let next = settings.pairs.get(name);
+                if file && !next.is_some_and(|next| next.is_same(pair)) {
+                    continue;
+                }
                 let remote = catalog.directory(pair.remote);
                 remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
@@ -461,7 +512,8 @@ impl Preview {
                 saved.insert(name.clone(), binding.clone());
                 continue;
             }
-            catalog.directory(pair.remote)?;
+            let listed = catalog.directory(pair.remote);
+            listed.map_err(|error| if file { named(name, &error) } else { error })?;
             let existing = previous
                 .pairs
                 .iter()
@@ -472,7 +524,9 @@ impl Preview {
                 Some(binding) => binding
                     .inspect(&pair.local, profile)
                     .map(|(root, dir)| (root, Some(dir))),
-                None if create => Root::expect(&pair.local, profile),
+                None if matches!(change, Change::Add | Change::File) => {
+                    Root::expect(&pair.local, profile)
+                }
                 None => {
                     Root::inspect(&pair.local, profile, None).map(|(root, dir)| (root, Some(dir)))
                 }
@@ -496,7 +550,7 @@ impl Preview {
                         || (existing.is_none() && root.overlaps_location(&spec.local))
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
-                        return Err(forbid(Forbidden::OtherAccount, io::Error::other(text)));
+                        return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
                     }
                 }
             }
@@ -512,10 +566,20 @@ impl Preview {
                     }
                 }
             }
+            // A new name for the same two folders does not start a paused pair.
+            let mut gone = previous.pairs.iter();
+            let renamed = |(key, spec): &(&String, &Pair)| {
+                !settings.pairs.contains_key(*key)
+                    && (&spec.local, spec.remote) == (&pair.local, pair.remote)
+            };
+            let known = match previous.pairs.contains_key(name) || !file {
+                true => name,
+                false => gone.find(renamed).map_or(name, |(key, _)| key),
+            };
             saved.insert(
                 name.clone(),
                 Binding {
-                    paused: old.and_then(|m| m.get(name)).is_some_and(|b| b.paused),
+                    paused: old.and_then(|m| m.get(known)).is_some_and(|b| b.paused),
                     staging: existing.and_then(|b| b.staging.clone()),
                     root: root.clone(),
                 },
@@ -529,8 +593,6 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
-        // New pairs share one limit.
-        let mut shared = Budget::new(limits.new);
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
@@ -543,9 +605,10 @@ impl Preview {
                     excluded,
                 });
             };
-            let known = previous.pairs.values().any(|old| old.local == pair.local);
-            let mut own = Budget::new(limits.synced);
-            let budget = if known { &mut own } else { &mut shared };
+            // A pair is as large as a synced one only while it keeps its put.io folder. The files
+            // of another one arrive beside those that are here.
+            let known = previous.pairs.values().any(|old| old.remote == pair.remote);
+            let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =
                 |path: &Path, kind: rustix::fs::FileType, _: &rustix::fs::Stat| -> io::Result<()> {
@@ -556,7 +619,7 @@ impl Preview {
                         let text =
                             format!("Exclude the link or special file {path:?} before previewing.");
                         let reason = Forbidden::Link(path.to_owned());
-                        return Err(forbid(reason, io::Error::other(text)));
+                        return Err(about(name, reason, io::Error::other(text)));
                     }
                     charge(budget, path)?;
                     let directory = kind == FileType::Directory;
@@ -587,7 +650,7 @@ impl Preview {
         let removed = previous
             .pairs
             .into_keys()
-            .filter(|n| !settings.pairs.contains_key(n))
+            .filter(|name| !settings.pairs.contains_key(name))
             .collect();
         Ok(Self {
             settings,
@@ -630,14 +693,19 @@ impl Preview {
                     continue;
                 }
                 let local = &self.settings.pairs[name].local;
-                if binding.root.is_new() {
-                    binding.root = binding.root.create(local, profile)?;
-                }
-                let (current, dir) = Root::inspect(local, profile, None)?;
-                if current != binding.root {
-                    return Err(io::Error::other("Folder changed. Preview again."));
-                }
-                binding.root.mark(dir)?;
+                let mut claim = || {
+                    if binding.root.is_new() {
+                        binding.root = binding.root.create(local, profile)?;
+                    }
+                    let (current, dir) = Root::inspect(local, profile, None)?;
+                    if current != binding.root {
+                        return Err(io::Error::other("Folder changed. Preview again."));
+                    }
+                    binding.root.mark(dir)
+                };
+                claim().map_err(|error| {
+                    crate::profile::unwritten(crate::profile::SAVE, local, error)
+                })?;
             }
         }
         Ok(self.bindings)

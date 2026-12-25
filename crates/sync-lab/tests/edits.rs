@@ -14,7 +14,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
 const HOUR: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(300);
-const FOLDERS: &str = "config.toml has folder changes. Sync does not use them and keeps the old settings. Undo them, then use \"putio-sync add\" or \"putio-sync remove\".";
+const FOLDERS: &str = "config.toml has folder changes. Sync keeps the old settings until you run \"putio-sync apply\".";
 const UNUSABLE: &str = "Sync cannot use config.toml and keeps the old settings. ";
 const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const LIMIT: &str = "download_limit_kib = 90000";
@@ -160,10 +160,7 @@ fn waiting(case: &Case, text: &str) -> io::Result<Vec<(&'static str, Option<Stri
         here("shows"),
         case.shows
     );
-    let missing = format!(
-        "config.toml is missing. Sync keeps the old settings. Put the file back at \"{}\". Without a copy, write it again from the list of \"putio-sync folders\".",
-        case.config().display()
-    );
+    let missing = "config.toml is missing. Sync keeps the old settings. Run \"putio-sync apply\" to write it back.".to_owned();
     let folders = |name, text| (name, Some(text), FOLDERS.to_owned());
     let unusable = |name, text, why: &str| (name, Some(text), format!("{UNUSABLE}{why}"));
     let last = text.lines().count() + 1;
@@ -428,7 +425,12 @@ fn an_edit_that_sync_cannot_save_is_named_and_tried_again() -> io::Result<()> {
     let block = case.lab.profile().join("sync.db.new");
     fs::create_dir(&block)?;
     fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
-    let notice = unsaved(&case, "Check the folder PATH and its drive.");
+    // macOS and Linux refuse to delete a folder as a file with different errors.
+    let help = match cfg!(target_os = "macos") {
+        true => "Restore write access to PATH.",
+        false => "Check the folder PATH and its drive.",
+    };
+    let notice = unsaved(&case, help);
     case.status(&format!(
         "films   1 file, up to date\n{notice}\nSigned in as altay.\n"
     ))?;
@@ -456,6 +458,42 @@ fn an_edit_that_sync_cannot_save_is_named_and_tried_again() -> io::Result<()> {
     assert_eq!(case.cli(&["folders", "retry", "films"])?.code, Some(0));
     assert!(!case.taken().contains("a*"));
     Ok(())
+}
+
+/// Without a free file descriptor, Sync sees that the file changed, but cannot open it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_edit_that_sync_cannot_read_for_a_moment_is_tried_again() -> io::Result<()> {
+    let (case, daemon) = Case::new(1, HOUR)?;
+    let text = case.text()?;
+    case.settle(&daemon)?;
+    let files = |limit: libc::rlim_t| {
+        let pid = libc::pid_t::try_from(daemon.id()).expect("a process ID");
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let kind = libc::RLIMIT_NOFILE;
+        // SAFETY: the structure lives through both calls.
+        let result = unsafe {
+            let read = libc::prlimit(pid, kind, std::ptr::null(), &raw mut old);
+            let before = old.rlim_cur;
+            old.rlim_cur = limit;
+            let set = libc::prlimit(pid, kind, &raw const old, std::ptr::null_mut());
+            (read | set == 0).then_some(before)
+        };
+        result.ok_or_else(io::Error::last_os_error)
+    };
+    let before = files(0)?;
+    fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
+    thread::sleep(Duration::from_secs(4));
+    files(before)?;
+    let notice = "Sync cannot read config.toml at the moment and keeps the old settings. It tries again by itself.\n";
+    let status = case.cli(&["status"])?.out;
+    assert!(status.contains(notice), "{status}");
+    assert_eq!(case.cli(&["problems"])?, done(notice));
+    until("taken", || Ok(case.taken().contains("a*")))?;
+    case.status("films   1 file, up to date\nSigned in as altay.\n")
 }
 
 #[test]
@@ -669,88 +707,59 @@ fn each_advice_works_as_printed() -> io::Result<()> {
     let text = case.text()?;
     let more = case.local.with_file_name("more");
     let first = text.lines().next().expect("a line");
-    let kept = case.local.with_file_name("kept.toml");
-    fs::write(case.config(), format!("{first}\n"))?;
-    let status = case.cli(&["status"])?.out;
-    let mut advice = status.split("\"putio-sync ").skip(1);
-    let mut advice = advice.by_ref().filter_map(|rest| rest.split('"').next());
-    assert_eq!(
-        [advice.next(), advice.next()],
-        [Some("add"), Some("remove")]
+    let follow = || -> io::Result<String> {
+        let mut advice = None;
+        until("a command", || {
+            let status = case.cli(&["status"])?.out;
+            let rest = status.split("\"putio-sync ").nth(1);
+            advice = rest.and_then(|rest| Some(rest.split('"').next()?.to_owned()));
+            Ok(advice.is_some())
+        })?;
+        let answer = case.cli(&[advice.as_deref().expect("a command"), "--yes"])?;
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        Ok(answer.out)
+    };
+    let shows = format!(
+        "{first} # mine\n[folders.7.pairs.shows]\nlocal = {more:?}\nremote = {}\nmode = 'download'\n",
+        case.shows
     );
-    fs::write(case.config(), &text)?;
-    let more = more.to_str().expect("a path");
-    let added = case.cli(&["add", "/Shows", more, "--yes"])?;
-    assert_eq!(added.code, Some(0), "{added:?}");
-    let removed = case.cli(&["remove", "films", "--yes"])?;
-    assert_eq!(removed.code, Some(0), "{removed:?}");
-
-    fs::rename(case.config(), &kept)?;
-    let status = case.cli(&["status"])?.out;
-    let place = status.split("Put the file back at \"").nth(1);
-    let place = place.and_then(|rest| rest.split('"').next());
-    fs::rename(&kept, place.expect("a path"))?;
-    until("shows", || Ok(Path::new(more).join("show.mkv").exists()))?;
-    case.status("Shows   1 file, up to date\nSigned in as altay.\n")
+    fs::write(case.config(), &shows)?;
+    let shown = follow()?;
+    assert!(shown.contains("New: shows\n") && shown.contains("Removed: films\n"));
+    until("shows", || Ok(more.join("show.mkv").exists()))?;
+    fs::remove_file(case.config())?;
+    follow()?;
+    assert_eq!(case.text()?, shows);
+    case.status("shows   1 file, up to date\nSigned in as altay.\n")
 }
 
-/// Only what Sync prints goes into the new file.
 #[test]
-fn a_missing_file_can_be_written_again_without_a_copy() -> io::Result<()> {
-    let (case, daemon) = Case::new(2, HOUR)?;
+fn an_expired_preview_says_so_while_sync_is_stopped() -> io::Result<()> {
+    let (case, daemon) = Case::new(1, OFTEN)?;
     let text = case.text()?;
-    fs::write(
-        case.config(),
-        limited(&format!("{text}exclude = ['a*', 'b/**']\n")),
-    )?;
-    until("taken", || Ok(case.taken().contains("b/**")))?;
-    let settings = |text: &str| text.split_once("bindings").map(|(_, rest)| rest.to_owned());
-    let known = settings(&case.taken());
-    fs::remove_file(case.config())?;
-    let advice = "the list of \"putio-sync folders\".";
-    until(advice, || Ok(case.cli(&["status"])?.out.contains(advice)))?;
-    let list = case.cli(&["folders"])?;
-    assert_eq!(list.code, Some(0), "{list:?}");
-    let list = list.out;
-    println!("{list}");
-    let line = |start: &str| {
-        let mut lines = list.lines().map(str::trim);
-        let found = lines.find_map(|line| line.strip_prefix(start));
-        found.unwrap_or_else(|| panic!("no {start} in {list}"))
+    daemon.call(Command::Stop)?;
+    let remove = || {
+        let answer = daemon.call(Command::Remove {
+            account: None,
+            name: "films".into(),
+        })?;
+        let Some(sync_client::Answer::Remove(removal)) = answer.answer else {
+            panic!("{answer:?}");
+        };
+        Ok::<_, io::Error>(removal.token)
     };
-    let (local, rest) = line("films | download | ")
-        .split_once(" ← ")
-        .expect("two folders");
-    let id = rest
-        .split("(ID ")
-        .nth(1)
-        .and_then(|id| id.split(')').next());
-    let account = line("[folders.").split('.').next().expect("an account");
-    let pair = format!(
-        "[folders.{account}.pairs.films]\nlocal = {local}\nremote = {}\nmode = 'download'\nexclude = {}\n",
-        id.expect("an ID"),
-        line("Exclude: ")
+    let token = remove()?;
+    fs::write(case.config(), format!("{text}# mine\n"))?;
+    until("taken", || Ok(case.taken().contains("# mine")))?;
+    let error = daemon.call(Command::Apply { token }).unwrap_err();
+    assert!(
+        error.to_string().starts_with(sync_client::EXPIRED),
+        "{error}"
     );
-    fs::write(case.config(), &pair)?;
-    // Sync names the line that the example does not have.
-    let status = case.cli(&["status"])?.out;
-    assert!(status.contains("Set download_limit_kib to"), "{status}");
-    let limit = list.split("Download limit: ").nth(1);
-    let limit = limit
-        .and_then(|rest| rest.split(' ').next())
-        .expect("a limit");
-    fs::write(
-        case.config(),
-        format!("download_limit_kib = {limit}\n{pair}"),
-    )?;
-    let seen = daemon.call(Command::Snapshot)?;
-    assert_eq!(seen.download_limit_kib, 90_000);
-    assert_eq!(settings(&case.taken()), known);
-    case.arrive("a.mkv");
-    case.arrive("next.mkv");
-    assert_eq!(case.cli(&["folders", "retry", "films"])?.code, Some(0));
-    until("next.mkv", || Ok(case.has("next.mkv")))?;
-    assert!(!case.has("a.mkv"));
+    assert!(case.text()?.contains("pairs.films"));
+    let token = remove()?;
+    daemon.call(Command::Apply { token })?;
+    assert!(!case.text()?.contains("pairs.films"));
     Ok(())
 }
 

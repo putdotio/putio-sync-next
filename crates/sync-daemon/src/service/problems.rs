@@ -69,6 +69,7 @@ pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
             path,
             excess,
             packed,
+            ..
         } => (path, excess, packed),
         TooLarge::Above { path, excess } => {
             return format!(

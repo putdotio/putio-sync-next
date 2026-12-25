@@ -524,6 +524,9 @@ enum Task {
         name: String,
         yes: bool,
     },
+    Apply {
+        yes: bool,
+    },
     Send(Command),
 }
 
@@ -551,6 +554,7 @@ fn task(args: &[String]) -> Result<Task, Failure> {
             },
             _ => return Err(wrong()),
         },
+        ["apply", ..] if rest.len() == 1 && flags.len() < 2 => Task::Apply { yes },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
         ["status"] => Task::Status { json: false },
@@ -606,6 +610,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         }
         Task::Add { remote, local, yes } => crate::folder::add(&service, &remote, &local, yes),
         Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
+        Task::Apply { yes } => crate::folder::edits(&service, yes),
         Task::Watch => {
             service.join()?;
             Ok(watch(&service)?)

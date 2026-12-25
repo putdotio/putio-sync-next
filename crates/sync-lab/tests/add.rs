@@ -380,9 +380,16 @@ fn a_too_large_folder_is_refused_and_the_others_go_on() -> io::Result<()> {
     apply(&daemon, &add(&daemon, films, &here)?.token)?;
     let full = add(&daemon, flat, &home.join("flat"))?;
     assert_eq!(full.total.files, 32_768);
-    for large in [wide, nested] {
+    for (large, text) in [
+        (wide, "The put.io folder /Wide has more than 32,768 items."),
+        (
+            nested,
+            "The put.io folder /Nested has more than 4,096 folders.",
+        ),
+    ] {
         let refusal = refused(&daemon, large, &home.join("large"))?;
-        assert_eq!(refusal, Refusal::TooLarge);
+        let help = "Choose a smaller one, or move items out of it on put.io.";
+        assert_eq!(refusal.to_string(), format!("{text} {help}"));
     }
     let warning = daemon.call(Command::Snapshot)?.warning.unwrap_or_default();
     assert!(!warning.contains("more than"), "{warning}");
@@ -677,6 +684,70 @@ fn a_folder_on_another_drive_downloads_again_after_remove_and_add() -> io::Resul
             fs::read(copied.join("big.mkv")).is_ok_and(|found| found == bytes)
         });
     }
+    Ok(())
+}
+
+/// Save this pair in the settings file, and ask what `apply` would do.
+#[cfg(target_os = "linux")]
+fn review(daemon: &Daemon, lab: &Lab, pair: (&str, &Path, u64, &str)) -> io::Result<Answer> {
+    let (name, local, remote, mode) = pair;
+    let text = format!(
+        "download_limit_kib = 1048576\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = '{mode}'\n"
+    );
+    fs::write(config(lab), text)?;
+    answer(daemon, Command::Review)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused() -> io::Result<()> {
+    let mut library = Library::new(41);
+    let films = library.folder(0, "Films");
+    let shows = library.folder(0, "Shows");
+    library.file(films, "a.mkv", 300);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, EVERY));
+    let drive = tempfile::tempdir_in("/dev/shm")?;
+    let drive = drive.path().canonicalize()?;
+    let (local, moved) = (drive.join("films"), drive.join("moved"));
+    fs::create_dir(&local)?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the first file", || local.join("a.mkv").exists());
+    assert_eq!(private(&local)?.len(), 1);
+    for (round, (name, place, remote, mode)) in [
+        ("cinema", &local, films, "download"),
+        ("cinema", &moved, films, "download"),
+        ("cinema", &moved, shows, "download"),
+        ("cinema", &moved, shows, "two-way"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if round == 1 {
+            fs::rename(&local, &moved)?;
+        }
+        let seen = review(&daemon, &lab, (name, place, remote, mode))?;
+        let Answer::Review(seen) = seen else {
+            panic!("{round}: {seen:?}");
+        };
+        apply(&daemon, &seen.token)?;
+        if mode == "download" {
+            let file = format!("{round}.mkv");
+            lab.cloud
+                .library(|library| library.file(remote, &file, 300));
+            wait(&file, || place.join(&file).exists());
+        }
+        assert_eq!(private(place)?.len(), 1, "{round}");
+    }
+    let copied = drive.join("copy");
+    copy(&moved, &copied)?;
+    let seen = review(&daemon, &lab, ("cinema", &copied, shows, "download"))?;
+    let Answer::Refused(Refusal::Pair { name, reason }) = &seen else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(name, "cinema");
+    assert!(matches!(**reason, Refusal::Copied { .. }), "{seen:?}");
     Ok(())
 }
 

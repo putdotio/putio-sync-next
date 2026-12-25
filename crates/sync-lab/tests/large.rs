@@ -75,16 +75,48 @@ impl Case {
         until("the other folder stopped", || file.exists());
     }
 
-    fn cli(&self, command: &str) -> io::Result<String> {
+    fn run(&self, args: &[&str]) -> io::Result<Output> {
         let mut process = std::process::Command::new(CLI);
         let process = process.arg("--profile").arg(self.lab.profile());
-        let process = process.arg(command).env_clear();
+        let process = process.args(args).env_clear();
         let process = process.stdin(std::process::Stdio::null());
         let process = process.stdout(std::process::Stdio::piped());
-        let Output { code, out, err } =
-            answer(process.stderr(std::process::Stdio::piped()).spawn()?)?;
+        answer(process.stderr(std::process::Stdio::piped()).spawn()?)
+    }
+
+    fn cli(&self, command: &str) -> io::Result<String> {
+        let Output { code, out, err } = self.run(&[command])?;
         assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
         Ok(out)
+    }
+
+    /// Write these download-only pairs to the settings file, and run `apply`.
+    fn edit(&self, pairs: &[(&str, &str, u64)]) -> io::Result<Output> {
+        let mut text = "download_limit_kib = 1048576\n".to_owned();
+        for (name, local, remote) in pairs {
+            let local = self.home.join(local);
+            text += &format!(
+                "[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+            );
+        }
+        fs::write(self.lab.profile().join("config.toml"), text)?;
+        self.run(&["apply", "--yes"])
+    }
+
+    /// `apply` accepts these pairs, and the text has this line.
+    fn accepts(&self, pairs: &[(&str, &str, u64)], line: &str) -> io::Result<()> {
+        let Output { code, out, err } = self.edit(pairs)?;
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+        assert!(out.contains(line) && out.contains("\nApplied."), "{out}");
+        Ok(())
+    }
+
+    /// `apply` refuses these pairs with exactly this text.
+    fn refuses(&self, pairs: &[(&str, &str, u64)], text: &str) -> io::Result<()> {
+        let Output { code, out, err } = self.edit(pairs)?;
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+        assert_eq!(err.trim_end(), text);
+        Ok(())
     }
 
     /// Wait until Films says that it stopped, and check every word of it. It had some problems
@@ -203,7 +235,7 @@ fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> i
     let daemon = case.start()?;
     let here = case.home.join("Films");
     let extra = case.put(inside, names(8..9));
-    let refused = |answer| matches!(answer, Answer::Refused(Refusal::TooLarge));
+    let refused = |answer| matches!(answer, Answer::Refused(Refusal::TooLarge { .. }));
     assert!(refused(ask(&daemon, case.films, &here)?), "11 items");
     case.remove(extra[0])?;
     drop(daemon);
@@ -403,5 +435,84 @@ fn a_small_folder_inside_a_very_large_one_can_be_added() -> io::Result<()> {
     case.others_go_on("a.mp3");
     pair(&daemon, "Small", |pair| pair.too_large)?;
     assert_eq!(fs::read(here.join("a.mkv"))?.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn apply_keeps_a_grown_folder_and_limits_every_new_one() -> io::Result<()> {
+    let mut others = Vec::new();
+    let case = Case::new(LIMITS, |library, _| {
+        for (name, files) in [("Big", 11), ("One", 10), ("Two", 10)] {
+            let folder = library.folder(0, name);
+            library.grow(folder, 0, files);
+            others.push(folder);
+        }
+    })?;
+    let [big, one, two] = others[..] else {
+        panic!("three folders");
+    };
+    let (films, music) = (case.films, case.music);
+    let daemon = case.synced()?;
+    case.put(films, names(0..10));
+    let mut last = case.put(films, names(10..18));
+    arrives(&daemon, "Films", &case.home.join("Films/00017.mkv"))?;
+    up_to_date(&daemon, "Films")?;
+
+    let kept = ("Music", "Music", music);
+    let help = "Choose a smaller one, or move items out of it on put.io.";
+    let above =
+        |name: &str| format!("{name}: The put.io folder /Big has more than 10 items. {help}");
+    let old = ("Films", "Films", films);
+    case.refuses(&[old, kept, ("new", "new", big)], &above("new"))?;
+    case.refuses(&[("Films", "Films", big), kept], &above("Films"))?;
+    case.refuses(
+        &[("Films", "Films", one), kept],
+        "Films: Sync cannot use this local folder. There are more than 10 items here. Choose a smaller folder, or move files out of it.",
+    )?;
+
+    // Another name, then another place for the same files, then both beside new pairs.
+    case.accepts(
+        &[("cinema", "Films", films), kept],
+        "Here already: 18 files",
+    )?;
+    last.extend(case.put(films, names(18..19)));
+    arrives(&daemon, "cinema", &case.home.join("Films/00018.mkv"))?;
+    fs::rename(case.home.join("Films"), case.home.join("moved"))?;
+    let moved = ("cinema", "moved", films);
+    case.accepts(&[moved, kept], "Here already: 19 files")?;
+    last.extend(case.put(films, names(19..20)));
+    arrives(&daemon, "cinema", &case.home.join("moved/00019.mkv"))?;
+    let grown = ("films", "moved", films);
+    let pairs = [grown, kept, ("one", "one", one), ("two", "two", two)];
+    case.accepts(&pairs, "Here already: 20 files")?;
+    for (name, _, _) in &pairs[2..] {
+        up_to_date(&daemon, name)?;
+        assert_eq!(
+            contents(&case.home.join(name))?.len(),
+            11,
+            "10 and the marker"
+        );
+    }
+
+    // Above its own limit, it keeps its name, and every other change still works.
+    last.extend(case.put(films, names(20..21)));
+    pair(&daemon, "films", |pair| pair.too_large)?;
+    let before = contents(&case.home.join("moved"))?;
+    case.refuses(
+        &[moved, kept],
+        &format!("cinema: The put.io folder /Films has more than 20 items. {help}"),
+    )?;
+    case.accepts(&[grown, ("songs", "Music", music)], "New: songs")?;
+    case.others_go_on("late.mp3");
+    pair(&daemon, "films", |pair| pair.too_large)?;
+    assert_eq!(contents(&case.home.join("moved"))?, before);
+    // It is gone in both places, so that 20 items stay.
+    case.remove(last[0])?;
+    fs::remove_file(case.home.join("moved/00010.mkv"))?;
+    let file = case.home.join("moved/00020.mkv");
+    until("it did not go on", || file.exists());
+    pair(&daemon, "films", |pair| {
+        !pair.too_large && pair.state == Some(State::UpToDate)
+    })?;
     Ok(())
 }

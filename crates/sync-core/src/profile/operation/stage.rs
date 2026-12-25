@@ -97,7 +97,11 @@ impl Profile {
         let apart = dir.metadata()?.dev() != profile_device(&self.journal.scratch(&self.root)?)?;
         let ours = |left: &Left| left.fits(account, local, &self.root);
         match Staging::in_the_way(&dir, &marker)? {
-            Some(name) if apart && !self.left.iter().any(ours) => {
+            Some(name)
+                if apart
+                    && !self.left.iter().any(ours)
+                    && !self.bindings.owns(account, &dir, &File::open(&self.root)?) =>
+            {
                 let error = io::Error::other(format!("Move {name} outside the paired folder."));
                 Err(forbid(Forbidden::Copied(name.into()), error))
             }

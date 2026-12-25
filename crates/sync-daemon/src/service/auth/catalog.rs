@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use sync_client::Refusal;
 use sync_core::folders::{Budget, Excess, listed_name};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
@@ -36,6 +37,7 @@ fn limited(error: &putio_sdk::Error) -> bool {
 pub(in super::super) enum TooLarge {
     /// A folder to sync.
     Folder {
+        id: FileId,
         path: PathBuf,
         excess: Excess,
         /// A folder in it that is too large for its own pair, even without its subfolders.
@@ -66,9 +68,16 @@ pub(in super::super) fn too_large(error: &io::Error) -> Option<&TooLarge> {
     error.get_ref()?.downcast_ref()
 }
 
-/// Whether the folder to sync is above its limit.
-pub(super) fn is_too_large(error: &io::Error) -> bool {
-    matches!(too_large(error), Some(TooLarge::Folder { .. }))
+/// The folder to sync that is above its limit, and what to tell the user.
+pub(super) fn oversized(error: &io::Error) -> Option<(FileId, Refusal)> {
+    let TooLarge::Folder {
+        id, path, excess, ..
+    } = too_large(error)?
+    else {
+        return None;
+    };
+    let (path, excess) = (path.clone(), excess.to_string());
+    Some((*id, Refusal::TooLarge { path, excess }))
 }
 
 /// Enough pages to see that a folder has more items than this.
@@ -257,16 +266,17 @@ impl Auth {
         self.verify().await?;
         let mut tree = Tree::default();
         let limits = self.transport.limits;
-        // New folder pairs share one limit, and each known pair has its own.
         let mut budgets = vec![Budget::new(limits.new)];
         let mut expand = HashMap::new();
         let mut needed = HashSet::new();
         let mut packed = HashMap::new();
         let too_large = |tree: &Tree, at, excess, packed: Option<FileId>| {
             let mut above = tree.above(at).map(|file| file.id);
-            let top = above.find(|id| roots.contains(id));
+            let id = above.find(|id| roots.contains(id));
+            let id = id.unwrap_or(FileId::ROOT);
             io::Error::other(TooLarge::Folder {
-                path: tree.path(top.unwrap_or(FileId::ROOT)),
+                id,
+                path: tree.path(id),
                 excess,
                 packed: packed.map(|id| tree.path(id)),
             })
@@ -283,10 +293,9 @@ impl Auth {
             self.ancestors(&mut tree, root, review).await?;
             if let Scope::Review { existing } = &scope {
                 let known = existing.contains(&root);
-                if known {
-                    budgets.push(Budget::new(limits.synced));
-                }
-                expand.insert(root, if known { budgets.len() - 1 } else { 0 });
+                let limit = if known { limits.synced } else { limits.new };
+                expand.insert(root, budgets.len());
+                budgets.push(Budget::new(limit));
                 needed.extend(tree.above(root).filter_map(|file| file.parent));
             }
         }

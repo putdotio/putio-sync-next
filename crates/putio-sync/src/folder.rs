@@ -1,4 +1,4 @@
-//! `add` and `remove`: show what will happen, ask, then apply.
+//! `add`, `remove` and `apply`: show what will happen, ask, then apply.
 
 use crate::autostart::Runs;
 use crate::failure::{Failure, reason};
@@ -10,7 +10,10 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
-use sync_client::{Addition, Amount, Answer, Command, Found, Refusal, Removal, Skipped, Snapshot};
+use sync_client::{
+    Addition, Amount, Answer, Changed, Command, EXPIRED, Found, Refusal, Removal, Review, Skipped,
+    Snapshot,
+};
 
 fn failed(text: impl ToString) -> Failure {
     Failure::Failed(one_line(&text.to_string()))
@@ -74,7 +77,10 @@ fn apply(
     let handler = interrupted as extern "C" fn(libc::c_int);
     // SAFETY: the handler calls only functions that a signal handler can call.
     unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
-    send(Command::Apply { token }).map(drop)
+    let done = send(Command::Apply { token }).map(drop);
+    // SAFETY: this restores the default, for a question that can follow.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+    done
 }
 
 /// The absolute form of a typed path. The service follows the links in it.
@@ -155,15 +161,24 @@ fn amount(amount: Amount) -> String {
 }
 
 fn summary(added: &Addition) -> String {
-    let (remote, local) = (added.remote_path.display().to_string(), short(&added.local));
-    let mut text = format!(
-        "Download {} to {local}: {}.",
-        one_line(&remote),
-        amount(added.download)
-    );
+    let mut text = headline(added);
     if added.remote_path.file_name() != Some(OsStr::new(&added.name)) {
         text.push_str(&format!("\nSync calls this folder {}.", added.name));
     }
+    text.push_str(&details(added));
+    text.push_str("\nNothing on put.io will change.");
+    text
+}
+
+fn headline(added: &Addition) -> String {
+    let remote = one_line(&added.remote_path.display().to_string());
+    let (local, download) = (short(&added.local), amount(added.download));
+    format!("Download {remote} to {local}: {download}.")
+}
+
+/// Everything that differs from a plain download, each on its own line.
+fn details(added: &Addition) -> String {
+    let (mut text, local) = (String::new(), short(&added.local));
     if added.create {
         text.push_str(&format!("\n{local} does not exist yet. Sync creates it."));
     }
@@ -198,8 +213,62 @@ fn summary(added: &Addition) -> String {
             size(added.free)
         ));
     }
-    text.push_str("\nNothing on put.io will change.");
     text
+}
+
+fn changed(pair: &Changed) -> String {
+    let now = &pair.now;
+    let mut text = match pair.before {
+        Some(_) => format!("Changed: {}", now.name),
+        None => format!("New: {}", now.name),
+    };
+    if let Some(before) = &pair.before {
+        if before.local != now.local {
+            text.push_str(&format!(
+                "\nThe local folder was {}. The files there stay.",
+                short(&before.local)
+            ));
+        }
+        if before.remote != now.remote {
+            let path = before.remote_path.as_ref();
+            let path = path.map_or("another one".into(), |path| path.display().to_string());
+            text.push_str(&format!("\nThe put.io folder was {}.", one_line(&path)));
+            if before.local == now.local {
+                text.push_str(" Files from there stay here.");
+            }
+        }
+    }
+    if pair.two_way {
+        let remote = one_line(&now.remote_path.display().to_string());
+        let local = short(&now.local);
+        text.push_str(&format!(
+            "\nTwo-way for {remote} and {local}: Sync shows only a plan and downloads nothing."
+        ));
+    } else {
+        text.push_str(&format!("\n{}{}", headline(now), details(now)));
+    }
+    if pair.again {
+        text.push_str("\nFiles that you deleted here before can download again.");
+    }
+    if pair.paused {
+        text.push_str("\nIt stays paused.");
+    }
+    text
+}
+
+fn review(review: &Review) -> String {
+    let changed = review.changed.iter().map(changed);
+    let removed = review.removed.iter().map(|Removal { name, .. }| {
+        format!("Removed: {name}\nBoth copies stay, here and on put.io.")
+    });
+    let parts = changed.chain(removed);
+    let mut text: String = parts
+        .map(|part| part.replace('\n', "\n  ") + "\n\n")
+        .collect();
+    if review.rules {
+        text.push_str("Limits or exclude patterns change too.\n");
+    }
+    text + "Nothing on put.io will change."
 }
 
 fn farewell(removed: &Removal) -> String {
@@ -329,6 +398,36 @@ fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {
     match answer(&mut seen)? {
         Answer::Remove(removed) => Ok(removed),
         _ => Err(unexpected()),
+    }
+}
+
+/// Use the folder changes in config.toml. The user sees all of them in one preview.
+pub fn edits(service: &Service, yes: bool) -> Result<(), Failure> {
+    check_terminal(yes)?;
+    loop {
+        let mut seen = service.send(Command::Review)?;
+        let seen = match answer(&mut seen)? {
+            Answer::Unchanged => return say("Nothing to apply."),
+            Answer::Missing => {
+                say("config.toml is missing. Sync still has its last text, with your comments.")?;
+                confirm("Write it back?", yes)?;
+                service.send(Command::WriteBack)?;
+                return say("Written back. The settings did not change.");
+            }
+            Answer::Review(seen) => seen,
+            _ => return Err(unexpected()),
+        };
+        say(&review(&seen))?;
+        confirm("Apply?", yes)?;
+        match apply(|command| service.send(command), seen.token) {
+            Err(Failure::Failed(why)) if !yes && why.starts_with(EXPIRED) => {
+                say("Something changed after this preview, so nothing was applied.\n")?;
+            }
+            done => {
+                done?;
+                return say(&closing(service, "Applied.", None));
+            }
+        }
     }
 }
 

@@ -924,6 +924,8 @@ fn handle(
         | Command::Logout
         | Command::Find { .. }
         | Command::Add { .. }
+        | Command::Review
+        | Command::WriteBack
         | Command::Remove { .. } => {
             return Err(io::Error::other(
                 "Sign-in is unavailable in the settings fixture.",

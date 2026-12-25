@@ -13,6 +13,7 @@ mod folders;
 mod left;
 mod moved;
 mod places;
+mod renamed;
 mod renewed;
 mod stages;
 
