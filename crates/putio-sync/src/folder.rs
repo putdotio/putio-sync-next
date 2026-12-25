@@ -223,7 +223,7 @@ fn changed(pair: &Changed) -> String {
     if let Some(before) = &pair.before {
         if before.local != now.local {
             text.push_str(&format!(
-                "\nThe local folder was {}. Sync deletes nothing there.",
+                "\nThe local folder was {}. The files there stay.",
                 short(&before.local)
             ));
         }

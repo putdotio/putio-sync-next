@@ -995,7 +995,7 @@ impl Pairs {
 }
 
 const REVIEW: &str = "Changed: films
-  The local folder was ~/films. Sync deletes nothing there.
+  The local folder was ~/films. The files there stay.
   Download /Films to ~/drive/films: 3 files, 3 KB.
   ~/drive/films does not exist yet. Sync creates it.
   Deleted here before, and downloaded again: 1 file.
