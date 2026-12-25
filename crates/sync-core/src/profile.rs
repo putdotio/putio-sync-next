@@ -455,11 +455,15 @@ impl Profile {
         let mut conflict = pending.try_exists()?;
         if conflict {
             let kept = read(&pending, MAX_CONFIG);
-            // A crash can leave a part of the text that a command wanted to save.
+            // A crash can leave a part of the text that a command wanted to save. After the
+            // exchange, the file is the text of the user.
             let known = |text: String| {
+                let part = |next: &String| {
+                    next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)
+                };
                 text == profile.active
                     || profile.unchanged(&text)
-                    || (prepared.as_ref()).is_some_and(|(next, _)| next.starts_with(&text))
+                    || prepared.as_ref().is_some_and(|(next, _)| part(next))
             };
             if kept.is_ok_and(known) {
                 fs::remove_file(pending)?;
@@ -1385,6 +1389,29 @@ mod tests {
             if kept {
                 assert_eq!(fs::read_to_string(&pending)?, mine);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_keeps_an_edit_that_only_removed_lines() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let pending = dir.path().join("config.pending");
+        fs::write(&path, "download_limit_kib = 1\n# one\n# two\n")?;
+        let mut profile = Profile::open(dir.path())?;
+        // The text of the command starts with the text of the user.
+        let mine = "download_limit_kib = 3\n# one\n";
+        let edited = profile.set_limit(1, 3, |phase| match phase {
+            Checked => fs::write(&path, mine),
+            _ => Ok(()),
+        });
+        assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
+        drop(profile);
+        for _ in 0..2 {
+            let mut profile = Profile::open(dir.path())?;
+            assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
+            assert_eq!(fs::read_to_string(&pending)?, mine);
         }
         Ok(())
     }

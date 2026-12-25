@@ -385,6 +385,40 @@ fn a_pattern_stops_its_running_download_until_it_is_gone() -> io::Result<()> {
     Ok(())
 }
 
+/// Workers can end faster than Sync records their files, so something is always ready.
+#[test]
+fn an_edit_applies_while_many_small_files_arrive() -> io::Result<()> {
+    let mut library = Library::new(31);
+    let films = library.folder(0, "Films");
+    for at in 0..1_500 {
+        library.file(films, format!("n{at}.mkv"), 1_000);
+    }
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((4, HOUR));
+    lab.cloud.set_link(Link {
+        delay: Duration::from_millis(50),
+        pace: Duration::ZERO,
+    });
+    let local = lab.local("films")?;
+    let case = Case {
+        lab,
+        local,
+        films,
+        shows: 0,
+    };
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, films)?;
+    let text = case.text()?;
+    let count = || fs::read_dir(&case.local).map_or(0, Iterator::count);
+    until("the queue runs", || Ok(count() > 20))?;
+    fs::write(case.config(), format!("{text}exclude = ['n*']\n"))?;
+    until("taken", || Ok(case.taken().contains("n*")))?;
+    case.settle(&daemon)?;
+    let here = count();
+    assert!(here < 1_000, "{here} files arrived");
+    Ok(())
+}
+
 fn unsaved(case: &Case, help: &str) -> String {
     let help = help.replace("PATH", &format!("{:?}", case.lab.profile()));
     format!("Sync cannot save your change of config.toml and keeps the old settings. {help}")
