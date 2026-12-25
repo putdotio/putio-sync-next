@@ -481,7 +481,7 @@ fn a_download_check_reuses_only_a_recent_listing_of_its_own_folder() {
 }
 
 #[test]
-fn find_without_an_account_sends_nothing_and_keeps_a_pending_login() {
+fn commands_without_an_account_send_nothing_and_keep_a_pending_login() {
     run(async {
         let api = Server::new([ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, USER)]);
         let dir = tempfile::tempdir().unwrap();
@@ -496,11 +496,36 @@ fn find_without_an_account_sends_nothing_and_keeps_a_pending_login() {
         let login = other.dispatch(&mut profile, &path, Command::Login).await;
         let ticket = login.unwrap().link.unwrap().ticket;
         for owner in [&mut user, &mut other] {
-            for typed in ["/Films", "/"] {
-                let find = Command::Find { path: typed.into() };
-                let error = owner.dispatch(&mut profile, &path, find).await.unwrap_err();
+            let find = |typed: &str| Command::Find { path: typed.into() };
+            let add = Command::Add {
+                account: 7,
+                remote: 1,
+                local: dir.path().canonicalize().unwrap().join("Films"),
+            };
+            let browse = Command::Browse {
+                account: 7,
+                parent: 0,
+                after: None,
+            };
+            for command in [find("/Films"), find("/"), add, browse, Command::Folders] {
+                let error = owner
+                    .dispatch(&mut profile, &path, command)
+                    .await
+                    .unwrap_err();
                 assert_eq!(error.to_string(), signed_out().to_string());
             }
+            let name = String::from("films");
+            let remove = Command::Remove {
+                account: None,
+                name: name.clone(),
+            };
+            let answer = owner
+                .dispatch(&mut profile, &path, remove)
+                .await
+                .unwrap()
+                .answer;
+            let expected = sync_client::Refusal::NoPair { name };
+            assert_eq!(answer, Some(sync_client::Answer::Refused(expected)));
         }
         let State::Linking(pending, _) = &mut other.auth.as_mut().unwrap().state else {
             panic!("the link is gone");
