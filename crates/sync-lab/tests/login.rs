@@ -156,19 +156,28 @@ impl Login {
         Ok(())
     }
 
-    fn stays_off(&self, time: Duration) -> io::Result<()> {
-        let end = Instant::now() + time;
-        let mut looks = 0;
+    /// Watch longer than launchd (10 s) or systemd (5 s) waits before it starts a program again.
+    fn stays_off(&self, login: bool) -> io::Result<()> {
+        // A login starts the program once, which reads the saved stop and ends.
+        let looks = || -> io::Result<usize> {
+            let log = fs::read_to_string(self.sync.profile().join("sync.log"))?;
+            Ok(log.matches("Sync is stopped by the user.").count())
+        };
+        let before = looks()?;
+        if login {
+            self.login()?;
+        }
+        let end = Instant::now() + Duration::from_secs(12);
         while Instant::now() < end {
             if !self.sync.services()?.is_empty() {
-                // A login starts the program once, which reads the saved stop and ends.
-                looks += 1;
                 thread::sleep(Duration::from_secs(1));
                 let left = self.sync.services()?;
-                assert!(looks == 1 && left.is_empty(), "a stopped service came back");
+                assert!(left.is_empty(), "a stopped service came back");
             }
             thread::sleep(Duration::from_millis(200));
         }
+        let starts = looks()? - before;
+        assert!(starts <= 1, "a stopped service started {starts} times");
         assert_eq!(self.cli(&["status"])?, off(OFF));
         Ok(())
     }
@@ -374,7 +383,7 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     // SAFETY: kill takes no pointers, and the process belongs to this test.
     unsafe { libc::kill(frozen, libc::SIGSTOP) };
     assert_eq!(login.cli(&["stop"])?, done(sync_lab::installed::STOPPED));
-    login.stays_off(Duration::from_secs(12))?;
+    login.stays_off(false)?;
 
     let damaged = login.sync.profile().join("sync.db");
     let saved = fs::read(&damaged)?;
@@ -419,9 +428,8 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
 
     assert_eq!(login.cli(&["stop"])?, done(sync_lab::installed::STOPPED));
     login.sync.settles("the service stays", 0)?;
-    login.stays_off(Duration::from_secs(15))?;
-    login.login()?;
-    login.stays_off(Duration::from_secs(15))?;
+    login.stays_off(false)?;
+    login.stays_off(true)?;
     assert_eq!(login.state()?, "Installed");
 
     login.ok(&["start"])?;
@@ -454,9 +462,8 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         login.ok(&[word])?;
         assert_eq!(login.state()?, "Installed");
         if word == "stop" {
-            login.stays_off(Duration::from_secs(12))?;
-            login.login()?;
-            login.stays_off(Duration::from_secs(5))?;
+            login.stays_off(false)?;
+            login.stays_off(true)?;
             login.ok(&["start"])?;
         }
         let service = login.running("the earlier version stays")?;
