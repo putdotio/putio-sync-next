@@ -327,8 +327,13 @@ mod unix {
     pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
         check_profile(profile)?;
         let mut stream = UnixStream::connect(profile.join(SOCKET))?;
-        check_peer(&stream)?;
-        send(&mut stream, command)?;
+        // The service may end at any moment, and each system reports that in its own way.
+        let ended = |error: io::Error| match error.raw_os_error() {
+            Some(_) => io::Error::new(io::ErrorKind::ConnectionReset, error),
+            None => error,
+        };
+        check_peer(&stream).map_err(ended)?;
+        send(&mut stream, command).map_err(ended)?;
         let idle = Duration::from_secs(60);
         wire::receive::<Reply>(TimedStream {
             stream: &stream,

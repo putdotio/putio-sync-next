@@ -35,7 +35,10 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
         let limit = remaining.min(buf.len());
         let n = stream.read(&mut buf[..limit])?;
         if n == 0 {
-            return Err(io::Error::other("Incomplete service message."));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Incomplete service message.",
+            ));
         }
         if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
             bytes.extend_from_slice(&buf[..=end]);

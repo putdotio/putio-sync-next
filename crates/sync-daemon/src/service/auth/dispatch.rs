@@ -482,7 +482,7 @@ impl Owner {
             | Command::RescanLocal { .. }
             | Command::Find { .. } => {
                 return Err(io::Error::other(
-                    "Local recovery requires a verified replica.",
+                    "This command works only in test builds of Sync.",
                 ));
             }
             Command::Preview { account, .. }
