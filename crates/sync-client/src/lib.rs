@@ -296,10 +296,21 @@ mod unix {
 
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
-        if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::other("Use a private profile directory (0700)."));
-        }
-        Ok(())
+        let path = profile.display();
+        let why = if meta.is_symlink() {
+            "It is a link. Use the folder that it names.".into()
+        } else if !meta.is_dir() {
+            "It is not a folder.".into()
+        } else if meta.uid() != geteuid().as_raw() {
+            "It belongs to another user.".into()
+        } else if meta.mode() & 0o077 != 0 {
+            format!("Other users can open it. Try: chmod 700 \"{path}\"")
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "Sync cannot use the folder \"{path}\". {why}"
+        )))
     }
 
     fn check_peer(stream: &UnixStream) -> io::Result<()> {
@@ -341,8 +352,13 @@ mod unix {
     pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
         check_profile(profile)?;
         let mut stream = UnixStream::connect(profile.join(SOCKET))?;
-        check_peer(&stream)?;
-        send(&mut stream, command)?;
+        // The service may end at any moment, and each system reports that in its own way.
+        let ended = |error: io::Error| match error.raw_os_error() {
+            Some(_) => io::Error::new(io::ErrorKind::ConnectionReset, error),
+            None => error,
+        };
+        check_peer(&stream).map_err(ended)?;
+        send(&mut stream, command).map_err(ended)?;
         let idle = Duration::from_secs(60);
         wire::receive::<Reply>(TimedStream {
             stream: &stream,

@@ -1,5 +1,9 @@
+use crate::args::{self, Request};
+use crate::failure::{Failure, reason};
+use crate::service::Service;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
@@ -315,11 +319,11 @@ fn watch(profile: &Path) -> io::Result<()> {
                 proposal = None;
                 if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
-                    match folder_command(&args).and_then(|cmd| call(profile, cmd)) {
+                    match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
                             proposal = snapshot.folders.is_some().then_some(snapshot);
                         }
-                        Err(err) => message = visible(&format!("\n{err}")),
+                        Err(err) => message = visible(&format!("\n{}", err.text())),
                     }
                 }
                 previous.clear();
@@ -330,12 +334,8 @@ fn watch(profile: &Path) -> io::Result<()> {
     }
 }
 
-fn folder_command(args: &[String]) -> io::Result<Command> {
-    let usage = || {
-        io::Error::other(
-            "Use folders [list ACCOUNT PARENT [AFTER] | preview ACCOUNT REVISION FILE | more TOKEN AFTER | apply TOKEN | pause ACCOUNT REVISION NAME | resume ACCOUNT REVISION NAME | retry ACCOUNT NAME | restore ACCOUNT NAME REMOTE]",
-        )
-    };
+fn folder_command(args: &[String]) -> Result<Command, Failure> {
+    let usage = || args::wrong(args);
     let [cmd, rest @ ..] = args else {
         return Err(usage());
     };
@@ -354,9 +354,11 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
         }
         [op, account, revision, file] if op == "preview" => {
             let mut config = String::new();
-            std::fs::File::open(file)?
-                .take(65537)
-                .read_to_string(&mut config)?;
+            std::fs::File::open(file)
+                .and_then(|file| file.take(65537).read_to_string(&mut config))
+                .map_err(|error| {
+                    Failure::Failed(format!("Cannot read \"{file}\". {}", reason(&error)))
+                })?;
             Ok(Command::Preview {
                 account: number(account)?,
                 revision: number(revision)?,
@@ -391,97 +393,144 @@ fn folder_command(args: &[String]) -> io::Result<Command> {
     }
 }
 
-fn login(profile: &Path) -> io::Result<()> {
+fn login(service: &Service) -> Result<(), Failure> {
+    let failed = |text: &str| Failure::Failed(text.into());
     if !io::stdout().is_terminal() {
-        return Err(io::Error::other("Open a terminal to display a link code."));
+        return Err(failed("Open a terminal to display a link code."));
     }
-    let link = call(profile, Command::Login)?
-        .link
-        .ok_or_else(|| io::Error::other("Missing link code."))?;
-    println!("Enter {} at https://app.put.io/link", visible(&link.code));
-    io::stdout().flush()?;
+    let link = service.send(Command::Login)?.link;
+    let link = link.ok_or_else(|| failed("put.io gave no code. Run login again."))?;
+    say(&format!("Enter {} at https://app.put.io/link", link.code))?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(2));
         let result = call(
-            profile,
+            service.profile(),
             Command::Check {
                 ticket: link.ticket.clone(),
             },
         )?;
         if result.account.is_some() {
-            println!("{}", render(result));
-            return Ok(());
+            return say(&describe(result));
         }
     }
-    Err(io::Error::other("Link expired. Run login again."))
+    Err(failed("The code expired. Run login again."))
 }
 
-pub fn run() -> io::Result<()> {
-    let usage = || {
-        io::Error::other(
-            "Use --profile DIR login | restore | logout | status | stop | start | tui | folders | plan ACCOUNT NAME | set-limit KIB REVISION\nFixture only: operation rescan ACCOUNT REVISION NAME | operation prepare ACCOUNT REVISION NAME REMOTE REQUEST | operation <inspect|stage|verify|commit|retry|cancel|rollback> ACCOUNT REQUEST",
-        )
-    };
-    let args: Vec<_> = env::args().skip(1).collect();
-    let [flag, directory, rest @ ..] = args.as_slice() else {
-        return Err(usage());
-    };
-    if flag != "--profile" {
-        return Err(usage());
+/// Print one answer. A reader that has enough, such as `head`, is no failure.
+fn say(text: &str) -> Result<(), Failure> {
+    let mut out = io::stdout();
+    let written = writeln!(out, "{}", visible(text)).and_then(|()| out.flush());
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(Failure::Failed(format!(
+            "Cannot print the answer. {}",
+            reason(&error)
+        ))),
+        _ => Ok(()),
     }
-    let profile = Path::new(directory);
-    let command = match rest {
-        [cmd] if cmd == "tui" => return watch(profile),
-        [cmd] if cmd == "login" => return login(profile),
-        [cmd] if cmd == "restore" => Command::Restore,
-        [cmd] if cmd == "logout" => {
-            call(profile, Command::Logout)?;
-            println!("Signed out. Folder pairs are paused.");
-            return Ok(());
-        }
-        [cmd] if cmd == "stop" => Command::Stop,
-        [cmd] if cmd == "start" => Command::Start,
-        [cmd, action, account, revision, name] if cmd == "operation" && action == "rescan" => {
-            Command::RescanLocal {
-                account: account.parse().map_err(|_| usage())?,
-                revision: revision.parse().map_err(|_| usage())?,
-                name: name.clone(),
-            }
-        }
-        [cmd, action, account, revision, name, remote, request]
-            if cmd == "operation" && action == "prepare" =>
-        {
-            Command::PrepareLocal {
-                account: account.parse().map_err(|_| usage())?,
-                revision: revision.parse().map_err(|_| usage())?,
-                name: name.clone(),
-                remote: remote.parse().map_err(|_| usage())?,
-                request: request.clone(),
-            }
-        }
-        [cmd, action, account, request] if cmd == "operation" => Command::Operation {
-            account: account.parse().map_err(|_| usage())?,
-            request: request.clone(),
-            step: match action.as_str() {
-                "inspect" => Step::Inspect,
-                "stage" => Step::Stage,
-                "verify" => Step::Verify,
-                "commit" => Step::Commit,
-                "retry" => Step::Retry,
-                "cancel" => Step::Cancel,
-                "rollback" => Step::Rollback,
-                _ => return Err(usage()),
-            },
-        },
-        [cmd, account, name] if cmd == "plan" => Command::Plan {
-            account: account.parse().map_err(|_| usage())?,
-            name: name.clone(),
-        },
-        [cmd, ..] if cmd == "folders" => folder_command(rest)?,
-        _ => crate::settings::parse(rest).ok_or_else(usage)?,
+}
+
+/// The recovery commands of the test scenarios. A shipped service refuses them.
+fn operation(args: &[String]) -> Option<Command> {
+    let step = |action: &str| {
+        Some(match action {
+            "inspect" => Step::Inspect,
+            "stage" => Step::Stage,
+            "verify" => Step::Verify,
+            "commit" => Step::Commit,
+            "retry" => Step::Retry,
+            "cancel" => Step::Cancel,
+            "rollback" => Step::Rollback,
+            _ => return None,
+        })
     };
-    println!("{}", render(call(profile, command)?));
-    Ok(())
+    match args {
+        [action, account, revision, name] if action == "rescan" => Some(Command::RescanLocal {
+            account: account.parse().ok()?,
+            revision: revision.parse().ok()?,
+            name: name.clone(),
+        }),
+        [action, account, revision, name, remote, request] if action == "prepare" => {
+            Some(Command::PrepareLocal {
+                account: account.parse().ok()?,
+                revision: revision.parse().ok()?,
+                name: name.clone(),
+                remote: remote.parse().ok()?,
+                request: request.clone(),
+            })
+        }
+        [action, account, request] => Some(Command::Operation {
+            account: account.parse().ok()?,
+            request: request.clone(),
+            step: step(action)?,
+        }),
+        _ => None,
+    }
+}
+
+enum Task {
+    Status,
+    Login,
+    Logout,
+    Watch,
+    Send(Command),
+}
+
+fn task(args: &[String]) -> Result<Task, Failure> {
+    let wrong = || args::wrong(args);
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    Ok(match words.as_slice() {
+        ["status"] => Task::Status,
+        ["login"] => Task::Login,
+        ["logout"] => Task::Logout,
+        ["tui"] => Task::Watch,
+        ["start"] => Task::Send(Command::Start),
+        ["stop"] => Task::Send(Command::Stop),
+        ["restore"] => Task::Send(Command::Restore),
+        ["operation", ..] => Task::Send(operation(&args[1..]).ok_or_else(wrong)?),
+        ["plan", account, name] => Task::Send(Command::Plan {
+            account: account.parse().map_err(|_| wrong())?,
+            name: (*name).to_owned(),
+        }),
+        ["folders", ..] => Task::Send(folder_command(args)?),
+        _ => Task::Send(crate::settings::parse(args).ok_or_else(wrong)?),
+    })
+}
+
+fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), Failure> {
+    let task = match task(args) {
+        Err(wrong @ Failure::Usage(_)) => return Err(wrong),
+        task => task,
+    };
+    let service = Service::new(profile)?;
+    let task = task?;
+    match task {
+        Task::Status => say(&describe(service.status()?)),
+        Task::Login => login(&service),
+        Task::Logout => {
+            service.send(Command::Logout)?;
+            say("Signed out. Folder pairs are paused.")
+        }
+        Task::Watch => Ok(watch(service.profile())?),
+        Task::Send(command) => say(&describe(service.send(command)?)),
+    }
+}
+
+pub fn run() -> ExitCode {
+    let result = args::parse(env::args_os().skip(1)).and_then(|request| match request {
+        Request::Help => say(&args::help()),
+        Request::Version => say(concat!("putio-sync ", env!("CARGO_PKG_VERSION"))),
+        Request::Run { profile, args } => execute(profile, &args),
+    });
+    let Err(failure) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let text = visible(failure.text());
+    if matches!(failure, Failure::NotRunning(_)) {
+        let _ = writeln!(io::stdout(), "{text}");
+    } else {
+        let _ = writeln!(io::stderr(), "{text}");
+    }
+    ExitCode::from(failure.code())
 }
 
 #[test]

@@ -55,7 +55,15 @@ pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
-    let mut file = open_regular(path)?.take(limit + 1);
+    let file = open_regular(path).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let text = format!("Sync has no permission to read {name} in its folder.");
+            io::Error::new(error.kind(), format!("{text} Allow it with chmod 600."))
+        }
+        _ => error,
+    })?;
+    let mut file = file.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
         return Err(io::Error::other("Profile file exceeds the size limit."));
@@ -988,6 +996,19 @@ impl Profile {
         }
         self.commit(next, bindings.unwrap_or_else(|| self.bindings.clone()))
     }
+}
+
+#[test]
+fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let mut profile = Profile::open(root.path())?;
+    let config = root.path().join("config.toml");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
+    let text = profile.refresh().unwrap_err().to_string();
+    assert!(text.contains("no permission to read config.toml"), "{text}");
+    assert!(!text.contains("os error"), "{text}");
+    Ok(())
 }
 
 #[cfg(test)]

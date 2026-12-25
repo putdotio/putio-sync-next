@@ -760,7 +760,7 @@ fn handle(
         #[cfg(not(feature = "fixture"))]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
             return Err(io::Error::other(
-                "Local recovery requires a verified replica.",
+                "This command works only in test builds of Sync.",
             ));
         }
         Command::Login
