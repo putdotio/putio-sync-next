@@ -468,6 +468,8 @@ fn operation(args: &[String]) -> Option<Command> {
 }
 
 enum Task {
+    Start,
+    Stop,
     Status,
     Login,
     Logout,
@@ -479,12 +481,12 @@ fn task(args: &[String]) -> Result<Task, Failure> {
     let wrong = || args::wrong(args);
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
+        ["start"] => Task::Start,
+        ["stop"] => Task::Stop,
         ["status"] => Task::Status,
         ["login"] => Task::Login,
         ["logout"] => Task::Logout,
         ["tui"] => Task::Watch,
-        ["start"] => Task::Send(Command::Start),
-        ["stop"] => Task::Send(Command::Stop),
         ["restore"] => Task::Send(Command::Restore),
         ["operation", ..] => Task::Send(operation(&args[1..]).ok_or_else(wrong)?),
         ["plan", account, name] => Task::Send(Command::Plan {
@@ -504,13 +506,24 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
     let service = Service::new(profile)?;
     let task = task?;
     match task {
+        Task::Start => {
+            service.start()?;
+            say("Sync is running. You can close this terminal.")
+        }
+        Task::Stop if service.stop()? => {
+            say("Stopped. Sync stays off until you run \"putio-sync start\".")
+        }
+        Task::Stop => say("Sync was never started here, so there is nothing to stop."),
         Task::Status => say(&describe(service.status()?)),
         Task::Login => login(&service),
         Task::Logout => {
             service.send(Command::Logout)?;
             say("Signed out. Folder pairs are paused.")
         }
-        Task::Watch => Ok(watch(service.profile())?),
+        Task::Watch => {
+            service.join()?;
+            Ok(watch(service.profile())?)
+        }
         Task::Send(command) => say(&describe(service.send(command)?)),
     }
 }

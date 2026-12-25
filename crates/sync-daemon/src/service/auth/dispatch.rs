@@ -548,6 +548,7 @@ impl Owner {
             Command::Snapshot
             | Command::SetLimit { .. }
             | Command::Stop
+            | Command::End
             | Command::Start
             | Command::Retry { .. } => command,
             Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {

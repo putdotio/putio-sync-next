@@ -19,6 +19,7 @@ pub(super) use successors::{Gone, RECORDS};
 pub(super) mod tests;
 
 const EARLIER: &str = "An earlier test build saved this profile, and this version cannot read it. Nothing was changed. Keep this profile directory and any hidden .putio-sync-stage folders, because they can hold your files. Start Sync with a new, empty profile directory. Files that you deleted on this computer can download again.";
+const DURABLE: &str = "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;";
 const NEWER: &str = "A newer version of Sync saved this profile. Nothing was changed. Update Sync, then open the profile again.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -421,6 +422,37 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
     Ok(())
 }
 
+/// Read the saved stop, after `change`. The caller owns the profile.
+pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
+    let path = root.canonicalize()?.join("runtime.sqlite");
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql)?;
+    db.execute_batch(DURABLE).map_err(sql)?;
+    let named = "SELECT count(*) FROM sqlite_schema WHERE name='runtime'";
+    let tables: i64 = db.query_row(named, [], |row| row.get(0)).map_err(sql)?;
+    if tables == 0 {
+        // The first start was interrupted before it saved anything.
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if let Some(stopped) = change {
+        set_stopped(&db, stopped)?;
+    }
+    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(sql)
+}
+
+fn set_stopped(db: &Connection, stopped: bool) -> io::Result<()> {
+    db.execute(
+        "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
+        [stopped],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 impl Journal {
     pub(super) fn open(
         root: &Path,
@@ -433,12 +465,7 @@ impl Journal {
         }
         owner.read_to_string(&mut expected)?;
         let directory = File::open(root)?;
-        directory.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::other("Profile already owned. Use status.")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
+        super::lock(&directory)?;
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
         let meta = OpenOptions::new()
@@ -463,10 +490,7 @@ impl Journal {
         )
         .map_err(sql)?;
         db.busy_timeout(Duration::ZERO).map_err(sql)?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;",
-        )
-        .map_err(sql)?;
+        db.execute_batch(DURABLE).map_err(sql)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
@@ -581,14 +605,7 @@ impl Journal {
     }
 
     pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {
-        self.db
-            .lock()?
-            .execute(
-                "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
-                [stopped],
-            )
-            .map_err(sql)?;
-        Ok(())
+        set_stopped(&*self.db.lock()?, stopped)
     }
 
     pub(super) fn baseline(&self, directory: Directory, identity: &[u8]) -> io::Result<Baseline> {

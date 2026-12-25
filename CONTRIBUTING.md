@@ -43,8 +43,12 @@ Neither test needs a login or an unlocked keychain.
 The normal daemon contacts the live API, and downloads real files into each applied download folder. Keep live checks separate.
 Use a dedicated test profile and one sign-in at a time. Never pipe real credentials into a fixture.
 
-- Start `sync-daemon PROFILE` with a private directory (mode `0700`).
-  Run `putio-sync --profile PROFILE login` in a terminal. Enter the code at [put.io](https://app.put.io/link).
+- Build both programs, then run `putio-sync --profile PROFILE login` in a terminal. PROFILE is a private directory (mode `0700`).
+  Enter the code at [put.io](https://app.put.io/link). Without `--profile`, Sync uses the
+  [profile of your user](crates/putio-sync/src/service.rs).
+  Every command except `status` and `stop` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
+  Its output is in `sync.log` in the profile. `stop` ends the daemon and holds until `start`.
+  To watch a daemon in a terminal, run `sync-daemon PROFILE`. It keeps answering while Sync is stopped.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
   These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
