@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
-use sync_lab::{Library, Link};
+use sync_lab::{ACCOUNT, Library, Link};
 
 const WANTS: &str = ".config/systemd/user/default.target.wants";
 
@@ -361,6 +361,38 @@ fn only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close() -> io
     assert_eq!(added, done(&end));
     let added = cli(&["add", "/Music", "~/Music", "--yes"])?;
     assert_eq!(added, done(&format!("{MUSIC}Downloading. {CLOSE}")));
+    Ok(())
+}
+
+/// `apply` never registers the start at login, also not with the first folder pair.
+#[test]
+fn apply_promises_only_what_the_system_does_at_a_logout() -> io::Result<()> {
+    let (sync, film) = signed_in(63, 10)?;
+    let systemd = working(&sync, "");
+    let config = sync.profile().join("config.toml");
+    let apply = |name: &str, remote: u64| -> io::Result<Answer> {
+        let local = sync.home.path().join(name);
+        let pair = format!(
+            "\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+        );
+        fs::write(&config, fs::read_to_string(&config)? + &pair)?;
+        with_systemd(&sync, &systemd, &["apply", "--yes"])
+    };
+    let shown = |name: &str, text: &str, end: &str| {
+        let text = text
+            .replace(".\n~", ".\n  ~")
+            .replace("\nNothing", "\n\nNothing");
+        done(&format!("New: {name}\n  {text}Applied.{end}"))
+    };
+    let (movies, music) = (film - 1, film + 1);
+    let applied = apply("Movies", movies)?;
+    assert_eq!(applied, shown("Movies", MOVIES, &format!(" {CLOSE}")));
+    assert!(!sync.home.path().join(".config/systemd").exists());
+
+    let install = with_systemd(&sync, &systemd, &["autostart", "install"])?;
+    assert_eq!(install.code, Some(0), "{install:?}");
+    let applied = apply("Music", music)?;
+    assert_eq!(applied, shown("Music", MUSIC, &format!("\n{ENDS}")));
     Ok(())
 }
 

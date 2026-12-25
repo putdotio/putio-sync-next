@@ -28,6 +28,8 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
+const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
+const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -84,9 +86,147 @@ const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
+const APPLIED: &str = "apply does only what it showed";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: APPLIED,
+        name: "a file that arrives ends every preview",
+        file: PROFILE,
+        from: "self.forgive_arrivals(&proposal.preview, &mut current)?;",
+        to: "",
+        catch: Catch::Test("commands", "apply_works_while_files_arrive"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit of an arrived file keeps the preview",
+        file: REVIEW_FILE,
+        from: "found.is_ok_and(|found| found == Some(*file))",
+        to: "found.is_ok()",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an arrived file in the way keeps the preview",
+        file: REVIEW_FILE,
+        from: "other.is_none_or(|other| other == id)",
+        to: "true",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a copy of a pair on another drive is accepted",
+        file: REVIEW_FILE,
+        from: "let checked = self.check_copy(account, &preview.settings.pairs[name].local);",
+        to: "let checked = Ok::<(), io::Error>(());",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair on another drive counts as a copy",
+        file: STAGE,
+        from: "&& !self.bindings.owns(account, &dir, &File::open(&self.root)?)",
+        to: "",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a changed pair needs its old folder",
+        file: FOLDERS,
+        from: "if file && !next.is_some_and(|next| next.is_same(pair)) {",
+        to: "if false && !next.is_some_and(|next| next.is_same(pair)) {",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit right before the save is lost",
+        file: PROFILE,
+        from: "if self.config()? != text {",
+        to: "if false {",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::an_edit_right_before_the_save_ends_it"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "two new folders each count the whole drive",
+        file: REVIEW_FILE,
+        from: "added.fits = empty || needed[&added.drive] <= added.free;",
+        to: "let _ = (empty, &added.fits, &needed);",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::new_folders_on_one_drive_share_its_space"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair without downloads does not fit",
+        file: REVIEW_FILE,
+        from: "let empty = added.totals.download.bytes == 0;",
+        to: "let empty = false;",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_pair_without_downloads_fits_beside_a_folder_that_is_too_large"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: APPLIED,
+        name: "folders on two drives share one space",
+        file: PROFILE,
+        from: "drive: nearest.metadata()?.dev(),",
+        to: "drive: 0,",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::folders_on_two_drives_each_have_their_own_space"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot read for a moment is forgotten",
+        file: EDITS,
+        from: "Some((error.to_string(), Instant::now() + AGAIN))",
+        to: "None",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_read_for_a_moment_is_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a retry of the settings never ends",
+        file: EDITS,
+        from: "self.edits.failed = match &edit {",
+        to: "let _ = match &edit {",
+        catch: Catch::Core("profile::edits::tests::a_retry_ends_when_nothing_waits"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a failed save shows the error of the system",
+        file: PROFILE,
+        from: "saved.map_err(|error| unwritten(SAVE, &self.root, error))",
+        to: "saved",
+        catch: Catch::Test("commands", "a_change_that_sync_cannot_save_says_what_helps"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an expired preview asks to start Sync",
+        file: DISPATCH,
+        from: "            profile.check_preview(token)?;\n",
+        to: "            let _ = token;\n",
+        catch: Catch::Test("edits", "an_expired_preview_says_so_while_sync_is_stopped"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a new name starts a paused folder pair",
+        file: FOLDERS,
+        from: ".map_or(name, |(key, _)| key)",
+        to: ".map_or(name, |_| name)",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_a_new_name_for_the_same_folders_keeps_the_pause"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a preview hides that deleted files download again",
+        file: JOURNAL,
+        from: "Some(Committed(_) | Recovered(_) | Removed(_))",
+        to: "Some(Committed(_) | Recovered(_))",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_crash_leaves_the_old_settings_or_the_new_ones"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a settings file that came back is written over",
+        file: REVIEW_FILE,
+        from: "RenameFlags::NOREPLACE",
+        to: "RenameFlags::empty()",
+        catch: Catch::Test("commands", "apply_names_what_it_cannot_use_and_writes_a_missing_file_back"),
+    },
     Bug {
         breaks: EDITED,
         name: "an excluded file downloads to its end",
@@ -107,8 +247,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "an edit that Sync cannot save is written every second",
         file: EDITS,
-        from: "Instant::now() + AGAIN",
-        to: "Instant::now()",
+        from: "(text.clone(), Instant::now() + AGAIN)",
+        to: "(text.clone(), Instant::now())",
         catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
     },
     Bug {
@@ -909,8 +1049,8 @@ const BUGS: &[Bug] = &[
         breaks: ALONE,
         name: "a folder that is too large pauses the other pairs",
         file: ADDING,
-        from: "            Err(error) if is_too_large(&error) => {\n                return",
-        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                return",
+        from: "            Err(error) if is_too_large(&error) => Ok(false),",
+        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                Ok(false)\n            }",
         catch: Catch::Test("add", "a_too_large_folder_is_refused_and_the_others_go_on"),
     },
     Bug {
@@ -941,8 +1081,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "files that wait for a name count as a download",
         file: PROFILE,
-        from: "self.hold_shared(catalog, &mut poll)?;\n        Ok(Added {",
-        to: "Ok(Added {",
+        from: "self.hold_shared(catalog, &mut poll)?;\n            totals =",
+        to: "totals =",
         catch: Catch::Test("add", "files_that_wait_for_a_name_are_not_a_download"),
     },
     Bug {
@@ -1128,6 +1268,14 @@ const BUGS: &[Bug] = &[
         from: "Some(false) => \" You can close",
         to: "Some(_) => \" You can close",
         catch: Catch::Test("autostart", "only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "apply says that a terminal can close whose logout ends Sync",
+        file: FOLDER,
+        from: "return say(&closing(service, \"Applied.\", None));",
+        to: "return say(\"Applied. You can close this terminal.\");",
+        catch: Catch::Test("autostart", "apply_promises_only_what_the_system_does_at_a_logout"),
     },
     Bug {
         breaks: LOGIN,

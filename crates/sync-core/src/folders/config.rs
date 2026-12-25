@@ -21,6 +21,13 @@ pub struct Pair {
     pub exclude: Vec<String>,
 }
 
+impl Pair {
+    /// Whether only limits and patterns differ. Those need no question.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        (&self.local, self.remote, self.mode) == (&other.local, other.remote, other.mode)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Download,

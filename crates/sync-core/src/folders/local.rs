@@ -176,7 +176,9 @@ impl Staging {
             result => result?,
         }
         let dir = Self::private(root, owner, &name)?;
-        let marker = create_marker(&dir)?;
+        let marker = create_marker(&dir).inspect_err(|_| {
+            let _ = rustix::fs::unlinkat(root, &name, AtFlags::REMOVEDIR);
+        })?;
         root.sync_all()?;
         Ok(Self {
             nonce,
@@ -831,10 +833,15 @@ fn create_marker(dir: &File) -> io::Result<String> {
         SAFE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
         Mode::RUSR | Mode::WUSR,
     )?);
-    file.write_all(value.as_bytes())?;
-    file.sync_all()?;
-    dir.sync_all()?;
-    Ok(value)
+    let written = file
+        .write_all(value.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| dir.sync_all());
+    if written.is_err() {
+        // A part of a marker would block this folder, also after the drive has space again.
+        let _ = rustix::fs::unlinkat(dir, MARKER, AtFlags::empty());
+    }
+    written.map(|()| value)
 }
 
 impl Root {
@@ -932,7 +939,8 @@ impl Root {
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.id == other.id
+        // Folders that are still to be created have no identity. Their paths decide.
+        (self.id == other.id && !self.is_new())
             || self.parents.contains(&other.id)
             || other.parents.contains(&self.id)
             || (self.marker.is_some() && self.marker == other.marker)

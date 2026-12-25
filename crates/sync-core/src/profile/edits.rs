@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 const EVERY: Duration = Duration::from_secs(1);
-/// How long to wait after an edit could not be saved.
+/// How long to wait after an edit could not be read or saved.
 const AGAIN: Duration = Duration::from_secs(10);
 
 /// This is the only place that says how to continue with folder changes.
-const FOLDERS: &str = "config.toml has folder changes. Sync does not use them and keeps the old settings. Undo them, then use \"putio-sync add\" or \"putio-sync remove\".";
+const FOLDERS: &str = "config.toml has folder changes. Sync keeps the old settings until you run \"putio-sync apply\".";
 
 /// The inode, size and times of a file.
 type Stamp = Option<(u64, u64, [i64; 4])>;
@@ -23,7 +23,7 @@ pub(super) struct Edits {
     /// Whether an edit was read after two looks agreed.
     read: bool,
     next: Instant,
-    /// Why the last edit could not be saved, and when to try again.
+    /// Why the last edit could not be read or saved, and when to try again.
     failed: Option<(String, Instant)>,
 }
 
@@ -38,8 +38,8 @@ impl Edits {
         }
     }
 
-    /// Whether the files changed and then stayed the same between two looks, or a failed save has
-    /// waited long enough.
+    /// Whether the files changed and then stayed the same between two looks, or a failed read
+    /// or save has waited long enough.
     fn settled(&mut self) -> bool {
         let now = [stamp(&self.files[0]), stamp(&self.files[1])];
         if now != self.seen {
@@ -81,10 +81,29 @@ fn unusable(reason: &io::Error) -> io::Error {
     io::Error::new(reason.kind(), text)
 }
 
-/// The edit itself is fine, but the private folder of Sync is not.
-fn unsaved(root: &Path, error: &io::Error) -> String {
+/// The system could not read the settings now. The files can stay the same until it can.
+#[derive(Debug)]
+struct Unread;
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sync cannot read config.toml at the moment and keeps the old settings. It tries again by itself.")
+    }
+}
+
+impl std::error::Error for Unread {}
+
+fn unread(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(_) => io::Error::new(error.kind(), Unread),
+        None => error,
+    }
+}
+
+/// What helps when Sync cannot write below this folder.
+fn help(root: &Path, error: &io::Error) -> String {
     let root = root.display();
-    let help = match error.kind() {
+    match error.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             format!("Free up space on the drive with \"{root}\".")
         }
@@ -93,8 +112,22 @@ fn unsaved(root: &Path, error: &io::Error) -> String {
         }
         _ if error.raw_os_error().is_none() => error.to_string(),
         _ => format!("Check the folder \"{root}\" and its drive."),
-    };
+    }
+}
+
+/// The edit itself is fine, but the private folder of Sync is not.
+fn unsaved(root: &Path, error: &io::Error) -> String {
+    let help = help(root, error);
     format!("Sync cannot save your change of config.toml and keeps the old settings. {help}")
+}
+
+/// Say what helps after a system error. Every other error has its own text.
+pub(crate) fn unwritten(what: &str, root: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error().is_none() {
+        return error;
+    }
+    let text = format!("Sync cannot {what}. {}", help(root, &error));
+    io::Error::new(error.kind(), text)
 }
 
 impl Profile {
@@ -119,7 +152,14 @@ impl Profile {
     /// Take an edit now, unless it changes folder pairs or is unusable. The error says why the
     /// settings in use stay.
     pub fn refresh(&mut self) -> io::Result<()> {
-        let Some((text, filters)) = self.edit()? else {
+        let edit = self.edit();
+        self.edits.failed = match &edit {
+            Err(error) if error.get_ref().is_some_and(|error| error.is::<Unread>()) => {
+                Some((error.to_string(), Instant::now() + AGAIN))
+            }
+            _ => None,
+        };
+        let Some((text, filters)) = edit? else {
             return Ok(());
         };
         let saved = match filters {
@@ -127,7 +167,6 @@ impl Profile {
             false => Ok(()),
         };
         let saved = saved.and_then(|()| self.commit(text, self.bindings.clone()));
-        self.edits.failed = None;
         saved.map_err(|error| {
             let text = unsaved(&self.root, &error);
             self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));
@@ -146,18 +185,20 @@ impl Profile {
 
     /// The text that Sync can take, and whether it changes more than the global limit.
     fn edit(&self) -> io::Result<Option<(String, bool)>> {
-        if self.root.join("config.pending").try_exists()? {
+        if self
+            .root
+            .join("config.pending")
+            .try_exists()
+            .map_err(unread)?
+        {
             return Err(io::Error::other(CONFLICT));
         }
         let text = self.config().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => {
-                let path = self.root.join("config.toml");
-                let path = path.display();
-                let text = format!(
-                    "config.toml is missing. Sync keeps the old settings. Put the file back at \"{path}\". Without a copy, write it again from the list of \"putio-sync folders\"."
-                );
+                let text = "config.toml is missing. Sync keeps the old settings. Run \"putio-sync apply\" to write it back.";
                 io::Error::new(error.kind(), text)
             }
+            _ if error.raw_os_error().is_some() => unread(error),
             _ => unusable(&error),
         })?;
         if text == self.active {
@@ -170,5 +211,32 @@ impl Profile {
             return Err(folders::forbid(Forbidden::SettingsChanged, error));
         }
         Ok(Some((text, accounts != previous)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_ends_when_nothing_waits() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        for text in [Some("download_limit_kib = 1\n"), Some("broken"), None] {
+            fs::write(&config, "download_limit_kib = 1\n")?;
+            let mut profile = Profile::open(dir.path())?;
+            match text {
+                Some(text) => fs::write(&config, text)?,
+                None => fs::remove_file(&config)?,
+            }
+            profile.edits.settled();
+            profile.edits.settled();
+            assert!(!profile.edits.settled());
+            profile.edits.failed = Some((String::new(), Instant::now()));
+            assert!(profile.edits.settled());
+            let _ = profile.refresh();
+            assert!(!profile.edits.settled(), "{text:?}");
+        }
+        Ok(())
     }
 }

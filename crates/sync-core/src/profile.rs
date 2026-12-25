@@ -1,5 +1,5 @@
 use crate::folders::{
-    self, Accounts, Bindings, Catalog, FileId, Forbidden, Preview, Settings, Status, Totals,
+    self, Accounts, Bindings, Catalog, Change, FileId, Forbidden, Preview, Settings, Status, Totals,
 };
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -15,16 +15,21 @@ mod edits;
 mod journal;
 mod operation;
 mod reads;
+mod review;
+pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
     EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
     Retry, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
+pub use review::{Review, Reviewed, Waiting};
 
 const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
+/// What failed when Sync cannot save an accepted preview.
+pub(crate) const SAVE: &str = "save this change and keeps the old settings";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 /// The files that Sync itself keeps in the profile. A user can have others there.
 const FILES: [&str; 9] = [
@@ -348,15 +353,6 @@ pub struct Proposal {
     change: Change,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
-    Edit,
-    /// The local folder of the new pair can be missing.
-    Add,
-    /// Local only.
-    Remove,
-}
-
 /// What a new download-only pair would do. Its proposal has the token.
 pub struct Added {
     pub token: String,
@@ -367,6 +363,8 @@ pub struct Added {
     pub totals: Totals,
     /// Free bytes on the drive of the local folder.
     pub free: u64,
+    pub fits: bool,
+    drive: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -656,17 +654,21 @@ impl Profile {
     }
 
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
         let mut accounts = parse(config.unwrap_or(&self.active))?.2;
         let settings = accounts.remove(&account).unwrap_or_default();
         if config.is_some() {
             let mut active = parse(&self.active)?.2;
             let previous = active.remove(&account).unwrap_or_default();
             if active != accounts {
-                return Err(io::Error::other(
-                    "Change folders only for the signed-in account.",
-                ));
+                return Err(folders::other_account(&active, &accounts));
             }
-            return Ok(folders::ReviewPlan::remote_trees(&previous, &settings));
+            return Ok(folders::ReviewPlan::remote_trees(
+                &previous, &settings, change,
+            ));
         }
         Ok(settings
             .pairs
@@ -678,7 +680,7 @@ impl Profile {
     pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.remote_roots(account, Some(&proposal.text))
+        self.roots(account, Some(&proposal.text), proposal.change)
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
@@ -862,13 +864,13 @@ impl Profile {
     fn inspect(&self, catalog: &Catalog, text: &str, change: Change) -> io::Result<Preview> {
         let (limit, _, accounts) = parse(&self.active)?;
         let (next, _, proposed) = parse(text)?;
-        if next != limit {
+        if next != limit && change != Change::File {
             return Err(io::Error::other(
                 "Edit the global download limit separately.",
             ));
         }
-        let (bindings, create) = (&self.bindings, change == Change::Add);
-        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, create)
+        let bindings = &self.bindings;
+        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, change)
     }
 
     pub fn preview(
@@ -889,7 +891,8 @@ impl Profile {
         preview: Preview,
     ) -> io::Result<&Proposal> {
         let observed = self.config()?;
-        if revision != self.revision || (observed != self.active && observed != text) {
+        let known = observed == self.active && change != Change::File;
+        if revision != self.revision || !(known || observed == text) {
             return Err(io::Error::other(STALE));
         }
         let mut reviewed = preview.observations.len();
@@ -930,38 +933,51 @@ impl Profile {
             let reason = Forbidden::NameTaken(pair);
             return Err(folders::forbid(reason, io::Error::other(text)));
         }
-        let drive = folders::nearest(&local)?;
         self.clear_left()?;
         self.check_copy(account, &local)?;
         let token = self.propose(self.revision, text, Change::Add, preview)?;
         let token = token.token.clone();
-        let proposal = self
-            .proposal(&token)
-            .ok_or_else(|| io::Error::other(STALE))?;
-        let preview = &proposal.preview;
-        let mut poll = preview.poll(
-            &self.root,
-            folders::Request {
-                name: &name,
-                revision: self.revision,
-                file: None,
-                alone: false,
-                read: false,
-                seen: &self.seen,
-                saved: &|scope, inode| self.reads.saved(scope, inode),
-            },
-            |directory, identity| self.journal.baseline(directory, identity),
-            |root, identity| self.history(catalog, root, identity, None, false),
-        )?;
-        self.hold_shared(catalog, &mut poll)?;
-        Ok(Added {
-            create: preview.creates(&name),
-            totals: preview.totals(&name, &poll)?,
-            free: folders::free(&drive)?,
-            pair: preview.settings.pairs[&name].clone(),
-            token,
-            name,
-        })
+        Ok(self.measure(catalog, &token, &name)?.0)
+    }
+
+    /// What this preview does with one pair, and whether files that were here before download again.
+    fn measure(&self, catalog: &Catalog, token: &str, name: &str) -> io::Result<(Added, bool)> {
+        let proposal = self.proposal(token);
+        let preview = &proposal.ok_or_else(|| io::Error::other(STALE))?.preview;
+        let pair = preview.settings.pairs[name].clone();
+        let (mut totals, mut again) = (Totals::default(), false);
+        if pair.mode == folders::Mode::Download {
+            let mut poll = preview.poll(
+                &self.root,
+                folders::Request {
+                    name,
+                    revision: self.revision,
+                    file: None,
+                    alone: false,
+                    read: false,
+                    seen: &self.seen,
+                    saved: &|scope, inode| self.reads.saved(scope, inode),
+                },
+                |directory, identity| self.journal.baseline(directory, identity),
+                |root, identity| self.history(catalog, root, identity, None, false),
+            )?;
+            self.hold_shared(catalog, &mut poll)?;
+            totals = preview.totals(name, &poll)?;
+            again = self.journal.were_here(catalog.account(), &poll.items)?;
+        }
+        let nearest = folders::nearest(&pair.local)?;
+        let free = folders::free(&nearest)?;
+        let added = Added {
+            create: preview.creates(name),
+            fits: totals.download.bytes <= free,
+            totals,
+            free,
+            drive: nearest.metadata()?.dev(),
+            pair,
+            token: token.to_owned(),
+            name: name.to_owned(),
+        };
+        Ok((added, again))
     }
 
     /// The name for a new pair. The history of a folder belongs to its pair name, so a folder that
@@ -1077,7 +1093,8 @@ impl Profile {
         }
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
-            let current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            let mut current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            self.forgive_arrivals(&proposal.preview, &mut current)?;
             if current != proposal.preview {
                 return Err(stale());
             }
@@ -1086,18 +1103,31 @@ impl Profile {
             return Ok(());
         }
         self.return_files()?;
-        let mut bindings = proposal.preview.bind(&self.root)?;
+        let bindings = proposal.preview.bind(&self.root)?;
+        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
+        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    fn save(
+        &mut self,
+        observed: String,
+        text: String,
+        mut bindings: Bindings,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.clear_left()?;
-        bindings.claim(&self.left, &parse(&proposal.text)?.2, &self.root);
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         self.left.extend(leaving);
-        if proposal.observed == proposal.text {
-            if self.config()? != proposal.text {
-                return Err(stale());
+        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
+        if observed == text {
+            if self.config()? != text {
+                return Err(io::Error::other(EXPIRED));
             }
-            return self.commit(proposal.text, bindings);
+            observe(SavePhase::Staged)?;
+            self.commit(text, bindings)?;
+            return observe(SavePhase::Exchanged);
         }
-        self.exchange(proposal.text, bindings, observe)
+        self.exchange(text, bindings, observe)
     }
 
     /// Delete the empty private folders of removed pairs. One that is out of reach, still has a

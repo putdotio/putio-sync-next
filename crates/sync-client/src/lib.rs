@@ -8,7 +8,10 @@ mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
-pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
+pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Review, Skipped};
+
+/// How the error starts when a preview no longer fits.
+pub const EXPIRED: &str = "Preview expired.";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
@@ -80,6 +83,10 @@ pub enum Command {
         account: Option<u64>,
         name: String,
     },
+    /// Preview the folder changes that the user wrote in the settings file.
+    Review,
+    /// Write the last settings back to a missing file. This needs no put.io.
+    WriteBack,
     More {
         token: String,
         after: u64,

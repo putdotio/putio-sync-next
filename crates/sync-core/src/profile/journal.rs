@@ -92,6 +92,9 @@ impl Drop for Ownership {
     }
 }
 
+/// Files with their IDs, and folders.
+type Arrived = (BTreeMap<PathBuf, (u64, Receipt)>, BTreeSet<PathBuf>);
+
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Downloads {
@@ -836,6 +839,59 @@ impl Journal {
             }
         }
         Ok(found)
+    }
+
+    /// Whether one of these downloads arrived before, in any folder pair of the account. The user
+    /// can have deleted it since, and only the pair with that name and folders knows it.
+    pub(super) fn were_here(
+        &self,
+        account: u64,
+        items: &[crate::folders::PlanItem],
+    ) -> io::Result<bool> {
+        let downloads = items
+            .iter()
+            .filter(|item| item.action == crate::planner::Action::Download);
+        let downloads: BTreeSet<_> = downloads.filter_map(|item| item.remote).collect();
+        for (key, pair) in &self.downloads {
+            let (directory, _): (Directory, Vec<u8>) = serde_json::from_slice(key)?;
+            let outcome = |id| pair.files.get(id).map(|op| op.outcome);
+            let arrived = |id| {
+                use Outcome::{Committed, Recovered, Removed};
+                matches!(outcome(id), Some(Committed(_) | Recovered(_) | Removed(_)))
+            };
+            if directory.account == account && downloads.iter().any(arrived) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The files that Sync put into this local folder, and every folder that it needed for them.
+    pub(super) fn arrived(
+        &self,
+        account: u64,
+        marker: &str,
+        identity: &[u8],
+    ) -> io::Result<Arrived> {
+        let (mut files, mut folders) = (BTreeMap::new(), BTreeSet::new());
+        for (key, pair) in &self.downloads {
+            let (directory, root): (Directory, Vec<u8>) = serde_json::from_slice(key)?;
+            if (directory.account, &*directory.root_marker, &*root) != (account, marker, identity) {
+                continue;
+            }
+            let mut ops: Vec<_> = pair.files.values().cloned().collect();
+            for id in pair.pending.values().flatten() {
+                ops.extend(self.get(id)?);
+            }
+            for op in ops {
+                let path = op.local_path();
+                folders.extend(path.ancestors().skip(1).map(PathBuf::from));
+                if let Outcome::Committed(file) | Outcome::Recovered(file) = op.outcome {
+                    files.insert(path, (op.mapping.id, file));
+                }
+            }
+        }
+        Ok((files, folders))
     }
 
     /// The folder pairs with requests that can still have a staged file.

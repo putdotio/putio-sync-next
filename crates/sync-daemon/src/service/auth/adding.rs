@@ -1,14 +1,14 @@
-//! Answers `Add` and `Remove`. The preview that they make is applied like every other one.
+//! Answers `Add`, `Remove` and `Review`. The preview that they make is applied like every other one.
 
-use super::catalog::is_too_large;
+use super::catalog::{is_too_large, lost};
 use super::{Auth, Owner, Scope, changed, signed_out};
 use crate::service::folders::{addition, path, refusal};
 use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
-use sync_client::{Answer, Refusal, Removal};
-use sync_core::folders::place;
-use sync_core::profile::Profile;
+use sync_client::{Answer, Changed, Refusal, Removal, Review};
+use sync_core::folders::{Mode, Pair, named, place, refused_pair};
+use sync_core::profile::{Profile, Waiting};
 
 impl Owner {
     pub(super) async fn add(
@@ -22,12 +22,8 @@ impl Owner {
             return refusal(error).map(Answer::Refused);
         }
         let roots = [FileId::new(remote)];
-        match self.review(profile, account, &roots).await {
-            Err(error) if is_too_large(&error) => {
-                return Ok(Answer::Refused(Refusal::TooLarge));
-            }
-            Ok(catalog) => self.install(profile, Ok(catalog))?,
-            Err(error) => return Err(self.failed(profile, error)),
+        if !self.lists(profile, account, &roots).await? {
+            return Ok(Answer::Refused(Refusal::TooLarge));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
         match profile.add(catalog, remote, local) {
@@ -48,20 +44,96 @@ impl Owner {
             return Err(changed());
         }
         match profile.remove(account.or(active), &name) {
-            Ok((proposal, pair)) => Ok(Answer::Remove(Removal {
-                token: proposal.token.clone(),
-                account: proposal.preview.account(),
-                user: self.auth.as_ref().and_then(Auth::user),
-                remote_path: self
-                    .listing
-                    .catalog()
-                    .filter(|catalog| Some(catalog.account()) == active)
-                    .and_then(|catalog| path(catalog, pair.remote)),
-                name,
-                local: pair.local,
-                remote: pair.remote,
-            })),
+            Ok((proposal, pair)) => {
+                let account = proposal.preview.account();
+                let token = proposal.token.clone();
+                Ok(Answer::Remove(self.removal(token, account, name, pair)))
+            }
             Err(error) => refusal(error).map(Answer::Refused),
+        }
+    }
+
+    fn removal(&self, token: String, account: u64, name: String, pair: Pair) -> Removal {
+        let catalog = self.listing.catalog();
+        Removal {
+            token,
+            account,
+            user: self.auth.as_ref().and_then(Auth::user),
+            remote_path: catalog
+                .filter(|catalog| Some(catalog.account()) == self.account())
+                .and_then(|catalog| path(catalog, pair.remote)),
+            name,
+            local: pair.local,
+            remote: pair.remote,
+        }
+    }
+
+    /// Preview the folder changes in the settings file.
+    pub(super) async fn edits(&mut self, profile: &mut Profile) -> io::Result<Answer> {
+        let text = match profile.waiting()? {
+            Waiting::Nothing => return Ok(Answer::Unchanged),
+            Waiting::Missing => return Ok(Answer::Missing),
+            Waiting::Folders(text) => text,
+        };
+        self.sign_in().await?;
+        let account = self.account().ok_or_else(signed_out)?;
+        let roots = profile.reviewed_roots(account, &text)?;
+        let listed = self.lists(profile, account, &roots).await;
+        let listed = listed.map_err(|error| {
+            let name = lost(&error).and_then(|id| profile.pair_of(account, &text, id).ok()?);
+            match name {
+                Some(name) => named(&name, &error),
+                None => error,
+            }
+        });
+        if !listed? {
+            return Ok(Answer::Refused(Refusal::TooLarge));
+        }
+        let catalog = self.listing.catalog().ok_or_else(signed_out)?;
+        match profile.review(catalog, text) {
+            Ok(review) => {
+                let token = review.token;
+                let old = |name, pair| self.removal(token.clone(), account, name, pair);
+                let changed = review.pairs.into_iter().map(|pair| Changed {
+                    two_way: pair.added.pair.mode == Mode::TwoWay,
+                    paused: pair.paused,
+                    before: pair.was.map(|was| old(pair.added.name.clone(), was)),
+                    again: pair.again,
+                    now: addition(catalog, pair.added),
+                });
+                let removed = review.removed.into_iter();
+                Ok(Answer::Review(Review {
+                    changed: changed.collect(),
+                    removed: removed.map(|(name, pair)| old(name, pair)).collect(),
+                    rules: review.rules,
+                    token: token.clone(),
+                }))
+            }
+            Err(error) => {
+                let name = refused_pair(&error).map(str::to_owned);
+                let reason = refusal(error)?;
+                Ok(Answer::Refused(match name {
+                    Some(name) => Refusal::Pair {
+                        name,
+                        reason: Box::new(reason),
+                    },
+                    None => reason,
+                }))
+            }
+        }
+    }
+
+    /// Get the listing for a preview of these folders. `false` when it is too large.
+    async fn lists(
+        &mut self,
+        profile: &mut Profile,
+        account: u64,
+        roots: &[FileId],
+    ) -> io::Result<bool> {
+        match self.review(profile, account, roots).await {
+            Err(error) if is_too_large(&error) => Ok(false),
+            Ok(catalog) => self.install(profile, Ok(catalog)).map(|()| true),
+            Err(error) => Err(self.failed(profile, error)),
         }
     }
 
