@@ -24,6 +24,8 @@ pub enum State {
     Installed,
     /// The user turned it off with `systemctl --user disable`.
     Disabled,
+    /// The system does not accept the path of the program.
+    Refused,
     /// It names another program or profile. The next `start` repairs it.
     Outdated,
 }
@@ -117,10 +119,12 @@ impl Autostart {
     pub fn state(&self) -> State {
         match fs::read(&self.file) {
             Ok(text) if text == self.text.as_bytes() => {
-                if manager::enabled(self) {
-                    State::Installed
-                } else {
+                if !manager::enabled(self) {
                     State::Disabled
+                } else if manager::refuses(self) {
+                    State::Refused
+                } else {
+                    State::Installed
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::Missing,
@@ -292,6 +296,10 @@ mod manager {
         true
     }
 
+    pub fn refuses(_: &Autostart) -> bool {
+        false
+    }
+
     /// launchctl does not give the cause.
     pub fn refused(_: &Autostart) -> String {
         "Sync runs now, but macOS did not start its service, so it may not start at login. Allow it in System Settings > General > Login Items, then run \"putio-sync stop\" and \"putio-sync start\".".into()
@@ -357,12 +365,11 @@ mod manager {
         text.replace('%', "%%")
     }
 
-    /// systemd replaces variables in the arguments, but not in the path of the program. Without the
-    /// condition, it would try a deleted program again without end.
+    /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
+    /// 203 when it cannot run the program, and would try a deleted one again without end.
     pub fn text(program: &str, profile: &str) -> String {
         format!(
-            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\nConditionFileIsExecutable={}\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-            program.replace('%', "%%"),
+            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
             escape(program),
             escape(profile).replace('$', "$$")
         )
@@ -380,13 +387,18 @@ mod manager {
         link.join(unit()).symlink_metadata().is_ok()
     }
 
+    pub fn refuses(service: &Autostart) -> bool {
+        service.program.contains(['"', '\'', '\\']) && {
+            let mut command = Process::new(SYSTEMCTL);
+            command.args(["--user", "show", "--property=LoadState", &unit()]);
+            let state = command.output().map(|output| output.stdout);
+            state.is_ok_and(|state| state.trim_ascii() == b"LoadState=bad-setting")
+        }
+    }
+
     pub fn refused(service: &Autostart) -> String {
-        let mut command = Process::new(SYSTEMCTL);
-        command.args(["--user", "show", "--property=LoadState", &unit()]);
-        let state = command.output().map(|output| output.stdout);
-        let broken = state.is_ok_and(|state| state.trim_ascii() == b"LoadState=bad-setting");
-        let path = &service.program;
-        if broken && path.contains(['"', '\'', '\\']) {
+        if refuses(service) {
+            let path = &service.program;
             format!(
                 "Sync runs now, but it will not start at login, because systemd does not accept a quote or a backslash in \"{path}\". Move Sync to a folder without them, then run \"putio-sync stop\" and \"putio-sync start\"."
             )
@@ -481,9 +493,6 @@ fn a_unit_names_unusual_paths_literally() {
     let text = sample(Path::new("/unused")).text;
     let line = text.lines().find(|line| line.starts_with("ExecStart="));
     let wanted = r#"ExecStart="/opt/a & <b> $HOME %%h/sync-daemon" "/home/x/\"quoted\" \\ name" --background"#;
-    assert_eq!(line, Some(wanted));
-    let line = text.lines().find(|line| line.starts_with("Condition"));
-    let wanted = "ConditionFileIsExecutable=/opt/a & <b> $HOME %%h/sync-daemon";
     assert_eq!(line, Some(wanted));
 }
 

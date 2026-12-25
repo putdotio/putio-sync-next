@@ -11,13 +11,19 @@ on:
     paths: &inputs
       - .github/workflows/login.yml
       - Cargo.lock
+      - Cargo.toml
       - rust-toolchain.toml
       - crates/putio-sync/**
       - crates/sync-client/**
-      - crates/sync-daemon/src/service.rs
+      - crates/sync-core/src/profile.rs
+      - crates/sync-core/src/profile/journal.rs
+      - crates/sync-daemon/Cargo.toml
+      - crates/sync-daemon/src/*.rs
       - crates/sync-daemon/src/service/background.rs
+      - crates/sync-lab/Cargo.toml
+      - crates/sync-lab/src/*.rs
       - crates/sync-lab/src/bin/lab-cli.rs
-      - crates/sync-lab/src/installed.rs
+      - crates/sync-lab/src/bin/lab-daemon.rs
       - crates/sync-lab/tests/login.rs
   push:
     branches: [main]

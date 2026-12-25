@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use sync_lab::Library;
-use sync_lab::installed::{Answer, IDLE, Installed, LABEL, STOPPED, answer, done, off, wait};
+use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
 
 fn installed(seed: u64) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -83,11 +83,19 @@ fn a_service_that_systemd_does_not_start_is_not_a_success() -> io::Result<()> {
     let quoted = sync.root.with_file_name("the \"new\" one");
     fs::rename(&sync.root, &quoted)?;
     sync.root = quoted;
+    let wants = ".config/systemd/user/default.target.wants";
+    let wants = sync.home.path().join(wants);
+    fs::create_dir_all(&wants)?;
+    symlink("../unit", wants.join(format!("{LABEL}.service")))?;
     let broken = "start) exit 1;;\n show) echo LoadState=bad-setting;;";
     let other = "start) exit 1;;\n show) echo LoadState=loaded;;";
-    for (cases, cause) in [
-        (broken, "does not accept a quote or a backslash"),
-        (other, "systemctl --user status"),
+    for (cases, cause, state) in [
+        (
+            broken,
+            "does not accept a quote or a backslash",
+            "Refused\n",
+        ),
+        (other, "systemctl --user status", "Installed\n"),
     ] {
         sync.start()?;
         let install = with_systemd(&sync, cases, &["autostart", "install"])?;
@@ -97,9 +105,42 @@ fn a_service_that_systemd_does_not_start_is_not_a_success() -> io::Result<()> {
             "{install:?}"
         );
         assert!(install.out.contains(cause), "{install:?}");
+        let seen = with_systemd(&sync, cases, &["autostart", "state"])?;
+        assert_eq!(seen, done(state));
         assert_eq!(sync.cli(&["status"])?.code, Some(0));
         sync.kill()?;
     }
+    Ok(())
+}
+
+/// Then no login service can be registered.
+#[test]
+fn sync_works_without_a_folder_for_the_start_at_login() -> io::Result<()> {
+    let sync = installed(37)?;
+    let state = sync.home.path().join(".local/state");
+    let cli = |args: &[&str]| {
+        let mut command = sync.command("putio-sync");
+        command.env_remove("HOME").env("XDG_STATE_HOME", &state);
+        answer(command.args(args).spawn()?)
+    };
+    // The second start finds a running Sync.
+    for command in ["start", "start", "status", "stop"] {
+        let seen = cli(&[command])?;
+        assert_eq!(
+            (seen.code, &*seen.err),
+            (Some(0), ""),
+            "{command}: {seen:?}"
+        );
+    }
+    assert_eq!(cli(&["status"])?, off(OFF));
+    let install = cli(&["autostart", "install"])?;
+    assert_eq!(install.code, Some(1), "{install:?}");
+    assert!(
+        install
+            .err
+            .starts_with("HOME is not set, so Sync cannot start at login."),
+        "{install:?}"
+    );
     Ok(())
 }
 

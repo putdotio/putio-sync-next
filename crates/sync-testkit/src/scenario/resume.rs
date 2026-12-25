@@ -145,7 +145,7 @@ impl Job {
             self.target.try_exists()
         })?;
         let visible = start.elapsed().as_micros();
-        let snapshot = compare::command(self.profile.path(), &["status"])?;
+        let snapshot = compare::command(self.profile.path(), &["snapshot"])?;
         require(
             snapshot.contains(" | Committed | "),
             "Missing commit receipt.",

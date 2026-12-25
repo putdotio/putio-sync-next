@@ -46,7 +46,7 @@ pub(super) fn pair(root: &Path, library: &Path, mode: &str) -> io::Result<String
         .find_map(|line| line.strip_prefix("Confirm with: folders apply "))
         .ok_or_else(|| io::Error::other("Missing preview token."))?;
     command(root, &["folders", "apply", token])?;
-    let expected = command(root, &["status"])?;
+    let expected = command(root, &["snapshot"])?;
     require(expected.starts_with("Revision 2 |"), "Pair was not saved.")?;
     Ok(expected)
 }
