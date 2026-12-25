@@ -92,7 +92,7 @@ impl Profile {
     fn rollback_root(&self, op: &Operation, scratch: &File) -> io::Result<File> {
         self.running()?;
         let scope = &op.directory;
-        let settings = Self::checked_settings(&self.root, &self.active, scope.account)?;
+        let settings = Self::saved_settings(&self.active, scope.account)?;
         let pair = settings.pairs.get(&scope.pair).ok_or_else(stale)?;
         let filters = Filters::new(&settings.exclude, &pair.exclude)?;
         let prefix = op

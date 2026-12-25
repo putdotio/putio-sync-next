@@ -158,8 +158,8 @@ fn a_list_expires_when_settings_change_or_the_next_scan_fails() -> io::Result<()
         assert_eq!(error.to_string(), EXPIRED);
     };
 
-    for list in [plan(), preview()?] {
-        let next = more(list)?;
+    for previews in [false, true] {
+        let next = more(if previews { preview()? } else { plan() })?;
         fs::write(&config, format!("{saved}exclude = ['*.mkv']\n"))?;
         expired(next);
         fs::write(&config, &saved)?;

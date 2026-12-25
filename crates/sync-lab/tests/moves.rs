@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::Command;
+use sync_client::{Command, State};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -220,7 +220,13 @@ fn a_folder_that_moved_during_a_sign_out_follows_after_the_next_sign_in() -> io:
     let daemon = lab.daemon()?;
     daemon.sign_in(&lab.cloud)?;
     daemon.pair("films", &local, films)?;
-    until(2, || Ok(files(&local)?.len()))?;
+    until(1, || {
+        // A file is here a moment before Sync has recorded it.
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let mut pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+        let recorded = pairs.any(|pair| pair.state == Some(State::UpToDate));
+        Ok(usize::from(recorded && files(&local)?.len() == 2))
+    })?;
     let before = files(&local)?;
     fs::write(local.join("Show/edited.mkv"), b"mine")?;
     lab.cloud

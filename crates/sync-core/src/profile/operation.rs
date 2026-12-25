@@ -954,7 +954,7 @@ impl Profile {
     }
 
     fn can_reconcile_upload(&self, op: &Operation, target: u64) -> io::Result<bool> {
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let pair = settings.pairs.get(&op.directory.pair).ok_or_else(stale)?;
         let filters = crate::folders::Filters::new(&settings.exclude, &pair.exclude)?;
         Ok(!filters.excluded(op.mapping.local.as_ref())
@@ -1056,7 +1056,7 @@ impl Profile {
             retry: None,
         };
         let prepared = prepare(file)?;
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let dir = op.destination(&self.root, &self.bindings, &settings)?;
         if receipt(&dir, &op.mapping.local)? != Some(file) {
             return Err(stale());

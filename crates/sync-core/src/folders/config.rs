@@ -107,13 +107,9 @@ impl Filters {
 }
 
 fn pair(table: &Table) -> io::Result<Pair> {
-    if table.iter().any(|(k, _)| {
-        !matches!(
-            k,
-            "local" | "remote" | "mode" | "download_limit_kib" | "exclude"
-        )
-    }) {
-        return Err(io::Error::other("Remove unknown pair fields."));
+    let known = ["local", "remote", "mode", "download_limit_kib", "exclude"];
+    if let Some((key, _)) = table.iter().find(|(key, _)| !known.contains(key)) {
+        return Err(io::Error::other(format!("{key:?} is not a setting.")));
     }
     let local = table
         .get("local")
