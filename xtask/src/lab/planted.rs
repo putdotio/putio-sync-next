@@ -150,9 +150,26 @@ const BUGS: &[Bug] = &[
         breaks: APPLIED,
         name: "two new folders each count the whole drive",
         file: REVIEW_FILE,
-        from: "added.fits = needed[&added.drive] <= added.free;",
-        to: "let _ = (&added.fits, &needed);",
+        from: "added.fits = empty || needed[&added.drive] <= added.free;",
+        to: "let _ = (empty, &added.fits, &needed);",
         catch: Catch::Core("profile::operation::removals::tests::renamed::new_folders_on_one_drive_share_its_space"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair without downloads does not fit",
+        file: REVIEW_FILE,
+        from: "let empty = added.totals.download.bytes == 0;",
+        to: "let empty = false;",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_pair_without_downloads_fits_beside_a_folder_that_is_too_large"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: APPLIED,
+        name: "folders on two drives share one space",
+        file: PROFILE,
+        from: "drive: nearest.metadata()?.dev(),",
+        to: "drive: 0,",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::folders_on_two_drives_each_have_their_own_space"),
     },
     Bug {
         breaks: EDITED,

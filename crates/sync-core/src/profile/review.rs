@@ -159,7 +159,8 @@ impl Profile {
             *needed.entry(added.drive).or_default() += added.totals.download.bytes;
         }
         for Reviewed { added, .. } in &mut pairs {
-            added.fits = needed[&added.drive] <= added.free;
+            let empty = added.totals.download.bytes == 0;
+            added.fits = empty || needed[&added.drive] <= added.free;
         }
         let settings = &preview.settings;
         let rules = |pair: &Pair| (pair.download_limit_kib, pair.exclude.clone());

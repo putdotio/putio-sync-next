@@ -3,6 +3,7 @@
 use super::*;
 use crate::profile::{SavePhase, Waiting};
 use std::fs;
+use std::path::Path;
 
 impl Pair {
     /// Survey the pair with this name.
@@ -323,5 +324,90 @@ fn new_folders_on_one_drive_share_its_space() -> io::Result<()> {
         assert_eq!(review.pairs.len(), names.len());
         assert!(review.pairs.iter().all(|pair| pair.added.fits == fits));
     }
+    Ok(())
+}
+
+/// `/Films` with the small file 3, and one file of these sizes in `/Shows` and `/Music`.
+fn sized(shows: u64, music: u64) -> io::Result<Catalog> {
+    let folder = |id, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let file = |id, parent, version| Entry {
+        parent: FileId::new(parent),
+        directory: false,
+        version: Some(version),
+        ..folder(id, "a")
+    };
+    let entries = [
+        folder(1, "Films"),
+        folder(2, "Shows"),
+        folder(4, "Music"),
+        file(3, 1, Version::of(b"one")),
+        file(
+            5,
+            2,
+            Version {
+                size: shows,
+                crc32: 1,
+            },
+        ),
+        file(
+            6,
+            4,
+            Version {
+                size: music,
+                crc32: 1,
+            },
+        ),
+    ];
+    Catalog::new(7, entries)?.with_complete_trees(&[1, 2, 4].map(FileId::new))
+}
+
+/// The names of the pairs in this review, and whether each fits.
+fn fits(pair: &mut Pair, tables: &[(&str, &Path, u64)]) -> io::Result<Vec<(String, bool)>> {
+    let tables = tables.iter().map(|(name, local, remote)| {
+        format!(
+            "[folders.7.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+        )
+    });
+    let text = format!("download_limit_kib = 100\n{}", tables.collect::<String>());
+    fs::write(pair.profile.root.join("config.toml"), &text)?;
+    let review = pair.profile.review(&pair.catalog, text)?;
+    let pairs = review.pairs.into_iter();
+    Ok(pairs
+        .map(|pair| (pair.added.name, pair.added.fits))
+        .collect())
+}
+
+#[test]
+fn a_pair_without_downloads_fits_beside_a_folder_that_is_too_large() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    let free = crate::folders::free(&fs::File::open(&pair.local)?)?;
+    pair.catalog = sized(free * 2, 1)?;
+    let films = pair.films().replace("remote = 0", "remote = 1");
+    pair.configure(&films)?;
+    pair.gets("films", 3, b"one")?;
+    let (local, shows) = (pair.local.clone(), pair.local.with_file_name("shows"));
+    let seen = fits(&mut pair, &[("cinema", &local, 1), ("shows", &shows, 2)])?;
+    assert_eq!(seen, [("cinema".into(), true), ("shows".into(), false)]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_on_two_drives_each_have_their_own_space() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    let other = tempfile::tempdir_in("/dev/shm")?;
+    let most =
+        |path: &Path| Ok::<_, io::Error>(crate::folders::free(&fs::File::open(path)?)? / 3 * 2);
+    pair.catalog = sized(most(&pair.local)?, most(other.path())?)?;
+    let shows = pair.local.with_file_name("shows");
+    let music = other.path().canonicalize()?.join("music");
+    let seen = fits(&mut pair, &[("music", &music, 4), ("shows", &shows, 2)])?;
+    assert_eq!(seen, [("music".into(), true), ("shows".into(), true)]);
     Ok(())
 }
