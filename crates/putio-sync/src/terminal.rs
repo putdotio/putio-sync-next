@@ -2,6 +2,7 @@ use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
 use crate::service::Service;
 use crate::short::{Short, one_line};
+use crate::status::{problems, status};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
 
 /// Characters that can move the cursor, change the terminal or reorder the text around them.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -478,7 +479,14 @@ fn operation(args: &[String]) -> Option<Command> {
 enum Task {
     Start,
     Stop,
-    Status,
+    Status {
+        json: bool,
+    },
+    Problems {
+        json: bool,
+    },
+    /// What the test scenarios read.
+    Snapshot,
     Short(Short, String),
     Login,
     Logout,
@@ -521,7 +529,11 @@ fn task(args: &[String]) -> Result<Task, Failure> {
         },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
-        ["status"] => Task::Status,
+        ["status"] => Task::Status { json: false },
+        ["problems"] => Task::Problems { json: false },
+        ["status", "--json"] | ["--json", "status"] => Task::Status { json: true },
+        ["problems", "--json"] | ["--json", "problems"] => Task::Problems { json: true },
+        ["snapshot"] => Task::Snapshot,
         ["login"] => Task::Login,
         ["logout"] => Task::Logout,
         ["tui"] => Task::Watch,
@@ -552,7 +564,12 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
             say("Stopped. Sync stays off until you run \"putio-sync start\".")
         }
         Task::Stop => say("Sync was never started here, so there is nothing to stop."),
-        Task::Status => say(&describe(service.status()?)),
+        Task::Status { json } => status(&service, json),
+        Task::Problems { json } => problems(&service, json),
+        Task::Snapshot => match service.status()? {
+            Ok(snapshot) => say(&describe(snapshot)),
+            Err(off) => Err(Failure::NotRunning(off.text().into())),
+        },
         Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
         Task::Logout => {
@@ -637,6 +654,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         revision: 1,
         download_limit_kib: 100,
         warning: None,
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
@@ -729,6 +747,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             revision: 1,
             download_limit_kib: 100,
             warning: None,
+            notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
                 account: 7,
@@ -834,6 +853,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         revision: 1,
         download_limit_kib: 100,
         warning: Some(format!("First {name}\nSecond {name}")),
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
