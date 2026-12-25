@@ -16,6 +16,7 @@ mod journal;
 mod operation;
 mod reads;
 mod review;
+pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
     EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
@@ -27,6 +28,8 @@ pub use review::{Review, Reviewed, Waiting};
 const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
+/// What failed when Sync cannot save an accepted preview.
+pub(crate) const SAVE: &str = "save this change and keeps the old settings";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 /// The files that Sync itself keeps in the profile. A user can have others there.
 const FILES: [&str; 9] = [
@@ -1065,7 +1068,7 @@ impl Profile {
         &mut self,
         catalog: Option<&Catalog>,
         token: &str,
-        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         let stale = || io::Error::other(EXPIRED);
         let proposal = self
@@ -1091,20 +1094,31 @@ impl Profile {
             return Ok(());
         }
         self.return_files()?;
-        let mut bindings = proposal.preview.bind(&self.root)?;
+        let bindings = proposal.preview.bind(&self.root)?;
+        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
+        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    fn save(
+        &mut self,
+        observed: String,
+        text: String,
+        mut bindings: Bindings,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.clear_left()?;
-        bindings.claim(&self.left, &parse(&proposal.text)?.2, &self.root);
+        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         self.left.extend(leaving);
-        if proposal.observed == proposal.text {
-            if self.config()? != proposal.text {
-                return Err(stale());
+        if observed == text {
+            if self.config()? != text {
+                return Err(io::Error::other(EXPIRED));
             }
             observe(SavePhase::Staged)?;
-            self.commit(proposal.text, bindings)?;
+            self.commit(text, bindings)?;
             return observe(SavePhase::Exchanged);
         }
-        self.exchange(proposal.text, bindings, observe)
+        self.exchange(text, bindings, observe)
     }
 
     /// Delete the empty private folders of removed pairs. One that is out of reach, still has a

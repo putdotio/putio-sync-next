@@ -81,10 +81,10 @@ fn unusable(reason: &io::Error) -> io::Error {
     io::Error::new(reason.kind(), text)
 }
 
-/// The edit itself is fine, but the private folder of Sync is not.
-fn unsaved(root: &Path, error: &io::Error) -> String {
+/// What helps when Sync cannot write below this folder.
+fn help(root: &Path, error: &io::Error) -> String {
     let root = root.display();
-    let help = match error.kind() {
+    match error.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             format!("Free up space on the drive with \"{root}\".")
         }
@@ -93,8 +93,22 @@ fn unsaved(root: &Path, error: &io::Error) -> String {
         }
         _ if error.raw_os_error().is_none() => error.to_string(),
         _ => format!("Check the folder \"{root}\" and its drive."),
-    };
+    }
+}
+
+/// The edit itself is fine, but the private folder of Sync is not.
+fn unsaved(root: &Path, error: &io::Error) -> String {
+    let help = help(root, error);
     format!("Sync cannot save your change of config.toml and keeps the old settings. {help}")
+}
+
+/// Say what helps after a system error. Every other error has its own text.
+pub(crate) fn unwritten(what: &str, root: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error().is_none() {
+        return error;
+    }
+    let text = format!("Sync cannot {what}. {}", help(root, &error));
+    io::Error::new(error.kind(), text)
 }
 
 impl Profile {

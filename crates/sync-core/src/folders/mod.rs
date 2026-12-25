@@ -666,14 +666,19 @@ impl Preview {
                     continue;
                 }
                 let local = &self.settings.pairs[name].local;
-                if binding.root.is_new() {
-                    binding.root = binding.root.create(local, profile)?;
-                }
-                let (current, dir) = Root::inspect(local, profile, None)?;
-                if current != binding.root {
-                    return Err(io::Error::other("Folder changed. Preview again."));
-                }
-                binding.root.mark(dir)?;
+                let mut claim = || {
+                    if binding.root.is_new() {
+                        binding.root = binding.root.create(local, profile)?;
+                    }
+                    let (current, dir) = Root::inspect(local, profile, None)?;
+                    if current != binding.root {
+                        return Err(io::Error::other("Folder changed. Preview again."));
+                    }
+                    binding.root.mark(dir)
+                };
+                claim().map_err(|error| {
+                    crate::profile::unwritten(crate::profile::SAVE, local, error)
+                })?;
             }
         }
         Ok(self.bindings)

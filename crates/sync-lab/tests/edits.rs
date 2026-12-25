@@ -394,7 +394,12 @@ fn an_edit_that_sync_cannot_save_is_named_and_tried_again() -> io::Result<()> {
     let block = case.lab.profile().join("sync.db.new");
     fs::create_dir(&block)?;
     fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
-    let notice = unsaved(&case, "Check the folder PATH and its drive.");
+    // macOS and Linux refuse to delete a folder as a file with different errors.
+    let help = match cfg!(target_os = "macos") {
+        true => "Restore write access to PATH.",
+        false => "Check the folder PATH and its drive.",
+    };
+    let notice = unsaved(&case, help);
     case.status(&format!(
         "films   1 file, up to date\n{notice}\nSigned in as altay.\n"
     ))?;
@@ -659,6 +664,36 @@ fn each_advice_works_as_printed() -> io::Result<()> {
     follow()?;
     assert_eq!(case.text()?, shows);
     case.status("shows   1 file, up to date\nSigned in as altay.\n")
+}
+
+#[test]
+fn an_expired_preview_says_so_while_sync_is_stopped() -> io::Result<()> {
+    let (case, daemon) = Case::new(1, OFTEN)?;
+    let text = case.text()?;
+    daemon.call(Command::Stop)?;
+    let remove = || {
+        let answer = daemon.call(Command::Remove {
+            account: None,
+            name: "films".into(),
+        })?;
+        let Some(sync_client::Answer::Remove(removal)) = answer.answer else {
+            panic!("{answer:?}");
+        };
+        Ok::<_, io::Error>(removal.token)
+    };
+    let token = remove()?;
+    fs::write(case.config(), format!("{text}# mine\n"))?;
+    until("taken", || Ok(case.taken().contains("# mine")))?;
+    let error = daemon.call(Command::Apply { token }).unwrap_err();
+    assert!(
+        error.to_string().starts_with(sync_client::EXPIRED),
+        "{error}"
+    );
+    assert!(case.text()?.contains("pairs.films"));
+    let token = remove()?;
+    daemon.call(Command::Apply { token })?;
+    assert!(!case.text()?.contains("pairs.films"));
+    Ok(())
 }
 
 /// A command that writes the file, and an edit at the same moment.

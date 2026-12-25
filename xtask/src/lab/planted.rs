@@ -89,6 +89,22 @@ const APPLIED: &str = "apply does only what it showed";
 const BUGS: &[Bug] = &[
     Bug {
         breaks: APPLIED,
+        name: "a failed save shows the error of the system",
+        file: PROFILE,
+        from: "saved.map_err(|error| unwritten(SAVE, &self.root, error))",
+        to: "saved",
+        catch: Catch::Test("commands", "a_change_that_sync_cannot_save_says_what_helps"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an expired preview asks to start Sync",
+        file: DISPATCH,
+        from: "            profile.check_preview(token)?;\n",
+        to: "            let _ = token;\n",
+        catch: Catch::Test("edits", "an_expired_preview_says_so_while_sync_is_stopped"),
+    },
+    Bug {
+        breaks: APPLIED,
         name: "a new name starts a paused folder pair",
         file: FOLDERS,
         from: ".map_or(name, |(key, _)| key)",
@@ -917,8 +933,8 @@ const BUGS: &[Bug] = &[
         breaks: ALONE,
         name: "a folder that is too large pauses the other pairs",
         file: ADDING,
-        from: "            Err(error) if is_too_large(&error) => {\n                return",
-        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                return",
+        from: "            Err(error) if is_too_large(&error) => Ok(false),",
+        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                Ok(false)\n            }",
         catch: Catch::Test("add", "a_too_large_folder_is_refused_and_the_others_go_on"),
     },
     Bug {
@@ -949,8 +965,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "files that wait for a name count as a download",
         file: PROFILE,
-        from: "self.hold_shared(catalog, &mut poll)?;\n        Ok(Added {",
-        to: "Ok(Added {",
+        from: "self.hold_shared(catalog, &mut poll)?;\n            totals =",
+        to: "totals =",
         catch: Catch::Test("add", "files_that_wait_for_a_name_are_not_a_download"),
     },
     Bug {

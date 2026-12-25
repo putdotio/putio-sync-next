@@ -467,6 +467,9 @@ impl Owner {
         root: &Path,
         command: Command,
     ) -> io::Result<Snapshot> {
+        if let Command::Apply { token } = &command {
+            profile.check_preview(token)?;
+        }
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
@@ -503,9 +506,6 @@ impl Owner {
         }
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
-        }
-        if let Command::Apply { token } = &command {
-            profile.check_preview(token)?;
         }
         if matches!(
             command,

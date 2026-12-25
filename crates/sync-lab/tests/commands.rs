@@ -914,6 +914,10 @@ struct Pairs {
 
 impl Pairs {
     fn new(seed: u64) -> io::Result<Self> {
+        Self::new_in(&std::env::temp_dir(), seed)
+    }
+
+    fn new_in(parent: &Path, seed: u64) -> io::Result<Self> {
         let mut library = Library::new(seed);
         let [films, music, old, shows] =
             ["Films", "Music", "Old", "Shows"].map(|name| library.folder(0, name));
@@ -922,7 +926,7 @@ impl Pairs {
                 library.file(folder, name, 1000);
             }
         }
-        let mut lab = Lab::new(DAEMON, library)?;
+        let mut lab = Lab::new_in(parent, DAEMON, library)?;
         lab.downloads = Some((2, EVERY));
         let home = lab.local("home")?;
         let daemon = lab.headless(&lab.cloud.token())?;
@@ -1173,6 +1177,9 @@ fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result
     let open = pairs.ask()?;
     pairs.save("mine")?;
     let (status, shown) = open.types("y\n")?;
+    let there =
+        "config.toml is there again, so Sync did not write it. Run \"putio-sync apply\" again.\n";
+    assert_eq!(shown, format!("{question}y\n{there}"));
     assert_eq!(status.code(), Some(1), "{shown}");
     assert_eq!(settings(&pairs.lab)?, "mine");
     fs::remove_file(&path)?;
@@ -1289,5 +1296,93 @@ Applied. You can close this terminal.
     for name in ["films", "old"] {
         assert_eq!(pairs.files(name)?, ["b.mkv", "c.mkv"], "{name}");
     }
+    Ok(())
+}
+
+/// The answer of a command that failed.
+fn refused(pairs: &Pairs, args: &[&str]) -> io::Result<String> {
+    let output = piped(&pairs.lab, &pairs.home, args, "")?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    Ok(text(&output.stderr))
+}
+
+fn unsaved(help: &str, path: &Path) -> String {
+    let help = help.replace("PATH", &format!("{path:?}"));
+    format!("Sync cannot save this change and keeps the old settings. {help}\n")
+}
+
+#[test]
+fn a_change_that_sync_cannot_save_says_what_helps() -> io::Result<()> {
+    let pairs = Pairs::new(66)?;
+    let before = settings(&pairs.lab)?;
+    let block = pairs.lab.profile().join("sync.db.new");
+    fs::create_dir(&block)?;
+    // macOS and Linux refuse to delete a folder as a file with different errors.
+    let help = match cfg!(target_os = "macos") {
+        true => "Restore write access to PATH.",
+        false => "Check the folder PATH and its drive.",
+    };
+    let error = unsaved(help, &pairs.lab.profile());
+    for args in [
+        &["add", "/Shows", "shows", "--yes"][..],
+        &["remove", "films", "--yes"],
+    ] {
+        assert_eq!(refused(&pairs, args)?, error);
+        assert_eq!(settings(&pairs.lab)?, before);
+    }
+    let edited = before + &pairs.table("series", "series", pairs.shows);
+    pairs.save(&edited)?;
+    for _ in 0..2 {
+        assert_eq!(refused(&pairs, &["apply", "--yes"])?, error);
+        assert_eq!(settings(&pairs.lab)?, edited);
+    }
+    let folders = pairs.daemon.call(sync_client::Command::Snapshot)?.folders;
+    assert_eq!(folders.expect("the folders").pairs.len(), 3);
+    fs::remove_dir(&block)?;
+    let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
+    assert!(output.status.success(), "{output:?}");
+    pairs.settles(1, "3 files, up to date")
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn apply_on_a_full_drive_says_what_helps() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    let pairs = Pairs::new_in(Path::new(&drive), 67)?;
+    let before = settings(&pairs.lab)?;
+    let filler = pairs.home.join("filler");
+    let fill = || {
+        let mut file = fs::File::create(&filler)?;
+        while file.write_all(&[1; 512]).is_ok() {}
+        Ok::<_, io::Error>(())
+    };
+    let profile = pairs.lab.profile();
+    let help = "Free up space on the drive with PATH.";
+    let old = before.find("\n[folders.7.pairs.old]").expect("a pair");
+    let added = before.clone() + &pairs.table("shows", "shows", pairs.shows);
+    for (edited, place) in [
+        (added, pairs.home.join("shows")),
+        (before[..old].to_owned(), profile.clone()),
+    ] {
+        pairs.save(&edited)?;
+        fill()?;
+        assert_eq!(refused(&pairs, &["apply", "--yes"])?, unsaved(help, &place));
+        assert_eq!(settings(&pairs.lab)?, edited);
+        fs::remove_file(&filler)?;
+        let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let last = settings(&pairs.lab)?;
+    fs::remove_file(profile.join("config.toml"))?;
+    fill()?;
+    let error = format!(
+        "Sync cannot write config.toml back. {}\n",
+        help.replace("PATH", &format!("{profile:?}"))
+    );
+    assert_eq!(refused(&pairs, &["apply", "--yes"])?, error);
+    fs::remove_file(&filler)?;
+    let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(settings(&pairs.lab)?, last);
     Ok(())
 }

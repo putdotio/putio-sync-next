@@ -1,6 +1,6 @@
 //! Everything that `apply` does with the folder changes in `config.toml`.
 
-use super::{Added, Change, Profile, STALE, parse, write_new};
+use super::{Added, Change, Profile, STALE, parse, unwritten, write_new};
 use crate::folders::{self, Catalog, FileId, Forbidden, Pair};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs::{self, File};
@@ -50,6 +50,15 @@ impl Profile {
 
     /// Write the last settings back. A file that is there again stays.
     pub fn write_back(&mut self) -> io::Result<()> {
+        self.write_missing().map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => io::Error::other(
+                "config.toml is there again, so Sync did not write it. Run \"putio-sync apply\" again.",
+            ),
+            _ => unwritten("write config.toml back", &self.root, error),
+        })
+    }
+
+    fn write_missing(&self) -> io::Result<()> {
         let staged = self.root.join("config.new");
         if staged.try_exists()? {
             fs::remove_file(&staged)?;
