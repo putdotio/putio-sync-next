@@ -2,6 +2,7 @@
 
 use crate::failure::{Failure, reason};
 use crate::service::{Link, Service};
+use crate::short::{count, one_line};
 use crate::terminal::{say, visible};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
@@ -11,11 +12,6 @@ use sync_client::{Addition, Amount, Answer, Command, Found, Refusal, Removal, Sk
 
 fn failed(text: impl ToString) -> Failure {
     Failure::Failed(one_line(&text.to_string()))
-}
-
-/// A name can hold a line break, and must not look like a line of this program.
-fn one_line(text: &str) -> String {
-    text.replace('\n', r"\n")
 }
 
 /// A script with an unset variable gives an empty argument, which must not mean everything.
@@ -129,23 +125,8 @@ fn short(path: &Path) -> String {
     })
 }
 
-fn number(value: u64) -> String {
-    let digits = value.to_string();
-    let mut text = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
-fn files(count: u64) -> String {
-    match count {
-        1 => "1 file".into(),
-        count => format!("{} files", number(count)),
-    }
+fn files(files: u64) -> String {
+    count(files, "file")
 }
 
 /// Decimal units, as file managers show them.
@@ -171,7 +152,7 @@ fn amount(amount: Amount) -> String {
     format!("{}, {}", files(amount.files), size(amount.bytes))
 }
 
-fn summary(added: &Addition, account: u64) -> String {
+fn summary(added: &Addition) -> String {
     let (remote, local) = (added.remote_path.display().to_string(), short(&added.local));
     let mut text = format!(
         "Download {} to {local}: {}.",
@@ -204,7 +185,7 @@ fn summary(added: &Addition, account: u64) -> String {
                 format!("\nSkipped by the exclude rules in your settings: {count}.")
             }
             Skipped::Deleted => format!(
-                "\nNot downloaded, because you deleted them here before: {count}. After the start, \"putio-sync plan {account} {}\" shows how to get them back.",
+                "\nNot downloaded, because you deleted them here before: {count}. After the start, \"putio-sync plan {}\" shows how to get them back.",
                 added.name
             ),
         });
@@ -236,7 +217,7 @@ fn farewell(removed: &Removal) -> String {
     ));
     if removed.remote_path.is_some() {
         text.push_str(&format!(
-            "\nTo get them back, first run \"putio-sync plan {account} {name}\"."
+            "\nTo get them back, first run \"putio-sync plan {name}\"."
         ));
     }
     text
@@ -274,7 +255,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     let Answer::Add(added) = answer(&mut added)? else {
         return Err(unexpected());
     };
-    say(&summary(&added, account))?;
+    say(&summary(&added))?;
     confirm("Start?", yes)?;
     apply(|command| service.send(command), added.token)?;
     // Install Service::autostart() from cli/22-login here, and announce it in `summary`.
@@ -376,7 +357,7 @@ fn the_summary_says_everything_that_differs_from_a_plain_download() {
         fits: true,
     };
     assert_eq!(
-        summary(&added, 7),
+        summary(&added),
         "Download /Movies to /drive/Movies: 214 files, 380 GB.\nNothing on put.io will change."
     );
     added.remote_path = "/Mov\nies".into();
@@ -384,13 +365,13 @@ fn the_summary_says_everything_that_differs_from_a_plain_download() {
     added.skipped = vec![(Skipped::Conflict, 2), (Skipped::Deleted, 1)];
     (added.create, added.fits, added.free) = (true, false, 100_000_000_000);
     assert_eq!(
-        summary(&added, 7),
+        summary(&added),
         "Download /Mov\\nies to /drive/Movies: 214 files, 380 GB.
 Sync calls this folder Movies.
 /drive/Movies does not exist yet. Sync creates it.
 Here already: 1 file, 20 bytes. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
 Skipped, because another file or folder is in the way, here or on put.io: 2 files.
-Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan 7 Movies\" shows how to get them back.
+Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan Movies\" shows how to get them back.
 Not enough space: only 100 GB are free there. Sync downloads until the drive is full.
 Nothing on put.io will change."
     );

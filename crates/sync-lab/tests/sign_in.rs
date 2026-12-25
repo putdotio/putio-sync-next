@@ -127,10 +127,15 @@ fn a_refused_sign_in_ends_the_tries_and_asks_for_a_new_one() -> io::Result<()> {
     let films = Films::new()?;
     films.lab.cloud.revoke();
     let daemon = films.lab.daemon()?;
-    shows(&daemon, "Credential refused. Sign in again.")?;
+    shows(&daemon, "Credential refused. Run \"putio-sync login\".")?;
     assert_eq!(films.lab.cloud.take_requests().len(), 1);
     thread::sleep(QUIET);
     assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
+    let error = daemon.call(Command::Restore).unwrap_err().to_string();
+    let advice = "Not signed in. Credential refused. Run \"putio-sync login\".";
+    assert_eq!(error, advice);
+    // The user can start one sign-in every two seconds.
+    thread::sleep(Duration::from_millis(2_100));
     films.add("second.mkv");
     daemon.sign_in(&films.lab.cloud)?;
     films.downloads("second.mkv");
@@ -149,12 +154,17 @@ fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
         assert_eq!(daemon.call(Command::Snapshot)?.account, Some(ACCOUNT));
         // A failed check shows the same reason alone, so require the whole sentence.
         let reason = if headless {
-            "Token validation failed: Credential refused. Sign in again."
+            "Token validation failed: Credential refused."
         } else {
-            "Not signed in. Credential refused. Sign in again."
+            "Not signed in. Credential refused. Run \"putio-sync login\"."
         };
         films.lab.cloud.revoke();
         shows(&daemon, reason)?;
+        if headless {
+            let error = daemon.call(Command::Restore).unwrap_err().to_string();
+            let advice = "Token validation failed: Credential refused. Restart the daemon to supply a credential.";
+            assert_eq!(error, advice);
+        }
         films.lab.cloud.take_requests();
         thread::sleep(QUIET);
         assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
@@ -333,7 +343,10 @@ fn a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start() -> io::Resul
     daemon.kill()?;
     let daemon = films.lab.daemon()?;
     let shown = shows(&daemon, LEFT)?.warning.unwrap();
-    assert!(shown.contains("Retry logout."), "{shown}");
+    assert!(
+        shown.contains("Run \"putio-sync logout\" again."),
+        "{shown}"
+    );
     daemon.call(Command::Stop)?;
     daemon.kill()?;
     let daemon = films.lab.daemon()?;
@@ -432,7 +445,10 @@ fn a_limited_name_request_never_holds_up_the_folders_of_a_sign_in() -> io::Resul
         let signed_in = daemon.sign_in(&films.lab.cloud)?;
         assert_eq!(signed_in.user.as_deref(), name, "{fault:?}");
         let warning = signed_in.warning.unwrap_or_default();
-        assert!(!warning.contains("Rate limited"), "{fault:?}: {warning}");
+        assert!(
+            !warning.contains("asked for a pause"),
+            "{fault:?}: {warning}"
+        );
         let folders = signed_in.folders.expect("the folders");
         assert_eq!(folders.pairs[0].remote_path, Some("/Films".into()));
     }

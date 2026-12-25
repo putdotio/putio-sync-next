@@ -146,6 +146,26 @@ impl Catalog {
         self.account
     }
 
+    /// Take the place of this folder from a newer listing.
+    pub fn follow(&mut self, newer: &Self, folder: u64) {
+        let node = newer.entries.get(&folder).map(|node| (folder, node));
+        let chain: Vec<_> = node.into_iter().chain(newer.above(folder)).collect();
+        if chain
+            .iter()
+            .any(|(id, node)| self.entries.get(id) != Some(node))
+        {
+            let chain = chain.into_iter().map(|(id, node)| (id, node.clone()));
+            self.entries.extend(chain);
+            self.complete.clear();
+        }
+    }
+
+    /// put.io no longer has this folder.
+    pub fn forget(&mut self, folder: u64) {
+        self.entries.remove(&folder);
+        self.complete.clear();
+    }
+
     pub fn verify_bytes(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
         let node = self
             .entries

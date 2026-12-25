@@ -79,7 +79,7 @@ impl Profile {
         let files: Vec<_> = files.filter(chosen).collect();
         if files.is_empty() {
             return Err(io::Error::other(format!(
-                "Nothing with ID {id} was deleted on this computer. Run plan to list deleted files."
+                "Nothing with ID {id} was deleted on this computer. To list deleted files, run \"putio-sync plan {name}\"."
             )));
         }
         for &file in &files {

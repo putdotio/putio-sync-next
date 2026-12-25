@@ -448,7 +448,7 @@ fn a_folder_with_the_name_of_a_file_names_the_file() -> io::Result<()> {
     look_again(&daemon)?;
     let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
     let text = &found[0].text;
-    let wanted = "The folder Show cannot have that name here, because the file Show on put.io has it. Rename the folder on put.io.";
+    let wanted = "The folder Show cannot have that name here, because the file Show on put.io has it. On put.io, rename the folder.";
     assert_eq!(text, wanted);
     case.put(|library| library.rename(folder, "Series"))?;
     look_again(&daemon)?;
@@ -518,9 +518,9 @@ fn the_advice_for_two_files_and_a_folder_with_one_name_works() -> io::Result<()>
     let found = finds(&daemon, &[(Reason::SamePath, 2), (Reason::FolderName, 1)])?;
     let texts: Vec<_> = found.iter().map(|one| one.text.as_str()).collect();
     let files = format!(
-        "put.io has several files and a folder with the path Show, {TELL} Rename the folder and all but one of the files on put.io."
+        "put.io has several files and a folder with the path Show, {TELL} On put.io, rename the folder and all but one of the files."
     );
-    let taken = "The folder Show cannot have that name here, because another file or folder here has it or had it. Rename the folder on put.io.";
+    let taken = "The folder Show cannot have that name here, because another file or folder here has it or had it. On put.io, rename the folder.";
     assert_eq!(texts, [&files, taken]);
     case.put(|library| library.rename(folder, "Series"))?;
     case.put(|library| library.rename(file, "other"))?;
@@ -565,7 +565,8 @@ fn the_advice_for_two_folders_with_one_name_works() -> io::Result<()> {
         })?;
         let daemon = case.pair()?;
         let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
-        let wanted = "put.io has several folders with the path Show. Rename all but one on put.io.";
+        let wanted =
+            "put.io has several folders with the path Show. On put.io, rename all but one.";
         assert_eq!(found[0].text, wanted);
         case.put(|library| library.rename(folders[renamed], "Series"))?;
         look_again(&daemon)?;
@@ -590,7 +591,7 @@ fn an_item_that_is_not_the_cause_is_not_named() -> io::Result<()> {
     })?;
     let daemon = case.pair()?;
     let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
-    let never = "The folder Show. cannot have that name here. Rename the folder on put.io.";
+    let never = "The folder Show. cannot have that name here. On put.io, rename the folder.";
     assert_eq!(found[0].text, never);
     case.put(|library| library.rename(folder, "Series"))?;
     look_again(&daemon)?;
@@ -1047,7 +1048,10 @@ fn a_changed_file_says_how_to_get_the_one_from_putio() -> io::Result<()> {
             let own = case.local.join("own.mkv");
             fs::rename(&path, &own)?;
             if new == New::None {
-                assert!(found[0].text.contains("folders restore"), "{found:?}");
+                assert!(
+                    found[0].text.contains("putio-sync folders restore films "),
+                    "{found:?}"
+                );
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let deleted = |item: &sync_client::PlanItem| {
                     item.path == Path::new("a.mkv") && item.action == Action::Deleted

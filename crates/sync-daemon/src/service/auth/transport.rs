@@ -205,16 +205,9 @@ impl Https {
         if let Some(at) = self.deadline()?
             && at > now
         {
-            let deadline = at
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(io::Error::other)?;
-            let seconds = deadline.as_secs() + u64::from(deadline.subsec_nanos() != 0);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "Rate limited. This profile must wait until Unix time {seconds}. If that looks wrong, check the system clock and confirm the reset with support."
-                ),
-            ));
+            let wait = at.duration_since(now).map_err(io::Error::other)?;
+            let text = crate::service::problems::asked(wait);
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, text));
         }
         Ok(())
     }

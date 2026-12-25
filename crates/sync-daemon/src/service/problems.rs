@@ -7,10 +7,10 @@ use super::folders::{PAGE, page};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{Kept, Reason as Cause, Taken, Twin};
+use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause, Taken, Twin};
 use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
@@ -30,6 +30,36 @@ pub(super) fn problem(reason: Reason, text: String) -> Problem {
 pub(super) fn read_only(kind: io::ErrorKind) -> bool {
     use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
     matches!(kind, PermissionDenied | ReadOnlyFilesystem)
+}
+
+/// The paired folder is not where it was, or another folder has its place.
+pub(super) fn missing_folder(local: &Path) -> String {
+    let local = local.display();
+    format!(
+        "Sync cannot find the folder that it knows at {local}. Reconnect its drive, or put the original folder back."
+    )
+}
+
+/// Why Sync cannot use a paired folder that is there. `None` when access is not the reason.
+pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
+    let error = folders::access(local).err()?;
+    let shown = local.display();
+    read_only(error.kind()).then(|| match std::fs::read_dir(local) {
+        Err(_) => (
+            Reason::Unreadable,
+            format!("Sync cannot open {shown}. Restore access to it."),
+        ),
+        Ok(_) => (
+            Reason::ReadOnly,
+            format!("Sync cannot write to {shown}. Restore write access to it."),
+        ),
+    })
+}
+
+/// What put.io asked for when it refused more requests.
+pub(super) fn asked(wait: Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60).max(1);
+    format!("put.io asked for a pause of {minutes} min.")
 }
 
 /// A problem of a whole folder pair.
@@ -82,7 +112,7 @@ fn same_path(listed: &Path, others: &[Twin]) -> String {
         _ => format!("{folder} and all but one of the files"),
     };
     format!(
-        "{items}, and Sync cannot tell which one replaces the file here. Rename {rename} on put.io."
+        "{items}, and Sync cannot tell which one replaces the file here. On put.io, rename {rename}."
     )
 }
 
@@ -95,7 +125,7 @@ fn folder_name(listed: &Path, taken: &Taken) -> String {
             if other.folder && same_text(&path.to_string(), &other.listed.to_string_lossy()) =>
         {
             return format!(
-                "put.io has several folders with the path {path}. Rename all but one on put.io."
+                "put.io has several folders with the path {path}. On put.io, rename all but one."
             );
         }
         Taken::By(other) => {
@@ -106,7 +136,7 @@ fn folder_name(listed: &Path, taken: &Taken) -> String {
             )
         }
     };
-    format!("The folder {path} cannot have that name here{why}. Rename the folder on put.io.")
+    format!("The folder {path} cannot have that name here{why}. On put.io, rename the folder.")
 }
 
 /// Why the last survey left something alone, and what the user can do.
@@ -127,11 +157,11 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
             Reason::FolderTaken,
             if kept.path == kept.listed {
                 format!(
-                    "An item here has the name of the folder {path}. Rename that item here or on put.io."
+                    "An item here has the name of the folder {path}. Rename that item here, or the folder on put.io itself."
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
+                    "Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here, or the folder on put.io itself."
                 )
             },
         ),
@@ -157,7 +187,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
+                    "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive. Delete the other name."
                 )
             },
         ),
@@ -177,11 +207,11 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
             Reason::Unusable,
             if kept.path == kept.listed {
                 format!(
-                    "This computer cannot use the name {path} or such a long path. Change it on put.io."
+                    "This computer cannot use the name {path} or such a long path. On put.io, choose another name."
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. Change it on put.io."
+                    "Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. On put.io, choose another name."
                 )
             },
         ),
@@ -204,7 +234,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
         Cause::OwnVersion => (
             Reason::OwnVersion,
             format!(
-                "You changed or replaced {path}, so Sync keeps your version. put.io still has the one from before. To get that one too, rename or move your copy. When plan lists {path} as deleted, run folders restore with the ID {}.",
+                "You changed or replaced {path}, so Sync keeps your version. put.io still has the one from before. To get that one too, rename or move your copy. When \"putio-sync plan {pair}\" lists {path} as deleted, run \"putio-sync folders restore {pair} {}\".",
                 kept.remote.unwrap_or_default()
             ),
         ),
@@ -315,11 +345,12 @@ impl Downloads {
             ..problem(reason, text.into())
         };
         let now = SystemTime::now();
-        let limit = profile.deadlines().media(now).ok().flatten();
+        let deadlines = profile.deadlines();
+        let limits = [deadlines.api(now), deadlines.media(now)];
+        let limit = limits.into_iter().filter_map(|at| at.ok().flatten()).max();
         let limit = limit.filter(|_| !self.pairs.is_empty());
         if let Some(wait) = limit.and_then(|at| at.duration_since(now).ok()) {
-            let minutes = wait.as_secs().div_ceil(60).max(1);
-            let text = format!("Downloads wait. put.io asked for a pause of {minutes} min.");
+            let text = format!("Downloads wait. {}", asked(wait));
             found.push(everywhere(Reason::Limited, &text, limit));
         }
         if self.offline.failures > 0 {
@@ -350,8 +381,18 @@ impl Downloads {
             if pair.surveys.reason.is_none() && pair.checks.reason.is_none() {
                 let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
                 let mut shown = shown.filter(|shown| shown.name == *name);
-                if let Some(text) = shown.find_map(|shown| shown.unavailable.clone()) {
-                    add(&problem(Reason::FolderMissing, text), missing(pair), next);
+                let found = shown.find_map(|shown| {
+                    let text = shown.unavailable.as_deref()?;
+                    Some(denied(&shown.local).unwrap_or_else(|| {
+                        let text = match text {
+                            RECONNECT => missing_folder(&shown.local),
+                            text => text.to_owned(),
+                        };
+                        (Reason::FolderMissing, text)
+                    }))
+                });
+                if let Some((reason, text)) = found {
+                    add(&problem(reason, text), missing(pair), next);
                 }
             }
             if let Some(reason) = &pair.space.reason {
@@ -462,6 +503,7 @@ impl Downloads {
                     _ if stopped => Some(State::Stopped),
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
+                    Some(pair) if pair.is_gone() => Some(State::Unavailable),
                     Some(pair) => Some(self.state(shown, pair, held, loaded)),
                     None => (self.is_on() && !loaded).then_some(State::Looking),
                 };
