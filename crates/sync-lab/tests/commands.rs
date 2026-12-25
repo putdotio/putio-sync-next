@@ -1461,3 +1461,55 @@ fn apply_changes_nothing_while_sync_is_stopped() -> io::Result<()> {
     assert!(sync.services()?.is_empty());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::Result<()> {
+    const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger";
+    use std::os::unix::fs::PermissionsExt;
+    let mut library = Library::new(60);
+    let movies = library.folder(0, "Movies");
+    library.file(movies, "a.mkv", 300);
+    library.file(movies, "b.mkv", 1200);
+    let sync = Installed::new(CLI, DAEMON, library)?;
+    sync.start()?;
+    sync.sign_in()?;
+    // This systemd accepts everything and says that it runs the daemon already.
+    for name in ["systemctl", "loginctl"] {
+        let tool = sync.home.path().join(name);
+        fs::write(&tool, "#!/bin/sh\n")?;
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
+    }
+    let unit = sync.home.path().join(".config/systemd/user");
+    let question = QUESTION.replace("Start?", &format!("{PLAN}\nStart?"));
+    for (answer, result) in [
+        ("n", "Nothing changed."),
+        (
+            "y",
+            "^CDownloading.\nSync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger",
+        ),
+    ] {
+        assert!(!unit.exists());
+        let mut command = sync.command("putio-sync");
+        command.args(["add", "/Movies", "~/Movies"]);
+        command.env("PATH", sync.home.path());
+        let mut open = Terminal::run(command)?.asks("[y/N] ");
+        if answer == "y" {
+            // Press Ctrl-C while Sync still checks the folder pair at put.io.
+            sync.lab.cloud.set_link(Link {
+                delay: Duration::from_secs(1),
+                pace: Duration::ZERO,
+            });
+            open.press(b"y\n")?;
+            wait("no check at put.io", || sync.lab.cloud.open() > 0);
+            open.press(b"\x03")?;
+        } else {
+            open.press(b"n\n")?;
+        }
+        let (status, shown) = open.ends()?;
+        assert_eq!(status.signal(), (answer == "y").then_some(libc::SIGINT));
+        assert_eq!(shown, format!("{question}{answer}\n{result}\n"));
+    }
+    assert!(unit.exists());
+    Ok(())
+}
