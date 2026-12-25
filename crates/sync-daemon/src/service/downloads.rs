@@ -4,7 +4,7 @@
 use super::auth::{Owner, Route, is_gone};
 use super::folders::path;
 use super::pace::Pace;
-use super::problems::{explain, missing_folder, problem, read_only, trouble};
+use super::problems::{denied, explain, missing_folder, problem, read_only, trouble};
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
@@ -294,8 +294,7 @@ impl Pair {
     fn pause(&mut self, name: &str, action: &str, error: &io::Error) {
         let closed = closed_folder(error);
         let local = &self.settings.local;
-        let shown = local.display();
-        let denied = read_only(error.kind());
+        let refused = denied(local).filter(|_| read_only(error.kind()));
         let (reason, text) = if let Some(closed) = closed {
             let closed = closed.display();
             (
@@ -308,18 +307,8 @@ impl Pair {
             (Reason::FolderMissing, Some(missing_folder(local)))
         } else if destination_was_missing(error) {
             (Reason::FolderMissing, None)
-        } else if denied && std::fs::read_dir(local).is_err() {
-            (
-                Reason::Unreadable,
-                Some(format!("Sync cannot open {shown}. Restore access to it.")),
-            )
-        } else if denied {
-            (
-                Reason::ReadOnly,
-                Some(format!(
-                    "Sync cannot write to {shown}. Restore write access to it."
-                )),
-            )
+        } else if let Some((reason, text)) = refused {
+            (reason, Some(text))
         } else {
             (Reason::CannotCompare, None)
         };
@@ -662,7 +651,8 @@ impl Downloads {
                     let text = folders::gone(name, pair.place.as_deref());
                     reason = problem(Reason::FolderMissing, text);
                 }
-                pair.checks.reason = Some(reason);
+                // The list has one entry for a limit of the whole account.
+                pair.checks.reason = (!limited_api(profile)).then_some(reason);
             }
             Err(_) => (),
         }
@@ -846,11 +836,18 @@ fn remaining(at: Instant) -> Duration {
 
 /// The deadline of the account already delays every download.
 fn limited(profile: &Profile, error: &io::Error) -> bool {
-    let (limits, now) = (profile.deadlines(), SystemTime::now());
-    let active =
-        |at: io::Result<Option<SystemTime>>| at.is_ok_and(|at| at.is_some_and(|at| at > now));
+    let now = SystemTime::now();
     error.kind() == io::ErrorKind::WouldBlock
-        && (active(limits.api(now)) || active(limits.media(now)))
+        && (limited_api(profile) || active(profile.deadlines().media(now), now))
+}
+
+fn limited_api(profile: &Profile) -> bool {
+    let now = SystemTime::now();
+    active(profile.deadlines().api(now), now)
+}
+
+fn active(deadline: io::Result<Option<SystemTime>>, now: SystemTime) -> bool {
+    deadline.is_ok_and(|at| at.is_some_and(|at| at > now))
 }
 
 fn stopped(profile: &Profile) -> bool {

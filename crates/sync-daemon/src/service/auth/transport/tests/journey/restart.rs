@@ -594,7 +594,12 @@ fn transfer_limit(root: &Path) -> io::Result<()> {
         );
         assert_eq!(profile.deadlines().media(SystemTime::now())?, None);
         match now {
-            200 | 800 => assert!(result.unwrap_err().to_string().contains("Rate limited")),
+            200 | 800 => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("asked for a pause")
+            ),
             799 | 1399 => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock),
             1400 => assert_eq!(result?, RemoteDecision::Inspect),
             _ => unreachable!(),
@@ -789,7 +794,12 @@ fn deferred_logout(headers: Option<&'static str>, expected: Phase) -> io::Result
                         assert!(stop.stopped);
                         assert_eq!(stop.account, Some(7));
                         release.send(()).unwrap();
-                        assert!(stop.warning.as_deref().unwrap().contains("Rate limited"));
+                        assert!(
+                            stop.warning
+                                .as_deref()
+                                .unwrap()
+                                .contains("asked for a pause")
+                        );
                         for (stream, account) in [(status, Some(7)), (logout, None)] {
                             let (_, reply): (u16, sync_client::Reply) =
                                 serde_json::from_reader(stream)?;

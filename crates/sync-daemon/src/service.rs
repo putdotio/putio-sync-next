@@ -359,7 +359,7 @@ fn sign_in(
         Err(_) => return Ok(()),
     }
     let mut pending = owner.glance(profile)?;
-    pending.warning = Some("Verifying remote folders.".into());
+    pending.warning = Some("Looking for your folders on put.io...".into());
     let scan = owner.resume(profile);
     match runtime.block_on(attend(inbox, None, &Ok(pending), scan)) {
         Ok(Err(error)) => Err(io::Error::other(format!("Folders paused: {error}"))),

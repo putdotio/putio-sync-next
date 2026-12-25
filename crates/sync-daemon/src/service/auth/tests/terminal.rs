@@ -148,7 +148,7 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
         call(&path, Command::Folders)
             .unwrap_err()
             .to_string()
-            .contains("Rate limited")
+            .contains("asked for a pause")
     );
     drop(daemon);
     api.done();
@@ -164,14 +164,14 @@ fn truncated_deadline_blocks_startup_and_manual_retry_through_second_599() -> io
     let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_000_599)?;
     waiting.wait_for_ipc(&path)?;
     let blocked = settled(&path)?;
-    assert!(blocked.warning.unwrap().contains("Rate limited"));
+    assert!(blocked.warning.unwrap().contains("asked for a pause"));
     assert!(blocked.account.is_none());
     let refused = call(&path, Command::Folders).unwrap_err().to_string();
-    assert!(refused.contains("Rate limited"));
+    assert!(refused.contains("asked for a pause"));
     assert!(call(&path, Command::Stop)?.stopped);
     let started = call(&path, Command::Start)?;
     assert!(!started.stopped && started.account.is_none());
-    assert!(started.warning.unwrap().contains("Rate limited"));
+    assert!(started.warning.unwrap().contains("asked for a pause"));
     assert!(call(&path, Command::Stop)?.stopped);
     let other = tempfile::tempdir()?;
     let other_path = configured(&other.path().canonicalize()?, &[])?;
@@ -221,8 +221,7 @@ fn unusual_reset_remains_visible_and_ends_after_one_hour() -> io::Result<()> {
         let mut waiting = spawn_at(&path, &silent, TOKEN.as_bytes(), 1_700_003_599)?;
         waiting.wait_for_ipc(&path)?;
         let warning = settled(&path)?.warning.unwrap();
-        assert!(warning.contains(&until.to_string()), "{warning}");
-        assert!(warning.contains("clock"), "{warning}");
+        assert!(warning.contains("a pause of 1 min."), "{warning}");
         assert!(call(&path, Command::Folders).is_err());
         drop(waiting);
         silent.done();
@@ -265,13 +264,13 @@ fn interrupted_frame_during_startup_expires_without_dispatch() -> io::Result<()>
         assert_eq!(pending.revision, 2);
         assert_eq!(
             pending.warning.as_deref(),
-            Some("Verifying remote folders.")
+            Some("Looking for your folders on put.io...")
         );
     }
     // The scan still waits, so its end did not close these connections.
     assert!(shows(
         &call(&path, Command::Snapshot)?,
-        "Verifying remote folders."
+        "Looking for your folders on put.io..."
     ));
     api.release.send(()).unwrap();
     let complete = settled(&path)?;
@@ -346,7 +345,9 @@ fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
     let deadline = Instant::now() + HANG;
     loop {
         let status = sync_client::call(path, sync_client::Command::Snapshot)?;
-        if !shows(&status, "Verifying remote folders.") && !shows(&status, "Signing in.") {
+        if !shows(&status, "Looking for your folders on put.io...")
+            && !shows(&status, "Signing in.")
+        {
             return Ok(status);
         }
         assert!(Instant::now() < deadline);
@@ -376,7 +377,7 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
     let pending = call(&path, Command::Snapshot)?;
     assert_eq!(
         pending.warning.as_deref(),
-        Some("Verifying remote folders.")
+        Some("Looking for your folders on put.io...")
     );
     assert_eq!(pending.account, Some(7));
     assert!(pending.folders.is_none());
@@ -452,7 +453,7 @@ fn cold_start_scan_failure_keeps_ipc_and_pauses_folders() -> io::Result<()> {
                     call(&path, Command::Folders)
                         .unwrap_err()
                         .to_string()
-                        .contains("Rate limited")
+                        .contains("asked for a pause")
                 );
             }
         }

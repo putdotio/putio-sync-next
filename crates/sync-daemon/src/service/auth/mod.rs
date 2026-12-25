@@ -73,7 +73,7 @@ fn storage(error: Failure) -> io::Error {
     match error {
         Failure::Missing => io::Error::new(
             io::ErrorKind::NotFound,
-            "No saved sign-in. Request a new link.",
+            "No saved sign-in. Run \"putio-sync login\".",
         ),
         Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
@@ -349,6 +349,14 @@ impl Auth {
         self.try_saved(now, |vault| vault.load_quietly()).await
     }
 
+    /// A refusal alone does not say what helps.
+    fn advise(&self, error: io::Error) -> io::Error {
+        match (&self.state, self.state.why(false)) {
+            (State::Refused(_), Some(why)) => io::Error::other(why),
+            _ => error,
+        }
+    }
+
     async fn try_saved(
         &mut self,
         now: Instant,
@@ -423,6 +431,10 @@ impl Auth {
     fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
         if revoked(&error) {
             self.refuse(remote(error))
+        } else if error.kind == ErrorKind::RateLimited
+            && let Err(limited) = self.ready()
+        {
+            limited
         } else {
             remote(error)
         }

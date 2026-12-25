@@ -516,7 +516,8 @@ impl Owner {
             }
             Command::Restore if auth.account().is_some() => Command::Snapshot,
             Command::Restore => {
-                auth.restore(now).await?;
+                let restored = auth.restore(now).await;
+                restored.map_err(|error| auth.advise(error))?;
                 self.finish_login(profile).await?;
                 Command::Snapshot
             }

@@ -689,7 +689,7 @@ fn redirects_truncation_and_rate_limits_never_replay_a_request() {
             assert!(auth.begin(now).await.is_err());
             if headers.contains("Retry-After") {
                 assert!(
-                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("Rate limited"))
+                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("asked for a pause"))
                 );
             }
             api.done();

@@ -509,6 +509,11 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Whether Sync can open this folder and write to it.
+pub fn access(path: &Path) -> io::Result<()> {
+    writable(&open(path)?.0)
+}
+
 /// Why a paired folder that cannot be opened is unavailable.
 pub const RECONNECT: &str = "Reconnect the original folder. Use a direct path without symlinks.";
 
