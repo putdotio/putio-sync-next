@@ -118,7 +118,7 @@ impl Profile {
                 let path = self.root.join("config.toml");
                 let path = path.display();
                 let text = format!(
-                    "config.toml is missing. Sync keeps the old settings. Put the file back at \"{path}\"."
+                    "config.toml is missing. Sync keeps the old settings. Put the file back at \"{path}\". Without a copy, write it again from the list of \"putio-sync folders\"."
                 );
                 io::Error::new(error.kind(), text)
             }

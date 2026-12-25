@@ -157,7 +157,7 @@ fn waiting(case: &Case, text: &str) -> io::Result<Vec<(&'static str, Option<Stri
         case.shows
     );
     let missing = format!(
-        "config.toml is missing. Sync keeps the old settings. Put the file back at \"{}\".",
+        "config.toml is missing. Sync keeps the old settings. Put the file back at \"{}\". Without a copy, write it again from the list of \"putio-sync folders\".",
         case.config().display()
     );
     let folders = |name, text| (name, Some(text), FOLDERS.to_owned());
@@ -520,6 +520,66 @@ fn each_advice_works_as_printed() -> io::Result<()> {
     fs::rename(&kept, place.expect("a path"))?;
     until("shows", || Ok(Path::new(more).join("show.mkv").exists()))?;
     case.status("Shows   1 file, up to date\nSigned in as altay.\n")
+}
+
+/// Only what Sync prints goes into the new file.
+#[test]
+fn a_missing_file_can_be_written_again_without_a_copy() -> io::Result<()> {
+    let (case, daemon) = Case::new(2, HOUR)?;
+    let text = case.text()?;
+    fs::write(
+        case.config(),
+        limited(&format!("{text}exclude = ['a*', 'b/**']\n")),
+    )?;
+    case.settle(&daemon)?;
+    let settings = |text: &str| text.split_once("bindings").map(|(_, rest)| rest.to_owned());
+    let known = settings(&case.taken());
+    fs::remove_file(case.config())?;
+    let status = case.cli(&["status"])?.out;
+    assert!(status.contains("the list of \"putio-sync folders\"."));
+    let list = case.cli(&["folders"])?;
+    assert_eq!(list.code, Some(0), "{list:?}");
+    let list = list.out;
+    println!("{list}");
+    let line = |start: &str| {
+        let mut lines = list.lines().map(str::trim);
+        let found = lines.find_map(|line| line.strip_prefix(start));
+        found.unwrap_or_else(|| panic!("no {start} in {list}"))
+    };
+    let (local, rest) = line("films | download | ")
+        .split_once(" ← ")
+        .expect("two folders");
+    let id = rest
+        .split("(ID ")
+        .nth(1)
+        .and_then(|id| id.split(')').next());
+    let account = line("[folders.").split('.').next().expect("an account");
+    let pair = format!(
+        "[folders.{account}.pairs.films]\nlocal = {local}\nremote = {}\nmode = 'download'\nexclude = {}\n",
+        id.expect("an ID"),
+        line("Exclude: ")
+    );
+    fs::write(case.config(), &pair)?;
+    // Sync names the line that the example does not have.
+    let status = case.cli(&["status"])?.out;
+    assert!(status.contains("Set download_limit_kib to"), "{status}");
+    let limit = list.split("Download limit: ").nth(1);
+    let limit = limit
+        .and_then(|rest| rest.split(' ').next())
+        .expect("a limit");
+    fs::write(
+        case.config(),
+        format!("download_limit_kib = {limit}\n{pair}"),
+    )?;
+    let seen = daemon.call(Command::Snapshot)?;
+    assert_eq!(seen.download_limit_kib, 90_000);
+    assert_eq!(settings(&case.taken()), known);
+    case.arrive("a.mkv");
+    case.arrive("next.mkv");
+    assert_eq!(case.cli(&["folders", "retry", "films"])?.code, Some(0));
+    until("next.mkv", || Ok(case.has("next.mkv")))?;
+    assert!(!case.has("a.mkv"));
+    Ok(())
 }
 
 /// A command that writes the file, and an edit at the same moment.
