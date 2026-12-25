@@ -3,7 +3,7 @@
 
 use super::{Boundary, Downloads, Journal, invalid, scope, sql};
 use crate::filenames::{Directory, key};
-use crate::folders::{Catalog, PlanItem, Successor};
+use crate::folders::{Catalog, PlanItem, Shared, Successor};
 use crate::planner::{Action, Baseline, Version};
 use crate::profile::operation::{Operation, Outcome};
 use crate::profile::reads::Digest;
@@ -84,7 +84,8 @@ impl Downloads {
                 ..Renewed::default()
             };
         }
-        let files = catalog.files_in(&gone.iter().map(|(folder, _)| *folder).collect());
+        let known = |id| self.files.contains_key(&id);
+        let files = catalog.files_in(&gone.iter().map(|(folder, _)| *folder).collect(), known);
         let mut claims = BTreeMap::<u64, Vec<_>>::new();
         for (folder, op) in gone {
             let Some(&(id, name)) = files.get(&(folder, key(&op.mapping.remote))) else {
@@ -226,16 +227,17 @@ impl Journal {
     }
 
     /// Name the files that wait because nothing tells which known file they replace: put.io lists
-    /// several items with one path, or several known files had that path.
+    /// several items with one path, or several known files had that path. Return the items of each
+    /// path that put.io lists more than once.
     pub(in crate::profile) fn hold_shared(
         &self,
         scope: &[u8],
         catalog: &Catalog,
         gone: &Gone,
         items: &mut [PlanItem],
-    ) {
+    ) -> Shared {
         if gone.is_empty() {
-            return;
+            return Shared::new();
         }
         let place = |item: &PlanItem| {
             let id = item.remote.filter(|_| item.action == Action::Download)?;
@@ -248,19 +250,30 @@ impl Journal {
         let held: Vec<_> = items.iter().map(place).collect();
         let folders: BTreeSet<_> = held.iter().flatten().map(|(parent, _)| *parent).collect();
         if folders.is_empty() {
-            return;
+            return Shared::new();
         }
-        let alone = catalog.files_in(&folders);
+        let mut shared = BTreeSet::new();
+        let pair = self.downloads.get(scope);
+        let known = |id| pair.is_some_and(|pair| pair.files.contains_key(&id));
+        let alone = catalog.files_in(&folders, known);
         let renewed = self.renewed(scope, catalog).successors;
         let renewed: BTreeSet<_> = renewed.iter().map(|next| next.mapping.id).collect();
         let cancelled = self.cancelled(scope, catalog);
         for (item, place) in items.iter_mut().zip(held) {
             let known = |id: &u64| renewed.contains(id) || cancelled.contains(id);
-            if place.is_some_and(|place| {
-                !alone.contains_key(&place) || !item.remote.as_ref().is_some_and(known)
-            }) {
+            let Some(place) = place else {
+                continue;
+            };
+            if !alone.contains_key(&place) {
+                item.action = Action::SamePath;
+                shared.insert(place);
+            } else if !item.remote.as_ref().is_some_and(known) {
                 item.action = Action::SamePath;
             }
+        }
+        match shared.is_empty() {
+            true => Shared::new(),
+            false => catalog.items_at(shared),
         }
     }
 
