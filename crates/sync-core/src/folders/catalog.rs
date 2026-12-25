@@ -171,7 +171,7 @@ impl Catalog {
     }
 
     /// The folder and the name of a file.
-    pub(super) fn place(&self, id: u64) -> Option<(u64, &str)> {
+    pub(crate) fn place(&self, id: u64) -> Option<(u64, &str)> {
         let entry = self.entries.get(&id).filter(|entry| !entry.directory)?;
         let name = entry.path.file_name()?.to_str()?;
         Some((entry.parent?, name))
@@ -244,7 +244,7 @@ impl Catalog {
     }
 
     /// Every folder above an item, from the bottom.
-    fn above(&self, id: u64) -> impl Iterator<Item = (u64, &Node)> {
+    pub(super) fn above(&self, id: u64) -> impl Iterator<Item = (u64, &Node)> {
         let up = |node: &Node| Some((node.parent?, self.entries.get(&node.parent?)?));
         let first = self.entries.get(&id).and_then(up);
         std::iter::successors(first, move |(_, node)| up(node))

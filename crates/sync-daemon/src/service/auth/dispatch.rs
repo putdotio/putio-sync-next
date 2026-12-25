@@ -537,6 +537,7 @@ impl Owner {
             }
             Command::Preview { account, .. }
             | Command::Plan { account, .. }
+            | Command::Problems { account }
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
             | Command::Retry { account, .. }
@@ -546,6 +547,7 @@ impl Owner {
                 return Err(super::changed());
             }
             Command::Snapshot
+            | Command::Problems { .. }
             | Command::SetLimit { .. }
             | Command::Stop
             | Command::End

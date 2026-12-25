@@ -27,6 +27,7 @@ mod downloads;
 pub use downloads::Schedule;
 mod folders;
 mod pace;
+mod problems;
 #[cfg(feature = "fixture")]
 mod recovery;
 #[cfg(test)]
@@ -202,6 +203,7 @@ fn serve(
                         revision: revision + 1,
                         download_limit_kib: kib,
                         warning: None,
+                        problems: 0,
                         folders: None,
                         answer: None,
                     });
@@ -209,6 +211,9 @@ fn serve(
                 if let Some(snapshot) = &volatile {
                     return Ok(snapshot.clone());
                 }
+            }
+            if let Some(reply) = fetches.pages(&owner, &profile, &command) {
+                return reply.map_err(|error| error.to_string());
             }
             let command = owner
                 .prepare_upload(&mut profile, command, &runtime)
@@ -247,7 +252,7 @@ fn serve(
             let pending = owner
                 .glance(&profile)
                 .map(|mut snapshot| {
-                    fetches.show(&mut snapshot);
+                    fetches.show(&profile, &mut snapshot);
                     snapshot.warning.get_or_insert_with(|| {
                         "Another command is running. This is the last known state.".into()
                     });
@@ -270,12 +275,8 @@ fn serve(
                 _ => (),
             }
             let result = result.map(|mut snapshot| {
-                fetches.show(&mut snapshot);
-                if !snapshot.stopped {
-                    let looking = fetches.looking(&snapshot);
-                    let warning = snapshot.warning.or_else(|| fetches.warning(&profile));
-                    snapshot.warning = warning.or(looking);
-                }
+                let line = fetches.show(&profile, &mut snapshot);
+                snapshot.warning = snapshot.warning.or(line);
                 snapshot
             });
             #[cfg(feature = "fixture")]
@@ -732,6 +733,7 @@ fn glance(
         account: None,
         user: None,
         link: None,
+        problems: 0,
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, None, None, None))
             .transpose()?,
@@ -809,6 +811,10 @@ fn handle(
             return Err(io::Error::other(
                 "Sign-in is unavailable in the settings fixture.",
             ));
+        }
+        Command::Problems { .. } => {
+            require()?;
+            None
         }
         Command::Folders => {
             require()?;
@@ -911,6 +917,7 @@ fn handle(
         revision,
         download_limit_kib,
         warning,
+        problems: 0,
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, choices, preview, plan))
             .transpose()?,
