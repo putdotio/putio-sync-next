@@ -70,6 +70,23 @@ pub struct Kept {
     pub reason: Reason,
 }
 
+/// Another put.io item that keeps this one away.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Twin {
+    pub listed: PathBuf,
+    pub folder: bool,
+}
+
+/// Why a folder cannot have its put.io name here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Taken {
+    /// No folder here can have such a name.
+    Never,
+    /// Something else here has it, or a file that Sync knows had it.
+    Here,
+    By(Twin),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reason {
     Edited,
@@ -106,9 +123,10 @@ pub enum Reason {
     /// Nothing tells why the file is not here. The next comparison can.
     Unclear,
     /// This computer needs another name for the folder, or another item has its name.
-    FolderName,
+    FolderName(Taken),
     /// put.io lists several items with this path, or one that can replace several known files.
-    SamePath,
+    /// Holds the other items.
+    SamePath(Vec<Twin>),
     /// put.io lists no checksum yet.
     Unlisted,
 }
@@ -118,7 +136,8 @@ pub(crate) struct Moves {
     /// Each file comes after the one that has its new name.
     pub ready: Vec<Move>,
     pub kept: Vec<Kept>,
-    /// The IDs of the `kept` files. Nothing arrives at their new places.
+    /// The IDs of the `kept` files, and of those that wait for a folder name. Nothing
+    /// arrives at their new places.
     pub staying: BTreeSet<u64>,
     /// The folder and the folded name of each file that will move or may still move. No new file
     /// can have that name yet.
@@ -207,6 +226,7 @@ pub(super) struct View<'a, 'o> {
     pub filters: &'a Filters,
     /// Files with an unfinished request or an unrecorded new ID.
     pub busy: &'a BTreeSet<u64>,
+    pub namesakes: &'a BTreeSet<u64>,
 }
 
 impl<'a> View<'a, '_> {
@@ -314,6 +334,11 @@ impl<'a> View<'a, '_> {
             };
             let keeps = keeps_name(&known.name.remote, name);
             if folder == known.folder && keeps {
+                continue;
+            }
+            let mut above = self.catalog.above(id);
+            if !self.namesakes.is_empty() && above.any(|(id, _)| self.namesakes.contains(&id)) {
+                found.staying.insert(id);
                 continue;
             }
             let (path, listed) = (known.path(), folder.join(name));

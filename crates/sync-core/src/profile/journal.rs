@@ -886,7 +886,10 @@ impl Journal {
         let pair = self.downloads.get(key);
         pair.is_some_and(|pair| {
             let mut files = pair.files.values();
-            files.any(|op| op.local_path().starts_with(folder))
+            files.any(|op| {
+                let path = op.local_path();
+                path.parent().is_some_and(|path| path.starts_with(folder))
+            })
         })
     }
 

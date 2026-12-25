@@ -193,7 +193,7 @@ fn details(added: &Addition) -> String {
                 "\nSkipped, because another file or folder is in the way, here or on put.io: {count}."
             ),
             Skipped::Name => format!(
-                "\nSkipped, because the name does not work here, or a folder here has it in other capitals: {count}."
+                "\nSkipped, because the name does not work here, or another file or folder has it, perhaps in other capitals: {count}."
             ),
             Skipped::NoChecksum => format!("\nLater, when put.io has checked them: {count}."),
             Skipped::Excluded => {

@@ -307,6 +307,18 @@ impl Baseline {
         remote: &Observation<Remote>,
         remaining: usize,
     ) -> Result<Plan, Pause> {
+        self.plan_without(&BTreeSet::new(), current, local, remote, remaining)
+    }
+
+    /// Plan like `plan`, but these `namesakes` leave their names to other folders.
+    pub(crate) fn plan_without(
+        &self,
+        namesakes: &BTreeSet<u64>,
+        current: &Generation,
+        local: &Observation<Local>,
+        remote: &Observation<Remote>,
+        remaining: usize,
+    ) -> Result<Plan, Pause> {
         if self.directory != current.directory || self.revision != current.baseline {
             return Err(Pause::Stale);
         }
@@ -337,7 +349,7 @@ impl Baseline {
                 return Err(Pause::Invalid(Side::Remote));
             }
             *counts.entry(item.name.as_str()).or_default() += 1;
-            if item.kind == Kind::Directory {
+            if item.kind == Kind::Directory && !namesakes.contains(&item.id) {
                 *folders.entry(item.name.as_str()).or_default() += 1;
             }
         }
@@ -351,6 +363,7 @@ impl Baseline {
             if self.names.get(id).is_none()
                 && let Some(existing) = locals.get(item.name.as_str())
                 && existing.kind != Kind::Reserved
+                && (existing.kind != Kind::Directory || !namesakes.contains(&id))
                 && self.names.reverse(&item.name).is_none()
                 && (existing.kind != Kind::Directory
                     || item.kind == Kind::Directory
@@ -384,7 +397,7 @@ impl Baseline {
             .filter(|item| !self.owns(item, &remotes))
             .map(|item| item.name.as_str());
         // Files in a folder download only while the folder keeps its put.io name.
-        let folder = |id| remotes[&id].kind == Kind::Directory;
+        let folder = |id| remotes[&id].kind == Kind::Directory && !namesakes.contains(&id);
         let ordered = siblings.iter().copied();
         let names = self.names.plan_first(folder, ordered, unowned, remaining);
         for (id, name) in siblings {
