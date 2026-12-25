@@ -143,7 +143,7 @@ mod tests {
                 let mut partial = ClientOptions::new()
                     .security_qos_flags(SECURITY_IDENTIFICATION)
                     .open(name(id))?;
-                partial.write_all(b"[11,").await?;
+                partial.write_all(format!("[{},", wire::VERSION).as_bytes()).await?;
                 let outcome = listener
                     .serve_next(|_| panic!("partial request dispatched"))
                     .await?;
@@ -258,7 +258,9 @@ mod tests {
                         let bytes = timeout(Duration::from_secs(4), read(&mut client)).await??;
                         assert_eq!(wire::receive::<Reply>(&bytes[..])?.unwrap_err(), "response");
                     } else {
-                        client.write_all(b"[11,").await?;
+                        client
+                            .write_all(format!("[{},", wire::VERSION).as_bytes())
+                            .await?;
                     }
                     let result = timeout(Duration::from_secs(5), server).await??;
                     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);

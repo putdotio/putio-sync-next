@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub stopped: bool,
     pub operation: Option<Operation>,
     pub account: Option<u64>,
+    /// The name of the signed-in put.io user, once put.io sent it.
+    pub user: Option<String>,
     pub link: Option<DeviceLink>,
     pub revision: u64,
     pub download_limit_kib: u32,
