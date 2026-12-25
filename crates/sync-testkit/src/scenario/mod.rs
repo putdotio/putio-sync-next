@@ -167,6 +167,20 @@ fn crash_mid_save(root: &Path, daemon: &mut Process, phase: &str) -> io::Result<
     fs::remove_file(root.join("hold"))
 }
 
+/// The revision and the settings text that Sync uses. The record can also name a save that runs.
+fn in_use(db: &Path) -> io::Result<(String, String)> {
+    let record = fs::read_to_string(db)?;
+    let (revision, text) = record.split_once('\n').ok_or(io::ErrorKind::InvalidData)?;
+    let text = match text.strip_prefix('\0') {
+        Some(json) => serde_json::from_str::<serde_json::Value>(json)?["active"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .to_owned(),
+        None => text.to_owned(),
+    };
+    Ok((revision.to_owned(), text))
+}
+
 fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     let config = root.join("config.toml");
     let pending = root.join("config.pending");
@@ -177,7 +191,7 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
     require(
         fs::read_to_string(&config)? == saved
             && fs::read_to_string(&pending)? == old
-            && fs::read_to_string(&db)? == format!("4\n{old}"),
+            && in_use(&db)? == ("4".into(), old),
         "Wrong files at post-exchange crash.",
     )?;
     let mut daemon = owner(root, "Revision 5 | Download limit: 999 KiB/s")?;
@@ -197,7 +211,7 @@ fn exchange_race(root: &Path, mut daemon: Process) -> io::Result<()> {
         require(
             fs::read_to_string(&config)? == INITIAL.replace("100", "777")
                 && fs::read_to_string(&pending)? == INITIAL.replace("100", "666")
-                && fs::read_to_string(&db)? == format!("5\n{saved}"),
+                && in_use(&db)? == ("5".into(), saved.clone()),
             "Lost a conflicting version.",
         )
     };
