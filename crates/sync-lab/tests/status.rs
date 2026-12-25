@@ -454,6 +454,46 @@ fn a_folder_with_the_name_of_a_file_names_the_file() -> io::Result<()> {
     Ok(())
 }
 
+/// The next check of put.io sees the new name. Nothing here asks for one.
+#[test]
+fn files_with_one_name_arrive_by_themselves_after_a_rename() -> io::Result<()> {
+    for renamed in [0, 1] {
+        let mut old = 0;
+        let mut case = Case::new(|library, remote| {
+            old = library.file(remote, "film.mkv", 1_000);
+        })?;
+        case.lab.downloads = Some((2, Duration::from_millis(400)));
+        let daemon = case.pair()?;
+        wait(&daemon, "not up to date", at(State::UpToDate))?;
+        let new = case.put(|library| {
+            library.remove(old)?;
+            let new = [2_000, 3_000].map(|size| library.file(case.remote, "film.mkv", size));
+            io::Result::Ok(new)
+        })?;
+        let held = |pair: &Pair| counts(pair) == [2, 0, 2, 0];
+        let pair = wait(&daemon, "not held back", held)?;
+        assert_eq!(pair.state, Some(State::UpToDateWithProblems));
+        assert_eq!((pair.problems, pair.downloads), (1, None));
+        let found = finds(&daemon, &[(Reason::SamePath, 2)])?;
+        assert!(found[0].text.contains("film.mkv"), "{found:?}");
+        assert_eq!(fs::metadata(case.local.join("film.mkv"))?.len(), 1_000);
+
+        case.put(|library| library.rename(new[renamed], "other.mkv"))?;
+        let pair = wait(&daemon, "still waits", at(State::UpToDate))?;
+        assert_eq!(counts(&pair), [2, 2, 0, 0]);
+        for (at, id) in new.into_iter().enumerate() {
+            let name = if at == renamed {
+                "other.mkv"
+            } else {
+                "film.mkv"
+            };
+            let bytes = case.put(|library| library.bytes(id))?;
+            assert_eq!(fs::read(case.local.join(name))?, bytes, "{name}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_file_that_stays_at_its_old_place_is_one_problem() -> io::Result<()> {
     let mut ids = Vec::new();
