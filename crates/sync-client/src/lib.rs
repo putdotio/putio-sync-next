@@ -10,8 +10,8 @@ pub mod wire;
 pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, check_profile, end_other_version,
-    received, request, respond,
+    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end, check_profile, received,
+    request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -396,28 +396,25 @@ mod unix {
         exchange(connect(profile)?, command)
     }
 
-    /// Ask the service of another version to end. A service of this version goes on.
-    pub fn end_other_version(profile: &Path) -> io::Result<()> {
+    /// Send one command. When `ends` accepts the error, the process that gave it gets SIGTERM.
+    pub fn call_or_end(
+        profile: &Path,
+        command: Command,
+        ends: impl Fn(&io::Error) -> bool,
+    ) -> io::Result<Snapshot> {
         use nix::sys::signal::{Signal, kill};
         use nix::sys::socket::{getsockopt, sockopt};
         let stream = connect(profile)?;
         #[cfg(target_os = "macos")]
-        let id = getsockopt(&stream, sockopt::LocalPeerPid)?;
+        let id = getsockopt(&stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
         #[cfg(target_os = "linux")]
         let id = getsockopt(&stream, sockopt::PeerCredentials)?.pid();
-        match exchange(stream, Command::Snapshot) {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => (),
-            result => return result.map(drop),
-        }
-        if id <= 1 {
-            return Err(io::Error::other(
-                "Another version of Sync still runs, and this program cannot end it. Restart the computer.",
-            ));
-        }
-        match kill(nix::unistd::Pid::from_raw(id), Signal::SIGTERM) {
-            Err(nix::errno::Errno::ESRCH) => Ok(()),
-            result => Ok(result?),
-        }
+        exchange(stream, command).inspect_err(|error| {
+            if id > 1 && ends(error) {
+                let id = nix::unistd::Pid::from_raw(id);
+                let _ = kill(id, Signal::SIGTERM);
+            }
+        })
     }
 
     pub struct Responder(UnixStream);

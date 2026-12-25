@@ -29,6 +29,9 @@ impl Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self::Failed(match error.kind() {
+            io::ErrorKind::Unsupported if sync_client::wire::newer(&error) => {
+                "A newer version of Sync runs. Update putio-sync, then try again.".into()
+            }
             io::ErrorKind::Unsupported => {
                 "Another version of Sync still runs. Run \"putio-sync start\" to replace it.".into()
             }

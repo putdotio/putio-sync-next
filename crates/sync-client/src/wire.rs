@@ -11,6 +11,23 @@ use std::io::{self, Read, Write};
 pub const VERSION: u16 = 15;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
+#[derive(Debug)]
+struct OtherVersion(u16);
+
+impl std::fmt::Display for OtherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The app and the Sync service have different versions. Restart the service.")
+    }
+}
+
+impl std::error::Error for OtherVersion {}
+
+/// Whether the other side has a later version than this program.
+pub fn newer(error: &io::Error) -> bool {
+    let other = error.get_ref().and_then(|error| error.downcast_ref());
+    other.is_some_and(|OtherVersion(version)| *version > VERSION)
+}
+
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
     let mut frame = serde_json::to_vec(&(VERSION, message))?;
     frame.push(b'\n');
@@ -50,7 +67,7 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
     if version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "The app and the Sync service have different versions. Restart the service.",
+            OtherVersion(version),
         ));
     }
     let (_, message): (u16, T) = serde_json::from_slice(&bytes)?;

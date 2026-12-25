@@ -177,6 +177,23 @@ fn other_version(sync: &Installed, version: &str) -> io::Result<Child> {
 }
 
 #[test]
+fn only_stop_ends_a_newer_service() -> io::Result<()> {
+    let sync = installed(Library::new(14))?;
+    sync.start()?;
+    sync.kill()?;
+    let newer = other_version(&sync, "9999")?;
+    for command in ["start", "status", "folders"] {
+        let refused = sync.cli(&[command])?;
+        assert_eq!(refused.code, Some(1), "{refused:?}");
+        assert!(refused.err.contains("Update putio-sync"), "{refused:?}");
+    }
+    assert_eq!(sync.cli(&["stop"])?, done(STOPPED));
+    assert_eq!(answer(newer)?.code, None, "no signal");
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    Ok(())
+}
+
+#[test]
 fn a_failed_test_leaves_no_process() -> io::Result<()> {
     let sync = installed(Library::new(16))?;
     sync.start()?;

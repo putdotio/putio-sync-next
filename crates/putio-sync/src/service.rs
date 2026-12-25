@@ -9,7 +9,7 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile, end_other_version,
+    Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end, check_profile, wire,
 };
 
 const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
@@ -113,18 +113,16 @@ impl Service {
         }
     }
 
-    /// Like [`Self::ask`], but a service of another version gets a signal to end.
-    fn tell(&self, command: Command) -> Result<Option<Snapshot>, Failure> {
-        let error = match call(&self.profile, command) {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                end_other_version(&self.profile).err()
-            }
-            Err(error) => Some(error),
-            Ok(snapshot) => return Ok(Some(snapshot)),
-        };
-        match error.filter(|error| !self.absent(error)) {
-            Some(error) => Err(self.explain(error)),
-            None => Ok(None),
+    /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
+    fn tell(
+        &self,
+        command: Command,
+        ends: fn(&io::Error) -> bool,
+    ) -> Result<Option<Snapshot>, Failure> {
+        match call_or_end(&self.profile, command, ends) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error) if ends(&error) || self.absent(&error) => Ok(None),
+            Err(error) => Err(self.explain(error)),
         }
     }
 
@@ -277,7 +275,10 @@ impl Service {
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if self.tell(Command::Start)?.is_some() {
+            let older = |error: &io::Error| {
+                error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
+            };
+            if self.tell(Command::Start, older)?.is_some() {
                 return Ok(());
             }
             match self.saved("--clear-stopped")? {
@@ -290,9 +291,10 @@ impl Service {
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
     pub fn stop(&self) -> Result<bool, Failure> {
+        let other = |error: &io::Error| error.kind() == io::ErrorKind::Unsupported;
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if self.tell(Command::End)?.is_some() {
+            if self.tell(Command::End, other)?.is_some() {
                 return Ok(true);
             }
             match self.saved("--set-stopped")? {
