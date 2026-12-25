@@ -385,7 +385,7 @@ fn a_too_large_folder_is_refused_and_the_others_go_on() -> io::Result<()> {
         assert_eq!(refusal, Refusal::TooLarge);
     }
     let warning = daemon.call(Command::Snapshot)?.warning.unwrap_or_default();
-    assert!(!warning.contains("limit"), "{warning}");
+    assert!(!warning.contains("more than"), "{warning}");
     lab.cloud.library(|library| library.file(films, "a.mkv", 5));
     wait("the other pair stopped", || here.join("a.mkv").exists());
     Ok(())
