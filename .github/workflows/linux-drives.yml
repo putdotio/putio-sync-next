@@ -8,12 +8,23 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - crates/putio-sdk/Cargo.toml
+      - crates/putio-sdk/src/**
+      - crates/sync-client/Cargo.toml
+      - crates/sync-client/src/**
       - crates/sync-core/Cargo.toml
-      - crates/sync-core/src/folders/**
-      - crates/sync-core/src/profile.rs
-      - crates/sync-core/src/profile/**
+      - crates/sync-core/src/**
+      - crates/sync-daemon/Cargo.toml
+      - crates/sync-daemon/src/**
+      - '!crates/sync-daemon/src/service/auth/media/tests.rs'
+      - '!crates/sync-daemon/src/service/auth/media/tests/**'
       - crates/sync-lab/Cargo.toml
+      - crates/sync-lab/src/bin/lab-daemon.rs
+      - crates/sync-lab/src/cloud.rs
+      - crates/sync-lab/src/host.rs
       - crates/sync-lab/src/lib.rs
+      - crates/sync-lab/src/library.rs
+      - crates/sync-lab/src/meter.rs
       - crates/sync-lab/tests/drives.rs
   push:
     branches: [main]
