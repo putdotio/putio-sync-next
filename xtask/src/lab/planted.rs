@@ -93,6 +93,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: EDITED,
+        name: "a scan uses an edit that waits",
+        file: PROFILE,
+        from: "let settings = parse(&self.active)?",
+        to: "let settings = parse(&self.config()?)?",
+        catch: Catch::Test("edits", "an_edit_never_stops_downloads_and_says_what_waits"),
+    },
+    Bug {
+        breaks: EDITED,
         name: "an edit that waits stops downloads",
         file: PROFILE,
         from: "let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
@@ -778,7 +786,7 @@ const BUGS: &[Bug] = &[
         name: "publishing deletes a file that the user just saved there",
         file: OPERATION,
         from: "        let mut replaced = None;\n",
-        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
+        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::saved_settings(&self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
     },
     Bug {
