@@ -690,6 +690,71 @@ fn an_undo_never_runs_after_stop() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_file_in_its_place_is_never_recorded_after_stop() -> io::Result<()> {
+    for replaces in [false, true] {
+        let (mut pair, request) = Pair::interrupted(replaces, Boundary::Installed)?;
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        pair.profile.stop(true)?;
+        let now = SystemTime::now();
+        assert!(pair.profile.finish_fetch(fetched, now, |_| Ok(())).is_err());
+        let read = || Source::new(pair.catalog.clone(), Default::default());
+        let started = pair.profile.start_fetch(7, &request, now, read, |_| Ok(()));
+        assert!(started.is_err());
+        assert!(pair.profile.operation(7, &request)?.claimed());
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+        pair.profile.stop(false)?;
+        assert_eq!(pair.survey()?, []);
+        let outcome = pair.profile.operation(7, &request)?.outcome;
+        assert!(matches!(outcome, Outcome::Recovered(_)), "{outcome:?}");
+        assert_eq!(std::fs::read(pair.local.join("a"))?, b"new");
+    }
+    Ok(())
+}
+
+/// The new file is still in private storage, so nothing at its name can hold back the undo.
+#[test]
+fn an_odd_item_at_the_name_never_blocks_an_undo_before_the_move() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    for (replaces, item) in [
+        (false, "folder"),
+        (false, "symlink"),
+        (false, "unreadable"),
+        (true, "folder"),
+        (true, "symlink"),
+        (true, "unreadable"),
+        (true, "hard link"),
+    ] {
+        let case = format!("{replaces} {item}");
+        let (mut pair, request) = Pair::interrupted(replaces, Boundary::Ambiguous)?;
+        let (file, other) = (pair.local.join("a"), pair.local.with_file_name("other"));
+        if item != "hard link" {
+            let _ = std::fs::remove_file(&file);
+        }
+        match item {
+            "folder" => std::fs::create_dir(&file)?,
+            "symlink" => {
+                std::fs::write(&other, b"mine")?;
+                symlink(&other, &file)?;
+            }
+            "unreadable" => {
+                std::fs::write(&file, b"mine")?;
+                std::fs::set_permissions(&file, PermissionsExt::from_mode(0o000))?;
+            }
+            _ => std::fs::hard_link(&file, &other)?,
+        }
+        let inode = || std::fs::symlink_metadata(&file).map(|found| found.ino());
+        let before = inode()?;
+        for _ in 0..2 {
+            assert_eq!(pair.stuck()?, [""; 0], "{case}");
+            assert!(!pair.profile.operation(7, &request)?.claimed(), "{case}");
+            pair = pair.reopen()?;
+        }
+        assert_eq!(inode()?, before, "{case}");
+    }
+    Ok(())
+}
+
 /// No download-only survey would ever undo this one.
 #[test]
 fn an_undo_that_failed_before_a_change_to_two_way_still_ends() -> io::Result<()> {
@@ -1060,16 +1125,16 @@ fn a_file_in_its_place_stays_there_until_it_is_recorded() -> io::Result<()> {
             pair = pair.reopen()?;
             assert!(pair.profile.operation(7, &request)?.claimed());
         }
-        assert_eq!(pair.survey()?, []);
-        let outcome = pair.profile.operation(7, &request)?.outcome;
-        let Outcome::Recovered(receipt) = outcome else {
-            panic!("{outcome:?}");
-        };
-        let op = pair.profile.operation(7, &request)?;
-        let saved = pair.profile.reads.saved(op.root().1, receipt.identity)?;
-        assert!(saved.is_some(), "a later scan reads the file again");
+        let fetched = pair.fetch_apart(&request, b"unused")?;
+        let now = SystemTime::now();
+        let outcome = pair.profile.finish_fetch(fetched, now, |_| Ok(()))?.outcome;
+        assert!(matches!(outcome, Outcome::Recovered(_)), "{outcome:?}");
         assert_eq!(std::fs::read(&file)?, b"new");
-        assert_eq!(pair.reopen()?.survey()?, []);
+        // The recovery saved what it read, so no later scan reads the file again.
+        let mut pair = pair.reopen()?;
+        assert_eq!(pair.survey()?, []);
+        pair.profile.reads.wait_idle();
+        assert_eq!(pair.profile.reads.attempts(), 0, "{replaces}");
     }
     Ok(())
 }

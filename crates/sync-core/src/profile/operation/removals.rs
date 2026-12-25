@@ -946,13 +946,15 @@ impl Profile {
 
     /// Finish an interrupted update whose files are all in their final places.
     fn record_arrived(&mut self, op: &Operation, dir: &File) -> io::Result<bool> {
+        if !self.left_stage(op) {
+            return Ok(false);
+        }
         let Some(scratch) = self.cancellation_scratch(op)? else {
             return Ok(false);
         };
         let file = op.receipt().ok_or_else(stale)?;
         let kept = self.seen.receipt(&scratch, &op.backup())?;
         if self.seen.receipt(dir, &op.mapping.local)? != Some(file)
-            || self.seen.receipt(&scratch, &op.stage())?.is_some()
             || kept.is_some_and(|kept| op.change != Change::Replace(kept))
         {
             return Ok(false);
