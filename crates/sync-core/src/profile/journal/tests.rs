@@ -428,6 +428,14 @@ fn a_profile_that_saved_a_device_number_is_called_an_earlier_one() -> io::Result
     let dir = profile()?;
     let meta = fs::metadata(dir.path())?;
     let saved = format!(r#"{{"device":{},"inode":{}}}"#, meta.dev(), meta.ino());
+    let id: Value = serde_json::from_str(&saved)?;
+    let root = json!({"id": id, "parents": [id], "marker": FIRST});
+    let checkpoint = json!({
+        "active": "download_limit_kib = 100\n",
+        "bindings": {"7": {"films": {"root": root, "paused": false}}},
+        "prepared": null,
+    });
+    fs::write(dir.path().join("sync.db"), format!("1\n\0{checkpoint}"))?;
     let change = "UPDATE runtime SET location=?1";
     let db = database(dir.path());
     db.execute(change, [saved.into_bytes()]).unwrap();

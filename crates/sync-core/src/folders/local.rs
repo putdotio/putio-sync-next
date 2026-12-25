@@ -527,6 +527,17 @@ impl std::error::Error for RootOpen {
     }
 }
 
+fn root_error(error: io::Error) -> io::Error {
+    #[cfg(target_os = "linux")]
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<linux::Unidentified>())
+    {
+        return error;
+    }
+    io::Error::new(error.kind(), RootOpen(error))
+}
+
 pub fn root_was_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound && error.get_ref().is_some_and(|e| e.is::<RootOpen>())
 }
@@ -813,7 +824,7 @@ impl Root {
         if path.iter().any(staging_name) {
             return Err(io::Error::other("Choose a folder outside private staging."));
         }
-        let (dir, parents) = open(path).map_err(|e| io::Error::new(e.kind(), RootOpen(e)))?;
+        let (dir, parents) = open(path).map_err(root_error)?;
         let id = identity(&dir)?;
         if let Some(original) = expected {
             original.check_identity(&id)?;
