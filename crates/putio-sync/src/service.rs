@@ -12,7 +12,6 @@ use sync_client::{
     Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile, end_other_version,
 };
 
-const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -21,6 +20,25 @@ const NAME: &str = "io.put.sync";
 
 pub struct Service {
     profile: PathBuf,
+}
+
+/// Why no service answers.
+#[derive(Clone, Copy, Debug)]
+pub enum Off {
+    Stopped,
+    Idle,
+    /// A service starts or ends at this moment.
+    Changing,
+}
+
+impl Off {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".",
+            Self::Idle => "Sync is not running. Run \"putio-sync start\".",
+            Self::Changing => "Sync starts or ends now. Try again in a moment.",
+        }
+    }
 }
 
 enum Saved {
@@ -213,7 +231,7 @@ impl Service {
     fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
         match status.code() {
             Some(OWNED) => Ok(()),
-            Some(0) => Err(Failure::Failed(STOPPED_TEXT.into())),
+            Some(0) => Err(Failure::Failed(Off::Stopped.text().into())),
             _ => Err(self.log_says(log)),
         }
     }
@@ -304,22 +322,21 @@ impl Service {
         Err(slow())
     }
 
-    pub fn status(&self) -> Result<Snapshot, Failure> {
+    pub fn status(&self) -> Result<Result<Snapshot, Off>, Failure> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                return Ok(snapshot);
+                return Ok(Ok(snapshot));
             }
-            let text = match self.saved("--is-stopped") {
-                Ok(Saved::Stopped) => STOPPED_TEXT,
+            return Ok(Err(match self.saved("--is-stopped") {
+                Ok(Saved::Stopped) => Off::Stopped,
                 Ok(Saved::Busy) if Instant::now() < deadline => {
                     thread::sleep(POLL);
                     continue;
                 }
-                Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.",
-                _ => "Sync is not running. Run \"putio-sync start\".",
-            };
-            return Err(Failure::NotRunning(text.into()));
+                Ok(Saved::Busy) => Off::Changing,
+                _ => Off::Idle,
+            }));
         }
     }
 }

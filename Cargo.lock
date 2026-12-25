@@ -1423,6 +1423,8 @@ dependencies = [
 name = "putio-sync"
 version = "0.0.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "sync-client",
  "sync-testkit",
  "tokio",

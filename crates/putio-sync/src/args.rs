@@ -9,7 +9,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("restore", "Sign in again with the saved sign-in"),
     ("start", "Start Sync, also after \"stop\""),
     ("stop", "End Sync and keep it off until \"start\""),
-    ("status", "Show what Sync does now"),
+    ("status [--json]", "Show what Sync does now"),
+    ("problems [--json]", "Show what holds files back"),
     ("plan NAME", "Show what Sync would change"),
     (
         "set-limit KIB REVISION",
@@ -51,7 +52,7 @@ pub fn help() -> String {
         text.push_str(&format!("  {usage:<40}{purpose}\n"));
     }
     text.push_str(
-        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
+        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  --json           One JSON document. Accept new fields and values in it\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run\n            (status and problems)",
     );
     text
 }
@@ -64,6 +65,9 @@ pub fn wrong(args: &[String]) -> Failure {
     let known: Vec<_> = known.into_iter().filter(same).collect();
     Failure::Usage(match known.as_slice() {
         [] if name == "operation" => "Wrong arguments for \"operation\".".into(),
+        [] if name == "--json" => {
+            format!("\"--json\" works only with \"status\" and \"problems\". {HINT}")
+        }
         [] if name.starts_with('-') => format!("Unknown option \"{name}\". {HINT}"),
         [] => format!("Unknown command \"{name}\". {HINT}"),
         [usage] if *usage == name => format!("\"{name}\" takes no arguments. {HINT}"),

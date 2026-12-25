@@ -36,6 +36,7 @@ const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 const SHORT: &str = "crates/putio-sync/src/short.rs";
+const SCREENS: &str = "crates/putio-sync/src/status.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
@@ -86,6 +87,22 @@ const BUGS: &[Bug] = &[
         from: "return Ok((account, seen.revision));",
         to: "return Ok((account, 1));",
         catch: Catch::Test("short", "a_folder_name_is_enough_for_every_folder_command"),
+    },
+    Bug {
+        breaks: "the list of problems is complete",
+        name: "a list that another client ended is not read again",
+        file: SHORT,
+        from: "Err(_) if tries < TRIES => continue 'list,",
+        to: "Err(_) if tries < TRIES => return Ok(items),",
+        catch: Catch::Test("screens", "a_list_that_another_client_ends_is_read_again_in_full"),
+    },
+    Bug {
+        breaks: "a name cannot change the terminal",
+        name: "JSON prints hidden characters as they are",
+        file: SCREENS,
+        from: "match hidden(c) && c != '\\n' {",
+        to: "match false && hidden(c) {",
+        catch: Catch::Test("screens", "a_name_cannot_forge_a_line_and_json_keeps_it_exactly"),
     },
     Bug {
         breaks: ALONE,

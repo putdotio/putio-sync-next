@@ -5,7 +5,7 @@ use std::io;
 pub enum Failure {
     Failed(String),
     Usage(String),
-    /// The answer of `status` when no service runs.
+    /// The answer of `status` and `problems` when no service runs.
     NotRunning(String),
 }
 
