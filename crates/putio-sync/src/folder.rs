@@ -222,19 +222,19 @@ fn changed(pair: &Changed) -> String {
     };
     if let Some(before) = &pair.before {
         if before.local != now.local {
-            text.push_str(&format!("\nThe local folder was {}.", short(&before.local)));
+            text.push_str(&format!(
+                "\nThe local folder was {}. Sync deletes nothing there.",
+                short(&before.local)
+            ));
         }
         if before.remote != now.remote {
             text.push_str(&match &before.remote_path {
                 Some(path) => {
                     let path = one_line(&path.display().to_string());
-                    format!("\nThe put.io folder was {path}.")
+                    format!("\nThe put.io folder was {path}. Files from there stay here.")
                 }
-                None => "\nThe put.io folder was another one.".into(),
+                None => "\nThe put.io folder was another one. Files from there stay here.".into(),
             });
-        }
-        if (&before.local, before.remote) != (&now.local, now.remote) {
-            text.push_str("\nFiles that are here already stay, also in the folder from before.");
         }
     }
     if pair.two_way {

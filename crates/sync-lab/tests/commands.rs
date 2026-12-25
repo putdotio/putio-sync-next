@@ -995,8 +995,7 @@ impl Pairs {
 }
 
 const REVIEW: &str = "Changed: films
-  The local folder was ~/films.
-  Files that are here already stay, also in the folder from before.
+  The local folder was ~/films. Sync deletes nothing there.
   Download /Films to ~/drive/films: 3 files, 3 KB.
   ~/drive/films does not exist yet. Sync creates it.
   Deleted here before, and downloaded again: 1 file.
@@ -1202,10 +1201,9 @@ fn apply_never_mixes_what_sync_knows_about_two_folders() -> io::Result<()> {
     let shown = text(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     let expected = "Changed: films
-  The put.io folder was /Films.
-  Files that are here already stay, also in the folder from before.
+  The put.io folder was /Films. Files from there stay here.
   Download /Shows to ~/films: 1 file, 1 KB.
-  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Skipped, because another file or folder is in the way, here or on put.io: 2 files.
 
 Renamed: old is now music
   Nothing downloads again. Files that you deleted here stay deleted.
