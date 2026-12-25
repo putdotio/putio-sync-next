@@ -84,7 +84,8 @@ impl Downloads {
                 ..Renewed::default()
             };
         }
-        let files = catalog.files_in(&gone.iter().map(|(folder, _)| *folder).collect());
+        let known = |id| self.files.contains_key(&id);
+        let files = catalog.files_in(&gone.iter().map(|(folder, _)| *folder).collect(), known);
         let mut claims = BTreeMap::<u64, Vec<_>>::new();
         for (folder, op) in gone {
             let Some(&(id, name)) = files.get(&(folder, key(&op.mapping.remote))) else {
@@ -252,7 +253,9 @@ impl Journal {
             return Shared::new();
         }
         let mut shared = BTreeSet::new();
-        let alone = catalog.files_in(&folders);
+        let pair = self.downloads.get(scope);
+        let known = |id| pair.is_some_and(|pair| pair.files.contains_key(&id));
+        let alone = catalog.files_in(&folders, known);
         let renewed = self.renewed(scope, catalog).successors;
         let renewed: BTreeSet<_> = renewed.iter().map(|next| next.mapping.id).collect();
         let cancelled = self.cancelled(scope, catalog);

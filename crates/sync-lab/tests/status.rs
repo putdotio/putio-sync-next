@@ -578,6 +578,42 @@ fn a_new_folder_with_the_name_of_a_deleted_file_arrives() -> io::Result<()> {
     Ok(())
 }
 
+/// The other file still has its ID, so only one file here can have the new version.
+#[test]
+fn a_new_version_beside_a_file_with_the_same_name_arrives() -> io::Result<()> {
+    for at_first in [0, 1] {
+        let mut old = Vec::new();
+        let case = Case::new(|library, remote| {
+            old.extend([1_000, 1_100].map(|size| library.file(remote, "film.mkv", size)));
+        })?;
+        let daemon = case.pair()?;
+        wait(&daemon, "not up to date", at(State::UpToDate))?;
+        let sizes = || -> io::Result<Vec<u64>> {
+            let files = fs::read_dir(&case.local)?.map(|entry| entry?.metadata());
+            let files = files.collect::<io::Result<Vec<_>>>()?;
+            let files = files
+                .iter()
+                .filter(|file| file.is_file() && file.len() >= 1_000);
+            let mut sizes: Vec<_> = files.map(|file| file.len()).collect();
+            sizes.sort_unstable();
+            Ok(sizes)
+        };
+        assert_eq!(sizes()?, [1_000, 1_100]);
+        case.put(|library| library.overwrite(old[at_first], 2_000))?;
+        look_again(&daemon)?;
+        let stays = [1_100, 1_000][at_first];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sizes()? != [stays, 2_000] {
+            let (found, _) = problems(&daemon)?;
+            assert!(Instant::now() < deadline, "{:?} {found:?}", sizes()?);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pair = wait(&daemon, "not settled", at(State::UpToDate))?;
+        assert_eq!(counts(&pair), [2, 2, 0, 0]);
+    }
+    Ok(())
+}
+
 #[test]
 fn the_advice_for_two_folders_with_one_name_works() -> io::Result<()> {
     for renamed in [0, 1] {

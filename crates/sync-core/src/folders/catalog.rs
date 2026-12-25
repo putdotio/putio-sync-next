@@ -239,22 +239,32 @@ impl Catalog {
     }
 
     /// The files in these folders, by folder and folded name. A name that two items share names
-    /// no file.
-    pub(crate) fn files_in(&self, folders: &BTreeSet<u64>) -> BTreeMap<(u64, String), (u64, &str)> {
-        let mut found = BTreeMap::new();
+    /// no file, but a `known` file leaves its name to an unknown one.
+    pub(crate) fn files_in(
+        &self,
+        folders: &BTreeSet<u64>,
+        known: impl Fn(u64) -> bool,
+    ) -> BTreeMap<(u64, String), (u64, &str)> {
+        let mut found = BTreeMap::<_, (bool, Option<(u64, &str)>)>::new();
         for (&id, node) in &self.entries {
             let parent = node.parent.filter(|id| folders.contains(id));
             let name = node.path.file_name().and_then(|name| name.to_str());
             if let (Some(parent), Some(name)) = (parent, name) {
-                let file = (!node.directory).then_some((id, name));
+                let next = (known(id), (!node.directory).then_some((id, name)));
                 found
                     .entry((parent, crate::filenames::key(name)))
-                    .and_modify(|other| *other = None)
-                    .or_insert(file);
+                    .and_modify(|other| match (other.0, next.0) {
+                        (true, false) => *other = next,
+                        (false, true) => (),
+                        _ => other.1 = None,
+                    })
+                    .or_insert(next);
             }
         }
         let found = found.into_iter();
-        found.filter_map(|(at, file)| Some((at, file?))).collect()
+        found
+            .filter_map(|(at, (_, file))| Some((at, file?)))
+            .collect()
     }
 
     /// Every item at these places, by folder and folded name.

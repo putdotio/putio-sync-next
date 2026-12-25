@@ -778,6 +778,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("status", "a_new_folder_with_the_name_of_a_deleted_file_arrives"),
     },
     Bug {
+        breaks: DONE,
+        name: "a known file hides the new version of another one",
+        file: NAMES,
+        from: "(true, false) => *other = next,",
+        to: "(true, false) => other.1 = None,",
+        catch: Catch::Test("status", "a_new_version_beside_a_file_with_the_same_name_arrives"),
+    },
+    Bug {
         breaks: REVIEW,
         name: "Enter alone starts a download",
         file: FOLDER,
