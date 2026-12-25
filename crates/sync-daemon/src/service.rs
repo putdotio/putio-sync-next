@@ -70,15 +70,50 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
             std::process::exit(0);
         });
     }
+    let background = matches!(mode, Mode::Background(_));
+    let headless = matches!(mode, Mode::Token);
+    let ready = match prepare(root, network, headless) {
+        Err(error) if background => return background::refused(root, error),
+        ready => ready?,
+    };
+    let Ready {
+        profile,
+        owner,
+        runtime,
+        schedule,
+    } = ready;
+    if background && profile.runtime()?.1 {
+        eprintln!("{}", background::ENDS);
+        return Ok(());
+    }
+    let log = match mode {
+        Mode::Step => return step(root, profile, owner, &runtime),
+        Mode::Background(log) => Some(log),
+        Mode::Plain | Mode::Token => None,
+    };
+    let listener = match listen(root) {
+        Err(error) if log.is_some() => return background::refused(root, error),
+        listener => listener?,
+    };
+    if log.is_some() {
+        eprintln!("Sync starts.");
+    }
+    serve(root, listener, profile, owner, runtime, schedule, log)
+}
+
+struct Ready {
+    profile: Profile,
+    owner: auth::Owner,
+    runtime: tokio::runtime::Runtime,
+    schedule: Option<Schedule>,
+}
+
+fn prepare(root: &Path, network: Network, headless: bool) -> io::Result<Ready> {
     #[cfg(feature = "fixture")]
     let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))
         .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
     #[cfg(not(feature = "fixture"))]
     let profile = Profile::open(root)?;
-    if matches!(mode, Mode::Background(_)) && profile.runtime()?.1 {
-        eprintln!("{}", background::ENDS);
-        return Ok(());
-    }
     #[cfg(feature = "fixture")]
     let catalog = {
         sync_testkit::connect_fixture(root)
@@ -93,14 +128,24 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let headless = matches!(mode, Mode::Token);
     let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
-    let log = match mode {
-        Mode::Step => return step(root, profile, owner, &runtime),
-        Mode::Background(log) => Some(log),
-        Mode::Plain | Mode::Token => None,
-    };
-    serve(root, profile, owner, runtime, schedule, log)
+    Ok(Ready {
+        profile,
+        owner,
+        runtime,
+        schedule,
+    })
+}
+
+fn listen(root: &Path) -> io::Result<UnixListener> {
+    let socket = root.join(SOCKET);
+    match fs::symlink_metadata(&socket) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
+        Ok(_) => return Err(background::taken(root, SOCKET)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    UnixListener::bind(socket)
 }
 
 /// Answer the commands on the standard input until the client closes it.
@@ -131,20 +176,13 @@ fn step(
 
 fn serve(
     root: &Path,
+    listener: UnixListener,
     mut profile: Profile,
     mut owner: auth::Owner,
     runtime: tokio::runtime::Runtime,
     schedule: Option<Schedule>,
     mut log: Option<background::Log>,
 ) -> io::Result<()> {
-    let socket = root.join(SOCKET);
-    match fs::symlink_metadata(&socket) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
-        Ok(_) => return Err(io::Error::other("The service socket path is occupied.")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(socket)?;
     #[cfg(feature = "drop-persistence")]
     let mut volatile = None;
     #[cfg(feature = "fixture")]
@@ -240,6 +278,7 @@ fn serve(
                         revision: revision + 1,
                         download_limit_kib: kib,
                         warning: None,
+                        notice: None,
                         problems: 0,
                         folders: None,
                         answer: None,
@@ -249,7 +288,7 @@ fn serve(
                     return Ok(snapshot.clone());
                 }
             }
-            if let Some(reply) = fetches.pages(&owner, &profile, &command) {
+            if let Some(reply) = fetches.pages(&owner, &mut profile, &command) {
                 return reply.map_err(|error| error.to_string());
             }
             let command = owner
@@ -290,9 +329,10 @@ fn serve(
                 .glance(&profile)
                 .map(|mut snapshot| {
                     fetches.show(&profile, &mut snapshot);
-                    snapshot.warning.get_or_insert_with(|| {
-                        "Another command is running. This is the last known state.".into()
-                    });
+                    let known = "Another command is running. This is the last known state.";
+                    for line in [&mut snapshot.warning, &mut snapshot.notice] {
+                        line.get_or_insert_with(|| known.into());
+                    }
                     snapshot
                 })
                 .map_err(|error| error.to_string());
@@ -779,6 +819,7 @@ fn glance(
         revision,
         download_limit_kib,
         warning,
+        notice: None,
         operation,
         account: None,
         user: None,
@@ -967,6 +1008,7 @@ fn handle(
         revision,
         download_limit_kib,
         warning,
+        notice: None,
         problems: 0,
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, choices, preview, plan))

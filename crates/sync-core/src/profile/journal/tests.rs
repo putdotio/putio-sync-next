@@ -43,7 +43,11 @@ fn refusal(dir: &Path) -> io::Result<String> {
     .err()
     .expect("refused profile");
     assert_eq!(files(dir)?, before, "{error}");
-    Ok(error.to_string())
+    let text = error.to_string();
+    if [EARLIER, NEWER].contains(&text.as_str()) {
+        assert!(crate::profile::refusal(dir, &error).stays, "{text}");
+    }
+    Ok(text)
 }
 
 fn receipt() -> Value {
@@ -440,7 +444,27 @@ fn a_profile_that_saved_a_device_number_is_called_an_earlier_one() -> io::Result
     let db = database(dir.path());
     db.execute(change, [saved.into_bytes()]).unwrap();
     assert_eq!(refusal(dir.path())?, EARLIER);
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_is_not_recognized_can_be_the_right_one_later() -> io::Result<()> {
+    let dir = profile()?;
+    let db = database(dir.path());
+    let saved: Vec<u8> = db
+        .query_row("SELECT location FROM runtime", [], |row| row.get(0))
+        .unwrap();
+    let change = "UPDATE runtime SET location=?1";
     db.execute(change, [vec![1_u8]]).unwrap();
-    assert_ne!(refusal(dir.path())?, EARLIER);
+    let error = Profile::open(dir.path()).err().expect("refused profile");
+    let refusal = crate::profile::refusal(dir.path(), &error);
+    assert!(
+        refusal.text.contains("does not recognize"),
+        "{}",
+        refusal.text
+    );
+    assert!(!refusal.stays);
+    db.execute(change, [saved]).unwrap();
+    drop(Profile::open(dir.path())?);
     Ok(())
 }

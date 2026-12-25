@@ -308,6 +308,14 @@ impl Owner {
         Ok(snapshot)
     }
 
+    /// The state now, also with what is wrong in the settings.
+    pub(in crate::service) fn look(&self, profile: &mut Profile) -> io::Result<Snapshot> {
+        let broken = profile.refresh().err().map(|error| error.to_string());
+        let mut snapshot = self.glance(profile)?;
+        snapshot.warning = snapshot.warning.or(broken);
+        Ok(snapshot)
+    }
+
     pub(in crate::service) async fn resume(&mut self, profile: &mut Profile) -> io::Result<()> {
         if profile.runtime()?.1 {
             return Ok(());

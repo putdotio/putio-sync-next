@@ -1,17 +1,20 @@
 use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
-use crate::service::Service;
+use crate::service::{Off, Service};
 use crate::short::{Short, one_line};
+use crate::status::{problems, status};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
 
+const LOST: &str = "Disconnected. Reconnecting…";
+
 /// Characters that can move the cursor, change the terminal or reorder the text around them.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -283,7 +286,8 @@ fn describe(snapshot: Snapshot) -> String {
     text
 }
 
-fn watch(profile: &Path) -> io::Result<()> {
+fn watch(service: &Service) -> io::Result<()> {
+    let profile = service.profile();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Open the TUI in a terminal."));
     }
@@ -298,9 +302,13 @@ fn watch(profile: &Path) -> io::Result<()> {
     let mut previous = String::new();
     let mut message = String::new();
     let mut proposal: Option<Snapshot> = None;
+    let mut lost: Option<(Instant, String)> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
+                if lost.take().is_some() {
+                    message.clear();
+                }
                 let shown = proposal.as_ref();
                 if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
                     render(shown)
@@ -311,7 +319,20 @@ fn watch(profile: &Path) -> io::Result<()> {
             }
             Err(_) => {
                 proposal = None;
-                "Disconnected. Reconnecting…".to_owned()
+                let fresh = lost.take();
+                let fresh = fresh.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
+                let (since, why) = fresh.unwrap_or_else(|| {
+                    let off = service.off();
+                    let why = match off {
+                        Off::Stopped => off.text(),
+                        Off::Because(_) => format!("{LOST}\n{}", visible(&off.text())),
+                        Off::Idle | Off::Changing => LOST.into(),
+                    };
+                    (Instant::now(), why)
+                });
+                let shown = format!("{why}{message}");
+                lost = Some((since, why));
+                shown
             }
         };
         if previous != current {
@@ -323,7 +344,9 @@ fn watch(profile: &Path) -> io::Result<()> {
             Ok(line) => {
                 message.clear();
                 proposal = None;
-                if line.trim() != "status" {
+                if lost.is_some() {
+                    message.push_str("\nThis command was not sent, because Sync is not running.");
+                } else if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
@@ -478,7 +501,14 @@ fn operation(args: &[String]) -> Option<Command> {
 enum Task {
     Start,
     Stop,
-    Status,
+    Status {
+        json: bool,
+    },
+    Problems {
+        json: bool,
+    },
+    /// What the test scenarios read.
+    Snapshot,
     Short(Short, String),
     Login,
     Logout,
@@ -521,7 +551,11 @@ fn task(args: &[String]) -> Result<Task, Failure> {
         },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
-        ["status"] => Task::Status,
+        ["status"] => Task::Status { json: false },
+        ["problems"] => Task::Problems { json: false },
+        ["status", "--json"] | ["--json", "status"] => Task::Status { json: true },
+        ["problems", "--json"] | ["--json", "problems"] => Task::Problems { json: true },
+        ["snapshot"] => Task::Snapshot,
         ["login"] => Task::Login,
         ["logout"] => Task::Logout,
         ["tui"] => Task::Watch,
@@ -552,7 +586,12 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
             say("Stopped. Sync stays off until you run \"putio-sync start\".")
         }
         Task::Stop => say("Sync was never started here, so there is nothing to stop."),
-        Task::Status => say(&describe(service.status()?)),
+        Task::Status { json } => status(&service, json),
+        Task::Problems { json } => problems(&service, json),
+        Task::Snapshot => match service.status()? {
+            Ok(snapshot) => say(&describe(snapshot)),
+            Err(off) => Err(Failure::NotRunning(off.text())),
+        },
         Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
         Task::Logout => {
@@ -563,7 +602,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
         Task::Watch => {
             service.join()?;
-            Ok(watch(service.profile())?)
+            Ok(watch(&service)?)
         }
         Task::Send(command) => say(&describe(service.send(command)?)),
     }
@@ -637,6 +676,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         revision: 1,
         download_limit_kib: 100,
         warning: None,
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
@@ -729,6 +769,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             revision: 1,
             download_limit_kib: 100,
             warning: None,
+            notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
                 account: 7,
@@ -834,6 +875,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         revision: 1,
         download_limit_kib: 100,
         warning: Some(format!("First {name}\nSecond {name}")),
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,

@@ -73,7 +73,8 @@ fn isolated_owner() -> io::Result<()> {
     } else {
         Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
     };
-    crate::service::serve(profile, state, owner, runtime, None, None)
+    let listener = crate::service::listen(profile)?;
+    crate::service::serve(profile, listener, state, owner, runtime, None, None)
 }
 
 fn isolated(path: &Path, profile: &Path) -> Command {
@@ -822,7 +823,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     login(8)?;
     // put.io answered with the name of account 7.
     assert_eq!(user()?, (Some(8), None));
-    let status = cli(&["status"], true)?;
+    let status = cli(&["snapshot"], true)?;
     assert!(status.contains("account 8.") && !status.contains("Films"));
     cli(&["folders", "apply", &stale], false)?;
     cli(&["folders", "preview", "7", "2", "proposed"], false)?;

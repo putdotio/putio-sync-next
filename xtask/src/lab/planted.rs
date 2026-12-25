@@ -37,6 +37,7 @@ const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 const SHORT: &str = "crates/putio-sync/src/short.rs";
+const SCREENS: &str = "crates/putio-sync/src/status.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
@@ -127,6 +128,22 @@ const BUGS: &[Bug] = &[
         from: "return Ok((account, seen.revision));",
         to: "return Ok((account, 1));",
         catch: Catch::Test("short", "a_folder_name_is_enough_for_every_folder_command"),
+    },
+    Bug {
+        breaks: "the list of problems is complete",
+        name: "a list that another client ended is not read again",
+        file: SHORT,
+        from: "Err(_) if tries < TRIES => continue 'list,",
+        to: "Err(_) if tries < TRIES => return Ok(items),",
+        catch: Catch::Test("screens", "a_list_that_another_client_ends_is_read_again_in_full"),
+    },
+    Bug {
+        breaks: "a name cannot change the terminal",
+        name: "JSON prints hidden characters as they are",
+        file: SCREENS,
+        from: "match hidden(c) && c != '\\n' {",
+        to: "match false && hidden(c) {",
+        catch: Catch::Test("screens", "a_name_cannot_forge_a_line_and_json_keeps_it_exactly"),
     },
     Bug {
         breaks: ALONE,
@@ -364,7 +381,7 @@ const BUGS: &[Bug] = &[
         breaks: WAIT,
         name: "a wait that is too long stays saved when the profile opens",
         file: JOURNAL,
-        from: "Deadlines::read(&tx, scope, SystemTime::now())?;",
+        from: "Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;",
         to: "let _ = scope;",
         catch: Catch::Core("profile::journal::tests::opening_a_profile_starts_the_last_hour_of_both_saved_waits"),
     },
@@ -622,8 +639,8 @@ const BUGS: &[Bug] = &[
         breaks: "a deleted file returns when the user asks for it",
         name: "a restart forgets which files to restore",
         file: JOURNAL,
-        from: "        load_restores(&tx, &mut downloads)?;\n",
-        to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
+        from: "        load_restores(&tx, &mut downloads).map_err(unreadable)?;\n",
+        to: "        load_restores(&tx, &mut BTreeMap::new()).map_err(unreadable)?;\n",
         catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
     },
     Bug {

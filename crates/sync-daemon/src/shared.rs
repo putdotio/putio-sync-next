@@ -114,6 +114,7 @@ impl Settings {
             revision: self.revision,
             download_limit_kib: limit::read_only_limit(&self.text).map_err(|e| e.to_string())?,
             warning: None,
+            notice: None,
             problems: 0,
             folders: None,
             answer: None,
