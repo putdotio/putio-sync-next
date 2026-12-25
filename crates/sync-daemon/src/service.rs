@@ -70,20 +70,50 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
             std::process::exit(0);
         });
     }
-    #[cfg(feature = "fixture")]
-    let opened = Profile::open_with(root, |phase| recovery::barrier(root, phase))
-        .inspect_err(|_| eprintln!("Opening fixture profile failed."));
-    #[cfg(not(feature = "fixture"))]
-    let opened = Profile::open(root);
     let background = matches!(mode, Mode::Background(_));
-    let profile = match opened {
+    let headless = matches!(mode, Mode::Token);
+    let ready = match prepare(root, network, headless) {
         Err(error) if background => return background::refused(root, error),
-        opened => opened?,
+        ready => ready?,
     };
+    let Ready {
+        profile,
+        owner,
+        runtime,
+        schedule,
+    } = ready;
     if background && profile.runtime()?.1 {
         eprintln!("{}", background::ENDS);
         return Ok(());
     }
+    let log = match mode {
+        Mode::Step => return step(root, profile, owner, &runtime),
+        Mode::Background(log) => Some(log),
+        Mode::Plain | Mode::Token => None,
+    };
+    let listener = match listen(root) {
+        Err(error) if log.is_some() => return background::refused(root, error),
+        listener => listener?,
+    };
+    if log.is_some() {
+        eprintln!("Sync starts.");
+    }
+    serve(root, listener, profile, owner, runtime, schedule, log)
+}
+
+struct Ready {
+    profile: Profile,
+    owner: auth::Owner,
+    runtime: tokio::runtime::Runtime,
+    schedule: Option<Schedule>,
+}
+
+fn prepare(root: &Path, network: Network, headless: bool) -> io::Result<Ready> {
+    #[cfg(feature = "fixture")]
+    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))
+        .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
+    #[cfg(not(feature = "fixture"))]
+    let profile = Profile::open(root)?;
     #[cfg(feature = "fixture")]
     let catalog = {
         sync_testkit::connect_fixture(root)
@@ -98,21 +128,13 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let headless = matches!(mode, Mode::Token);
     let owner = auth::Owner::open(root, headless, catalog, &profile, network)?;
-    let log = match mode {
-        Mode::Step => return step(root, profile, owner, &runtime),
-        Mode::Background(log) => Some(log),
-        Mode::Plain | Mode::Token => None,
-    };
-    let listener = match listen(root) {
-        Err(error) if log.is_some() => return background::refused(root, error),
-        listener => listener?,
-    };
-    if log.is_some() {
-        eprintln!("Sync starts.");
-    }
-    serve(root, listener, profile, owner, runtime, schedule, log)
+    Ok(Ready {
+        profile,
+        owner,
+        runtime,
+        schedule,
+    })
 }
 
 fn listen(root: &Path) -> io::Result<UnixListener> {

@@ -246,8 +246,19 @@ impl Service {
             return Err(self.taken(LOG));
         }
         let path = path.display();
+        let user = fs::metadata(&self.profile).map(|meta| meta.uid());
+        let own = match (&meta, user) {
+            (Ok(meta), Ok(user)) => meta.uid() == user,
+            _ => true,
+        };
         let closed = || {
-            let text = format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"");
+            let text = if own {
+                format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"")
+            } else {
+                format!(
+                    "Sync has no access to \"{path}\", because it belongs to another user. Run: sudo chown \"$(id -un)\" \"{path}\""
+                )
+            };
             Failure::Failed(format!("{text}. {THEN}"))
         };
         if meta.as_ref().is_ok_and(|meta| meta.mode() & 0o600 != 0o600) {
@@ -365,7 +376,10 @@ impl Service {
             if self.tell(Command::Start, older)?.is_some() {
                 return Ok(());
             }
-            match self.saved("--clear-stopped")? {
+            let saved = self
+                .saved("--clear-stopped")
+                .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
+            match saved {
                 Saved::Busy => thread::sleep(POLL),
                 _ => return self.join().map(drop),
             }
@@ -403,12 +417,7 @@ impl Service {
         let Some(why) = why else {
             return Off::Ended;
         };
-        let then = if why.contains("\"putio-sync start\"") {
-            String::new()
-        } else {
-            format!(" {THEN}")
-        };
-        Off::Because(format!("Sync is not running. {why}{then}"))
+        Off::Because(format!("Sync is not running. {}", then_start(&why)))
     }
 
     pub fn status(&self) -> Result<Snapshot, Failure> {
@@ -495,6 +504,15 @@ impl Drop for Link<'_> {
             drop(child.stdin.take());
             let _ = child.wait();
         }
+    }
+}
+
+/// End a reason with the command that the user needs after the repair.
+fn then_start(why: &str) -> String {
+    if why.contains("\"putio-sync start\"") {
+        why.to_owned()
+    } else {
+        format!("{why} {THEN}")
     }
 }
 

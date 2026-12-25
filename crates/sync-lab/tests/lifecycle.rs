@@ -10,7 +10,7 @@ use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::{Command, Snapshot, call};
+use sync_client::{Command, REFUSED, Snapshot, State, call};
 use sync_lab::installed::{IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
 use sync_lab::{ACCOUNT, Library};
 
@@ -284,7 +284,7 @@ fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
     let taken = |name: &str| format!("Another file has the name \"{name}\"");
     let newer = "A newer version of Sync saved this profile.".to_owned();
     type Break<'a> = &'a dyn Fn() -> io::Result<()>;
-    let cases: [(&str, Break, String); 14] = [
+    let cases: [(&str, Break, String); 16] = [
         (
             "broken sync.db",
             &|| write("sync.db", b"x"),
@@ -329,6 +329,24 @@ fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
             "closed sync.db",
             &|| mode("sync.db", 0o000),
             closed("sync.db"),
+        ),
+        (
+            "closed sync.db beside a file of the user",
+            &|| {
+                write("a-note.txt", b"mine")?;
+                mode("a-note.txt", 0o444)?;
+                mode("sync.db", 0o000)
+            },
+            closed("sync.db"),
+        ),
+        (
+            "closed journal beside a file of the user",
+            &|| {
+                write("a-note.txt", b"mine")?;
+                mode("a-note.txt", 0o444)?;
+                mode("runtime.sqlite", 0o000)
+            },
+            closed("runtime.sqlite"),
         ),
         (
             "read-only log",
@@ -447,6 +465,163 @@ fn a_command_for_a_stopped_sync_names_the_cause_once() -> io::Result<()> {
     Ok(())
 }
 
+/// A backup tool can leave a link, and a user can make a folder with the same name.
+#[test]
+fn a_link_or_a_folder_in_the_place_of_a_file_ends_the_service() -> io::Result<()> {
+    let sync = installed(Library::new(25))?;
+    let profile = sync.profile();
+    let away = profile.with_file_name("moved away");
+    let folder = |path: &Path| fs::create_dir(path);
+    let link = |path: &Path| {
+        fs::rename(path, &away)?;
+        std::os::unix::fs::symlink(&away, path)
+    };
+    let broken_link = |path: &Path| std::os::unix::fs::symlink("/nowhere/at/all", path);
+    let check = |name: &str, what: &str| -> io::Result<()> {
+        assert_eq!(background(&sync, &profile)?, Some(0), "{name}: {what}");
+        let status = sync.cli(&["status"])?;
+        assert_eq!(status.code, Some(3), "{name}, {what}: {status:?}");
+        let start = sync.cli(&["start"])?;
+        assert_eq!(start.code, Some(1), "{name}, {what}: {start:?}");
+        // `stop` saves its choice in these two.
+        if ["owner.lock", "runtime.sqlite"].contains(&name) {
+            let stop = sync.cli(&["stop"])?;
+            assert_eq!(stop.code, Some(1), "{name}, {what}: {stop:?}");
+            assert!(stop.err.contains("a link or a folder"), "{stop:?}");
+            assert!(!stop.err.contains("putio-sync start"), "{stop:?}");
+        }
+        for text in [status.out, start.err] {
+            if name == "sync.log" {
+                let wanted = "Another file has the name \"sync.log\"";
+                assert!(text.contains(wanted), "{what}: {text}");
+                continue;
+            }
+            let text = text.replace("/private/tmp/", "/tmp/");
+            let path = format!("\"{}\"", profile.join(name).display());
+            assert_eq!(text.matches(&path).count(), 1, "{name}, {what}: {text}");
+            assert!(
+                text.contains("a link or a folder"),
+                "{name}, {what}: {text}"
+            );
+            assert!(text.ends_with("Then run \"putio-sync start\".\n"), "{text}");
+        }
+        Ok(())
+    };
+
+    // Only the first start needs the settings file.
+    fs::create_dir_all(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    let config = profile.join("config.toml");
+    folder(&config)?;
+    check("config.toml", "a folder")?;
+    fs::remove_dir(&config)?;
+    broken_link(&config)?;
+    check("config.toml", "a broken link")?;
+    fs::remove_file(&config)?;
+    for name in ["owner.lock", "runtime.sqlite", "sync.log"] {
+        fs::remove_file(profile.join(name))?;
+    }
+
+    sync.start()?;
+    sync.kill()?;
+    let files = saved_files(&profile)?;
+    for name in ["sync.db", "owner.lock", "runtime.sqlite", "sync.log"] {
+        let path = profile.join(name);
+        link(&path)?;
+        check(name, "a link")?;
+        fs::remove_file(&path)?;
+        broken_link(&path)?;
+        check(name, "a broken link")?;
+        fs::remove_file(&path)?;
+        folder(&path)?;
+        check(name, "a folder")?;
+        restore(&profile, &files)?;
+        sync.start()?;
+        sync.kill()?;
+        restore(&profile, &files)?;
+    }
+
+    link(&config)?;
+    sync.start()?;
+    let status = sync.cli(&["status"])?;
+    assert!(status.out.contains("a link or a folder"), "{status:?}");
+    Ok(())
+}
+
+/// Each limit stops the start at another place.
+#[test]
+fn a_start_without_free_file_handles_gives_a_reason_and_fails() -> io::Result<()> {
+    let sync = installed(Library::new(26))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let log = profile.join("sync.log");
+    let script = sync.root.join("limited");
+    fs::write(
+        &script,
+        "#!/bin/sh\nulimit -n \"$1\"\nexec \"$(dirname \"$0\")/sync-daemon\" \"$2\" --background\n",
+    )?;
+    fs::set_permissions(&script, Permissions::from_mode(0o755))?;
+    let mut reasons = 0;
+    for limit in 5..40 {
+        fs::write(&log, "")?;
+        let mut shell = sync.command("limited");
+        let mut service = shell.arg(limit.to_string()).arg(&profile).spawn()?;
+        let mut code = None;
+        wait("the service neither ends nor starts", || {
+            code = service.try_wait()?;
+            Ok(code.is_some() || fs::read_to_string(&log)?.contains("Sync starts."))
+        })?;
+        let Some(code) = code else {
+            service.kill()?;
+            service.wait()?;
+            break;
+        };
+        assert_ne!(code.code(), Some(0), "{limit}");
+        let text = fs::read_to_string(&log)?;
+        if text.is_empty() {
+            continue;
+        }
+        let last = text.lines().last().unwrap_or_default();
+        assert!(last.starts_with(REFUSED), "{limit}: {text}");
+        assert!(
+            last.contains("Sync cannot use the folder"),
+            "{limit}: {text}"
+        );
+        assert!(!last.contains("os error"), "{limit}: {text}");
+        let status = sync.cli(&["status"])?;
+        assert!(
+            status.out.contains(&last[REFUSED.len()..]),
+            "{limit}: {status:?}"
+        );
+        reasons += 1;
+    }
+    assert!(reasons > 2, "only {reasons} starts were refused");
+    Ok(())
+}
+
+/// A stop that another command took back can end a daemon without a failure.
+#[test]
+fn a_service_that_ends_without_a_failure_is_not_called_stopped() -> io::Result<()> {
+    let sync = installed(Library::new(27))?;
+    sync.start()?;
+    sync.kill()?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("real");
+    fs::create_dir(&real)?;
+    fs::rename(&program, real.join("sync-daemon"))?;
+    fs::write(
+        &program,
+        "#!/bin/sh\nhere=$(dirname \"$0\")\nif [ \"$2\" = --background ] && mkdir \"$here/ended\"; then exit 0; fi\nexec \"$here/real/sync-daemon\" \"$@\"\n",
+    )?;
+    fs::set_permissions(&program, Permissions::from_mode(0o755))?;
+    let start = sync.cli(&["start"])?;
+    assert!(sync.root.join("ended").exists());
+    assert_eq!((start.code, &*start.err), (Some(0), ""), "{start:?}");
+    assert_eq!(sync.cli(&["status"])?.code, Some(0));
+    Ok(())
+}
+
 #[test]
 fn a_cause_that_can_pass_ends_the_service_with_a_failure() -> io::Result<()> {
     let sync = installed(Library::new(23))?;
@@ -469,10 +644,29 @@ fn a_cause_that_can_pass_ends_the_service_with_a_failure() -> io::Result<()> {
     for text in [sync.cli(&["status"])?.out, sync.cli(&["start"])?.err] {
         assert!(text.contains("does not recognize the folder"), "{text}");
         assert!(text.ends_with("Then run \"putio-sync start\".\n"), "{text}");
-        for wrong in ["damaged", "ename", "new one"] {
-            assert!(!text.contains(wrong), "{text}");
-        }
+        assert!(!text.contains("damaged"), "{text}");
+        assert!(!text.contains("restart"), "{text}");
     }
+
+    // A copy, as from a backup. The text names the way out.
+    let earlier = profile.with_file_name("earlier");
+    fs::rename(&profile, &earlier)?;
+    fs::create_dir(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    restore(&profile, &files)?;
+    assert_eq!(background(&sync, &profile)?, Some(1), "a copy");
+    let start = sync.cli(&["start"])?;
+    assert!(
+        start
+            .err
+            .contains("is a copy or comes from a backup, rename it"),
+        "{start:?}"
+    );
+    fs::rename(&profile, profile.with_file_name("the copy"))?;
+    sync.start()?;
+    sync.kill()?;
+    fs::remove_dir_all(&profile)?;
+    fs::rename(&earlier, &profile)?;
     restore(&profile, &files)?;
 
     let mut service = sync.command("sync-daemon");
@@ -516,7 +710,11 @@ fn a_renamed_profile_keeps_the_sign_in_and_the_files() -> io::Result<()> {
     let daemon = sync.lab.daemon()?;
     daemon.sign_in(&sync.lab.cloud)?;
     daemon.pair("films", &films, remote)?;
-    wait("no film", || Ok(films.join("film.mkv").exists()))?;
+    wait("the film is not recorded", || {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let pairs = folders.map(|folders| folders.pairs).unwrap_or_default();
+        Ok(pairs.iter().any(|pair| pair.state == Some(State::UpToDate)))
+    })?;
     drop(daemon);
     let healthy = fs::read(profile.join("sync.db"))?;
     fs::write(profile.join("sync.db"), "damaged")?;

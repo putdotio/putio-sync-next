@@ -272,30 +272,32 @@ pub(super) fn is_newer(root: &Path) -> bool {
 
 /// Contents that this version cannot read. The database and the system keep their own errors.
 fn unreadable(error: io::Error) -> io::Error {
-    let own = error
+    let sqlite = error
         .get_ref()
-        .is_some_and(|source| source.is::<rusqlite::Error>() || source.is::<super::Lasting>());
-    if own || error.raw_os_error().is_some() {
+        .is_some_and(|source| source.is::<rusqlite::Error>());
+    if sqlite || super::is_lasting(&error) || error.raw_os_error().is_some() {
         error
     } else {
         invalid()
     }
 }
 
-/// The cause is unclear: a disk can have its earlier number again after the next start.
+/// A copy, or a disk that is connected in another way. The second one can pass.
 fn moved(root: &Path) -> io::Error {
     let path = root.display();
     io::Error::other(format!(
-        "Sync does not recognize the folder \"{path}\". Its disk changed, or the folder is a copy. Nothing was changed. Connect the disk as before, or restart the computer."
+        "Sync does not recognize the folder \"{path}\", so it changed nothing. If only its disk is connected in another way, connect it as before. If the folder is a copy or comes from a backup, rename it, and add your folders again after the start. Your files stay, but files that you deleted on this computer can download again. Sync tells you if you must sign in again."
     ))
 }
 
-/// A backup tool or a user can put a link in the place of a file.
 fn check_file(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(super::occupied(path));
+    }
     let path = path.display();
-    if !meta.is_file() || meta.nlink() != 1 {
+    if meta.nlink() != 1 {
         return Err(super::lasting(format!(
-            "\"{path}\" is not a file, or it has a second name. Put a plain copy of the file there."
+            "\"{path}\" has a second name (hard link). Put a plain copy of the file there."
         )));
     }
     if meta.mode() & 0o077 != 0 {
@@ -486,6 +488,7 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
 /// Read the saved stop, after `change`. The caller owns the profile.
 pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
     let path = root.canonicalize()?.join("runtime.sqlite");
+    super::check_place(&path)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -530,6 +533,7 @@ impl Journal {
         super::lock(&directory)?;
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
+        super::check_place(&path)?;
         let meta = OpenOptions::new()
             .read(true)
             .write(true)
@@ -544,7 +548,7 @@ impl Journal {
             .open(&path)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => invalid(),
-                _ => error,
+                _ => super::name_closed(&path, error),
             })?
             .metadata()?;
         check_file(&path, &meta)?;
