@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::{Action, Command};
+use sync_client::{Action, Command, State};
 use sync_lab::{ACCOUNT, Cloud, Daemon, Fault, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -123,6 +123,23 @@ impl Case {
         let mut listed = self.listed()?;
         listed.remove(Path::new(name));
         self.wait("not synced", |found| Ok(*found == listed))
+    }
+
+    /// Wait until the daemon has looked at everything and has nothing left to do.
+    fn finished(&self, daemon: &Daemon) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let status = daemon.call(Command::Snapshot)?;
+            let mut pairs = status.folders.iter().flat_map(|folders| &folders.pairs);
+            let done = |pair: &sync_client::Pair| {
+                pair.downloads.is_none() && pair.state == Some(State::UpToDate)
+            };
+            if status.warning.is_none() && pairs.all(done) {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{status:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn synced(&self) -> io::Result<()> {
@@ -521,6 +538,90 @@ fn killed_daemons_continue_with_the_saved_bytes() -> io::Result<()> {
     }
     assert!(rounds > 2, "{rounds}");
     case.synced()?;
+    Ok(())
+}
+
+/// The inode and the time of its last rename, which a move away and back changes.
+fn place(path: &Path) -> Option<(u64, i64, i64)> {
+    let found = fs::symlink_metadata(path).ok()?;
+    Some((found.ino(), found.ctime(), found.ctime_nsec()))
+}
+
+/// Kill the daemon after a file has its name and before the journal records it. Freeze it on each
+/// arrival until the journal shows that moment. Return the path and the bytes of the file.
+fn killed_before_the_record(case: &Case, updates: bool) -> io::Result<(PathBuf, Vec<u8>)> {
+    let daemon = case.pair()?;
+    let journal = rusqlite::Connection::open(case.lab.profile().join("runtime.sqlite"));
+    let journal = journal.map_err(io::Error::other)?;
+    let films = case.lab.cloud.library(|library| library.tree(case.remote));
+    let mut film = films[Path::new("film.mkv")];
+    for round in 0..200 {
+        case.synced()?;
+        let name = if updates {
+            "film.mkv".into()
+        } else {
+            format!("{round}.mkv")
+        };
+        let path = case.local.join(&name);
+        let inode = || fs::symlink_metadata(&path).map(|found| found.ino()).ok();
+        let before = inode();
+        film = case.lab.cloud.library(|library| match updates {
+            true => library.overwrite(film, 60_000 + round),
+            false => Ok(library.file(case.remote, &name, 60_000)),
+        })?;
+        case.check(&daemon)?;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while inode().is_none_or(|now| Some(now) == before) {
+            assert!(Instant::now() < deadline, "no new version");
+            std::hint::spin_loop();
+        }
+        let process = daemon.id() as libc::pid_t;
+        // SAFETY: This is our own child, and nobody has waited for it.
+        unsafe { libc::kill(process, libc::SIGSTOP) };
+        let count = "SELECT count(*) FROM operations WHERE ambiguous=1";
+        let unrecorded = journal.query_row(count, [], |row| row.get::<_, u64>(0));
+        if unrecorded.is_ok_and(|count| count == 1) {
+            daemon.kill()?;
+            return Ok((path, case.lab.cloud.library(|library| library.bytes(film))?));
+        }
+        // SAFETY: The same child.
+        unsafe { libc::kill(process, libc::SIGCONT) };
+    }
+    panic!("the moment never came");
+}
+
+#[test]
+fn a_file_in_its_place_never_leaves_it_after_a_kill() -> io::Result<()> {
+    for updates in [false, true] {
+        let case = Case::new(1, HOUR, |library, remote| {
+            library.file(remote, "film.mkv", 50_000);
+        })?;
+        let (path, bytes) = killed_before_the_record(&case, updates)?;
+        let arrived = place(&path);
+        assert_eq!(fs::read(&path)?, bytes);
+        sent(&case.lab.cloud);
+        for pause in [0, 10, 40] {
+            let daemon = case.start()?;
+            thread::sleep(Duration::from_millis(pause));
+            daemon.kill()?;
+            assert_eq!(place(&path), arrived, "it left: {updates} {pause}");
+        }
+        let mut program = fs::File::options().append(true).open(&path)?;
+        let daemon = case.start()?;
+        case.check(&daemon)?;
+        case.finished(&daemon)?;
+        assert_eq!(place(&path), arrived, "it left: {updates}");
+        assert_eq!(sent(&case.lab.cloud), [""; 0]);
+        program.write_all(b" and an edit")?;
+        case.check(&daemon)?;
+        let edited = || Ok::<_, io::Error>(daemon.call(Command::Snapshot)?.warning);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !edited()?.is_some_and(|text| text.contains("You changed or replaced")) {
+            assert!(Instant::now() < deadline, "the edit is hidden");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(&path)?, [&bytes[..], b" and an edit"].concat());
+    }
     Ok(())
 }
 

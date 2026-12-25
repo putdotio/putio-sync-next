@@ -15,6 +15,7 @@ const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
 const REACH: &str = "crates/putio-sync/src/service.rs";
+const HOLD: &str = "crates/putio-sync/src/hold.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
 const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
@@ -66,6 +67,7 @@ struct Bug {
 
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
 const FILES: &str = "local files are never lost";
+const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
 const REMOTE: &str = "download-only never changes put.io";
 const DELETION: &str = "a failed listing never counts as a deletion";
@@ -74,6 +76,7 @@ const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
 const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
+const LOGIN: &str = "Sync starts at login as the user was told";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
 const LEAVES: &str = "a sign-out removes the saved sign-in without starting Sync";
@@ -597,6 +600,30 @@ const BUGS: &[Bug] = &[
         from: "} else if shown.problems > 0 || downloads.held > 0 {",
         to: "} else if false {",
         catch: Catch::Test("status", "one_cause_is_one_problem_with_the_number_of_its_files"),
+    },
+    Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version out of the folder",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Test("downloads", "a_file_in_its_place_never_leaves_it_after_a_kill"),
+    },
+    Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version away at some moment of a kill",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Downloads(&["arrived-files-stay", "only-new-files-transfer"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a restart takes a file of the user for the downloaded one",
+        file: REMOVALS,
+        from: "if self.seen.receipt(dir, &op.mapping.local)? != Some(file)\n",
+        to: "if self.seen.receipt(dir, &op.mapping.local)?.is_none()\n",
+        catch: Catch::Core("profile::operation::removals::tests::an_interrupted_update_never_hides_a_file_or_blocks_the_next_one"),
     },
     Bug {
         breaks: FILES,
@@ -1200,6 +1227,46 @@ const BUGS: &[Bug] = &[
         to: "pair.surveys = Backoff::default();",
         catch: Catch::Test("large", "own_files_can_fill_a_folder_and_leave_it_again"),
     },
+    Bug {
+        breaks: LOGIN,
+        name: "add says that a terminal can close whose logout ends Sync",
+        file: FOLDER,
+        from: "Some(false) => \" You can close",
+        to: "Some(_) => \" You can close",
+        catch: Catch::Test("autostart", "only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a start at login that the user turned off comes back",
+        file: REACH,
+        from: "login.filter(|login| !login.exists())?",
+        to: "login?",
+        catch: Catch::Test("autostart", "a_start_at_login_that_the_user_ended_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a signal ends the handover halfway",
+        file: HOLD,
+        from: "libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), &mut earlier)",
+        to: "libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals(), &mut earlier)",
+        catch: Catch::Test("autostart", "a_signal_never_ends_the_handover_halfway"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "start leaves a killed handover as it is",
+        file: REACH,
+        from: "self.own && self.profile.join(PROMISE).exists()",
+        to: "false && self.own && self.profile.join(PROMISE).exists()",
+        catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a service that add starts ignores every polite kill",
+        file: REACH,
+        from: "libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());",
+        to: "",
+        catch: Catch::Test("autostart", "a_service_that_starts_while_signals_wait_still_obeys_them"),
+    },
 ];
 
 impl Bug {
@@ -1404,7 +1471,11 @@ fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
 /// `only` picks the bugs with that text in their name, and `shard` one part of those.
 pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
     tear()?;
-    let bugs: Vec<_> = BUGS.iter().filter(|bug| bug.name.contains(only)).collect();
+    // These tests replace systemd.
+    let runs =
+        |bug: &&Bug| cfg!(target_os = "linux") || !matches!(bug.catch, Catch::Test("autostart", _));
+    let named = |bug: &&Bug| bug.name.contains(only);
+    let bugs: Vec<_> = BUGS.iter().filter(runs).filter(named).collect();
     if bugs.is_empty() {
         return Err(format!("No planted bug has {only:?} in its name."));
     }

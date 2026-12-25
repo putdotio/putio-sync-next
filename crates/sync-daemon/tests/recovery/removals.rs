@@ -10,6 +10,26 @@ fn rescan(revision: u64) -> Command {
     }
 }
 
+/// The first rescan after a crash finishes the interrupted download. It records a file that was
+/// already in its place before it looks for work, so it then has none.
+fn finished(
+    case: &Case,
+    phase: &str,
+    result: &sync_client::Snapshot,
+    request: &str,
+) -> io::Result<()> {
+    let wanted = if phase == "Installed" {
+        assert_eq!(result.operation, None);
+        Outcome::Recovered
+    } else {
+        let op = result.operation.as_ref().expect(phase);
+        assert_eq!(op.request, request);
+        Outcome::Committed
+    };
+    assert_eq!(case.status(op(request, Step::Inspect))?, wanted, "{phase}");
+    Ok(())
+}
+
 #[test]
 fn streamed_rescan_reopens_the_same_file_and_requests_only_the_suffix() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -1019,14 +1039,18 @@ fn recover_refresh(phase: &str, startup: bool) -> io::Result<()> {
     } else {
         rescan(2)
     })?;
-    let op = result.operation.unwrap();
-    assert_eq!(op.request, request);
-    let expected = if startup && matches!(phase, "Ambiguous" | "Backup" | "Installed") {
-        Outcome::Recovered
+    if startup {
+        let op = result.operation.as_ref().unwrap();
+        assert_eq!(op.request, request);
+        let expected = if matches!(phase, "Ambiguous" | "Backup" | "Installed") {
+            Outcome::Recovered
+        } else {
+            Outcome::Committed
+        };
+        assert_eq!(op.outcome, expected, "{phase}");
     } else {
-        Outcome::Committed
-    };
-    assert_eq!(op.outcome, expected, "{phase}");
+        finished(&case, phase, &result, &request)?;
+    }
     drop(owner);
     let owner = case.start()?;
     assert_eq!(case.call(rescan(2))?.cursor, result.cursor);
@@ -1056,9 +1080,7 @@ fn rescan_refresh_recovers_the_same_replacement() -> io::Result<()> {
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
         assert_ne!(request, FIRST);
         let result = case.call(rescan(2))?;
-        let op = result.operation.unwrap();
-        assert_eq!(op.request, request);
-        assert_eq!(op.outcome, Outcome::Committed);
+        finished(&case, phase, &result, &request)?;
         assert_eq!(
             fs::read(case.root.join(format!("{request}.previous")))?,
             b"old"
@@ -1653,7 +1675,7 @@ fn first_rescan_recovers_the_original_request_after_restart() -> io::Result<()> 
             );
         }
         let result = case.call(rescan(2))?;
-        assert_eq!(result.operation.unwrap().request, request);
+        finished(&case, phase, &result, &request)?;
         assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
         assert!(case.settled_plan()?.is_empty());
         drop(owner);
@@ -3016,12 +3038,16 @@ fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
             Some(original.metadata()?.ino())
         };
         let finished = case.call(rescan(2))?;
-        let applied = finished.operation.expect(phase);
-        assert_eq!(applied.request, pending.request);
-        assert!(matches!(
-            applied.outcome,
-            Outcome::Committed | Outcome::Recovered
-        ));
+        // The journal has no record of these two, although the file is in its place.
+        let arrived = matches!(phase, "Installed" | "Recording");
+        assert_eq!(finished.operation.is_none(), arrived, "{phase}");
+        let outcome = case.status(op(&pending.request, Step::Inspect))?;
+        assert_eq!(
+            outcome == Outcome::Recovered,
+            arrived,
+            "{phase}: {outcome:?}"
+        );
+        assert!(matches!(outcome, Outcome::Committed | Outcome::Recovered));
         assert!(!stage.try_exists()?);
         if let Some(inode) = inode {
             assert_eq!(target.metadata()?.ino(), inode);
