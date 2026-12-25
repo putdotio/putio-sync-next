@@ -2,8 +2,8 @@
 //! for each file, and each blocked file has a cause in the list of what Sync leaves alone.
 
 use super::plan::Poll;
-use super::{Catalog, Kept, Reason};
-use crate::filenames::Blocked;
+use super::{Catalog, Kept, PlanItem, Reason};
+use crate::filenames::{Blocked, key};
 use crate::planner::{Action, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,8 @@ pub struct Tally {
     pub deleted: u64,
     pub checking: u64,
     pub blocked: u64,
-    /// Every other file that is not here, by its ID, with its path here.
+    /// Every other file that is not here, by its ID, with its path here. The survey offers it, or
+    /// the next survey follows at once.
     pub missing: BTreeMap<u64, PathBuf>,
 }
 
@@ -27,15 +28,74 @@ fn renamed<'a>(here: &'a Path, listed: &'a Path) -> (PathBuf, PathBuf) {
     (cut(here), cut(listed))
 }
 
-/// Count every file once, and add the causes that hold files back to `kept`.
-/// `moved` tells whether the user moved a file here that still has the bytes that put.io lists.
+enum Stand<'a> {
+    /// The user moved the file, and its bytes are the ones that put.io lists.
+    Here,
+    /// A download or the next comparison follows.
+    Waits,
+    /// Something holds the file back, and this path names it best.
+    Held(Reason, &'a Path),
+}
+
+/// Where a file stands that is not at its place with the listed bytes.
+fn stand<'a>(scan: &'a Poll, catalog: &Catalog, item: &'a PlanItem, id: u64) -> Stand<'a> {
+    use Stand::{Held, Here};
+    let (path, version) = (item.path.as_path(), catalog.version(id));
+    if scan.unreadable.contains(path) {
+        return Held(Reason::Unreadable, path);
+    }
+    let own = scan.tracked.get(&id).filter(|own| own.here);
+    let occupied = item.action == Action::Blocked(Blocked::Occupied);
+    if let Some(away) = scan.away.get(&id) {
+        let same = version == Some(away.file.content.version);
+        return match scan.observed.content(&away.file) {
+            Some(Some(_)) if same => Here,
+            Some(None) if same => Held(Reason::Unreadable, &away.path),
+            _ if version.is_none() => Held(Reason::Unlisted, path),
+            _ if !away.folder => Held(Reason::FolderRemoved, &away.path),
+            _ if own.is_some() || occupied => Held(Reason::Conflict, path),
+            _ => Held(Reason::Moved, &away.path),
+        };
+    }
+    if !occupied && item.action != Action::Conflict {
+        return Held(Reason::Unclear, path);
+    }
+    let reason = match own.map(|own| own.file) {
+        _ if scan.unchecked.contains(&id) => Reason::DeletedUnlisted,
+        None => Reason::Conflict,
+        Some(_) if version.is_none() => Reason::Unlisted,
+        // Sync only reads files with one name.
+        Some(file)
+            if scan.observed.is_home(id, &file)
+                && scan.observed.holds(id, &file)
+                && scan.observed.content(&file).is_none() =>
+        {
+            Reason::Linked
+        }
+        Some(file) if version == Some(file.content.version) => Reason::OwnVersion,
+        Some(_) => Reason::Changed,
+    };
+    Held(reason, path)
+}
+
+/// The entry of a file that Sync could not move, and whose name this new file waits for.
+fn waits_for(kept: &[Kept], path: &Path) -> Option<usize> {
+    let place = |path: &Path| Some((path.parent()?.to_owned(), key(path.file_name()?.to_str()?)));
+    let failed = |kept: &Kept| matches!(kept.reason, Reason::Failed(_));
+    let mut kept = kept.iter();
+    kept.position(|kept| failed(kept) && place(&kept.path) == place(path))
+}
+
+/// Count every file once, and add the causes that hold files back to `kept`. A file only counts as
+/// missing when it is `offered`, or when the folders are not `settled` and compared again at once.
 pub(crate) fn tally(
     scan: &Poll,
     catalog: &Catalog,
-    root: u64,
-    moved: impl Fn(u64) -> bool,
+    offered: &BTreeSet<u64>,
+    settled: bool,
     kept: &mut Vec<Kept>,
 ) -> Tally {
+    let root = scan.baseline.directory.parent;
     let listed = |id: &u64| scan.files.contains(id);
     let deleted = scan.deleted.iter().filter_map(|item| item.remote);
     let deleted: BTreeSet<_> = deleted.filter(listed).collect();
@@ -61,11 +121,9 @@ pub(crate) fn tally(
         if blocked.contains(&id) || !(folder || open(&id)) {
             continue;
         }
+        let mut here = item.path.as_path();
         let reason = match item.action {
-            Action::Conflict if folder => Reason::FolderTaken,
-            Action::Conflict if moved(id) => continue,
-            // An editor can save a file by replacing it.
-            Action::Conflict | Action::Blocked(Blocked::Occupied) => Reason::Conflict,
+            Action::Conflict | Action::Blocked(Blocked::Occupied) if folder => Reason::FolderTaken,
             Action::Blocked(Blocked::InvalidEntry | Blocked::PathLimit) => Reason::Unusable,
             Action::Unlisted => Reason::Unlisted,
             Action::FolderName => Reason::FolderName,
@@ -79,17 +137,33 @@ pub(crate) fn tally(
                 continue;
             }
             _ => {
-                if !checking.contains(&id) {
-                    missing.insert(id, item.path.clone());
+                let stand = match offered.contains(&id) {
+                    true => Stand::Waits,
+                    false => stand(scan, catalog, item, id),
+                };
+                match stand {
+                    Stand::Here => continue,
+                    Stand::Held(reason, at) if settled || reason != Reason::Unclear => {
+                        here = at;
+                        reason
+                    }
+                    _ => {
+                        if !checking.contains(&id) {
+                            missing.insert(id, item.path.clone());
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
         };
         let above = catalog.folder_of(root, id).unwrap_or(Path::new(""));
         let name = catalog.place(id).map_or("", |(_, name)| name);
         let mut next = Kept {
-            path: item.path.clone(),
-            listed: above.join(name),
+            path: here.to_owned(),
+            listed: match reason {
+                Reason::Moved | Reason::FolderRemoved | Reason::Linked => item.path.clone(),
+                _ => above.join(name),
+            },
             remote: Some(id),
             files: 0,
             reason,
@@ -120,6 +194,7 @@ pub(crate) fn tally(
                 next.remote = above.map(|(id, _)| id);
                 *folders.entry(next.listed.clone()).or_insert(new)
             }
+            Reason::Unclear => waits_for(kept, &item.path).unwrap_or(new),
             _ => new,
         };
         if at == new {

@@ -4,13 +4,13 @@
 use super::auth::Owner;
 use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
-use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::time::{Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
 use sync_core::folders::{Kept, Reason as Cause};
-use sync_core::profile::Profile;
+use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
 
@@ -43,7 +43,7 @@ fn clock(at: Instant) -> SystemTime {
 }
 
 /// Why the last survey left something alone, and what the user can do.
-pub(super) fn explain(kept: &Kept) -> Problem {
+pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
     let (path, listed) = (kept.path.display(), kept.listed.display());
     let (reason, text) = match &kept.reason {
         Cause::Edited => (
@@ -84,9 +84,15 @@ pub(super) fn explain(kept: &Kept) -> Problem {
         }
         Cause::Linked => (
             Reason::Linked,
-            format!(
-                "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
-            ),
+            if kept.path == kept.listed {
+                format!(
+                    "{path} has a second name (hard link) on this drive, so Sync cannot check or update it. Delete the other name."
+                )
+            } else {
+                format!(
+                    "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
+                )
+            },
         ),
         Cause::Elsewhere => (
             Reason::MovedHere,
@@ -119,7 +125,44 @@ pub(super) fn explain(kept: &Kept) -> Problem {
         Cause::Conflict => (
             Reason::Conflict,
             format!(
-                "Sync did not download {path}. Another item here has that name, or you changed or moved the file. To get the file from put.io, rename or move your copy."
+                "Another item here has the name {path}, so Sync did not download the file from put.io. Rename or move that item."
+            ),
+        ),
+        Cause::Changed => (
+            Reason::Edited,
+            format!(
+                "You changed or replaced {path}, so Sync keeps your version. put.io has a new one. To get it, rename or move your copy."
+            ),
+        ),
+        Cause::OwnVersion => (
+            Reason::OwnVersion,
+            format!(
+                "You changed or replaced {path}, so Sync keeps your version. put.io still has the one from before. To get that one too, rename or move your copy. When plan lists {path} as deleted, run folders restore with the ID {}.",
+                kept.remote.unwrap_or_default()
+            ),
+        ),
+        Cause::Moved => (
+            Reason::MovedHere,
+            format!(
+                "You moved a file to {path}, and put.io has a new version of it. Sync does not update a file that was moved here. To get the new version, move yours back to {listed} or delete it."
+            ),
+        ),
+        Cause::Unreadable => (
+            Reason::Unreadable,
+            format!(
+                "Sync cannot read {path}, so it cannot compare the file with put.io. Restore read access to it."
+            ),
+        ),
+        Cause::DeletedUnlisted => (
+            Reason::DeletedNoChecksum,
+            format!(
+                "You deleted {path} here, and put.io has no checksum for it now. Once put.io has one, Sync downloads the file only if it is a new version."
+            ),
+        ),
+        Cause::Unclear => (
+            Reason::Unclear,
+            format!(
+                "Sync cannot tell yet why {path} is not here. It compares the folders again at the next check."
             ),
         ),
         Cause::FolderName => (
@@ -130,16 +173,24 @@ pub(super) fn explain(kept: &Kept) -> Problem {
         ),
         Cause::SamePath => (
             Reason::SamePath,
-            format!("put.io has several items with the path {path}. Rename all but one on put.io."),
+            match kept.files {
+                1 => format!(
+                    "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
+                ),
+                _ => format!(
+                    "put.io has several items with the path {path}. Rename all but one on put.io."
+                ),
+            },
         ),
         Cause::Unlisted => (
             Reason::NoChecksum,
             format!(
-                "put.io has no checksum yet for {path}. Sync downloads it once put.io has one."
+                "put.io has no checksum yet for {path}. Sync compares the file once put.io has one."
             ),
         ),
     };
     Problem {
+        pair: Some(pair.into()),
         path: Some(kept.path.clone()),
         remote: kept.remote,
         files: kept.files,
@@ -147,19 +198,44 @@ pub(super) fn explain(kept: &Kept) -> Problem {
     }
 }
 
+/// Whether the next check can solve this without the user.
+fn alone(reason: Reason) -> bool {
+    use Reason::{CannotMove, DeletedNoChecksum, NoChecksum, Unclear, Unreadable};
+    matches!(
+        reason,
+        CannotMove | DeletedNoChecksum | NoChecksum | Unclear | Unreadable
+    )
+}
+
+fn edited_copy(edited: &EditedVersion) -> Problem {
+    let (path, copy) = (edited.path.display(), edited.copy.display());
+    let text = format!(
+        "A program edited the old version of {path} after an update, so Sync keeps it as {copy} until you move or delete it."
+    );
+    Problem {
+        pair: Some(edited.pair.clone()),
+        path: Some(edited.path.clone()),
+        ..problem(Reason::EditedCopy, text)
+    }
+}
+
 impl Downloads {
-    /// Every problem, the most urgent first.
-    fn problems<'a>(&'a self, profile: &'a Profile, snapshot: &Snapshot) -> Vec<Cow<'a, Problem>> {
-        let mut found = Vec::new();
-        let Some((account, _)) = self.current.filter(|_| !snapshot.stopped) else {
-            return found;
-        };
+    /// The folder pairs that can have problems now.
+    fn listed_pairs(&self, snapshot: &Snapshot) -> Vec<(&String, &Pair)> {
         let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
-        let shown: Vec<_> = shown.collect();
-        let pairs = self.pairs.iter().filter(|(name, _)| {
-            let mut shown = shown.iter();
-            !shown.any(|shown| shown.name == **name && shown.paused)
-        });
+        let paused: Vec<_> = shown.filter(|shown| shown.paused).collect();
+        let on = self.current.is_some() && !snapshot.stopped;
+        let pairs = self.pairs.iter().filter(|_| on);
+        let pairs = pairs.filter(|(name, _)| !paused.iter().any(|shown| shown.name == **name));
+        pairs.collect()
+    }
+
+    /// The problems that concern more than what the last survey left alone, the most urgent first.
+    fn urgent(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
+        let mut found = Vec::new();
+        if self.current.is_none() || snapshot.stopped {
+            return found;
+        }
         let missing = |pair: &Pair| pair.tally.as_ref().map_or(0, |tally| tally.missing.len());
         let everywhere = |reason, text: &str, again| Problem {
             files: self.pairs.values().map(missing).sum::<usize>() as u64,
@@ -172,7 +248,7 @@ impl Downloads {
         if let Some(wait) = limit.and_then(|at| at.duration_since(now).ok()) {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             let text = format!("Downloads wait. put.io asked for a pause of {minutes} min.");
-            found.push(Cow::Owned(everywhere(Reason::Limited, &text, limit)));
+            found.push(everywhere(Reason::Limited, &text, limit));
         }
         if self.offline.failures > 0 {
             let (text, again) = (
@@ -180,16 +256,16 @@ impl Downloads {
                 self.offline.until,
             );
             let again = Some(again.map_or(now, clock));
-            found.push(Cow::Owned(everywhere(Reason::Offline, text, again)));
+            found.push(everywhere(Reason::Offline, text, again));
         }
-        for (name, pair) in pairs.clone() {
+        for (name, pair) in self.listed_pairs(snapshot) {
             let mut add = |problem: &Problem, files: usize, again| {
-                found.push(Cow::Owned(Problem {
+                found.push(Problem {
                     pair: Some(name.clone()),
                     files: files as u64,
                     again,
                     ..problem.clone()
-                }));
+                });
             };
             let again = |wait: &Backoff| Some(wait.until.map_or(now, clock));
             let next = Some(clock(pair.next_check(self.quiet)));
@@ -200,7 +276,8 @@ impl Downloads {
                 add(reason, 0, next);
             }
             if pair.surveys.reason.is_none() && pair.checks.reason.is_none() {
-                let mut shown = shown.iter().filter(|shown| shown.name == *name);
+                let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
+                let mut shown = shown.filter(|shown| shown.name == *name);
                 if let Some(text) = shown.find_map(|shown| shown.unavailable.clone()) {
                     add(&problem(Reason::FolderMissing, text), missing(pair), next);
                 }
@@ -223,35 +300,52 @@ impl Downloads {
                 add(held, 1, None);
             }
         }
-        for (name, pair) in pairs {
+        found
+    }
+
+    /// What the last surveys left alone. It can be long, so a status only counts it.
+    fn left<'a>(&'a self, snapshot: &Snapshot) -> impl Iterator<Item = Problem> + use<'a> {
+        let pairs = self.listed_pairs(snapshot).into_iter();
+        pairs.flat_map(|(_, pair)| {
             let next = clock(pair.next_check(self.quiet));
-            found.extend(pair.skipped.iter().map(|skipped| {
-                let alone = matches!(skipped.reason, Reason::NoChecksum | Reason::CannotMove);
-                Cow::Owned(Problem {
-                    pair: Some(name.clone()),
-                    again: alone.then_some(next),
-                    ..skipped.clone()
-                })
-            }));
-        }
-        found.extend(profile.edited_versions(account).map(|edited| {
-            let (path, copy) = (edited.path.display(), edited.copy.display());
-            let text = format!(
-                "A program edited the old version of {path} after an update, so Sync keeps it as {copy} until you move or delete it."
-            );
-            Cow::Owned(Problem {
-                pair: Some(edited.pair.clone()),
-                path: Some(edited.path.clone()),
-                ..problem(Reason::EditedCopy, text)
+            pair.skipped.iter().map(move |skipped| Problem {
+                again: alone(skipped.reason).then_some(next),
+                ..skipped.clone()
             })
-        }));
+        })
+    }
+
+    /// The old versions that a program edited after their update.
+    fn edited<'a>(
+        &self,
+        profile: &'a Profile,
+        snapshot: &Snapshot,
+    ) -> impl Iterator<Item = &'a EditedVersion> + use<'a> {
+        let account = self.current.filter(|_| !snapshot.stopped);
+        let account = account.into_iter().map(|(account, _)| account);
+        account.flat_map(|account| profile.edited_versions(account))
+    }
+
+    fn problems(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
+        let mut found = self.urgent(profile, snapshot);
+        found.extend(self.left(snapshot));
+        found.extend(self.edited(profile, snapshot).map(edited_copy));
         found
     }
 
     /// Add what each folder pair does. Return the line for the warning.
     pub(super) fn show(&self, profile: &Profile, snapshot: &mut Snapshot) -> Option<String> {
-        let problems = self.problems(profile, snapshot);
-        snapshot.problems = problems.len() as u64;
+        let problems = self.urgent(profile, snapshot);
+        let copies: Vec<_> = self.edited(profile, snapshot).collect();
+        let left = self.listed_pairs(snapshot).into_iter();
+        let left: BTreeMap<_, _> = left
+            .map(|(name, pair)| (name, pair.skipped.len()))
+            .collect();
+        let total = problems.len() + left.values().sum::<usize>() + copies.len();
+        snapshot.problems = total as u64;
+        let first = problems.first().cloned();
+        let first = first.or_else(|| self.left(snapshot).next());
+        let first = first.or_else(|| copies.first().map(|edited| edited_copy(edited)));
         let stopped = snapshot.stopped;
         let mut looking = false;
         // put.io holds back every download.
@@ -259,9 +353,11 @@ impl Downloads {
         if let Some(folders) = &mut snapshot.folders {
             let loaded = self.current == Some((folders.account, snapshot.revision));
             for shown in &mut folders.pairs {
-                let named =
-                    |problem: &&Cow<'_, Problem>| problem.pair.as_ref() == Some(&shown.name);
-                shown.problems = problems.iter().filter(named).count() as u64;
+                let named = |problem: &&Problem| problem.pair.as_ref() == Some(&shown.name);
+                let named = problems.iter().filter(named).count();
+                let copies = copies.iter().filter(|edited| edited.pair == shown.name);
+                let left = left.get(&shown.name).copied().unwrap_or(0);
+                shown.problems = (named + left + copies.count()) as u64;
                 let pair = self.pair(folders.account, shown);
                 let pair = pair.filter(|_| !stopped && !shown.paused);
                 if let Some(pair) = pair {
@@ -291,12 +387,12 @@ impl Downloads {
                 looking |= shown.state == Some(State::Looking);
             }
         }
-        let first = problems.first().map(|first| {
+        let first = first.map(|first| {
             let mut line = match &first.pair {
                 Some(pair) => format!("{pair}: {}", first.text),
                 None => first.text.clone(),
             };
-            match problems.len() - 1 {
+            match total - 1 {
                 0 => (),
                 1 => line.push_str(" One more problem."),
                 more => line.push_str(&format!(" {more} more problems.")),
@@ -371,7 +467,6 @@ impl Downloads {
         if after.is_none() {
             let account = owner.account().unwrap_or_default();
             let problems = self.problems(profile, &snapshot);
-            let problems = problems.into_iter().map(Cow::into_owned).collect();
             let token = getrandom::u64().map_err(|_| io::Error::other("Cannot list problems."))?;
             self.listed = Some((format!("problems-{token:016x}"), account, problems));
         }
@@ -408,7 +503,7 @@ fn a_folder_with_another_form_of_its_name_says_what_to_do() {
             files: 0,
             reason: Cause::FolderCase,
         };
-        explain(&folder).text
+        explain("films", &folder).text
     };
     assert_eq!(
         text("TV/Show", "TV/SHOW"),

@@ -8,7 +8,7 @@ use crate::planner::{Action, Kind, Local, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// What the last download of a file left in the missing.into_iter().filter_map(|(id, folder)| { pair, and where.
+/// What the last download of a file left in the folder pair, and where.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Installed<'a> {
     pub file: Receipt,
@@ -89,11 +89,23 @@ pub enum Reason {
     /// or too deep.
     Unusable,
     Failed(String),
-    /// Another file or folder here is in the way.
+    /// Another file or folder here has the name of this file.
     Conflict,
+    /// The user changed the file, and put.io has a new version.
+    Changed,
+    /// The user changed the file, and put.io still has the version from before.
+    OwnVersion,
+    /// The user moved the file here, and put.io has a new version. `listed` is its place here.
+    Moved,
+    /// Sync cannot read the file here.
+    Unreadable,
+    /// The user deleted the file here, and put.io lists no checksum for it now.
+    DeletedUnlisted,
+    /// Nothing tells why the file is not here. The next comparison can.
+    Unclear,
     /// This computer needs another name for the folder, or another item has its name.
     FolderName,
-    /// Several put.io items share this path.
+    /// put.io lists several items with this path, or one that can replace several known files.
     SamePath,
     /// put.io lists no checksum yet.
     Unlisted,

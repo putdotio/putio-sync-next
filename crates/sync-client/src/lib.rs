@@ -215,10 +215,12 @@ pub enum Reason {
     Failed,
     /// A download failed three times and waits for Retry.
     GaveUp,
-    /// Another item here is in the way, or the user changed the file.
+    /// Another item here has the name of the file.
     Conflict,
-    /// The user changed a file that has a new place on put.io.
+    /// The user changed a file that has a new version or a new place on put.io.
     Edited,
+    /// The user changed the file, and put.io still has the version from before.
+    OwnVersion,
     NameTaken,
     /// An item here has the name of a put.io folder.
     FolderTaken,
@@ -226,9 +228,9 @@ pub enum Reason {
     /// The folder needs another name here than on put.io.
     FolderName,
     FolderRemoved,
-    /// The file has a hard link, so Sync does not move it.
+    /// The file has a hard link, so Sync does not move or update it.
     Linked,
-    /// The user moved the file here, and put.io has it at a third place.
+    /// The user moved the file here, and put.io has a new version or a third place.
     MovedHere,
     CannotMove,
     /// This computer cannot use the name or such a long path.
@@ -236,6 +238,12 @@ pub enum Reason {
     /// Several put.io items have one path.
     SamePath,
     NoChecksum,
+    /// The user deleted the file here, and put.io lists no checksum for it now.
+    DeletedNoChecksum,
+    /// Sync cannot read a file or folder here.
+    Unreadable,
+    /// Sync did not find out what happened to the file. It compares the folders again.
+    Unclear,
     /// A program edited an old version after its update.
     EditedCopy,
 }

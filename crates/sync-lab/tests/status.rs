@@ -1,14 +1,14 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use sync_client::{Command, Files, Pair, Problem, Reason, Snapshot, State};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+use sync_client::{Action, Command, Files, Pair, Problem, Reason, Snapshot, State};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, meter};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const HOUR: Duration = Duration::from_secs(3600);
@@ -196,8 +196,8 @@ fn the_numbers_add_up_through_a_whole_run() -> io::Result<()> {
         &daemon,
         &[
             (Reason::GaveUp, 1),
-            (Reason::Conflict, 1),
-            (Reason::Conflict, 1),
+            (Reason::Edited, 1),
+            (Reason::Edited, 1),
         ],
     )?;
     assert_eq!(found[0].path.as_deref(), Some(Path::new("bad.mkv")));
@@ -467,6 +467,11 @@ fn a_long_list_of_problems_has_pages_that_do_not_change() -> io::Result<()> {
     let daemon = case.pair()?;
     let pair = wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
     assert_eq!((pair.problems, counts(&pair)[2]), (1_500, 1_500));
+    let requests = || Ok::<_, io::Error>(meter::read(&case.lab.meter())?.allocations);
+    let before = requests()?;
+    daemon.call(Command::Snapshot)?;
+    let status = requests()? - before;
+    assert!(status < 1_000, "a status asks for memory {status} times");
     let first = daemon.call(Command::Problems { account: ACCOUNT })?;
     let first = first.folders.and_then(|folders| folders.problems);
     let first = first.expect("a list");
@@ -476,15 +481,433 @@ fn a_long_list_of_problems_has_pages_that_do_not_change() -> io::Result<()> {
     }
     look_again(&daemon)?;
     wait(&daemon, "still blocked", |pair| pair.problems == 0)?;
+    let token = first.token;
     let second = daemon.call(Command::More {
-        token: first.token,
+        token: token.clone(),
         after,
     })?;
     let second = second.folders.and_then(|folders| folders.problems);
     let second = second.expect("the same list");
     assert_eq!(second.total, 1_500);
+    let again = daemon.call(Command::Problems { account: ACCOUNT })?;
+    assert_eq!(again.problems, 0);
+    let ended = daemon.call(Command::More { token, after }).unwrap_err();
+    assert!(ended.to_string().contains("Run the command again."));
     let path = second.items[0].path.clone();
     assert_eq!(path, Some(name(after as usize).into()));
     assert!(daemon.call(Command::Problems { account: 8 }).is_err());
     Ok(())
+}
+
+/// Wait until the file from put.io is here and nothing is left to do.
+fn arrives(case: &Case, daemon: &Daemon, path: &str, id: u64) -> io::Result<()> {
+    look_again(daemon)?;
+    wait(daemon, path, at(State::UpToDate))?;
+    let listed = case.put(|library| library.bytes(id))?;
+    assert!(fs::read(case.local.join(path))? == listed, "{path}");
+    Ok(())
+}
+
+/// How a new version appears on put.io.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum New {
+    None,
+    Rewritten,
+    Overwritten,
+}
+
+impl New {
+    fn put(self, case: &Case, id: u64) -> io::Result<u64> {
+        case.put(|library| match self {
+            Self::None => Ok(id),
+            Self::Rewritten => library.rewrite(id, 2_000).map(|()| id),
+            Self::Overwritten => library.overwrite(id, 2_000),
+        })
+    }
+}
+
+#[test]
+fn a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts() -> io::Result<()> {
+    for new in [New::Rewritten, New::Overwritten] {
+        for to in ["Other/a.mkv", "Other/own.mkv", "Show/own.mkv"] {
+            for back in [true, false] {
+                let what = format!("{new:?}, {to}, back {back}");
+                let mut film = 0;
+                let case = Case::new(|library, remote| {
+                    let [show, other] = ["Show", "Other"].map(|name| library.folder(remote, name));
+                    film = library.file(show, "a.mkv", 1_000);
+                    library.file(show, "b.mkv", 1_000);
+                    library.file(other, "c.mkv", 1_000);
+                })?;
+                let daemon = case.pair()?;
+                wait(&daemon, "not up to date", at(State::UpToDate))?;
+                let [old, own] = ["Show/a.mkv", to].map(|path| case.local.join(path));
+                fs::rename(&old, &own)?;
+                let id = new.put(&case, film)?;
+                look_again(&daemon)?;
+                let found = finds(&daemon, &[(Reason::MovedHere, 1)])?;
+                assert_eq!(found[0].path.as_deref(), Some(Path::new(to)), "{what}");
+                assert!(
+                    found[0]
+                        .text
+                        .contains("move yours back to Show/a.mkv or delete it")
+                );
+                let pair = wait(&daemon, &what, at(State::UpToDateWithProblems))?;
+                assert_eq!(counts(&pair), [3, 2, 1, 0]);
+                match back {
+                    true => fs::rename(own, old)?,
+                    false => fs::remove_file(own)?,
+                }
+                arrives(&case, &daemon, "Show/a.mkv", id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sync knows two files with one name, and one new file replaced both.
+#[test]
+fn a_file_that_replaced_two_known_ones_says_why_it_waits() -> io::Result<()> {
+    let mut old = Vec::new();
+    let case = Case::new(|library, remote| {
+        old.extend([1_000, 1_100].map(|size| library.file(remote, "film.mkv", size)));
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let new = case.put(|library| {
+        old.iter().try_for_each(|&id| library.remove(id))?;
+        io::Result::Ok(library.file(case.remote, "film.mkv", 2_000))
+    })?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::SamePath, 1)])?;
+    assert!(
+        found[0].text.contains("Rename it on put.io to download it"),
+        "{found:?}"
+    );
+    let pair = wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
+    assert_eq!(counts(&pair), [1, 0, 1, 0]);
+    case.put(|library| library.rename(new, "new.mkv"))?;
+    arrives(&case, &daemon, "new.mkv", new)
+}
+
+#[test]
+fn a_changed_file_says_how_to_get_the_one_from_putio() -> io::Result<()> {
+    for new in [New::None, New::Rewritten, New::Overwritten] {
+        for (size, replaced) in [(4, false), (1_000, false), (4, true)] {
+            let what = format!("{new:?}, {size}, replaced {replaced}");
+            let mut film = 0;
+            let case = Case::new(|library, remote| film = library.file(remote, "a.mkv", 1_000))?;
+            let daemon = case.pair()?;
+            wait(&daemon, "not up to date", at(State::UpToDate))?;
+            let (path, mine) = (case.local.join("a.mkv"), vec![b'#'; size]);
+            if replaced {
+                let draft = case.local.with_file_name("draft");
+                fs::write(&draft, &mine)?;
+                fs::rename(draft, &path)?;
+            } else {
+                fs::write(&path, &mine)?;
+            }
+            let id = new.put(&case, film)?;
+            look_again(&daemon)?;
+            let reason = match new {
+                New::None => Reason::OwnVersion,
+                _ => Reason::Edited,
+            };
+            let found = finds(&daemon, &[(reason, 1)])?;
+            assert!(found[0].text.contains("rename or move your copy"), "{what}");
+            wait(&daemon, &what, at(State::UpToDateWithProblems))?;
+
+            let own = case.local.join("own.mkv");
+            fs::rename(&path, &own)?;
+            if new == New::None {
+                assert!(found[0].text.contains("folders restore"), "{found:?}");
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let deleted = |item: &sync_client::PlanItem| {
+                    item.path == Path::new("a.mkv") && item.action == Action::Deleted
+                };
+                while !daemon.plan("films")?.iter().any(deleted) {
+                    assert!(Instant::now() < deadline, "{what}: not deleted");
+                }
+                daemon.call(Command::RestoreDeleted {
+                    account: ACCOUNT,
+                    name: "films".into(),
+                    remote: found[0].remote.expect("an ID"),
+                })?;
+            }
+            arrives(&case, &daemon, "a.mkv", id)?;
+            assert_eq!(fs::read(own)?, mine, "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_with_the_name_of_a_new_file_can_make_room() -> io::Result<()> {
+    for folder in [false, true] {
+        let mut film = 0;
+        let case = Case::new(|library, remote| film = library.file(remote, "a.mkv", 1_000))?;
+        let taken = case.local.join("a.mkv");
+        match folder {
+            true => fs::create_dir(&taken)?,
+            false => fs::write(&taken, b"mine")?,
+        }
+        let daemon = case.pair()?;
+        let found = finds(&daemon, &[(Reason::Conflict, 1)])?;
+        assert!(found[0].text.contains("Rename or move that item"));
+        fs::rename(taken, case.local.join("own"))?;
+        arrives(&case, &daemon, "a.mkv", film)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_checked_has_its_own_reason() -> io::Result<()> {
+    let mut ids = Vec::new();
+    let case = Case::new(|library, remote| {
+        ids.extend((0..4).map(|at| library.file(remote, format!("{at}.mkv"), 1_000)));
+    })?;
+    // This one was here before Sync.
+    let path = |at: usize| case.local.join(format!("{at}.mkv"));
+    let mode = |at: usize, mode| fs::set_permissions(path(at), Permissions::from_mode(mode));
+    fs::write(path(0), case.put(|library| library.bytes(ids[0]))?)?;
+    mode(0, 0o000)?;
+    let daemon = case.pair()?;
+    let found = finds(&daemon, &[(Reason::Unreadable, 1)])?;
+    assert_eq!(found[0].path.as_deref(), Some(Path::new("0.mkv")));
+    assert!(later(&found[0]) && found[0].text.contains("Restore read access"));
+    wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
+    mode(1, 0o000)?;
+    look_again(&daemon)?;
+    finds(&daemon, &[(Reason::Unreadable, 1), (Reason::Unreadable, 1)])?;
+    mode(0, 0o644)?;
+    mode(1, 0o644)?;
+    look_again(&daemon)?;
+    wait(&daemon, "still unreadable", at(State::UpToDate))?;
+
+    fs::remove_file(path(2))?;
+    case.put(|library| library.hide_checksum(ids[2], true))?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::DeletedNoChecksum, 1)])?;
+    assert!(later(&found[0]), "{found:?}");
+    case.put(|library| library.hide_checksum(ids[2], false))?;
+    look_again(&daemon)?;
+    let done = wait(&daemon, "still hidden", at(State::UpToDate))?;
+    assert_eq!(counts(&done), [3, 3, 0, 1]);
+    // The same, now that Sync knows that the user deleted it.
+    case.put(|library| library.hide_checksum(ids[2], true))?;
+    look_again(&daemon)?;
+    finds(&daemon, &[(Reason::DeletedNoChecksum, 1)])?;
+    case.put(|library| library.rewrite(ids[2], 2_000))?;
+    case.put(|library| library.hide_checksum(ids[2], false))?;
+    arrives(&case, &daemon, "2.mkv", ids[2])?;
+
+    let link = case.local.with_file_name("link");
+    fs::hard_link(path(3), &link)?;
+    case.put(|library| library.rewrite(ids[3], 2_000))?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::Linked, 1)])?;
+    assert!(found[0].text.contains("Delete the other name"), "{found:?}");
+    fs::remove_file(link)?;
+    arrives(&case, &daemon, "3.mkv", ids[3])
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_named() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        let show = library.folder(remote, "Show");
+        let season = library.folder(show, "Season");
+        library.file(season, "a.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let folder = case.local.join("Show/Season");
+    for mode in [0o000, 0o400, 0o300] {
+        fs::set_permissions(&folder, Permissions::from_mode(mode))?;
+        look_again(&daemon)?;
+        let found = finds(&daemon, &[(Reason::Unreadable, 0)])?;
+        assert_eq!(found[0].path.as_deref(), Some(Path::new("Show/Season")));
+        let text = &found[0].text;
+        assert!(text.contains("Show/Season") && text.contains("Restore access"));
+        assert!(found[0].again.is_some());
+        fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
+        look_again(&daemon)?;
+        wait(&daemon, "still closed", at(State::UpToDate))?;
+    }
+    Ok(())
+}
+
+/// The numbers of one run depend only on its seed.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % end as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+        let at = self.below(from.len().max(1));
+        from.get(at).cloned()
+    }
+}
+
+/// Every visible file, by its path below `root`.
+fn on_disk(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let (mut found, mut pending) = (Vec::new(), vec![root.to_owned()]);
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.strip_prefix(root).map_err(io::Error::other)?;
+            if name.to_string_lossy().starts_with(".putio-sync") {
+                continue;
+            }
+            match path.is_dir() {
+                true => pending.push(path),
+                false => found.push((name.to_owned(), fs::read(&path)?)),
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Change some files here and on put.io without looking at what fits.
+fn change(case: &Case, draw: &mut Draw, round: usize) -> io::Result<String> {
+    let (mut done, folders) = (String::new(), ["", "Show", "Show/Season", "Other"]);
+    for step in 0..1 + draw.below(4) {
+        let here = on_disk(&case.local)?;
+        let items = case.put(|library| library.items(case.remote));
+        let files: Vec<_> = items.iter().filter(|item| !item.folder).collect();
+        let mut places: Vec<_> = items.iter().filter(|item| item.folder).collect();
+        places.sort_by_key(|item| item.id);
+        let (kind, name) = (draw.below(10), format!("{round} {step}.mkv"));
+        let (local, listed) = (draw.pick(&here), draw.pick(&files));
+        let (to, place) = (draw.pick(&folders), draw.pick(&places));
+        // Files of one size could get the same bytes.
+        let size = 2_000 + (10 * round + step) as u64;
+        let path = local.as_ref().map(|(path, _)| case.local.join(path));
+        let text = match (kind, path, listed) {
+            (0, Some(path), _) => fs::remove_file(path).map(|()| "delete"),
+            (1, Some(path), _) => fs::write(path, name.as_bytes()).map(|()| "edit"),
+            (2, Some(path), _) => {
+                let draft = case.local.with_file_name("draft");
+                fs::write(&draft, name.as_bytes())?;
+                fs::rename(draft, path).map(|()| "replace")
+            }
+            (3 | 4, Some(path), _) => {
+                let folder = case.local.join(to.unwrap_or_default());
+                let same = path.file_name().unwrap_or_default().to_owned();
+                let target = folder.join(if kind == 3 { same } else { name.into() });
+                if !folder.is_dir() || target.exists() {
+                    continue;
+                }
+                fs::rename(path, target).map(|()| "move here")
+            }
+            (5, _, Some(item)) => case
+                .put(|library| library.rewrite(item.id, size))
+                .map(|()| "new version"),
+            (6, _, Some(item)) => case
+                .put(|library| library.overwrite(item.id, size))
+                .map(|_| "new ID"),
+            (7, _, Some(item)) => case
+                .put(|library| library.rename(item.id, name))
+                .map(|()| "new name"),
+            (8, _, Some(item)) => {
+                let place = place.map_or(case.remote, |place| place.id);
+                case.put(|library| library.move_to(item.id, place))
+                    .map(|()| "new folder")
+            }
+            (9, _, Some(item)) => {
+                case.put(|library| library.file(item.parent, name, size));
+                Ok("new file")
+            }
+            _ => continue,
+        }?;
+        let on = if kind < 5 {
+            local.map(|(path, _)| path)
+        } else {
+            listed.map(|item| item.name.clone().into())
+        };
+        done.push_str(&format!("{text} {}; ", on.unwrap_or_default().display()));
+    }
+    Ok(done)
+}
+
+/// Each file from put.io is here with its listed bytes, or a problem names it, or the user deleted
+/// it. The numbers say the same.
+fn compare(case: &Case, daemon: &Daemon) -> io::Result<()> {
+    let pair = wait(daemon, "a file waits without a reason", |pair| {
+        at(State::UpToDate)(pair) || at(State::UpToDateWithProblems)(pair)
+    })?;
+    let (problems, _) = problems(daemon)?;
+    let disk = on_disk(&case.local)?.into_iter();
+    let disk: BTreeMap<_, _> = disk.map(|(path, bytes)| (bytes, path)).collect();
+    let items = case.put(|library| library.items(case.remote));
+    let mut open = Vec::new();
+    let mut here = 0;
+    for item in items.iter().filter(|item| !item.folder) {
+        let listed = case.put(|library| library.bytes(item.id))?;
+        let named = |problem: &Problem| problem.remote == Some(item.id);
+        match (problems.iter().any(named), disk.get(&listed)) {
+            (true, _) => (),
+            (false, Some(_)) => here += 1,
+            (false, None) => open.push((item.id, &item.name)),
+        }
+    }
+    let [_, counted, blocked, deleted] = counts(&pair);
+    let paths: Vec<_> = disk.values().collect();
+    let text = format!("{pair:?}, not here: {open:?}, {problems:#?}, {paths:?}");
+    assert_eq!((counted, deleted), (here, open.len() as u64), "{text}");
+    assert_eq!(blocked, problems.len() as u64, "{text}");
+    let unclear = |problem: &Problem| problem.reason == Reason::Unclear;
+    assert!(!problems.iter().any(unclear), "{text}");
+    Ok(())
+}
+
+fn random_changes(seed: u64, rounds: usize) -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        let show = library.folder(remote, "Show");
+        let season = library.folder(show, "Season");
+        let other = library.folder(remote, "Other");
+        for at in 0..12 {
+            library.file(
+                [remote, show, season, other][at % 4],
+                format!("{at}.mkv"),
+                1_000,
+            );
+        }
+    })?;
+    let daemon = case.pair()?;
+    let (mut draw, mut history) = (Draw(seed), Vec::new());
+    for round in 0..rounds {
+        wait(&daemon, "not settled", |pair| {
+            matches!(
+                pair.state,
+                Some(State::UpToDate | State::UpToDateWithProblems)
+            )
+        })?;
+        history.push(change(&case, &mut draw, round)?);
+        look_again(&daemon)?;
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&case, &daemon)));
+        match result {
+            Ok(result) => result?,
+            Err(_) => panic!("seed {seed}: {history:#?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_status_says_what_is_on_the_disk() -> io::Result<()> {
+    (1..=4).try_for_each(|seed| random_changes(seed, 12))
+}
+
+#[test]
+#[ignore = "takes several minutes"]
+fn many_runs_say_what_is_on_the_disk() -> io::Result<()> {
+    (5..=204).try_for_each(|seed| random_changes(seed, 12))
 }

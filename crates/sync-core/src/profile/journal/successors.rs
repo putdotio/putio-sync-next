@@ -225,8 +225,8 @@ impl Journal {
         gone
     }
 
-    /// Name the files that wait because put.io lists several items with their path, while a known
-    /// file with that name is gone. Any of them could be its new version.
+    /// Name the files that wait because nothing tells which known file they replace: put.io lists
+    /// several items with one path, or several known files had that path.
     pub(in crate::profile) fn hold_shared(
         &self,
         scope: &[u8],
@@ -251,8 +251,14 @@ impl Journal {
             return;
         }
         let alone = catalog.files_in(&folders);
+        let renewed = self.renewed(scope, catalog).successors;
+        let renewed: BTreeSet<_> = renewed.iter().map(|next| next.mapping.id).collect();
+        let cancelled = self.cancelled(scope, catalog);
         for (item, place) in items.iter_mut().zip(held) {
-            if place.is_some_and(|place| !alone.contains_key(&place)) {
+            let known = |id: &u64| renewed.contains(id) || cancelled.contains(id);
+            if place.is_some_and(|place| {
+                !alone.contains_key(&place) || !item.remote.as_ref().is_some_and(known)
+            }) {
                 item.action = Action::SamePath;
             }
         }

@@ -503,23 +503,8 @@ impl Profile {
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
         let mut kept = std::mem::take(&mut scan.moves.kept);
-        let root = scan.baseline.directory.parent;
-        let moved_here = |id: u64| {
-            let last = self.journal.last_download(&key, id);
-            let last = last
-                .filter(|op| !op.is_removed())
-                .and_then(|op| op.receipt());
-            last.is_some_and(|file| {
-                catalog.version(id) == Some(file.content.version)
-                    && scan.observed.holds(id, &file)
-                    && !scan.observed.is_home(id, &file)
-            })
-        };
-        let tally = tally(&scan, catalog, root, moved_here, &mut kept);
         let mut survey = Survey {
             again: again || more || !moved.is_empty() || unfit.dropped,
-            kept,
-            tally: Some(tally),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.checking || scan.items.iter().any(|i| i.action == Action::Checking),
@@ -532,6 +517,7 @@ impl Profile {
             ending.any(|path| *path == item.path)
         };
         let deleted: BTreeSet<_> = scan.deleted.iter().filter_map(|item| item.remote).collect();
+        let mut offered = BTreeSet::new();
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
@@ -544,12 +530,19 @@ impl Profile {
                 continue;
             }
             match self.journal.download(&key, id)? {
-                Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
+                Some(op)
+                    if self.running.contains(&op.id)
+                        || survey.stuck.iter().any(|(stuck, _)| *stuck == op.id) =>
+                {
+                    offered.insert(id);
+                }
+                Some(op) if unfit.left.contains_key(&op.id) => (),
                 Some(mut op)
                     if op.resumable_download()
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
+                    offered.insert(id);
                     let now = self.now();
                     if op.retry.as_mut().is_some_and(|retry| retry.limit(now)) {
                         self.journal.save(&op, |_| Ok(()))?;
@@ -594,12 +587,20 @@ impl Profile {
                         },
                     };
                     if eligible {
+                        offered.insert(id);
                         survey.next.push_back(Next::Download(id));
                     }
                 }
                 _ => (),
             }
         }
+        let settled = !(survey.again
+            || survey.checking
+            || survey.dropping
+            || survey.removed.is_some()
+            || !survey.outdated.is_empty());
+        survey.tally = Some(tally(&scan, catalog, &offered, settled, &mut kept));
+        survey.kept = kept;
         Ok(survey)
     }
 

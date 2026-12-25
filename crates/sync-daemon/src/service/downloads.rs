@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Problem, Reason};
-use sync_core::folders::{self, Tally, destination_was_missing};
+use sync_core::folders::{self, Tally, closed_folder, destination_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -257,13 +257,17 @@ impl Pair {
     /// Nothing in this folder can continue now, for example without space or without its drive.
     fn pause(&mut self, action: &str, error: &io::Error) {
         let reason = match error.kind() {
+            _ if closed_folder(error).is_some() => Reason::Unreadable,
             _ if destination_was_missing(error) => Reason::FolderMissing,
             kind if read_only(kind) => Reason::ReadOnly,
             _ => Reason::CannotCompare,
         };
         self.aside.extend(self.next.drain(..));
         self.surveys.fail(LONGEST);
-        self.surveys.reason = Some(trouble(action, reason, error));
+        self.surveys.reason = Some(Problem {
+            path: closed_folder(error).map(Into::into),
+            ..trouble(action, reason, error)
+        });
         self.survey = self.surveys.until;
     }
 }
@@ -797,7 +801,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
             pair.surveys = Backoff::default();
-            pair.skipped = survey.kept.iter().map(explain).collect();
+            pair.skipped = survey.kept.iter().map(|kept| explain(name, kept)).collect();
             pair.tally = survey.tally;
             pair.reading = survey.checking;
             pair.undoing = survey.undoing;

@@ -491,7 +491,9 @@ impl Run {
             mine.any(|entry| Some(&entry.path) == path.as_ref())
         };
         Ok(done.contains(&folders.pairs[0].state)
-            && problems.all(|(reason, path)| reason == Reason::Conflict && edited(path)))
+            && problems.all(|(reason, path)| {
+                matches!(reason, Reason::Edited | Reason::OwnVersion) && edited(path)
+            }))
     }
 
     /// The folder matches put.io, edits are kept, and the daemon has nothing else to report.
