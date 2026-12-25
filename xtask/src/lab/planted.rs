@@ -567,8 +567,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "one of two put.io folders with the same name is chosen",
         file: FIND,
-        from: "match matches[..] {",
-        to: "match matches[..matches.len().min(1)] {",
+        from: "match matching(&files, part)[..] {",
+        to: "match matching(&files, part).get(..1).unwrap_or_default() {",
         catch: Catch::Test("find", "a_path_finds_its_folder_with_one_request_for_each_level"),
     },
     Bug {
