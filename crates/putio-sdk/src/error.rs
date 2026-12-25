@@ -32,6 +32,8 @@ pub enum ApiCode {
     InvalidToken,
     /// The token cannot perform this operation.
     InvalidScope,
+    /// No item has the requested ID.
+    FileNotFound,
     /// The requested file is unavailable.
     FileLost,
     /// The server is still preparing the file.

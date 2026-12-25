@@ -5,8 +5,8 @@ use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, thread};
 use sync_client::{Command, Problem, Reason, State};
-use sync_lab::installed::{Answer, Installed, OFF, answer, done};
-use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library};
+use sync_lab::installed::{Answer, IDLE, Installed, OFF, answer, done, off};
+use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
@@ -41,6 +41,12 @@ fn a_short_command_starts_sync_unless_the_user_stopped_it() -> io::Result<()> {
         &["folders", "restore", "--json", "5"],
     ] {
         assert_eq!(sync.cli(args)?.code, Some(2), "{args:?}");
+        assert!(sync.services()?.is_empty());
+    }
+    sync.start()?;
+    sync.kill()?;
+    for args in [&["plan", "-x"][..], &["folders", "retry", "-x"]] {
+        assert_eq!(sync.cli(args)?, off(IDLE), "{args:?}");
         assert!(sync.services()?.is_empty());
     }
     sync.start()?;
@@ -208,7 +214,8 @@ fn a_put_io_folder_that_is_gone_says_which_one_and_what_helps() -> io::Result<()
     })?;
     reaches(&daemon, State::Unavailable, Some(&known))?;
     let unknown = format!("The put.io folder of films {advice}");
-    assert_eq!(cli(&["plan", "films"])?, failed(&format!("{unknown}\n")));
+    let plan = format!("The folder /Shelf/Movies on put.io {advice}\n");
+    assert_eq!(cli(&["plan", "films"])?, failed(&plan));
     drop(daemon);
     daemon = lab.headless(&lab.cloud.token())?;
     let after = format!("films: {unknown}");
@@ -317,5 +324,159 @@ fn a_long_api_limit_shows_its_real_end() -> io::Result<()> {
     assert!((500..=700).contains(&wait.as_secs()), "{wait:?}");
     let plan = daemon.plan("films").unwrap_err().to_string();
     assert_eq!(plan, "put.io asked for a pause of 10 min.");
+    Ok(())
+}
+
+struct Gone {
+    lab: Lab,
+    local: std::path::PathBuf,
+    remote: u64,
+}
+
+impl Gone {
+    /// One folder that is up to date. Sync checks put.io again after `every`.
+    fn new(every: Duration) -> io::Result<(Self, Daemon)> {
+        let mut library = Library::new(26);
+        let remote = library.folder(0, "Films");
+        library.file(remote, "a.mkv", 1_000);
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.downloads = Some((2, every));
+        let local = lab.local("films")?;
+        let case = Self { lab, local, remote };
+        let daemon = case.start()?;
+        daemon.pair("films", &case.local, remote)?;
+        settled(&daemon)?;
+        Ok((case, daemon))
+    }
+
+    fn start(&self) -> io::Result<Daemon> {
+        self.lab.headless(&self.lab.cloud.token())
+    }
+
+    /// Wait for this state, and return what Sync said on the way.
+    fn reaches(daemon: &Daemon, wanted: State) -> io::Result<Vec<String>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut said = Vec::new();
+        loop {
+            let seen = daemon.call(Command::Snapshot)?;
+            said.extend(seen.warning.clone());
+            let pair = seen.folders.as_ref().map(|all| &all.pairs[0]);
+            if pair.and_then(|pair| pair.state) == Some(wanted) {
+                return Ok(said);
+            }
+            assert!(Instant::now() < deadline, "{seen:?}, not {wanted:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn plan(&self) -> io::Result<Answer> {
+        let mut command = Process::new(CLI);
+        let command = command.arg("--profile").arg(self.lab.profile());
+        let command = command.args(["plan", "films"]).env_clear();
+        let command = command.stdin(Stdio::null()).stdout(Stdio::piped());
+        answer(command.stderr(Stdio::piped()).spawn()?)
+    }
+}
+
+const GONE: &str = "on put.io is gone. Restore it there, or run \"putio-sync remove films\".";
+
+#[test]
+fn a_folder_that_returns_is_never_called_gone() -> io::Result<()> {
+    let (case, daemon) = Gone::new(Duration::from_millis(100))?;
+    drop(daemon);
+    case.lab
+        .cloud
+        .library(|library| library.remove(case.remote))?;
+    let daemon = case.start()?;
+    Gone::reaches(&daemon, State::Unavailable)?;
+    case.lab.cloud.library(|library| {
+        library.restore(case.remote)?;
+        library.file(case.remote, "b.mkv", 1_000);
+        Ok::<_, io::Error>(())
+    })?;
+    Gone::reaches(&daemon, State::UpToDate)?;
+    assert_eq!(daemon.call(Command::Snapshot)?.problems, 0);
+    let files = ["a.mkv", "b.mkv"].map(|name| case.local.join(name).exists());
+    assert_eq!(files, [true, true]);
+
+    case.lab
+        .cloud
+        .library(|library| library.remove(case.remote))?;
+    let said = Gone::reaches(&daemon, State::Unavailable)?;
+    let known = format!("films: The folder /Films {GONE}");
+    assert_eq!(said.last(), Some(&known));
+    let files = ["a.mkv", "b.mkv"].map(|name| case.local.join(name).exists());
+    assert_eq!(files, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn only_put_io_can_say_that_a_folder_is_gone() -> io::Result<()> {
+    let (case, mut daemon) = Gone::new(Duration::from_millis(100))?;
+    // The first checks of the session and the folder, and those of the next listing.
+    for skip in 1..=8 {
+        drop(daemon);
+        case.lab.cloud.take_requests();
+        case.lab.cloud.fail_call(skip, Fault::NoPage);
+        daemon = case.start()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut asked = 0;
+        while asked <= skip {
+            asked += case.lab.cloud.take_requests().len();
+            assert!(Instant::now() < deadline, "the fault did not come");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let said = Gone::reaches(&daemon, State::UpToDate)?;
+        assert!(
+            !said.iter().any(|text| text.contains("gone")),
+            "{skip}: {said:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_command_keeps_the_folders() -> io::Result<()> {
+    let (case, daemon) = Gone::new(Duration::from_secs(3600))?;
+    for fault in [Fault::NoPage, Fault::Unavailable, Fault::LostReply] {
+        for command in [
+            Command::Plan {
+                account: ACCOUNT,
+                name: "films".into(),
+            },
+            Command::RestoreDeleted {
+                account: ACCOUNT,
+                name: "films".into(),
+                remote: 5,
+            },
+        ] {
+            case.lab.cloud.fail_call(1, fault);
+            daemon.call(command).unwrap_err();
+            let seen = daemon.call(Command::Snapshot)?;
+            let pair = &seen.folders.as_ref().expect("folders").pairs[0];
+            assert_eq!(pair.state, Some(State::UpToDate), "{seen:?}");
+            assert_eq!(seen.warning, None);
+        }
+    }
+    let answer = case.plan()?;
+    assert_eq!(answer, done("No changes for films.\n"));
+
+    case.lab
+        .cloud
+        .library(|library| library.remove(case.remote))?;
+    let text = format!("The folder /Films {GONE}\n");
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(200),
+        ..Link::default()
+    });
+    assert_eq!(case.plan()?, failed(&text));
+    let seen = daemon.call(Command::Snapshot)?;
+    let pair = &seen.folders.as_ref().expect("folders").pairs[0];
+    assert_eq!(pair.state, Some(State::Unavailable), "{seen:?}");
+    case.lab
+        .cloud
+        .library(|library| library.restore(case.remote))?;
+    Gone::reaches(&daemon, State::UpToDate)?;
+    assert!(case.local.join("a.mkv").exists());
     Ok(())
 }

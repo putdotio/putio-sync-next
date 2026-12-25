@@ -160,6 +160,11 @@ fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
         };
         films.lab.cloud.revoke();
         shows(&daemon, reason)?;
+        if headless {
+            let error = daemon.call(Command::Restore).unwrap_err().to_string();
+            let advice = "Token validation failed: Credential refused. Restart the daemon to supply a credential.";
+            assert_eq!(error, advice);
+        }
         films.lab.cloud.take_requests();
         thread::sleep(QUIET);
         assert_eq!(films.lab.cloud.take_requests(), [""; 0]);

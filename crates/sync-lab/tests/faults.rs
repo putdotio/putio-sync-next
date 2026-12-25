@@ -91,7 +91,8 @@ impl Films {
         assert!((at + 1..=at + LANES).contains(&sent), "{fault:?}: {sent}");
         let snapshot = self.daemon.call(Command::Snapshot)?;
         assert_eq!(snapshot.account, Some(ACCOUNT));
-        assert!(snapshot.warning.is_some_and(|text| text.contains(message)));
+        let folders = snapshot.folders.expect("the last good list");
+        assert_eq!(folders.pairs[0].unavailable, None);
         let more = Command::More {
             token: list.token,
             after: 0,

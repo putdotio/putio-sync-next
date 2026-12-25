@@ -1,6 +1,6 @@
 use super::transport::{Https, PATIENCE};
 use super::{Auth, signed_out};
-use putio_sdk::{Cause, Client, ErrorKind, File, FileId};
+use putio_sdk::{ApiCode, Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::time::Duration;
@@ -52,18 +52,31 @@ pub(super) fn is_too_large(error: &io::Error) -> bool {
 
 /// put.io has no item with the ID of a listed folder.
 #[derive(Debug)]
-struct Gone(FileId);
+pub(super) struct Gone {
+    pub id: FileId,
+    /// What to tell the user, once the folder pair is known.
+    pub text: Option<String>,
+}
 
 impl std::fmt::Display for Gone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "put.io has no folder with the ID {}.", self.0.get())
+        match &self.text {
+            Some(text) => f.write_str(text),
+            None => write!(f, "put.io has no folder with the ID {}.", self.id.get()),
+        }
     }
 }
 
 impl std::error::Error for Gone {}
 
 pub(in super::super) fn is_gone(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|source| source.is::<Gone>())
+    lost(error).is_some()
+}
+
+/// The folder that put.io does not have.
+pub(super) fn lost(error: &io::Error) -> Option<FileId> {
+    let source = error.get_ref()?.downcast_ref::<Gone>()?;
+    Some(source.id)
 }
 
 #[derive(Default)]
@@ -160,11 +173,14 @@ impl Auth {
                     return Ok(());
                 }
                 Ok(_) => return Err(incomplete()),
+                // A server between here and put.io can send its own 404.
                 Err(error)
-                    if chain.is_empty() && error.status == Some(404) && !super::revoked(&error) =>
+                    if chain.is_empty()
+                        && (error.status, error.code)
+                            == (Some(404), Some(ApiCode::FileNotFound)) =>
                 {
                     if required {
-                        return Err(io::Error::other(Gone(id)));
+                        return Err(io::Error::other(Gone { id, text: None }));
                     }
                     tree.unavailable.insert(id);
                     return Ok(());
