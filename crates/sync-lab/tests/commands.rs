@@ -225,7 +225,7 @@ fn add_and_remove_ask_first_and_then_do_what_they_say() -> io::Result<()> {
 put.io account: al\\u{{1b}}tay ({ACCOUNT})
 Both copies stay, here and on put.io. New files no longer arrive.
 Files that you deleted here do not come back if you add it to ~/Movies again.
-To get them back, first run \"putio-sync plan {ACCOUNT} Movies\".
+To get them back, first run \"putio-sync plan Movies\".
 Remove? [y/N] "
     );
     let open = || Terminal::open(lab, home, &["remove", "Movies"]).map(|open| open.asks("[y/N] "));
@@ -248,15 +248,22 @@ Remove? [y/N] "
     for line in [
         "Download /Movies to ~/Movies: 0 files, 0 bytes.\n",
         "Here already: 1 file, 1.2 KB.",
-        "Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan 7 Movies\" shows how to get them back.\n",
+        "Not downloaded, because you deleted them here before: 1 file. After the start, \"putio-sync plan Movies\" shows how to get them back.\n",
         "Started. New files arrive by themselves.",
     ] {
         assert!(shown.contains(line), "{line}: {shown}");
     }
+    let plan = text(&piped(lab, home, &["plan", "Movies"], "")?.stdout);
+    for line in [
+        "Deleted here, kept on put.io:\n",
+        "   a.mkv\nTo download one again: putio-sync folders restore Movies ID\n",
+    ] {
+        assert!(plan.contains(line), "{line}: {plan}");
+    }
     let output = piped(lab, home, &["remove", "Nothing", "--yes"], "")?;
     assert_eq!(
         text(&output.stderr),
-        "There is no folder named Nothing. Sync has: Movies.\n"
+        "There is no folder named Nothing. Your folders: Movies.\n"
     );
     Ok(())
 }
@@ -504,7 +511,7 @@ fn the_name_in_sync_is_shown_and_remove_lists_the_names() -> io::Result<()> {
     let (_, _, shown) = run(&["remove", "Movies", "--yes"])?;
     assert_eq!(
         shown,
-        "There is no folder named Movies. Sync has: Movies-2.\n"
+        "There is no folder named Movies. Your folders: Movies-2.\n"
     );
 
     let open = Terminal::open(lab, home, &["remove", "Movies-2"])?.asks("[y/N] ");
@@ -673,7 +680,7 @@ fn remove_works_while_sync_is_stopped_and_starts_nothing() -> io::Result<()> {
     lab.cloud.take_requests();
 
     let refused = cli(&["remove", "nothing", "--yes"])?;
-    let names = "There is no folder named nothing. Sync has: films.\n";
+    let names = "There is no folder named nothing. Your folders: films.\n";
     assert_eq!((refused.code, &*refused.err), (Some(1), names));
     let removed = cli(&["remove", "films", "--yes"])?;
     assert_eq!(removed.code, Some(0), "{removed:?}");

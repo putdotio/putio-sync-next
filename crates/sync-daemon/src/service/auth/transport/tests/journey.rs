@@ -301,7 +301,7 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
             .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
         let error = begin(&mut profile, &source, &mut authenticated(transport), &slot).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(error.to_string().contains("Unix time 120"));
+        assert!(error.to_string().contains("asked for a pause"));
         assert_eq!(profile.runtime()?, before);
         assert!(profile.operation(7, REQUEST).is_err());
         assert!(matches!(slot.load(), Err(Failure::Missing)));
@@ -345,7 +345,7 @@ fn deadline_during_storage_lookup_leaves_no_upload_claim() -> io::Result<()> {
             assert!(profile.operation(7, REQUEST).is_err());
             assert!(matches!(slot.load(), Err(Failure::Missing)));
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-            assert!(error.to_string().contains("Unix time 120"));
+            assert!(error.to_string().contains("asked for a pause"));
             transport.set_time(120);
             begin(&mut profile, &source, &mut auth, &slot)?;
             assert!(slot.load().unwrap().location() == LOCATION);

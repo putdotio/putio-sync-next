@@ -13,7 +13,6 @@ use sync_client::{
     check_profile, wire,
 };
 
-pub const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
 const THEN: &str = "Then run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -23,6 +22,28 @@ const NAME: &str = "io.put.sync";
 
 pub struct Service {
     profile: PathBuf,
+}
+
+/// Why no service answers.
+#[derive(Debug)]
+pub enum Off {
+    Stopped,
+    Idle,
+    /// It ended with this reason.
+    Because(String),
+    /// A service starts or ends at this moment.
+    Changing,
+}
+
+impl Off {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".".into(),
+            Self::Idle => "Sync is not running. Run \"putio-sync start\".".into(),
+            Self::Because(why) => format!("Sync is not running. {}", then_start(why)),
+            Self::Changing => "Sync starts or ends now. Try again in a moment.".into(),
+        }
+    }
 }
 
 enum Saved {
@@ -233,7 +254,7 @@ impl Service {
             return Err(self.log_says(log));
         }
         match self.saved("--is-stopped")? {
-            Saved::Stopped => Err(Failure::Failed(STOPPED_TEXT.into())),
+            Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
             _ => Ok(()),
         }
     }
@@ -408,49 +429,26 @@ impl Service {
     }
 
     pub fn off(&self) -> Off {
-        let why = match self.saved("--is-stopped") {
-            Ok(Saved::Stopped) => return Off::Stopped,
-            Ok(Saved::Busy) => return Off::Changing,
-            Ok(_) => self.refused((0, 0)),
-            Err(failure) => Some(failure.text().into()),
-        };
-        let Some(why) = why else {
-            return Off::Ended;
-        };
-        Off::Because(format!("Sync is not running. {}", then_start(&why)))
+        match self.saved("--is-stopped") {
+            Ok(Saved::Stopped) => Off::Stopped,
+            Ok(Saved::Busy) => Off::Changing,
+            Ok(_) => self.refused((0, 0)).map_or(Off::Idle, Off::Because),
+            Err(failure) => Off::Because(failure.text().into()),
+        }
     }
 
-    pub fn status(&self) -> Result<Snapshot, Failure> {
+    pub fn status(&self) -> Result<Result<Snapshot, Off>, Failure> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                return Ok(snapshot);
+                return Ok(Ok(snapshot));
             }
-            let text = match self.off() {
-                Off::Stopped => STOPPED_TEXT.into(),
-                Off::Because(text) => text,
-                Off::Ended => "Sync is not running. Run \"putio-sync start\".".into(),
-                Off::Changing if Instant::now() < deadline => {
-                    thread::sleep(POLL);
-                    continue;
-                }
-                Off::Changing => "Sync starts or ends now. Try again in a moment.".into(),
-            };
-            return Err(Failure::NotRunning(text));
+            match self.off() {
+                Off::Changing if Instant::now() < deadline => thread::sleep(POLL),
+                off => return Ok(Err(off)),
+            }
         }
     }
-}
-
-/// Why no service runs.
-pub enum Off {
-    /// The user stopped it.
-    Stopped,
-    /// It cannot start.
-    Because(String),
-    /// It ended without a reason. A login service starts it again.
-    Ended,
-    /// One starts or ends now.
-    Changing,
 }
 
 pub struct Link<'a> {

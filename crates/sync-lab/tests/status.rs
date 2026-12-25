@@ -787,7 +787,10 @@ fn a_changed_file_says_how_to_get_the_one_from_putio() -> io::Result<()> {
             let own = case.local.join("own.mkv");
             fs::rename(&path, &own)?;
             if new == New::None {
-                assert!(found[0].text.contains("folders restore"), "{found:?}");
+                assert!(
+                    found[0].text.contains("putio-sync folders restore films "),
+                    "{found:?}"
+                );
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let deleted = |item: &sync_client::PlanItem| {
                     item.path == Path::new("a.mkv") && item.action == Action::Deleted

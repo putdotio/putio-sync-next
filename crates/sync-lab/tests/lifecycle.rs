@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, REFUSED, Snapshot, State, call};
-use sync_lab::installed::{IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
+use sync_lab::installed::{Answer, IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
 use sync_lab::{ACCOUNT, Library};
 
 fn installed(library: Library) -> io::Result<Installed> {
@@ -378,6 +378,9 @@ fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
         damage()?;
         assert_eq!(background(&sync, &profile)?, Some(0), "{case}");
         let status = sync.cli(&["status"])?;
+        if *case != "taken socket" {
+            same_reason(&sync, &status)?;
+        }
         let start = sync.cli(&["start"])?;
         assert_eq!(start.code, Some(1), "{case}: {start:?}");
         for text in [start.err, format!("{}{}", status.out, status.err)] {
@@ -465,6 +468,19 @@ fn a_command_for_a_stopped_sync_names_the_cause_once() -> io::Result<()> {
     Ok(())
 }
 
+/// `problems` and both JSON forms tell why Sync ended, as `status` does.
+fn same_reason(sync: &Installed, status: &Answer) -> io::Result<()> {
+    assert_eq!(sync.cli(&["problems"])?, *status);
+    for command in ["status", "problems"] {
+        let answer = sync.cli(&[command, "--json"])?;
+        assert_eq!(answer.code, Some(3), "{answer:?}");
+        let json: serde_json::Value = serde_json::from_str(&answer.out)?;
+        assert_eq!(json["sync"], "not_running");
+        assert_eq!(json["message"], status.out.trim_end());
+    }
+    Ok(())
+}
+
 /// A backup tool can leave a link, and a user can make a folder with the same name.
 #[test]
 fn a_link_or_a_folder_in_the_place_of_a_file_ends_the_service() -> io::Result<()> {
@@ -481,6 +497,7 @@ fn a_link_or_a_folder_in_the_place_of_a_file_ends_the_service() -> io::Result<()
         assert_eq!(background(&sync, &profile)?, Some(0), "{name}: {what}");
         let status = sync.cli(&["status"])?;
         assert_eq!(status.code, Some(3), "{name}, {what}: {status:?}");
+        same_reason(&sync, &status)?;
         let start = sync.cli(&["start"])?;
         assert_eq!(start.code, Some(1), "{name}, {what}: {start:?}");
         // `stop` saves its choice in these two.
@@ -801,7 +818,7 @@ fn shows(screen: &Mutex<String>, text: &str) -> io::Result<()> {
 fn a_login_without_its_service_ends_with_a_plain_text() -> io::Result<()> {
     let sync = installed(Library::new(19))?;
     let (client, _terminal, screen) = in_terminal(&sync, &["login"])?;
-    shows(&screen, "app.put.io/link")?;
+    shows(&screen, "Open put.io/link")?;
     sync.kill()?;
     let login = answer(client)?;
     assert_eq!(login.code, Some(1), "{login:?}");
@@ -846,8 +863,8 @@ fn a_command_starts_the_service_and_it_outlives_the_terminal() -> io::Result<()>
     // SAFETY: kill takes no pointers, and this test made the group.
     unsafe { libc::kill(-group, libc::SIGHUP) };
     thread::sleep(Duration::from_millis(100));
-    let status = sync.cli(&["status"])?;
-    assert!(status.out.contains("250 KiB/s"), "{status:?}");
+    let status = call(&sync.profile(), Command::Snapshot)?;
+    assert_eq!(status.download_limit_kib, 250);
     sync.settles("the service ended with its terminal", 1)?;
     let service = sync.services()?[0];
     // SAFETY: getsid takes no pointers.

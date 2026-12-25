@@ -179,6 +179,8 @@ pub struct Snapshot {
     pub download_limit_kib: u32,
     /// One line for a person. The first problem is in it if nothing else is more urgent.
     pub warning: Option<String>,
+    /// The part of the warning that neither a problem nor the state of a folder says.
+    pub notice: Option<String>,
     /// How many entries the list of problems has.
     pub problems: u64,
     pub folders: Option<Folders>,

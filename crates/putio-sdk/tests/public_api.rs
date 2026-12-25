@@ -118,6 +118,15 @@ fn failures_keep_causes_without_echoing_private_data() {
         (ErrorKind::Api, Some(ApiCode::FileLost))
     );
     redacted(api);
+    for (body, code) in [
+        (r#"{"error_type":"FileNotFound"}"#, ApiCode::FileNotFound),
+        (r#"{"error_type":"NotFound"}"#, ApiCode::FileNotFound),
+        ("<html>fixture-api", ApiCode::Other),
+    ] {
+        net.reply(404, &[], body);
+        let missing = ready(client.account()).unwrap_err();
+        assert_eq!((missing.status, missing.code), (Some(404), Some(code)));
+    }
     for (body, kind) in [
         (r#"{"error_type":"invalid_scope"}"#, ErrorKind::Auth),
         ("<html>fixture-api", ErrorKind::Api),
@@ -147,7 +156,7 @@ fn failures_keep_causes_without_echoing_private_data() {
     assert!(
         matches!(interrupted.cause, Some(Cause::Transport(ref e)) if e.kind()==io::ErrorKind::Interrupted)
     );
-    assert_eq!(net.take().len(), 9);
+    assert_eq!(net.take().len(), 12);
 }
 
 #[test]

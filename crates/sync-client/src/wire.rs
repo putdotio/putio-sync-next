@@ -8,7 +8,7 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -114,6 +114,7 @@ mod tests {
                     revision,
                     download_limit_kib: 100,
                     warning: None,
+                    notice: None,
                     problems: 0,
                     folders: None,
                     answer: None,
