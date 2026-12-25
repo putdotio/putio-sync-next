@@ -4,7 +4,7 @@
 use super::auth::Owner;
 use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::time::{Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
@@ -227,13 +227,17 @@ fn edited_copy(edited: &EditedVersion) -> Problem {
 }
 
 impl Downloads {
-    /// The folder pairs that can have problems now.
+    /// The folder pairs that can have problems now. The settings can already have changed since the
+    /// last reload.
     fn listed_pairs(&self, snapshot: &Snapshot) -> Vec<(&String, &Pair)> {
-        let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
-        let paused: Vec<_> = shown.filter(|shown| shown.paused).collect();
         let on = self.current.is_some() && !snapshot.stopped;
         let pairs = self.pairs.iter().filter(|_| on);
-        let pairs = pairs.filter(|(name, _)| !paused.iter().any(|shown| shown.name == **name));
+        let pairs = pairs.filter(|(name, pair)| {
+            snapshot.folders.as_ref().is_none_or(|folders| {
+                let mut shown = folders.pairs.iter().filter(|shown| shown.name == **name);
+                shown.any(|shown| !shown.paused && pair.is_shown(shown))
+            })
+        });
         pairs.collect()
     }
 
@@ -244,8 +248,9 @@ impl Downloads {
             return found;
         }
         let missing = |pair: &Pair| pair.tally.as_ref().map_or(0, |tally| tally.missing.len());
+        let pairs = self.listed_pairs(snapshot);
         let everywhere = |reason, text: &str, again| Problem {
-            files: self.pairs.values().map(missing).sum::<usize>() as u64,
+            files: pairs.iter().map(|(_, pair)| missing(pair)).sum::<usize>() as u64,
             again,
             ..problem(reason, text.into())
         };
@@ -265,7 +270,7 @@ impl Downloads {
             let again = Some(again.map_or(now, clock));
             found.push(everywhere(Reason::Offline, text, again));
         }
-        for (name, pair) in self.listed_pairs(snapshot) {
+        for &(name, pair) in &pairs {
             let mut add = |problem: &Problem, files: usize, again| {
                 found.push(Problem {
                     pair: Some(name.clone()),
@@ -330,7 +335,16 @@ impl Downloads {
     ) -> impl Iterator<Item = &'a EditedVersion> + use<'a> {
         let account = self.current.filter(|_| !snapshot.stopped);
         let account = account.into_iter().map(|(account, _)| account);
-        account.flat_map(|account| profile.edited_versions(account))
+        let edited = account.flat_map(|account| profile.edited_versions(account));
+        let folders = snapshot.folders.as_ref();
+        let names = folders.map(|folders| {
+            let pairs = folders.pairs.iter();
+            pairs.map(|pair| pair.name.clone()).collect::<BTreeSet<_>>()
+        });
+        edited.filter(move |edited| {
+            let mut names = names.iter();
+            names.all(|names| names.contains(&edited.pair))
+        })
     }
 
     fn problems(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
@@ -388,7 +402,7 @@ impl Downloads {
                     _ if stopped => Some(State::Stopped),
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
-                    Some(pair) => Some(self.state(shown, pair, held)),
+                    Some(pair) => Some(self.state(shown, pair, held, loaded)),
                     None => (self.is_on() && !loaded).then_some(State::Looking),
                 };
                 looking |= shown.state == Some(State::Looking);
@@ -409,12 +423,12 @@ impl Downloads {
         first.or_else(|| looking.then(|| LOOKING.into()))
     }
 
-    fn state(&self, shown: &sync_client::Pair, pair: &Pair, held: bool) -> State {
+    fn state(&self, shown: &sync_client::Pair, pair: &Pair, held: bool, loaded: bool) -> State {
         let downloads = shown.downloads.unwrap_or_default();
         let checking = shown.files.is_some_and(|files| files.checking > 0);
         if pair.tally.is_some() && downloads.running > 0 {
             State::Downloading
-        } else if pair.looks() {
+        } else if pair.looks() || !loaded {
             State::Looking
         } else if checking || pair.reading {
             State::Checking

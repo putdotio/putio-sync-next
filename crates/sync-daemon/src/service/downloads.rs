@@ -254,6 +254,11 @@ impl Pair {
         }
     }
 
+    /// Whether this is the folder pair of the same name in a snapshot.
+    pub(super) fn is_shown(&self, shown: &sync_client::Pair) -> bool {
+        self.settings.local == shown.local && self.settings.remote == shown.remote
+    }
+
     /// Nothing in this folder can continue now, for example without space or without its drive.
     fn pause(&mut self, action: &str, error: &io::Error) {
         let reason = match error.kind() {
@@ -361,9 +366,8 @@ impl Downloads {
 
     pub(super) fn pair(&self, account: u64, shown: &sync_client::Pair) -> Option<&Pair> {
         self.current.filter(|(current, _)| *current == account)?;
-        self.pairs.get(&shown.name).filter(|pair| {
-            pair.settings.local == shown.local && pair.settings.remote == shown.remote
-        })
+        let pair = self.pairs.get(&shown.name);
+        pair.filter(|pair| pair.is_shown(shown))
     }
 
     pub(super) fn progress(&self, name: &str, pair: &Pair) -> sync_client::Downloads {

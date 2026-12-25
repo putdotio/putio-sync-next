@@ -7,7 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use sync_client::{Action, Command, Files, Pair, Problem, Reason, Snapshot, State};
+use sync_client::{
+    Action, Addition, Answer, Command, Files, Pair, Problem, Reason, Removal, Snapshot, State,
+};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library, meter};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -897,6 +899,112 @@ fn a_folder_that_cannot_be_read_is_named() -> io::Result<()> {
         fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
         look_again(&daemon)?;
         wait(&daemon, "still closed", at(State::UpToDate))?;
+    }
+    Ok(())
+}
+
+fn add(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<Snapshot> {
+    let command = Command::Add {
+        account: ACCOUNT,
+        remote,
+        local: local.to_owned(),
+    };
+    match daemon.call(command)?.answer {
+        Some(Answer::Add(Addition { token, .. })) => daemon.call(Command::Apply { token }),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn remove(daemon: &Daemon, name: &str) -> io::Result<Snapshot> {
+    let command = Command::Remove {
+        account: Some(ACCOUNT),
+        name: name.into(),
+    };
+    match daemon.call(command)?.answer {
+        Some(Answer::Remove(Removal { token, .. })) => daemon.call(Command::Apply { token }),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_removed_folder_pair_takes_its_problems_along() -> io::Result<()> {
+    let mut other = 0;
+    let case = Case::new(|library, remote| {
+        for at in 0..3 {
+            library.file(remote, format!("{at}.mkv"), 1_000);
+        }
+        other = library.folder(0, "Other");
+        library.file(other, "a.mkv", 1_000);
+    })?;
+    for at in 0..2 {
+        fs::write(case.local.join(format!("{at}.mkv")), b"mine")?;
+    }
+    let daemon = case.pair()?;
+    finds(&daemon, &[(Reason::Conflict, 1), (Reason::Conflict, 1)])?;
+    let local = case.lab.local("other")?;
+    fs::write(local.join("a.mkv"), b"mine")?;
+    add(&daemon, other, &local)?;
+    finds(&daemon, &[(Reason::Conflict, 1); 3])?;
+
+    let after = remove(&daemon, "films")?;
+    let named = |snapshot: &Snapshot| {
+        let folders = snapshot.folders.as_ref().expect("folders");
+        let pairs = folders.pairs.iter().map(|pair| pair.name.clone());
+        pairs.collect::<Vec<_>>()
+    };
+    assert_eq!((after.problems, named(&after)), (1, vec!["Other".into()]));
+    let warning = after.warning.expect("a warning");
+    assert!(warning.starts_with("Other: "), "{warning}");
+    let (left, _) = problems(&daemon)?;
+    let left: Vec<_> = left.iter().map(|problem| problem.pair.as_deref()).collect();
+    assert_eq!(left, [Some("Other")]);
+
+    let last = remove(&daemon, "Other")?;
+    assert_eq!((last.problems, &last.warning), (0, &None));
+    assert_eq!(problems(&daemon)?.0.len(), 0);
+    assert!(named(&daemon.call(Command::Snapshot)?).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_pair_looks_first_and_counts_right_from_then_on() -> io::Result<()> {
+    let mut ids = Vec::new();
+    let case = Case::new(|library, remote| {
+        ids.extend((0..4).map(|at| library.file(remote, format!("{at}.mkv"), 20_000)));
+    })?;
+    fs::write(
+        case.local.join("0.mkv"),
+        case.put(|library| library.bytes(ids[0]))?,
+    )?;
+    fs::write(case.local.join("1.mkv"), b"mine")?;
+    let daemon = case.lab.headless(&case.lab.cloud.token())?;
+    daemon.call(Command::Restore)?;
+    for again in [false, true] {
+        case.lab.cloud.hold();
+        let mut pair = checked(add(&daemon, case.remote, &case.local)?);
+        assert_eq!(pair.state, Some(State::Looking), "again {again}");
+        assert_eq!(pair.files, None, "again {again}");
+        let here = if again { 3 } else { 1 };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = false;
+        while !seen || pair.files.is_some_and(|files| files.checking > 0) {
+            pair = checked(daemon.call(Command::Snapshot)?);
+            if let Some(files) = pair.files {
+                assert_eq!((files.total, files.blocked), (4, 1), "again {again}");
+                assert_eq!(files.here + files.checking, here, "again {again}");
+                seen = true;
+            }
+            assert!(Instant::now() < deadline, "again {again}: {pair:?}");
+        }
+        case.lab.cloud.release();
+        let done = wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
+        assert_eq!(counts(&done), [4, 3, 1, 0], "again {again}");
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        let kib = 512 + u32::from(again);
+        let changed = checked(daemon.call(Command::SetLimit { revision, kib })?);
+        assert_eq!(changed.state, Some(State::Looking), "again {again}");
+        wait(&daemon, "not settled", at(State::UpToDateWithProblems))?;
+        remove(&daemon, &done.name)?;
     }
     Ok(())
 }
