@@ -1,6 +1,7 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
 use super::plan::{PairHistory, Poll, Request};
+use super::tally::linked_here;
 use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
 use crate::filenames::Directory;
 use crate::planner::{Action, Baseline};
@@ -335,6 +336,15 @@ impl Preview {
         let linked = poll.moves.kept.iter();
         let linked = linked.filter(|kept| kept.reason == Reason::Linked);
         let linked: BTreeSet<_> = linked.filter_map(|kept| kept.remote).collect();
+        let own = poll
+            .items
+            .iter()
+            .filter_map(|item| Some((item.remote?, item)));
+        let own: BTreeMap<_, _> = own.collect();
+        let has_links = |id| {
+            own.get(&id)
+                .is_some_and(|item| linked_here(poll, &self.catalog, item, id))
+        };
         let mut totals = Totals::default();
         for item in listed.iter().filter(|item| !item.node.directory) {
             let size = item.node.version.map_or(0, |version| version.size);
@@ -365,8 +375,8 @@ impl Preview {
                     None
                 }
                 Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
-                // The file is here under its old name.
-                _ if linked.contains(&item.id) => None,
+                // The file is here, perhaps under its old name.
+                _ if linked.contains(&item.id) || has_links(item.id) => None,
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };

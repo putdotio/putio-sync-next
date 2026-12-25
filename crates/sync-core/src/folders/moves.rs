@@ -70,11 +70,21 @@ pub struct Kept {
     pub reason: Reason,
 }
 
-/// Another put.io item in the same folder that needs the same name here.
+/// Another put.io item that keeps this one away.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Twin {
     pub listed: PathBuf,
     pub folder: bool,
+}
+
+/// Why a folder cannot have its put.io name here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Taken {
+    /// No folder here can have such a name.
+    Never,
+    /// Something else here has it, or a file that Sync knows had it.
+    Here,
+    By(Twin),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,9 +123,10 @@ pub enum Reason {
     /// Nothing tells why the file is not here. The next comparison can.
     Unclear,
     /// This computer needs another name for the folder, or another item has its name.
-    FolderName(Option<Twin>),
+    FolderName(Taken),
     /// put.io lists several items with this path, or one that can replace several known files.
-    SamePath(Option<Twin>),
+    /// Holds the other items.
+    SamePath(Vec<Twin>),
     /// put.io lists no checksum yet.
     Unlisted,
 }

@@ -488,7 +488,8 @@ impl Profile {
         if poll.mode == folders::Mode::Download {
             let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
             let gone = self.journal.gone(&key, catalog);
-            self.journal
+            poll.shared = self
+                .journal
                 .hold_shared(&key, catalog, &gone, &mut poll.items);
         }
         Ok(())

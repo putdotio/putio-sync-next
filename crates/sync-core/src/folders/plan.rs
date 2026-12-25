@@ -6,11 +6,11 @@
 //! component.
 
 use super::moves::{Arrival, Installed, Moves, View, other_case};
-use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
-use crate::filenames::{Directory, Mapping};
+use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Shared, Stamp, local};
+use crate::filenames::{Directory, Mapping, key};
 use crate::planner::{
-    Action, Baseline, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side, Verified,
-    Version,
+    Action, Baseline, Change, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side,
+    Verified, Version,
 };
 use crate::profile::Unread;
 use rustix::fs::FileType;
@@ -56,6 +56,10 @@ pub(crate) struct Poll {
     pub unreadable: BTreeSet<PathBuf>,
     /// Files that the user deleted here, while put.io lists no checksum for them.
     pub unchecked: BTreeSet<u64>,
+    /// The item with the name of each folder that got another name here.
+    pub owners: BTreeMap<u64, u64>,
+    /// The put.io items with one path, when files wait because of it.
+    pub shared: Shared,
     pub dir: File,
     pub identity: Vec<u8>,
     pub baseline: Baseline,
@@ -247,6 +251,30 @@ fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
     } else {
         filters.excluded(path)
     }
+}
+
+/// The item that has the name of each folder with another name here.
+fn displaced(catalog: &Catalog, changes: &[Change]) -> Vec<(u64, u64)> {
+    let away = changes.iter().filter_map(|change| {
+        let id = change.remote.filter(|id| catalog.is_folder(*id))?;
+        let path = &catalog.entries.get(&id)?.path;
+        let away = path.file_name()? != change.local.as_str();
+        let name = catalog.folded_name(id).filter(|_| away)?;
+        (key(&change.local) != name).then_some((id, name))
+    });
+    let away: Vec<_> = away.collect();
+    if away.is_empty() {
+        return Vec::new();
+    }
+    let owners = changes.iter().filter_map(|change| {
+        let id = change.remote?;
+        let name = key(&change.local);
+        (catalog.folded_name(id)? == name).then_some((name, id))
+    });
+    let owners: BTreeMap<_, _> = owners.collect();
+    let away = away.into_iter();
+    away.filter_map(|(id, name)| Some((id, *owners.get(&name)?)))
+        .collect()
 }
 
 /// What a scan learns about each file by its inode: its stamp and its size.
@@ -550,6 +578,7 @@ impl Settings {
         let mut items = Vec::new();
         let (mut deleted, mut returned) = (Vec::new(), Vec::new());
         let (mut tracked, mut unchecked) = (BTreeMap::new(), BTreeSet::new());
+        let mut owners = BTreeMap::new();
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
         let mut missing_parents = BTreeSet::new();
@@ -803,6 +832,7 @@ impl Settings {
                     room,
                 )
                 .map_err(|_| incomplete())?;
+            owners.extend(displaced(catalog, &plan.changes));
             for change in &mut plan.changes {
                 let record = change
                     .remote
@@ -991,6 +1021,8 @@ impl Settings {
             away,
             unreadable,
             unchecked,
+            owners,
+            shared: Shared::new(),
             dir,
             identity,
             baseline,

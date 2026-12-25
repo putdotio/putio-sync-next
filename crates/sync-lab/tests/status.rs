@@ -415,7 +415,9 @@ fn items_with_one_name_here_name_each_other() -> io::Result<()> {
             true => &[(Reason::FolderName, 1), (Reason::SamePath, 1)],
             false => &[(Reason::SamePath, 2)],
         };
-        let found = finds(&daemon, wanted)?;
+        let mut found = finds(&daemon, wanted)?;
+        // The old file here keeps the folder away, and no put.io item.
+        found.retain(|problem| problem.reason == Reason::SamePath);
         for problem in &found {
             let named = names.iter().all(|name| problem.text.contains(name));
             assert!(named, "{what}: {}", problem.text);
@@ -446,7 +448,8 @@ fn a_folder_with_the_name_of_a_file_names_the_file() -> io::Result<()> {
     look_again(&daemon)?;
     let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
     let text = &found[0].text;
-    assert!(text.contains("a file and a folder"), "{text}");
+    let wanted = "The folder Show cannot have that name here, because the file Show on put.io has it. Rename the folder on put.io.";
+    assert_eq!(text, wanted);
     case.put(|library| library.rename(folder, "Series"))?;
     look_again(&daemon)?;
     wait(&daemon, "still waits", at(State::UpToDate))?;
@@ -492,6 +495,128 @@ fn files_with_one_name_arrive_by_themselves_after_a_rename() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+const TELL: &str = "and Sync cannot tell which one replaces the file here.";
+
+/// Two new files and a folder want the name of a file that left put.io. The advice ends the wait.
+#[test]
+fn the_advice_for_two_files_and_a_folder_with_one_name_works() -> io::Result<()> {
+    let mut old = 0;
+    let case = Case::new(|library, remote| old = library.file(remote, "Show", 1_000))?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let (file, folder) = case.put(|library| {
+        library.remove(old)?;
+        let file = library.file(case.remote, "Show", 2_000);
+        library.file(case.remote, "Show", 3_000);
+        let folder = library.folder(case.remote, "Show");
+        library.file(folder, "in.mkv", 500);
+        io::Result::Ok((file, folder))
+    })?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::SamePath, 2), (Reason::FolderName, 1)])?;
+    let texts: Vec<_> = found.iter().map(|one| one.text.as_str()).collect();
+    let files = format!(
+        "put.io has several files and a folder with the path Show, {TELL} Rename the folder and all but one of the files on put.io."
+    );
+    let taken = "The folder Show cannot have that name here, because another file or folder here has it or had it. Rename the folder on put.io.";
+    assert_eq!(texts, [&files, taken]);
+    case.put(|library| library.rename(folder, "Series"))?;
+    case.put(|library| library.rename(file, "other"))?;
+    look_again(&daemon)?;
+    let pair = wait(&daemon, "still waits", at(State::UpToDate))?;
+    assert_eq!(counts(&pair), [3, 3, 0, 0]);
+    Ok(())
+}
+
+/// Sync keeps the name of a file that was deleted here and on put.io. Nothing is at that place.
+#[test]
+fn a_folder_with_the_name_of_a_deleted_file_says_so() -> io::Result<()> {
+    let mut old = 0;
+    let case = Case::new(|library, remote| old = library.file(remote, "Show", 1_000))?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    fs::remove_file(case.local.join("Show"))?;
+    let folder = case.put(|library| {
+        library.remove(old)?;
+        let folder = library.folder(case.remote, "Show");
+        library.file(folder, "in.mkv", 500);
+        io::Result::Ok(folder)
+    })?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
+    assert!(found[0].text.contains("has it or had it"), "{found:?}");
+    case.put(|library| library.rename(folder, "Series"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate)).map(drop)
+}
+
+#[test]
+fn the_advice_for_two_folders_with_one_name_works() -> io::Result<()> {
+    for renamed in [0, 1] {
+        let mut folders = Vec::new();
+        let case = Case::new(|library, remote| {
+            for name in ["a.mkv", "b.mkv"] {
+                let folder = library.folder(remote, "Show");
+                library.file(folder, name, 500);
+                folders.push(folder);
+            }
+        })?;
+        let daemon = case.pair()?;
+        let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
+        let wanted = "put.io has several folders with the path Show. Rename all but one on put.io.";
+        assert_eq!(found[0].text, wanted);
+        case.put(|library| library.rename(folders[renamed], "Series"))?;
+        look_again(&daemon)?;
+        let pair = wait(&daemon, "still waits", at(State::UpToDate))?;
+        assert_eq!(counts(&pair), [2, 2, 0, 0]);
+        for (at, name) in ["a.mkv", "b.mkv"].into_iter().enumerate() {
+            let folder = if at == renamed { "Series" } else { "Show" };
+            assert!(case.local.join(folder).join(name).exists(), "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Only an item that keeps the other one away is named.
+#[test]
+fn an_item_that_is_not_the_cause_is_not_named() -> io::Result<()> {
+    let mut folder = 0;
+    let case = Case::new(|library, remote| {
+        library.file(remote, "SHOW", 1_000);
+        folder = library.folder(remote, "Show.");
+        library.file(folder, "in.mkv", 500);
+    })?;
+    let daemon = case.pair()?;
+    let found = finds(&daemon, &[(Reason::FolderName, 1)])?;
+    let never = "The folder Show. cannot have that name here. Rename the folder on put.io.";
+    assert_eq!(found[0].text, never);
+    case.put(|library| library.rename(folder, "Series"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate)).map(drop)
+}
+
+#[test]
+fn a_file_that_replaced_two_known_ones_names_no_other_item() -> io::Result<()> {
+    let mut old = Vec::new();
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a_b.mkv", 900);
+        old.extend([1_000, 1_100].map(|size| library.file(remote, "a:b.mkv", size)));
+    })?;
+    let daemon = case.pair()?;
+    wait(&daemon, "not up to date", at(State::UpToDate))?;
+    let new = case.put(|library| {
+        old.iter().try_for_each(|&id| library.remove(id))?;
+        io::Result::Ok(library.file(case.remote, "a:b.mkv", 2_000))
+    })?;
+    look_again(&daemon)?;
+    let found = finds(&daemon, &[(Reason::SamePath, 1)])?;
+    let unsure = "Sync cannot tell which file here the a:b.mkv on put.io replaces. Rename it on put.io to download it.";
+    assert_eq!(found[0].text, unsure);
+    case.put(|library| library.rename(new, "new.mkv"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate)).map(drop)
 }
 
 #[test]

@@ -62,6 +62,9 @@ pub(super) struct Node {
 
 const MAX_NAME: usize = 4096;
 
+/// The items that share a place, by folder and folded name.
+pub(crate) type Shared = BTreeMap<(u64, String), Vec<u64>>;
+
 /// The name of an item in every path: exactly one ordinary component, so that no item can leave its
 /// folder. A folder whose name had to change also gets its ID, which keeps it apart from a normal
 /// folder with the changed name.
@@ -234,31 +237,27 @@ impl Catalog {
         found.filter_map(|(at, file)| Some((at, file?))).collect()
     }
 
-    /// Another item in the same folder that needs the same name here, for each of these items.
-    pub(super) fn twins(&self, root: u64, ids: &BTreeSet<u64>) -> BTreeMap<u64, Twin> {
-        let place = |node: &Node| {
-            let name = node.path.file_name()?.to_str()?;
-            Some((node.parent?, crate::filenames::local_key(name)))
-        };
-        let wanted = ids.iter().filter_map(|id| self.entries.get(id));
-        let parents: BTreeSet<_> = wanted.filter_map(|node| node.parent).collect();
-        let mut places = BTreeMap::<_, Vec<_>>::new();
+    /// Every item at these places, by folder and folded name.
+    pub(crate) fn items_at(&self, places: BTreeSet<(u64, String)>) -> Shared {
+        let parents: BTreeSet<_> = places.iter().map(|(parent, _)| *parent).collect();
+        let mut found: Shared = places.into_iter().map(|at| (at, Vec::new())).collect();
         for (&id, node) in &self.entries {
-            if node.parent.is_some_and(|parent| parents.contains(&parent))
-                && let Some(place) = place(node)
+            if let Some(parent) = node.parent.filter(|id| parents.contains(id))
+                && let Some(name) = self.folded_name(id)
+                && let Some(items) = found.get_mut(&(parent, name))
             {
-                places.entry(place).or_default().push((id, node));
+                items.push(id);
             }
         }
-        let base = self.entries.get(&root).map(|node| &node.path);
-        let twin = |&id: &u64| {
-            let near = places.get(&place(self.entries.get(&id)?)?)?;
-            let (_, node) = near.iter().find(|(other, _)| *other != id)?;
-            let listed = node.path.strip_prefix(base?).ok()?.to_owned();
-            let folder = node.directory;
-            Some((id, Twin { listed, folder }))
-        };
-        ids.iter().filter_map(twin).collect()
+        found
+    }
+
+    pub(super) fn twin(&self, root: u64, id: u64) -> Option<Twin> {
+        let (node, base) = (self.entries.get(&id)?, self.entries.get(&root)?);
+        Some(Twin {
+            listed: node.path.strip_prefix(&base.path).ok()?.to_owned(),
+            folder: node.directory,
+        })
     }
 
     /// Whether an item lies anywhere below this folder.

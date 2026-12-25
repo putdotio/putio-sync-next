@@ -2,8 +2,8 @@
 //! for each file, and each blocked file has a cause in the list of what Sync leaves alone.
 
 use super::plan::Poll;
-use super::{Catalog, Kept, PlanItem, Reason};
-use crate::filenames::{Blocked, key};
+use super::{Catalog, Kept, PlanItem, Reason, Taken};
+use crate::filenames::{Blocked, key, local_name};
 use crate::planner::{Action, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -82,6 +82,28 @@ fn stand<'a>(scan: &'a Poll, catalog: &Catalog, item: &'a PlanItem, id: u64) -> 
     Held(reason, path)
 }
 
+/// Whether a file is here, but Sync does not read it, because it has a second name.
+pub(super) fn linked_here(scan: &Poll, catalog: &Catalog, item: &PlanItem, id: u64) -> bool {
+    matches!(
+        stand(scan, catalog, item, id),
+        Stand::Held(Reason::Linked, _)
+    )
+}
+
+/// Why a folder has another name here than on put.io.
+fn why_taken(scan: &Poll, catalog: &Catalog, id: u64) -> Taken {
+    let twin = catalog.twin(scan.baseline.directory.parent, id);
+    let name = twin
+        .as_ref()
+        .and_then(|own| own.listed.file_name()?.to_str());
+    if name.is_some_and(|name| local_name(name).as_deref() != Some(name)) {
+        return Taken::Never;
+    }
+    let owner = scan.owners.get(&id);
+    let owner = owner.and_then(|owner| catalog.twin(scan.baseline.directory.parent, *owner));
+    owner.map_or(Taken::Here, Taken::By)
+}
+
 /// The entry of a file that Sync could not move, and whose name this new file waits for.
 fn waits_for(kept: &[Kept], path: &Path, name: &str) -> Option<usize> {
     let mut kept = kept.iter();
@@ -133,8 +155,8 @@ pub(crate) fn tally(
             Action::Conflict | Action::Blocked(Blocked::Occupied) if folder => Reason::FolderTaken,
             Action::Blocked(Blocked::InvalidEntry | Blocked::PathLimit) => Reason::Unusable,
             Action::Unlisted => Reason::Unlisted,
-            Action::FolderName => Reason::FolderName(None),
-            Action::SamePath => Reason::SamePath(None),
+            Action::FolderName => Reason::FolderName(Taken::Here),
+            Action::SamePath => Reason::SamePath(Vec::new()),
             _ if folder => continue,
             // A copy at the old place of a file that put.io lists elsewhere now.
             Action::ReviewMissing(Side::Remote) => continue,
@@ -237,16 +259,19 @@ pub(crate) fn tally(
     }
     let mut at = 0..;
     kept.retain(|_| at.next().is_none_or(|at| !merged.contains(&at)));
-    let shared = kept.iter_mut().filter_map(|kept| match &mut kept.reason {
-        Reason::SamePath(twin) | Reason::FolderName(twin) => Some((kept.remote?, twin)),
-        _ => None,
-    });
-    let mut shared: Vec<_> = shared.collect();
-    if !shared.is_empty() {
-        let ids = shared.iter().map(|(id, _)| *id).collect();
-        let mut twins = catalog.twins(root, &ids);
-        for (id, twin) in &mut shared {
-            **twin = twins.remove(id);
+    for kept in &mut *kept {
+        let Some(id) = kept.remote else {
+            continue;
+        };
+        match &mut kept.reason {
+            Reason::FolderName(taken) => *taken = why_taken(scan, catalog, id),
+            Reason::SamePath(others) => {
+                let at = catalog.place(id).map(|(parent, name)| (parent, key(name)));
+                let items = at.and_then(|at| scan.shared.get(&at)).into_iter().flatten();
+                let items = items.filter(|other| **other != id);
+                *others = items.filter_map(|id| catalog.twin(root, *id)).collect();
+            }
+            _ => (),
         }
     }
     let total = scan.files.len() - deleted.len();

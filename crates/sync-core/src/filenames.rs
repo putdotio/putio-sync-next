@@ -223,14 +223,9 @@ pub fn same_text(a: &str, b: &str) -> bool {
     a.nfd().eq(b.nfd())
 }
 
-/// What two names share when only one of them fits into a folder here.
-pub(crate) fn local_key(remote: &str) -> String {
-    key(&sanitize(remote))
-}
-
 /// Whether a file keeps its local name when its name on put.io changes like this.
 pub(crate) fn keeps_name(old: &str, new: &str) -> bool {
-    old == new || local_key(old) == local_key(new)
+    old == new || key(&sanitize(old)) == key(&sanitize(new))
 }
 
 /// The local name of a file that no other file stands in the way of.

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{Kept, Reason as Cause, Twin};
+use sync_core::folders::{Kept, Reason as Cause, Taken, Twin};
 use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
@@ -43,24 +43,70 @@ fn clock(at: Instant) -> SystemTime {
     SystemTime::now() + at.saturating_duration_since(Instant::now())
 }
 
-/// Two put.io items that need the same name here.
-fn clash(listed: &Path, folder: bool, twin: &Twin) -> String {
-    let kind = |folder| if folder { "folder" } else { "file" };
-    let (one, other) = (kind(folder), kind(twin.folder));
-    let (path, name) = (listed.display(), twin.listed.display());
-    let same = same_text(&path.to_string(), &name.to_string());
-    let items = match (same, folder == twin.folder) {
-        (true, true) => format!("put.io has several {one}s with the path {path}"),
-        (true, false) => format!("put.io has a file and a folder with the path {path}"),
-        _ => format!("The {one} {path} and the {other} {name} on put.io need the same name here"),
-    };
-    if folder || twin.folder {
-        format!("{items}, and only one can have it. Rename one of them on put.io.")
+/// Why a file waits when put.io has other items with its path.
+fn same_path(listed: &Path, others: &[Twin]) -> String {
+    let path = listed.display();
+    let folders = others.iter().filter(|other| other.folder).count();
+    let files = 1 + others.len() - folders;
+    let own = path.to_string();
+    let named = |other: &&Twin| !same_text(&own, &other.listed.to_string_lossy());
+    let items = if let Some(other) = others.iter().find(named) {
+        let kind = if other.folder { "folder" } else { "file" };
+        let more = match others.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more)"),
+        };
+        let other = other.listed.display();
+        format!("The file {path} and the {kind} {other}{more} on put.io need the same name here")
     } else {
-        format!(
-            "{items}, and Sync cannot tell which one replaces the file here. Rename all but one on put.io."
-        )
-    }
+        let files_text = if files == 1 {
+            "a file"
+        } else {
+            "several files"
+        };
+        let folders_text = match folders {
+            0 => "",
+            1 => " and a folder",
+            _ => " and several folders",
+        };
+        format!("put.io has {files_text}{folders_text} with the path {path}")
+    };
+    let folder = if folders == 1 {
+        "the folder"
+    } else {
+        "the folders"
+    };
+    let rename = match (files, folders) {
+        (_, 0) => "all but one".to_owned(),
+        (1, _) => folder.to_owned(),
+        _ => format!("{folder} and all but one of the files"),
+    };
+    format!(
+        "{items}, and Sync cannot tell which one replaces the file here. Rename {rename} on put.io."
+    )
+}
+
+fn folder_name(listed: &Path, taken: &Taken) -> String {
+    let path = listed.display();
+    let why = match taken {
+        Taken::Never => String::new(),
+        Taken::Here => ", because another file or folder here has it or had it".into(),
+        Taken::By(other)
+            if other.folder && same_text(&path.to_string(), &other.listed.to_string_lossy()) =>
+        {
+            return format!(
+                "put.io has several folders with the path {path}. Rename all but one on put.io."
+            );
+        }
+        Taken::By(other) => {
+            let kind = if other.folder { "folder" } else { "file" };
+            format!(
+                ", because the {kind} {} on put.io has it",
+                other.listed.display()
+            )
+        }
+    };
+    format!("The folder {path} cannot have that name here{why}. Rename the folder on put.io.")
 }
 
 /// Why the last survey left something alone, and what the user can do.
@@ -193,15 +239,11 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 "Sync cannot tell yet why {path} is not here. It compares the folders again at the next check."
             ),
         ),
-        Cause::FolderName(Some(twin)) => (Reason::FolderName, clash(&kept.listed, true, twin)),
-        Cause::FolderName(None) => (
-            Reason::FolderName,
-            format!(
-                "The folder {listed} cannot have that name here, or another item has it. Rename the folder on put.io."
-            ),
-        ),
-        Cause::SamePath(Some(twin)) => (Reason::SamePath, clash(&kept.listed, false, twin)),
-        Cause::SamePath(None) => (
+        Cause::FolderName(taken) => (Reason::FolderName, folder_name(&kept.listed, taken)),
+        Cause::SamePath(others) if !others.is_empty() => {
+            (Reason::SamePath, same_path(&kept.listed, others))
+        }
+        Cause::SamePath(_) => (
             Reason::SamePath,
             format!(
                 "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."

@@ -913,7 +913,7 @@ fn files_that_wait_for_a_name_are_not_a_download() -> io::Result<()> {
 }
 
 #[test]
-fn a_renamed_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
+fn a_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
     let mut library = Library::new(43);
     let films = library.folder(0, "Films");
     let file = library.file(films, "old.mkv", 40);
@@ -926,14 +926,15 @@ fn a_renamed_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
     thread::sleep(EVERY);
     end(&daemon, "Films")?;
     fs::hard_link(local.join("old.mkv"), local.with_file_name("link"))?;
-    lab.cloud
-        .library(|library| library.rename(file, "new.mkv"))?;
-    let added = add(&daemon, films, &local)?;
-    assert_eq!(added.skipped, []);
-    assert_eq!(
-        (added.present, added.download),
-        (amount(1, 40), amount(0, 0))
-    );
+    for name in ["old.mkv", "new.mkv"] {
+        lab.cloud.library(|library| library.rename(file, name))?;
+        let added = add(&daemon, films, &local)?;
+        assert_eq!(added.skipped, []);
+        assert_eq!(
+            (added.present, added.download),
+            (amount(1, 40), amount(0, 0))
+        );
+    }
     Ok(())
 }
 
