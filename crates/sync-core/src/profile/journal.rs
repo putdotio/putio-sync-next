@@ -245,6 +245,16 @@ fn invalid() -> io::Error {
     io::Error::other("Check the profile journal and owner identity before restarting.")
 }
 
+/// Why this profile does not belong to its folder. Linux builds once saved a device number.
+fn misplaced(db: &Connection) -> io::Error {
+    let saved: Result<Vec<u8>, _> =
+        db.query_row("SELECT location FROM runtime", [], |row| row.get(0));
+    if saved.is_ok_and(|saved| saved.starts_with(br#"{"device":"#)) {
+        return io::Error::other(EARLIER);
+    }
+    invalid()
+}
+
 fn sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
@@ -529,7 +539,7 @@ impl Journal {
             )
             .optional()
             .map_err(sql)?
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| misplaced(&tx))?;
         if id.len() != 32 || (!expected.is_empty() && expected != id) {
             return Err(invalid());
         }

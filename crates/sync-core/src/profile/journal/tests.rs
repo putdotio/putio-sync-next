@@ -420,3 +420,19 @@ fn opening_a_profile_starts_the_last_hour_of_both_saved_waits() -> io::Result<()
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_profile_that_saved_a_device_number_is_called_an_earlier_one() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let meta = fs::metadata(dir.path())?;
+    let saved = format!(r#"{{"device":{},"inode":{}}}"#, meta.dev(), meta.ino());
+    let change = "UPDATE runtime SET location=?1";
+    let db = database(dir.path());
+    db.execute(change, [saved.into_bytes()]).unwrap();
+    assert_eq!(refusal(dir.path())?, EARLIER);
+    db.execute(change, [vec![1_u8]]).unwrap();
+    assert_ne!(refusal(dir.path())?, EARLIER);
+    Ok(())
+}

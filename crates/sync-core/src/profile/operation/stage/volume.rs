@@ -271,7 +271,7 @@ fn a_running_download_reserves_space_unless_its_volume_is_surely_another() -> io
         #[cfg(target_os = "macos")]
         let (key, different, unknown) = ("volume_uuid", json!(vec![17_u8; 16]), Value::Null);
         #[cfg(target_os = "linux")]
-        let (key, different, unknown) = ("device", json!(u64::MAX), json!(0));
+        let (key, different, unknown) = ("volume", json!(u64::MAX), json!(0));
         assert_ne!(root[key], different);
         match reservation {
             ProfileDisk => stage = Value::Null,

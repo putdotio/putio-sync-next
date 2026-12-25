@@ -12,6 +12,8 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -55,7 +57,8 @@ const SAFE: OFlags = OFlags::NOFOLLOW
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Identity {
     #[cfg(target_os = "linux")]
-    device: u64,
+    #[serde(alias = "device")]
+    volume: u64,
     #[cfg(target_os = "macos")]
     volume_uuid: Option<[u8; 16]>,
     inode: u64,
@@ -74,7 +77,7 @@ impl Identity {
         }
         #[cfg(target_os = "linux")]
         {
-            (self.device != 0).then_some(self.device)
+            (self.volume != 0).then_some(self.volume)
         }
     }
 }
@@ -87,7 +90,7 @@ fn identity(file: &File) -> io::Result<Identity> {
     let meta = file.metadata()?;
     Ok(Identity {
         #[cfg(target_os = "linux")]
-        device: meta.dev(),
+        volume: linux::volume_id(file)?,
         #[cfg(target_os = "macos")]
         volume_uuid: Some(macos::volume_uuid(file)?),
         inode: meta.ino(),

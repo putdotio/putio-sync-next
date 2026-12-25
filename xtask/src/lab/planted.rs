@@ -431,6 +431,24 @@ const BUGS: &[Bug] = &[
         to: "partition(|_| true)",
         catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
     },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: SIGNS,
+        name: "a drive that got another device number counts as another drive",
+        file: LOCAL,
+        from: "volume: linux::volume_id(file)?,",
+        to: "volume: meta.dev(),",
+        catch: Catch::Core("folders::local::linux::a_volume_has_the_id_of_its_file_system_and_not_its_device_number"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: "a profile from an earlier test build is named as one",
+        name: "a profile that saved a device number looks damaged",
+        file: JOURNAL,
+        from: "saved.starts_with(br#\"{\"device\":\"#)",
+        to: "saved.is_empty()",
+        catch: Catch::Core("profile::journal::tests::a_profile_that_saved_a_device_number_is_called_an_earlier_one"),
+    },
     Bug {
         breaks: SIGNS,
         name: "a restart waits for a client to sign in",
