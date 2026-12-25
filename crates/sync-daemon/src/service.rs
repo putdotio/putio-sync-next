@@ -165,6 +165,7 @@ fn step(
             Command::Apply { token } => profile.removes(token),
             _ => false,
         };
+        let _guard = matches!(command, Command::Logout).then(background::end_with_client);
         let reply = if allowed {
             runtime.block_on(owner.dispatch(&mut profile, root, command))
         } else {
@@ -349,6 +350,10 @@ fn serve(
                 Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
                 _ => None,
             };
+            if !fetches.is_on() {
+                // Without downloads, nobody looks for edits.
+                let _ = profile.refresh();
+            }
             let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
                 .block_on(attend(&inbox, Some(response), &pending, work))
@@ -892,7 +897,8 @@ fn handle(
             if let Some(catalog) = catalog {
                 operation = profile.latest(catalog.account())?.map(recovery::view);
             }
-            profile.refresh().err().map(|err| err.to_string())
+            // Clients ask often, and an editor can save in several steps.
+            profile.unused()
         }
         #[cfg(feature = "fixture")]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {

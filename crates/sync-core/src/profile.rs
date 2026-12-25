@@ -448,7 +448,13 @@ impl Profile {
         let mut conflict = pending.try_exists()?;
         if conflict {
             let kept = read(&pending, MAX_CONFIG);
-            if profile.unchanged(&profile.active) || kept.is_ok_and(|text| text == profile.active) {
+            // A crash can leave a part of the text that a command wanted to save.
+            let known = |text: String| {
+                text == profile.active
+                    || profile.unchanged(&text)
+                    || (prepared.as_ref()).is_some_and(|(next, _)| next.starts_with(&text))
+            };
+            if kept.is_ok_and(known) {
                 fs::remove_file(pending)?;
                 conflict = false;
             } else if profile.revision == 0 {
@@ -817,11 +823,11 @@ impl Profile {
         name: &str,
         paused: bool,
     ) -> io::Result<()> {
-        // This does not write config.toml, so an edit can wait.
-        let _ = self.refresh();
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
+        // This does not write config.toml, so an edit can wait.
+        let _ = self.refresh();
         let status = self
             .folder_status(catalog)?
             .1
@@ -1092,7 +1098,7 @@ impl Profile {
             self.commit(proposal.text, bindings)?;
             return observe(SavePhase::Exchanged);
         }
-        self.exchange(proposal.text, Some(bindings), observe)
+        self.exchange(proposal.text, bindings, observe)
     }
 
     /// Delete the empty private folders of removed pairs. One that is out of reach, still has a
@@ -1137,24 +1143,22 @@ impl Profile {
         if next == self.active {
             return Ok(());
         }
-        self.exchange(next, None, observe)
+        self.exchange(next, self.bindings.clone(), observe)
     }
 
     fn exchange(
         &mut self,
         next: String,
-        bindings: Option<Bindings>,
+        bindings: Bindings,
         mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         parse(&next)?;
-        if let Some(ids) = &bindings {
-            self.persist(
-                self.revision,
-                &self.active,
-                &self.bindings,
-                Some((next.clone(), ids.clone())),
-            )?;
-        }
+        self.persist(
+            self.revision,
+            &self.active,
+            &self.bindings,
+            Some((next.clone(), bindings.clone())),
+        )?;
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");
         write_new(&pending, &next)?;
@@ -1174,7 +1178,7 @@ impl Profile {
         if self.config()? != next {
             return Err(io::Error::other(STALE));
         }
-        self.commit(next, bindings.unwrap_or_else(|| self.bindings.clone()))
+        self.commit(next, bindings)
     }
 }
 
@@ -1354,6 +1358,57 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_keeps_the_only_copy_of_an_edit() -> io::Result<()> {
+        let (old, mine) = (
+            "download_limit_kib = 1\n",
+            "# mine\ndownload_limit_kib = 2\n",
+        );
+        let saved = "download_limit_kib = 3\n";
+        for (config, kept) in [(old, true), (saved, true), (mine, false)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("config.toml");
+            let pending = dir.path().join("config.pending");
+            fs::write(&path, old)?;
+            let mut profile = Profile::open(dir.path())?;
+            let edited = profile.set_limit(1, 3, |phase| match phase {
+                Checked => fs::write(&path, mine),
+                _ => Ok(()),
+            });
+            assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
+            assert_eq!(fs::read_to_string(&pending)?, mine);
+            fs::write(&path, config)?;
+            drop(profile);
+            for _ in 0..2 {
+                let mut profile = Profile::open(dir.path())?;
+                assert_eq!(profile.refresh().is_err(), kept, "{config}");
+                assert_eq!(pending.exists(), kept, "{config}");
+            }
+            if kept {
+                assert_eq!(fs::read_to_string(&pending)?, mine);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_during_a_save_leaves_no_question() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let pending = dir.path().join("config.pending");
+        fs::write(&path, "download_limit_kib = 1\n")?;
+        let mut profile = Profile::open(dir.path())?;
+        let crash = profile.set_limit(1, 3, |_| Err(io::Error::other("process exit")));
+        assert!(crash.is_err());
+        drop(profile);
+        fs::write(&pending, "download_li")?;
+        let mut profile = Profile::open(dir.path())?;
+        profile.refresh()?;
+        assert!(!pending.exists());
+        assert_eq!(profile.current()?, (1, 1));
         Ok(())
     }
 

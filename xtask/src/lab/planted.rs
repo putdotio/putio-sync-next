@@ -14,6 +14,7 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const REACH: &str = "crates/putio-sync/src/service.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
 const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
@@ -76,6 +77,7 @@ const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
+const LEAVES: &str = "a sign-out removes the saved sign-in without starting Sync";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
@@ -108,6 +110,46 @@ const BUGS: &[Bug] = &[
         from: "RenameFlags::NOREPLACE",
         to: "RenameFlags::empty()",
         catch: Catch::Test("commands", "apply_names_what_it_cannot_use_and_writes_a_missing_file_back"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an excluded file downloads to its end",
+        file: REMOVALS,
+        from: "(!current || excluded)",
+        to: "!current",
+        catch: Catch::Test("edits", "a_pattern_stops_its_running_download_until_it_is_gone"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is forgotten",
+        file: EDITS,
+        from: "self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is written every second",
+        file: EDITS,
+        from: "Instant::now() + AGAIN",
+        to: "Instant::now()",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a restart deletes the only copy of an edit",
+        file: PROFILE,
+        from: "text == profile.active\n                    || profile.unchanged(&text)",
+        to: "profile.unchanged(&profile.active)\n                    || profile.unchanged(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_the_only_copy_of_an_edit"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a client that asks often takes a half-saved file",
+        file: SERVICE,
+        from: "            profile.unused()\n        }\n",
+        to: "            profile.refresh().err().map(|err| err.to_string())\n        }\n",
+        catch: Catch::Test("edits", "a_client_that_asks_often_takes_no_half_saved_file"),
     },
     Bug {
         breaks: EDITED,
@@ -734,6 +776,30 @@ const BUGS: &[Bug] = &[
         from: "let _ = self.verify_folders(profile).await;",
         to: "self.verify_folders(profile).await?;",
         catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out without a profile does nothing",
+        file: REACH,
+        from: "            if self.ask(Command::Logout)?.is_some() {",
+        to: "            if matches!(self.saved(\"--is-stopped\")?, Saved::Unused) || self.ask(Command::Logout)?.is_some() {",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_profile_removes_the_saved_sign_in"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out outlives its client",
+        file: SERVICE,
+        from: "let _guard = matches!(command, Command::Logout).then(background::end_with_client);",
+        to: "let _guard = false.then(background::end_with_client);",
+        catch: Catch::Test("lifecycle", "a_sign_out_that_the_user_leaves_does_not_hold_the_profile"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out only reads the token",
+        file: VAULT,
+        from: "match self.0.delete_credential() {",
+        to: "match self.0.get_password().map(drop) {",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_service_sends_nothing_and_resumes_nothing"),
     },
     Bug {
         breaks: ENDS,

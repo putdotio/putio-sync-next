@@ -68,7 +68,7 @@ fn busctl(root: &Path, name: &str, args: &[&str], expected: &str) -> Check {
             .args(args),
     )?;
     if !status.success() || text.trim() != expected {
-        return Err(format!("unexpected {name}"));
+        return Err(format!("unexpected {name}: {status}, {:?}", text.trim()));
     }
     Ok(())
 }

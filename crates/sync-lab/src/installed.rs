@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// The name of the login service in the lab. The one of a user is `io.put.sync`.
+pub const LABEL: &str = "io.put.sync.lab";
 pub const STOPPED: &str = "Stopped. Sync stays off until you run \"putio-sync start\".\n";
 pub const OFF: &str = "Sync is stopped. Run \"putio-sync start\".\n";
 pub const IDLE: &str = "Sync is not running. Run \"putio-sync start\".\n";

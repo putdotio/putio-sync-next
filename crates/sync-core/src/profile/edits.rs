@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 const EVERY: Duration = Duration::from_secs(1);
+/// How long to wait after an edit could not be saved.
+const AGAIN: Duration = Duration::from_secs(10);
 
 /// This is the only place that says how to continue with folder changes.
 const FOLDERS: &str = "config.toml has folder changes. Sync keeps the old settings until you run \"putio-sync apply\".";
@@ -21,6 +23,8 @@ pub(super) struct Edits {
     /// Whether an edit was read after two looks agreed.
     read: bool,
     next: Instant,
+    /// Why the last edit could not be saved, and when to try again.
+    failed: Option<(String, Instant)>,
 }
 
 impl Edits {
@@ -30,17 +34,22 @@ impl Edits {
             seen: [None; 2],
             read: false,
             next: Instant::now(),
+            failed: None,
         }
     }
 
-    /// Whether the files changed and then stayed the same between two looks.
+    /// Whether the files changed and then stayed the same between two looks, or a failed save has
+    /// waited long enough.
     fn settled(&mut self) -> bool {
         let now = [stamp(&self.files[0]), stamp(&self.files[1])];
         if now != self.seen {
             (self.seen, self.read) = (now, false);
+            self.failed = None;
             return false;
         }
-        !std::mem::replace(&mut self.read, true)
+        let again = self.failed.as_ref();
+        let again = again.is_some_and(|(_, at)| *at <= Instant::now());
+        !std::mem::replace(&mut self.read, true) || again
     }
 }
 
@@ -72,6 +81,22 @@ fn unusable(reason: &io::Error) -> io::Error {
     io::Error::new(reason.kind(), text)
 }
 
+/// The edit itself is fine, but the private folder of Sync is not.
+fn unsaved(root: &Path, error: &io::Error) -> String {
+    let root = root.display();
+    let help = match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            format!("Free up space on the drive with \"{root}\".")
+        }
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            format!("Restore write access to \"{root}\".")
+        }
+        _ if error.raw_os_error().is_none() => error.to_string(),
+        _ => format!("Check the folder \"{root}\" and its drive."),
+    };
+    format!("Sync cannot save your change of config.toml and keeps the old settings. {help}")
+}
+
 impl Profile {
     /// Take an edit that two looks in a row find, because an editor can save in several steps.
     /// Return how long to wait before the next look, or `None` after a change of the settings.
@@ -97,15 +122,26 @@ impl Profile {
         let Some((text, filters)) = self.edit()? else {
             return Ok(());
         };
-        if filters {
-            self.return_files()?;
-        }
-        self.commit(text, self.bindings.clone())
+        let saved = match filters {
+            true => self.return_files(),
+            false => Ok(()),
+        };
+        let saved = saved.and_then(|()| self.commit(text, self.bindings.clone()));
+        self.edits.failed = None;
+        saved.map_err(|error| {
+            let text = unsaved(&self.root, &error);
+            self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));
+            io::Error::new(error.kind(), text)
+        })
     }
 
     /// Why the file is not in use, without taking an edit.
     pub fn unused(&self) -> Option<String> {
-        self.edit().err().map(|error| error.to_string())
+        match self.edit() {
+            Err(error) => Some(error.to_string()),
+            Ok(None) => None,
+            Ok(Some(_)) => self.edits.failed.as_ref().map(|(text, _)| text.clone()),
+        }
     }
 
     /// The text that Sync can take, and whether it changes more than the global limit.
