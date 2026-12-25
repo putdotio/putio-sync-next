@@ -4,7 +4,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
-use sync_client::{Addition, Amount, Answer, Command, Refusal, Removal, Skipped};
+use sync_client::{Action, Addition, Amount, Answer, Command, Refusal, Removal, Skipped};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -868,6 +868,220 @@ fn a_file_that_put_io_renamed_meanwhile_counts_as_here() -> io::Result<()> {
     wait("the file did not get its new name", || {
         local.join("new.mkv").exists() && !local.join("old.mkv").exists()
     });
+    Ok(())
+}
+
+#[test]
+fn files_that_wait_for_a_name_are_not_a_download() -> io::Result<()> {
+    let mut library = Library::new(41);
+    let films = library.folder(0, "Films");
+    library.file(films, "other.mkv", 10);
+    let old = library.file(films, "film.mkv", 20);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    let sizes = |name: &str| fs::metadata(local.join(name)).map_or(0, |file| file.len());
+    wait("the files did not arrive", || {
+        (sizes("film.mkv"), sizes("other.mkv")) == (20, 10)
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    let second = lab.cloud.library(|library| {
+        library.remove(old)?;
+        library.file(films, "film.mkv", 30);
+        io::Result::Ok(library.file(films, "Film.mkv", 40))
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(1, 10), amount(0, 0))
+    );
+    assert_eq!(added.skipped, [(Skipped::Conflict, 2)]);
+    apply(&daemon, &added.token)?;
+    let plan = daemon.settled_plan("Films")?;
+    let waits = plan.iter().filter(|item| item.action == Action::SamePath);
+    assert_eq!(waits.count(), 2, "{plan:?}");
+    assert_eq!(sizes("film.mkv"), 20);
+    lab.cloud
+        .library(|library| library.rename(second, "second.mkv"))?;
+    wait("the files still wait", || {
+        (sizes("film.mkv"), sizes("second.mkv")) == (30, 40)
+    });
+    Ok(())
+}
+
+#[test]
+fn a_file_with_a_hard_link_counts_as_here() -> io::Result<()> {
+    let mut library = Library::new(43);
+    let films = library.folder(0, "Films");
+    let file = library.file(films, "old.mkv", 40);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the file did not arrive", || local.join("old.mkv").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    fs::hard_link(local.join("old.mkv"), local.with_file_name("link"))?;
+    for name in ["old.mkv", "new.mkv"] {
+        lab.cloud.library(|library| library.rename(file, name))?;
+        let added = add(&daemon, films, &local)?;
+        assert_eq!(added.skipped, []);
+        assert_eq!(
+            (added.present, added.download),
+            (amount(1, 40), amount(0, 0))
+        );
+    }
+    Ok(())
+}
+
+/// Sync does not replace such a file, so its new version is not here and does not arrive.
+#[test]
+fn a_new_version_of_a_file_with_a_hard_link_does_not_count_as_here() -> io::Result<()> {
+    let mut library = Library::new(59);
+    let films = library.folder(0, "Films");
+    let other = library.folder(films, "Other");
+    let file = library.file(films, "old.mkv", 40);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the file did not arrive", || local.join("old.mkv").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    fs::hard_link(local.join("old.mkv"), local.with_file_name("link"))?;
+    lab.cloud.library(|library| library.rewrite(file, 70))?;
+    for step in 0..3 {
+        lab.cloud.library(|library| match step {
+            0 => Ok(()),
+            1 => library.rename(file, "new.mkv"),
+            _ => library.move_to(file, other),
+        })?;
+        let added = add(&daemon, films, &local)?;
+        assert_eq!(
+            (added.present, added.download),
+            (amount(0, 0), amount(0, 0)),
+            "{step}"
+        );
+        assert_eq!(added.skipped, [(Skipped::Conflict, 1)], "{step}");
+    }
+    Ok(())
+}
+
+/// What the summary promises arrives, and the next summary counts it as here.
+#[test]
+fn only_one_of_two_folders_with_one_name_is_a_download() -> io::Result<()> {
+    let mut library = Library::new(61);
+    let films = library.folder(0, "Films");
+    for name in ["a", "b"] {
+        let show = library.folder(films, "Show");
+        let season = library.folder(show, "Season 1");
+        for (folder, part) in [(show, 1), (season, 2), (season, 3)] {
+            library.file(folder, format!("{name}{part}.mkv"), 40);
+        }
+    }
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(0, 0), amount(3, 120))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 3)]);
+    apply(&daemon, &added.token)?;
+    wait("the files did not arrive", || {
+        let files = ["a1.mkv", "Season 1/a2.mkv", "Season 1/a3.mkv"];
+        let mut files = files.iter();
+        files.all(|name| local.join("Show").join(name).exists())
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(3, 120), amount(0, 0))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 3)]);
+    Ok(())
+}
+
+/// A file that Sync is about to rename takes the name of the new folder.
+#[test]
+fn a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download() -> io::Result<()> {
+    let mut library = Library::new(47);
+    let films = library.folder(0, "Films");
+    let file = library.file(films, "old", 40);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the file did not arrive", || local.join("old").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    lab.cloud.library(|library| {
+        library.rename(file, "Show")?;
+        let folder = library.folder(films, "Show");
+        library.file(folder, "in.mkv", 50);
+        let other = library.folder(films, "Other");
+        library.file(other, "Show", 60);
+        io::Result::Ok(())
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(1, 40), amount(1, 60))
+    );
+    assert_eq!(added.skipped, [(Skipped::Name, 1)]);
+    apply(&daemon, &added.token)?;
+    wait("the files did not arrive", || {
+        local.join("Show").is_file() && local.join("Other/Show").exists()
+    });
+    Ok(())
+}
+
+#[test]
+fn a_new_version_of_a_deleted_file_counts_as_a_download() -> io::Result<()> {
+    let mut library = Library::new(53);
+    let films = library.folder(0, "Films");
+    let ids = ["a.mkv", "b.mkv", "c.mkv"].map(|name| library.file(films, name, 40));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the files did not arrive", || {
+        local.join("a.mkv").exists() && local.join("b.mkv").exists() && local.join("c.mkv").exists()
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    fs::remove_file(local.join("a.mkv"))?;
+    fs::remove_file(local.join("b.mkv"))?;
+    fs::create_dir(local.join("Mine"))?;
+    fs::rename(local.join("c.mkv"), local.join("Mine/c.mkv"))?;
+    lab.cloud.library(|library| {
+        library.rewrite(ids[0], 70)?;
+        library.rewrite(ids[2], 90)
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(0, 0), amount(1, 70))
+    );
+    let skipped = [(Skipped::Conflict, 1), (Skipped::Deleted, 1)];
+    assert_eq!(added.skipped, skipped);
+    apply(&daemon, &added.token)?;
+    wait("the new version did not arrive", || {
+        fs::metadata(local.join("a.mkv")).is_ok_and(|file| file.len() == 70)
+    });
+    thread::sleep(EVERY * 3);
+    assert!(!local.join("b.mkv").exists() && !local.join("c.mkv").exists());
     Ok(())
 }
 
