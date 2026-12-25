@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Snapshot, call};
@@ -143,11 +144,7 @@ fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
     for command in ["start", "stop"] {
         sync.start()?;
         sync.kill()?;
-        let mut other = sync.command("putio-sync");
-        let other = other.arg("other-version").arg(sync.profile()).spawn()?;
-        wait("no other version", || {
-            Ok(sync.cli(&["status"])?.err.contains("Another version"))
-        })?;
+        let other = other_version(&sync, "1")?;
         for asking in ["status", "folders"] {
             let refused = sync.cli(&[asking])?;
             assert_eq!(refused.code, Some(1), "{refused:?}");
@@ -164,6 +161,30 @@ fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
         sync.settles("not one service", usize::from(command == "start"))?;
         sync.stop()?;
     }
+    Ok(())
+}
+
+fn other_version(sync: &Installed, version: &str) -> io::Result<Child> {
+    let mut other = sync.command("putio-sync");
+    let other = other.arg("other-version").arg(sync.profile()).arg(version);
+    let other = other.spawn()?;
+    wait("no other version", || {
+        Ok(sync.cli(&["status"])?.err.contains("version of Sync"))
+    })?;
+    Ok(other)
+}
+
+#[test]
+fn a_failed_test_leaves_no_process() -> io::Result<()> {
+    let sync = installed(Library::new(16))?;
+    sync.start()?;
+    sync.kill()?;
+    let mut other = other_version(&sync, "1")?;
+    drop(sync);
+    thread::sleep(Duration::from_secs(1));
+    let ended = other.try_wait()?;
+    other.kill()?;
+    assert!(ended.is_some(), "a process of the lab stays");
     Ok(())
 }
 

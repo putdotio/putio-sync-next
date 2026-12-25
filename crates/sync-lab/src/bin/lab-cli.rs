@@ -1,8 +1,8 @@
 //! The shipped command line client, built next to the lab daemon.
-//! `lab-cli other-version PROFILE` plays a running service of another version.
+//! `lab-cli other-version PROFILE VERSION` plays a running service of another version.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
+fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()> {
     use std::fs::{self, File};
     use std::io::{BufRead, BufReader, Write};
     let lock = File::options()
@@ -14,7 +14,7 @@ fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
     for stream in std::os::unix::net::UnixListener::bind(socket)?.incoming() {
         let mut stream = stream?;
         BufReader::new(&stream).read_line(&mut String::new())?;
-        stream.write_all(b"[1,{\"Err\":\"Restart the service.\"}]\n")?;
+        writeln!(stream, "[{version},{{\"Err\":\"Restart the service.\"}}]")?;
     }
     Ok(())
 }
@@ -24,8 +24,8 @@ fn main() -> std::process::ExitCode {
     {
         let args: Vec<_> = std::env::args().skip(1).collect();
         match args.as_slice() {
-            [command, profile] if command == "other-version" => {
-                other_version(profile.as_ref()).expect("another version");
+            [command, profile, version] if command == "other-version" => {
+                other_version(profile.as_ref(), version).expect("another version");
                 std::process::ExitCode::SUCCESS
             }
             _ => putio_sync::run(),
