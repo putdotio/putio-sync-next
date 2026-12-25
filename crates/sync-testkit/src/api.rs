@@ -20,7 +20,7 @@ pub const OFFSET: &str = "HEAD /tus/1";
 pub const APPEND: &str = "PATCH /tus/1";
 pub const TRANSFERS: &str = "GET /v2/transfers/list";
 
-const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REPLY: usize = 8192;
 const MAX_BODY: usize = 4096;
 
@@ -656,8 +656,9 @@ mod tests {
             || clock.get(),
             |buf, wait| {
                 waits.push(wait.as_millis());
-                let elapsed = [10, 15, 1955, 20][waits.len() - 1];
-                clock.set(clock.get() + Duration::from_millis(elapsed));
+                let [first, second, last] = [10, 15, 20].map(Duration::from_millis);
+                let most = TIMEOUT - first - second - last;
+                clock.set(clock.get() + [first, second, most, last][waits.len() - 1]);
                 if waits.len() == 1 {
                     return Err(io::ErrorKind::Interrupted.into());
                 }

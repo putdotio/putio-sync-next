@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,20 +26,49 @@ const CONFLICT: &str =
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
+/// The files that Sync itself keeps in the profile. A user can have others there.
+const FILES: [&str; 9] = [
+    "config.pending",
+    "config.toml",
+    "owner.lock",
+    "runtime.sqlite",
+    "runtime.sqlite-journal",
+    "runtime.sqlite-shm",
+    "runtime.sqlite-wal",
+    "sync.db",
+    "sync.log",
+];
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 /// Open a regular file of the profile. This never follows a link or waits for a pipe.
 pub fn open_regular(path: &Path) -> io::Result<File> {
+    check_place(path)?;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags.bits().cast_signed())
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("A profile file is not a regular file."));
+        return Err(occupied(path));
     }
     Ok(file)
+}
+
+/// Name a link, a folder or a special file in the place of a file. It stays until the user moves
+/// it, and the system reports each one with another error.
+fn check_place(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(occupied(path)),
+        _ => Ok(()),
+    }
+}
+
+fn occupied(path: &Path) -> io::Error {
+    let path = path.display();
+    lasting(format!(
+        "Sync needs a file at \"{path}\", but a link or a folder is there. Put the file itself there."
+    ))
 }
 
 /// Replace a file of the profile in one step that survives a crash. This never follows a link.
@@ -55,14 +84,7 @@ pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
-    let file = open_regular(path).map_err(|error| match error.kind() {
-        io::ErrorKind::PermissionDenied => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let text = format!("Sync has no permission to read {name} in its folder.");
-            io::Error::new(error.kind(), format!("{text} Allow it with chmod 600."))
-        }
-        _ => error,
-    })?;
+    let file = open_regular(path).map_err(|error| name_closed(path, error))?;
     let mut file = file.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
@@ -82,10 +104,8 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn missing() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "config.toml is missing from this profile. Restore the file.",
-    )
+    let text = "config.toml is missing from this profile. Restore the file.";
+    io::Error::new(io::ErrorKind::NotFound, Lasting::Told(text.into()))
 }
 
 fn owned() -> io::Error {
@@ -104,6 +124,8 @@ pub(crate) fn lock(file: &File) -> io::Result<()> {
 
 /// Become the only owner of the profile. `ResourceBusy` when another process owns it.
 fn own(root: &Path) -> io::Result<File> {
+    let path = root.join("owner.lock");
+    check_place(&path)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -111,9 +133,122 @@ fn own(root: &Path) -> io::Result<File> {
         .write(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .mode(0o600)
-        .open(root.join("owner.lock"))?;
+        .open(&path)
+        .map_err(|error| name_closed(&path, error))?;
     lock(&file)?;
     Ok(file)
+}
+
+/// A cause that stays until the user changes something.
+#[derive(Debug)]
+enum Lasting {
+    Damaged(&'static str),
+    Told(String),
+}
+
+impl std::fmt::Display for Lasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Damaged(text) => text,
+            Self::Told(text) => text,
+        })
+    }
+}
+
+impl std::error::Error for Lasting {}
+
+fn is_lasting(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<Lasting>())
+}
+
+/// An error that stays until the user follows this text.
+pub fn lasting(text: impl std::fmt::Display) -> io::Error {
+    io::Error::other(Lasting::Told(text.to_string()))
+}
+
+fn damaged(text: &'static str) -> io::Error {
+    io::Error::other(Lasting::Damaged(text))
+}
+
+/// Why the profile does not open.
+pub struct Unopened {
+    pub text: String,
+    /// A later try cannot succeed. Only for a known cause: a login service gives up then.
+    pub stays: bool,
+}
+
+pub fn refusal(root: &Path, error: &io::Error) -> Unopened {
+    let source = error.get_ref();
+    let mut broken = false;
+    let mut told = false;
+    // Without a path of its own, the error can come from any file of Sync.
+    let mut denied = false;
+    if let Some(lasting) = source.and_then(|source| source.downcast_ref()) {
+        broken = matches!(lasting, Lasting::Damaged(_));
+        told = !broken;
+    } else if let Some(error) = source.and_then(|source| source.downcast_ref()) {
+        let kind = journal::kind(error);
+        broken = kind == io::ErrorKind::InvalidData;
+        denied = kind == io::ErrorKind::PermissionDenied;
+    } else if source.is_none() {
+        denied = error.kind() == io::ErrorKind::PermissionDenied;
+    }
+    let path = root.display().to_string();
+    let closed = denied.then(|| FILES.iter().find_map(|name| closed(&root.join(name))));
+    let (why, stays) = match closed.flatten() {
+        Some(text) => (text, true),
+        None if broken && journal::is_newer(root) => (journal::NEWER.into(), true),
+        None if broken => (
+            format!(
+                "The saved state of Sync in \"{path}\" is damaged. A new one keeps your sign-in and your files, but you add your folders again, and files that you deleted on this computer can download again. Rename this folder."
+            ),
+            true,
+        ),
+        None => (error.to_string(), told),
+    };
+    let why = why.split(" (os error").next().unwrap_or(&why);
+    let end = if why.ends_with('.') { "" } else { "." };
+    let text = if why.contains(&path) {
+        format!("{why}{end}")
+    } else {
+        format!("Sync cannot use the folder \"{path}\". {why}{end}")
+    };
+    Unopened { text, stays }
+}
+
+/// What gives Sync access to this file. `None` when its owner and permissions are right.
+fn closed(path: &Path) -> Option<String> {
+    let user = fs::metadata(path.parent()?).ok()?.uid();
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let path = path.display();
+    if meta.uid() != user {
+        return Some(foreign(&path));
+    }
+    (meta.mode() & 0o600 != 0o600)
+        .then(|| format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\""))
+}
+
+fn foreign(path: &impl std::fmt::Display) -> String {
+    format!(
+        "Sync has no access to \"{path}\", because it belongs to another user. Run: sudo chown \"$(id -un)\" \"{path}\""
+    )
+}
+
+/// Keep the path of a file that did not open. The folder needs other permissions than its files.
+fn name_closed(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return error;
+    }
+    match closed(path) {
+        Some(text) => io::Error::new(error.kind(), Lasting::Told(text)),
+        None => {
+            let text = format!("Sync has no access to \"{}\".", path.display());
+            io::Error::new(error.kind(), text)
+        }
+    }
 }
 
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
@@ -260,14 +395,13 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
         let lock = own(root)?;
+        let broken = || damaged("Invalid checkpoint.");
         let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
         {
             Ok(record) => {
-                let (revision, active) = record
-                    .split_once('\n')
-                    .ok_or_else(|| io::Error::other("Invalid checkpoint."))?;
+                let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
                 let checkpoint = match active.strip_prefix('\0') {
-                    Some(json) => serde_json::from_str::<Checkpoint>(json)?,
+                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(|_| broken())?,
                     None => Checkpoint {
                         active: active.to_owned(),
                         bindings: Bindings::default(),
@@ -275,9 +409,10 @@ impl Profile {
                         left: Vec::new(),
                     },
                 };
-                checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
+                let accounts = parse(&checkpoint.active).map_err(|_| broken())?.2;
+                checkpoint.bindings.check(&accounts).map_err(|_| broken())?;
                 (
-                    revision.parse().map_err(io::Error::other)?,
+                    revision.parse().map_err(|_| broken())?,
                     checkpoint.active,
                     checkpoint.bindings,
                     checkpoint.prepared,
@@ -287,6 +422,13 @@ impl Profile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 start_new(root, &lock)?;
                 (0, String::new(), Bindings::default(), None, Vec::new())
+            }
+            Err(error)
+                if !is_lasting(&error)
+                    && error.raw_os_error().is_none()
+                    && error.kind() != io::ErrorKind::PermissionDenied =>
+            {
+                return Err(broken());
             }
             Err(error) => return Err(error),
         };
@@ -311,7 +453,7 @@ impl Profile {
         if pending.try_exists()? {
             if profile.config()? != profile.active && read(&pending, MAX_CONFIG)? != profile.active
             {
-                return Err(io::Error::other(CONFLICT));
+                return Err(lasting(CONFLICT));
             }
             fs::remove_file(pending)?;
         }
@@ -324,7 +466,7 @@ impl Profile {
         }
         if profile.revision == 0 {
             let text = profile.config()?;
-            let (limit, _, accounts) = parse(&text)?;
+            let (limit, _, accounts) = parse(&text).map_err(lasting)?;
             let initial = if accounts.is_empty() {
                 text
             } else {
@@ -1048,6 +1190,63 @@ impl Profile {
 }
 
 #[test]
+fn only_a_known_cause_stays() -> io::Result<()> {
+    use rusqlite::{Error, ffi};
+    let root = tempfile::tempdir()?;
+    drop(Profile::open(root.path())?);
+    let sqlite = |code| io::Error::other(Error::SqliteFailure(ffi::Error::new(code), None));
+    let system = |errno: rustix::io::Errno| io::Error::from(errno);
+    use rustix::io::Errno;
+    for error in [
+        sqlite(ffi::SQLITE_CANTOPEN),
+        sqlite(ffi::SQLITE_FULL),
+        sqlite(ffi::SQLITE_IOERR),
+        sqlite(ffi::SQLITE_NOMEM),
+        sqlite(ffi::SQLITE_BUSY),
+        system(Errno::NOSPC),
+        system(Errno::DQUOT),
+        system(Errno::IO),
+        system(Errno::MFILE),
+        system(Errno::NFILE),
+        system(Errno::NOENT),
+        system(Errno::ACCESS),
+        system(Errno::ROFS),
+        io::Error::other("something new"),
+    ] {
+        let refusal = refusal(root.path(), &error);
+        assert!(!refusal.stays, "{}", refusal.text);
+    }
+    for error in [sqlite(ffi::SQLITE_NOTADB), sqlite(ffi::SQLITE_CORRUPT)] {
+        assert!(refusal(root.path(), &error).stays);
+    }
+    let lock = root.path().join("owner.lock");
+    fs::set_permissions(lock, std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+    for error in [sqlite(ffi::SQLITE_CANTOPEN), system(Errno::ACCESS)] {
+        assert!(refusal(root.path(), &error).stays, "a named file");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_files_of_sync_are_blamed() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    drop(Profile::open(root.path())?);
+    let note = root.path().join("a-note.txt");
+    fs::write(&note, "mine")?;
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o444))?;
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+    assert!(!refusal(root.path(), &denied).stays);
+    let path = root.path().join("sync.db");
+    let kept = name_closed(&path, io::ErrorKind::PermissionDenied.into());
+    let kept = refusal(root.path(), &kept);
+    assert!(kept.text.contains("sync.db"), "{}", kept.text);
+    assert!(!kept.stays, "nothing explains it");
+    assert!(foreign(&path.display()).contains("Run: sudo chown"));
+    Ok(())
+}
+
+#[test]
 fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir()?;
@@ -1055,7 +1254,8 @@ fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()>
     let config = root.path().join("config.toml");
     fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
     let text = profile.refresh().unwrap_err().to_string();
-    assert!(text.contains("no permission to read config.toml"), "{text}");
+    let named = format!("chmod 600 \"{}\"", config.display());
+    assert!(text.contains(&named), "{text}");
     assert!(!text.contains("os error"), "{text}");
     Ok(())
 }

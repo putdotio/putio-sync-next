@@ -1,15 +1,18 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Child;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::{Command, Snapshot, call};
-use sync_lab::Library;
-use sync_lab::installed::{IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
+use sync_client::{Command, REFUSED, Snapshot, State, call};
+use sync_lab::installed::{Answer, IDLE, Installed, OFF, STOPPED, answer, done, end, off, wait};
+use sync_lab::{ACCOUNT, Library};
 
 fn installed(library: Library) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -143,11 +146,7 @@ fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
     for command in ["start", "stop"] {
         sync.start()?;
         sync.kill()?;
-        let mut other = sync.command("putio-sync");
-        let other = other.arg("other-version").arg(sync.profile()).spawn()?;
-        wait("no other version", || {
-            Ok(sync.cli(&["status"])?.err.contains("Another version"))
-        })?;
+        let other = other_version(&sync, "1")?;
         for asking in ["status", "folders"] {
             let refused = sync.cli(&[asking])?;
             assert_eq!(refused.code, Some(1), "{refused:?}");
@@ -164,6 +163,691 @@ fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
         sync.settles("not one service", usize::from(command == "start"))?;
         sync.stop()?;
     }
+    Ok(())
+}
+
+fn other_version(sync: &Installed, version: &str) -> io::Result<Child> {
+    let mut other = sync.command("putio-sync");
+    let other = other.arg("other-version").arg(sync.profile()).arg(version);
+    let other = other.spawn()?;
+    wait("no other version", || {
+        Ok(sync.cli(&["status"])?.err.contains("version of Sync"))
+    })?;
+    Ok(other)
+}
+
+#[test]
+fn only_stop_ends_a_newer_service() -> io::Result<()> {
+    let sync = installed(Library::new(14))?;
+    sync.start()?;
+    sync.kill()?;
+    let newer = other_version(&sync, "9999")?;
+    for command in ["start", "status", "folders"] {
+        let refused = sync.cli(&[command])?;
+        assert_eq!(refused.code, Some(1), "{refused:?}");
+        assert!(refused.err.contains("Update putio-sync"), "{refused:?}");
+    }
+    assert_eq!(sync.cli(&["stop"])?, done(STOPPED));
+    assert_eq!(answer(newer)?.code, None, "no signal");
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    Ok(())
+}
+
+#[test]
+fn stop_ends_a_frozen_service() -> io::Result<()> {
+    let sync = installed(Library::new(15))?;
+    sync.start()?;
+    let service = sync.services()?[0];
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(service, libc::SIGSTOP) };
+    let mut stop = sync.command("putio-sync");
+    let stop = stop.env("SYNC_LAB_PATIENCE", "2").arg("stop").spawn()?;
+    assert_eq!(answer(stop)?, done(STOPPED));
+    sync.settles("the frozen service stays", 0)?;
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    sync.start()
+}
+
+#[test]
+fn a_failed_test_leaves_no_process() -> io::Result<()> {
+    let sync = installed(Library::new(16))?;
+    sync.start()?;
+    sync.kill()?;
+    let mut other = other_version(&sync, "1")?;
+    drop(sync);
+    thread::sleep(Duration::from_secs(1));
+    let ended = other.try_wait()?;
+    other.kill()?;
+    assert!(ended.is_some(), "a process of the lab stays");
+    Ok(())
+}
+
+fn background(sync: &Installed, profile: &Path) -> io::Result<Option<i32>> {
+    let mut service = sync.command("sync-daemon");
+    let service = service.arg(profile).arg("--background").spawn()?;
+    Ok(answer(service)?.code)
+}
+
+fn sql(profile: &Path, text: &str) -> io::Result<()> {
+    let db = rusqlite::Connection::open(profile.join("runtime.sqlite"));
+    db.and_then(|db| db.execute_batch(text))
+        .map_err(io::Error::other)
+}
+
+/// The files of a profile, to undo what a test did to them.
+fn saved_files(profile: &Path) -> io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push((entry.path(), fs::read(entry.path())?));
+        }
+    }
+    Ok(files)
+}
+
+fn restore(profile: &Path, files: &[(std::path::PathBuf, Vec<u8>)]) -> io::Result<()> {
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for (path, bytes) in files {
+        fs::write(path, bytes)?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// A login service starts the daemon again after each failure.
+#[test]
+fn a_cause_that_stays_ends_the_service_with_a_reason() -> io::Result<()> {
+    let sync = installed(Library::new(17))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let folder = profile.display();
+    let file = |name: &str| profile.join(name);
+    let write = |name: &str, bytes: &[u8]| fs::write(file(name), bytes);
+    let mode = |name: &str, mode| fs::set_permissions(file(name), Permissions::from_mode(mode));
+    let instead = |name: &str| {
+        let _ = fs::remove_file(file(name));
+        fs::create_dir(file(name))
+    };
+    let damaged = format!("The saved state of Sync in \"{folder}\" is damaged.");
+    let closed = |name: &str| {
+        format!("Sync has no access to \"{folder}/{name}\". Run: chmod 600 \"{folder}/{name}\"")
+    };
+    let taken = |name: &str| format!("Another file has the name \"{name}\"");
+    let newer = "A newer version of Sync saved this profile.".to_owned();
+    type Break<'a> = &'a dyn Fn() -> io::Result<()>;
+    let cases: [(&str, Break, String); 16] = [
+        (
+            "broken sync.db",
+            &|| write("sync.db", b"x"),
+            damaged.clone(),
+        ),
+        (
+            "no text",
+            &|| write("sync.db", &[0xff; 50]),
+            damaged.clone(),
+        ),
+        (
+            "broken journal",
+            &|| write("runtime.sqlite", &[7; 5000]),
+            damaged.clone(),
+        ),
+        (
+            "no journal",
+            &|| fs::remove_file(file("runtime.sqlite")),
+            damaged.clone(),
+        ),
+        (
+            "no table",
+            &|| sql(&profile, "DROP TABLE deadlines"),
+            damaged.clone(),
+        ),
+        (
+            "other owner",
+            &|| write("owner.lock", &[b'0'; 32]),
+            damaged.clone(),
+        ),
+        (
+            "long owner",
+            &|| write("owner.lock", &[b'0'; 99]),
+            damaged.clone(),
+        ),
+        (
+            "closed lock",
+            &|| mode("owner.lock", 0o000),
+            closed("owner.lock"),
+        ),
+        (
+            "closed sync.db",
+            &|| mode("sync.db", 0o000),
+            closed("sync.db"),
+        ),
+        (
+            "closed sync.db beside a file of the user",
+            &|| {
+                write("a-note.txt", b"mine")?;
+                mode("a-note.txt", 0o444)?;
+                mode("sync.db", 0o000)
+            },
+            closed("sync.db"),
+        ),
+        (
+            "closed journal beside a file of the user",
+            &|| {
+                write("a-note.txt", b"mine")?;
+                mode("a-note.txt", 0o444)?;
+                mode("runtime.sqlite", 0o000)
+            },
+            closed("runtime.sqlite"),
+        ),
+        (
+            "read-only log",
+            &|| mode("sync.log", 0o400),
+            closed("sync.log"),
+        ),
+        ("taken log", &|| instead("sync.log"), taken("sync.log")),
+        (
+            "taken socket",
+            &|| instead("owner.sock"),
+            taken("owner.sock"),
+        ),
+        (
+            "newer",
+            &|| sql(&profile, "PRAGMA user_version=100"),
+            newer.clone(),
+        ),
+        (
+            "newer with other files",
+            &|| {
+                write("sync.db", b"another format")?;
+                sql(&profile, "PRAGMA user_version=100")
+            },
+            newer,
+        ),
+    ];
+    let files = saved_files(&profile)?;
+    for (case, damage, wanted) in &cases {
+        damage()?;
+        assert_eq!(background(&sync, &profile)?, Some(0), "{case}");
+        let status = sync.cli(&["status"])?;
+        if *case != "taken socket" {
+            same_reason(&sync, &status)?;
+        }
+        let start = sync.cli(&["start"])?;
+        assert_eq!(start.code, Some(1), "{case}: {start:?}");
+        for text in [start.err, format!("{}{}", status.out, status.err)] {
+            // macOS has two names for this folder.
+            let text = text.replace("/private/tmp/", "/tmp/");
+            assert!(text.contains(wanted), "{case}: {text}");
+            assert!(!text.contains("is stopped"), "{case}: {text}");
+            let folders = |text: &str| text.matches(&*folder.to_string()).count().max(1);
+            assert_eq!(folders(&text), folders(wanted), "{case}: {text}");
+        }
+        if *case != "taken socket" {
+            assert_eq!(status.code, Some(3), "{case}: {status:?}");
+            let end = "Then run \"putio-sync start\".\n";
+            assert!(status.out.ends_with(end), "{case}: {status:?}");
+        }
+        restore(&profile, &files)?;
+        sync.start()?;
+        sync.kill()?;
+        restore(&profile, &files)?;
+    }
+    for mode in [0o755, 0o500, 0o600, 0o000] {
+        fs::set_permissions(&profile, Permissions::from_mode(mode))?;
+        let code = background(&sync, &profile);
+        fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        assert_eq!(code?, Some(0), "{mode:o}");
+    }
+    Ok(())
+}
+
+/// `remove` and `stop` work without a service, so they meet the same causes themselves.
+#[test]
+fn a_command_for_a_stopped_sync_names_the_cause_once() -> io::Result<()> {
+    let sync = installed(Library::new(24))?;
+    sync.start()?;
+    sync.stop()?;
+    let profile = sync.profile();
+    let folder = profile.display().to_string();
+    let files = saved_files(&profile)?;
+    let closed = format!("Run: chmod 600 \"{folder}/sync.db\"");
+    let damage = || fs::write(profile.join("sync.db"), "x");
+    let close = || fs::set_permissions(profile.join("sync.db"), Permissions::from_mode(0o000));
+    let newer = || sql(&profile, "PRAGMA user_version=100");
+    type Break<'a> = &'a dyn Fn() -> io::Result<()>;
+    let cases: [(Break, &str, usize); 3] = [
+        (&damage, "is damaged.", 1),
+        (&close, &closed, 2),
+        (&newer, "Update Sync.", 1),
+    ];
+    for (change, wanted, folders) in cases {
+        change()?;
+        let remove = sync.cli(&["remove", "films", "--yes"])?;
+        assert_eq!(remove.code, Some(1), "{remove:?}");
+        let text = remove.err.replace("/private/tmp/", "/tmp/");
+        assert!(text.contains(wanted), "{text}");
+        assert!(!text.contains("putio-sync start"), "{text}");
+        assert_eq!(text.matches(&folder).count(), folders, "{text}");
+        restore(&profile, &files)?;
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+    }
+    fs::write(profile.join("runtime.sqlite"), [7; 5000])?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(!stop.err.contains("putio-sync start"), "{stop:?}");
+    restore(&profile, &files)?;
+
+    let mut newer = other_version(&sync, "9999")?;
+    let remove = sync.cli(&["remove", "films", "--yes"])?;
+    assert!(remove.err.contains("Update putio-sync"), "{remove:?}");
+    assert!(newer.try_wait()?.is_none(), "remove ended a newer service");
+    newer.kill()?;
+    newer.wait()?;
+
+    sync.start()?;
+    let frozen = sync.services()?[0];
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(frozen, libc::SIGSTOP) };
+    let mut remove = sync.command("putio-sync");
+    let remove = remove.env("SYNC_LAB_PATIENCE", "2");
+    let remove = answer(remove.args(["remove", "films", "--yes"]).spawn()?)?;
+    assert!(
+        remove.err.contains("Run \"putio-sync stop\", then"),
+        "{remove:?}"
+    );
+    assert_eq!(sync.services()?, [frozen]);
+    Ok(())
+}
+
+/// `problems` and both JSON forms tell why Sync ended, as `status` does.
+fn same_reason(sync: &Installed, status: &Answer) -> io::Result<()> {
+    assert_eq!(sync.cli(&["problems"])?, *status);
+    for command in ["status", "problems"] {
+        let answer = sync.cli(&[command, "--json"])?;
+        assert_eq!(answer.code, Some(3), "{answer:?}");
+        let json: serde_json::Value = serde_json::from_str(&answer.out)?;
+        assert_eq!(json["sync"], "not_running");
+        assert_eq!(json["message"], status.out.trim_end());
+    }
+    Ok(())
+}
+
+/// A backup tool can leave a link, and a user can make a folder with the same name.
+#[test]
+fn a_link_or_a_folder_in_the_place_of_a_file_ends_the_service() -> io::Result<()> {
+    let sync = installed(Library::new(25))?;
+    let profile = sync.profile();
+    let away = profile.with_file_name("moved away");
+    let folder = |path: &Path| fs::create_dir(path);
+    let link = |path: &Path| {
+        fs::rename(path, &away)?;
+        std::os::unix::fs::symlink(&away, path)
+    };
+    let broken_link = |path: &Path| std::os::unix::fs::symlink("/nowhere/at/all", path);
+    let check = |name: &str, what: &str| -> io::Result<()> {
+        assert_eq!(background(&sync, &profile)?, Some(0), "{name}: {what}");
+        let status = sync.cli(&["status"])?;
+        assert_eq!(status.code, Some(3), "{name}, {what}: {status:?}");
+        same_reason(&sync, &status)?;
+        let start = sync.cli(&["start"])?;
+        assert_eq!(start.code, Some(1), "{name}, {what}: {start:?}");
+        // `stop` saves its choice in these two.
+        if ["owner.lock", "runtime.sqlite"].contains(&name) {
+            let stop = sync.cli(&["stop"])?;
+            assert_eq!(stop.code, Some(1), "{name}, {what}: {stop:?}");
+            assert!(stop.err.contains("a link or a folder"), "{stop:?}");
+            assert!(!stop.err.contains("putio-sync start"), "{stop:?}");
+        }
+        for text in [status.out, start.err] {
+            if name == "sync.log" {
+                let wanted = "Another file has the name \"sync.log\"";
+                assert!(text.contains(wanted), "{what}: {text}");
+                continue;
+            }
+            let text = text.replace("/private/tmp/", "/tmp/");
+            let path = format!("\"{}\"", profile.join(name).display());
+            assert_eq!(text.matches(&path).count(), 1, "{name}, {what}: {text}");
+            assert!(
+                text.contains("a link or a folder"),
+                "{name}, {what}: {text}"
+            );
+            assert!(text.ends_with("Then run \"putio-sync start\".\n"), "{text}");
+        }
+        Ok(())
+    };
+
+    // Only the first start needs the settings file.
+    fs::create_dir_all(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    let config = profile.join("config.toml");
+    folder(&config)?;
+    check("config.toml", "a folder")?;
+    fs::remove_dir(&config)?;
+    broken_link(&config)?;
+    check("config.toml", "a broken link")?;
+    fs::remove_file(&config)?;
+    for name in ["owner.lock", "runtime.sqlite", "sync.log"] {
+        fs::remove_file(profile.join(name))?;
+    }
+
+    sync.start()?;
+    sync.kill()?;
+    let files = saved_files(&profile)?;
+    for name in ["sync.db", "owner.lock", "runtime.sqlite", "sync.log"] {
+        let path = profile.join(name);
+        link(&path)?;
+        check(name, "a link")?;
+        fs::remove_file(&path)?;
+        broken_link(&path)?;
+        check(name, "a broken link")?;
+        fs::remove_file(&path)?;
+        folder(&path)?;
+        check(name, "a folder")?;
+        restore(&profile, &files)?;
+        sync.start()?;
+        sync.kill()?;
+        restore(&profile, &files)?;
+    }
+
+    link(&config)?;
+    sync.start()?;
+    let status = sync.cli(&["status"])?;
+    assert!(status.out.contains("a link or a folder"), "{status:?}");
+    Ok(())
+}
+
+/// Each limit stops the start at another place.
+#[test]
+fn a_start_without_free_file_handles_gives_a_reason_and_fails() -> io::Result<()> {
+    let sync = installed(Library::new(26))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let log = profile.join("sync.log");
+    let script = sync.root.join("limited");
+    fs::write(
+        &script,
+        "#!/bin/sh\nulimit -n \"$1\"\nexec \"$(dirname \"$0\")/sync-daemon\" \"$2\" --background\n",
+    )?;
+    fs::set_permissions(&script, Permissions::from_mode(0o755))?;
+    let mut reasons = 0;
+    for limit in 5..40 {
+        fs::write(&log, "")?;
+        let mut shell = sync.command("limited");
+        let mut service = shell.arg(limit.to_string()).arg(&profile).spawn()?;
+        let mut code = None;
+        wait("the service neither ends nor starts", || {
+            code = service.try_wait()?;
+            Ok(code.is_some() || fs::read_to_string(&log)?.contains("Sync starts."))
+        })?;
+        let Some(code) = code else {
+            service.kill()?;
+            service.wait()?;
+            break;
+        };
+        assert_ne!(code.code(), Some(0), "{limit}");
+        let text = fs::read_to_string(&log)?;
+        if text.is_empty() {
+            continue;
+        }
+        let last = text.lines().last().unwrap_or_default();
+        assert!(last.starts_with(REFUSED), "{limit}: {text}");
+        assert!(
+            last.contains("Sync cannot use the folder"),
+            "{limit}: {text}"
+        );
+        assert!(!last.contains("os error"), "{limit}: {text}");
+        let status = sync.cli(&["status"])?;
+        assert!(
+            status.out.contains(&last[REFUSED.len()..]),
+            "{limit}: {status:?}"
+        );
+        reasons += 1;
+    }
+    assert!(reasons > 2, "only {reasons} starts were refused");
+    Ok(())
+}
+
+/// A stop that another command took back can end a daemon without a failure.
+#[test]
+fn a_service_that_ends_without_a_failure_is_not_called_stopped() -> io::Result<()> {
+    let sync = installed(Library::new(27))?;
+    sync.start()?;
+    sync.kill()?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("real");
+    fs::create_dir(&real)?;
+    fs::rename(&program, real.join("sync-daemon"))?;
+    fs::write(
+        &program,
+        "#!/bin/sh\nhere=$(dirname \"$0\")\nif [ \"$2\" = --background ] && mkdir \"$here/ended\"; then exit 0; fi\nexec \"$here/real/sync-daemon\" \"$@\"\n",
+    )?;
+    fs::set_permissions(&program, Permissions::from_mode(0o755))?;
+    let start = sync.cli(&["start"])?;
+    assert!(sync.root.join("ended").exists());
+    assert_eq!((start.code, &*start.err), (Some(0), ""), "{start:?}");
+    assert_eq!(sync.cli(&["status"])?.code, Some(0));
+    Ok(())
+}
+
+#[test]
+fn a_cause_that_can_pass_ends_the_service_with_a_failure() -> io::Result<()> {
+    let sync = installed(Library::new(23))?;
+    let missing = sync.root.join("not mounted");
+    assert_eq!(background(&sync, &missing)?, Some(1));
+    fs::create_dir(&missing)?;
+    fs::set_permissions(&missing, Permissions::from_mode(0o755))?;
+    assert_eq!(
+        background(&sync, &missing)?,
+        Some(1),
+        "an empty mount point"
+    );
+
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let files = saved_files(&profile)?;
+    sql(&profile, "UPDATE runtime SET location=x'00'")?;
+    assert_eq!(background(&sync, &profile)?, Some(1), "another disk");
+    for text in [sync.cli(&["status"])?.out, sync.cli(&["start"])?.err] {
+        assert!(text.contains("does not recognize the folder"), "{text}");
+        assert!(text.ends_with("Then run \"putio-sync start\".\n"), "{text}");
+        assert!(!text.contains("damaged"), "{text}");
+        assert!(!text.contains("restart"), "{text}");
+    }
+
+    // A copy, as from a backup. The text names the way out.
+    let earlier = profile.with_file_name("earlier");
+    fs::rename(&profile, &earlier)?;
+    fs::create_dir(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    restore(&profile, &files)?;
+    assert_eq!(background(&sync, &profile)?, Some(1), "a copy");
+    let start = sync.cli(&["start"])?;
+    assert!(
+        start
+            .err
+            .contains("is a copy or comes from a backup, rename it"),
+        "{start:?}"
+    );
+    fs::rename(&profile, profile.with_file_name("the copy"))?;
+    sync.start()?;
+    sync.kill()?;
+    fs::remove_dir_all(&profile)?;
+    fs::rename(&earlier, &profile)?;
+    restore(&profile, &files)?;
+
+    let mut service = sync.command("sync-daemon");
+    let service = service.arg(&profile).arg("--background").spawn()?;
+    sync.settles("no service", 1)?;
+    sync.kill_once()?;
+    assert_ne!(answer(service)?.code, Some(0), "a crash looks like an end");
+    Ok(())
+}
+
+#[test]
+fn a_folder_without_access_never_gets_the_advice_for_a_file() -> io::Result<()> {
+    let sync = installed(Library::new(21))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let wanted = format!("chmod 700 \"{}\"", profile.display());
+    for mode in [0o000, 0o400, 0o500, 0o600] {
+        fs::set_permissions(&profile, Permissions::from_mode(mode))?;
+        let answers = [sync.cli(&["start"])?, sync.cli(&["status"])?];
+        fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        for answer in answers {
+            assert!(answer.err.contains(&wanted), "{mode:o}: {answer:?}");
+            assert!(!answer.err.contains("600"), "{mode:o}: {answer:?}");
+        }
+    }
+    sync.start()
+}
+
+/// The text for a damaged profile promises this.
+#[test]
+fn a_renamed_profile_keeps_the_sign_in_and_the_files() -> io::Result<()> {
+    let mut library = Library::new(22);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 100);
+    let sync = installed(library)?;
+    let films = sync.lab.local("films")?;
+    let profile = sync.lab.profile();
+    let path = profile.to_string_lossy().into_owned();
+    let cli = |command: &str| sync.cli(&["--profile", &path, command]);
+    let daemon = sync.lab.daemon()?;
+    daemon.sign_in(&sync.lab.cloud)?;
+    daemon.pair("films", &films, remote)?;
+    wait("the film is not recorded", || {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        let pairs = folders.map(|folders| folders.pairs).unwrap_or_default();
+        Ok(pairs.iter().any(|pair| pair.state == Some(State::UpToDate)))
+    })?;
+    drop(daemon);
+    let healthy = fs::read(profile.join("sync.db"))?;
+    fs::write(profile.join("sync.db"), "damaged")?;
+    let start = cli("start")?;
+    for promise in [
+        "keeps your sign-in and your files",
+        "add your folders again",
+    ] {
+        assert!(start.err.contains(promise), "{start:?}");
+    }
+    // The daemon of a signed-in user writes no other line.
+    fs::write(profile.join("sync.db"), healthy)?;
+    assert_eq!(cli("start")?.code, Some(0));
+    end(&sync.services()?);
+    sync.settles("the service stays", 0)?;
+    assert_eq!(cli("status")?, off(IDLE), "an old reason is back");
+    fs::write(profile.join("sync.db"), "damaged")?;
+
+    fs::rename(&profile, profile.with_file_name("renamed"))?;
+    fs::create_dir(&profile)?;
+    fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+    let daemon = sync.lab.daemon()?;
+    let mut now = daemon.call(Command::Snapshot)?;
+    wait("the sign-in is gone", || {
+        now = daemon.call(Command::Snapshot)?;
+        Ok(now.account == Some(ACCOUNT))
+    })?;
+    assert!(now.folders.is_none_or(|folders| folders.pairs.is_empty()));
+    assert!(films.join("film.mkv").exists());
+    sync.lab.cloud.library(|library| {
+        library.file(remote, "second.mkv", 100);
+    });
+    daemon.pair("films", &films, remote)?;
+    wait("no second film", || Ok(films.join("second.mkv").exists()))?;
+    assert!(films.join("film.mkv").exists());
+    Ok(())
+}
+
+#[test]
+fn status_names_a_missing_part() -> io::Result<()> {
+    let sync = installed(Library::new(18))?;
+    sync.start()?;
+    sync.kill()?;
+    fs::remove_file(sync.root.join("sync-daemon"))?;
+    let status = sync.cli(&["status"])?;
+    assert_eq!(status.code, Some(3), "{status:?}");
+    assert!(status.out.contains("Install Sync again."), "{status:?}");
+    Ok(())
+}
+
+/// Run the client in a terminal of its own, and collect what the user sees.
+fn in_terminal(sync: &Installed, args: &[&str]) -> io::Result<(Child, File, Arc<Mutex<String>>)> {
+    let (mut main, mut side) = (0, 0);
+    let none = std::ptr::null_mut();
+    // SAFETY: openpty fills the two numbers, and accepts null for the rest.
+    if unsafe { libc::openpty(&mut main, &mut side, none, none.cast(), none.cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openpty gave both descriptors, and nothing else owns them.
+    let (main, side) = unsafe { (File::from_raw_fd(main), File::from_raw_fd(side)) };
+    let mut client = sync.command("putio-sync");
+    let client = client
+        .args(args)
+        .stdin(side.try_clone()?)
+        .stdout(side)
+        .spawn()?;
+    let seen = Arc::new(Mutex::new(String::new()));
+    let (mut reader, screen) = (main.try_clone()?, Arc::clone(&seen));
+    thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(count @ 1..) = reader.read(&mut bytes) {
+            let text = String::from_utf8_lossy(&bytes[..count]);
+            screen.lock().expect("screen").push_str(&text);
+        }
+    });
+    Ok((client, main, seen))
+}
+
+fn shows(screen: &Mutex<String>, text: &str) -> io::Result<()> {
+    wait(text, || Ok(screen.lock().expect("screen").contains(text)))
+}
+
+#[test]
+fn a_login_without_its_service_ends_with_a_plain_text() -> io::Result<()> {
+    let sync = installed(Library::new(19))?;
+    let (client, _terminal, screen) = in_terminal(&sync, &["login"])?;
+    shows(&screen, "Open put.io/link")?;
+    sync.kill()?;
+    let login = answer(client)?;
+    assert_eq!(login.code, Some(1), "{login:?}");
+    assert!(login.err.starts_with("Sync ended"), "{login:?}");
+    Ok(())
+}
+
+#[test]
+fn the_tui_shows_a_stop_and_comes_back() -> io::Result<()> {
+    let sync = installed(Library::new(20))?;
+    let (client, mut terminal, screen) = in_terminal(&sync, &["tui"])?;
+    shows(&screen, "Download limit")?;
+    sync.stop()?;
+    shows(&screen, "Sync is stopped. Run \"putio-sync start\".")?;
+    terminal.write_all(b"folders\n")?;
+    shows(&screen, "This command was not sent")?;
+    screen.lock().expect("screen").clear();
+    sync.start()?;
+    shows(&screen, "Download limit")?;
+    thread::sleep(Duration::from_millis(500));
+    let shown = screen.lock().expect("screen").clone();
+    let (_, shown) = shown.rsplit_once("\u{1b}[2J").expect("a screen");
+    assert!(!shown.contains("not sent"), "{shown}");
+    sync.kill()?;
+    fs::write(sync.profile().join("sync.db"), "damaged")?;
+    assert_eq!(sync.cli(&["start"])?.code, Some(1));
+    shows(&screen, "is damaged.")?;
+    terminal.write_all(b"q\n")?;
+    assert_eq!(answer(client)?.code, Some(0));
     Ok(())
 }
 

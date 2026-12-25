@@ -1,15 +1,17 @@
 use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
-use crate::service::Service;
+use crate::service::{Off, Service};
 use crate::short::{Short, one_line};
 use crate::status::{problems, status};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
+
+const LOST: &str = "Disconnected. Reconnecting…";
 
 /// Characters that can move the cursor, change the terminal or reorder the text around them.
 pub fn hidden(c: char) -> bool {
@@ -284,7 +286,8 @@ fn describe(snapshot: Snapshot) -> String {
     text
 }
 
-fn watch(profile: &Path) -> io::Result<()> {
+fn watch(service: &Service) -> io::Result<()> {
+    let profile = service.profile();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Open the TUI in a terminal."));
     }
@@ -299,9 +302,13 @@ fn watch(profile: &Path) -> io::Result<()> {
     let mut previous = String::new();
     let mut message = String::new();
     let mut proposal: Option<Snapshot> = None;
+    let mut lost: Option<(Instant, String)> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
+                if lost.take().is_some() {
+                    message.clear();
+                }
                 let shown = proposal.as_ref();
                 if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
                     render(shown)
@@ -312,7 +319,20 @@ fn watch(profile: &Path) -> io::Result<()> {
             }
             Err(_) => {
                 proposal = None;
-                "Disconnected. Reconnecting…".to_owned()
+                let fresh = lost.take();
+                let fresh = fresh.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
+                let (since, why) = fresh.unwrap_or_else(|| {
+                    let off = service.off();
+                    let why = match off {
+                        Off::Stopped => off.text(),
+                        Off::Because(_) => format!("{LOST}\n{}", visible(&off.text())),
+                        Off::Idle | Off::Changing => LOST.into(),
+                    };
+                    (Instant::now(), why)
+                });
+                let shown = format!("{why}{message}");
+                lost = Some((since, why));
+                shown
             }
         };
         if previous != current {
@@ -324,7 +344,9 @@ fn watch(profile: &Path) -> io::Result<()> {
             Ok(line) => {
                 message.clear();
                 proposal = None;
-                if line.trim() != "status" {
+                if lost.is_some() {
+                    message.push_str("\nThis command was not sent, because Sync is not running.");
+                } else if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
@@ -568,7 +590,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         Task::Problems { json } => problems(&service, json),
         Task::Snapshot => match service.status()? {
             Ok(snapshot) => say(&describe(snapshot)),
-            Err(off) => Err(Failure::NotRunning(off.text().into())),
+            Err(off) => Err(Failure::NotRunning(off.text())),
         },
         Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
@@ -580,7 +602,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
         Task::Watch => {
             service.join()?;
-            Ok(watch(service.profile())?)
+            Ok(watch(&service)?)
         }
         Task::Send(command) => say(&describe(service.send(command)?)),
     }

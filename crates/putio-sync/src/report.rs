@@ -109,10 +109,10 @@ impl From<Off> for Status {
             format: FORMAT,
             sync: match off {
                 Off::Stopped => Sync::Stopped,
-                Off::Idle => Sync::NotRunning,
+                Off::Idle | Off::Because(_) => Sync::NotRunning,
                 Off::Changing => Sync::Changing,
             },
-            message: Some(off.text().into()),
+            message: Some(off.text()),
             signed_in: None,
             user: None,
             folders: None,

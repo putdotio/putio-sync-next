@@ -539,6 +539,8 @@ fn a_service_that_ends_before_the_list_gives_the_usual_answer() -> io::Result<()
     case.status(&format!("films   No files, up to date\n{SIGNED_IN}"))?;
     let home = tempfile::TempDir::new_in("/tmp")?;
     let between = home.path().join("p");
+    let path = between.to_string_lossy();
+    let sync = Installed::new(CLI, DAEMON, Library::new(1))?;
     fs::DirBuilder::new().mode(0o700).create(&between)?;
     for json in [false, true] {
         let socket = between.join(SOCKET);
@@ -552,7 +554,9 @@ fn a_service_that_ends_before_the_list_gives_the_usual_answer() -> io::Result<()
             })
         });
         let args = ["problems", "--json"];
-        let seen = cli(&between, &args[..1 + usize::from(json)])?;
+        let mut all = vec!["--profile", &path];
+        all.extend(&args[..1 + usize::from(json)]);
+        let seen = sync.cli(&all)?;
         ends.join().expect("the service")?;
         assert_eq!(seen.code, Some(3), "{seen:?}");
         match json {

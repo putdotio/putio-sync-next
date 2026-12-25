@@ -175,7 +175,7 @@ pub fn run(service: &Service, command: Short, name: String) -> Result<(), Failur
     if name.starts_with('-')
         && let Err(off) = service.status()?
     {
-        return Err(Failure::NotRunning(off.text().into()));
+        return Err(Failure::NotRunning(off.text()));
     }
     let (account, revision) = find(service, &command, &name)?;
     let change = match command {
