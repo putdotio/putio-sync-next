@@ -9,6 +9,7 @@ use sync_client::{Mode, Pair, Reason, Snapshot, State as Doing};
 
 /// Goes up only when a field goes away or changes its meaning.
 const FORMAT: u32 = 1;
+const LOOKS: &str = "Sync still looks for changes, so this list is not complete yet.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +82,7 @@ struct Bytes {
 pub struct Problems {
     format: u32,
     sync: Sync,
-    message: Option<String>,
+    pub message: Option<String>,
     pub problems: Option<Vec<Problem>>,
 }
 
@@ -137,9 +138,7 @@ impl From<Snapshot> for Status {
             None => warning
                 .map(whole)
                 .or(Some("Looking for your folders on put.io...".into())),
-            // The list of problems and the state of a folder say more.
-            Some(all) if seen.problems > 0 || all.iter().any(Folder::looks) => None,
-            Some(_) => warning.map(whole),
+            Some(_) => seen.notice.map(whole),
         };
         Self {
             format: FORMAT,
@@ -156,18 +155,23 @@ impl From<Snapshot> for Status {
 impl Status {
     /// The same moment for `problems`.
     pub fn with(self, problems: Option<Vec<Problem>>) -> Problems {
+        let mut folders = self.folders.iter().flatten();
+        let looks = folders.any(Folder::first_look).then(|| LOOKS.to_owned());
+        let message: Vec<_> = self.message.into_iter().chain(looks).collect();
         Problems {
             format: FORMAT,
             sync: self.sync,
-            message: self.message,
+            message: Some(message.join(" ")).filter(|text| !text.is_empty()),
             problems,
         }
     }
 }
 
 impl Folder {
-    fn looks(&self) -> bool {
-        self.state == State::Looking
+    /// Whether Sync has not compared this folder since its start, and no problem says why.
+    fn first_look(&self) -> bool {
+        let ends = [State::Paused, State::Unavailable, State::PlanOnly];
+        self.files.is_none() && self.problems == 0 && !ends.contains(&self.state)
     }
 }
 

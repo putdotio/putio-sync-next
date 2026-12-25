@@ -240,6 +240,7 @@ fn serve(
                         revision: revision + 1,
                         download_limit_kib: kib,
                         warning: None,
+                        notice: None,
                         problems: 0,
                         folders: None,
                         answer: None,
@@ -290,9 +291,10 @@ fn serve(
                 .glance(&profile)
                 .map(|mut snapshot| {
                     fetches.show(&profile, &mut snapshot);
-                    snapshot.warning.get_or_insert_with(|| {
-                        "Another command is running. This is the last known state.".into()
-                    });
+                    let known = "Another command is running. This is the last known state.";
+                    for line in [&mut snapshot.warning, &mut snapshot.notice] {
+                        line.get_or_insert_with(|| known.into());
+                    }
                     snapshot
                 })
                 .map_err(|error| error.to_string());
@@ -766,6 +768,7 @@ fn glance(
         revision,
         download_limit_kib,
         warning,
+        notice: None,
         operation,
         account: None,
         user: None,
@@ -954,6 +957,7 @@ fn handle(
         revision,
         download_limit_kib,
         warning,
+        notice: None,
         problems: 0,
         folders: catalog
             .map(|catalog| folders::view(profile, catalog, choices, preview, plan))

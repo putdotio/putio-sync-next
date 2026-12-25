@@ -623,7 +623,9 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<()> {
+        let broken = profile.refresh().err().map(|error| error.to_string());
         let mut pending = owner.glance(profile)?;
+        pending.warning = pending.warning.or(broken);
         let line = self.show(profile, &mut pending);
         pending.warning = pending.warning.or(line);
         self.show_check(name, &mut pending);

@@ -13,6 +13,7 @@ use sync_core::filenames::same_text;
 use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause};
 use sync_core::profile::{EditedVersion, Profile};
 
+const ASKED: &str = "put.io asked for a pause of";
 const LOOKING: &str = "Looking for changes on put.io.";
 
 pub(super) fn problem(reason: Reason, text: String) -> Problem {
@@ -59,7 +60,7 @@ pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
 /// What put.io asked for when it refused more requests.
 pub(super) fn asked(wait: Duration) -> String {
     let minutes = wait.as_secs().div_ceil(60).max(1);
-    format!("put.io asked for a pause of {minutes} min.")
+    format!("{ASKED} {minutes} min.")
 }
 
 /// A problem of a whole folder pair.
@@ -406,6 +407,11 @@ impl Downloads {
             .collect();
         let total = problems.len() + left.values().sum::<usize>() + copies.len();
         snapshot.problems = total as u64;
+        let limited = problems.iter().any(|one| one.reason == Reason::Limited);
+        let notice = snapshot.warning.iter().flat_map(|text| text.lines());
+        let notice = notice.filter(|line| !(limited && line.starts_with(ASKED)));
+        snapshot.notice =
+            Some(notice.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty());
         let first = problems.first().cloned();
         let first = first.or_else(|| self.left(snapshot).next());
         let first = first.or_else(|| copies.first().map(|edited| edited_copy(edited)));

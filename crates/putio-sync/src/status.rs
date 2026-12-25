@@ -5,6 +5,7 @@ use crate::report::{Files, Folder, Problem, Problems, State, Status, Sync};
 use crate::service::Service;
 use crate::short::{count, number, one_line, pages};
 use crate::terminal::{hidden, say};
+use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sync_client::{Command, call};
 
@@ -33,7 +34,7 @@ fn folder(folder: &Folder) -> String {
     let all = files.map_or("No files".into(), |files| count(files.total, "file"));
     match (folder.state, files) {
         (State::Paused, _) => format!("Paused. Run \"putio-sync folders resume {name}\"."),
-        (State::Unavailable, _) => "Folder not found. Run \"putio-sync problems\".".into(),
+        (State::Unavailable, _) => "Not available. Run \"putio-sync problems\".".into(),
         (State::PlanOnly, _) => {
             format!("Two-way, shows only a plan for now. Run \"putio-sync plan {name}\".")
         }
@@ -123,14 +124,18 @@ fn problem(problem: &Problem, now: u64) -> String {
     format!("{folder}{place}\n  {text}\n  {again}\n")
 }
 
-fn problems_text(problems: &[Problem]) -> String {
+fn problems_text(report: &Problems) -> String {
+    let problems = report.problems.as_deref().unwrap_or_default();
+    let message = report.message.as_deref().map(one_line);
     if problems.is_empty() {
-        return "No problems.".into();
+        return message.unwrap_or("No problems.".into());
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.unwrap_or_default().as_secs();
     let mut parts: Vec<_> = problems.iter().map(|one| problem(one, now)).collect();
-    parts.push(format!("{}.", count(problems.len() as u64, "problem")));
+    let total = format!("{}.", count(problems.len() as u64, "problem"));
+    let last: Vec<_> = [total].into_iter().chain(message).collect();
+    parts.push(last.join("\n"));
     parts.join("\n")
 }
 
@@ -146,30 +151,51 @@ pub fn status(service: &Service, as_json: bool) -> Result<(), Failure> {
     }
 }
 
-/// Exit code 0 means that the list is complete, also when it has entries.
+fn not_running(status: Status, as_json: bool) -> Result<Failure, Failure> {
+    Ok(Failure::NotRunning(match as_json {
+        true => json(&status.with(None))?,
+        false => status_text(&status),
+    }))
+}
+
+/// Exit code 0 means that the list could be read, also when it has entries.
 pub fn problems(service: &Service, as_json: bool) -> Result<(), Failure> {
     let seen = service.status()?;
     let account = seen.as_ref().ok().and_then(|seen| seen.account);
-    let status = seen.map_or_else(Status::from, Status::from);
+    let mut status = seen.map_or_else(Status::from, Status::from);
     if status.sync != Sync::Running {
-        return Err(Failure::NotRunning(match as_json {
-            true => json(&status.with(None))?,
-            false => status_text(&status),
-        }));
+        return Err(not_running(status, as_json)?);
     }
     let (Some(account), true) = (account, status.folders.is_some()) else {
         let message = status.message.unwrap_or_default();
         return Err(Failure::Failed(one_line(&message)));
     };
-    let first = || Ok(call(service.profile(), Command::Problems { account })?);
+    // The list can wait for a check, so its own view of the folders is newer.
+    let folders = RefCell::new(None);
+    let first = || {
+        let seen = call(service.profile(), Command::Problems { account })?;
+        folders.replace(Status::from(seen.clone()).folders);
+        Ok(seen)
+    };
     let found = pages(first, service, |folders| {
         let page = folders.problems?;
         Some((page.token, page.items, page.next))
-    })?;
+    });
+    let found = match found {
+        Ok(found) => found,
+        Err(failure) => {
+            let now = service.status()?.map_or_else(Status::from, Status::from);
+            return Err(match now.sync {
+                Sync::Running => failure,
+                _ => not_running(now, as_json)?,
+            });
+        }
+    };
+    status.folders = folders.take();
     let found: Vec<_> = found.into_iter().map(Problem::from).collect();
     let report: Problems = status.with(Some(found));
     say(&match as_json {
         true => json(&report)?,
-        false => problems_text(&report.problems.unwrap_or_default()),
+        false => problems_text(&report),
     })
 }

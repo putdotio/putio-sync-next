@@ -654,6 +654,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         revision: 1,
         download_limit_kib: 100,
         warning: None,
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
@@ -746,6 +747,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             revision: 1,
             download_limit_kib: 100,
             warning: None,
+            notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
                 account: 7,
@@ -851,6 +853,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         revision: 1,
         download_limit_kib: 100,
         warning: Some(format!("First {name}\nSecond {name}")),
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,

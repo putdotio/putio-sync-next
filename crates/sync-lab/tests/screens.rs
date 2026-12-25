@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use sync_client::{Command, SOCKET, call, respond};
 use sync_lab::installed::{Answer, IDLE, Installed, OFF, answer, done, off};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Fault, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
 const LOGIN: &str = "Not signed in. Run \"putio-sync login\".\n";
+const LOOKS: &str = "Sync still looks for changes, so this list is not complete yet.";
 const SIGNED_IN: &str = "Signed in as altay.\n";
 
 fn cli(profile: &Path, args: &[&str]) -> io::Result<Answer> {
@@ -208,11 +209,19 @@ fn each_state_has_its_line_and_its_word() -> io::Result<()> {
         failed("There is no folder named Moveis. Your folders: films.\n")
     );
 
+    for mode in [0o000, 0o555] {
+        fs::set_permissions(&case.local, fs::Permissions::from_mode(mode))?;
+        let seen = case.cli(&["status"]);
+        fs::set_permissions(&case.local, fs::Permissions::from_mode(0o755))?;
+        let line = "films   Not available. Run \"putio-sync problems\".\n";
+        assert!(seen?.out.starts_with(line), "{mode:o}");
+    }
+
     let away = case.local.with_file_name("away");
     fs::rename(&case.local, &away)?;
     case.cli(&["folders", "retry", "films"])?;
     let status = format!(
-        "films   Folder not found. Run \"putio-sync problems\".\nProblems: 1. Run \"putio-sync problems\".\n{SIGNED_IN}"
+        "films   Not available. Run \"putio-sync problems\".\nProblems: 1. Run \"putio-sync problems\".\n{SIGNED_IN}"
     );
     case.status(&status)?;
     let found = case.follow(&status, "problems")?.out;
@@ -445,5 +454,131 @@ fn a_name_cannot_forge_a_line_and_json_keeps_it_exactly() -> io::Result<()> {
     assert_eq!(case.json("problems")?["problems"][0]["path"], evil);
     let status = case.json("status")?;
     assert_eq!(status["user"], "al\ntay\u{202e}");
+    Ok(())
+}
+
+#[test]
+fn a_notice_of_sync_is_never_hidden() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+        library.file(remote, "b.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    case.status(&up_to_date("2 files"))?;
+    let config = case.lab.profile().join("config.toml");
+    let good = fs::read(&config)?;
+    let notice = "Fix TOML syntax in config.toml.";
+    fs::write(&config, "broken")?;
+    let shown = format!("films   2 files, up to date\n{notice}\n{SIGNED_IN}");
+    case.status(&shown)?;
+    assert_eq!(case.json("status")?["message"], notice);
+    assert_eq!(case.cli(&["problems"])?, done(&format!("{notice}\n")));
+    assert_eq!(case.json("problems")?["message"], notice);
+
+    fs::write(&config, &good)?;
+    fs::write(case.local.join("a.mkv"), "mine")?;
+    case.cli(&["folders", "retry", "films"])?;
+    let held = "films   1 of 2 files, 1 held back\nProblems: 1. Run \"putio-sync problems\".\n";
+    case.status(&format!("{held}{SIGNED_IN}"))?;
+    fs::write(&config, "broken")?;
+    case.status(&format!("{held}{notice}\n{SIGNED_IN}"))?;
+    let list = case.cli(&["problems"])?.out;
+    let end = format!("\n\n1 problem.\n{notice}\n");
+    assert!(list.ends_with(&end), "{list}");
+
+    drop(daemon);
+    let _daemon = case.start()?;
+    let shown = format!("films   Looking for changes\n{notice}\nSigned in.\n");
+    case.status(&shown)?;
+    let both = format!("{notice} {LOOKS}");
+    assert_eq!(case.cli(&["problems"])?, done(&format!("{both}\n")));
+    assert_eq!(case.json("problems")?["message"], json!(both));
+    Ok(())
+}
+
+#[test]
+fn no_problems_is_only_said_after_the_first_comparison() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    drop(case.pair()?);
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(100),
+        ..Link::default()
+    });
+    let first = |args: &[&str]| -> io::Result<(Daemon, Answer)> {
+        let daemon = case.start()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let seen = case.cli(args)?;
+            if seen.code == Some(0) {
+                return Ok((daemon, seen));
+            }
+            assert!(Instant::now() < deadline, "{seen:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (daemon, text) = first(&["problems"])?;
+    assert_eq!(text, done(&format!("{LOOKS}\n")));
+    drop(daemon);
+    let (_daemon, json) = first(&["problems", "--json"])?;
+    let json = parsed(&json);
+    assert_eq!(
+        (&json["message"], &json["problems"]),
+        (&json!(LOOKS), &json!([]))
+    );
+    case.prints(&["problems"], "No problems.\n")?;
+    assert_eq!(case.json("problems")?["message"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn a_service_that_ends_before_the_list_gives_the_usual_answer() -> io::Result<()> {
+    let case = Case::new(|_, _| ())?;
+    let _daemon = case.pair()?;
+    case.status(&format!("films   No files, up to date\n{SIGNED_IN}"))?;
+    let home = tempfile::TempDir::new_in("/tmp")?;
+    let between = home.path().join("p");
+    fs::DirBuilder::new().mode(0o700).create(&between)?;
+    for json in [false, true] {
+        let socket = between.join(SOCKET);
+        let listener = UnixListener::bind(&socket)?;
+        let real = case.lab.profile();
+        let ends = thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            respond(stream, |command| {
+                fs::remove_file(&socket).map_err(|error| error.to_string())?;
+                call(&real, command).map_err(|error| error.to_string())
+            })
+        });
+        let args = ["problems", "--json"];
+        let seen = cli(&between, &args[..1 + usize::from(json)])?;
+        ends.join().expect("the service")?;
+        assert_eq!(seen.code, Some(3), "{seen:?}");
+        match json {
+            true => assert_eq!(parsed(&seen)["sync"], "not_running"),
+            false => assert_eq!(seen, off(IDLE)),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_api_limit_is_one_problem_with_its_real_end() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let _daemon = case.pair()?;
+    case.status(&up_to_date("1 file"))?;
+    case.lab.cloud.fail(0, Fault::Limited(600));
+    case.cli(&["folders", "retry", "films"])?;
+    case.prints(
+        &["problems"],
+        "All folders\n  Downloads wait. put.io asked for a pause of 10 min.\n  Sync tries again in 10 min.\n\n1 problem.\n",
+    )?;
+    let status = case.cli(&["status"])?.out;
+    let end = format!("\nProblems: 1. Run \"putio-sync problems\".\n{SIGNED_IN}");
+    assert!(status.ends_with(&end), "{status}");
+    assert_eq!(status.lines().count(), 3, "{status}");
     Ok(())
 }
