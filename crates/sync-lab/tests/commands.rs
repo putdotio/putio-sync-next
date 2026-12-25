@@ -905,9 +905,10 @@ fn table(home: &Path, name: &str, local: &str, remote: u64) -> String {
 
 /// Three pairs whose files arrived. The user deleted one file in each.
 struct Pairs {
+    /// It ends before the lab deletes its folders.
+    daemon: Daemon,
     lab: Lab,
     home: PathBuf,
-    daemon: Daemon,
     films: u64,
     shows: u64,
 }
