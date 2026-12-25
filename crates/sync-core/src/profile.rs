@@ -1,4 +1,6 @@
-use crate::folders::{self, Accounts, Bindings, Catalog, FileId, Preview, Settings, Status};
+use crate::folders::{
+    self, Accounts, Bindings, Catalog, FileId, Forbidden, Preview, Settings, Status, Totals,
+};
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,8 @@ pub(crate) use reads::Unread;
 
 const CONFLICT: &str =
     "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
+const EXPIRED: &str =
+    "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
@@ -119,6 +123,7 @@ pub struct Profile {
     active: String,
     revision: u64,
     bindings: Bindings,
+    left: Vec<folders::Left>,
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
     clock: fn() -> SystemTime,
@@ -129,6 +134,8 @@ struct Checkpoint {
     active: String,
     bindings: Bindings,
     prepared: Option<(String, Bindings)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<folders::Left>,
 }
 
 pub struct Planned {
@@ -147,6 +154,28 @@ pub struct Proposal {
     revision: u64,
     text: String,
     observed: String,
+    change: Change,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Edit,
+    /// The local folder of the new pair can be missing.
+    Add,
+    /// Local only.
+    Remove,
+}
+
+/// What a new download-only pair would do. Its proposal has the token.
+pub struct Added {
+    pub token: String,
+    pub name: String,
+    pub pair: folders::Pair,
+    /// The local folder is missing, and applying creates it.
+    pub create: bool,
+    pub totals: Totals,
+    /// Free bytes on the drive of the local folder.
+    pub free: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +218,8 @@ impl Profile {
             }
             std::fs::TryLockError::Error(error) => error,
         })?;
-        let (revision, active, bindings, prepared) = match read(&root.join("sync.db"), MAX_DB) {
+        let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
+        {
             Ok(record) => {
                 let (revision, active) = record
                     .split_once('\n')
@@ -200,6 +230,7 @@ impl Profile {
                         active: active.to_owned(),
                         bindings: Bindings::default(),
                         prepared: None,
+                        left: Vec::new(),
                     },
                 };
                 checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
@@ -208,11 +239,12 @@ impl Profile {
                     checkpoint.active,
                     checkpoint.bindings,
                     checkpoint.prepared,
+                    checkpoint.left,
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 start_new(root, &lock)?;
-                (0, String::new(), Bindings::default(), None)
+                (0, String::new(), Bindings::default(), None, Vec::new())
             }
             Err(error) => return Err(error),
         };
@@ -228,6 +260,7 @@ impl Profile {
             active,
             revision,
             bindings,
+            left,
             proposals: Default::default(),
             planned: None,
             clock: SystemTime::now,
@@ -302,8 +335,10 @@ impl Profile {
         let accounts = parse(&text)?.2;
         let previous = parse(&self.active)?.2;
         if accounts != previous {
-            return Err(io::Error::other(
-                "Review folder changes with folders preview before applying.",
+            let text = "Review folder changes with folders preview before applying.";
+            return Err(folders::forbid(
+                Forbidden::SettingsChanged,
+                io::Error::other(text),
             ));
         }
         self.commit(text, self.bindings.clone())
@@ -317,7 +352,7 @@ impl Profile {
         prepared: Option<(String, Bindings)>,
     ) -> io::Result<()> {
         let mut record = format!("{revision}\n");
-        if bindings == &Bindings::default() && prepared.is_none() {
+        if bindings == &Bindings::default() && prepared.is_none() && self.left.is_empty() {
             record.push_str(text);
         } else {
             record.push('\0');
@@ -325,6 +360,7 @@ impl Profile {
                 active: text.to_owned(),
                 bindings: bindings.clone(),
                 prepared,
+                left: self.left.clone(),
             })?);
         }
         if record.len() > MAX_DB as usize {
@@ -440,9 +476,8 @@ impl Profile {
     }
 
     pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
-        let proposal = self.proposal(token).ok_or_else(|| {
-            io::Error::other("Preview expired. Review the current folders again.")
-        })?;
+        let proposal = self.proposal(token);
+        let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
         self.remote_roots(account, Some(&proposal.text))
     }
 
@@ -556,41 +591,51 @@ impl Profile {
                 saved: &|scope, inode| self.reads.saved(scope, inode),
             },
             |directory, identity| self.journal.baseline(directory, identity),
-            |root, identity| {
-                let key = journal::scope(root, identity)?;
-                Ok(folders::PairHistory {
-                    pending: self.journal.pending_files(&key),
-                    successors: match file {
-                        None => self.journal.renewed(&key, catalog).successors,
-                        Some(_) => Vec::new(),
-                    },
-                    installed: if alone {
-                        Default::default()
-                    } else {
-                        self.journal.installed(&key)
-                    },
-                    folders: if alone {
-                        Default::default()
-                    } else {
-                        self.journal.folders(&key)
-                    },
-                    cancelled: if alone {
-                        Default::default()
-                    } else {
-                        self.journal.cancelled(&key, catalog)
-                    },
-                    restoring: self.journal.restoring(&key),
-                    known: if alone {
-                        Default::default()
-                    } else {
-                        self.reads.known(identity)?
-                    },
-                    removed: self.journal.removals(root, identity)?,
-                })
-            },
+            |root, identity| self.history(catalog, root, identity, file, alone),
         )?;
         self.plan_root(catalog.account(), name)?;
         Ok(items)
+    }
+
+    /// What the journal knows about one folder pair.
+    fn history(
+        &self,
+        catalog: &Catalog,
+        root: &crate::filenames::Directory,
+        identity: &[u8],
+        file: Option<u64>,
+        alone: bool,
+    ) -> io::Result<folders::PairHistory<'_>> {
+        let key = journal::scope(root, identity)?;
+        Ok(folders::PairHistory {
+            pending: self.journal.pending_files(&key),
+            successors: match file {
+                None => self.journal.renewed(&key, catalog).successors,
+                Some(_) => Vec::new(),
+            },
+            installed: if alone {
+                Default::default()
+            } else {
+                self.journal.installed(&key)
+            },
+            folders: if alone {
+                Default::default()
+            } else {
+                self.journal.folders(&key)
+            },
+            cancelled: if alone {
+                Default::default()
+            } else {
+                self.journal.cancelled(&key, catalog)
+            },
+            restoring: self.journal.restoring(&key),
+            known: if alone {
+                Default::default()
+            } else {
+                self.reads.known(identity)?
+            },
+            removed: self.journal.removals(root, identity)?,
+        })
     }
 
     pub fn pause(
@@ -624,7 +669,7 @@ impl Profile {
         self.commit(self.active.clone(), bindings)
     }
 
-    fn inspect(&self, catalog: &Catalog, text: &str) -> io::Result<Preview> {
+    fn inspect(&self, catalog: &Catalog, text: &str, change: Change) -> io::Result<Preview> {
         let (limit, _, accounts) = parse(&self.active)?;
         let (next, _, proposed) = parse(text)?;
         if next != limit {
@@ -632,7 +677,8 @@ impl Profile {
                 "Edit the global download limit separately.",
             ));
         }
-        Preview::inspect(&self.root, catalog, accounts, proposed, &self.bindings)
+        let (bindings, create) = (&self.bindings, change == Change::Add);
+        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, create)
     }
 
     pub fn preview(
@@ -641,11 +687,21 @@ impl Profile {
         revision: u64,
         text: String,
     ) -> io::Result<&Proposal> {
+        let preview = self.inspect(catalog, &text, Change::Edit)?;
+        self.propose(revision, text, Change::Edit, preview)
+    }
+
+    fn propose(
+        &mut self,
+        revision: u64,
+        text: String,
+        change: Change,
+        preview: Preview,
+    ) -> io::Result<&Proposal> {
         let observed = self.config()?;
         if revision != self.revision || (observed != self.active && observed != text) {
             return Err(io::Error::other(STALE));
         }
-        let preview = self.inspect(catalog, &text)?;
         let mut reviewed = preview.observations.len();
         let recent = self.proposals.iter().rev().take(7).take_while(|proposal| {
             reviewed += proposal.preview.observations.len();
@@ -659,8 +715,143 @@ impl Profile {
             revision,
             text,
             observed,
+            change,
         });
         self.proposals.back().ok_or_else(|| io::Error::other(STALE))
+    }
+
+    /// The settings of an account before one pair is added or removed.
+    fn settled(&mut self, account: u64) -> io::Result<Settings> {
+        self.refresh()?;
+        Self::saved_settings(&self.active, account)
+    }
+
+    /// Check a local folder for a new pair before anything is listed. The result has no links.
+    pub fn place(&self, local: &Path) -> io::Result<PathBuf> {
+        folders::place(local)
+    }
+
+    /// Preview one new download-only pair on the current settings.
+    pub fn add(&mut self, catalog: &Catalog, remote: u64, local: &Path) -> io::Result<Added> {
+        let account = catalog.account();
+        let settings = self.settled(account)?;
+        let local = self.place(local)?;
+        let (name, taken) = self.name(catalog, remote, &local, &settings)?;
+        let path = local.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let text = folders::with_pair(&self.active, account, &name, path, remote);
+        let preview = self.inspect(catalog, &text, Change::Add)?;
+        if let Some(pair) = taken {
+            let text = format!("{pair} is the name of another folder pair now.");
+            let reason = Forbidden::NameTaken(pair);
+            return Err(folders::forbid(reason, io::Error::other(text)));
+        }
+        let token = self.propose(self.revision, text, Change::Add, preview)?;
+        let token = token.token.clone();
+        let proposal = self
+            .proposal(&token)
+            .ok_or_else(|| io::Error::other(STALE))?;
+        let preview = &proposal.preview;
+        let poll = preview.poll(
+            &self.root,
+            folders::Request {
+                name: &name,
+                revision: self.revision,
+                file: None,
+                alone: false,
+                read: false,
+                seen: &self.seen,
+                saved: &|scope, inode| self.reads.saved(scope, inode),
+            },
+            |directory, identity| self.journal.baseline(directory, identity),
+            |root, identity| self.history(catalog, root, identity, None, false),
+        )?;
+        Ok(Added {
+            create: preview.creates(&name),
+            totals: preview.totals(&name, &poll)?,
+            free: folders::free(&local)?,
+            pair: preview.settings.pairs[&name].clone(),
+            token,
+            name,
+        })
+    }
+
+    /// The name for a new pair. The history of a folder belongs to its pair name, so a folder that
+    /// Sync knows keeps its last name, and no other folder gets that name. The second name is set
+    /// when another pair has the last name already.
+    fn name(
+        &self,
+        catalog: &Catalog,
+        remote: u64,
+        local: &Path,
+        settings: &Settings,
+    ) -> io::Result<(String, Option<String>)> {
+        let histories = self.journal.histories(catalog.account())?;
+        let mut last = None;
+        if let Some((marker, identity)) = folders::known(local, &self.root) {
+            let same = histories.iter().filter(|(directory, id, _)| {
+                directory.root_marker == marker && directory.parent == remote && *id == identity
+            });
+            let latest = same.max_by_key(|(_, _, revision)| *revision);
+            last = latest.map(|(directory, ..)| directory.pair.clone());
+        }
+        if let Some(name) = &last
+            && !settings.pairs.contains_key(name)
+        {
+            return Ok((name.clone(), None));
+        }
+        let known = histories.into_iter().map(|(directory, ..)| directory.pair);
+        let taken = known.chain(settings.pairs.keys().cloned()).collect();
+        let folder = folders::folder_name(catalog, remote)?;
+        Ok((folders::pair_name(&folder, remote, &taken), last))
+    }
+
+    /// Preview the end of one pair without put.io. Both copies stay. Without an account, the name
+    /// must be the only one.
+    pub fn remove(
+        &mut self,
+        account: Option<u64>,
+        name: &str,
+    ) -> io::Result<(&Proposal, folders::Pair)> {
+        self.refresh()?;
+        let accounts = parse(&self.active)?.2;
+        let found = accounts.iter().filter_map(|(id, settings)| {
+            let pair = settings.pairs.get(name)?;
+            account
+                .is_none_or(|account| account == *id)
+                .then_some((*id, pair))
+        });
+        let found: Vec<_> = found.collect();
+        let (account, pair) = match found[..] {
+            [(id, pair)] => (id, pair.clone()),
+            [] => {
+                let error = io::Error::other("Choose a configured folder pair.");
+                return Err(folders::forbid(Forbidden::NoPair(name.to_owned()), error));
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "More than one put.io account has a folder named {name}. Sign in first."
+                )));
+            }
+        };
+        let text = folders::without_pair(&self.active, account, name)?;
+        let preview = Preview::without(accounts, &self.bindings, account, name)?;
+        let proposal = self.propose(self.revision, text, Change::Remove, preview)?;
+        Ok((proposal, pair))
+    }
+
+    /// Whether this is the preview of a removal, which needs no listing.
+    pub fn removes(&self, token: &str) -> bool {
+        let mut proposals = self.proposals.iter();
+        proposals.any(|p| p.token == token && p.change == Change::Remove)
+    }
+
+    /// Apply the preview of a removal. The private folder on another drive is deleted later.
+    pub fn apply_removal(
+        &mut self,
+        token: &str,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.accept(None, token, observe)
     }
 
     pub fn apply(
@@ -669,7 +860,16 @@ impl Profile {
         token: &str,
         observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
-        let stale = || io::Error::other("Preview expired. Review the current folders again.");
+        self.accept(Some(catalog), token, observe)
+    }
+
+    fn accept(
+        &mut self,
+        catalog: Option<&Catalog>,
+        token: &str,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let stale = || io::Error::other(EXPIRED);
         let proposal = self
             .proposals
             .iter()
@@ -679,15 +879,25 @@ impl Profile {
         if self.revision != proposal.revision
             || self.config()? != proposal.observed
             || self.root.join("config.pending").try_exists()?
-            || self.inspect(catalog, &proposal.text)? != proposal.preview
         {
             return Err(stale());
+        }
+        if proposal.change != Change::Remove {
+            let catalog = catalog.ok_or_else(stale)?;
+            let current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            if current != proposal.preview {
+                return Err(stale());
+            }
         }
         if proposal.text == self.active {
             return Ok(());
         }
         self.return_files()?;
-        let bindings = proposal.preview.bind(&self.root)?;
+        let mut bindings = proposal.preview.bind(&self.root)?;
+        self.clear_left()?;
+        bindings.claim(&self.left, &parse(&proposal.text)?.2, &self.root);
+        let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
+        self.left.extend(leaving);
         if proposal.observed == proposal.text {
             if self.config()? != proposal.text {
                 return Err(stale());
@@ -695,6 +905,34 @@ impl Profile {
             return self.commit(proposal.text, bindings);
         }
         self.exchange(proposal.text, Some(bindings), observe)
+    }
+
+    /// Delete the empty private folders of removed pairs. One that is out of reach, still has a
+    /// file or is not ours stays, and so does what Sync knows about it.
+    fn clear_left(&mut self) -> io::Result<()> {
+        if self.left.is_empty() || Self::checked_settings(&self.root, &self.active, 0).is_err() {
+            return Ok(());
+        }
+        let busy = self.journal.unfinished()?;
+        let all = std::mem::take(&mut self.left);
+        let mut kept = all.clone();
+        kept.retain(|left| {
+            let mut busy = busy.iter();
+            let busy = busy.any(|(directory, identity)| {
+                let same = left.is(directory.account, &directory.root_marker, identity);
+                same.unwrap_or(true)
+            });
+            !self.bindings.uses(left) && (busy || !left.discard(&self.root).unwrap_or(false))
+        });
+        let changed = kept != all;
+        self.left = kept;
+        if changed
+            && let Err(error) = self.persist(self.revision, &self.active, &self.bindings, None)
+        {
+            self.left = all;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn set_limit(
@@ -851,6 +1089,54 @@ mod tests {
                     assert!(!pending.try_exists()?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_pair_is_saved_in_full_or_not_at_all_at_each_boundary() -> io::Result<()> {
+        for crash in [Some(Staged), Some(Checked), Some(Exchanged), None] {
+            let dir = tempfile::tempdir()?;
+            let base = dir.path().canonicalize()?;
+            let (root, local) = (base.join("profile"), base.join("Media/Films"));
+            fs::create_dir(&root)?;
+            let original = "# mine\ndownload_limit_kib = 1\n";
+            fs::write(root.join("config.toml"), original)?;
+            let films = folders::Entry {
+                id: FileId::new(1),
+                parent: FileId::ROOT,
+                name: "Films".into(),
+                directory: true,
+                version: None,
+            };
+            let catalog = Catalog::new(7, [films])?.with_complete_trees(&[FileId::new(1)])?;
+            let mut profile = Profile::open(&root)?;
+            let added = profile.add(&catalog, 1, &local)?;
+            assert!(added.create && !local.exists());
+            assert_eq!(fs::read_to_string(root.join("config.toml"))?, original);
+            let result = profile.apply(&catalog, &added.token, |phase| match crash {
+                Some(crash) if crash == phase => Err(io::Error::other("process exit")),
+                _ => Ok(()),
+            });
+            assert_eq!(result.is_ok(), crash.is_none(), "{crash:?}");
+            drop(profile);
+
+            let mut profile = Profile::open(&root)?;
+            let text = fs::read_to_string(root.join("config.toml"))?;
+            let saved = matches!(crash, Some(Exchanged) | None);
+            assert_eq!(profile.download_pairs(7)?.len(), usize::from(saved));
+            assert_eq!(text == original, !saved, "{crash:?}");
+            assert!(text.starts_with(original) && local.is_dir());
+            if !saved {
+                let added = profile.add(&catalog, 1, &local)?;
+                assert!(!added.create);
+                profile.apply(&catalog, &added.token, |_| Ok(()))?;
+            }
+            let (removal, _) = profile.remove(None, "Films")?;
+            let token = removal.token.clone();
+            profile.apply_removal(&token, |_| Ok(()))?;
+            assert_eq!(fs::read_to_string(root.join("config.toml"))?, original);
+            assert!(profile.download_pairs(7)?.is_empty() && local.is_dir());
         }
         Ok(())
     }

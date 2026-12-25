@@ -329,7 +329,7 @@ impl Bindings {
 }
 
 impl Settings {
-    fn poll<'h>(
+    pub(super) fn poll<'h>(
         &self,
         catalog: &Catalog,
         request: Request<'_>,

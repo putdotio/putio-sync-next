@@ -726,6 +726,29 @@ impl Journal {
         Ok(())
     }
 
+    /// Every folder pair that this account ever had, its identity and its last settings revision.
+    pub(super) fn histories(&self, account: u64) -> io::Result<Vec<(Directory, Vec<u8>, u64)>> {
+        let mut found = Vec::new();
+        for (key, pair) in &self.downloads {
+            let (directory, identity): (Directory, _) = serde_json::from_slice(key)?;
+            if directory.account == account {
+                let last = pair.files.values().chain(pair.cancelled.values());
+                let last = last.map(|op| op.revision).max().unwrap_or_default();
+                found.push((directory, identity, last));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The folder pairs with requests that can still have a staged file.
+    pub(super) fn unfinished(&self) -> io::Result<Vec<(Directory, Vec<u8>)>> {
+        let pairs = self.downloads.iter();
+        let pairs = pairs.filter(|(_, p)| !p.pending.is_empty() || !p.reclaimable.is_empty());
+        pairs
+            .map(|(key, _)| Ok(serde_json::from_slice(key)?))
+            .collect()
+    }
+
     pub(super) fn pending_in(&self, key: &[u8]) -> impl Iterator<Item = &String> {
         self.downloads
             .get(key)

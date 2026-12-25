@@ -765,7 +765,9 @@ fn handle(
         | Command::Check { .. }
         | Command::Restore
         | Command::Logout
-        | Command::Find { .. } => {
+        | Command::Find { .. }
+        | Command::Add { .. }
+        | Command::Remove { .. } => {
             return Err(io::Error::other(
                 "Sign-in is unavailable in the settings fixture.",
             ));
@@ -817,6 +819,10 @@ fn handle(
                     "This list expired. Run the command again.",
                 ));
             }
+            None
+        }
+        Command::Apply { token } if profile.removes(&token) => {
+            profile.apply_removal(&token, save)?;
             None
         }
         Command::Apply { token } => {

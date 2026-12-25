@@ -1,5 +1,5 @@
-//! What the daemon answers to `Find`. `Display` is the sentence for the user. Names and paths are not
-//! escaped.
+//! What the daemon answers to `Find`, `Add` and `Remove`. `Display` is the sentence for the user.
+//! Names and paths are not escaped.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -8,6 +8,10 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Answer {
     Found(Found),
+    Add(Addition),
+    Remove(Removal),
+    /// Nothing changed, and there is nothing to apply.
+    Refused(Refusal),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -29,6 +33,103 @@ pub enum Found {
     },
 }
 
+/// Apply the token to start. The numbers are from the time of the preview.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Addition {
+    pub token: String,
+    pub name: String,
+    /// Without links, so it can differ from the path in the command.
+    pub local: PathBuf,
+    pub remote: u64,
+    pub remote_path: PathBuf,
+    /// The local folder does not exist. Apply creates it.
+    pub create: bool,
+    pub total: Amount,
+    /// Here already with the same name and size. Sync reads them first, and downloads none that
+    /// match.
+    pub present: Amount,
+    pub download: Amount,
+    /// Files that do not arrive, by reason.
+    pub skipped: Vec<(Skipped, u64)>,
+    /// Free bytes on the drive of the local folder.
+    pub free: u64,
+    pub fits: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Amount {
+    pub files: u64,
+    /// Without the files that have no checksum yet.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Skipped {
+    /// Another file or folder has the place.
+    Conflict,
+    /// The file or its folder cannot have its name on this computer.
+    Name,
+    /// put.io lists no checksum yet. The file arrives when it does.
+    NoChecksum,
+    /// The user deleted it here while this folder was synced before.
+    Deleted,
+    /// An exclude rule in the settings.
+    Excluded,
+}
+
+/// Apply the token to forget the folder pair. Both copies stay.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Removal {
+    pub token: String,
+    pub name: String,
+    pub local: PathBuf,
+    pub remote: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Refusal {
+    Path,
+    NotFolder {
+        path: PathBuf,
+    },
+    NotWritable {
+        path: PathBuf,
+    },
+    Profile,
+    LocalOverlap {
+        pair: String,
+    },
+    RemoteOverlap {
+        pair: String,
+    },
+    OtherAccount,
+    TooLarge,
+    Contents {
+        reason: String,
+    },
+    /// This link or special file is in the local folder.
+    Link {
+        path: PathBuf,
+    },
+    /// This folder below the local folder has the marker of a folder pair.
+    Nested {
+        path: PathBuf,
+    },
+    /// Another pair has a problem.
+    OtherPair {
+        pair: String,
+        reason: String,
+    },
+    /// Sync knows this folder under the name of another pair.
+    NameTaken {
+        pair: String,
+    },
+    SettingsChanged,
+    NoPair {
+        name: String,
+    },
+}
+
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -46,6 +147,54 @@ impl fmt::Display for Found {
                 "put.io has more than one item named {}. Rename one of them.",
                 path.display()
             ),
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path => f.write_str("Choose an absolute folder path without \"..\"."),
+            Self::NotFolder { path } => {
+                write!(f, "{} is not a folder. Choose a folder.", path.display())
+            }
+            Self::NotWritable { path } => write!(f, "Sync cannot write to {}.", path.display()),
+            Self::Profile => f.write_str("Choose a folder outside the Sync profile."),
+            Self::LocalOverlap { pair } => {
+                write!(f, "This folder is inside the folder of {pair}, or holds it.")
+            }
+            Self::RemoteOverlap { pair } => write!(
+                f,
+                "This put.io folder is inside the one of {pair}, or holds it."
+            ),
+            Self::OtherAccount => f.write_str("Another put.io account uses this folder."),
+            Self::TooLarge => f.write_str(
+                "This put.io folder has more than 32,768 items or 4,096 folders. Choose a smaller one.",
+            ),
+            Self::Contents { reason } => write!(f, "Sync cannot use this local folder. {reason}"),
+            Self::Link { path } => write!(
+                f,
+                "{} in the local folder is a link or a special file. Move it out, or choose another folder.",
+                path.display()
+            ),
+            Self::Nested { path } => {
+                let path = path.display();
+                write!(
+                    f,
+                    "{path} in the local folder was a Sync folder. If no folder pair uses it now, delete the hidden file {path}/.putio-sync-root and try again. Files that you deleted there can then come back."
+                )
+            }
+            Self::OtherPair { pair, reason } => {
+                write!(f, "Sync cannot check the folder pair {pair}. {reason}")
+            }
+            Self::NameTaken { pair } => write!(
+                f,
+                "Sync knows this folder as {pair}, and another folder pair has that name now. With a new name, files that you deleted here would come back. Remove {pair} first, or choose another local folder."
+            ),
+            Self::SettingsChanged => {
+                f.write_str("config.toml has folder changes that are not applied.")
+            }
+            Self::NoPair { name } => write!(f, "There is no folder named {name}."),
         }
     }
 }

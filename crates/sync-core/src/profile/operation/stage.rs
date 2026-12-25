@@ -1,4 +1,4 @@
-use super::{Operation, Poll, Profile, Unpublished, stale};
+use super::{Directory, Operation, Poll, Profile, Unpublished, stale};
 use rustix::fs::{AtFlags, FileType, Stat, statat, unlinkat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -86,6 +86,22 @@ impl Profile {
         }
     }
 
+    /// The paired folder of a request after its pair got another name or was removed.
+    fn known_root(&self, directory: &Directory, identity: &[u8]) -> io::Result<Option<File>> {
+        let (account, marker) = (directory.account, directory.root_marker.as_str());
+        let accounts = crate::profile::parse(&self.active)?.2;
+        let key = (account, marker, identity);
+        if let Some(root) = self.bindings.same_root(&self.root, &accounts, key)? {
+            return Ok(Some(root));
+        }
+        for left in &self.left {
+            if left.is(account, marker, identity)? {
+                return left.open(&self.root).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// The private folder of a request, even if the pair is paused or the folder of its
     /// file is gone. `None` means that
     /// the private folder was removed from a connected drive.
@@ -94,11 +110,15 @@ impl Profile {
         let Some(staging) = &op.staging else {
             return Ok(Some(owner));
         };
-        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let (directory, identity) = op.root();
-        let root = self
+        let settings = Self::saved_settings(&self.active, directory.account)?;
+        let recorded = self
             .bindings
-            .recorded_root(&self.root, &settings, &directory, identity)?;
+            .recorded_root(&self.root, &settings, &directory, identity);
+        let root = match recorded {
+            Err(error) => self.known_root(&directory, identity)?.ok_or(error)?,
+            root => root?,
+        };
         if !staging.present(&root, &owner)? {
             return Ok(None);
         }

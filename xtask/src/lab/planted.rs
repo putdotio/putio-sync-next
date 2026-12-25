@@ -6,7 +6,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
+const ADDITION: &str = "crates/sync-core/src/folders/addition.rs";
 const FIND: &str = "crates/sync-daemon/src/service/auth/find.rs";
+const ADDING: &str = "crates/sync-daemon/src/service/auth/adding.rs";
 const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
@@ -229,8 +231,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "an old preview is applied",
         file: PROFILE,
-        from: "|| self.inspect(catalog, &proposal.text)? != proposal.preview\n",
-        to: "|| self.inspect(catalog, &proposal.text)?.settings != proposal.preview.settings\n",
+        from: "if current != proposal.preview {\n",
+        to: "if current.settings != proposal.preview.settings {\n",
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
     Bug {
@@ -261,8 +263,8 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "a settings change with the same number of items is missed",
         file: PROFILE,
-        from: "|| self.inspect(catalog, &proposal.text)? != proposal.preview\n",
-        to: "|| self.inspect(catalog, &proposal.text)?.observations.len() != proposal.preview.observations.len()\n",
+        from: "if current != proposal.preview {\n",
+        to: "if current.observations.len() != proposal.preview.observations.len() {\n",
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
     Bug {
@@ -555,11 +557,59 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: REVIEW,
+        name: "a preview of a new folder pair creates its local folder",
+        file: PROFILE,
+        from: "        let path = local.to_str().ok_or(io::ErrorKind::InvalidInput)?;\n",
+        to: "        fs::create_dir_all(&local)?;\n        let path = local.to_str().ok_or(io::ErrorKind::InvalidInput)?;\n",
+        catch: Catch::Test("add", "an_added_folder_arrives_and_a_removed_one_keeps_both_copies"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "one of two put.io folders with the same name is chosen",
         file: FIND,
         from: "match matches[..] {",
         to: "match matches[..matches.len().min(1)] {",
         catch: Catch::Test("find", "a_path_finds_its_folder_with_one_request_for_each_level"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a local file in the way counts as a download",
+        file: ADDITION,
+        from: "Some(_) => Some(Skipped::Conflict),",
+        to: "Some(_) => { totals.download.add(size); continue; }",
+        catch: Catch::Test("add", "the_totals_count_each_file_once_with_its_reason"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a new folder inside another pair is accepted",
+        file: LOCAL,
+        from: "        parents.push(identity(&dir)?);\n        if parents.contains",
+        to: "        if parents.contains",
+        catch: Catch::Test("add", "a_folder_that_cannot_be_paired_is_refused_and_nothing_changes"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a folder that is too large pauses the other pairs",
+        file: ADDING,
+        from: "            Err(error) if is_too_large(&error) => {\n                return",
+        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                return",
+        catch: Catch::Test("add", "a_too_large_folder_is_refused_and_the_others_go_on"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a removed folder is added under another name and its deleted files return",
+        file: PROFILE,
+        from: "last = latest.map(|(directory, ..)| directory.pair.clone());",
+        to: "last = latest.and(None);",
+        catch: Catch::Test("add", "a_deleted_file_stays_deleted_when_the_folder_would_get_another_name"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a folder cannot be removed without put.io",
+        file: DISPATCH,
+        from: "Command::Apply { token } if profile.removes(token) => command,\n",
+        to: "",
+        catch: Catch::Test("add", "a_folder_can_be_removed_without_put_io"),
     },
 ];
 

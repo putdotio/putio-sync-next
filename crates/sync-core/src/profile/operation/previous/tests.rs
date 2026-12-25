@@ -441,7 +441,7 @@ fn an_update_that_ends_with_its_pair_is_cleaned_up_like_any_other() -> io::Resul
 }
 
 #[test]
-fn a_paused_pair_is_cleaned_up_and_a_removed_one_only_next_to_the_profile() -> io::Result<()> {
+fn a_paused_or_removed_pair_is_cleaned_up_after_30_days() -> io::Result<()> {
     for apart in [false, true] {
         for removed in [false, true] {
             let case = format!("apart: {apart} removed: {removed}");
@@ -461,7 +461,10 @@ fn a_paused_pair_is_cleaned_up_and_a_removed_one_only_next_to_the_profile() -> i
             fs::rename(&away, &pair.local)?;
             assert_eq!(fs::read(&copy)?, OLD, "{case}");
             pass(&mut pair.profile, at + DAYS_30 + DAY)?;
-            assert_eq!(copy.try_exists()?, apart && removed, "{case}");
+            assert!(!copy.try_exists()?, "{case}");
+            while pair.profile.clean_stages(7, |_| Ok(()))? {}
+            let private = copy.parent().unwrap();
+            assert_eq!(private.exists(), !(apart && removed), "{case}");
         }
     }
     Ok(())
