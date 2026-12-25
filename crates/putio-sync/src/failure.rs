@@ -29,7 +29,9 @@ impl Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self::Failed(match error.kind() {
-            io::ErrorKind::Unsupported => "Another version of Sync still runs on this computer. End the sync-daemon process or restart the computer, then try again.".into(),
+            io::ErrorKind::Unsupported => {
+                "Another version of Sync still runs. Run \"putio-sync start\" to replace it.".into()
+            }
             io::ErrorKind::TimedOut => "Sync did not answer in time. Try again.".into(),
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
                 "Sync ended before it answered. Run \"putio-sync status\", then try again.".into()

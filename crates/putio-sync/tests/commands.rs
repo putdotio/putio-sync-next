@@ -50,7 +50,7 @@ fn help_and_wrong_usage_have_their_own_exit_codes() -> io::Result<()> {
         let (code, out, err) = run(args)?;
         assert_eq!((code, &*err), (Some(0), ""));
         assert!(
-            out.contains("Usage: putio-sync --profile DIR COMMAND"),
+            out.contains("Usage: putio-sync [--profile DIR] COMMAND"),
             "{out}"
         );
     }
@@ -63,11 +63,6 @@ fn help_and_wrong_usage_have_their_own_exit_codes() -> io::Result<()> {
         (&["stop", "now"], "\"stop\" takes no arguments."),
         (&["plan", "x", "films"], "plan ACCOUNT NAME"),
         (&["folders", "remove"], "folders retry ACCOUNT NAME"),
-        (&["status"], "putio-sync --profile DIR COMMAND"),
-        (
-            &["folders", "preview", "7", "2", "missing.toml"],
-            "putio-sync --profile DIR COMMAND",
-        ),
         (&["--profile"], "\"--profile\" needs a folder."),
         (&[], "Usage: putio-sync"),
     ] {
@@ -83,10 +78,16 @@ fn help_and_wrong_usage_have_their_own_exit_codes() -> io::Result<()> {
 fn failures_say_what_to_do_without_a_system_error() -> io::Result<()> {
     let folder = Folder::new("failures")?;
     let path = &folder.0;
-    for (command, code) in [("status", 3), ("plan", 2), ("folders", 1)] {
-        let (found, text) = failure(path, command)?;
-        assert_eq!(found, Some(code), "{command}: {text}");
-        assert_eq!(text.contains("Sync is not running."), code != 2, "{text}");
+    let (code, text) = failure(path, "status")?;
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("Sync is not running."), "{text}");
+    for args in [
+        &["status"][..],
+        &["folders", "preview", "7", "2", "missing.toml"],
+    ] {
+        let (code, _, err) = run(args)?;
+        assert_eq!(code, Some(1));
+        assert!(err.contains("HOME is not set"), "{err}");
     }
     drop(UnixListener::bind(path.join("owner.sock"))?);
     assert_eq!(failure(path, "status")?.0, Some(3));

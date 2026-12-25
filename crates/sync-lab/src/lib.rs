@@ -4,6 +4,7 @@
 mod cloud;
 pub mod host;
 mod https;
+pub mod installed;
 mod library;
 pub mod live;
 pub mod meter;

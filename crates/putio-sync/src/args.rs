@@ -12,8 +12,8 @@ const COMMANDS: &[(&str, &str)] = &[
         "Forget a folder and keep both copies",
     ),
     ("restore", "Sign in again with the saved sign-in"),
-    ("start", "Resume Sync after \"stop\""),
-    ("stop", "Stop Sync until \"start\""),
+    ("start", "Start Sync, also after \"stop\""),
+    ("stop", "End Sync and keep it off until \"start\""),
     ("status", "Show what Sync does now"),
     ("plan ACCOUNT NAME", "Show what Sync would change"),
     (
@@ -54,12 +54,12 @@ pub enum Request {
 }
 
 pub fn help() -> String {
-    let mut text = "Download put.io folders to this computer and keep them up to date.\n\nUsage: putio-sync --profile DIR COMMAND\n\nCommands:\n".to_owned();
+    let mut text = "Download put.io folders to this computer and keep them up to date.\n\nUsage: putio-sync [--profile DIR] COMMAND\n\nCommands:\n".to_owned();
     for (usage, purpose) in COMMANDS {
         text.push_str(&format!("  {usage:<40}{purpose}\n"));
     }
     text.push_str(
-        "\nOptions:\n  --profile DIR    The private folder with the settings and state of Sync\n  --yes            Confirm \"add\" or \"remove\" without a question\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
+        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  --yes            Confirm \"add\" or \"remove\" without a question\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
     );
     text
 }
@@ -101,7 +101,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request, Failur
     })?;
     match args.first().map(String::as_str) {
         None => Err(Failure::Usage(format!(
-            "Usage: putio-sync --profile DIR COMMAND\n{HINT}"
+            "Usage: putio-sync [--profile DIR] COMMAND\n{HINT}"
         ))),
         Some("help") => Ok(Request::Help),
         Some("--version" | "-V") => Ok(Request::Version),
