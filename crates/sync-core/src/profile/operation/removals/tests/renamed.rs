@@ -260,16 +260,19 @@ fn only_arrivals_of_sync_keep_a_preview() -> io::Result<()> {
 #[test]
 fn an_edit_right_before_the_save_ends_it() -> io::Result<()> {
     let (mut pair, _) = deleted()?;
-    let text = pair.profile.active.replace("pairs.films", "pairs.cinema");
+    let before = pair.profile.active.clone();
+    let text = before.clone() + "# next\n";
     fs::write(pair.profile.root.join("config.toml"), "mine")?;
     let bindings = pair.profile.bindings.clone();
     let profile = &mut pair.profile;
+    let error = profile.save(text.clone(), text, bindings, |_| Ok(()));
     assert!(
-        profile
-            .save(text.clone(), text, bindings, |_| Ok(()))
-            .is_err()
+        error
+            .unwrap_err()
+            .to_string()
+            .starts_with("Preview expired.")
     );
-    assert_eq!(pair.name()?, "films");
+    assert_eq!(pair.profile.active, before);
     Ok(())
 }
 
