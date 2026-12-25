@@ -205,6 +205,10 @@ fn serve(
         if let Some(log) = &mut log {
             log.trim();
         }
+        if fetches.is_on() {
+            // `event` may never look while many small files arrive.
+            let _ = profile.watch();
+        }
         if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
             if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
                 let text = error.to_string();

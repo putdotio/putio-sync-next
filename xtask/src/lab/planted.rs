@@ -161,6 +161,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: EDITED,
+        name: "a restart deletes an edit that only removed lines",
+        file: PROFILE,
+        from: "next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)",
+        to: "next.starts_with(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_an_edit_that_only_removed_lines"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync looks at the settings only between two downloads",
+        file: SERVICE,
+        from: "let _ = profile.watch();",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_applies_while_many_small_files_arrive"),
+    },
+    Bug {
+        breaks: EDITED,
         name: "a client that asks often takes a half-saved file",
         file: SERVICE,
         from: "            profile.unused()\n        }\n",
