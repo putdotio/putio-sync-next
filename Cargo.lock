@@ -2022,6 +2022,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "putio-sdk",
+ "putio-sync",
  "rcgen",
  "reqwest",
  "rusqlite",

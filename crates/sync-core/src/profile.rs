@@ -748,6 +748,10 @@ impl Profile {
             let reason = Forbidden::NameTaken(pair);
             return Err(folders::forbid(reason, io::Error::other(text)));
         }
+        let mut existing = local.ancestors().map(File::open);
+        let drive = existing.find_map(Result::ok);
+        let drive = drive.ok_or(io::ErrorKind::NotFound)?;
+        folders::check_drive(&drive)?;
         self.clear_left()?;
         self.check_copy(account, &local)?;
         let token = self.propose(self.revision, text, Change::Add, preview)?;
@@ -770,9 +774,6 @@ impl Profile {
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| self.history(catalog, root, identity, None, false),
         )?;
-        let mut existing = local.ancestors().map(File::open);
-        let drive = existing.find_map(Result::ok);
-        let drive = drive.ok_or(io::ErrorKind::NotFound)?;
         Ok(Added {
             create: preview.creates(&name),
             totals: preview.totals(&name, &poll)?,

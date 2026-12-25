@@ -109,6 +109,10 @@ pub enum Refusal {
     Contents {
         reason: String,
     },
+    /// Downloads to a drive with this format fail.
+    Drive {
+        format: String,
+    },
     /// This link or special file is in the local folder.
     Link {
         path: PathBuf,
@@ -178,6 +182,10 @@ impl fmt::Display for Refusal {
                 "This put.io folder has more than 32,768 items or 4,096 folders. Choose a smaller one.",
             ),
             Self::Contents { reason } => write!(f, "Sync cannot use this local folder. {reason}"),
+            Self::Drive { format } => write!(
+                f,
+                "Sync cannot download to this drive yet, because its format is {format}. Choose a folder on another drive."
+            ),
             Self::Link { path } => write!(
                 f,
                 "{} in the local folder is a link or a special file. Move it out, or choose another folder.",

@@ -22,6 +22,8 @@ pub enum Forbidden {
     RemoteOverlap(String),
     OtherAccount,
     Contents(String),
+    /// Downloads to a drive with this format fail.
+    Drive(&'static str),
     /// This link or special file is in the local folder.
     Link(PathBuf),
     /// This folder below the local folder was the root of a pair.
@@ -128,6 +130,29 @@ pub fn place(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(invalid())
+}
+
+/// Refuse a drive that cannot hold unfinished downloads: its file numbers change, or it has no
+/// rename that keeps an existing file.
+pub(crate) fn check_drive(dir: &File) -> io::Result<()> {
+    let found = rustix::fs::fstatfs(dir)?;
+    #[cfg(target_os = "macos")]
+    let format = {
+        let name = found.f_fstypename.map(|c| c.cast_unsigned());
+        match name.split(|c| *c == 0).next() {
+            Some(b"exfat") => "ExFAT",
+            Some(b"msdos") => "FAT",
+            _ => return Ok(()),
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let format = match found.f_type {
+        0x2011_bab0 => "ExFAT",
+        0x4d44 => "FAT",
+        _ => return Ok(()),
+    };
+    let error = io::Error::other(format!("Choose a drive with another format than {format}."));
+    Err(forbid(Forbidden::Drive(format), error))
 }
 
 /// A readable name for the settings that is not in `taken`.
@@ -309,10 +334,8 @@ impl Preview {
                     totals.download.add(size);
                     continue;
                 }
-                Some(Action::Checking | Action::Matched) => None,
-                Some(Action::FolderName | Action::Blocked(_) | Action::RenameLocal) => {
-                    Some(Skipped::Name)
-                }
+                Some(Action::Checking | Action::Matched | Action::RenameLocal) => None,
+                Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };

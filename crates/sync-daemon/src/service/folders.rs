@@ -218,6 +218,9 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::RemoteOverlap(pair) => Refusal::RemoteOverlap { pair },
         Core::OtherAccount => Refusal::OtherAccount,
         Core::Contents(reason) => Refusal::Contents { reason },
+        Core::Drive(format) => Refusal::Drive {
+            format: format.into(),
+        },
         Core::Link(path) => Refusal::Link { path },
         Core::Copied(path) => Refusal::Copied { path },
         Core::Nested(path) => Refusal::Nested { path },

@@ -8,7 +8,9 @@ mod plan;
 mod seen;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
-pub(crate) use addition::{folder_name, forbid, free, known, pair_name, with_pair, without_pair};
+pub(crate) use addition::{
+    check_drive, folder_name, forbid, free, known, pair_name, with_pair, without_pair,
+};
 use addition::{named, unusable};
 pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId, listed_name};

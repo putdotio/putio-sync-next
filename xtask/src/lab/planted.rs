@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
+const FOLDER: &str = "crates/putio-sync/src/folder.rs";
 const ADDITION: &str = "crates/sync-core/src/folders/addition.rs";
 const FIND: &str = "crates/sync-daemon/src/service/auth/find.rs";
 const ADDING: &str = "crates/sync-daemon/src/service/auth/adding.rs";
@@ -610,6 +611,38 @@ const BUGS: &[Bug] = &[
         from: "Command::Apply { token } if profile.removes(token) => command,\n",
         to: "",
         catch: Catch::Test("add", "a_folder_can_be_removed_without_put_io"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a file that put.io renamed meanwhile counts as skipped",
+        file: ADDITION,
+        from: "Action::Matched | Action::RenameLocal) => None",
+        to: "Action::Matched) => None",
+        catch: Catch::Test("add", "a_file_that_put_io_renamed_meanwhile_counts_as_here"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "Enter alone starts a download",
+        file: FOLDER,
+        from: "\"y\" | \"yes\"",
+        to: "\"y\" | \"yes\" | \"\"",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add runs without a terminal and without a question",
+        file: FOLDER,
+        from: "        return Ok(());\n    }\n    Err(Failure::Usage(",
+        to: "        return Ok(());\n    }\n    if true { return Ok(()); }\n    Err(Failure::Usage(",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a put.io name writes its own line in the terminal",
+        file: FOLDER,
+        from: "text.replace('\\n', r\"\\n\")",
+        to: "text.to_owned()",
+        catch: Catch::Test("commands", "add_says_why_it_refuses_and_no_name_changes_the_terminal"),
     },
 ];
 

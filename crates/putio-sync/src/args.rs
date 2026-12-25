@@ -6,6 +6,11 @@ use std::path::PathBuf;
 const COMMANDS: &[(&str, &str)] = &[
     ("login", "Sign in to put.io"),
     ("logout", "Sign out and pause every folder"),
+    ("add REMOTE LOCAL [--yes]", "Download a put.io folder"),
+    (
+        "remove NAME [--yes]",
+        "Forget a folder and keep both copies",
+    ),
     ("restore", "Sign in again with the saved sign-in"),
     ("start", "Resume Sync after \"stop\""),
     ("stop", "Stop Sync until \"start\""),
@@ -54,7 +59,7 @@ pub fn help() -> String {
         text.push_str(&format!("  {usage:<40}{purpose}\n"));
     }
     text.push_str(
-        "\nOptions:\n  --profile DIR    The private folder with the settings and state of Sync\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
+        "\nOptions:\n  --profile DIR    The private folder with the settings and state of Sync\n  --yes            Confirm \"add\" or \"remove\" without a question\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
     );
     text
 }
