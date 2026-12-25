@@ -2429,6 +2429,22 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
     fs::rename(&movie, &moved)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
+    let config = case.root.join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    let empty = case.root.join("empty");
+    fs::create_dir(&empty)?;
+    let local = case.local.to_str().expect("a path");
+    let elsewhere = text.replace(local, empty.to_str().expect("a path"));
+    assert_ne!(elsewhere, text);
+    for edit in [Some(elsewhere), Some(format!("{text}exclude = [\n")), None] {
+        match &edit {
+            Some(edit) => fs::write(&config, edit)?,
+            None => fs::remove_file(&config)?,
+        }
+        assert_eq!(case.call(rescan(2))?.cursor, cursor, "{edit:?}");
+    }
+    fs::write(&config, &text)?;
+    fs::remove_dir(empty)?;
     let saved = case.root.join("saved");
     fs::rename(&moved, &saved)?;
     fs::write(&movie, b"replacement")?;
@@ -2457,11 +2473,6 @@ fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::
         })
         .is_err()
     );
-    let path = case.root.join("config.toml");
-    let original = fs::read_to_string(&path)?;
-    fs::write(&path, format!("{original}exclude = ['{MOVIE}']\n"))?;
-    assert!(case.call(rescan(2)).is_err());
-    fs::write(&path, original)?;
     case.files(&[])?;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     case.files(&[(2, MOVIE, b"old")])?;

@@ -623,7 +623,7 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<()> {
-        let mut pending = owner.look(profile)?;
+        let mut pending = owner.peek(profile)?;
         let line = self.show(profile, &mut pending);
         pending.warning = pending.warning.or(line);
         self.show_check(name, &mut pending);

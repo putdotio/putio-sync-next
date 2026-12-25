@@ -14,12 +14,19 @@ pub(crate) fn parse(text: &str) -> io::Result<(u32, Range<usize>, Document<&str>
     if text.len() > MAX_CONFIG as usize {
         return Err(io::Error::other("Reduce config.toml to 64 KiB."));
     }
-    let doc =
-        Document::parse(text).map_err(|_| io::Error::other("Fix TOML syntax in config.toml."))?;
-    if doc.iter().any(|(key, _)| !matches!(key, KEY | "folders")) {
-        return Err(io::Error::other(
-            "Keep only download_limit_kib and folders in config.toml.",
-        ));
+    let line = |span: Option<Range<usize>>| {
+        let before = span.and_then(|span| text.get(..span.start));
+        before.map_or(1, |before| before.matches('\n').count() + 1)
+    };
+    let doc = Document::parse(text).map_err(|error| {
+        let line = line(error.span());
+        io::Error::other(format!("Line {line}: this is not valid TOML."))
+    })?;
+    if let Some((key, _)) = doc.iter().find(|(key, _)| !matches!(*key, KEY | "folders")) {
+        let line = line(doc.key(key).and_then(toml_edit::Key::span));
+        return Err(io::Error::other(format!(
+            "Line {line}: {key:?} is not a setting."
+        )));
     }
     let field = doc.get(KEY).ok_or_else(invalid)?;
     let kib = field

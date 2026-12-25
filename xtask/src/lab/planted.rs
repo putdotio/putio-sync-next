@@ -27,6 +27,7 @@ const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
+const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -82,9 +83,154 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
+const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: EDITED,
+        name: "an excluded file downloads to its end",
+        file: REMOVALS,
+        from: "(!current || excluded)",
+        to: "!current",
+        catch: Catch::Test("edits", "a_pattern_stops_its_running_download_until_it_is_gone"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is forgotten",
+        file: EDITS,
+        from: "self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is written every second",
+        file: EDITS,
+        from: "Instant::now() + AGAIN",
+        to: "Instant::now()",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a restart deletes the only copy of an edit",
+        file: PROFILE,
+        from: "text == profile.active\n                    || profile.unchanged(&text)",
+        to: "profile.unchanged(&profile.active)\n                    || profile.unchanged(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_the_only_copy_of_an_edit"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a restart deletes an edit that only removed lines",
+        file: PROFILE,
+        from: "next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)",
+        to: "next.starts_with(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_an_edit_that_only_removed_lines"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync looks at the settings only between two downloads",
+        file: SERVICE,
+        from: "let _ = profile.watch();",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_applies_while_many_small_files_arrive"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a client that asks often takes a half-saved file",
+        file: SERVICE,
+        from: "            profile.unused()\n        }\n",
+        to: "            profile.refresh().err().map(|err| err.to_string())\n        }\n",
+        catch: Catch::Test("edits", "a_client_that_asks_often_takes_no_half_saved_file"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a list goes on after an edit of the settings",
+        file: DISPATCH,
+        from: "                | Command::More { .. }\n                | Command::Retry { .. }",
+        to: "                | Command::Retry { .. }",
+        catch: Catch::Test("browse", "a_list_expires_when_settings_change_or_the_next_scan_fails"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a scan uses an edit that waits",
+        file: PROFILE,
+        from: "let settings = parse(&self.active)?",
+        to: "let settings = parse(&self.config()?)?",
+        catch: Catch::Test("edits", "an_edit_never_stops_downloads_and_says_what_waits"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that waits stops downloads",
+        file: PROFILE,
+        from: "let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        to: "if self.unused().is_some() { return Err(io::Error::other(STALE)); }\n        let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a half-saved file can remove a folder",
+        file: EDITS,
+        from: "if places(&accounts) != places(&previous) {",
+        to: "if false && places(&accounts) != places(&previous) {",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "one look is enough to take an edit",
+        file: EDITS,
+        from: "self.failed = None;\n            return false;",
+        to: "self.failed = None;",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync never looks at the settings by itself",
+        file: EDITS,
+        from: "if self.edits.settled() {",
+        to: "if false && self.edits.settled() {",
+        catch: Catch::Test("edits", "a_harmless_edit_applies_without_a_command"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit from the time without Sync comes too late",
+        file: SERVICE,
+        from: "let _ = profile.refresh();\n    loop {",
+        to: "loop {",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a kept edit beside the settings stops the start",
+        file: PROFILE,
+        from: "} else if profile.revision == 0 {",
+        to: "} else {",
+        catch: Catch::Test("edits", "a_kept_edit_beside_the_settings_never_stops_downloads"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a command writes over an edit of the same moment",
+        file: PROFILE,
+        from: "if read(&pending, MAX_CONFIG)? != self.active {",
+        to: "if false && read(&pending, MAX_CONFIG)? != self.active {",
+        catch: Catch::Core("profile::tests::editor_and_process_exit_at_each_save_boundary"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a new pattern hides the old file of an update",
+        file: EDITS,
+        from: "true => self.return_files(),",
+        to: "true => Ok(()),",
+        catch: Catch::Core("profile::operation::removals::tests::a_new_pattern_returns_the_old_file_of_an_interrupted_update"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a look costs work without an edit",
+        file: EDITS,
+        from: "!std::mem::replace(&mut self.read, true)",
+        to: "true",
+        catch: Catch::Test("edits", "an_idle_sync_writes_nothing"),
+    },
     Bug {
         breaks: "a problem says what helps",
         name: "a deleted put.io folder is only a failed check",
@@ -724,7 +870,7 @@ const BUGS: &[Bug] = &[
         name: "publishing deletes a file that the user just saved there",
         file: OPERATION,
         from: "        let mut replaced = None;\n",
-        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
+        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::saved_settings(&self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
     },
     Bug {
