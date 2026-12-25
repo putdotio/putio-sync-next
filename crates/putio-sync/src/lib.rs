@@ -3,13 +3,15 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod args;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod failure;
+pub mod autostart;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod failure;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod folder;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod report;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod service;
+pub mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

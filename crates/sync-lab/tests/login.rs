@@ -1,0 +1,387 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+//! Registers Sync with the real launchd or systemd of this user, so it runs only on a disposable
+//! machine or in CI: set `SYNC_LAB_LOGIN` to the command that logs the user in again.
+//! On macOS, `launchd` means that the test unloads and loads the agent as a login does.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command as Process};
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_client::REFUSED;
+use sync_lab::Library;
+use sync_lab::installed::{IDLE, Installed, LABEL, OFF, answer, done, end, off, wait};
+
+struct Login {
+    sync: Installed,
+    again: String,
+}
+
+/// Whether the system knows a service with the name of the lab.
+fn known() -> io::Result<bool> {
+    let output = if cfg!(target_os = "macos") {
+        Process::new("/bin/launchctl")
+            .args(["print", &target()])
+            .output()?
+    } else {
+        let unit = format!("{LABEL}.service");
+        Process::new("systemctl")
+            .args(["--user", "cat", &unit])
+            .output()?
+    };
+    Ok(output.status.success())
+}
+
+/// Whether systemd keeps the services of this user after the last logout.
+fn lingers() -> io::Result<bool> {
+    let name = Process::new("id").arg("-un").output()?.stdout;
+    let name = String::from_utf8_lossy(&name).into_owned();
+    Ok(Path::new("/var/lib/systemd/linger")
+        .join(name.trim_end())
+        .exists())
+}
+
+impl Login {
+    /// The login service passes no lab settings on, so a script next to the client adds them.
+    fn wrap(&self) -> io::Result<()> {
+        let daemon = self.sync.root.join("sync-daemon");
+        let real = self.sync.root.join("sync-daemon-real");
+        fs::rename(&daemon, &real)?;
+        let mut script = "#!/bin/sh\n".to_owned();
+        for (name, value) in self.sync.command("sync-daemon").get_envs() {
+            let value = value.unwrap_or_default().to_string_lossy();
+            let name = name.to_string_lossy();
+            if name.starts_with("SYNC_LAB") {
+                script.push_str(&format!("export {name}='{value}'\n"));
+            }
+        }
+        let real = real.display();
+        script.push_str(&format!("exec '{real}' \"$@\"\n"));
+        fs::write(&daemon, script)?;
+        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755))
+    }
+
+    fn cli(&self, args: &[&str]) -> io::Result<sync_lab::installed::Answer> {
+        answer(self.spawn(args)?)
+    }
+
+    fn spawn(&self, args: &[&str]) -> io::Result<Child> {
+        let mut command = self.sync.command("putio-sync");
+        if cfg!(target_os = "linux") {
+            // systemd reads the units of the real home. The profile stays in the lab.
+            command.env("XDG_STATE_HOME", self.sync.home.path().join(".local/state"));
+            for name in [
+                "HOME",
+                "PATH",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        command.env("SYNC_LAB_PATIENCE", "10");
+        command.args(args).spawn()
+    }
+
+    fn state(&self) -> io::Result<String> {
+        Ok(self.cli(&["autostart", "state"])?.out.trim_end().to_owned())
+    }
+
+    /// What the system runs under the name of the service.
+    fn supervised(&self) -> io::Result<bool> {
+        let output = if cfg!(target_os = "macos") {
+            Process::new("/bin/launchctl")
+                .args(["print", &target()])
+                .output()?
+        } else {
+            let unit = format!("{LABEL}.service");
+            Process::new("systemctl")
+                .args(["--user", "show", "-p", "SubState", &unit])
+                .output()?
+        };
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok(text.contains("state = running") || text.contains("SubState=running"))
+    }
+
+    fn login(&self) -> io::Result<()> {
+        if self.again == "launchd" {
+            let file = self
+                .sync
+                .home
+                .path()
+                .join(format!("Library/LaunchAgents/{LABEL}.plist"));
+            let domain = target().replace(&format!("/{LABEL}"), "");
+            let _ = Process::new("/bin/launchctl")
+                .args(["bootout", &target()])
+                .output()?;
+            if file.exists() {
+                return wait("launchd refuses the agent", || {
+                    let mut load = Process::new("/bin/launchctl");
+                    let load = load.args(["bootstrap", &domain]).arg(&file).output()?;
+                    Ok(load.status.success())
+                });
+            }
+            return Ok(());
+        }
+        let status = Process::new("sh").args(["-c", &self.again]).status()?;
+        assert!(status.success(), "the login command failed");
+        wait("no systemd after the login", || {
+            let ready = Process::new("systemctl")
+                .args(["--user", "show-environment"])
+                .output()?;
+            Ok(ready.status.success())
+        })
+    }
+
+    fn running(&self, what: &str) -> io::Result<i32> {
+        wait(what, || {
+            Ok(self.supervised()? && self.cli(&["status"])?.code == Some(0))
+        })?;
+        let services = self.sync.services()?;
+        assert_eq!(services.len(), 1, "{what}");
+        Ok(services[0])
+    }
+
+    fn ok(&self, args: &[&str]) -> io::Result<()> {
+        let answer = self.cli(args)?;
+        assert_eq!(
+            (answer.code, &*answer.err),
+            (Some(0), ""),
+            "{args:?}: {answer:?}"
+        );
+        Ok(())
+    }
+
+    fn stays_off(&self, time: Duration) -> io::Result<()> {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            assert!(
+                self.sync.services()?.is_empty(),
+                "a stopped service came back"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(self.cli(&["status"])?, off(OFF));
+        Ok(())
+    }
+}
+
+impl Login {
+    /// Let the login service run another version, and install this one in another folder.
+    fn earlier_version(&mut self, word: &str) -> io::Result<String> {
+        let service = self.running("no service before an update")?;
+        let root = self.sync.root.clone();
+        let client = root.join("putio-sync").display().to_string();
+        let real = root.join("sync-daemon-real");
+        let script = format!(
+            "#!/bin/sh\n[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        fs::write(root.join("sync-daemon"), script)?;
+        end(&[service]);
+        wait("no earlier version", || {
+            Ok(self.cli(&["status"])?.err.contains("Another version"))
+        })?;
+        assert!(self.supervised()? && alive(&client)?);
+        self.sync.root = root.with_file_name(format!("updated-{word}"));
+        fs::create_dir(&self.sync.root)?;
+        for (from, to) in [
+            ("putio-sync", "putio-sync"),
+            ("sync-daemon-real", "sync-daemon"),
+        ] {
+            fs::copy(root.join(from), self.sync.root.join(to))?;
+        }
+        self.wrap()?;
+        Ok(client)
+    }
+}
+
+fn alive(program: &str) -> io::Result<bool> {
+    let list = Process::new("ps").args(["-axwwo", "args="]).output()?;
+    Ok(String::from_utf8_lossy(&list.stdout).contains(program))
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = self.cli(&["stop"]);
+        let _ = self.cli(&["autostart", "remove"]);
+        if cfg!(target_os = "macos") {
+            let _ = Process::new("/bin/launchctl")
+                .args(["bootout", &target()])
+                .output();
+        }
+    }
+}
+
+fn target() -> String {
+    // SAFETY: geteuid takes nothing and cannot fail.
+    format!("gui/{}/{LABEL}", unsafe { libc::geteuid() })
+}
+
+#[test]
+fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
+    let Ok(again) = std::env::var("SYNC_LAB_LOGIN") else {
+        eprintln!("Skipped: SYNC_LAB_LOGIN is not set.");
+        return Ok(());
+    };
+    assert!(!known()?, "{LABEL} is still registered. Remove it first.");
+    let cli = env!("CARGO_BIN_EXE_lab-cli");
+    let sync = Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), Library::new(1))?;
+    let mut login = Login { sync, again };
+    login.wrap()?;
+
+    assert_eq!(login.state()?, "Missing");
+    login.ok(&["start"])?;
+    assert!(!login.supervised()?);
+    assert_eq!(login.state()?, "Missing", "start added a service");
+    let first = login.sync.services()?;
+    let hint = "Sync ends when you log out. To keep it on, run: loginctl enable-linger\n";
+    let always = cfg!(target_os = "macos") || lingers()?;
+    let hint = done(if always { "" } else { hint });
+    assert_eq!(login.cli(&["autostart", "install"])?, hint);
+    assert_eq!(login.state()?, "Installed");
+    let handed = login.running("install does not hand the daemon over")?;
+    assert_ne!(first, [handed]);
+    assert_eq!(login.cli(&["autostart", "install"])?, hint);
+    assert_eq!(login.running("a second install ends the service")?, handed);
+
+    for delay in [0, 40, 120, 250, 500] {
+        login.ok(&["stop"])?;
+        wait("remove leaves the agent of a stopped service", || {
+            login.ok(&["autostart", "remove"])?;
+            Ok(!known()?)
+        })?;
+        login.ok(&["start"])?;
+        assert!(!login.supervised()?);
+        let mut install = login.spawn(&["autostart", "install"])?;
+        thread::sleep(Duration::from_millis(delay));
+        install.kill()?;
+        install.wait()?;
+        let status = login.cli(&["status"])?;
+        assert!(status.code == Some(0) || status == off(IDLE), "{status:?}");
+        login.ok(&["start"])?;
+        login.sync.settles("not one service after a kill", 1)?;
+        assert_eq!(login.cli(&["autostart", "install"])?, hint);
+        login.running("no service after a killed install")?;
+    }
+
+    for _ in 0..3 {
+        login.ok(&["stop"])?;
+        login.ok(&["start"])?;
+        login.running("start does not use the login service")?;
+    }
+    let before = login.running("no service")?;
+    end(&[before]);
+    wait("no restart after a crash", || {
+        let now = login.sync.services()?;
+        Ok(now.len() == 1 && now[0] != before)
+    })?;
+    login.running("the restarted service does not answer")?;
+
+    let frozen = login.running("no service to freeze")?;
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    unsafe { libc::kill(frozen, libc::SIGSTOP) };
+    assert_eq!(login.cli(&["stop"])?, done(sync_lab::installed::STOPPED));
+    login.stays_off(Duration::from_secs(12))?;
+
+    let damaged = login.sync.profile().join("sync.db");
+    let saved = fs::read(&damaged)?;
+    fs::write(&damaged, "damaged")?;
+    let start = login.cli(&["start"])?;
+    assert!(start.err.contains("is damaged."), "{start:?}");
+    let tries = || -> io::Result<usize> {
+        let log = fs::read_to_string(login.sync.profile().join("sync.log"))?;
+        Ok(log.matches(REFUSED).count())
+    };
+    let before = tries()?;
+    thread::sleep(Duration::from_secs(25));
+    assert_eq!(tries()?, before, "the system starts a damaged Sync again");
+    let status = login.cli(&["status"])?;
+    assert!(status.out.contains("is damaged."), "{status:?}");
+    fs::write(&damaged, saved)?;
+    login.ok(&["start"])?;
+    login.running("no service after the repair")?;
+
+    // A cause that can pass: the disk of the profile has another number for a while.
+    login.ok(&["stop"])?;
+    login.sync.settles("the service stays", 0)?;
+    let journal = || {
+        rusqlite::Connection::open(login.sync.profile().join("runtime.sqlite"))
+            .map_err(io::Error::other)
+    };
+    let location: Vec<u8> = journal()?
+        .query_row("SELECT location FROM runtime", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    let relocate = |location: &[u8]| {
+        journal()?
+            .execute("UPDATE runtime SET location=?1", [location])
+            .map_err(io::Error::other)
+    };
+    relocate(&[0])?;
+    let start = login.cli(&["start"])?;
+    assert!(start.err.contains("does not recognize"), "{start:?}");
+    let before = tries()?;
+    wait("the system does not try again", || Ok(tries()? > before))?;
+    relocate(&location)?;
+    login.running("Sync does not come back by itself")?;
+
+    assert_eq!(login.cli(&["stop"])?, done(sync_lab::installed::STOPPED));
+    login.sync.settles("the service stays", 0)?;
+    login.stays_off(Duration::from_secs(15))?;
+    login.login()?;
+    login.stays_off(Duration::from_secs(15))?;
+    assert_eq!(login.state()?, "Installed");
+
+    login.ok(&["start"])?;
+    login.running("start does not end the stop")?;
+    login.login()?;
+    login.running("no service after a login")?;
+
+    for stopped in [false, true] {
+        if stopped {
+            login.ok(&["stop"])?;
+        }
+        let moved = login
+            .sync
+            .root
+            .with_file_name(format!("moved $HOME %h {stopped}"));
+        fs::rename(&login.sync.root, &moved)?;
+        login.sync.root = moved;
+        let script = login.sync.root.join("sync-daemon");
+        fs::rename(login.sync.root.join("sync-daemon-real"), &script)?;
+        login.wrap()?;
+        assert_eq!(login.state()?, "Outdated");
+        login.ok(&["start"])?;
+        assert_eq!(login.state()?, "Installed");
+        login.login()?;
+        login.running("the login starts the earlier program")?;
+    }
+
+    for word in ["start", "stop"] {
+        let earlier = login.earlier_version(word)?;
+        login.ok(&[word])?;
+        assert_eq!(login.state()?, "Installed");
+        if word == "stop" {
+            login.stays_off(Duration::from_secs(12))?;
+            login.login()?;
+            login.stays_off(Duration::from_secs(5))?;
+            login.ok(&["start"])?;
+        }
+        let service = login.running("the earlier version stays")?;
+        thread::sleep(Duration::from_secs(12));
+        assert_eq!(login.running("the earlier version is back")?, service);
+        assert!(!alive(&earlier)?, "the earlier version still runs");
+    }
+
+    let service = login.running("no service before the removal")?;
+    login.ok(&["autostart", "remove"])?;
+    assert_eq!(login.state()?, "Missing");
+    assert_eq!(login.sync.services()?, [service], "remove ended Sync");
+    login.login()?;
+    wait("a removed service starts", || Ok(!login.supervised()?))?;
+    Ok(())
+}
