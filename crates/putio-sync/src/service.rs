@@ -482,6 +482,27 @@ impl Service {
         }
     }
 
+    /// Sign out. This never starts the service, because it would continue the downloads. The saved
+    /// sign-in belongs to the path of the profile, so it can exist without a saved state.
+    pub fn logout(&self) -> Result<(), Failure> {
+        self.create()?;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            if self.ask(Command::Logout)?.is_some() {
+                return Ok(());
+            }
+            let mut link = Link {
+                service: self,
+                step: Some(self.step()?),
+            };
+            if let Some(reply) = link.exchange(Command::Logout)? {
+                return reply.map(drop);
+            }
+            thread::sleep(POLL);
+        }
+        Err(slow())
+    }
+
     /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
     /// saved state and ends with the link. `None` when Sync never ran here, and that stays so.
     pub fn link(&self) -> Result<Option<Link<'_>>, Failure> {
