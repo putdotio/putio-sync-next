@@ -595,7 +595,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
         Task::Logout => {
-            service.send(Command::Logout)?;
+            service.logout()?;
             say("Signed out. Folder pairs are paused.")
         }
         Task::Add { remote, local, yes } => crate::folder::add(&service, &remote, &local, yes),

@@ -530,11 +530,11 @@ mod unix {
         exchange(connect(profile)?, command)
     }
 
-    /// Send one command. When `ends` accepts the error, the process that gave it gets SIGTERM.
+    /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.
     pub fn call_or_end(
         profile: &Path,
         command: Command,
-        ends: impl Fn(&io::Error) -> bool,
+        ends: impl FnOnce(&io::Result<Snapshot>) -> bool,
     ) -> io::Result<Snapshot> {
         use nix::sys::signal::{Signal, kill};
         use nix::sys::socket::{getsockopt, sockopt};
@@ -543,14 +543,14 @@ mod unix {
         let id = getsockopt(&stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
         #[cfg(target_os = "linux")]
         let id = getsockopt(&stream, sockopt::PeerCredentials)?.pid();
-        exchange(stream, command).inspect_err(|error| {
-            if id > 1 && ends(error) {
-                let id = nix::unistd::Pid::from_raw(id);
-                let _ = kill(id, Signal::SIGTERM);
-                // A suspended process takes the signal only when it goes on.
-                let _ = kill(id, Signal::SIGCONT);
-            }
-        })
+        let result = exchange(stream, command);
+        if ends(&result) && id > 1 {
+            let id = nix::unistd::Pid::from_raw(id);
+            let _ = kill(id, Signal::SIGTERM);
+            // A suspended process takes the signal only when it goes on.
+            let _ = kill(id, Signal::SIGCONT);
+        }
+        result
     }
 
     pub struct Responder(UnixStream);

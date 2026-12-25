@@ -1,5 +1,6 @@
 //! Find, start, join and end the service of one profile. The service owns every decision.
 
+use crate::autostart::{Autostart, Runs};
 use crate::failure::{Failure, reason};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -22,6 +23,8 @@ const NAME: &str = "io.put.sync";
 
 pub struct Service {
     profile: PathBuf,
+    /// The profile of the user, not one from `--profile`.
+    own: bool,
 }
 
 /// Why no service answers.
@@ -55,25 +58,43 @@ enum Saved {
     Busy,
 }
 
-fn home() -> Result<PathBuf, Failure> {
+/// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
+fn home(variable: &str, mac: &str, linux: &str) -> Result<PathBuf, Failure> {
     let absolute = |name| {
         let path = env::var_os(name).map(PathBuf::from);
         path.filter(|path| path.is_absolute())
     };
     if cfg!(target_os = "linux")
-        && let Some(state) = absolute("XDG_STATE_HOME")
+        && let Some(path) = absolute(variable)
     {
-        return Ok(state.join(NAME));
+        return Ok(path);
     }
     let home = absolute("HOME").ok_or_else(|| {
         Failure::Failed("HOME is not set, so Sync has no place for its settings. Set HOME, or use \"--profile DIR\".".into())
     })?;
-    let parent = if cfg!(target_os = "macos") {
-        "Library/Application Support"
+    Ok(home.join(if cfg!(target_os = "macos") {
+        mac
     } else {
-        ".local/state"
-    };
-    Ok(home.join(parent).join(NAME))
+        linux
+    }))
+}
+
+fn own_profile() -> Result<PathBuf, Failure> {
+    let parent = home(
+        "XDG_STATE_HOME",
+        "Library/Application Support",
+        ".local/state",
+    )?;
+    Ok(parent.join(NAME))
+}
+
+fn login_folder() -> Result<PathBuf, Failure> {
+    let folder = home("XDG_CONFIG_HOME", "Library", ".config")?;
+    Ok(folder.join(if cfg!(target_os = "macos") {
+        "LaunchAgents"
+    } else {
+        "systemd/user"
+    }))
 }
 
 /// No service took the connection.
@@ -88,8 +109,8 @@ impl Service {
     /// Use this profile, or the one of the user.
     pub fn new(profile: Option<PathBuf>) -> Result<Self, Failure> {
         let own = profile.is_none();
-        let profile = profile.map_or_else(home, Ok)?;
-        let service = Self { profile };
+        let profile = profile.map_or_else(own_profile, Ok)?;
+        let service = Self { profile, own };
         match fs::symlink_metadata(&service.profile) {
             Err(error) if own && error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(service.unusable(&reason(&error))),
@@ -142,7 +163,18 @@ impl Service {
         command: Command,
         ends: fn(&io::Error) -> bool,
     ) -> Result<Option<Snapshot>, Failure> {
-        match call_or_end(&self.profile, command, ends) {
+        let told = call_or_end(&self.profile, command, |result| {
+            let useless = result.as_ref().is_err_and(ends);
+            if useless {
+                // A login service would start the earlier program again.
+                match self.login() {
+                    Ok(login) => login.iter().for_each(Autostart::halt),
+                    Err(failure) => eprintln!("Warning: {}", failure.text()),
+                }
+            }
+            useless
+        });
+        match told {
             Ok(snapshot) => Ok(Some(snapshot)),
             Err(error) if ends(&error) || self.absent(&error) => Ok(None),
             Err(error) => Err(self.explain(error)),
@@ -313,9 +345,106 @@ impl Service {
         }
     }
 
+    /// The start at login. A profile from `--profile` has none.
+    pub fn autostart(&self) -> Result<Option<Autostart>, Failure> {
+        if !self.own {
+            return Ok(None);
+        }
+        self.create()?;
+        let folder = login_folder().map_err(|_| {
+            Failure::Failed(
+                "HOME is not set, so Sync cannot start at login. Set HOME, then try again.".into(),
+            )
+        })?;
+        let user = self.profile.metadata();
+        let user = user.map_err(|error| self.unusable(&reason(&error)))?.uid();
+        Autostart::new(&folder, user, &self.program()?, &self.profile).map(Some)
+    }
+
+    /// The registered start at login.
+    fn login(&self) -> Result<Option<Autostart>, Failure> {
+        // Without its folder, Sync cannot find a registered service and goes on as if none exists.
+        if login_folder().is_err() {
+            return Ok(None);
+        }
+        Ok(self.autostart()?.filter(Autostart::exists))
+    }
+
+    /// Register the start at login, and hand a running daemon over to it, so that the system
+    /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
+    pub fn install(&self) -> Result<Runs, Failure> {
+        let login = self.autostart()?.ok_or_else(|| {
+            Failure::Usage("Sync starts at login only without \"--profile\".".into())
+        })?;
+        // Another version is refused before anything changes.
+        self.ask(Command::Snapshot)?;
+        let runs = login.register()?;
+        if login.running() {
+            return Ok(runs);
+        }
+        match call_or_end(&self.profile, Command::Snapshot, Result::is_ok) {
+            Ok(_) => (),
+            Err(error) if self.absent(&error) => return Ok(runs),
+            Err(error) => return Err(self.explain(error)),
+        }
+        let deadline = Instant::now() + DEADLINE;
+        while matches!(self.saved("--is-stopped")?, Saved::Busy) {
+            if Instant::now() > deadline {
+                return Err(slow());
+            }
+            thread::sleep(POLL);
+        }
+        self.join()?;
+        // Without the service, `join` starts the daemon itself.
+        let handed = Instant::now() + Duration::from_secs(3);
+        while !login.running() {
+            if Instant::now() > handed {
+                return Ok(login.refused());
+            }
+            thread::sleep(POLL);
+        }
+        Ok(runs)
+    }
+
+    /// Start the daemon through the login service, if the user has one.
+    fn launch_login(&self) -> Result<Option<Snapshot>, Failure> {
+        let Some(login) = self.login()? else {
+            return Ok(None);
+        };
+        let log = self.log_end();
+        let mut launched = false;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
+                return Err(Failure::Failed(Off::Stopped.text()));
+            }
+            if !launched && !login.launch() {
+                return Ok(None);
+            }
+            launched = true;
+            let next = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < next {
+                if let Some(snapshot) = self.ask(Command::Snapshot)? {
+                    return Ok(Some(snapshot));
+                }
+                if let Some(why) = self.refused(log) {
+                    return Err(Failure::Failed(format!("{REFUSED}{why}")));
+                }
+                thread::sleep(POLL);
+            }
+        }
+        Err(slow())
+    }
+
     /// Join the service, or start it. Of several that start together, one stays.
     pub fn join(&self) -> Result<Snapshot, Failure> {
         self.create()?;
+        if let Some(snapshot) = self.ask(Command::Snapshot)? {
+            return Ok(snapshot);
+        }
+        if let Some(snapshot) = self.launch_login()? {
+            return Ok(snapshot);
+        }
         let deadline = Instant::now() + DEADLINE;
         let mut child: Option<Child> = None;
         let mut log = self.log_end();
@@ -351,6 +480,27 @@ impl Service {
             Err(error) => Err(self.explain(error)),
             Ok(snapshot) => Ok(snapshot),
         }
+    }
+
+    /// Sign out. This never starts the service, because it would continue the downloads. The saved
+    /// sign-in belongs to the path of the profile, so it can exist without a saved state.
+    pub fn logout(&self) -> Result<(), Failure> {
+        self.create()?;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            if self.ask(Command::Logout)?.is_some() {
+                return Ok(());
+            }
+            let mut link = Link {
+                service: self,
+                step: Some(self.step()?),
+            };
+            if let Some(reply) = link.exchange(Command::Logout)? {
+                return reply.map(drop);
+            }
+            thread::sleep(POLL);
+        }
+        Err(slow())
     }
 
     /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
@@ -395,6 +545,9 @@ impl Service {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
             if self.tell(Command::Start, older)?.is_some() {
+                if let Some(login) = self.login()? {
+                    login.repair();
+                }
                 return Ok(());
             }
             let saved = self
