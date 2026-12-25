@@ -745,7 +745,7 @@ fn pairs_share_the_local_limit_and_old_previews_make_room() -> io::Result<()> {
         fs::write(disk.music.join(format!("b{i}")), [])?;
     }
     let refused = preview().unwrap_err().to_string();
-    assert!(refused.contains("Local folders exceed 32768 items"));
+    assert!(refused.contains("There are more than 32,768 items here."));
     assert_eq!(
         tokens.map(|token| p.proposal(&token).is_some()),
         [false, true, true]

@@ -57,6 +57,7 @@ pub enum State {
     Problems,
     Paused,
     Unavailable,
+    TooLarge,
     PlanOnly,
 }
 
@@ -174,7 +175,12 @@ impl Status {
 impl Folder {
     /// Whether Sync has not compared this folder since its start, and no problem says why.
     fn first_look(&self) -> bool {
-        let ends = [State::Paused, State::Unavailable, State::PlanOnly];
+        let ends = [
+            State::Paused,
+            State::Unavailable,
+            State::TooLarge,
+            State::PlanOnly,
+        ];
         self.files.is_none() && self.problems == 0 && !ends.contains(&self.state)
     }
 }
@@ -186,6 +192,7 @@ impl From<Pair> for Folder {
             state: match pair.state {
                 _ if pair.paused => State::Paused,
                 _ if pair.unavailable.is_some() => State::Unavailable,
+                _ if pair.too_large => State::TooLarge,
                 _ if pair.mode == Mode::TwoWay => State::PlanOnly,
                 None | Some(Doing::Looking | Doing::Stopped) => State::Looking,
                 Some(Doing::Checking) => State::Checking,

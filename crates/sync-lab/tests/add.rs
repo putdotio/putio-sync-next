@@ -367,16 +367,20 @@ fn a_too_large_folder_is_refused_and_the_others_go_on() -> io::Result<()> {
     let mut library = Library::new(26);
     let films = library.folder(0, "Films");
     let wide = library.folder(0, "Wide");
-    library.grow(wide, 100, 32_700);
+    library.grow(wide, 100, 32_669);
     let flat = library.folder(0, "Flat");
-    library.grow(flat, 0, 32_100);
+    library.grow(flat, 0, 32_768);
+    let nested = library.folder(0, "Nested");
+    library.grow(nested, 4_097, 0);
     let mut lab = Lab::new(DAEMON, library)?;
     lab.downloads = Some((2, EVERY));
     let home = lab.local("home")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     let here = home.join("films");
     apply(&daemon, &add(&daemon, films, &here)?.token)?;
-    for large in [wide, flat] {
+    let full = add(&daemon, flat, &home.join("flat"))?;
+    assert_eq!(full.total.files, 32_768);
+    for large in [wide, nested] {
         let refusal = refused(&daemon, large, &home.join("large"))?;
         assert_eq!(refusal, Refusal::TooLarge);
     }

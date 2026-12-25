@@ -332,6 +332,9 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// It stopped above its limit. An older service does not say it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
     /// `None` for a two-way folder pair and in a preview.
     pub state: Option<State>,
     /// `None` until the folders were compared once.

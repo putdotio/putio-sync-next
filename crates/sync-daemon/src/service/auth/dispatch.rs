@@ -386,10 +386,10 @@ impl Owner {
             self.verify_folders(profile).await?;
         }
         let account = self.account().ok_or_else(signed_out)?;
-        let scope = Scope::Review {
-            existing: Vec::new(),
-        };
         let roots = [FileId::new(remote)];
+        let scope = Scope::Review {
+            existing: roots.to_vec(),
+        };
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
         let fresh = self.fresh.take_if(|found| fresh(found)).is_some();

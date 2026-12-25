@@ -6,6 +6,7 @@ mod local;
 mod moves;
 mod plan;
 mod seen;
+mod size;
 mod tally;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
@@ -31,6 +32,7 @@ pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
+pub use size::{Budget, Excess, Limit, Limits, local_excess};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
@@ -364,6 +366,12 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
 }
 
+/// Count one item here.
+fn charge(budget: &mut Budget, path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().len();
+    budget.charge(bytes, false).map_err(size::too_large)
+}
+
 fn check_overlap(
     name: &str,
     settings: &Settings,
@@ -411,6 +419,7 @@ impl Preview {
         mut next: Accounts,
         bindings: &Bindings,
         create: bool,
+        limits: Limits,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
@@ -520,7 +529,8 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
-        let mut budget = local::Budget::default();
+        // New pairs share one limit.
+        let mut shared = Budget::new(limits.new);
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
@@ -533,6 +543,9 @@ impl Preview {
                     excluded,
                 });
             };
+            let known = previous.pairs.values().any(|old| old.local == pair.local);
+            let mut own = Budget::new(limits.synced);
+            let budget = if known { &mut own } else { &mut shared };
             let staging = saved[name].staging.as_ref();
             let mut visit =
                 |path: &Path, kind: rustix::fs::FileType, _: &rustix::fs::Stat| -> io::Result<()> {
@@ -545,7 +558,7 @@ impl Preview {
                         let reason = Forbidden::Link(path.to_owned());
                         return Err(forbid(reason, io::Error::other(text)));
                     }
-                    budget.charge(path)?;
+                    charge(budget, path)?;
                     let directory = kind == FileType::Directory;
                     let excluded = if directory {
                         filters.excluded_directory(path)

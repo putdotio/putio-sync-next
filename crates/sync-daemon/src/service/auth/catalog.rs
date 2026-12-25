@@ -3,8 +3,9 @@ use super::{Auth, signed_out};
 use putio_sdk::{ApiCode, Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use sync_core::folders::listed_name;
+use sync_core::folders::{Budget, Excess, listed_name};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -14,11 +15,12 @@ pub(in super::super) enum Scope {
     Review { existing: Vec<FileId> },
 }
 
-const MAX_PAGES: usize = 32;
-const MAX_DIRECTORIES: usize = 4096;
+/// Items in one page.
+const PAGE: usize = 1000;
+/// How many folders can be above another.
+const MAX_DEPTH: usize = 4096;
 const LANES: usize = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
-const MAX_ITEMS: usize = 32_768;
 
 fn incomplete() -> io::Error {
     io::Error::other("Incomplete or changed folder tree. Refresh before confirming.")
@@ -29,25 +31,49 @@ fn limited(error: &putio_sdk::Error) -> bool {
         || matches!(&error.cause, Some(Cause::Transport(cause)) if cause.kind() == io::ErrorKind::WouldBlock)
 }
 
-#[derive(Debug)]
-struct TooLarge;
+/// A folder that Sync does not list to its end.
+#[derive(Clone, Debug)]
+pub(in super::super) enum TooLarge {
+    /// A folder to sync.
+    Folder {
+        path: PathBuf,
+        excess: Excess,
+        /// A folder in it that is too large for its own pair, even without its subfolders.
+        packed: Option<PathBuf>,
+    },
+    /// The folder that must hold it.
+    Above { path: PathBuf, excess: Excess },
+}
 
 impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Folder scan exceeded its limit. Select a smaller folder.")
+        match self {
+            Self::Folder { path, excess, .. } => {
+                write!(f, "The put.io folder {} has {excess}.", path.display())
+            }
+            Self::Above { path, excess } => write!(
+                f,
+                "The put.io folder {} has {excess} directly in it, so Sync cannot find a folder there. On put.io, move some of these items into another folder.",
+                path.display()
+            ),
+        }
     }
 }
 
 impl std::error::Error for TooLarge {}
 
-fn too_large() -> io::Error {
-    io::Error::other(TooLarge)
+pub(in super::super) fn too_large(error: &io::Error) -> Option<&TooLarge> {
+    error.get_ref()?.downcast_ref()
 }
 
+/// Whether the folder to sync is above its limit.
 pub(super) fn is_too_large(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|source| source.is::<TooLarge>())
+    matches!(too_large(error), Some(TooLarge::Folder { .. }))
+}
+
+/// Enough pages to see that a folder has more items than this.
+fn pages(items: usize) -> usize {
+    items / PAGE + 1
 }
 
 /// put.io has no item with the ID of a listed folder.
@@ -85,11 +111,11 @@ struct Tree {
     unavailable: HashSet<FileId>,
     entries: Vec<File>,
     paths: HashMap<FileId, usize>,
-    bytes: usize,
 }
 
 impl Tree {
-    fn insert(&mut self, file: File) -> io::Result<()> {
+    /// Add an item below its folder. Return the length of its path, unless it is known.
+    fn insert(&mut self, file: File) -> io::Result<Option<usize>> {
         if self.unavailable.contains(&file.id) {
             return Err(incomplete());
         }
@@ -100,7 +126,7 @@ impl Tree {
             {
                 return Err(incomplete());
             }
-            return Ok(());
+            return Ok(None);
         }
         let prefix = if parent == FileId::ROOT {
             0
@@ -109,14 +135,24 @@ impl Tree {
         };
         let listed = listed_name(file.id, &file.name, file.folder);
         let size = prefix + listed.len().max(file.name.len()) + 1;
-        self.bytes += size;
-        if self.entries.len() >= MAX_ITEMS || self.bytes > 32 * 1024 * 1024 {
-            return Err(too_large());
-        }
         self.paths.insert(file.id, size);
         self.positions.insert(file.id, self.entries.len());
         self.entries.push(file);
-        Ok(())
+        Ok(Some(size))
+    }
+
+    /// Every folder above this one, from itself up.
+    fn above(&self, id: FileId) -> impl Iterator<Item = &File> {
+        let find = |id: FileId| self.positions.get(&id).map(|&at| &self.entries[at]);
+        std::iter::successors(find(id), move |file| file.parent.and_then(find))
+    }
+
+    fn path(&self, id: FileId) -> PathBuf {
+        let mut names: Vec<_> = self.above(id).collect();
+        names.reverse();
+        let names = names.into_iter();
+        let names = names.map(|file| listed_name(file.id, &file.name, true).into_owned());
+        std::iter::once("/".to_owned()).chain(names).collect()
     }
 }
 
@@ -147,10 +183,17 @@ impl Auth {
     }
 
     /// Everything directly in one folder.
-    pub(super) async fn level(&mut self, parent: FileId) -> io::Result<Vec<File>> {
+    pub(super) async fn level(&mut self, parent: FileId, path: &Path) -> io::Result<Vec<File>> {
         self.ready()?;
-        let files = self.patiently(async |client| client.files(parent, MAX_PAGES).await);
-        files.await.map_err(|error| self.failure(error))
+        let most = self.transport.limits.synced.items;
+        let files = self.patiently(async |client| client.files(parent, pages(most)).await);
+        files.await.map_err(|error| match error.kind {
+            ErrorKind::PageLimit => io::Error::other(TooLarge::Above {
+                path: path.to_owned(),
+                excess: Excess::Items(most),
+            }),
+            _ => self.failure(error),
+        })
     }
 
     async fn ancestors(
@@ -162,7 +205,7 @@ impl Auth {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
-            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > MAX_DIRECTORIES {
+            if tree.unavailable.contains(&id) || !seen.insert(id) || seen.len() > MAX_DEPTH {
                 return Err(incomplete());
             }
             let optional_root = !required && chain.is_empty();
@@ -213,7 +256,21 @@ impl Auth {
     async fn scan(&mut self, roots: &[FileId], scope: Scope) -> io::Result<Vec<File>> {
         self.verify().await?;
         let mut tree = Tree::default();
-        let mut expand = HashSet::new();
+        let limits = self.transport.limits;
+        // New folder pairs share one limit, and each known pair has its own.
+        let mut budgets = vec![Budget::new(limits.new)];
+        let mut expand = HashMap::new();
+        let mut needed = HashSet::new();
+        let mut packed = HashMap::new();
+        let too_large = |tree: &Tree, at, excess, packed: Option<FileId>| {
+            let mut above = tree.above(at).map(|file| file.id);
+            let top = above.find(|id| roots.contains(id));
+            io::Error::other(TooLarge::Folder {
+                path: tree.path(top.unwrap_or(FileId::ROOT)),
+                excess,
+                packed: packed.map(|id| tree.path(id)),
+            })
+        };
         let review = matches!(scope, Scope::Review { .. });
         if let Scope::Review { existing } = &scope {
             for &id in existing {
@@ -224,13 +281,19 @@ impl Auth {
         }
         for &root in roots {
             self.ancestors(&mut tree, root, review).await?;
-            if review {
-                expand.insert(root);
+            if let Scope::Review { existing } = &scope {
+                let known = existing.contains(&root);
+                if known {
+                    budgets.push(Budget::new(limits.synced));
+                }
+                expand.insert(root, if known { budgets.len() - 1 } else { 0 });
+                needed.extend(tree.above(root).filter_map(|file| file.parent));
             }
         }
         if let Scope::Browse(parent) = scope {
             self.ancestors(&mut tree, parent, true).await?;
-            expand.insert(parent);
+            expand.insert(parent, 0);
+            needed.extend(tree.above(parent).filter_map(|file| file.parent));
         }
         let mut required = BTreeMap::<u64, HashSet<FileId>>::new();
         for file in &tree.entries {
@@ -241,7 +304,7 @@ impl Auth {
         let mut trees: Vec<_> = roots
             .iter()
             .copied()
-            .filter(|id| expand.contains(id))
+            .filter(|id| expand.contains_key(id))
             .collect();
         if let Scope::Browse(parent) = scope {
             trees.push(parent);
@@ -264,14 +327,13 @@ impl Auth {
                     widened.extend(narrow.remove(&parent).map(|files| (parent, files)));
                     continue;
                 }
-                if visited.len() > MAX_DIRECTORIES {
-                    return Err(too_large());
-                }
                 self.transport.settle().await?;
                 let mut client = idle.pop().unwrap_or_else(|| self.client.fork());
+                let own = expand.get(&parent).map(|&at: &usize| budgets[at].limit);
+                let pages = pages(own.unwrap_or(limits.synced).items);
                 lanes.spawn(async move {
                     let began = Instant::now();
-                    let files = client.files(parent, MAX_PAGES).await;
+                    let files = client.files(parent, pages).await;
                     (client, parent, began, files)
                 });
             }
@@ -288,7 +350,22 @@ impl Auth {
                         refused = None;
                         (parent, files)
                     }
-                    Err(error) if error.kind == ErrorKind::PageLimit => return Err(too_large()),
+                    Err(error) if error.kind == ErrorKind::PageLimit => {
+                        if let Some(&at) = expand.get(&parent) {
+                            let excess = Excess::Items(budgets[at].limit.items);
+                            return Err(too_large(&tree, parent, excess, Some(parent)));
+                        }
+                        if needed.contains(&parent) {
+                            return Err(io::Error::other(TooLarge::Above {
+                                path: tree.path(parent),
+                                excess: Excess::Items(limits.synced.items),
+                            }));
+                        }
+                        // It holds only other pairs. Their own checks say this.
+                        visited.remove(&parent);
+                        required.remove(&parent.get());
+                        continue;
+                    }
                     Err(error) => {
                         if limited(&error) {
                             if began >= resumed {
@@ -309,17 +386,34 @@ impl Auth {
                 }
             };
             let mut children = required.remove(&parent.get()).unwrap_or_default();
-            let listing = expand.contains(&parent);
-            if review && !listing {
+            let listing = expand.get(&parent).copied();
+            if review && listing.is_none() {
                 narrow.insert(parent, files.clone());
             }
+            if let Some(at) = listing {
+                let folders = files.iter().filter(|file| file.folder).count();
+                if files.len() > limits.new.items || folders > limits.new.folders {
+                    packed.entry(at).or_insert(parent);
+                }
+            }
             for file in files {
-                if listing && file.folder && review {
-                    expand.insert(file.id);
+                let wanted = children.remove(&file.id);
+                let folder = file.folder && review;
+                let Some(at) = listing.filter(|_| file.folder || review) else {
+                    if wanted {
+                        tree.insert(file)?;
+                    }
+                    continue;
+                };
+                if folder {
+                    expand.insert(file.id, at);
                     queue.push_back(file.id);
                 }
-                if children.remove(&file.id) || (listing && (file.folder || review)) {
-                    tree.insert(file)?;
+                if let Some(path) = tree.insert(file)?
+                    && let Err(excess) = budgets[at].charge(path, folder)
+                {
+                    let packed = packed.get(&at).copied();
+                    return Err(too_large(&tree, parent, excess, packed));
                 }
             }
             if !children.is_empty() {

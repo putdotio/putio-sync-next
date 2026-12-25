@@ -17,35 +17,6 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub(super) struct Budget {
-    entries: usize,
-    bytes: usize,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            entries: 32_768,
-            bytes: 32 * 1024 * 1024,
-        }
-    }
-}
-
-impl Budget {
-    pub(super) fn charge(&mut self, path: &Path) -> io::Result<()> {
-        let left = |budget: usize, cost| {
-            budget.checked_sub(cost).ok_or_else(|| {
-                io::Error::other(
-                    "Local folders exceed 32768 items or 32 MiB of names. Select fewer or smaller folders.",
-                )
-            })
-        };
-        self.entries = left(self.entries, 1)?;
-        self.bytes = left(self.bytes, path.as_os_str().len())?;
-        Ok(())
-    }
-}
-
 pub(super) const MARKER: &str = ".putio-sync-root";
 /// How many new folders may get the identity of a known one before Sync takes what it gets.
 const FOLDERS: usize = 16;

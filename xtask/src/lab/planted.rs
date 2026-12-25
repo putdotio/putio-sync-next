@@ -78,6 +78,7 @@ const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
+const GROWS: &str = "a large folder says that it stopped, and loses nothing";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
@@ -842,6 +843,78 @@ const BUGS: &[Bug] = &[
         from: "if shown(&again) != shown(&removed)",
         to: "if false && shown(&again) != shown(&removed)",
         catch: Catch::Test("commands", "remove_works_while_sync_is_stopped_and_starts_nothing"),
+    },
+    Bug {
+        breaks: "no local file is mixed up with another",
+        name: "an ASCII name keeps small letters in its key",
+        file: FILENAMES,
+        from: "name.to_ascii_uppercase();\n    }\n    folded",
+        to: "name.to_ascii_lowercase();\n    }\n    folded",
+        catch: Catch::Core("filenames::an_ascii_name_has_the_key_that_the_full_folding_gives_it"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a listing that ends at its limit counts as complete",
+        file: CATALOG,
+        from: "let packed = packed.get(&at).copied();",
+        to: "let packed = packed.get(&at).copied();\n                    if at > 0 {\n                        return Ok(tree.entries);\n                    }",
+        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a new folder can be as large as a synced one",
+        file: CATALOG,
+        from: "vec![Budget::new(limits.new)]",
+        to: "vec![Budget::new(limits.synced)]",
+        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a synced folder has the limit of a new one",
+        file: CATALOG,
+        from: "let known = existing.contains(&root);",
+        to: "let known = false && existing.contains(&root);",
+        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "files here have the limit of a new folder",
+        file: PROFILE,
+        from: "limit: self.limits.synced,",
+        to: "limit: self.limits.new,",
+        catch: Catch::Test("large", "own_files_can_fill_a_folder_and_leave_it_again"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a folder stops without a word in status",
+        file: PROBLEMS,
+        from: "shown.too_large = pair.is_too_large() && downloads.running == 0;",
+        to: "shown.too_large = false;",
+        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a folder that cannot be split says to split it",
+        file: CATALOG,
+        from: "if files.len() > limits.new.items || folders",
+        to: "if false || folders",
+        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a folder inside a large one is not found",
+        file: CATALOG,
+        from: "client.files(parent, pages(most)).await",
+        to: "client.files(parent, pages(1)).await",
+        catch: Catch::Test("large", "a_small_folder_inside_a_very_large_one_can_be_added"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a pair in a large folder stops the others",
+        file: CATALOG,
+        from: "if needed.contains(&parent) {",
+        to: "if true || needed.contains(&parent) {",
+        catch: Catch::Test("large", "a_small_folder_inside_a_very_large_one_can_be_added"),
     },
 ];
 

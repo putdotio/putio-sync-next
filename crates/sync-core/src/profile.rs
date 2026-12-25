@@ -317,6 +317,7 @@ pub struct Profile {
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
     clock: fn() -> SystemTime,
+    limits: folders::Limits,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,6 +387,12 @@ impl Profile {
         Self { clock, ..self }
     }
 
+    /// Stop at other folder sizes.
+    #[must_use]
+    pub fn with_limits(self, limits: folders::Limits) -> Self {
+        Self { limits, ..self }
+    }
+
     pub fn now(&self) -> SystemTime {
         (self.clock)()
     }
@@ -448,6 +455,7 @@ impl Profile {
             proposals: Default::default(),
             planned: None,
             clock: SystemTime::now,
+            limits: folders::Limits::SHIPPED,
         };
         let pending = root.join("config.pending");
         if pending.try_exists()? {
@@ -784,6 +792,7 @@ impl Profile {
                 file,
                 alone,
                 read,
+                limit: self.limits.synced,
                 seen: &self.seen,
                 saved: &|scope, inode| self.reads.saved(scope, inode),
             },
@@ -875,7 +884,8 @@ impl Profile {
             ));
         }
         let (bindings, create) = (&self.bindings, change == Change::Add);
-        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, create)
+        let (root, limits) = (&self.root, self.limits);
+        Preview::inspect(root, catalog, accounts, proposed, bindings, create, limits)
     }
 
     pub fn preview(
@@ -954,6 +964,7 @@ impl Profile {
                 file: None,
                 alone: false,
                 read: false,
+                limit: self.limits.new,
                 seen: &self.seen,
                 saved: &|scope, inode| self.reads.saved(scope, inode),
             },

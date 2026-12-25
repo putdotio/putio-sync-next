@@ -1,12 +1,12 @@
 //! `plan ACCOUNT NAME` polls one configured pair against the last verified baseline.
 //! A file that may match an unread local file waits for the reader.
-//! Each local scan stops above 32,768 entries or 32 MiB of relative paths.
+//! Each local scan stops above its limit of entries and bytes of relative paths.
 //! The local walk rejects depth 64, so remote items that deep are blocked. New names use a
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
 use super::moves::{Arrival, Installed, Moves, View, other_case};
-use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
+use super::{Bindings, Budget, Catalog, Filters, Limit, Mode, Root, Seen, Settings, Stamp, local};
 use crate::filenames::{Directory, Mapping};
 use crate::planner::{
     Action, Baseline, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side, Verified,
@@ -186,6 +186,7 @@ pub(crate) struct Request<'a> {
     pub alone: bool,
     /// Read this file when nothing is known about it.
     pub read: bool,
+    pub limit: Limit,
     pub seen: &'a Seen,
     pub saved: &'a SavedDigest<'a>,
 }
@@ -256,10 +257,11 @@ fn scan(
     dir: &File,
     only: Option<&Path>,
     filters: &Filters,
+    limit: Limit,
     staging: Option<&local::Staging>,
     mut found: Option<Found<'_>>,
 ) -> io::Result<BTreeMap<PathBuf, Local>> {
-    let mut budget = local::Budget::default();
+    let mut budget = Budget::new(limit);
     let mut entries = BTreeMap::new();
     let folder = match only {
         Some(path) => local::open_folder(dir, path)?,
@@ -281,7 +283,7 @@ fn scan(
                     stamps.insert(identity, stamp);
                 }
             }
-            budget.charge(path)?;
+            super::charge(&mut budget, path)?;
             let kind = if excluded(filters, path, kind == FileType::Directory) {
                 Kind::Reserved
             } else {
@@ -360,6 +362,7 @@ impl Settings {
             file,
             alone,
             read,
+            limit,
             seen,
             saved: digest,
         } = request;
@@ -431,6 +434,7 @@ impl Settings {
             &dir,
             only,
             &filters,
+            limit,
             staging,
             Some((&mut stamps, &mut sizes)),
         )?;
@@ -982,7 +986,7 @@ impl Settings {
                 ));
             }
         }
-        if scan(&inspect()?.1, only, &filters, staging, None)? != local {
+        if scan(&inspect()?.1, only, &filters, limit, staging, None)? != local {
             return Err(incomplete());
         }
         inspect()?;
@@ -1070,6 +1074,7 @@ mod tests {
         let no_removals = |_: &Directory, _: &[u8]| Ok(PairHistory::default());
         let seen = Seen::default();
         let request = || Request {
+            limit: crate::folders::Limits::SHIPPED.synced,
             seen: &seen,
             saved: &|_, _| Ok(None),
             name: "films",

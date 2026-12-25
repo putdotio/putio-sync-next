@@ -47,6 +47,8 @@ pub struct Lab {
     pub cloud: Cloud,
     /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
     pub downloads: Option<(usize, Duration)>,
+    /// Items and folders of a new folder pair, then of a synced one. `None` keeps the shipped ones.
+    pub limits: Option<[usize; 4]>,
     program: PathBuf,
     root: TempDir,
 }
@@ -66,6 +68,7 @@ impl Lab {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
+            limits: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
         };
@@ -108,6 +111,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
+            self.limits,
             None,
             args,
         )
@@ -136,6 +140,7 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
+    limits: Option<[usize; 4]>,
     log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
@@ -157,6 +162,12 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
+    if let Some(limits) = limits {
+        command.env(
+            host::LIMITS,
+            limits.map(|limit| limit.to_string()).join(" "),
+        );
+    }
     let lease = match log {
         Some(log) => {
             let (ours, theirs) = UnixStream::pair()?;
