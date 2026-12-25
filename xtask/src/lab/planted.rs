@@ -35,6 +35,7 @@ const TALLY: &str = "crates/sync-core/src/folders/tally.rs";
 const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
+const SHORT: &str = "crates/putio-sync/src/short.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
@@ -78,6 +79,14 @@ const ALONE: &str = "an unusable item holds back only itself";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: "a folder command needs only the name of the folder",
+        name: "a short command sends an old revision",
+        file: SHORT,
+        from: "return Ok((account, seen.revision));",
+        to: "return Ok((account, 1));",
+        catch: Catch::Test("short", "a_folder_name_is_enough_for_every_folder_command"),
+    },
     Bug {
         breaks: ALONE,
         name: "an odd folder takes the name of a normal folder",

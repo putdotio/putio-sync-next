@@ -244,7 +244,7 @@ fn stop_and_start_hold_across_a_restart() -> io::Result<()> {
         films.daemon = films.lab.headless(&films.lab.cloud.token())?;
         if stopped {
             let error = films.daemon.plan("films").unwrap_err().to_string();
-            assert!(error.contains("Sync stopped."), "{error}");
+            assert!(error.contains("Sync is stopped."), "{error}");
         } else {
             films.assert_plans()?;
         }

@@ -509,12 +509,15 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Why a paired folder that cannot be opened is unavailable.
+pub const RECONNECT: &str = "Reconnect the original folder. Use a direct path without symlinks.";
+
 #[derive(Debug)]
 struct RootOpen(io::Error);
 
 impl std::fmt::Display for RootOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Reconnect the original folder. Use a direct path without symlinks.")
+        f.write_str(RECONNECT)
     }
 }
 

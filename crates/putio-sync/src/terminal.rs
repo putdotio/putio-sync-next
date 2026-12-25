@@ -1,6 +1,7 @@
 use crate::args::{self, Request};
 use crate::failure::{Failure, reason};
 use crate::service::Service;
+use crate::short::{Short, one_line};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -404,8 +405,9 @@ fn login(service: &Service) -> Result<(), Failure> {
         return Err(failed("Open a terminal to display a link code."));
     }
     let link = service.send(Command::Login)?.link;
-    let link = link.ok_or_else(|| failed("put.io gave no code. Run login again."))?;
-    say(&format!("Enter {} at https://app.put.io/link", link.code))?;
+    let link =
+        link.ok_or_else(|| failed("put.io gave no code. Run \"putio-sync login\" again."))?;
+    say(&format!("Open put.io/link and enter {}.", link.code))?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(2));
         let result = call(
@@ -415,14 +417,15 @@ fn login(service: &Service) -> Result<(), Failure> {
             },
         )?;
         if result.account.is_some() {
-            return say(&describe(result));
+            let user = result.user.map(|user| one_line(&user));
+            return say(&user.map_or("Signed in.".into(), |user| format!("Signed in as {user}.")));
         }
     }
-    Err(failed("The code expired. Run login again."))
+    Err(failed("The code expired. Run \"putio-sync login\" again."))
 }
 
 /// Print one answer. A reader that has enough, such as `head`, is no failure.
-fn say(text: &str) -> Result<(), Failure> {
+pub fn say(text: &str) -> Result<(), Failure> {
     let mut out = io::stdout();
     let written = writeln!(out, "{}", visible(text)).and_then(|()| out.flush());
     match written {
@@ -476,6 +479,7 @@ enum Task {
     Start,
     Stop,
     Status,
+    Short(Short, String),
     Login,
     Logout,
     Watch,
@@ -485,6 +489,9 @@ enum Task {
 fn task(args: &[String]) -> Result<Task, Failure> {
     let wrong = || args::wrong(args);
     let words: Vec<_> = args.iter().map(String::as_str).collect();
+    if let Some((command, name)) = crate::short::parse(&words) {
+        return Ok(Task::Short(command, name));
+    }
     Ok(match words.as_slice() {
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
@@ -520,6 +527,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         }
         Task::Stop => say("Sync was never started here, so there is nothing to stop."),
         Task::Status => say(&describe(service.status()?)),
+        Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
         Task::Logout => {
             service.send(Command::Logout)?;

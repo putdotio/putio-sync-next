@@ -10,7 +10,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("start", "Start Sync, also after \"stop\""),
     ("stop", "End Sync and keep it off until \"start\""),
     ("status", "Show what Sync does now"),
-    ("plan ACCOUNT NAME", "Show what Sync would change"),
+    ("plan NAME", "Show what Sync would change"),
     (
         "set-limit KIB REVISION",
         "Limit the speed, in KiB per second",
@@ -27,13 +27,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("folders more TOKEN AFTER", "Show the next page"),
     ("folders apply TOKEN", "Use the settings of a preview"),
-    ("folders pause ACCOUNT REVISION NAME", "Pause one folder"),
-    ("folders resume ACCOUNT REVISION NAME", "Resume one folder"),
-    ("folders retry ACCOUNT NAME", "Try failed downloads again"),
-    (
-        "folders restore ACCOUNT NAME REMOTE",
-        "Download a deleted file again",
-    ),
+    ("folders pause NAME", "Pause one folder"),
+    ("folders resume NAME", "Resume one folder"),
+    ("folders retry NAME", "Try failed downloads again"),
+    ("folders restore NAME ID", "Download a deleted file again"),
 ];
 
 const HINT: &str = "Run \"putio-sync --help\".";

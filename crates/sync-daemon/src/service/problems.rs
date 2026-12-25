@@ -6,10 +6,11 @@ use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::time::{Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{Kept, Reason as Cause};
+use sync_core::folders::{Kept, RECONNECT, Reason as Cause};
 use sync_core::profile::{EditedVersion, Profile};
 
 const LOOKING: &str = "Looking for changes on put.io.";
@@ -29,6 +30,14 @@ pub(super) fn problem(reason: Reason, text: String) -> Problem {
 pub(super) fn read_only(kind: io::ErrorKind) -> bool {
     use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
     matches!(kind, PermissionDenied | ReadOnlyFilesystem)
+}
+
+/// The paired folder is not where it was, or another folder has its place.
+pub(super) fn missing_folder(local: &Path) -> String {
+    let local = local.display();
+    format!(
+        "Sync cannot find the folder that it knows at {local}. Reconnect its drive, or put the original folder back."
+    )
 }
 
 /// A problem of a whole folder pair.
@@ -60,11 +69,11 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
             Reason::FolderTaken,
             if kept.path == kept.listed {
                 format!(
-                    "An item here has the name of the folder {path}. Rename that item here or on put.io."
+                    "An item here has the name of the folder {path}. Rename that item here, or the folder on put.io itself."
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here or on put.io."
+                    "Sync cannot move {path} to {listed}, because an item here has the name of that folder, perhaps with other capital letters. Rename that item here, or the folder on put.io itself."
                 )
             },
         ),
@@ -90,7 +99,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive."
+                    "Sync cannot move {path} to {listed}, because the file has a second name (hard link) on this drive. Delete the other name."
                 )
             },
         ),
@@ -110,11 +119,11 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
             Reason::Unusable,
             if kept.path == kept.listed {
                 format!(
-                    "This computer cannot use the name {path} or such a long path. Change it on put.io."
+                    "This computer cannot use the name {path} or such a long path. On put.io, choose another name."
                 )
             } else {
                 format!(
-                    "Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. Change it on put.io."
+                    "Sync cannot move {path} to {listed}, because this computer cannot use that name or such a long path. On put.io, choose another name."
                 )
             },
         ),
@@ -137,7 +146,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
         Cause::OwnVersion => (
             Reason::OwnVersion,
             format!(
-                "You changed or replaced {path}, so Sync keeps your version. put.io still has the one from before. To get that one too, rename or move your copy. When plan lists {path} as deleted, run folders restore with the ID {}.",
+                "You changed or replaced {path}, so Sync keeps your version. put.io still has the one from before. To get that one too, rename or move your copy. When \"putio-sync plan {pair}\" lists {path} as deleted, run \"putio-sync folders restore {pair} {}\".",
                 kept.remote.unwrap_or_default()
             ),
         ),
@@ -175,7 +184,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
         Cause::FolderName => (
             Reason::FolderName,
             format!(
-                "The folder {listed} cannot have that name here, or another item has it. Rename the folder on put.io."
+                "The folder {listed} cannot have that name here, or another item has it. On put.io, rename the folder."
             ),
         ),
         Cause::SamePath => (
@@ -185,7 +194,7 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                     "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
                 ),
                 _ => format!(
-                    "put.io has several items with the path {path}. Rename all but one on put.io."
+                    "put.io has several items with the path {path}. On put.io, rename all but one."
                 ),
             },
         ),
@@ -290,7 +299,11 @@ impl Downloads {
             if pair.surveys.reason.is_none() && pair.checks.reason.is_none() {
                 let shown = snapshot.folders.iter().flat_map(|folders| &folders.pairs);
                 let mut shown = shown.filter(|shown| shown.name == *name);
-                if let Some(text) = shown.find_map(|shown| shown.unavailable.clone()) {
+                let text = shown.find_map(|shown| match shown.unavailable.as_deref()? {
+                    RECONNECT => Some(missing_folder(&shown.local)),
+                    text => Some(text.to_owned()),
+                });
+                if let Some(text) = text {
                     add(&problem(Reason::FolderMissing, text), missing(pair), next);
                 }
             }

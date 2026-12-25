@@ -887,9 +887,9 @@ fn files_that_never_fit_cost_little_and_hold_back_nothing() -> io::Result<()> {
     });
     for _ in 0..30 {
         let warning = daemon.call(Command::Snapshot)?.warning;
-        let shown = warning
-            .as_ref()
-            .is_some_and(|text| text.contains("Free up space on the drive with "));
+        let shown = warning.as_ref().is_some_and(|text| {
+            text.contains("has no space for these files. Free up space on it.")
+        });
         assert!(shown, "{warning:?}");
         thread::sleep(Duration::from_millis(50));
     }
@@ -1076,7 +1076,7 @@ fn a_file_that_fails_three_times_waits_for_retry() -> io::Result<()> {
     let held = |daemon: &Daemon| -> io::Result<bool> {
         let warning = daemon.call(Command::Snapshot)?.warning;
         Ok(warning.is_some_and(|text| {
-            text.contains("bad.mkv waits after three failed attempts")
+            text.contains("bad.mkv did not arrive after three attempts")
                 && text.contains("folders retry")
         }))
     };
@@ -1147,7 +1147,7 @@ fn no_warning(daemon: &Daemon) -> io::Result<()> {
 }
 
 const REFUSED: &str = "films: Cannot download bad.mkv: put.io no longer has this file.";
-const WAITS: &str = "films: bad.mkv waits after three failed attempts. put.io no longer has this file. Run folders retry.";
+const WAITS: &str = "films: bad.mkv did not arrive after three attempts. put.io no longer has this file. Run \"putio-sync folders retry films\".";
 const MINUTE: Duration = Duration::from_secs(60);
 /// Several checks.
 const CHECKS: Duration = Duration::from_secs(2);
@@ -1474,7 +1474,10 @@ fn two_refused_files_never_block_each_other() -> io::Result<()> {
     }
     case.check(&daemon)?;
     case.wait("one file arrives", |found| Ok(found.len() == 1))?;
-    shows(&daemon, "Free up space on the drive with ")?;
+    shows(
+        &daemon,
+        "has no space for these files. Free up space on it.",
+    )?;
     let first = files(&case.local)?.into_keys().next().expect("a file");
     fs::rename(case.local.join(&first), case.local.with_file_name("moved"))?;
     fs::remove_file(case.local.with_file_name("moved"))?;
@@ -1504,7 +1507,9 @@ fn a_full_drive_waits_for_space() -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let warning = daemon.call(Command::Snapshot)?.warning;
-        if warning.is_some_and(|text| text.contains("Free up space on the drive with ")) {
+        if warning
+            .is_some_and(|text| text.contains("has no space for these files. Free up space on it."))
+        {
             break;
         }
         assert!(Instant::now() < deadline, "no warning");

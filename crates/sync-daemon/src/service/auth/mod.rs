@@ -16,7 +16,7 @@ pub(super) use catalog::Scope;
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
-use state::{LEFT, State};
+use state::{LEFT, LOGOUT, State};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
@@ -75,9 +75,7 @@ fn storage(error: Failure) -> io::Error {
             io::ErrorKind::NotFound,
             "No saved sign-in. Request a new link.",
         ),
-        Failure::Invalid => io::Error::other(Refused(
-            "Invalid saved credential. Sign out and link again.",
-        )),
+        Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
         Failure::Unavailable => {
             io::Error::other("Secure storage unavailable. Check the OS credential service.")
@@ -90,11 +88,11 @@ fn expired() -> io::Error {
 }
 
 fn signed_out() -> io::Error {
-    io::Error::other("Sign in before accessing folders.")
+    io::Error::other("Not signed in. Run \"putio-sync login\".")
 }
 
 fn changed() -> io::Error {
-    io::Error::other(Refused("Account or credential changed. Sign in again."))
+    io::Error::other(Refused("Account or credential changed."))
 }
 
 fn revoked(error: &putio_sdk::Error) -> bool {
@@ -107,7 +105,7 @@ fn revoked(error: &putio_sdk::Error) -> bool {
 
 fn remote(error: putio_sdk::Error) -> io::Error {
     match error.kind {
-        ErrorKind::Auth => io::Error::other(Refused("Credential refused. Sign in again.")),
+        ErrorKind::Auth => io::Error::other(Refused("Credential refused.")),
         _ => io::Error::other(error),
     }
 }
@@ -251,7 +249,7 @@ impl Auth {
         let removed = self.vault.as_deref().map_or(Ok(()), remove);
         let rest = removed
             .err()
-            .map(|error| format!("{LEFT} {} Retry logout.", storage(error)));
+            .map(|error| format!("{LEFT} {} {LOGOUT}", storage(error)));
         self.piped = None;
         self.state = State::Out(rest.clone());
         rest.map_or(Ok(()), Err)

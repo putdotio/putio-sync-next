@@ -22,7 +22,7 @@ pub(crate) use local::{
 };
 #[cfg(test)]
 pub(crate) use local::{READS, REUSED};
-pub use local::{closed_folder, destination_was_missing, root_was_missing};
+pub use local::{RECONNECT, closed_folder, destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason};
 pub use plan::PlanItem;

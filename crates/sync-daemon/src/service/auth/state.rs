@@ -7,6 +7,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 pub(super) const LEFT: &str = "The saved credential is still in secure storage.";
+pub(super) const LOGOUT: &str = "Run \"putio-sync logout\" again.";
+pub(super) const LOGIN: &str = "Run \"putio-sync login\".";
 pub(super) const LONGEST: Duration = Duration::from_secs(60);
 
 pub(super) struct Wait {
@@ -114,19 +116,19 @@ impl State {
             Self::Active(_) => return None,
             Self::Trying(_) => "Signing in.".into(),
             Self::Waiting(Wait { reason, .. }) => format!(
-                "Sign-in not checked yet. {reason} Sync tries again by itself. Run restore to try now."
+                "Sign-in not checked yet. {reason} Sync tries again by itself. To try now, run \"putio-sync login\" or \"putio-sync restore\"."
             ),
             Self::Linking(..) => "Not signed in. The link code waits for your approval.".into(),
             Self::Refused(reason) if piped => format!(
                 "Token validation failed: {reason} Restart the daemon to supply a credential."
             ),
-            Self::Refused(reason) => format!("Not signed in. {reason}"),
-            Self::Removing => format!("Not signed in. {LEFT} Retry logout."),
+            Self::Refused(reason) => format!("Not signed in. {reason} {LOGIN}"),
+            Self::Removing => format!("Not signed in. {LEFT} {LOGOUT}"),
             Self::Out(Some(rest)) => format!("Not signed in. {rest}"),
             Self::Out(None) if piped => {
                 "Not signed in. Restart the daemon to supply a credential.".into()
             }
-            Self::Out(None) => "Not signed in. Run login.".into(),
+            Self::Out(None) => format!("Not signed in. {LOGIN}"),
         })
     }
 }

@@ -976,7 +976,7 @@ fn logout_stops_an_active_session_even_when_vault_deletion_fails() {
         auth.restore(Instant::now()).await.unwrap();
         vault.locked.set(true);
         let err = auth.logout().unwrap_err();
-        assert!(err.to_string().contains("Retry logout"));
+        assert!(err.to_string().contains("Run \"putio-sync logout\" again."));
         assert!(auth.verify().await.is_err());
         assert_eq!(auth.account(), None);
         vault.locked.set(false);

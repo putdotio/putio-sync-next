@@ -1,0 +1,122 @@
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::process::{Command as Process, Stdio};
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
+use sync_client::{Command, State};
+use sync_lab::installed::{Answer, Installed, OFF, answer, done};
+use sync_lab::{Lab, Library};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
+
+fn failed(err: &str) -> Answer {
+    Answer {
+        code: Some(1),
+        out: String::new(),
+        err: err.into(),
+    }
+}
+
+#[test]
+fn a_short_command_starts_sync_unless_the_user_stopped_it() -> io::Result<()> {
+    let sync = Installed::new(CLI, DAEMON, Library::new(1))?;
+    sync.start()?;
+    sync.stop()?;
+    let commands = [
+        &["folders", "retry", "films"][..],
+        &["folders", "pause", "films"],
+        &["folders", "resume", "films"],
+        &["folders", "restore", "films", "5"],
+        &["plan", "films"],
+    ];
+    for args in commands {
+        assert_eq!(sync.cli(args)?, failed(OFF), "{args:?}");
+        assert!(sync.services()?.is_empty());
+    }
+    sync.start()?;
+    for args in commands {
+        sync.kill()?;
+        let login = failed("Not signed in. Run \"putio-sync login\".\n");
+        assert_eq!(sync.cli(args)?, login, "{args:?}");
+        sync.settles("the command did not start Sync", 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_folder_name_is_enough_for_every_folder_command() -> io::Result<()> {
+    let mut library = Library::new(24);
+    let remote = library.folder(0, "Films");
+    let film = library.file(remote, "a.mkv", 1_000);
+    library.file(remote, "b.mkv", 1_000);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let cli = |args: &[&str]| -> io::Result<Answer> {
+        let mut command = Process::new(CLI);
+        let command = command.arg("--profile").arg(lab.profile()).args(args);
+        let command = command.env_clear().stdin(Stdio::null());
+        answer(
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        )
+    };
+    let missing = "There is no folder named films.\n";
+    assert_eq!(cli(&["folders", "pause", "films"])?, failed(missing));
+    daemon.pair("films", &local, remote)?;
+    let reaches = |wanted: State| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+            if folders.pairs[0].state == Some(wanted) {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{folders:?}, not {wanted:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    reaches(State::UpToDate)?;
+    for args in [
+        &["folders", "retry", "Moveis"][..],
+        &["folders", "restore", "Moveis", "5"],
+        &["plan", "Moveis"],
+    ] {
+        let missing = "There is no folder named Moveis. Your folders: films.\n";
+        assert_eq!(cli(args)?, failed(missing));
+    }
+    let paused = cli(&["folders", "pause", "films"])?;
+    assert_eq!(paused, done("films is paused.\n"));
+    reaches(State::Paused)?;
+    let resumed = cli(&["folders", "resume", "films"])?;
+    assert_eq!(resumed, done("films is on again.\n"));
+    reaches(State::UpToDate)?;
+    assert_eq!(cli(&["plan", "films"])?, done("No changes for films.\n"));
+
+    fs::remove_file(local.join("a.mkv"))?;
+    fs::write(local.join("new.mkv"), "mine")?;
+    lab.cloud
+        .library(|library| library.file(remote, "new.mkv", 1_000));
+    let looks = done("Sync tries the failed downloads of films again.\n");
+    assert_eq!(cli(&["folders", "retry", "films"])?, looks);
+    let plan = format!(
+        "1 change for films. This only shows them.\n  Conflict   new.mkv\n\nDeleted here, kept on put.io:\n{film:>10}   a.mkv\nTo download one again: putio-sync folders restore films ID\n"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while cli(&["plan", "films"])? != done(&plan) {
+        assert!(Instant::now() < deadline, "{:?}", cli(&["plan", "films"]));
+    }
+    let restored = cli(&["folders", "restore", "films", &film.to_string()])?;
+    assert_eq!(restored, done("Sync downloads it again.\n"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !local.join("a.mkv").exists() {
+        assert!(Instant::now() < deadline, "the file did not return");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let wrong = cli(&["folders", "restore", "films", "a.mkv"])?;
+    assert_eq!((wrong.code, &*wrong.out), (Some(2), ""));
+    Ok(())
+}

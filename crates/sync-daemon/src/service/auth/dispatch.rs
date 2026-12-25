@@ -447,7 +447,9 @@ impl Owner {
                 Command::Snapshot | Command::Logout | Command::Operation { .. }
             )
         {
-            return Err(io::Error::other("Sync stopped. Run start to resume."));
+            return Err(io::Error::other(
+                "Sync is stopped. Run \"putio-sync start\".",
+            ));
         }
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);

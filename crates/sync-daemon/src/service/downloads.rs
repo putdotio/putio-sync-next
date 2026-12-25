@@ -3,7 +3,7 @@
 
 use super::auth::{Owner, Route};
 use super::pace::Pace;
-use super::problems::{explain, problem, read_only, trouble};
+use super::problems::{explain, missing_folder, problem, read_only, trouble};
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Problem, Reason};
-use sync_core::folders::{self, Tally, closed_folder, destination_was_missing};
+use sync_core::folders::{self, Tally, closed_folder, destination_was_missing, root_was_missing};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -142,7 +142,13 @@ impl Pair {
 
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
     /// time, or tell that the user must decide.
-    fn fail(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
+    fn fail(
+        &mut self,
+        profile: &Profile,
+        (account, pair): (u64, &str),
+        next: Next,
+        error: &io::Error,
+    ) {
         let (saved, id) = match &next {
             Next::Resume(request) => {
                 let saved = profile.operation(account, request).ok();
@@ -154,6 +160,7 @@ impl Pair {
         let tally = self.tally.as_ref();
         let listed = tally.and_then(|tally| tally.missing.get(&id?).cloned());
         let (path, retry) = saved.map_or((listed, None), |op| (Some(op.local_path()), op.retry));
+        let place = path.as_ref().map(|path| path.display().to_string());
         let name = path.as_ref().and_then(|path| path.file_name());
         let name = name.map_or("a file".into(), |name| name.to_string_lossy());
         let problem = |reason, text: String| {
@@ -170,19 +177,22 @@ impl Pair {
             let after = retry.automatic_after();
             if after.is_none() {
                 let cause = retry.cause();
-                let text =
-                    format!("{name} waits after three failed attempts. {cause} Run folders retry.");
+                let text = format!(
+                    "{name} did not arrive after three attempts. {cause} Run \"putio-sync folders retry {pair}\"."
+                );
                 let held = problem(Reason::GaveUp, text);
                 self.held.insert(next.clone(), held);
             }
             wait = after.map_or(Some(WEEK), |at| at.duration_since(profile.now()).ok());
         }
         let reason = (!self.held.contains_key(&next)).then(|| {
-            let reason = match error.kind() {
-                kind if read_only(kind) => Reason::ReadOnly,
-                _ => Reason::Failed,
-            };
-            problem(reason, format!("Cannot download {name}: {error}"))
+            if !read_only(error.kind()) {
+                return problem(Reason::Failed, format!("Cannot download {name}: {error}"));
+            }
+            let place = place.unwrap_or(name.into_owned());
+            let text =
+                format!("Sync cannot write to the folder of {place}. Restore write access to it.");
+            problem(Reason::ReadOnly, text)
         });
         let later = self.later.entry(next).or_default();
         later.fail(LONGEST);
@@ -195,14 +205,20 @@ impl Pair {
 
     /// Set aside every file that needs as much space. The smallest of the others goes next, so
     /// that a second failure ends the round.
-    fn no_space(&mut self, profile: &Profile, account: u64, next: Next, error: &io::Error) {
+    fn no_space(
+        &mut self,
+        profile: &Profile,
+        (account, name): (u64, &str),
+        next: Next,
+        error: &io::Error,
+    ) {
         let Some(source) = &self.source else {
             return;
         };
         let missing = |next: &Next| profile.missing_bytes(source, next).unwrap_or(0);
         let full = missing(&next);
         if full == 0 {
-            return self.fail(profile, account, next, error);
+            return self.fail(profile, (account, name), next, error);
         }
         let others = std::mem::take(&mut self.next).into_iter();
         let others = others.map(|next| (missing(&next), next));
@@ -213,7 +229,11 @@ impl Pair {
         self.aside.insert(next);
         self.full = Some(self.full.map_or(full, |old| old.min(full)));
         self.space.fail(SHORT);
-        self.space.reason = Some(trouble("download", Reason::DiskFull, error));
+        eprintln!("Cannot download: {error}");
+        let local = self.settings.local.display();
+        let text =
+            format!("The drive with {local} has no space for these files. Free up space on it.");
+        self.space.reason = Some(super::problems::problem(Reason::DiskFull, text));
         self.survey = self.survey.into_iter().chain(self.space.until).min();
     }
 
@@ -260,18 +280,45 @@ impl Pair {
     }
 
     /// Nothing in this folder can continue now, for example without space or without its drive.
-    fn pause(&mut self, action: &str, error: &io::Error) {
-        let reason = match error.kind() {
-            _ if closed_folder(error).is_some() => Reason::Unreadable,
-            _ if destination_was_missing(error) => Reason::FolderMissing,
-            kind if read_only(kind) => Reason::ReadOnly,
-            _ => Reason::CannotCompare,
+    fn pause(&mut self, name: &str, action: &str, error: &io::Error) {
+        let closed = closed_folder(error);
+        let local = &self.settings.local;
+        let shown = local.display();
+        let denied = read_only(error.kind());
+        let (reason, text) = if let Some(closed) = closed {
+            let closed = closed.display();
+            (
+                Reason::Unreadable,
+                Some(format!(
+                    "Sync cannot open the folder {closed} here, so it cannot compare any folder of {name}. Restore access to it."
+                )),
+            )
+        } else if root_was_missing(error) {
+            (Reason::FolderMissing, Some(missing_folder(local)))
+        } else if destination_was_missing(error) {
+            (Reason::FolderMissing, None)
+        } else if denied && std::fs::read_dir(local).is_err() {
+            (
+                Reason::Unreadable,
+                Some(format!("Sync cannot open {shown}. Restore access to it.")),
+            )
+        } else if denied {
+            (
+                Reason::ReadOnly,
+                Some(format!(
+                    "Sync cannot write to {shown}. Restore write access to it."
+                )),
+            )
+        } else {
+            (Reason::CannotCompare, None)
         };
+        let found = trouble(action, reason, error);
         self.aside.extend(self.next.drain(..));
         self.surveys.fail(LONGEST);
         self.surveys.reason = Some(Problem {
-            path: closed_folder(error).map(Into::into),
-            ..trouble(action, reason, error)
+            path: closed.map(Into::into),
+            text: text.unwrap_or(found.text),
+            ..found
         });
         self.survey = self.surveys.until;
     }
@@ -705,12 +752,12 @@ impl Downloads {
                 if limited(profile, &error) {
                     pair.next.push_back(key);
                 } else if error.kind() == io::ErrorKind::StorageFull {
-                    pair.no_space(profile, account, key, &error);
+                    pair.no_space(profile, (account, &name), key, &error);
                 } else if destination_was_missing(&error) {
                     pair.next.push_front(key);
-                    pair.pause("download", &error);
+                    pair.pause(&name, "download", &error);
                 } else {
-                    pair.fail(profile, account, key, &error);
+                    pair.fail(profile, (account, &name), key, &error);
                 }
             }
         }
@@ -769,9 +816,9 @@ impl Downloads {
             }
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) if error.kind() == io::ErrorKind::StorageFull => {
-                pair.no_space(profile, account, next, &error);
+                pair.no_space(profile, (account, &worker.pair), next, &error);
             }
-            Err(error) => pair.fail(profile, account, next, &error),
+            Err(error) => pair.fail(profile, (account, &worker.pair), next, &error),
         }
         Ok(())
     }
@@ -847,13 +894,13 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
             }
             for (next, error) in stuck {
                 if !pair.later.get(&next).is_some_and(Backoff::waits) {
-                    pair.fail(profile, account, next, &error);
+                    pair.fail(profile, (account, name), next, &error);
                 }
             }
             survey.outdated
         }
         Err(error) => {
-            pair.pause("compare the folders", &error);
+            pair.pause(name, "compare the folders", &error);
             Vec::new()
         }
     }

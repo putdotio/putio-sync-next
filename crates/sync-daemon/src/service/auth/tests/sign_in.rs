@@ -82,7 +82,7 @@ fn only_the_user_continues_after_sign_out_or_a_refusal() {
             assert!(auth.sign_in(now).await.is_err());
             assert_eq!(auth.state.wait(now + far), NEVER);
             let why = auth.why().unwrap();
-            assert!(why.contains(reason) && why.contains("Sign in again."));
+            assert!(why.contains(reason) && why.contains("Run \"putio-sync login\"."));
             assert!(!why.contains(TOKEN));
             api.done();
         }
@@ -94,11 +94,18 @@ fn only_the_user_continues_after_sign_out_or_a_refusal() {
         vault.locked.set(true);
         assert!(auth.logout().is_err());
         assert_eq!(auth.state.wait(now + far), NEVER);
-        assert!(auth.why().unwrap().contains("Retry logout."));
+        assert!(
+            auth.why()
+                .unwrap()
+                .contains("Run \"putio-sync logout\" again.")
+        );
         vault.locked.set(false);
         auth.logout().unwrap();
         assert_eq!(auth.state.wait(now + far), NEVER);
-        assert_eq!(auth.why().as_deref(), Some("Not signed in. Run login."));
+        assert_eq!(
+            auth.why().as_deref(),
+            Some("Not signed in. Run \"putio-sync login\".")
+        );
     });
 }
 
@@ -165,7 +172,11 @@ fn a_start_removes_a_leftover_credential_once_without_a_dialog() {
             assert_eq!(vault.dialogs.get(), 0);
             let status = owner.glance(&profile).unwrap().warning.unwrap();
             assert_eq!(status.contains("still in secure storage"), asks, "{status}");
-            assert_eq!(status.contains("Run login."), !asks, "{status}");
+            assert_eq!(
+                status.contains("Run \"putio-sync login\"."),
+                !asks,
+                "{status}"
+            );
             api.done();
         }
     });
@@ -187,7 +198,10 @@ fn an_expired_link_code_shows_the_earlier_reason_again() {
             assert!(!owner.begin_sign_in(&profile, end));
             assert_eq!(owner.next_sign_in(&profile, end), None);
             let status = owner.glance(&profile).unwrap().warning.unwrap();
-            assert_eq!(status, "Not signed in. Credential refused. Sign in again.");
+            assert_eq!(
+                status,
+                "Not signed in. Credential refused. Run \"putio-sync login\"."
+            );
             api.done();
         }
     });

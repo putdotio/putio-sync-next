@@ -761,7 +761,11 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
         let deadline = Instant::now() + HANG;
-        let confirmation = format!("Signed in as account {id}.");
+        let confirmation = if id == 7 {
+            "Signed in as seven."
+        } else {
+            "Signed in."
+        };
         let mut bytes = Vec::new();
         let mut chunk = [0; 32];
         loop {
@@ -773,7 +777,7 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
                 Ok(n) => bytes.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if bytes.ends_with(b"\n")
-                        && String::from_utf8_lossy(&bytes).contains(&confirmation)
+                        && String::from_utf8_lossy(&bytes).contains(confirmation)
                     {
                         break;
                     }
@@ -785,8 +789,8 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
             assert!(bytes.len() <= 4096);
         }
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("Enter ABCDEF at https://app.put.io/link"));
-        assert!(text.contains(&confirmation));
+        assert!(text.contains("Open put.io/link and enter ABCDEF."));
+        assert!(text.contains(confirmation));
         assert!(!text.contains(TOKEN));
         Ok(())
     };
