@@ -689,7 +689,7 @@ fn redirects_truncation_and_rate_limits_never_replay_a_request() {
             assert!(auth.begin(now).await.is_err());
             if headers.contains("Retry-After") {
                 assert!(
-                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("Rate limited"))
+                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("asked for a pause"))
                 );
             }
             api.done();
@@ -892,7 +892,7 @@ fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
             (Scope::Browse(FileId::new(1)), vec![regular(1, FILMS)]),
             (
                 Scope::Browse(FileId::ROOT),
-                vec![reply(FILMS, 404, ""), root()],
+                vec![reply(FILMS, 404, r#"{"error_type":"NotFound"}"#), root()],
             ),
         ] {
             let api = Server::new(
@@ -976,7 +976,7 @@ fn logout_stops_an_active_session_even_when_vault_deletion_fails() {
         auth.restore(Instant::now()).await.unwrap();
         vault.locked.set(true);
         let err = auth.logout().unwrap_err();
-        assert!(err.to_string().contains("Retry logout"));
+        assert!(err.to_string().contains("Run \"putio-sync logout\" again."));
         assert!(auth.verify().await.is_err());
         assert_eq!(auth.account(), None);
         vault.locked.set(false);

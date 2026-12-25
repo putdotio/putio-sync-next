@@ -18,13 +18,13 @@ pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 pub(crate) use left::Left;
+#[cfg(test)]
+pub(crate) use local::{BORN, READS, REUSED};
 pub(crate) use local::{
     Outcome, Root, Staging, Stamp, Volume, capture, create_folders, descendant, destination_parent,
     directory_key, first_missing, read_existing, receipt, volume,
 };
-#[cfg(test)]
-pub(crate) use local::{READS, REUSED};
-pub use local::{closed_folder, destination_was_missing, root_was_missing};
+pub use local::{RECONNECT, access, closed_folder, destination_was_missing, root_was_missing};
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason};
 pub use plan::PlanItem;
@@ -317,6 +317,7 @@ impl Bindings {
         for (name, pair) in &settings.pairs {
             let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
             let remote = catalog.directory(pair.remote);
+            let remote = remote.map_err(|_| io::Error::other(gone(name, None)));
             let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
             let valid = (|| -> io::Result<()> {
                 remote?;
@@ -351,6 +352,16 @@ impl Bindings {
         binding.paused = paused;
         Ok(())
     }
+}
+
+/// put.io no longer has the folder of a pair. Sync knows a folder by its ID, so a folder that was
+/// moved or renamed there is not gone, and a new one with the same name does not replace it.
+pub fn gone(pair: &str, path: Option<&Path>) -> String {
+    let folder = match path {
+        Some(path) => format!("folder {} on put.io", path.display()),
+        None => format!("put.io folder of {pair}"),
+    };
+    format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
 }
 
 fn check_overlap(
@@ -425,7 +436,8 @@ impl Preview {
                     let reason = Forbidden::OtherPair(name.clone(), error.to_string());
                     forbid(reason, io::Error::other(format!("{name}: {error}")))
                 };
-                catalog.directory(pair.remote).map_err(other)?;
+                let remote = catalog.directory(pair.remote);
+                remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
                     .map_err(other)?;
                 roots.insert(name.clone(), root);

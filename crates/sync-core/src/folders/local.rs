@@ -310,6 +310,24 @@ impl Stamp {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The birth time that every folder reports, or `None` inside for a drive without one.
+    pub(crate) static BORN: std::cell::Cell<Option<Option<SystemTime>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether this folder is younger than the last change of a file, a move included. Then the file
+/// was never in it, and the folder only has the inode of a deleted one.
+pub(super) fn born_after(dir: &File, file: &Stamp) -> bool {
+    let born = dir.metadata().and_then(|meta| meta.created()).ok();
+    #[cfg(test)]
+    let born = BORN.get().unwrap_or(born);
+    let born = born.and_then(|born| born.duration_since(UNIX_EPOCH).ok());
+    let born = born.and_then(|born| i64::try_from(born.as_nanos()).ok());
+    born.is_some_and(|born| born > file.changed)
+}
+
 pub(crate) enum Outcome {
     Read(Verified),
     Cancelled,
@@ -512,12 +530,20 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Whether Sync can open this folder and write to it.
+pub fn access(path: &Path) -> io::Result<()> {
+    writable(&open(path)?.0)
+}
+
+/// Why a paired folder that cannot be opened is unavailable.
+pub const RECONNECT: &str = "Reconnect the original folder. Use a direct path without symlinks.";
+
 #[derive(Debug)]
 struct RootOpen(io::Error);
 
 impl std::fmt::Display for RootOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Reconnect the original folder. Use a direct path without symlinks.")
+        f.write_str(RECONNECT)
     }
 }
 

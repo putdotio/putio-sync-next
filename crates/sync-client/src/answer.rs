@@ -232,7 +232,7 @@ impl fmt::Display for Refusal {
             }
             Self::NoPair { name, known } => write!(
                 f,
-                "There is no folder named {name}. Sync has: {}.",
+                "There is no folder named {name}. Your folders: {}.",
                 known.join(", ")
             ),
         }

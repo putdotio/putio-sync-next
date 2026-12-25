@@ -2,9 +2,11 @@
 
 use super::renewed::{complete, entry};
 use super::*;
-use crate::folders::Reason;
+use crate::folders::{BORN, Reason};
 use crate::planner::{Action, Side};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 
 pub(super) const OLD: u64 = 90;
 pub(super) const NEW: u64 = 91;
@@ -629,5 +631,114 @@ fn a_moved_file_keeps_its_removal_its_new_id_and_its_wish() -> io::Result<()> {
         tree(&files),
         "a new ID elsewhere is another file"
     );
+    Ok(())
+}
+
+fn changed(path: &std::path::Path) -> io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)?;
+    let nanos = |value: i64| u64::try_from(value).expect("a time after 1970");
+    Ok(SystemTime::UNIX_EPOCH
+        + Duration::from_secs(nanos(meta.ctime()))
+        + Duration::from_nanos(nanos(meta.ctime_nsec())))
+}
+
+/// The folder keeps its inode here, as if a new one got the inode of a deleted one. It is also what
+/// Sync sees when the clock was set back and only the file moved.
+#[test]
+fn a_new_version_arrives_in_a_younger_folder_and_the_moved_copy_stays() -> io::Result<()> {
+    for id in [2, 9] {
+        for to in ["z", "New/z"] {
+            let case = format!("{id} {to}");
+            let mut pair = Pair::with(&[A, B])?;
+            pair.rename("Old/a", to)?;
+            let (copy, inode) = (pair.local.join(to), pair.inode(to)?);
+            BORN.set(Some(Some(changed(&copy)? + Duration::from_nanos(1))));
+            for bytes in ["second", "the third"] {
+                let listed = [(id, OLD, "a", bytes.as_bytes()), B];
+                assert_eq!(pair.lists(&listed)?, [id], "{case}");
+                pair = pair.reopen()?;
+                assert_eq!(pair.lists(&listed)?, [0; 0], "{case}");
+                assert_eq!(pair.actions()?, [], "{case}");
+                let mut files = tree(&[("Old/a", bytes), ("Old/b", "other"), (to, "one")]);
+                files.sort();
+                assert_eq!(pair.tree()?, files, "{case}");
+                assert_eq!(pair.inode(to)?, inode, "{case}");
+            }
+            fs::remove_file(pair.local.join("Old/a"))?;
+            assert_eq!(pair.lists(&[(id, OLD, "a", b"the third"), B])?, [0; 0]);
+            assert_eq!(fs::read(&copy)?, b"one", "{case}");
+            BORN.set(None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_version_waits_unless_the_folder_is_surely_younger() -> io::Result<()> {
+    const STEP: Duration = Duration::from_millis(1);
+    for case in ["real", "missing", "equal", "older", "mode", "times", "link"] {
+        for id in [2, 9] {
+            let mut pair = Pair::with(&[A, B])?;
+            pair.rename("Old/a", "New/z")?;
+            let copy = pair.local.join("New/z");
+            let moved = changed(&copy)?;
+            BORN.set(match case {
+                "real" => None,
+                "missing" => Some(None),
+                "equal" => Some(Some(moved)),
+                "older" => Some(Some(moved - STEP)),
+                _ => Some(Some(moved + STEP)),
+            });
+            let started = std::time::Instant::now();
+            while matches!(case, "mode" | "times") && changed(&copy)? <= moved + STEP {
+                assert!(started.elapsed() < Duration::from_secs(10), "{case}");
+                std::thread::sleep(STEP);
+                match case {
+                    "mode" => fs::set_permissions(&copy, fs::Permissions::from_mode(0o600))?,
+                    _ => fs::File::open(&copy)?.set_modified(SystemTime::UNIX_EPOCH)?,
+                }
+            }
+            if case == "link" {
+                fs::hard_link(&copy, pair.local.join("New/y"))?;
+            }
+            let before = pair.tree()?;
+            let listed = [(id, OLD, "a", &b"second"[..]), B];
+            assert_eq!(pair.lists(&listed)?, [0; 0], "{case} {id}");
+            assert_eq!(pair.tree()?, before, "{case} {id}");
+            BORN.set(None);
+            fs::remove_dir_all(pair.local.join("New"))?;
+            fs::create_dir(pair.local.join("New"))?;
+            assert_eq!(pair.lists(&listed)?, [id], "{case} {id}");
+        }
+    }
+    Ok(())
+}
+
+/// Only some file systems, such as ext4 and XFS, use an inode again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_version_arrives_in_a_folder_with_a_used_inode() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    pair.rename("Old/a", "New/z")?;
+    let (folder, old) = (pair.local.join("Old"), pair.inode("Old")?);
+    std::thread::sleep(Duration::from_millis(50));
+    fs::remove_dir(&folder)?;
+    let mut held = Vec::new();
+    for _ in 0..100 {
+        fs::create_dir(&folder)?;
+        if pair.inode("Old")? == old {
+            break;
+        }
+        held.push(fs::File::open(&folder)?);
+        fs::remove_dir(&folder)?;
+    }
+    if !folder.exists() {
+        eprintln!("This file system did not use the inode again.");
+        return Ok(());
+    }
+    assert_eq!(pair.lists(&[(2, OLD, "a", b"second")])?, [2]);
+    let files = tree(&[("New/z", "one"), ("Old/a", "second")]);
+    assert_eq!(pair.tree()?, files);
     Ok(())
 }

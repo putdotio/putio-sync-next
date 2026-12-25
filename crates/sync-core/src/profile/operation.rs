@@ -252,7 +252,7 @@ impl Retry {
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
-            ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
+            ReadFailure::Damaged => "Its bytes differ from what put.io lists.",
             ReadFailure::Lost => "Its unfinished file disappeared or changed.",
         };
         text.into()
