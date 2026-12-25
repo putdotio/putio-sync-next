@@ -9,7 +9,8 @@ use super::{
 use crate::filenames;
 use crate::folders::{
     Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
-    Successor, create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    Successor, Tally, create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    tally,
 };
 use crate::planner::{Action, Receipt};
 use crate::profile::reads::Digest;
@@ -59,8 +60,10 @@ pub struct Survey {
     pub outdated: Vec<String>,
     /// Files moved, or more files have new IDs or new places than one survey records. Survey again.
     pub again: bool,
-    /// Files that do not follow their place on put.io.
+    /// What Sync leaves alone. Files that do not follow their place on put.io come first.
     pub kept: Vec<Kept>,
+    /// `None` while interrupted updates come first.
+    pub tally: Option<Tally>,
 }
 
 /// The interrupted updates of one folder pair.
@@ -495,11 +498,28 @@ impl Profile {
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
+        self.journal
+            .hold_shared(&key, catalog, &gone, &mut scan.items);
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
+        let mut kept = std::mem::take(&mut scan.moves.kept);
+        let root = scan.baseline.directory.parent;
+        let moved_here = |id: u64| {
+            let last = self.journal.last_download(&key, id);
+            let last = last
+                .filter(|op| !op.is_removed())
+                .and_then(|op| op.receipt());
+            last.is_some_and(|file| {
+                catalog.version(id) == Some(file.content.version)
+                    && scan.observed.holds(id, &file)
+                    && !scan.observed.is_home(id, &file)
+            })
+        };
+        let tally = tally(&scan, catalog, root, moved_here, &mut kept);
         let mut survey = Survey {
             again: again || more || !moved.is_empty() || unfit.dropped,
-            kept: std::mem::take(&mut scan.moves.kept),
+            kept,
+            tally: Some(tally),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.checking || scan.items.iter().any(|i| i.action == Action::Checking),

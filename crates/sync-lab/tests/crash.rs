@@ -6,8 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::Command;
-use sync_lab::{Daemon, Lab, Library};
+use sync_client::{Command, Reason, State};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const HOUR: Duration = Duration::from_secs(3600);
@@ -476,7 +476,25 @@ impl Run {
         Ok(())
     }
 
-    /// The folder matches put.io, edits are kept, and the daemon has nothing to report.
+    /// Whether the daemon has nothing to do, and reports only files with an edit.
+    fn is_done(&self, daemon: &Daemon) -> io::Result<bool> {
+        let account = ACCOUNT;
+        let folders = daemon.call(Command::Problems { account })?.folders;
+        let Some(folders) = folders else {
+            return Ok(false);
+        };
+        let done = [State::UpToDate, State::UpToDateWithProblems].map(Some);
+        let problems = folders.problems.into_iter().flat_map(|list| list.items);
+        let mut problems = problems.map(|problem| (problem.reason, problem.path));
+        let edited = |path: Option<PathBuf>| {
+            let mut mine = self.entries.iter().filter(|entry| entry.mine);
+            mine.any(|entry| Some(&entry.path) == path.as_ref())
+        };
+        Ok(done.contains(&folders.pairs[0].state)
+            && problems.all(|(reason, path)| reason == Reason::Conflict && edited(path)))
+    }
+
+    /// The folder matches put.io, edits are kept, and the daemon has nothing else to report.
     fn settled(&self, daemon: &Daemon) -> io::Result<()> {
         let (expected, mut last) = (self.expected()?, Files::new());
         let mut deadline = Instant::now() + 2 * DEADLINE;
@@ -486,17 +504,17 @@ impl Run {
                 last.clone_from(&found);
                 deadline = Instant::now() + 2 * DEADLINE;
             }
-            let warning = daemon.call(Command::Snapshot)?.warning;
-            if found == expected && warning.is_none() {
+            if found == expected && self.is_done(daemon)? {
                 break;
             }
+            let status = daemon.call(Command::Problems { account: ACCOUNT })?.folders;
             if Instant::now() > deadline {
                 let wrong = expected
                     .iter()
                     .filter(|(path, bytes)| found.get(*path) != Some(*bytes));
                 let wrong: Vec<_> = wrong.map(|(path, _)| path).collect();
                 return Err(io::Error::other(format!(
-                    "stuck: {wrong:?}, warning {warning:?}"
+                    "stuck: {wrong:?}, status {status:?}"
                 )));
             }
             thread::sleep(Duration::from_millis(20));

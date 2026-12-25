@@ -3,8 +3,8 @@
 
 use super::{Boundary, Downloads, Journal, invalid, scope, sql};
 use crate::filenames::{Directory, key};
-use crate::folders::{Catalog, Successor};
-use crate::planner::{Baseline, Version};
+use crate::folders::{Catalog, PlanItem, Successor};
+use crate::planner::{Action, Baseline, Version};
 use crate::profile::operation::{Operation, Outcome};
 use crate::profile::reads::Digest;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -223,6 +223,39 @@ impl Journal {
             }
         }
         gone
+    }
+
+    /// Name the files that wait because put.io lists several items with their path, while a known
+    /// file with that name is gone. Any of them could be its new version.
+    pub(in crate::profile) fn hold_shared(
+        &self,
+        scope: &[u8],
+        catalog: &Catalog,
+        gone: &Gone,
+        items: &mut [PlanItem],
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        let place = |item: &PlanItem| {
+            let id = item.remote.filter(|_| item.action == Action::Download)?;
+            let (parent, name) = catalog.place(id)?;
+            let waits = !self.is_pending(scope, id)
+                && !self.is_restoring(scope, id)
+                && !self.can_download(scope, id, catalog.version(id)?, catalog, gone);
+            waits.then(|| (parent, key(name)))
+        };
+        let held: Vec<_> = items.iter().map(place).collect();
+        let folders: BTreeSet<_> = held.iter().flatten().map(|(parent, _)| *parent).collect();
+        if folders.is_empty() {
+            return;
+        }
+        let alone = catalog.files_in(&folders);
+        for (item, place) in items.iter_mut().zip(held) {
+            if place.is_some_and(|place| !alone.contains_key(&place)) {
+                item.action = Action::SamePath;
+            }
+        }
     }
 
     /// Remember which files lost their name on put.io to another known file. Return whether more

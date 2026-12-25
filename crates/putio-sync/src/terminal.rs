@@ -95,6 +95,7 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
     let settled = |snapshot: &Snapshot| {
         let mut snapshot = snapshot.clone();
         snapshot.cursor = 0;
+        snapshot.problems = 0;
         if let Some(folders) = snapshot.folders.as_mut() {
             folders.preview = None;
             folders.plan = None;
@@ -102,6 +103,9 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
             folders.next = None;
             for pair in &mut folders.pairs {
                 pair.downloads = None;
+                pair.files = None;
+                pair.state = None;
+                pair.problems = 0;
             }
         }
         snapshot
@@ -185,6 +189,7 @@ fn describe(snapshot: Snapshot) -> String {
                     Action::Checking => "Checking existing file",
                     Action::Unlisted => "Waiting for a checksum from put.io",
                     Action::FolderName => "Rename a folder in its path on put.io to download",
+                    Action::SamePath => "Several put.io items have this path: rename one",
                     Action::Deleted => "Deleted here, kept on put.io",
                     Action::DeletedInside => "Folder with deleted files",
                     Action::Download => "Download",
@@ -496,6 +501,9 @@ fn a_folder_pair_shows_only_the_downloads_it_has() {
         exclude: Vec::new(),
         paused: false,
         unavailable: None,
+        state: None,
+        files: None,
+        problems: 0,
         downloads,
     };
     let shown = |downloads| {
@@ -531,6 +539,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         revision: 1,
         download_limit_kib: 100,
         warning: None,
+        problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
             choices: Vec::new(),
@@ -546,6 +555,9 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
                 exclude: Vec::new(),
                 paused: false,
                 unavailable: None,
+                state: None,
+                files: None,
+                problems: 0,
                 downloads: Some(Downloads {
                     running: 1,
                     received,
@@ -555,6 +567,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
             }],
             preview: None,
             plan: None,
+            problems: None,
         }),
     };
     let mut shown = snapshot(1, 0);
@@ -617,6 +630,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             revision: 1,
             download_limit_kib: 100,
             warning: None,
+            problems: 0,
             folders: Some(sync_client::Folders {
                 account: 7,
                 choices: Vec::new(),
@@ -632,6 +646,9 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
                     exclude: Vec::new(),
                     paused: false,
                     unavailable: None,
+                    state: None,
+                    files: None,
+                    problems: 0,
                     downloads: None,
                 }],
                 preview: None,
@@ -642,6 +659,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
                     items,
                     next: None,
                 }),
+                problems: None,
             }),
         });
         let plan = text.split_once("No files changed.\n").expect("a plan").1;
@@ -690,6 +708,9 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         exclude: vec![name.clone()],
         paused: false,
         unavailable: Some(name.clone()),
+        state: None,
+        files: None,
+        problems: 0,
         downloads: None,
     };
     let text = render(Snapshot {
@@ -713,6 +734,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         revision: 1,
         download_limit_kib: 100,
         warning: Some(format!("First {name}\nSecond {name}")),
+        problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
             choices: vec![(5, name.clone().into())],
@@ -745,6 +767,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
                 }],
                 next: Some(1),
             }),
+            problems: None,
         }),
     });
     assert_eq!(text.chars().find(|c| hidden(*c) && *c != '\n'), None);

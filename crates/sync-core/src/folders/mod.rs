@@ -4,6 +4,7 @@ mod local;
 mod moves;
 mod plan;
 mod seen;
+mod tally;
 
 pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId, listed_name};
@@ -26,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+pub use tally::Tally;
+pub(crate) use tally::tally;
 
 const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
 

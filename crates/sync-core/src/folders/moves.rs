@@ -8,7 +8,7 @@ use crate::planner::{Action, Kind, Local, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// What the last download of a file left in the folder pair, and where.
+/// What the last download of a file left in the missing.into_iter().filter_map(|(id, folder)| { pair, and where.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Installed<'a> {
     pub file: Receipt,
@@ -58,12 +58,15 @@ pub(crate) struct Move {
     pub over: Option<u64>,
 }
 
-/// A file that does not follow its place on put.io.
+/// A file or folder that Sync leaves alone, and why. One cause can stand for many files.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Kept {
     pub path: PathBuf,
     /// Where put.io has it.
     pub listed: PathBuf,
+    pub remote: Option<u64>,
+    /// How many put.io files wait behind this cause.
+    pub files: u64,
     pub reason: Reason,
 }
 
@@ -86,6 +89,14 @@ pub enum Reason {
     /// or too deep.
     Unusable,
     Failed(String),
+    /// Another file or folder here is in the way.
+    Conflict,
+    /// This computer needs another name for the folder, or another item has its name.
+    FolderName,
+    /// Several put.io items share this path.
+    SamePath,
+    /// put.io lists no checksum yet.
+    Unlisted,
 }
 
 #[derive(Debug, Default)]
@@ -124,6 +135,8 @@ impl Moves {
         let kept = Kept {
             path: next.path.clone(),
             listed: next.folder.join(&next.mapping.remote),
+            remote: Some(next.id),
+            files: 1,
             reason,
         };
         self.kept.push(kept);
@@ -133,7 +146,7 @@ impl Moves {
 /// The folders here whose names on put.io have other capitals. `missing` are the folders on put.io
 /// that are not here.
 pub(super) fn other_case(
-    missing: Vec<&Path>,
+    missing: Vec<(u64, &Path)>,
     listed: &BTreeSet<&Path>,
     local: &BTreeMap<PathBuf, Local>,
 ) -> Vec<Kept> {
@@ -147,11 +160,13 @@ pub(super) fn other_case(
     let folders: BTreeMap<_, _> = folders
         .map(|(path, item)| ((path.parent(), key(&item.name)), path))
         .collect();
-    let found = missing.into_iter().filter_map(|folder| {
+    let found = missing.into_iter().filter_map(|(id, folder)| {
         let name = folder.file_name()?.to_str()?;
         Some(Kept {
             path: (*folders.get(&(folder.parent(), key(name)))?).clone(),
             listed: folder.to_owned(),
+            remote: Some(id),
+            files: 0,
             reason: Reason::FolderCase,
         })
     });
@@ -311,6 +326,8 @@ impl<'a> View<'a, '_> {
                 found.kept.push(Kept {
                     path,
                     listed,
+                    remote: Some(id),
+                    files: 1,
                     reason,
                 });
                 continue;
@@ -328,6 +345,8 @@ impl<'a> View<'a, '_> {
                 found.kept.push(Kept {
                     path,
                     listed,
+                    remote: Some(id),
+                    files: 1,
                     reason,
                 });
                 continue;
@@ -373,6 +392,8 @@ impl<'a> View<'a, '_> {
             found.kept.push(Kept {
                 path,
                 listed,
+                remote: Some(id),
+                files: 1,
                 reason,
             });
         }
@@ -433,6 +454,8 @@ impl<'a> View<'a, '_> {
         found.staying.extend(ready.keys());
         found.kept.extend(ready.into_values().map(|(next, _)| Kept {
             listed: next.folder.join(&next.mapping.remote),
+            remote: Some(next.id),
+            files: 1,
             path: next.path,
             reason: match open[next.folder.as_path()] {
                 true => Reason::NameTaken,

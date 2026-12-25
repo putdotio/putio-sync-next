@@ -36,6 +36,8 @@ pub(crate) struct Poll {
     /// Files that the user deleted here and put.io still has. `items` lists those without a
     /// recorded removal too.
     pub deleted: Vec<PlanItem>,
+    /// The listed files that no rule excludes.
+    pub files: BTreeSet<u64>,
     /// Deleted files that the user wants back, by the IDs in this listing.
     pub restoring: BTreeSet<u64>,
     /// Files that the user wanted back and that already match.
@@ -478,6 +480,7 @@ impl Settings {
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
         let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
+        let mut files = BTreeSet::new();
         let top = if only.is_some() { focus } else { pair.remote };
         for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
             let (path, node) = (item.path, item.node);
@@ -485,8 +488,10 @@ impl Settings {
             if node.directory {
                 listed.insert(path);
                 if !item.excluded && !local.contains_key(path) {
-                    missing.push(path);
+                    missing.push((item.id, path));
                 }
+            } else if !item.excluded {
+                files.insert(item.id);
             }
             let kind = if item.excluded {
                 Kind::Reserved
@@ -936,6 +941,7 @@ impl Settings {
         Ok(Poll {
             items,
             deleted,
+            files,
             restoring,
             returned,
             checking,
