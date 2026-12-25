@@ -4,7 +4,7 @@ use super::plan::{PairHistory, PlanItem, Poll, Request};
 use super::tally::linked_here;
 use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
 use crate::filenames::{Directory, key};
-use crate::planner::{Action, Baseline};
+use crate::planner::{Action, Baseline, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
@@ -380,6 +380,13 @@ impl Preview {
                     Some(Skipped::Name)
                 }
                 Some(Action::Download) => {
+                    totals.download.add(size);
+                    continue;
+                }
+                // The user moved the file, so it is here at another place.
+                _ if poll.away.contains_key(&item.id) => None,
+                // The user deleted the old version, and this one is new.
+                Some(Action::ReviewMissing(Side::Local)) => {
                     totals.download.add(size);
                     continue;
                 }

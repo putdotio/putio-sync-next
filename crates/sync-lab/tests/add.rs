@@ -974,6 +974,44 @@ fn a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download() -> io::Res
 }
 
 #[test]
+fn a_new_version_of_a_deleted_file_counts_as_a_download() -> io::Result<()> {
+    let mut library = Library::new(53);
+    let films = library.folder(0, "Films");
+    let ids = ["a.mkv", "b.mkv", "c.mkv"].map(|name| library.file(films, name, 40));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &local)?.token)?;
+    wait("the files did not arrive", || {
+        local.join("a.mkv").exists() && local.join("b.mkv").exists() && local.join("c.mkv").exists()
+    });
+    thread::sleep(EVERY);
+    end(&daemon, "Films")?;
+    fs::remove_file(local.join("a.mkv"))?;
+    fs::remove_file(local.join("b.mkv"))?;
+    fs::create_dir(local.join("Mine"))?;
+    fs::rename(local.join("c.mkv"), local.join("Mine/c.mkv"))?;
+    lab.cloud.library(|library| {
+        library.rewrite(ids[0], 70)?;
+        library.rewrite(ids[2], 90)
+    })?;
+    let added = add(&daemon, films, &local)?;
+    assert_eq!(
+        (added.present, added.download),
+        (amount(1, 90), amount(1, 70))
+    );
+    assert_eq!(added.skipped, [(Skipped::Deleted, 1)]);
+    apply(&daemon, &added.token)?;
+    wait("the new version did not arrive", || {
+        fs::metadata(local.join("a.mkv")).is_ok_and(|file| file.len() == 70)
+    });
+    thread::sleep(EVERY * 3);
+    assert!(!local.join("b.mkv").exists() && !local.join("c.mkv").exists());
+    Ok(())
+}
+
+#[test]
 fn files_in_a_folder_that_put_io_renamed_count_as_here() -> io::Result<()> {
     let mut library = Library::new(39);
     let films = library.folder(0, "Films");

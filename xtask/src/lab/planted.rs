@@ -795,6 +795,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: REVIEW,
+        name: "a new version of a deleted file counts as skipped",
+        file: ADDITION,
+        from: "Some(Action::ReviewMissing(Side::Local)) => {",
+        to: "Some(Action::ReviewMissing(Side::Local)) if item.id == 0 => {",
+        catch: Catch::Test("add", "a_new_version_of_a_deleted_file_counts_as_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "Enter alone starts a download",
         file: FOLDER,
         from: "\"y\" | \"yes\"",
