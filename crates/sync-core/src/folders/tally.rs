@@ -103,7 +103,7 @@ pub(crate) fn tally(
     kept: &mut Vec<Kept>,
 ) -> Tally {
     let root = scan.baseline.directory.parent;
-    let listed = |id: &u64| scan.files.contains(id);
+    let listed = |id: &u64| scan.files.binary_search(id).is_ok();
     let deleted = scan.deleted.iter().filter_map(|item| item.remote);
     let deleted: BTreeSet<_> = deleted.filter(listed).collect();
     let open = |id: &u64| listed(id) && !deleted.contains(id);
