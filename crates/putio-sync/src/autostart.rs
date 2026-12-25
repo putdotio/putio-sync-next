@@ -1,0 +1,504 @@
+//! Start Sync when the user logs in: a launchd agent on macOS, a systemd user unit on Linux.
+//!
+//! The service stays registered while Sync is stopped. The saved stop decides alone, so the daemon
+//! ends at once when a stopped user logs in.
+
+use crate::failure::{Failure, reason};
+use std::fs::{self, DirBuilder};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::sync::{Once, OnceLock};
+
+/// The lab sets another name, so that its test never changes the service of a user.
+pub static LABEL: OnceLock<&str> = OnceLock::new();
+
+fn label() -> &'static str {
+    LABEL.get().copied().unwrap_or("io.put.sync")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Missing,
+    Installed,
+    /// The user turned it off with `systemctl --user disable`.
+    Disabled,
+    /// The system does not accept the path of the program.
+    Refused,
+    /// It names another program or profile. The next `start` repairs it.
+    Outdated,
+}
+
+/// When the system runs a registered service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// From the login or the start of the computer.
+    Always,
+    /// systemd ends it at the last logout, for example when an SSH connection closes.
+    WhileLoggedIn,
+    /// The system does not run it. The text says what helps.
+    Refused(String),
+}
+
+impl Runs {
+    /// What the user can change, in one line.
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Always => None,
+            Self::WhileLoggedIn => {
+                Some("Sync ends when you log out. To keep it on, run: loginctl enable-linger")
+            }
+            Self::Refused(why) => Some(why),
+        }
+    }
+}
+
+/// The registration of one daemon program and one profile. Only the profile of the user has one.
+pub struct Autostart {
+    file: PathBuf,
+    #[cfg(target_os = "linux")]
+    program: String,
+    text: String,
+    user: u32,
+}
+
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    let folder = path.parent().ok_or(io::ErrorKind::NotFound)?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(folder)?;
+    let staged = path.with_extension("new");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o644)
+        .open(&staged)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(staged, path)
+}
+
+fn quiet(program: &str, args: &[&str]) -> bool {
+    let mut command = Process::new(program);
+    command.args(args).stdin(Stdio::null());
+    let status = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    status.is_ok_and(|status| status.success())
+}
+
+impl Autostart {
+    pub(crate) fn new(
+        config: &Path,
+        user: u32,
+        program: &Path,
+        profile: &Path,
+    ) -> Result<Self, Failure> {
+        let text = |path: &Path| {
+            let text = path
+                .to_str()
+                .filter(|text| !text.contains(char::is_control));
+            text.map(str::to_owned).ok_or_else(|| {
+                let path = path.to_string_lossy();
+                Failure::Failed(format!(
+                    "Sync cannot start at login from \"{path}\", because of the characters in this name."
+                ))
+            })
+        };
+        let program = text(program)?;
+        Ok(Self {
+            file: config.join(format!("{}{}", label(), manager::ENDING)),
+            user,
+            text: manager::text(&program, &text(profile)?),
+            #[cfg(target_os = "linux")]
+            program,
+        })
+    }
+
+    pub fn state(&self) -> State {
+        match fs::read(&self.file) {
+            Ok(text) if text == self.text.as_bytes() => {
+                if !manager::enabled(self) {
+                    State::Disabled
+                } else if manager::refuses(self) {
+                    State::Refused
+                } else {
+                    State::Installed
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::Missing,
+            _ => State::Outdated,
+        }
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.state() != State::Missing
+    }
+
+    /// Register the service from the next login on. This never starts or ends a daemon.
+    /// The error says what to do on a system without login services. Sync works without one.
+    pub(crate) fn register(&self) -> Result<Runs, Failure> {
+        manager::check()?;
+        self.write()?;
+        manager::register(self).inspect_err(|_| {
+            let _ = self.remove();
+        })
+    }
+
+    /// Whether the system runs the daemon of this service now.
+    pub(crate) fn running(&self) -> bool {
+        manager::running(self)
+    }
+
+    /// Why Sync does not start at login although it is registered.
+    pub(crate) fn refused(&self) -> Runs {
+        Runs::Refused(manager::refused(self))
+    }
+
+    /// End the daemon of this service until the next launch or login, which use this program.
+    pub(crate) fn halt(&self) {
+        self.repair();
+        manager::halt(self);
+    }
+
+    fn write(&self) -> Result<(), Failure> {
+        write(&self.file, &self.text).map_err(|error| {
+            let path = self.file.display();
+            Failure::Failed(format!(
+                "Sync cannot start at login. It cannot write \"{path}\". {}",
+                reason(&error)
+            ))
+        })
+    }
+
+    /// Name the current program and profile. A missing service stays missing. A failure is only a
+    /// warning, because Sync itself works without the start at login.
+    pub(crate) fn repair(&self) -> bool {
+        if self.state() != State::Outdated {
+            return true;
+        }
+        let written = write(&self.file, &self.text);
+        if let Err(error) = &written {
+            static ONCE: Once = Once::new();
+            let path = self.file.display();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "Warning: an earlier version of Sync can start at the next login, because Sync cannot change \"{path}\". {} Repair this, then run \"putio-sync start\".",
+                    reason(error)
+                );
+            });
+        }
+        manager::reload();
+        written.is_ok()
+    }
+
+    /// End the start at login. A running daemon goes on.
+    pub fn remove(&self) -> Result<(), Failure> {
+        manager::unregister(self);
+        match fs::remove_file(&self.file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                let path = self.file.display();
+                Err(Failure::Failed(format!(
+                    "Sync still starts at login. Delete \"{path}\". {}",
+                    reason(&error)
+                )))
+            }
+            _ => {
+                manager::reload();
+                Ok(())
+            }
+        }
+    }
+
+    /// Start the daemon as the login does, so that it starts again after a crash. `false` when
+    /// the system cannot do it now.
+    pub(crate) fn launch(&self) -> bool {
+        self.repair() && manager::start(self)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod manager {
+    use super::{Autostart, Failure, Runs, label, quiet};
+    use std::process::Command as Process;
+    use std::time::Duration;
+
+    pub const ENDING: &str = ".plist";
+    const LAUNCHCTL: &str = "/bin/launchctl";
+
+    fn domain(service: &Autostart) -> String {
+        format!("gui/{}", service.user)
+    }
+
+    fn target(service: &Autostart) -> String {
+        format!("{}/{}", domain(service), label())
+    }
+
+    /// What launchd knows about the loaded agent.
+    fn loaded(service: &Autostart) -> Option<String> {
+        let mut command = Process::new(LAUNCHCTL);
+        let output = command.args(["print", &target(service)]).output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        output.status.success().then_some(text)
+    }
+
+    pub fn running(service: &Autostart) -> bool {
+        loaded(service).is_some_and(|text| text.contains("state = running"))
+    }
+
+    /// Unload the agent, which also ends its daemon.
+    pub fn halt(service: &Autostart) {
+        quiet(LAUNCHCTL, &["bootout", &target(service)]);
+    }
+
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    pub fn text(program: &str, profile: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{}</string>
+		<string>{}</string>
+		<string>--background</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+</dict>
+</plist>
+"#,
+            label(),
+            escape(program),
+            escape(profile)
+        )
+    }
+
+    pub fn check() -> Result<(), Failure> {
+        Ok(())
+    }
+
+    pub fn enabled(_: &Autostart) -> bool {
+        true
+    }
+
+    pub fn refuses(_: &Autostart) -> bool {
+        false
+    }
+
+    /// launchctl does not give the cause.
+    pub fn refused(_: &Autostart) -> String {
+        "Sync runs now, but macOS did not start its service, so it may not start at login. Allow it in System Settings > General > Login Items, then run \"putio-sync stop\" and \"putio-sync start\".".into()
+    }
+
+    /// launchd reads the folder at the next login.
+    pub fn register(_: &Autostart) -> Result<Runs, Failure> {
+        Ok(Runs::Always)
+    }
+
+    /// An unload ends the daemon, so an agent with a running one stays loaded until the logout.
+    pub fn unregister(service: &Autostart) {
+        if !running(service) {
+            halt(service);
+        }
+    }
+
+    pub fn reload() {}
+
+    pub fn start(service: &Autostart) -> bool {
+        let target = target(service);
+        if let Some(known) = loaded(service) {
+            // launchd keeps what it read at login, also after the file changed.
+            let wanted = service.text.split("<string>").skip(2).take(2);
+            let wanted = wanted.filter_map(|text| text.split_once("</string>"));
+            let mut wanted = wanted.map(|(text, _)| {
+                text.replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+            });
+            if wanted.all(|text| known.lines().any(|line| line.trim() == text)) {
+                return quiet(LAUNCHCTL, &["kickstart", &target]);
+            }
+            halt(service);
+        }
+        let file = service.file.to_string_lossy();
+        // launchd refuses a service while it still ends the earlier one.
+        (0..20).any(|_| {
+            let done = quiet(LAUNCHCTL, &["bootstrap", &domain(service), &file])
+                || quiet(LAUNCHCTL, &["print", &target]);
+            if !done {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod manager {
+    use super::{Autostart, Failure, Runs, label, quiet};
+    use std::process::Command as Process;
+
+    pub const ENDING: &str = ".service";
+    const SYSTEMCTL: &str = "systemctl";
+
+    fn unit() -> String {
+        format!("{}{ENDING}", label())
+    }
+
+    fn escape(text: &str) -> String {
+        let text = text.replace('\\', r"\\").replace('"', "\\\"");
+        text.replace('%', "%%")
+    }
+
+    /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
+    /// 203 when it cannot run the program, and would try a deleted one again without end.
+    pub fn text(program: &str, profile: &str) -> String {
+        format!(
+            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
+            escape(program),
+            escape(profile).replace('$', "$$")
+        )
+    }
+
+    pub fn check() -> Result<(), Failure> {
+        if quiet(SYSTEMCTL, &["--user", "show-environment"]) {
+            return Ok(());
+        }
+        Err(Failure::Failed("Sync cannot start at login by itself, because this system has no systemd for your user. Run \"putio-sync start\" after each login.".into()))
+    }
+
+    pub fn enabled(service: &Autostart) -> bool {
+        let link = service.file.with_file_name("default.target.wants");
+        link.join(unit()).symlink_metadata().is_ok()
+    }
+
+    pub fn refuses(service: &Autostart) -> bool {
+        service.program.contains(['"', '\'', '\\']) && {
+            let mut command = Process::new(SYSTEMCTL);
+            command.args(["--user", "show", "--property=LoadState", &unit()]);
+            let state = command.output().map(|output| output.stdout);
+            state.is_ok_and(|state| state.trim_ascii() == b"LoadState=bad-setting")
+        }
+    }
+
+    pub fn refused(service: &Autostart) -> String {
+        if refuses(service) {
+            let path = &service.program;
+            format!(
+                "Sync runs now, but it will not start at login, because systemd does not accept a quote or a backslash in \"{path}\". Move Sync to a folder without them, then run \"putio-sync stop\" and \"putio-sync start\"."
+            )
+        } else {
+            format!(
+                "Sync runs now, but systemd did not start its service, so it may not start at login. To see why, run: systemctl --user status {}",
+                unit()
+            )
+        }
+    }
+
+    pub fn register(service: &Autostart) -> Result<Runs, Failure> {
+        reload();
+        if !quiet(SYSTEMCTL, &["--user", "enable", &unit()]) {
+            return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login.".into()));
+        }
+        let mut command = Process::new("loginctl");
+        command.args(["show-user", &service.user.to_string(), "--property=Linger"]);
+        let output = command.output();
+        let lingers = output.is_ok_and(|output| output.stdout.trim_ascii() == b"Linger=yes");
+        Ok(if lingers {
+            Runs::Always
+        } else {
+            Runs::WhileLoggedIn
+        })
+    }
+
+    pub fn running(_: &Autostart) -> bool {
+        quiet(SYSTEMCTL, &["--user", "is-active", &unit()])
+    }
+
+    pub fn halt(_: &Autostart) {
+        quiet(SYSTEMCTL, &["--user", "stop", &unit()]);
+    }
+
+    pub fn unregister(_: &Autostart) {
+        quiet(SYSTEMCTL, &["--user", "disable", &unit()]);
+    }
+
+    pub fn reload() {
+        quiet(SYSTEMCTL, &["--user", "daemon-reload"]);
+    }
+
+    pub fn start(_: &Autostart) -> bool {
+        quiet(SYSTEMCTL, &["--user", "start", &unit()])
+    }
+}
+
+#[cfg(test)]
+fn sample(folder: &Path) -> Autostart {
+    let program = Path::new("/opt/a & <b> $HOME %h/sync-daemon");
+    let profile = Path::new("/home/x/\"quoted\" \\ name");
+    Autostart::new(folder, 0, program, profile).expect("a service")
+}
+
+#[test]
+fn a_repair_follows_the_program_and_never_adds_a_service() -> io::Result<()> {
+    let folder = std::env::temp_dir().join(format!("putio-sync-{}", std::process::id()));
+    let service = sample(&folder);
+    assert!(service.repair());
+    assert_eq!(service.state(), State::Missing);
+    write(&service.file, "an earlier program")?;
+    assert_eq!(service.state(), State::Outdated);
+    #[cfg(target_os = "macos")]
+    {
+        assert!(service.repair());
+        assert_eq!(service.state(), State::Installed);
+        assert!(quiet(
+            "/usr/bin/plutil",
+            &["-lint", &service.file.to_string_lossy()]
+        ));
+        let read = |index: u8| {
+            let entry = format!("ProgramArguments.{index}");
+            let file = service.file.as_os_str();
+            let mut command = Process::new("/usr/bin/plutil");
+            command
+                .args(["-extract", &entry, "raw", "-o", "-"])
+                .arg(file);
+            command
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        assert_eq!(read(0)?.trim_end(), "/opt/a & <b> $HOME %h/sync-daemon");
+        assert_eq!(read(1)?.trim_end(), r#"/home/x/"quoted" \ name"#);
+    }
+    fs::remove_dir_all(folder)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_unit_names_unusual_paths_literally() {
+    let text = sample(Path::new("/unused")).text;
+    let line = text.lines().find(|line| line.starts_with("ExecStart="));
+    let wanted = r#"ExecStart="/opt/a & <b> $HOME %%h/sync-daemon" "/home/x/\"quoted\" \\ name" --background"#;
+    assert_eq!(line, Some(wanted));
+}
+
+#[test]
+fn a_name_with_control_characters_is_refused() {
+    let folder = Path::new("/unused");
+    let service = Autostart::new(folder, 0, Path::new("/a\nExecStart=/b"), folder);
+    assert!(service.is_err());
+}
