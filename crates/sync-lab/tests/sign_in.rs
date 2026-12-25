@@ -34,7 +34,7 @@ impl Films {
         let local = lab.local("films")?;
         let films = Self { lab, remote, local };
         let daemon = films.lab.daemon()?;
-        assert!(warning(&daemon)?.contains("Not signed in. Run login."));
+        assert!(warning(&daemon)?.contains("Not signed in. Run \"putio-sync login\"."));
         daemon.sign_in(&films.lab.cloud)?;
         daemon.pair("films", &films.local, films.remote)?;
         films.downloads("first.mkv");
@@ -185,7 +185,7 @@ fn a_sign_out_ends_the_tries() -> io::Result<()> {
         daemon.kill()?;
     }
     let daemon = films.lab.daemon()?;
-    shows(&daemon, "Not signed in. Run login.")?;
+    shows(&daemon, "Not signed in. Run \"putio-sync login\".")?;
     Ok(())
 }
 
@@ -342,7 +342,7 @@ fn a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start() -> io::Resul
     films.lab.set_store(Store::Open)?;
     for _ in 0..2 {
         let daemon = films.lab.daemon()?;
-        shows(&daemon, "Not signed in. Run login.")?;
+        shows(&daemon, "Not signed in. Run \"putio-sync login\".")?;
         daemon.kill()?;
     }
     assert_eq!(films.lab.cloud.take_requests(), [""; 0]);

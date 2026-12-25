@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
+const FOLDER: &str = "crates/putio-sync/src/folder.rs";
 const ADDITION: &str = "crates/sync-core/src/folders/addition.rs";
 const FIND: &str = "crates/sync-daemon/src/service/auth/find.rs";
 const ADDING: &str = "crates/sync-daemon/src/service/auth/adding.rs";
@@ -645,6 +646,94 @@ const BUGS: &[Bug] = &[
         from: "Command::Apply { token } if profile.removes(token) => command,\n",
         to: "",
         catch: Catch::Test("add", "a_folder_can_be_removed_without_put_io"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a file that put.io renamed meanwhile counts as skipped",
+        file: ADDITION,
+        from: "Action::Matched | Action::RenameLocal) => None",
+        to: "Action::Matched) => None",
+        catch: Catch::Test("add", "a_file_that_put_io_renamed_meanwhile_counts_as_here"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "Enter alone starts a download",
+        file: FOLDER,
+        from: "\"y\" | \"yes\"",
+        to: "\"y\" | \"yes\" | \"\"",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add runs without a terminal and without a question",
+        file: FOLDER,
+        from: "if yes || (io::stdin()",
+        to: "if true || (io::stdin()",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a put.io name writes its own line in the terminal",
+        file: FOLDER,
+        from: "text.replace('\\n', r\"\\n\")",
+        to: "text.to_owned()",
+        catch: Catch::Test("commands", "add_says_why_it_refuses_and_no_name_changes_the_terminal"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "an empty argument means the whole account",
+        file: FOLDER,
+        from: "if args.iter().all(|arg| !arg",
+        to: "if true || args.iter().all(|arg| !arg",
+        catch: Catch::Test("commands", "an_empty_argument_never_means_everything"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "keys from before the question answer it",
+        file: FOLDER,
+        from: "unsafe { libc::tcflush(0, libc::TCIFLUSH) };",
+        to: "",
+        catch: Catch::Test("commands", "only_an_answer_to_the_question_counts"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "an answer without Enter counts",
+        file: FOLDER,
+        from: "if whole && read.is_ok()",
+        to: "if read.is_ok()",
+        catch: Catch::Test("commands", "only_an_answer_to_the_question_counts"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "files in a folder that put.io renamed count as skipped",
+        file: ADDITION,
+        from: "_ if let Some(file) = moving.get(&item.id)",
+        to: "_ if let Some(file) = moving.get(&item.id).filter(|_| false)",
+        catch: Catch::Test("add", "files_in_a_folder_that_put_io_renamed_count_as_here"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a step obeys every command",
+        file: "crates/sync-daemon/src/service.rs",
+        from: "let reply = if allowed {",
+        to: "let reply = if allowed || true {",
+        catch: Catch::Test("commands", "a_step_accepts_only_what_a_stopped_sync_may_do"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a stop during the question loses the answer",
+        file: "crates/putio-sync/src/folder.rs",
+        from: "if step || link.is_step()",
+        to: "if step",
+        catch: Catch::Test("commands", "a_stop_during_the_question_does_not_lose_the_answer"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a removal while stopped takes a folder that the user did not see",
+        file: FOLDER,
+        from: "if shown(&again) != shown(&removed)",
+        to: "if false && shown(&again) != shown(&removed)",
+        catch: Catch::Test("commands", "remove_works_while_sync_is_stopped_and_starts_nothing"),
     },
 ];
 
