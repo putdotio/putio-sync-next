@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
@@ -92,6 +93,10 @@ pub enum Command {
         name: String,
         paused: bool,
     },
+    /// List what holds files back in the folder pairs. `More` returns the next pages.
+    Problems {
+        account: u64,
+    },
     /// Try the downloads again that failed too often.
     Retry {
         account: u64,
@@ -145,7 +150,7 @@ pub struct Operation {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Retry {
     pub attempts: u8,
-    pub after: std::time::SystemTime,
+    pub after: SystemTime,
     pub message: String,
 }
 
@@ -172,7 +177,10 @@ pub struct Snapshot {
     pub link: Option<DeviceLink>,
     pub revision: u64,
     pub download_limit_kib: u32,
+    /// One line for a person. The first problem is in it if nothing else is more urgent.
     pub warning: Option<String>,
+    /// How many entries the list of problems has.
+    pub problems: u64,
     pub folders: Option<Folders>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
@@ -187,6 +195,82 @@ pub struct Folders {
     pub pairs: Vec<Pair>,
     pub preview: Option<Preview>,
     pub plan: Option<Plan>,
+    pub problems: Option<Problems>,
+}
+
+/// One page of the list of problems, as it was when the client asked for it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Problems {
+    pub token: String,
+    pub total: u64,
+    pub items: Vec<Problem>,
+    pub next: Option<u64>,
+}
+
+/// One cause that holds files back.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Problem {
+    /// `None` when it concerns every folder pair.
+    pub pair: Option<String>,
+    /// Below the paired folder. The first file when one cause holds back many.
+    pub path: Option<PathBuf>,
+    pub remote: Option<u64>,
+    pub reason: Reason,
+    /// How many put.io files wait behind it, as far as Sync knows.
+    pub files: u64,
+    /// What happened and what to do.
+    pub text: String,
+    /// When Sync tries again by itself. `None` waits for the user.
+    pub again: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Reason {
+    /// put.io asked for a pause.
+    Limited,
+    /// put.io does not answer.
+    Offline,
+    CannotCheck,
+    /// A paired folder cannot be reached, for example without its drive.
+    FolderMissing,
+    CannotCompare,
+    DiskFull,
+    ReadOnly,
+    /// A download failed. Sync tries it again.
+    Failed,
+    /// A download failed three times and waits for Retry.
+    GaveUp,
+    /// Another item here has the name of the file.
+    Conflict,
+    /// The user changed a file that has a new version or a new place on put.io.
+    Edited,
+    /// The user changed the file, and put.io still has the version from before.
+    OwnVersion,
+    NameTaken,
+    /// An item here has the name of a put.io folder.
+    FolderTaken,
+    FolderCase,
+    /// The folder needs another name here than on put.io.
+    FolderName,
+    FolderRemoved,
+    /// The file has a hard link, so Sync does not move or update it.
+    Linked,
+    /// The user moved the file here, and put.io has a new version or a third place.
+    MovedHere,
+    CannotMove,
+    /// This computer cannot use the name or such a long path.
+    Unusable,
+    /// Several put.io items have one path.
+    SamePath,
+    NoChecksum,
+    /// The user deleted the file here, and put.io lists no checksum for it now.
+    DeletedNoChecksum,
+    /// Sync cannot read a file or folder here.
+    Unreadable,
+    /// Sync did not find out what happened to the file. It compares the folders again.
+    Unclear,
+    /// A program edited an old version after its update.
+    EditedCopy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -214,6 +298,8 @@ pub enum Action {
     Unlisted,
     /// The folder of the file cannot have its put.io name on this computer.
     FolderName,
+    /// Several put.io items have this path, and one could be the new version of a known file.
+    SamePath,
     /// The user deleted the file on this computer, and put.io still has it.
     Deleted,
     /// A folder with such files below it.
@@ -244,9 +330,46 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// `None` for a two-way folder pair and in a preview.
+    pub state: Option<State>,
+    /// `None` until the folders were compared once.
+    pub files: Option<Files>,
+    /// How many problems name this folder pair.
+    pub problems: u64,
     /// `None` when no file has to be downloaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloads: Option<Downloads>,
+}
+
+/// What a folder pair does now. Only `UpToDate` means that every file is here.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum State {
+    Looking,
+    /// Sync reads files that were already here.
+    Checking,
+    Downloading,
+    /// Files are left, but none can start now.
+    Waiting,
+    UpToDate,
+    /// Nothing is left that Sync can do without the user or a later check.
+    UpToDateWithProblems,
+    Paused,
+    Unavailable,
+    Stopped,
+}
+
+/// Where the put.io files of a folder pair stand. Excluded files are not counted. `total` is the
+/// sum of `here`, `checking`, `blocked` and the running, waiting and held downloads.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Files {
+    pub total: u64,
+    /// Files with the version that put.io lists.
+    pub here: u64,
+    pub checking: u64,
+    /// Files that wait behind a conflict or another problem in the list.
+    pub blocked: u64,
+    /// Files that the user deleted here. They are not in `total`.
+    pub deleted: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

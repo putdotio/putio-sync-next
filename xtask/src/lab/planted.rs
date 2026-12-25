@@ -32,6 +32,8 @@ const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
 const DOWNLOADS: &str = "crates/sync-daemon/src/service/downloads.rs";
 const MOVES: &str = "crates/sync-core/src/profile/operation/moves.rs";
+const TALLY: &str = "crates/sync-core/src/folders/tally.rs";
+const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
 
@@ -72,6 +74,7 @@ const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
+const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 
 #[rustfmt::skip]
@@ -347,6 +350,38 @@ const BUGS: &[Bug] = &[
         from: "pair.requested(&next, &key);",
         to: "",
         catch: Catch::Test("progress", "a_file_counts_once_after_its_folder_was_read_only"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a file that waits for its new version counts as here",
+        file: TALLY,
+        from: "                    missing.insert(id, item.path.clone());",
+        to: "",
+        catch: Catch::Test("status", "the_numbers_add_up_through_a_whole_run"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a conflict counts as here",
+        file: TALLY,
+        from: "        None => Reason::Conflict,",
+        to: "        None => return Here,",
+        catch: Catch::Test("status", "an_item_with_the_name_of_a_new_file_can_make_room"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a file that no download is offered for waits without a reason",
+        file: TALLY,
+        from: "false => stand(scan, catalog, item, id),",
+        to: "false => Stand::Waits,",
+        catch: Catch::Test("status", "a_moved_file_with_a_new_version_is_a_problem_until_the_user_acts"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a folder pair with problems looks up to date",
+        file: PROBLEMS,
+        from: "} else if shown.problems > 0 || downloads.held > 0 {",
+        to: "} else if false {",
+        catch: Catch::Test("status", "one_cause_is_one_problem_with_the_number_of_its_files"),
     },
     Bug {
         breaks: FILES,

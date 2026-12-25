@@ -36,6 +36,8 @@ pub(crate) struct Poll {
     /// Files that the user deleted here and put.io still has. `items` lists those without a
     /// recorded removal too.
     pub deleted: Vec<PlanItem>,
+    /// The listed files that no rule excludes, in the order of their IDs.
+    pub files: Vec<u64>,
     /// Deleted files that the user wants back, by the IDs in this listing.
     pub restoring: BTreeSet<u64>,
     /// Files that the user wanted back and that already match.
@@ -48,6 +50,12 @@ pub(crate) struct Poll {
     pub moves: Moves,
     /// The records of the listed files in the folders where this scan found their places.
     pub tracked: BTreeMap<u64, Tracked>,
+    /// Known files that the user moved here, away from their recorded place.
+    pub away: BTreeMap<u64, Away>,
+    /// Files here that cannot be read.
+    pub unreadable: BTreeSet<PathBuf>,
+    /// Files that the user deleted here, while put.io lists no checksum for them.
+    pub unchecked: BTreeSet<u64>,
     pub dir: File,
     pub identity: Vec<u8>,
     pub baseline: Baseline,
@@ -90,6 +98,14 @@ pub(crate) struct Tracked {
     pub identity: Vec<u8>,
     pub subfolder: Option<Subfolder>,
     pub mapping: Mapping,
+    pub file: Receipt,
+    /// Its recorded path, if anything has that name here.
+    pub here: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Away {
+    pub path: PathBuf,
     pub file: Receipt,
 }
 
@@ -468,6 +484,20 @@ impl Settings {
                 arrivals.entry(next.parent).or_default().push((at, next));
             }
         }
+        let left = installed.iter().filter(|(id, known)| {
+            !observed.is_home(**id, &known.file) && observed.holds(**id, &known.file)
+        });
+        let left: Vec<_> = left.collect();
+        let inodes: BTreeSet<_> = left.iter().map(|(_, known)| known.file.identity).collect();
+        let found = local.iter().filter(|_| !inodes.is_empty());
+        let found = found.filter_map(|(path, item)| Some((item.identity?, path)));
+        let found: BTreeMap<_, _> = found.filter(|(id, _)| inodes.contains(id)).collect();
+        let away = left.into_iter().filter_map(|(&id, known)| {
+            let path = (*found.get(&known.file.identity)?).clone();
+            let file = known.file;
+            Some((id, Away { path, file }))
+        });
+        let away: BTreeMap<_, _> = away.collect();
         let mut arrived = Vec::new();
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
@@ -478,6 +508,7 @@ impl Settings {
         }
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
         let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
+        let mut files = Vec::new();
         let top = if only.is_some() { focus } else { pair.remote };
         for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
             let (path, node) = (item.path, item.node);
@@ -485,8 +516,10 @@ impl Settings {
             if node.directory {
                 listed.insert(path);
                 if !item.excluded && !local.contains_key(path) {
-                    missing.push(path);
+                    missing.push((item.id, path));
                 }
+            } else if !item.excluded {
+                files.push(item.id);
             }
             let kind = if item.excluded {
                 Kind::Reserved
@@ -516,7 +549,7 @@ impl Settings {
         }
         let mut items = Vec::new();
         let (mut deleted, mut returned) = (Vec::new(), Vec::new());
-        let mut tracked = BTreeMap::new();
+        let (mut tracked, mut unchecked) = (BTreeMap::new(), BTreeSet::new());
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
         let mut missing_parents = BTreeSet::new();
@@ -825,11 +858,7 @@ impl Settings {
                     let restoring = restoring.contains(&id);
                     let last = record.map(|(_, file, _)| file);
                     // The user moved this file, so a survey offers nothing in another folder.
-                    let moved = installed.get(&id).is_some_and(|known| {
-                        !catalog.lists(known.parent, id)
-                            && observed.holds(id, &known.file)
-                            && !observed.is_home(id, &known.file)
-                    });
+                    let moved = away.contains_key(&id) && !catalog.lists(installed[&id].parent, id);
                     let installed = installed.get(&id).map(|known| known.file);
                     let last = last.or(installed.filter(|_| !restoring));
                     let gone = record.is_none_or(|(.., mapping)| {
@@ -856,6 +885,15 @@ impl Settings {
                             unread.push_back(next);
                         }
                         change.action = Action::Checking;
+                    }
+                    let deleted_before = record.is_some() || removed.contains_key(&id);
+                    if change.action == Action::Conflict
+                        && catalog.version(id).is_none()
+                        && deleted_before
+                        && gone
+                        && (record.is_some() || !local.contains_key(&path))
+                    {
+                        unchecked.insert(id);
                     }
                     if restoring && change.action == Action::Matched {
                         returned.push(id);
@@ -899,6 +937,8 @@ impl Settings {
                             subfolder: subfolder.clone(),
                             mapping: mapping.clone(),
                             file,
+                            here: Some(prefix.join(&mapping.local))
+                                .filter(|path| local.contains_key(path)),
                         };
                         tracked.insert(id, place);
                     }
@@ -930,18 +970,27 @@ impl Settings {
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         arrived.sort_by_key(|(at, _)| *at);
         deleted.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
+        files.sort_unstable();
+        let unreadable = unread.iter();
+        let unreadable =
+            unreadable.filter(|file| observed.contents.get(&file.inode) == Some(&None));
+        let unreadable = unreadable.map(|file| file.path.clone()).collect();
         let known = history.known.keys().copied();
         let forgotten = known.filter(|inode| !observed.contains(*inode)).collect();
         let (baseline, plan, local, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
         Ok(Poll {
             items,
             deleted,
+            files,
             restoring,
             returned,
             checking,
             arrived: arrived.into_iter().map(|(_, next)| next).collect(),
             moves,
             tracked,
+            away,
+            unreadable,
+            unchecked,
             dir,
             identity,
             baseline,

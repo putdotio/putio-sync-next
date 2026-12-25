@@ -97,6 +97,7 @@ mod tests {
                     revision,
                     download_limit_kib: 100,
                     warning: None,
+                    problems: 0,
                     folders: None,
                     answer: None,
                 }),

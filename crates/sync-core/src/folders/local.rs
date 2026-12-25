@@ -662,6 +662,43 @@ fn a_new_folder_never_keeps_the_identity_of_a_known_one() -> io::Result<()> {
     Ok(())
 }
 
+/// A folder below the paired folder that this user cannot open or list.
+#[derive(Debug)]
+struct Closed {
+    path: std::path::PathBuf,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        write!(
+            f,
+            "Sync cannot open the folder {path} here. Restore access to it."
+        )
+    }
+}
+
+impl std::error::Error for Closed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn closed(path: &Path, cause: io::Error) -> io::Error {
+    if cause.kind() != io::ErrorKind::PermissionDenied || closed_folder(&cause).is_some() {
+        return cause;
+    }
+    let path = path.to_owned();
+    io::Error::new(cause.kind(), Closed { path, cause })
+}
+
+/// The folder that stopped a scan, below the paired folder.
+pub fn closed_folder(error: &io::Error) -> Option<&Path> {
+    let closed = error.get_ref()?.downcast_ref::<Closed>()?;
+    Some(&closed.path)
+}
+
 pub fn destination_was_missing(error: &io::Error) -> bool {
     root_was_missing(error) || error.get_ref().is_some_and(|e| e.is::<MissingParent>())
 }
@@ -943,21 +980,22 @@ pub(super) fn walk(
         }
         visit(&path, kind, &stat)?;
         if deep && kind == FileType::Directory && !filters.excluded_directory(&path) {
-            let sub = child(dir, name)?;
-            let opened = sub.metadata()?;
-            if opened.dev() != dir.metadata()?.dev() {
-                return Err(io::Error::other("Select nested volumes separately."));
-            }
-            if opened.ino() != stat.st_ino {
-                return Err(io::Error::other("Folder changed. Preview again."));
-            }
-            if marker(&sub)?.is_some() {
-                return Err(super::forbid(
-                    super::Forbidden::Nested(path),
-                    nested_marker(),
-                ));
-            }
-            walk(&sub, &path, filters, staging, deep, visit)?;
+            let mut enter = || {
+                let sub = child(dir, name)?;
+                let opened = sub.metadata()?;
+                if opened.dev() != dir.metadata()?.dev() {
+                    return Err(io::Error::other("Select nested volumes separately."));
+                }
+                if opened.ino() != stat.st_ino {
+                    return Err(io::Error::other("Folder changed. Preview again."));
+                }
+                if marker(&sub)?.is_some() {
+                    let nested = super::Forbidden::Nested(path.clone());
+                    return Err(super::forbid(nested, nested_marker()));
+                }
+                walk(&sub, &path, filters, staging, deep, visit)
+            };
+            enter().map_err(|error| closed(&path, error))?;
         }
     }
     Ok(())

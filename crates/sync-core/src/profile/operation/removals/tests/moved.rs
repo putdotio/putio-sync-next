@@ -372,13 +372,14 @@ fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
     Ok(())
 }
 
-/// The files that one more survey leaves at their old places.
+/// The files that one more survey leaves at their old places. What only blocks a download is left out.
 pub(super) fn kept(pair: &mut Pair) -> io::Result<Vec<(String, Reason)>> {
     let source = pair.source()?;
     let read = || Ok(source.clone());
     let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
     let text = |path: PathBuf| path.to_str().expect("a path").to_owned();
-    let kept = survey.kept.into_iter();
+    let blocks = |reason: &Reason| matches!(reason, Reason::Conflict | Reason::FolderName);
+    let kept = survey.kept.into_iter().filter(|kept| !blocks(&kept.reason));
     Ok(kept.map(|kept| (text(kept.path), kept.reason)).collect())
 }
 

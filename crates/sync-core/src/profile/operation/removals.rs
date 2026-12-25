@@ -9,7 +9,8 @@ use super::{
 use crate::filenames;
 use crate::folders::{
     Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
-    Successor, create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    Successor, Tally, create_folders, destination_parent, first_missing, nonce, root_was_missing,
+    tally,
 };
 use crate::planner::{Action, Receipt};
 use crate::profile::reads::Digest;
@@ -59,8 +60,10 @@ pub struct Survey {
     pub outdated: Vec<String>,
     /// Files moved, or more files have new IDs or new places than one survey records. Survey again.
     pub again: bool,
-    /// Files that do not follow their place on put.io.
+    /// What Sync leaves alone. Files that do not follow their place on put.io come first.
     pub kept: Vec<Kept>,
+    /// `None` while interrupted updates come first.
+    pub tally: Option<Tally>,
 }
 
 /// The interrupted updates of one folder pair.
@@ -495,11 +498,13 @@ impl Profile {
         let (waiting, again) = self.follow(&key, successors, &mut observe)?;
         self.end_restores(&key, &scan, catalog, &moving)?;
         let gone = self.journal.gone(&key, catalog);
+        self.journal
+            .hold_shared(&key, catalog, &gone, &mut scan.items);
         let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
         let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
+        let mut kept = std::mem::take(&mut scan.moves.kept);
         let mut survey = Survey {
             again: again || more || !moved.is_empty() || unfit.dropped,
-            kept: std::mem::take(&mut scan.moves.kept),
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.checking || scan.items.iter().any(|i| i.action == Action::Checking),
@@ -512,6 +517,7 @@ impl Profile {
             ending.any(|path| *path == item.path)
         };
         let deleted: BTreeSet<_> = scan.deleted.iter().filter_map(|item| item.remote).collect();
+        let mut offered = BTreeSet::new();
         for item in &scan.items {
             let Some(id) = item.remote else {
                 continue;
@@ -524,12 +530,19 @@ impl Profile {
                 continue;
             }
             match self.journal.download(&key, id)? {
-                Some(op) if self.running.contains(&op.id) || unfit.left.contains_key(&op.id) => (),
+                Some(op)
+                    if self.running.contains(&op.id)
+                        || survey.stuck.iter().any(|(stuck, _)| *stuck == op.id) =>
+                {
+                    offered.insert(id);
+                }
+                Some(op) if unfit.left.contains_key(&op.id) => (),
                 Some(mut op)
                     if op.resumable_download()
                         && !op.claimed()
                         && self.journal.can_resume(&key) =>
                 {
+                    offered.insert(id);
                     let now = self.now();
                     if op.retry.as_mut().is_some_and(|retry| retry.limit(now)) {
                         self.journal.save(&op, |_| Ok(()))?;
@@ -574,12 +587,20 @@ impl Profile {
                         },
                     };
                     if eligible {
+                        offered.insert(id);
                         survey.next.push_back(Next::Download(id));
                     }
                 }
                 _ => (),
             }
         }
+        let settled = !(survey.again
+            || survey.checking
+            || survey.dropping
+            || survey.removed.is_some()
+            || !survey.outdated.is_empty());
+        survey.tally = Some(tally(&scan, catalog, &offered, settled, &mut kept));
+        survey.kept = kept;
         Ok(survey)
     }
 

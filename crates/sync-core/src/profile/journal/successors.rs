@@ -3,8 +3,8 @@
 
 use super::{Boundary, Downloads, Journal, invalid, scope, sql};
 use crate::filenames::{Directory, key};
-use crate::folders::{Catalog, Successor};
-use crate::planner::{Baseline, Version};
+use crate::folders::{Catalog, PlanItem, Successor};
+use crate::planner::{Action, Baseline, Version};
 use crate::profile::operation::{Operation, Outcome};
 use crate::profile::reads::Digest;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -223,6 +223,45 @@ impl Journal {
             }
         }
         gone
+    }
+
+    /// Name the files that wait because nothing tells which known file they replace: put.io lists
+    /// several items with one path, or several known files had that path.
+    pub(in crate::profile) fn hold_shared(
+        &self,
+        scope: &[u8],
+        catalog: &Catalog,
+        gone: &Gone,
+        items: &mut [PlanItem],
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        let place = |item: &PlanItem| {
+            let id = item.remote.filter(|_| item.action == Action::Download)?;
+            let (parent, name) = catalog.place(id)?;
+            let waits = !self.is_pending(scope, id)
+                && !self.is_restoring(scope, id)
+                && !self.can_download(scope, id, catalog.version(id)?, catalog, gone);
+            waits.then(|| (parent, key(name)))
+        };
+        let held: Vec<_> = items.iter().map(place).collect();
+        let folders: BTreeSet<_> = held.iter().flatten().map(|(parent, _)| *parent).collect();
+        if folders.is_empty() {
+            return;
+        }
+        let alone = catalog.files_in(&folders);
+        let renewed = self.renewed(scope, catalog).successors;
+        let renewed: BTreeSet<_> = renewed.iter().map(|next| next.mapping.id).collect();
+        let cancelled = self.cancelled(scope, catalog);
+        for (item, place) in items.iter_mut().zip(held) {
+            let known = |id: &u64| renewed.contains(id) || cancelled.contains(id);
+            if place.is_some_and(|place| {
+                !alone.contains_key(&place) || !item.remote.as_ref().is_some_and(known)
+            }) {
+                item.action = Action::SamePath;
+            }
+        }
     }
 
     /// Remember which files lost their name on put.io to another known file. Return whether more

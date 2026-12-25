@@ -38,9 +38,9 @@ pub(super) fn fixture() -> io::Result<Catalog> {
     ])
 }
 
-const PAGE: usize = 128 * 1024;
+pub(super) const PAGE: usize = 128 * 1024;
 
-fn page<T>(
+pub(super) fn page<T>(
     items: &[T],
     after: u64,
     mut budget: usize,
@@ -84,6 +84,7 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
             Core::Checking => Action::Checking,
             Core::Unlisted => Action::Unlisted,
             Core::FolderName => Action::FolderName,
+            Core::SamePath => Action::SamePath,
             Core::Upload => Action::Upload,
             Core::Download => Action::Download,
             Core::Conflict => Action::Conflict,
@@ -128,6 +129,9 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
         exclude: spec.exclude.clone(),
         paused: false,
         unavailable: None,
+        state: None,
+        files: None,
+        problems: 0,
         downloads: None,
     }
 }
@@ -275,6 +279,7 @@ pub(super) fn view(
             .collect(),
         preview,
         plan,
+        problems: None,
     })
 }
 
