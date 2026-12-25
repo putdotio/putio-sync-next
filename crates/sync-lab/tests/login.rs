@@ -158,11 +158,15 @@ impl Login {
 
     fn stays_off(&self, time: Duration) -> io::Result<()> {
         let end = Instant::now() + time;
+        let mut looks = 0;
         while Instant::now() < end {
-            assert!(
-                self.sync.services()?.is_empty(),
-                "a stopped service came back"
-            );
+            if !self.sync.services()?.is_empty() {
+                // A login starts the program once, which reads the saved stop and ends.
+                looks += 1;
+                thread::sleep(Duration::from_secs(1));
+                let left = self.sync.services()?;
+                assert!(looks == 1 && left.is_empty(), "a stopped service came back");
+            }
             thread::sleep(Duration::from_millis(200));
         }
         assert_eq!(self.cli(&["status"])?, off(OFF));
