@@ -162,7 +162,7 @@ fn not_running(status: Status, as_json: bool) -> Result<Failure, Failure> {
 pub fn problems(service: &Service, as_json: bool) -> Result<(), Failure> {
     let seen = service.status()?;
     let account = seen.as_ref().ok().and_then(|seen| seen.account);
-    let mut status = seen.map_or_else(Status::from, Status::from);
+    let status = seen.map_or_else(Status::from, Status::from);
     if status.sync != Sync::Running {
         return Err(not_running(status, as_json)?);
     }
@@ -170,11 +170,11 @@ pub fn problems(service: &Service, as_json: bool) -> Result<(), Failure> {
         let message = status.message.unwrap_or_default();
         return Err(Failure::Failed(one_line(&message)));
     };
-    // The list can wait for a check, so its own view of the folders is newer.
-    let folders = RefCell::new(None);
+    // The list can wait for another command, so its own view is newer.
+    let newer = RefCell::new(None);
     let first = || {
         let seen = call(service.profile(), Command::Problems { account })?;
-        folders.replace(Status::from(seen.clone()).folders);
+        newer.replace(Some(Status::from(seen.clone())));
         Ok(seen)
     };
     let found = pages(first, service, |folders| {
@@ -191,7 +191,7 @@ pub fn problems(service: &Service, as_json: bool) -> Result<(), Failure> {
             });
         }
     };
-    status.folders = folders.take();
+    let status = newer.take().unwrap_or(status);
     let found: Vec<_> = found.into_iter().map(Problem::from).collect();
     let report: Problems = status.with(Some(found));
     say(&match as_json {

@@ -133,8 +133,12 @@ impl From<Snapshot> for Status {
         let warning = seen.warning;
         let whole = |text: String| text.lines().collect::<Vec<_>>().join(" ");
         let message = match &folders {
-            // The last line says why nobody is signed in.
-            None if !signed_in => warning.and_then(|text| text.lines().last().map(str::to_owned)),
+            None if !signed_in => warning.map(|text| {
+                // The last line says why nobody is signed in, often with the text of another one.
+                let last = text.lines().last().unwrap_or_default();
+                let others = text.lines().filter(|line| !last.contains(line));
+                others.chain([last]).collect::<Vec<_>>().join(" ")
+            }),
             None => warning
                 .map(whole)
                 .or(Some("Looking for your folders on put.io...".into())),

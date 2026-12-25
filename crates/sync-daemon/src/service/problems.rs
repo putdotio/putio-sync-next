@@ -508,7 +508,7 @@ impl Downloads {
     pub(super) fn pages(
         &mut self,
         owner: &Owner,
-        profile: &Profile,
+        profile: &mut Profile,
         command: &Command,
     ) -> Option<io::Result<Snapshot>> {
         let after = match command {
@@ -528,10 +528,10 @@ impl Downloads {
     fn answer(
         &mut self,
         owner: &Owner,
-        profile: &Profile,
+        profile: &mut Profile,
         after: Option<u64>,
     ) -> io::Result<Snapshot> {
-        let mut snapshot = owner.glance(profile)?;
+        let mut snapshot = owner.look(profile)?;
         let line = self.show(profile, &mut snapshot);
         snapshot.warning = snapshot.warning.or(line);
         if after.is_none() {

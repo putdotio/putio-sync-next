@@ -838,7 +838,7 @@ fn stop_supersedes_earlier_start_and_preserves_configuration_warnings() -> io::R
     assert!(case.call(op(SECOND, Step::Inspect))?.stopped);
     let stopped = case.call(Command::Stop)?;
     assert!(stopped.stopped);
-    assert!(stopped.warning.unwrap().contains("Config changed"));
+    assert!(stopped.warning.unwrap().contains("download_limit_kib"));
     pending(&status)?;
     answer(head, 200, 3, "Upload-Offset: 0\r\n")?;
     assert!(reply(retry).is_err());

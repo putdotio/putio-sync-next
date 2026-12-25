@@ -250,7 +250,7 @@ fn serve(
                     return Ok(snapshot.clone());
                 }
             }
-            if let Some(reply) = fetches.pages(&owner, &profile, &command) {
+            if let Some(reply) = fetches.pages(&owner, &mut profile, &command) {
                 return reply.map_err(|error| error.to_string());
             }
             let command = owner

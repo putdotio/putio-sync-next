@@ -582,3 +582,80 @@ fn a_long_api_limit_is_one_problem_with_its_real_end() -> io::Result<()> {
     assert_eq!(status.lines().count(), 3, "{status}");
     Ok(())
 }
+
+#[test]
+fn a_list_during_a_plan_has_the_message_of_the_list() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let _daemon = case.pair()?;
+    case.status(&up_to_date("1 file"))?;
+    case.lab.cloud.set_link(Link {
+        delay: Duration::from_millis(400),
+        ..Link::default()
+    });
+    let busy = "Another command is running. This is the last known state.";
+    for json in [false, true] {
+        thread::scope(|scope| {
+            let plan = scope.spawn(|| case.cli(&["plan", "films"]));
+            case.status(&format!("films   1 file, up to date\n{busy}\n{SIGNED_IN}"))?;
+            if json {
+                let list = case.json("problems")?;
+                assert_eq!(
+                    (&list["message"], &list["problems"]),
+                    (&Value::Null, &json!([]))
+                );
+            } else {
+                assert_eq!(case.cli(&["problems"])?, done("No problems.\n"));
+            }
+            let plan = plan.join().expect("a plan")?;
+            assert_eq!(plan, done("No changes for films.\n"));
+            Ok::<_, io::Error>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_plan_hides_no_folder() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let _daemon = case.pair()?;
+    case.status(&up_to_date("1 file"))?;
+    for fault in [Fault::NoPage, Fault::Unavailable] {
+        case.lab.cloud.fail_call(1, fault);
+        assert_eq!(case.cli(&["plan", "films"])?.code, Some(1));
+        assert_eq!(case.cli(&["status"])?, done(&up_to_date("1 file")));
+        assert_eq!(case.cli(&["problems"])?, done("No problems.\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn broken_settings_are_named_by_every_command() -> io::Result<()> {
+    let case = Case::new(|library, remote| {
+        library.file(remote, "a.mkv", 1_000);
+    })?;
+    let daemon = case.pair()?;
+    case.status(&up_to_date("1 file"))?;
+    let notice = "Fix TOML syntax in config.toml.";
+    fs::write(case.lab.profile().join("config.toml"), "broken")?;
+    for args in [
+        &["plan", "films"][..],
+        &["folders", "retry", "films"],
+        &["folders", "pause", "films"],
+        &["folders", "restore", "films", "5"],
+    ] {
+        assert_eq!(case.cli(args)?, failed(&format!("{notice}\n")), "{args:?}");
+    }
+    daemon.call(Command::Logout)?;
+    let seen = case.json("status")?;
+    let message = seen["message"].as_str().expect("a message");
+    let why = message.strip_prefix(notice).expect("the notice first");
+    assert!(why.starts_with(" Not signed in."), "{message}");
+    assert_eq!(why.matches("Not signed in").count(), 1);
+    assert_eq!(case.cli(&["status"])?, done(&format!("{message}\n")));
+    assert_eq!(case.cli(&["problems"])?, failed(&format!("{message}\n")));
+    Ok(())
+}
