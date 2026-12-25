@@ -14,6 +14,8 @@ use sync_client::REFUSED;
 use sync_lab::Library;
 use sync_lab::installed::{IDLE, Installed, LABEL, OFF, answer, done, end, off, wait};
 
+const WHILE_LOGGED_IN: &str = "Sync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger";
+
 struct Login {
     sync: Installed,
     again: String,
@@ -274,6 +276,57 @@ impl Login {
     }
 }
 
+impl Login {
+    /// The first `add` hands its running download to systemd.
+    fn first_add(&self, always: bool) -> io::Result<()> {
+        let cloud = &self.sync.lab.cloud;
+        let (film, here) = cloud.library(|library| {
+            let movies = library.folder(0, "Movies");
+            let film = library.file(movies, "film.mkv", 3_000_000);
+            (film, library.file(movies, "here.mkv", 2_000_000))
+        });
+        let local = self.sync.home.path().join("Movies");
+        fs::create_dir(&local)?;
+        let bytes = cloud.library(|library| library.bytes(here))?;
+        fs::write(local.join("here.mkv"), bytes)?;
+        self.ok(&["start"])?;
+        self.sync.sign_in()?;
+        cloud.set_link(sync_lab::Link {
+            delay: Duration::ZERO,
+            pace: Duration::from_millis(20),
+        });
+        cloud.take_requests();
+        let path = local.display().to_string();
+        let added = self.cli(&["add", "/Movies", &path, "--yes"])?;
+        assert_eq!((added.code, &*added.err), (Some(0), ""), "{added:?}");
+        let end = if always {
+            "Downloading. You can close this terminal.\nSync starts when this computer starts.\n"
+                .into()
+        } else {
+            format!("Downloading.\n{WHILE_LOGGED_IN}\n")
+        };
+        let end = format!("Sync will start when you log in.\n{end}");
+        assert!(added.out.ends_with(&end), "{added:?}");
+        assert_eq!(self.state()?, "Installed");
+        let service = self.running("add does not hand the daemon over")?;
+        wait("the download does not go on", || {
+            Ok(local.join("film.mkv").exists())
+        })?;
+        let bytes = cloud.library(|library| library.bytes(film))?;
+        assert!(fs::read(local.join("film.mkv"))? == bytes);
+        assert_eq!(self.running("the service changed")?, service);
+        let requests = cloud.take_requests();
+        let again = format!("/download/{here}");
+        assert!(
+            !requests.iter().any(|line| line.contains(&again)),
+            "{requests:?}"
+        );
+        self.login()?;
+        self.running("no service at the login after add")?;
+        Ok(())
+    }
+}
+
 fn alive(program: &str) -> io::Result<bool> {
     let list = Process::new("ps").args(["-axwwo", "args="]).output()?;
     Ok(String::from_utf8_lossy(&list.stdout).contains(program))
@@ -336,9 +389,9 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     assert!(!login.supervised()?);
     assert_eq!(login.state()?, "Missing", "start added a service");
     let first = login.sync.services()?;
-    let hint = "Sync ends when you log out. To keep it on, run: loginctl enable-linger\n";
+    let hint = format!("{WHILE_LOGGED_IN}\n");
     let always = cfg!(target_os = "macos") || lingers()?;
-    let hint = done(if always { "" } else { hint });
+    let hint = done(if always { "" } else { &hint });
     assert_eq!(login.cli(&["autostart", "install"])?, hint);
     assert_eq!(login.state()?, "Installed");
     let handed = login.running("install does not hand the daemon over")?;
@@ -482,5 +535,8 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     assert_eq!(login.sync.services()?, [service], "remove ended Sync");
     login.login()?;
     wait("a removed service starts", || Ok(!login.supervised()?))?;
+    if cfg!(target_os = "linux") {
+        login.first_add(always)?;
+    }
     Ok(())
 }

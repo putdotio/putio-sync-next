@@ -46,9 +46,9 @@ impl Runs {
     pub fn hint(&self) -> Option<&str> {
         match self {
             Self::Always => None,
-            Self::WhileLoggedIn => {
-                Some("Sync ends when you log out. To keep it on, run: loginctl enable-linger")
-            }
+            Self::WhileLoggedIn => Some(
+                "Sync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger",
+            ),
             Self::Refused(why) => Some(why),
         }
     }
@@ -136,10 +136,14 @@ impl Autostart {
         self.state() != State::Missing
     }
 
-    /// Register the service from the next login on. This never starts or ends a daemon.
     /// The error says what to do on a system without login services. Sync works without one.
+    pub(crate) fn check(&self) -> Result<(), Failure> {
+        manager::check()
+    }
+
+    /// Register the service from the next login on. This never starts or ends a daemon.
     pub(crate) fn register(&self) -> Result<Runs, Failure> {
-        manager::check()?;
+        self.check()?;
         self.write()?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();

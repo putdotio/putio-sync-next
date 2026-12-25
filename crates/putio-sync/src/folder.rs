@@ -1,5 +1,6 @@
 //! `add` and `remove`: show what will happen, ask, then apply.
 
+use crate::autostart::Runs;
 use crate::failure::{Failure, reason};
 use crate::service::{Link, Service};
 use crate::short::{count, one_line};
@@ -256,14 +257,41 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         return Err(unexpected());
     };
     say(&summary(&added))?;
+    // Only the first folder pair, so a service that the user removed never comes back by itself.
+    let first = found
+        .folders
+        .is_some_and(|folders| folders.pairs.is_empty());
+    let login = if first { service.offer() } else { None };
+    if let Some(Ok(())) = login {
+        say("Sync will start when you log in.")?;
+    }
     confirm("Start?", yes)?;
     apply(|command| service.send(command), added.token)?;
-    // Install Service::autostart() from cli/22-login here, and announce it in `summary`.
-    say(if added.download.files > 0 {
-        "Downloading. You can close this terminal."
+    let mut text = String::from(if added.download.files > 0 {
+        "Downloading."
     } else {
-        "Started. New files arrive by themselves. You can close this terminal."
-    })
+        "Started. New files arrive by themselves."
+    });
+    let login = match login {
+        Some(Ok(())) => Some(service.install_or_join()?),
+        Some(Err(failure)) => Some(Err(failure)),
+        None => None,
+    };
+    if !matches!(login, Some(Ok(Runs::WhileLoggedIn))) {
+        text.push_str(" You can close this terminal.");
+    }
+    if let Some(result) = login {
+        let line = result.map_or_else(
+            |failure| failure.text().to_owned(),
+            |runs| {
+                let hint = runs.hint();
+                hint.unwrap_or("Sync starts when this computer starts.")
+                    .into()
+            },
+        );
+        text.push_str(&format!("\n{}", one_line(&line)));
+    }
+    say(&text)
 }
 
 fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {

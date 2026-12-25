@@ -370,6 +370,21 @@ impl Service {
         Ok(self.autostart()?.filter(Autostart::exists))
     }
 
+    /// Whether `add` can register the start at login, or why not. `None` when there is nothing to
+    /// register. macOS waits for a proof on a real login.
+    pub fn offer(&self) -> Option<Result<(), Failure>> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        match self.autostart() {
+            Ok(login) => {
+                let login = login.filter(|login| !login.exists())?;
+                Some(login.check())
+            }
+            Err(failure) => Some(Err(failure)),
+        }
+    }
+
     /// Register the start at login, and hand a running daemon over to it, so that the system
     /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
     pub fn install(&self) -> Result<Runs, Failure> {
@@ -404,6 +419,20 @@ impl Service {
             thread::sleep(POLL);
         }
         Ok(runs)
+    }
+
+    /// Install the start at login if the system can. Sync runs after this in both cases, so a
+    /// service that does not start is removed again.
+    pub fn install_or_join(&self) -> Result<Result<Runs, Failure>, Failure> {
+        let mut result = self.install();
+        if result.is_err() {
+            if let Some(login) = self.login()? {
+                login.remove()?;
+                result = Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login.".into()));
+            }
+            self.join()?;
+        }
+        Ok(result)
     }
 
     /// Start the daemon through the login service, if the user has one.

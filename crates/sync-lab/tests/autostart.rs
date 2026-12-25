@@ -5,8 +5,11 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use sync_lab::Library;
+use std::time::Duration;
 use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
+use sync_lab::{Library, Link};
+
+const WANTS: &str = ".config/systemd/user/default.target.wants";
 
 fn installed(seed: u64) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -22,8 +25,9 @@ fn script(path: &Path, text: &str) -> io::Result<()> {
 fn with_systemd(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Answer> {
     let tools = sync.root.join("tools");
     fs::create_dir_all(&tools)?;
-    let cases = format!("case \"$2\" in\n is-active) exit 3;;\n{cases}\nesac");
+    let cases = format!("case \"$2\" in\n{cases}\n is-active) exit 3;;\nesac");
     script(&tools.join("systemctl"), &cases)?;
+    script(&tools.join("loginctl"), "echo Linger=no")?;
     let path = format!("{}:/usr/bin:/bin", tools.display());
     let mut command = sync.command("putio-sync");
     answer(command.env("PATH", path).args(args).spawn()?)
@@ -83,8 +87,7 @@ fn a_service_that_systemd_does_not_start_is_not_a_success() -> io::Result<()> {
     let quoted = sync.root.with_file_name("the \"new\" one");
     fs::rename(&sync.root, &quoted)?;
     sync.root = quoted;
-    let wants = ".config/systemd/user/default.target.wants";
-    let wants = sync.home.path().join(wants);
+    let wants = sync.home.path().join(WANTS);
     fs::create_dir_all(&wants)?;
     symlink("../unit", wants.join(format!("{LABEL}.service")))?;
     let broken = "start) exit 1;;\n show) echo LoadState=bad-setting;;";
@@ -109,6 +112,156 @@ fn a_service_that_systemd_does_not_start_is_not_a_success() -> io::Result<()> {
         assert_eq!(seen, done(state));
         assert_eq!(sync.cli(&["status"])?.code, Some(0));
         sync.kill()?;
+    }
+    Ok(())
+}
+
+/// A systemd that enables and starts the unit. `before` runs before `enable`.
+fn working(sync: &Installed, before: &str) -> String {
+    let wants = sync.home.path().join(WANTS);
+    let (wants, link) = (wants.display(), format!("{LABEL}.service"));
+    let active = sync.root.join("active");
+    let (active, program) = (active.display(), sync.root.join("sync-daemon"));
+    let (program, profile) = (program.display(), sync.profile());
+    let profile = profile.display();
+    format!(
+        " is-active) [ -e '{active}' ]; exit;;
+ enable) {before}
+  echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
+ start) touch '{active}'; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
+    )
+}
+
+/// A signed-in Sync, and `/Movies` and `/Music` on put.io with one file each.
+fn signed_in(seed: u64, size: u64) -> io::Result<(Installed, u64)> {
+    let mut library = Library::new(seed);
+    let movies = library.folder(0, "Movies");
+    let film = library.file(movies, "film.mkv", size);
+    let music = library.folder(0, "Music");
+    library.file(music, "song.mp3", 10);
+    let cli = env!("CARGO_BIN_EXE_lab-cli");
+    let sync = Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    sync.start()?;
+    sync.sign_in()?;
+    Ok((sync, film))
+}
+
+const MOVIES: &str = "Download /Movies to ~/Movies: 1 file, 10 bytes.
+~/Movies does not exist yet. Sync creates it.
+Nothing on put.io will change.
+";
+const MUSIC: &str = "Download /Music to ~/Music: 1 file, 10 bytes.
+~/Music does not exist yet. Sync creates it.
+Nothing on put.io will change.
+Downloading. You can close this terminal.
+";
+
+#[test]
+fn the_first_add_hands_its_running_download_to_systemd() -> io::Result<()> {
+    let (sync, film) = signed_in(38, 3_000_000)?;
+    sync.lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(5),
+    });
+    let first = sync.services()?;
+    sync.lab.cloud.take_requests();
+    // The download runs for a while before the handover.
+    let systemd = working(&sync, "sleep 0.5");
+    let added = with_systemd(&sync, &systemd, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!((added.code, &*added.err), (Some(0), ""), "{added:?}");
+    assert!(
+        added.out.ends_with(
+            "Nothing on put.io will change.
+Sync will start when you log in.
+Downloading.
+Sync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger
+"
+        ),
+        "{added:?}"
+    );
+    sync.settles("not one service", 1)?;
+    assert_ne!(sync.services()?, first, "systemd did not take over");
+    let file = sync.home.path().join("Movies/film.mkv");
+    wait("the download does not go on", || Ok(file.exists()))?;
+    let bytes = sync.lab.cloud.library(|library| library.bytes(film))?;
+    assert!(fs::read(file)? == bytes);
+    let mut requests = sync.lab.cloud.take_requests();
+    requests.retain(|line| line.starts_with("GET https://s1.put.io/"));
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let from = requests[1].rsplit_once("bytes=").and_then(|(_, range)| {
+        let start = range.trim_end_matches('-');
+        start.parse::<u64>().ok()
+    });
+    assert!(from.is_some_and(|from| from > 100_000), "{requests:?}");
+    Ok(())
+}
+
+#[test]
+fn a_start_at_login_that_the_user_ended_stays_off() -> io::Result<()> {
+    let (sync, _) = signed_in(39, 10)?;
+    let systemd = working(&sync, "");
+    let add = |remote, local| with_systemd(&sync, &systemd, &["add", remote, local, "--yes"]);
+    let state = || with_systemd(&sync, &systemd, &["autostart", "state"]);
+    let calls = || fs::read_to_string(sync.root.join("active-calls"));
+    let added = add("/Movies", "~/Movies")?;
+    assert_eq!(added.code, Some(0), "{added:?}");
+    assert_eq!(state()?, done("Installed\n"));
+
+    fs::remove_file(
+        sync.home
+            .path()
+            .join(WANTS)
+            .join(format!("{LABEL}.service")),
+    )?;
+    assert_eq!(add("/Music", "~/Music")?, done(MUSIC));
+    assert_eq!(state()?, done("Disabled\n"));
+    // Also without any folder pair.
+    for name in ["Movies", "Music"] {
+        assert_eq!(sync.cli(&["remove", name, "--yes"])?.code, Some(0));
+    }
+    let added = add("/Movies", "~/Movies")?;
+    assert!(!added.out.contains("log in"), "{added:?}");
+    assert_eq!(state()?, done("Disabled\n"));
+
+    let folder = sync.home.path().join(".config/systemd/user");
+    fs::remove_file(folder.join(format!("{LABEL}.service")))?;
+    let added = add("/Music", "~/Music")?;
+    assert!(!added.out.contains("log in"), "{added:?}");
+    assert_eq!(state()?, done("Missing\n"));
+    assert_eq!(calls()?, "enable\n");
+    Ok(())
+}
+
+/// The folder pair is saved and Sync runs in every case.
+#[test]
+fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
+    let soon = "Sync will start when you log in.\n";
+    let after = "Run \"putio-sync start\" after each login.\n";
+    let none = format!(
+        "Sync cannot start at login by itself, because this system has no systemd for your user. {after}"
+    );
+    let refused = format!(
+        "Sync cannot start at login by itself, because systemd did not accept its service. {after}"
+    );
+    let silent = format!(
+        "Sync cannot start at login by itself, because systemd did not start its service. {after}"
+    );
+    let failed = format!(
+        "Sync runs now, but systemd did not start its service, so it may not start at login. To see why, run: systemctl --user status {LABEL}.service\n"
+    );
+    for (seed, cases, before, result) in [
+        (40, " show-environment) exit 1;;", "", none),
+        (41, " enable) exit 1;;", soon, refused),
+        (42, " start) exit 1;;", soon, failed),
+        (43, " start) ;;", soon, silent),
+    ] {
+        let (sync, _) = signed_in(seed, 10)?;
+        let added = with_systemd(&sync, cases, &["add", "/Movies", "~/Movies", "--yes"])?;
+        let end = "Downloading. You can close this terminal.\n";
+        assert_eq!(added, done(&format!("{MOVIES}{before}{end}{result}")));
+        sync.settles("not one service", 1)?;
+        let file = sync.home.path().join("Movies/film.mkv");
+        wait("nothing arrives", || Ok(file.exists()))?;
     }
     Ok(())
 }
@@ -186,10 +339,7 @@ fn a_unit_that_the_user_turned_off_is_not_called_installed() -> io::Result<()> {
     let state = || with_systemd(&sync, "", &["autostart", "state"]);
     with_systemd(&sync, "", &["autostart", "install"])?;
     assert_eq!(state()?, done("Disabled\n"));
-    let wants = sync
-        .home
-        .path()
-        .join(".config/systemd/user/default.target.wants");
+    let wants = sync.home.path().join(WANTS);
     fs::create_dir(&wants)?;
     symlink("../unit", wants.join(format!("{LABEL}.service")))?;
     assert_eq!(state()?, done("Installed\n"));

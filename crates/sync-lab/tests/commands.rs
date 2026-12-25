@@ -895,3 +895,41 @@ fn a_home_folder_that_is_not_known_is_refused() -> io::Result<()> {
     assert_eq!((settings(lab)?, fs::read_dir(home)?.count()), (original, 0));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn add_names_the_start_at_login_before_it_asks() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut library = Library::new(60);
+    let movies = library.folder(0, "Movies");
+    library.file(movies, "a.mkv", 300);
+    library.file(movies, "b.mkv", 1200);
+    let sync = Installed::new(CLI, DAEMON, library)?;
+    sync.start()?;
+    sync.sign_in()?;
+    // This systemd accepts everything and says that it runs the daemon already.
+    for name in ["systemctl", "loginctl"] {
+        let tool = sync.home.path().join(name);
+        fs::write(&tool, "#!/bin/sh\n")?;
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
+    }
+    let unit = sync.home.path().join(".config/systemd/user");
+    let question = QUESTION.replace("Start?", "Sync will start when you log in.\nStart?");
+    for (answer, result) in [
+        ("n", "Nothing changed."),
+        (
+            "y",
+            "Downloading.\nSync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger",
+        ),
+    ] {
+        assert!(!unit.exists());
+        let mut command = sync.command("putio-sync");
+        command.args(["add", "/Movies", "~/Movies"]);
+        command.env("PATH", sync.home.path());
+        let open = Terminal::run(command)?.asks("[y/N] ");
+        let (_, shown) = open.types(&format!("{answer}\n"))?;
+        assert_eq!(shown, format!("{question}{answer}\n{result}\n"));
+    }
+    assert!(unit.exists());
+    Ok(())
+}

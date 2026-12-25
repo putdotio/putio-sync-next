@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use sync_client::{Command, call};
 use tempfile::TempDir;
 
 /// The name of the login service in the lab. The one of a user is `io.put.sync`.
@@ -77,6 +78,18 @@ impl Installed {
             ".local/state"
         };
         self.home.path().join(parent).join("io.put.sync")
+    }
+
+    /// Sign the running service in, as the owner of the account would.
+    pub fn sign_in(&self) -> io::Result<()> {
+        let link = call(&self.profile(), Command::Login)?.link;
+        let link = link.ok_or_else(|| io::Error::other("Login returned no link."))?;
+        self.lab.cloud.approve(&link.code)?;
+        wait("not signed in", || {
+            let ticket = link.ticket.clone();
+            let checked = call(&self.profile(), Command::Check { ticket })?;
+            Ok(checked.account.is_some())
+        })
     }
 
     /// Every service process of this installation.
