@@ -2,6 +2,7 @@
 
 use crate::autostart::Runs;
 use crate::failure::{Failure, reason};
+use crate::hold::Hold;
 use crate::service::{Link, Service};
 use crate::short::{count, one_line};
 use crate::terminal::{say, visible};
@@ -262,36 +263,61 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         .folders
         .is_some_and(|folders| folders.pairs.is_empty());
     let login = if first { service.offer() } else { None };
-    if let Some(Ok(())) = login {
-        say("Sync will start when you log in.")?;
+    if let Some(Ok(runs)) = &login {
+        say(runs.plan())?;
     }
     confirm("Start?", yes)?;
-    apply(|command| service.send(command), added.token)?;
-    let mut text = String::from(if added.download.files > 0 {
+    let hold = matches!(login, Some(Ok(_))).then(Hold::new);
+    if hold.is_some() {
+        service.promise();
+    }
+    let applied = apply(|command| service.send(command), added.token);
+    if applied.is_err() && hold.is_some() {
+        service.forget_promise();
+    }
+    applied?;
+    hold.iter().for_each(Hold::renew);
+    let started = if added.download.files > 0 {
         "Downloading."
     } else {
         "Started. New files arrive by themselves."
-    });
-    let login = match login {
-        Some(Ok(())) => Some(service.install_or_join()?),
-        Some(Err(failure)) => Some(Err(failure)),
-        None => None,
     };
-    if !matches!(login, Some(Ok(Runs::WhileLoggedIn))) {
-        text.push_str(" You can close this terminal.");
-    }
-    if let Some(result) = login {
-        let line = result.map_or_else(
-            |failure| failure.text().to_owned(),
-            |runs| {
-                let hint = runs.hint();
-                hint.unwrap_or("Sync starts when this computer starts.")
-                    .into()
-            },
-        );
-        text.push_str(&format!("\n{}", one_line(&line)));
+    // The folder pair is saved, so nothing after this is a failure of `add`.
+    let Some(offer) = login else {
+        return say(&closing(service, started, None));
+    };
+    let login = offer.and_then(|_| service.hand_over());
+    let off = match service.status() {
+        Ok(Ok(_)) => return say(&closing(service, started, Some(login))),
+        Ok(Err(off)) => off.text(),
+        Err(failure) => failure.text().to_owned(),
+    };
+    let mut text = format!("Added. {off}");
+    if let Err(failure) = login {
+        text.push_str(&format!("\n{}", one_line(failure.text())));
     }
     say(&text)
+}
+
+/// `text` and what the user must know before they leave. `login` is the result of a handover to
+/// the start at login.
+pub fn closing(service: &Service, text: &str, login: Option<Result<Runs, Failure>>) -> String {
+    let runs =
+        login.map(|login| login.unwrap_or_else(|failure| Runs::Refused(failure.text().into())));
+    let ends = runs == Some(Runs::WhileLoggedIn) || service.ends_at_logout();
+    let stays = if ends {
+        ""
+    } else {
+        " You can close this terminal."
+    };
+    let runs = runs.or(ends.then_some(Runs::WhileLoggedIn));
+    let line = runs.map(|runs| {
+        let line = runs
+            .hint()
+            .unwrap_or("Sync starts when this computer starts.");
+        format!("\n{}", one_line(line))
+    });
+    format!("{text}{stays}{}", line.unwrap_or_default())
 }
 
 fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {

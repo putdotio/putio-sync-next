@@ -5,6 +5,7 @@ use crate::failure::{Failure, reason};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -20,6 +21,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// This name differs from the folders of the earlier `putio-sync` and of its desktop app.
 const NAME: &str = "io.put.sync";
+
+/// This file in the profile says that the start at login is promised, but not complete.
+const PROMISE: &str = "login.promised";
 
 pub struct Service {
     profile: PathBuf,
@@ -251,7 +255,9 @@ impl Service {
         if !self.profile.is_dir() {
             return Ok(Saved::Unused);
         }
-        let output = self.command(flag)?.stderr(Stdio::piped()).output();
+        let mut command = self.command(flag)?;
+        // A Ctrl-C for the client must not look like an answer.
+        let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
             Some(0) => Ok(Saved::Allowed),
@@ -265,6 +271,14 @@ impl Service {
     fn launch(&self) -> Result<Child, Failure> {
         let mut command = self.command("--background")?;
         command.stderr(Stdio::null());
+        // SAFETY: setsid is safe between fork and exec. The daemon leaves the terminal before a
+        // Ctrl-C for the client can reach it.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
         command.spawn().map_err(|error| failed(&reason(&error)))
     }
 
@@ -353,7 +367,7 @@ impl Service {
         self.create()?;
         let folder = login_folder().map_err(|_| {
             Failure::Failed(
-                "HOME is not set, so Sync cannot start at login. Set HOME, then try again.".into(),
+                "Sync cannot start at login by itself, because HOME is not set. Run \"putio-sync start\" after each login.".into(),
             )
         })?;
         let user = self.profile.metadata();
@@ -370,9 +384,9 @@ impl Service {
         Ok(self.autostart()?.filter(Autostart::exists))
     }
 
-    /// Whether `add` can register the start at login, or why not. `None` when there is nothing to
-    /// register. macOS waits for a proof on a real login.
-    pub fn offer(&self) -> Option<Result<(), Failure>> {
+    /// How Sync would run with the start at login, or why it cannot. `None` when there is nothing
+    /// to register. macOS waits for a proof on a real login.
+    pub fn offer(&self) -> Option<Result<Runs, Failure>> {
         if !cfg!(target_os = "linux") {
             return None;
         }
@@ -421,18 +435,45 @@ impl Service {
         Ok(runs)
     }
 
-    /// Install the start at login if the system can. Sync runs after this in both cases, so a
-    /// service that does not start is removed again.
-    pub fn install_or_join(&self) -> Result<Result<Runs, Failure>, Failure> {
-        let mut result = self.install();
-        if result.is_err() {
-            if let Some(login) = self.login()? {
-                login.remove()?;
-                result = Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login.".into()));
+    /// Remember that the user agreed to the start at login, so that `start` completes it after a
+    /// kill. Without this, a half registered service looks like one that the user turned off.
+    pub fn promise(&self) {
+        let _ = fs::write(self.profile.join(PROMISE), "");
+    }
+
+    pub fn forget_promise(&self) {
+        let _ = fs::remove_file(self.profile.join(PROMISE));
+    }
+
+    pub fn has_promise(&self) -> bool {
+        self.own && self.profile.join(PROMISE).exists()
+    }
+
+    /// Install the start at login if the system can. Otherwise a service that does not start is
+    /// removed again, and Sync runs without it.
+    pub fn hand_over(&self) -> Result<Runs, Failure> {
+        let result = self.install().or_else(|mut failure| {
+            if let Ok(Some(login)) = self.login() {
+                // The user stopped Sync in the meantime. That does not end the start at login.
+                if matches!(self.off(), Off::Stopped) {
+                    return Ok(login.runs());
+                }
+                failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login.".into()));
             }
-            self.join()?;
-        }
-        Ok(result)
+            // The caller asks whether Sync runs.
+            let _ = self.join_alone();
+            Err(failure)
+        });
+        self.forget_promise();
+        result
+    }
+
+    /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
+    /// SSH connection.
+    pub fn ends_at_logout(&self) -> bool {
+        // The service can run on without its file.
+        let login = self.autostart().ok().flatten();
+        login.is_some_and(|login| login.runs() == Runs::WhileLoggedIn && login.running())
     }
 
     /// Start the daemon through the login service, if the user has one.
@@ -474,6 +515,11 @@ impl Service {
         if let Some(snapshot) = self.launch_login()? {
             return Ok(snapshot);
         }
+        self.join_alone()
+    }
+
+    /// Join the service, or start it without the login service.
+    fn join_alone(&self) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + DEADLINE;
         let mut child: Option<Child> = None;
         let mut log = self.log_end();

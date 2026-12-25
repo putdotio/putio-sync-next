@@ -4,7 +4,9 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
 use sync_lab::{Library, Link};
@@ -23,14 +25,22 @@ fn script(path: &Path, text: &str) -> io::Result<()> {
 
 /// Run the client with a systemd that answers `cases` in its own way and accepts all the rest.
 fn with_systemd(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Answer> {
+    answer(command(sync, cases, args)?.spawn()?)
+}
+
+fn command(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Command> {
     let tools = sync.root.join("tools");
     fs::create_dir_all(&tools)?;
     let cases = format!("case \"$2\" in\n{cases}\n is-active) exit 3;;\nesac");
     script(&tools.join("systemctl"), &cases)?;
-    script(&tools.join("loginctl"), "echo Linger=no")?;
+    script(
+        &tools.join("loginctl"),
+        "[ -e \"$HOME/lingers\" ] && echo Linger=yes || echo Linger=no",
+    )?;
     let path = format!("{}:/usr/bin:/bin", tools.display());
     let mut command = sync.command("putio-sync");
-    answer(command.env("PATH", path).args(args).spawn()?)
+    command.env("PATH", path).args(args);
+    Ok(command)
 }
 
 #[test]
@@ -153,8 +163,10 @@ Nothing on put.io will change.
 const MUSIC: &str = "Download /Music to ~/Music: 1 file, 10 bytes.
 ~/Music does not exist yet. Sync creates it.
 Nothing on put.io will change.
-Downloading. You can close this terminal.
 ";
+const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger\n";
+const ENDS: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger\n";
+const CLOSE: &str = "You can close this terminal.\n";
 
 #[test]
 fn the_first_add_hands_its_running_download_to_systemd() -> io::Result<()> {
@@ -169,16 +181,8 @@ fn the_first_add_hands_its_running_download_to_systemd() -> io::Result<()> {
     let systemd = working(&sync, "sleep 0.5");
     let added = with_systemd(&sync, &systemd, &["add", "/Movies", "~/Movies", "--yes"])?;
     assert_eq!((added.code, &*added.err), (Some(0), ""), "{added:?}");
-    assert!(
-        added.out.ends_with(
-            "Nothing on put.io will change.
-Sync will start when you log in.
-Downloading.
-Sync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger
-"
-        ),
-        "{added:?}"
-    );
+    let end = format!("change.\n{PLAN}Downloading.\n{ENDS}");
+    assert!(added.out.ends_with(&end), "{added:?}");
     sync.settles("not one service", 1)?;
     assert_ne!(sync.services()?, first, "systemd did not take over");
     let file = sync.home.path().join("Movies/film.mkv");
@@ -213,7 +217,8 @@ fn a_start_at_login_that_the_user_ended_stays_off() -> io::Result<()> {
             .join(WANTS)
             .join(format!("{LABEL}.service")),
     )?;
-    assert_eq!(add("/Music", "~/Music")?, done(MUSIC));
+    let added = add("/Music", "~/Music")?;
+    assert_eq!(added, done(&format!("{MUSIC}Downloading.\n{ENDS}")));
     assert_eq!(state()?, done("Disabled\n"));
     // Also without any folder pair.
     for name in ["Movies", "Music"] {
@@ -235,7 +240,8 @@ fn a_start_at_login_that_the_user_ended_stays_off() -> io::Result<()> {
 /// The folder pair is saved and Sync runs in every case.
 #[test]
 fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
-    let soon = "Sync will start when you log in.\n";
+    let folder = ".config/systemd/user";
+    let locks = format!(" start) chmod 555 \"$HOME/{folder}\";;");
     let after = "Run \"putio-sync start\" after each login.\n";
     let none = format!(
         "Sync cannot start at login by itself, because this system has no systemd for your user. {after}"
@@ -251,14 +257,27 @@ fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
     );
     for (seed, cases, before, result) in [
         (40, " show-environment) exit 1;;", "", none),
-        (41, " enable) exit 1;;", soon, refused),
-        (42, " start) exit 1;;", soon, failed),
-        (43, " start) ;;", soon, silent),
+        (41, " enable) exit 1;;", PLAN, refused),
+        (42, " start) exit 1;;", PLAN, failed),
+        (43, " start) ;;", PLAN, silent),
+        (44, &locks, PLAN, String::new()),
     ] {
         let (sync, _) = signed_in(seed, 10)?;
+        let folder = sync.home.path().join(folder);
+        let mut result = result;
+        if result.is_empty() {
+            let unit = folder.join(format!("{LABEL}.service"));
+            result = format!(
+                "Sync still starts at login. Delete \"{}\". You have no permission.\n",
+                unit.display()
+            );
+        }
         let added = with_systemd(&sync, cases, &["add", "/Movies", "~/Movies", "--yes"])?;
-        let end = "Downloading. You can close this terminal.\n";
-        assert_eq!(added, done(&format!("{MOVIES}{before}{end}{result}")));
+        if folder.exists() {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?;
+        }
+        let end = format!("{MOVIES}{before}Downloading. {CLOSE}{result}");
+        assert_eq!(added, done(&end));
         sync.settles("not one service", 1)?;
         let file = sync.home.path().join("Movies/film.mkv");
         wait("nothing arrives", || Ok(file.exists()))?;
@@ -269,7 +288,11 @@ fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
 /// Then no login service can be registered.
 #[test]
 fn sync_works_without_a_folder_for_the_start_at_login() -> io::Result<()> {
-    let sync = installed(37)?;
+    let mut library = Library::new(37);
+    let movies = library.folder(0, "Movies");
+    library.file(movies, "film.mkv", 10);
+    let cli = env!("CARGO_BIN_EXE_lab-cli");
+    let sync = Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), library)?;
     let state = sync.home.path().join(".local/state");
     let cli = |args: &[&str]| {
         let mut command = sync.command("putio-sync");
@@ -291,9 +314,163 @@ fn sync_works_without_a_folder_for_the_start_at_login() -> io::Result<()> {
     assert!(
         install
             .err
-            .starts_with("HOME is not set, so Sync cannot start at login."),
+            .starts_with("Sync cannot start at login by itself, because HOME is not set."),
         "{install:?}"
     );
+    cli(&["start"])?;
+    sync.sign_in()?;
+    let local = sync.home.path().join("Movies").display().to_string();
+    let added = cli(&["add", "/Movies", &local, "--yes"])?;
+    assert_eq!((added.code, &*added.err), (Some(0), ""), "{added:?}");
+    let end = "Sync cannot start at login by itself, because HOME is not set. Run \"putio-sync start\" after each login.\n";
+    let end = format!("change.\nDownloading. {CLOSE}{end}");
+    assert!(added.out.ends_with(&end), "{added:?}");
+    Ok(())
+}
+
+/// Over SSH, a closed terminal can be the last logout.
+#[test]
+fn only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close() -> io::Result<()> {
+    let (sync, _) = signed_in(45, 10)?;
+    let systemd = working(&sync, "");
+    let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
+    let running = format!("Sync is running. {CLOSE}");
+    let ends = format!("Sync is running.\n{ENDS}");
+    assert_eq!(cli(&["start"])?, done(&running));
+    let added = cli(&["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(added, done(&format!("{MOVIES}{PLAN}Downloading.\n{ENDS}")));
+    assert_eq!(cli(&["start"])?, done(&ends));
+    let added = cli(&["add", "/Music", "~/Music", "--yes"])?;
+    assert_eq!(added, done(&format!("{MUSIC}Downloading.\n{ENDS}")));
+
+    // The service goes on after the user turned it off.
+    let folder = sync.home.path().join(".config/systemd/user");
+    fs::remove_dir_all(&folder)?;
+    assert_eq!(cli(&["start"])?, done(&ends));
+    fs::write(sync.home.path().join("lingers"), "")?;
+    assert_eq!(cli(&["start"])?, done(&running));
+
+    let (sync, _) = signed_in(46, 10)?;
+    fs::write(sync.home.path().join("lingers"), "")?;
+    let systemd = working(&sync, "");
+    let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
+    let plan = "Sync will start when this computer starts.\n";
+    let starts = "Sync starts when this computer starts.\n";
+    let added = cli(&["add", "/Movies", "~/Movies", "--yes"])?;
+    let end = format!("{MOVIES}{plan}Downloading. {CLOSE}{starts}");
+    assert_eq!(added, done(&end));
+    let added = cli(&["add", "/Music", "~/Music", "--yes"])?;
+    assert_eq!(added, done(&format!("{MUSIC}Downloading. {CLOSE}")));
+    Ok(())
+}
+
+/// Run `act` once, when the client first asks systemd for `verb`, before the answer.
+fn at(systemd: &str, verb: &str, act: &str) -> String {
+    format!(
+        " none) ;;\nesac\nif [ \"$2\" = {verb} ] && [ ! -e \"$HOME/acted\" ]; then\n touch \"$HOME/acted\"\n {act}\nfi\ncase \"$2\" in\n{systemd}"
+    )
+}
+
+/// A terminal sends its signals to every process of the client.
+#[test]
+fn a_signal_never_ends_the_handover_halfway() -> io::Result<()> {
+    for (seed, (point, name, signal)) in (47..).zip([
+        ("daemon-reload", "INT", libc::SIGINT),
+        ("enable", "HUP", libc::SIGHUP),
+        ("is-active", "TERM", libc::SIGTERM),
+        ("start", "INT", libc::SIGINT),
+        ("--is-stopped", "INT", libc::SIGINT),
+    ]) {
+        let (sync, _) = signed_in(seed, 10)?;
+        let first = sync.services()?;
+        let act = format!("kill -s {name} -- -$PPID");
+        if point == "--is-stopped" {
+            let (program, real) = (sync.root.join("sync-daemon"), sync.root.join("daemon-real"));
+            fs::rename(&program, &real)?;
+            let real = real.display();
+            script(
+                &program,
+                &format!("[ \"$2\" = {point} ] && {act}\nexec '{real}' \"$@\""),
+            )?;
+        }
+        let systemd = at(&working(&sync, ""), point, &act);
+        let mut add = command(&sync, &systemd, &["add", "/Movies", "~/Movies", "--yes"])?;
+        // SAFETY: signal is safe between fork and exec. A test run in the background can ignore
+        // these signals, and a new process inherits that.
+        unsafe {
+            add.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            })
+        };
+        let output = add.process_group(0).spawn()?.wait_with_output()?;
+        assert_eq!(output.status.signal(), Some(signal), "{point}: {output:?}");
+        let end = format!("Downloading.\n{ENDS}");
+        let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(shown.ends_with(&end), "{point}: {output:?}");
+        let state = with_systemd(&sync, "", &["autostart", "state"])?;
+        assert_eq!(state, done("Installed\n"), "{point}");
+        assert!(sync.root.join("active").exists(), "{point}");
+        wait("nothing arrives", || {
+            Ok(sync.home.path().join("Movies/film.mkv").exists())
+        })?;
+        let left = sync.services()?;
+        assert!(!left.contains(&first[0]), "{point}: no handover");
+        assert_eq!(sync.cli(&["status"])?.code, Some(0), "{point}");
+        assert!(!sync.profile().join("login.promised").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn start_completes_a_handover_that_was_killed() -> io::Result<()> {
+    let kill = "kill -s KILL $PPID; exit 1";
+    // The first question to systemd comes before the one to the user.
+    let second = format!(
+        "rm \"$HOME/acted\"; [ -e \"$HOME/asked\" ] && {{ {kill}; }}; touch \"$HOME/asked\""
+    );
+    for (seed, (point, act, state)) in (52..).zip([
+        ("show-environment", &*second, "Missing\n"),
+        ("enable", kill, "Disabled\n"),
+        ("start", kill, "Installed\n"),
+    ]) {
+        let (sync, _) = signed_in(seed, 10)?;
+        let systemd = working(&sync, "");
+        let add = ["add", "/Movies", "~/Movies", "--yes"];
+        let killed = with_systemd(&sync, &at(&systemd, point, act), &add)?;
+        assert_eq!(killed.code, None, "{point}: {killed:?}");
+        let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
+        assert_eq!(cli(&["autostart", "state"])?, done(state), "{point}");
+        let start = done(&format!("Sync is running.\n{ENDS}"));
+        assert_eq!(cli(&["start"])?, start, "{point}");
+        assert_eq!(cli(&["autostart", "state"])?, done("Installed\n"));
+        sync.settles("not one service", 1)?;
+        wait("nothing arrives", || {
+            Ok(sync.home.path().join("Movies/film.mkv").exists())
+        })?;
+        // From here on, only the user decides.
+        fs::remove_dir_all(sync.home.path().join(WANTS))?;
+        assert_eq!(cli(&["start"])?, start, "{point}");
+        assert_eq!(cli(&["autostart", "state"])?, done("Disabled\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_during_the_handover_is_no_failure_of_add() -> io::Result<()> {
+    for (seed, point) in [(55, "enable"), (56, "start")] {
+        let (sync, _) = signed_in(seed, 10)?;
+        let client = sync.root.join("putio-sync");
+        let stop = format!("'{}' stop > /dev/null", client.display());
+        let systemd = at(&working(&sync, ""), point, &stop);
+        let add = ["add", "/Movies", "~/Movies", "--yes"];
+        let added = with_systemd(&sync, &systemd, &add)?;
+        let end = format!("{MOVIES}{PLAN}Added. {OFF}");
+        assert_eq!(added, done(&end), "{point}");
+        let state = with_systemd(&sync, "", &["autostart", "state"])?;
+        assert_eq!(state, done("Installed\n"), "{point}");
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+    }
     Ok(())
 }
 

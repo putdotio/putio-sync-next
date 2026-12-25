@@ -15,6 +15,7 @@ const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
 const REACH: &str = "crates/putio-sync/src/service.rs";
+const HOLD: &str = "crates/putio-sync/src/hold.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
 const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
@@ -73,6 +74,7 @@ const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
 const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
+const LOGIN: &str = "Sync starts at login as the user was told";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
 const LEAVES: &str = "a sign-out removes the saved sign-in without starting Sync";
@@ -973,6 +975,38 @@ const BUGS: &[Bug] = &[
         to: "if false && shown(&again) != shown(&removed)",
         catch: Catch::Test("commands", "remove_works_while_sync_is_stopped_and_starts_nothing"),
     },
+    Bug {
+        breaks: LOGIN,
+        name: "add says that a terminal can close whose logout ends Sync",
+        file: FOLDER,
+        from: "let stays = if ends {",
+        to: "let stays = if false {",
+        catch: Catch::Test("autostart", "only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a start at login that the user turned off comes back",
+        file: REACH,
+        from: "login.filter(|login| !login.exists())?",
+        to: "login?",
+        catch: Catch::Test("autostart", "a_start_at_login_that_the_user_ended_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a signal ends the handover halfway",
+        file: HOLD,
+        from: "libc::SIG_BLOCK",
+        to: "libc::SIG_UNBLOCK",
+        catch: Catch::Test("autostart", "a_signal_never_ends_the_handover_halfway"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "start leaves a killed handover as it is",
+        file: REACH,
+        from: "self.own && self.profile.join(PROMISE).exists()",
+        to: "false && self.own && self.profile.join(PROMISE).exists()",
+        catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
+    },
 ];
 
 impl Bug {
@@ -1177,7 +1211,11 @@ fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
 /// `only` picks the bugs with that text in their name, and `shard` one part of those.
 pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
     tear()?;
-    let bugs: Vec<_> = BUGS.iter().filter(|bug| bug.name.contains(only)).collect();
+    // These tests replace systemd.
+    let runs =
+        |bug: &&Bug| cfg!(target_os = "linux") || !matches!(bug.catch, Catch::Test("autostart", _));
+    let named = |bug: &&Bug| bug.name.contains(only);
+    let bugs: Vec<_> = BUGS.iter().filter(runs).filter(named).collect();
     if bugs.is_empty() {
         return Err(format!("No planted bug has {only:?} in its name."));
     }

@@ -898,7 +898,8 @@ fn a_home_folder_that_is_not_known_is_refused() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn add_names_the_start_at_login_before_it_asks() -> io::Result<()> {
+fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::Result<()> {
+    const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger";
     use std::os::unix::fs::PermissionsExt;
     let mut library = Library::new(60);
     let movies = library.folder(0, "Movies");
@@ -914,20 +915,33 @@ fn add_names_the_start_at_login_before_it_asks() -> io::Result<()> {
         fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
     }
     let unit = sync.home.path().join(".config/systemd/user");
-    let question = QUESTION.replace("Start?", "Sync will start when you log in.\nStart?");
+    let question = QUESTION.replace("Start?", &format!("{PLAN}\nStart?"));
     for (answer, result) in [
         ("n", "Nothing changed."),
         (
             "y",
-            "Downloading.\nSync starts when you log in and ends when you log out. To keep it on, run: loginctl enable-linger",
+            "^CDownloading.\nSync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger",
         ),
     ] {
         assert!(!unit.exists());
         let mut command = sync.command("putio-sync");
         command.args(["add", "/Movies", "~/Movies"]);
         command.env("PATH", sync.home.path());
-        let open = Terminal::run(command)?.asks("[y/N] ");
-        let (_, shown) = open.types(&format!("{answer}\n"))?;
+        let mut open = Terminal::run(command)?.asks("[y/N] ");
+        if answer == "y" {
+            // Press Ctrl-C while Sync still checks the folder pair at put.io.
+            sync.lab.cloud.set_link(Link {
+                delay: Duration::from_secs(1),
+                pace: Duration::ZERO,
+            });
+            open.press(b"y\n")?;
+            wait("no check at put.io", || sync.lab.cloud.open() > 0);
+            open.press(b"\x03")?;
+        } else {
+            open.press(b"n\n")?;
+        }
+        let (status, shown) = open.ends()?;
+        assert_eq!(status.signal(), (answer == "y").then_some(libc::SIGINT));
         assert_eq!(shown, format!("{question}{answer}\n{result}\n"));
     }
     assert!(unit.exists());
