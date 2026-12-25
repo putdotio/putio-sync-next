@@ -295,6 +295,7 @@ impl Owner {
         };
         let mut snapshot = crate::service::glance(profile, self.listing.catalog(), None, warning)?;
         snapshot.account = self.account();
+        snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
         Ok(snapshot)
     }
@@ -353,10 +354,13 @@ impl Owner {
         let catalog = self.scan(account, &[FileId::new(remote)], scope).await?;
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let route = match auth.client.account().await {
-            Ok(account) => super::Route {
-                transport: auth.transport.clone(),
-                account: account.into(),
-            },
+            Ok(account) => {
+                auth.name(&account);
+                super::Route {
+                    transport: auth.transport.clone(),
+                    account: account.into(),
+                }
+            }
             Err(error) => return Err(auth.failure(error)),
         };
         Ok((catalog, route))
@@ -452,6 +456,7 @@ impl Owner {
             }
             Command::Check { ticket } => {
                 auth.poll(ticket, now).await?;
+                auth.learn_name().await;
                 self.finish_login(profile).await?;
                 Command::Snapshot
             }
@@ -555,6 +560,7 @@ impl Owner {
         }
         snapshot.link = link;
         snapshot.account = self.account();
+        snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
         Ok(snapshot)
     }

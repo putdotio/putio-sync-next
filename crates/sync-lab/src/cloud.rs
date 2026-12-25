@@ -130,6 +130,7 @@ struct State {
     stuck: Option<String>,
     damaged: Option<String>,
     refused_files: HashMap<u64, StatusCode>,
+    nameless: bool,
     hiding: bool,
     overwrites: bool,
     renames: bool,
@@ -199,6 +200,7 @@ impl Cloud {
             stuck: None,
             damaged: None,
             refused_files: HashMap::new(),
+            nameless: false,
             hiding: false,
             overwrites: false,
             renames: false,
@@ -294,6 +296,11 @@ impl Cloud {
     /// Flip one bit in every reply with the bytes of files with this name.
     pub fn damage_file(&self, name: Option<&str>) {
         lock(&self.state).damaged = name.map(Into::into);
+    }
+
+    /// Refuse every request for the account name and the download token.
+    pub fn refuse_name(&self, refuse: bool) {
+        lock(&self.state).nameless = refuse;
     }
 
     /// Answer every download of this file with this status, although listings still show it.
@@ -898,9 +905,14 @@ impl State {
                     Err(_) => Some(refuse(StatusCode::NOT_FOUND, "NotFound")),
                 }
             }
+            ("GET", "account/info") if self.nameless => {
+                Some(refuse(StatusCode::SERVICE_UNAVAILABLE, "Unavailable"))
+            }
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
-                ok(json!({"status": "OK", "info": {"user_id": ACCOUNT, "download_token": token}}))
+                ok(
+                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": "altay", "download_token": token}}),
+                )
             }
             ("GET", path) => {
                 let id = path.strip_prefix("files/")?.parse().ok()?;

@@ -206,6 +206,7 @@ impl<'a> Wakeups<'a> {
             return Ok(None);
         }
         let clock = || auth.transport.now();
+        let user = auth.user();
         let inbox = self.inbox;
         self.next(
             profile,
@@ -225,6 +226,7 @@ impl<'a> Wakeups<'a> {
                         catalog,
                         session: Some(&|snapshot| {
                             snapshot.account = Some(account);
+                            snapshot.user.clone_from(&user);
                             super::dispatch::warn_if_limited(snapshot, auth.transport.ready());
                         }),
                     },

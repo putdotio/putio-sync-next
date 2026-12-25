@@ -8,7 +8,7 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
@@ -89,6 +89,7 @@ mod tests {
                     stopped: false,
                     operation: None,
                     account: Some(account),
+                    user: None,
                     link: None,
                     revision,
                     download_limit_kib: 100,
@@ -118,17 +119,17 @@ mod tests {
     fn framing_rejects_truncation_version_drift_and_excess_bytes() -> io::Result<()> {
         let mut encoded = Vec::new();
         send(&mut encoded, Command::Snapshot)?;
-        assert_eq!(encoded, b"[10,\"Snapshot\"]\n");
+        assert_eq!(encoded, b"[11,\"Snapshot\"]\n");
         for input in [
             b"[9,\"Snapshot\"]\n".as_slice(),
             b"[11,{\"Later\":1}]\n",
-            b"[10,\"Snapshot\"]",
+            b"[11,\"Snapshot\"]",
         ] {
             let (reader, mut writer) = io::pipe()?;
             writer.write_all(input)?;
             drop(writer);
             let error = receive::<Command>(reader).unwrap_err();
-            let other_version = !input.starts_with(b"[10,");
+            let other_version = !input.starts_with(b"[11,");
             assert_eq!(error.kind() == io::ErrorKind::Unsupported, other_version);
         }
         let mut padded = vec![b' '; MAX_FRAME - encoded.len()];

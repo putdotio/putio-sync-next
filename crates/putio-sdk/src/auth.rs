@@ -48,6 +48,8 @@ pub struct Session {
 pub struct Account {
     /// Stable identifier for account-scoped state.
     pub user_id: u64,
+    /// The name that the user knows. Not checked: it can hold any text.
+    pub username: Option<String>,
     download_token: String,
 }
 
@@ -159,6 +161,7 @@ impl<T: Transport> Client<T> {
         }
         Ok(Account {
             user_id: positive(&info["user_id"])?,
+            username: info["username"].as_str().map(Into::into),
             download_token: token.into(),
         })
     }

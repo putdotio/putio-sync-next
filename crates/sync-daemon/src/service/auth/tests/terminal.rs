@@ -707,7 +707,15 @@ fn terminal_link_confirm_switch_and_logout() -> io::Result<()> {
     let settings = profile.join("config.toml");
     fs::write(&settings, config)?;
     fs::write(profile.join("proposed"), &proposed)?;
-    let link = |user| [ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, user)];
+    let named = r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#;
+    let link = |user| {
+        [
+            ok(START, CODE),
+            ok(CHECK, GRANT),
+            ok(VALIDATE, user),
+            ok("GET /v2/account/info?download_token=1", named),
+        ]
+    };
     let api = Server::new(
         link(USER)
             .into_iter()

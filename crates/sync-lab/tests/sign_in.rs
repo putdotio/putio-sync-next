@@ -376,3 +376,47 @@ fn a_refusal_from_a_server_in_between_does_not_end_the_tries() -> io::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn a_sign_in_by_the_user_learns_the_name_and_works_without_it() -> io::Result<()> {
+    let lab = Lab::new(DAEMON, Library::new(19))?;
+    let asked = || {
+        let requests = lab.cloud.take_requests().into_iter();
+        requests
+            .filter(|line| line.contains("account/info"))
+            .count()
+    };
+    let daemon = lab.daemon()?;
+    lab.cloud.refuse_name(true);
+    let signed_in = daemon.sign_in(&lab.cloud)?;
+    assert_eq!((signed_in.account, signed_in.user), (Some(ACCOUNT), None));
+    lab.cloud.refuse_name(false);
+    daemon.call(Command::Logout)?;
+    asked();
+    let signed_in = daemon.sign_in(&lab.cloud)?;
+    assert_eq!(signed_in.user.as_deref(), Some("altay"));
+    assert_eq!(asked(), 1);
+    assert_eq!(daemon.call(Command::Logout)?.user, None);
+    Ok(())
+}
+
+/// Only a sign-in by the user asks for the name. Later it comes with a check of a folder pair.
+#[test]
+fn an_automatic_sign_in_gets_the_name_from_the_first_folder_check() -> io::Result<()> {
+    let mut library = Library::new(19);
+    let remote = library.folder(0, "Films");
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let snapshot = daemon.call(Command::Snapshot)?;
+    assert_eq!((snapshot.account, snapshot.user), (Some(ACCOUNT), None));
+    let requests = lab.cloud.take_requests();
+    assert!(!requests.iter().any(|line| line.contains("account/info")));
+    daemon.pair("films", &lab.local("films")?, remote)?;
+    let end = Instant::now() + LATE;
+    while daemon.call(Command::Snapshot)?.user.as_deref() != Some("altay") {
+        assert!(Instant::now() < end, "no name");
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}

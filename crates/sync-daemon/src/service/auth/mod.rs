@@ -48,6 +48,8 @@ pub(super) struct Auth {
     piped: Option<AccessToken>,
     state: State,
     next_login: Option<Instant>,
+    /// The last known name of an account.
+    named: Option<(u64, String)>,
 }
 
 /// The credential cannot work again.
@@ -142,6 +144,7 @@ impl Auth {
             piped: None,
             state: State::Trying(0),
             next_login: None,
+            named: None,
         }
     }
 
@@ -179,6 +182,26 @@ impl Auth {
             State::Active(session) => Some(session.user_id),
             _ => None,
         }
+    }
+
+    fn name(&mut self, account: &putio_sdk::Account) {
+        let name = account.username.clone();
+        self.named = name.map(|name| (account.user_id, name));
+    }
+
+    /// Ask for the name right after a sign-in by the user, who can do without it.
+    async fn learn_name(&mut self) {
+        if self.account().is_some()
+            && let Ok(account) = self.client.account().await
+        {
+            self.name(&account);
+        }
+    }
+
+    /// The name of the signed-in user.
+    pub(super) fn user(&self) -> Option<String> {
+        let (account, name) = self.named.as_ref()?;
+        (self.account() == Some(*account)).then(|| name.clone())
     }
 
     fn vault(&self) -> io::Result<&dyn Vault> {
