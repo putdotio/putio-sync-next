@@ -497,7 +497,7 @@ impl Settings {
             let file = known.file;
             Some((id, Away { path, file }))
         });
-        let away: BTreeMap<_, _> = away.collect();
+        let mut away: BTreeMap<_, _> = away.collect();
         let mut arrived = Vec::new();
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
@@ -626,6 +626,25 @@ impl Settings {
             for next in renewed.remove(&directory.parent).into_iter().flatten() {
                 if next.directory == directory && next.identity == key {
                     saved.rebind(next.from, &next.mapping, next.file);
+                }
+            }
+            if subfolder.is_some()
+                && !away.is_empty()
+                && let Some(folder) = &handle
+            {
+                for (id, file) in &saved.files {
+                    let version = catalog.version(*id);
+                    if away.contains_key(id)
+                        && !moves.staying.contains(id)
+                        && catalog.lists(directory.parent, *id)
+                        && version.is_some_and(|version| version != file.content.version)
+                        && let Some(stamp) = stamps.get(&file.identity)
+                        && local::born_after(folder, stamp)
+                    {
+                        // The file left with the deleted folder and belongs to the user now.
+                        away.remove(id);
+                        observed.sizes.remove(&file.identity);
+                    }
                 }
             }
             let folder_deleted = handle.is_none()
