@@ -26,7 +26,8 @@ impl Owner {
             Err(error) if is_too_large(&error) => {
                 return Ok(Answer::Refused(Refusal::TooLarge));
             }
-            result => self.install(profile, result)?,
+            Ok(catalog) => self.install(profile, Ok(catalog))?,
+            Err(error) => return Err(self.failed(profile, error)),
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
         match profile.add(catalog, remote, local) {

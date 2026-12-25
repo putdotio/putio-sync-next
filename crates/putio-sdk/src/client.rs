@@ -226,6 +226,7 @@ impl<T: Transport> Client<T> {
         {
             Some("invalid_token" | "INVALID_TOKEN" | "TOKEN_EXPIRED") => ApiCode::InvalidToken,
             Some("invalid_scope") => ApiCode::InvalidScope,
+            Some("FileNotFound" | "NotFound") => ApiCode::FileNotFound,
             Some("FILE_LOST") => ApiCode::FileLost,
             Some("FILE_NOT_READY") => ApiCode::FileNotReady,
             _ => ApiCode::Other,

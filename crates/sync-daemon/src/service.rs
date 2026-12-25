@@ -296,6 +296,12 @@ fn serve(
                     snapshot
                 })
                 .map_err(|error| error.to_string());
+            let planned = match &command {
+                Command::Plan { name, .. } | Command::RestoreDeleted { name, .. } => {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
             let again = match &command {
                 Command::Retry { name, .. } => Some((name.clone(), true)),
                 Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
@@ -305,7 +311,14 @@ fn serve(
             let result = runtime
                 .block_on(attend(&inbox, Some(response), &pending, work))
                 .map_err(str::to_owned)
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                .and_then(|result| {
+                    result.map_err(|error| {
+                        // Look often from now on, because the user can restore the folder.
+                        let lost = planned.filter(|_| auth::is_gone(&error));
+                        lost.iter().for_each(|name| fetches.check_now(name));
+                        error.to_string()
+                    })
+                });
             match (&result, &again) {
                 (Ok(_), Some((name, true))) => fetches.retry(name),
                 (Ok(_), Some((name, false))) => fetches.check_now(name),
@@ -359,7 +372,7 @@ fn sign_in(
         Err(_) => return Ok(()),
     }
     let mut pending = owner.glance(profile)?;
-    pending.warning = Some("Verifying remote folders.".into());
+    pending.warning = Some("Looking for your folders on put.io...".into());
     let scan = owner.resume(profile);
     match runtime.block_on(attend(inbox, None, &Ok(pending), scan)) {
         Ok(Err(error)) => Err(io::Error::other(format!("Folders paused: {error}"))),

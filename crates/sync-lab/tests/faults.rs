@@ -10,7 +10,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const DROPPED: &str = "The connection to put.io failed.";
 const REFUSED: &str = "put.io is unavailable (HTTP 503).";
 const INCOMPLETE: &str = "put.io sent an incomplete or unexpected reply.";
-const LIMITED: &str = "Rate limited";
+const LIMITED: &str = "asked for a pause";
 const EXPIRED: &str = "This list expired. Run the command again.";
 const MARKER: &str = ".putio-sync-root";
 const LANES: usize = 8;
@@ -91,7 +91,8 @@ impl Films {
         assert!((at + 1..=at + LANES).contains(&sent), "{fault:?}: {sent}");
         let snapshot = self.daemon.call(Command::Snapshot)?;
         assert_eq!(snapshot.account, Some(ACCOUNT));
-        assert!(snapshot.warning.is_some_and(|text| text.contains(message)));
+        let folders = snapshot.folders.expect("the last good list");
+        assert_eq!(folders.pairs[0].unavailable, None);
         let more = Command::More {
             token: list.token,
             after: 0,
@@ -244,7 +245,7 @@ fn stop_and_start_hold_across_a_restart() -> io::Result<()> {
         films.daemon = films.lab.headless(&films.lab.cloud.token())?;
         if stopped {
             let error = films.daemon.plan("films").unwrap_err().to_string();
-            assert!(error.contains("Sync stopped."), "{error}");
+            assert!(error.contains("Sync is stopped."), "{error}");
         } else {
             films.assert_plans()?;
         }

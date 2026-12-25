@@ -95,6 +95,7 @@ pub struct Library {
     next: u64,
     clock: u64,
     nodes: BTreeMap<u64, Node>,
+    trash: BTreeMap<u64, Node>,
 }
 
 impl Library {
@@ -104,6 +105,7 @@ impl Library {
             next: 1,
             clock: 0,
             nodes: BTreeMap::new(),
+            trash: BTreeMap::new(),
         }
     }
 
@@ -275,9 +277,19 @@ impl Library {
         Ok(())
     }
 
+    /// Bring a removed item and everything inside it back, with the same IDs.
+    pub fn restore(&mut self, id: u64) -> io::Result<()> {
+        let node = self.trash.remove(&id).ok_or(io::ErrorKind::NotFound)?;
+        self.nodes.insert(id, node);
+        let inside = self.trash.iter().filter(|(_, node)| node.parent == id);
+        let inside: Vec<_> = inside.map(|(id, _)| *id).collect();
+        inside.into_iter().try_for_each(|id| self.restore(id))
+    }
+
     /// Remove one item and everything inside it.
     pub fn remove(&mut self, id: u64) -> io::Result<()> {
-        self.nodes.remove(&id).ok_or(io::ErrorKind::NotFound)?;
+        let node = self.nodes.remove(&id).ok_or(io::ErrorKind::NotFound)?;
+        self.trash.insert(id, node);
         let children: Vec<_> = self.children(id).map(|(id, _)| id).collect();
         children.into_iter().try_for_each(|id| self.remove(id))
     }
