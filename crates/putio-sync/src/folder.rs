@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
-use sync_client::{Addition, Amount, Answer, Command, Found, Removal, Skipped, Snapshot};
+use sync_client::{Addition, Amount, Answer, Command, Found, Refusal, Removal, Skipped, Snapshot};
 
 fn failed(text: impl ToString) -> Failure {
     Failure::Failed(one_line(&text.to_string()))
@@ -82,7 +82,8 @@ fn apply(
 /// The absolute form of a typed path. The service follows the links in it.
 fn absolute(typed: &str) -> Result<PathBuf, Failure> {
     let unusable = |error| failed(format!("Cannot use \"{typed}\". {}", reason(&error)));
-    let home = env::var_os("HOME").filter(|home| !home.is_empty());
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = home.filter(|home| home.is_absolute());
     let mut path = env::current_dir().map_err(unusable)?;
     let mut rest = Path::new(typed);
     if typed.starts_with('~') && !rest.starts_with("~") {
@@ -90,8 +91,12 @@ fn absolute(typed: &str) -> Result<PathBuf, Failure> {
             "Cannot use \"{typed}\". Write the whole path of the folder, or \"./{typed}\" if this is its name."
         )));
     }
-    if let (Ok(below), Some(home)) = (rest.strip_prefix("~"), home) {
-        path.push(home);
+    if let Ok(below) = rest.strip_prefix("~") {
+        path = home.ok_or_else(|| {
+            failed(format!(
+                "Cannot use \"{typed}\", because HOME is not set to a folder. Write the whole path of the folder."
+            ))
+        })?;
         rest = below;
     }
     for part in rest.components() {
@@ -295,14 +300,22 @@ fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {
 pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
     check_filled(&[name])?;
     check_terminal(yes)?;
-    let mut link = service.link()?;
+    let open = || {
+        service.link()?.ok_or_else(|| {
+            failed(Refusal::NoPair {
+                name: name.to_owned(),
+                known: Vec::new(),
+            })
+        })
+    };
+    let mut link = open()?;
     let mut removed = removal(&mut link, name)?;
     let step = link.is_step();
     // Nothing owns the profile while the question is open.
     drop(link);
     say(&farewell(&removed))?;
     confirm("Remove?", yes)?;
-    let mut link = service.link()?;
+    let mut link = open()?;
     // The preview of a process or service that has ended is gone.
     if step || link.is_step() {
         let again = removal(&mut link, name)?;

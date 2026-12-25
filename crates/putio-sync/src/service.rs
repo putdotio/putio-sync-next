@@ -276,8 +276,8 @@ impl Service {
     }
 
     /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
-    /// saved state and ends with the link.
-    pub fn link(&self) -> Result<Link<'_>, Failure> {
+    /// saved state and ends with the link. `None` when Sync never ran here, and that stays so.
+    pub fn link(&self) -> Result<Option<Link<'_>>, Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
             let mut link = Link {
@@ -285,17 +285,18 @@ impl Service {
                 step: None,
             };
             if self.ask(Command::Snapshot)?.is_some() {
-                return Ok(link);
+                return Ok(Some(link));
             }
             match self.saved("--is-stopped")? {
                 Saved::Busy => (),
                 Saved::Stopped => {
                     link.step = Some(self.step()?);
                     if link.opens()? {
-                        return Ok(link);
+                        return Ok(Some(link));
                     }
                 }
-                Saved::Allowed | Saved::Unused => return Ok(link),
+                Saved::Allowed => return Ok(Some(link)),
+                Saved::Unused => return Ok(None),
             }
             thread::sleep(POLL);
         }

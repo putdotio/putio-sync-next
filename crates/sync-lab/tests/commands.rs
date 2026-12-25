@@ -844,3 +844,47 @@ fn a_stop_during_the_question_does_not_lose_the_answer() -> io::Result<()> {
     assert_eq!(sync.lab.cloud.take_requests(), [""; 0]);
     Ok(())
 }
+
+#[test]
+fn remove_before_the_first_start_creates_and_starts_nothing() -> io::Result<()> {
+    let sync = Installed::new(CLI, DAEMON, Library::new(64))?;
+    let text = "There is no folder named Movies, and no other one to remove.\n";
+    let path = sync.lab.profile().to_string_lossy().into_owned();
+    for profile in [&[][..], &["--profile", &path]] {
+        let answer = sync.cli(&[profile, &["remove", "Movies", "--yes"]].concat())?;
+        assert_eq!(
+            (answer.code, &*answer.out, &*answer.err),
+            (Some(1), "", text)
+        );
+    }
+    assert!(sync.services()?.is_empty());
+    assert!(!sync.profile().exists());
+    assert_eq!(fs::read_dir(sync.lab.profile())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_home_folder_that_is_not_known_is_refused() -> io::Result<()> {
+    let setup = setup(65)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let _daemon = start(&setup)?;
+    let original = settings(lab)?;
+    for value in [None, Some(""), Some("here")] {
+        for local in ["~", "~/Movies"] {
+            let mut command = client(lab, home, &["add", "/Movies", local, "--yes"]);
+            command
+                .env_remove("HOME")
+                .envs(value.map(|value| ("HOME", value)));
+            let output = command.output()?;
+            let expected = format!(
+                "Cannot use \"{local}\", because HOME is not set to a folder. Write the whole path of the folder.\n"
+            );
+            assert_eq!(
+                (output.status.code(), text(&output.stderr)),
+                (Some(1), expected)
+            );
+        }
+    }
+    assert_eq!((settings(lab)?, fs::read_dir(home)?.count()), (original, 0));
+    Ok(())
+}
