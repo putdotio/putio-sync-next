@@ -9,7 +9,7 @@ use std::time::Duration;
 const NEW: &[u8] = b"new bytes";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum State {
+pub(super) enum State {
     Allocated,
     Staged,
     Verified,
@@ -46,7 +46,7 @@ impl Damage {
 impl Pair {
     /// One automatic download that stopped in this state, staged next to the profile or in the
     /// private folder of another volume.
-    fn stopped(state: State, apart: bool) -> io::Result<(Self, String, PathBuf)> {
+    pub(super) fn stopped(state: State, apart: bool) -> io::Result<(Self, String, PathBuf)> {
         let mut pair = Self::new(&[(2, "a", NEW)])?;
         let (request, stage) = pair.stop_at(state, apart)?;
         Ok((pair, request, stage))
@@ -58,7 +58,7 @@ impl Pair {
         Ok((request, stage))
     }
 
-    fn request_in(&mut self, apart: bool) -> io::Result<String> {
+    pub(super) fn request_in(&mut self, apart: bool) -> io::Result<String> {
         OTHER_DEVICE.set(apart);
         let request = self.request(2);
         OTHER_DEVICE.set(false);

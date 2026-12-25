@@ -800,6 +800,7 @@ impl Profile {
         }
         for _ in 0..DELETIONS {
             let Some(request) = self.running.leftovers.pop_first() else {
+                self.clear_left()?;
                 return Ok(false);
             };
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;

@@ -1,14 +1,20 @@
+mod addition;
 mod catalog;
 mod config;
+mod left;
 mod local;
 mod moves;
 mod plan;
 mod seen;
 
+pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, place};
+pub(crate) use addition::{folder_name, forbid, free, known, pair_name, with_pair, without_pair};
+use addition::{named, unusable};
 pub(crate) use catalog::Age;
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
+pub(crate) use left::Left;
 pub(crate) use local::{
     Outcome, Root, Staging, Stamp, Volume, capture, create_folders, descendant, destination_parent,
     directory_key, first_missing, read_existing, receipt, volume,
@@ -207,9 +213,12 @@ impl ReviewPlan {
 }
 
 fn overlap(name: &str, other: &str, side: &str) -> io::Error {
-    io::Error::other(format!(
-        "{name} overlaps {other}. Choose separate {side} folders."
-    ))
+    let reason = match side {
+        "remote" => Forbidden::RemoteOverlap(other.to_owned()),
+        _ => Forbidden::LocalOverlap(other.to_owned()),
+    };
+    let text = format!("{name} overlaps {other}. Choose separate {side} folders.");
+    forbid(reason, io::Error::other(text))
 }
 
 impl Bindings {
@@ -385,6 +394,7 @@ impl Preview {
         mut current: Accounts,
         mut next: Accounts,
         bindings: &Bindings,
+        create: bool,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
@@ -406,9 +416,13 @@ impl Preview {
         };
         if plan.rebind {
             for (name, pair) in &previous.pairs {
-                catalog.directory(pair.remote)?;
+                let other = |error: io::Error| {
+                    let reason = Forbidden::OtherPair(name.clone(), error.to_string());
+                    forbid(reason, io::Error::other(format!("{name}: {error}")))
+                };
+                catalog.directory(pair.remote).map_err(other)?;
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
-                    .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+                    .map_err(other)?;
                 roots.insert(name.clone(), root);
             }
         }
@@ -429,10 +443,15 @@ impl Preview {
                 .map(|(key, _)| saved_pair(key))
                 .transpose()?;
             let (root, dir) = match existing {
-                Some(binding) => binding.inspect(&pair.local, profile),
-                None => Root::inspect(&pair.local, profile, None),
+                Some(binding) => binding
+                    .inspect(&pair.local, profile)
+                    .map(|(root, dir)| (root, Some(dir))),
+                None if create => Root::expect(&pair.local, profile),
+                None => {
+                    Root::inspect(&pair.local, profile, None).map(|(root, dir)| (root, Some(dir)))
+                }
             }
-            .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+            .map_err(|e| named(name, &unusable(&pair.local, e)))?;
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
                     let saved = bindings.0.get(other).and_then(|m| m.get(key));
@@ -441,9 +460,8 @@ impl Preview {
                         || saved.is_some_and(|b| b.root.overlaps(&root))
                         || (existing.is_none() && root.overlaps_location(&spec.local))
                     {
-                        return Err(io::Error::other(format!(
-                            "{name}: choose a folder separate from other accounts."
-                        )));
+                        let text = format!("{name}: choose a folder separate from other accounts.");
+                        return Err(forbid(Forbidden::OtherAccount, io::Error::other(text)));
                     }
                 }
             }
@@ -470,7 +488,9 @@ impl Preview {
             roots.insert(name.clone(), root);
             handles.insert(name.clone(), dir);
         }
-        for name in settings.pairs.keys() {
+        let (new, kept): (Vec<_>, Vec<_>) =
+            (settings.pairs.keys()).partition(|name| plan.reviewed.contains(*name));
+        for name in new.into_iter().chain(kept) {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
@@ -487,20 +507,17 @@ impl Preview {
                     excluded,
                 });
             };
-            local::walk(
-                dir,
-                Path::new(""),
-                &filters,
-                saved[name].staging.as_ref(),
-                true,
-                &mut |path, kind, _| {
+            let staging = saved[name].staging.as_ref();
+            let mut visit =
+                |path: &Path, kind: rustix::fs::FileType, _: &rustix::fs::Stat| -> io::Result<()> {
                     use rustix::fs::FileType;
                     if !matches!(kind, FileType::Directory | FileType::RegularFile)
                         && !filters.excluded(path)
                     {
-                        return Err(io::Error::other(format!(
-                            "Exclude the link or special file {path:?} before previewing."
-                        )));
+                        let text =
+                            format!("Exclude the link or special file {path:?} before previewing.");
+                        let reason = Forbidden::Link(path.to_owned());
+                        return Err(forbid(reason, io::Error::other(text)));
                     }
                     budget.charge(path)?;
                     let directory = kind == FileType::Directory;
@@ -511,9 +528,11 @@ impl Preview {
                     };
                     observe(path, directory, None, excluded);
                     Ok(())
-                },
-            )
-            .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+                };
+            if let Some(dir) = dir {
+                local::walk(dir, Path::new(""), &filters, staging, true, &mut visit)
+                    .map_err(|e| named(name, &forbid(Forbidden::Contents(e.to_string()), e)))?;
+            }
             for item in catalog.below(pair.remote, pair.remote, true, &filters)? {
                 if !item.hidden {
                     observe(item.path, item.node.directory, Some(item.id), item.excluded);
@@ -541,14 +560,41 @@ impl Preview {
         })
     }
 
+    /// The end of one pair. This needs neither put.io nor the drive of the pair.
+    pub(crate) fn without(
+        mut current: Accounts,
+        bindings: &Bindings,
+        account: u64,
+        name: &str,
+    ) -> io::Result<Self> {
+        let mut settings = current.remove(&account).unwrap_or_default();
+        let mut bindings = bindings.clone();
+        settings.pairs.remove(name);
+        if let Some(pairs) = bindings.0.get_mut(&account) {
+            pairs.remove(name);
+        }
+        bindings.0.retain(|_, pairs| !pairs.is_empty());
+        Ok(Self {
+            settings,
+            reviewed: BTreeSet::new(),
+            removed: vec![name.to_owned()],
+            observations: Vec::new(),
+            bindings,
+            catalog: Catalog::new(account, [])?,
+        })
+    }
+
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {
         if let Some(pairs) = self.bindings.0.get_mut(&self.catalog.account) {
             for (name, binding) in pairs {
                 if !self.reviewed.contains(name) {
                     continue;
                 }
-                let (current, dir) =
-                    Root::inspect(&self.settings.pairs[name].local, profile, None)?;
+                let local = &self.settings.pairs[name].local;
+                if binding.root.is_new() {
+                    binding.root = binding.root.create(local, profile)?;
+                }
+                let (current, dir) = Root::inspect(local, profile, None)?;
                 if current != binding.root {
                     return Err(io::Error::other("Folder changed. Preview again."));
                 }

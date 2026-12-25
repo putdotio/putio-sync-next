@@ -1,3 +1,4 @@
+mod adding;
 mod catalog;
 mod clock;
 mod dispatch;

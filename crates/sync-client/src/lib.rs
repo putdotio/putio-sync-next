@@ -7,7 +7,7 @@ mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
-pub use answer::{Answer, Found};
+pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
 #[cfg(unix)]
 pub use unix::{Responder, SOCKET, call, check_profile, received, request, respond};
 
@@ -61,6 +61,18 @@ pub enum Command {
     /// Find a put.io folder by its path from the root.
     Find {
         path: String,
+    },
+    /// Preview a new download-only folder pair. A missing local folder is not an error.
+    Add {
+        account: u64,
+        remote: u64,
+        local: PathBuf,
+    },
+    /// Preview the end of a folder pair. This and its `Apply` work without put.io. Without an
+    /// account, the name must be the only one.
+    Remove {
+        account: Option<u64>,
+        name: String,
     },
     More {
         token: String,
