@@ -334,6 +334,11 @@ impl Service {
         }
     }
 
+    /// What a screen shows while the user keeps Sync stopped.
+    pub fn stopped(&self) -> Option<&'static str> {
+        matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)).then_some(STOPPED_TEXT)
+    }
+
     pub fn status(&self) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

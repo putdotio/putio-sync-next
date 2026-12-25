@@ -361,6 +361,21 @@ fn a_login_without_its_service_ends_with_a_plain_text() -> io::Result<()> {
 }
 
 #[test]
+fn the_tui_shows_a_stop_and_comes_back() -> io::Result<()> {
+    let sync = installed(Library::new(20))?;
+    let (client, mut terminal, screen) = in_terminal(&sync, &["tui"])?;
+    shows(&screen, "Download limit")?;
+    sync.stop()?;
+    shows(&screen, "Sync is stopped. Run \"putio-sync start\".")?;
+    screen.lock().expect("screen").clear();
+    sync.start()?;
+    shows(&screen, "Download limit")?;
+    terminal.write_all(b"q\n")?;
+    assert_eq!(answer(client)?.code, Some(0));
+    Ok(())
+}
+
+#[test]
 fn a_command_starts_the_service_and_it_outlives_the_terminal() -> io::Result<()> {
     let sync = installed(Library::new(4))?;
     let mut client = sync.command("putio-sync");

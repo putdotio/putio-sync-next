@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
 
@@ -277,7 +277,8 @@ fn describe(snapshot: Snapshot) -> String {
     text
 }
 
-fn watch(profile: &Path) -> io::Result<()> {
+fn watch(service: &Service) -> io::Result<()> {
+    let profile = service.profile();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Open the TUI in a terminal."));
     }
@@ -292,9 +293,11 @@ fn watch(profile: &Path) -> io::Result<()> {
     let mut previous = String::new();
     let mut message = String::new();
     let mut proposal: Option<Snapshot> = None;
+    let mut lost: Option<(Instant, &str)> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
+                lost = None;
                 let shown = proposal.as_ref();
                 if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
                     render(shown)
@@ -305,7 +308,16 @@ fn watch(profile: &Path) -> io::Result<()> {
             }
             Err(_) => {
                 proposal = None;
-                "Disconnected. Reconnecting…".to_owned()
+                let fresh = lost.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
+                let seen = fresh.unwrap_or_else(|| {
+                    let stopped = service.stopped();
+                    (
+                        Instant::now(),
+                        stopped.unwrap_or("Disconnected. Reconnecting…"),
+                    )
+                });
+                lost = Some(seen);
+                seen.1.to_owned()
             }
         };
         if previous != current {
@@ -522,7 +534,7 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
         }
         Task::Watch => {
             service.join()?;
-            Ok(watch(service.profile())?)
+            Ok(watch(&service)?)
         }
         Task::Send(command) => say(&describe(service.send(command)?)),
     }
