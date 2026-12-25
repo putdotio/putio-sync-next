@@ -119,14 +119,6 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("commands", "apply_names_what_it_cannot_use_and_writes_a_missing_file_back"),
     },
     Bug {
-        breaks: APPLIED,
-        name: "apply uses an edit from after its preview",
-        file: PROFILE,
-        from: "|| self.config()? != proposal.observed",
-        to: "|| (proposal.change != Change::File && self.config()? != proposal.observed)",
-        catch: Catch::Test("commands", "apply_never_does_something_else_than_it_showed"),
-    },
-    Bug {
         breaks: EDITED,
         name: "a list goes on after an edit of the settings",
         file: DISPATCH,

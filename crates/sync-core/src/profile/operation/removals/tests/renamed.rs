@@ -125,3 +125,47 @@ fn an_unfinished_download_goes_on_under_the_new_name() -> io::Result<()> {
     assert_eq!(pair.next("cinema")?, []);
     Ok(())
 }
+
+#[test]
+fn several_new_folders_may_be_missing_but_never_share_a_place() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    let films = pair.films();
+    let folder = |id, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let entries = [folder(5, "Shows"), folder(6, "Music")];
+    pair.catalog =
+        Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(5), FileId::new(6)])?;
+    let base = pair.local.with_file_name("new");
+    let table = |name: &str, local: &str, remote: u64| {
+        let local = base.join(local);
+        format!(
+            "[folders.7.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+        )
+    };
+    for (first, second, refused) in [
+        ("shows", "music", false),
+        ("shows", "shows/music", true),
+        ("shows", "Shows", cfg!(target_os = "macos")),
+    ] {
+        let text = format!(
+            "download_limit_kib = 100\n{}{}",
+            table("shows", first, 5),
+            table("music", second, 6)
+        );
+        assert!(!text.contains(&films));
+        fs::write(pair.profile.root.join("config.toml"), &text)?;
+        let review = pair.profile.review(&pair.catalog, text);
+        assert_eq!(review.is_err(), refused, "{first} {second}");
+        if let Ok(review) = review {
+            assert_eq!(review.removed.len(), 1);
+            assert!(review.pairs.iter().all(|pair| pair.added.create));
+        }
+        assert!(!base.exists());
+    }
+    Ok(())
+}
