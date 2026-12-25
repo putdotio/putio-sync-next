@@ -12,7 +12,7 @@ mod media;
 #[cfg(test)]
 mod tests;
 
-pub(super) use catalog::Scope;
+pub(super) use catalog::{Scope, is_gone};
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};

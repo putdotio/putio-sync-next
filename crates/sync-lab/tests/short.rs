@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use sync_client::{Command, State};
 use sync_lab::installed::{Answer, Installed, OFF, answer, done};
-use sync_lab::{Lab, Library};
+use sync_lab::{Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
@@ -118,5 +118,90 @@ fn a_folder_name_is_enough_for_every_folder_command() -> io::Result<()> {
     }
     let wrong = cli(&["folders", "restore", "films", "a.mkv"])?;
     assert_eq!((wrong.code, &*wrong.out), (Some(2), ""));
+    Ok(())
+}
+
+#[test]
+fn a_put_io_folder_that_is_gone_says_which_one_and_what_helps() -> io::Result<()> {
+    let mut library = Library::new(25);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "a.mkv", 1_000);
+    let shelf = library.folder(0, "Shelf");
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, Duration::from_millis(100)));
+    let local = lab.local("films")?;
+    let mut daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, remote)?;
+    let cli = |args: &[&str]| -> io::Result<Answer> {
+        let mut command = Process::new(CLI);
+        let command = command.arg("--profile").arg(lab.profile()).args(args);
+        let command = command.env_clear().stdin(Stdio::null());
+        answer(
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        )
+    };
+    let reaches = |daemon: &Daemon, wanted: State, text: Option<&str>| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let seen = daemon.call(Command::Snapshot)?;
+            let state = seen.folders.as_ref().and_then(|all| all.pairs[0].state);
+            if state == Some(wanted) && seen.warning.as_deref() == text {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{seen:?}, not {text:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let arrives = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !local.join(name).exists() {
+            assert!(Instant::now() < deadline, "{name} did not arrive");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    arrives("a.mkv");
+
+    lab.cloud.library(|library| {
+        library.rename(remote, "Movies")?;
+        library.move_to(remote, shelf)?;
+        library.file(remote, "b.mkv", 1_000);
+        Ok::<_, io::Error>(())
+    })?;
+    arrives("b.mkv");
+    reaches(&daemon, State::UpToDate, None)?;
+
+    lab.cloud.library(|library| library.remove(remote))?;
+    let advice = "is gone. Restore it there, or run \"putio-sync remove films\".";
+    let known = format!("films: The folder /Shelf/Movies on put.io {advice}");
+    reaches(&daemon, State::Unavailable, Some(&known))?;
+    lab.cloud.library(|library| library.restore(remote))?;
+    reaches(&daemon, State::UpToDate, None)?;
+
+    lab.cloud.library(|library| {
+        library.remove(remote)?;
+        let other = library.folder(shelf, "Movies");
+        library.file(other, "c.mkv", 1_000);
+        Ok::<_, io::Error>(())
+    })?;
+    reaches(&daemon, State::Unavailable, Some(&known))?;
+    let unknown = format!("The put.io folder of films {advice}");
+    assert_eq!(cli(&["plan", "films"])?, failed(&format!("{unknown}\n")));
+    drop(daemon);
+    daemon = lab.headless(&lab.cloud.token())?;
+    let after = format!("films: {unknown}");
+    reaches(&daemon, State::Unavailable, Some(&after))?;
+    let other = lab.local("other")?;
+    let added = cli(&["add", "/Shelf/Movies", &other.to_string_lossy(), "--yes"])?;
+    let refused = format!("Sync cannot check the folder pair films. {unknown}\n");
+    assert_eq!(added, failed(&refused));
+    cli(&["folders", "pause", "films"])?;
+    let resumed = cli(&["folders", "resume", "films"])?;
+    assert_eq!(resumed, failed(&format!("{unknown}\n")));
+    let removed = cli(&["remove", "films", "--yes"])?;
+    assert_eq!(removed.code, Some(0), "{removed:?}");
+    assert!(local.join("a.mkv").exists() && !local.join("c.mkv").exists());
     Ok(())
 }

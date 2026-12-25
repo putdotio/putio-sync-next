@@ -50,6 +50,22 @@ pub(super) fn is_too_large(error: &io::Error) -> bool {
         .is_some_and(|source| source.is::<TooLarge>())
 }
 
+/// put.io has no item with the ID of a listed folder.
+#[derive(Debug)]
+struct Gone(FileId);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "put.io has no folder with the ID {}.", self.0.get())
+    }
+}
+
+impl std::error::Error for Gone {}
+
+pub(in super::super) fn is_gone(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<Gone>())
+}
+
 #[derive(Default)]
 struct Tree {
     positions: HashMap<FileId, usize>,
@@ -145,8 +161,11 @@ impl Auth {
                 }
                 Ok(_) => return Err(incomplete()),
                 Err(error)
-                    if optional_root && error.status == Some(404) && !super::revoked(&error) =>
+                    if chain.is_empty() && error.status == Some(404) && !super::revoked(&error) =>
                 {
+                    if required {
+                        return Err(io::Error::other(Gone(id)));
+                    }
                     tree.unavailable.insert(id);
                     return Ok(());
                 }

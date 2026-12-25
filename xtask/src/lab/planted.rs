@@ -81,6 +81,14 @@ const ALONE: &str = "an unusable item holds back only itself";
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
     Bug {
+        breaks: "a problem says what helps",
+        name: "a deleted put.io folder is only a failed check",
+        file: DOWNLOADS,
+        from: "if is_gone(&error) {",
+        to: "if false && is_gone(&error) {",
+        catch: Catch::Test("short", "a_put_io_folder_that_is_gone_says_which_one_and_what_helps"),
+    },
+    Bug {
         breaks: "a folder command needs only the name of the folder",
         name: "a short command sends an old revision",
         file: SHORT,

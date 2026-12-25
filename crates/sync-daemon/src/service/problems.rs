@@ -415,6 +415,7 @@ impl Downloads {
                     _ if stopped => Some(State::Stopped),
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
+                    Some(pair) if pair.is_gone() => Some(State::Unavailable),
                     Some(pair) => Some(self.state(shown, pair, held, loaded)),
                     None => (self.is_on() && !loaded).then_some(State::Looking),
                 };

@@ -1,12 +1,14 @@
 //! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
 //! time. Workers fetch and check bytes, and write only private staged files.
 
-use super::auth::{Owner, Route};
+use super::auth::{Owner, Route, is_gone};
+use super::folders::path;
 use super::pace::Pace;
 use super::problems::{explain, missing_folder, problem, read_only, trouble};
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
@@ -76,6 +78,8 @@ pub(super) struct Pair {
     settings: folders::Pair,
     pace: Pace,
     source: Option<Source>,
+    /// Where the put.io folder was at the last check.
+    place: Option<PathBuf>,
     check: Instant,
     pub checks: Backoff,
     /// Compare the folders again at this time.
@@ -106,6 +110,7 @@ impl Pair {
             settings,
             pace: Pace::new(FULL),
             source: None,
+            place: None,
             check: Instant::now(),
             checks: Backoff::default(),
             survey: None,
@@ -272,6 +277,12 @@ impl Pair {
         if let Some(tally) = &mut self.tally {
             tally.missing.remove(&file);
         }
+    }
+
+    /// Whether put.io no longer has this folder.
+    pub(super) fn is_gone(&self) -> bool {
+        let reason = self.checks.reason.as_ref();
+        reason.is_some_and(|reason| reason.reason == Reason::FolderMissing)
     }
 
     /// Whether this is the folder pair of the same name in a snapshot.
@@ -634,6 +645,7 @@ impl Downloads {
         let listing = owner.listing(profile, pair.settings.remote);
         match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
             Ok(Ok((catalog, route))) => {
+                pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
                 pair.check = Instant::now() + schedule.every;
                 pair.checks = Backoff::default();
@@ -645,7 +657,11 @@ impl Downloads {
             }
             Ok(Err(error)) => {
                 pair.checks.fail(LONGEST);
-                let reason = trouble("check put.io", Reason::CannotCheck, &error);
+                let mut reason = trouble("check put.io", Reason::CannotCheck, &error);
+                if is_gone(&error) {
+                    let text = folders::gone(name, pair.place.as_deref());
+                    reason = problem(Reason::FolderMissing, text);
+                }
                 pair.checks.reason = Some(reason);
             }
             Err(_) => (),

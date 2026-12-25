@@ -1,12 +1,12 @@
 use super::state::State;
-use super::{Auth, Https, Scope, read_token, signed_out};
+use super::{Auth, Https, Scope, is_gone, read_token, signed_out};
 use crate::service::handle;
 use putio_sdk::FileId;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use sync_client::{Command, DeviceLink, Snapshot};
-use sync_core::folders::{Catalog, Entry};
+use sync_core::folders::{Catalog, Entry, gone};
 use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
@@ -605,7 +605,12 @@ impl Owner {
             }
         };
         if let Some((account, roots, scope)) = refresh {
-            let result = self.scan(account, &roots, scope).await;
+            let mut result = self.scan(account, &roots, scope).await;
+            if let Command::Plan { name, .. } | Command::RestoreDeleted { name, .. } = &command
+                && result.as_ref().is_err_and(is_gone)
+            {
+                result = Err(io::Error::other(gone(name, None)));
+            }
             self.install(profile, result)?;
             let applies = matches!(command, Command::Apply { .. });
             self.fresh = applies.then(|| (roots, Instant::now()));
