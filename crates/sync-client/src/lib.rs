@@ -282,10 +282,21 @@ mod unix {
 
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
-        if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::other("Use a private profile directory (0700)."));
-        }
-        Ok(())
+        let path = profile.display();
+        let why = if meta.is_symlink() {
+            "It is a link. Use the folder that it names.".into()
+        } else if !meta.is_dir() {
+            "It is not a folder.".into()
+        } else if meta.uid() != geteuid().as_raw() {
+            "It belongs to another user.".into()
+        } else if meta.mode() & 0o077 != 0 {
+            format!("Other users can open it. Try: chmod 700 \"{path}\"")
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "Sync cannot use the folder \"{path}\". {why}"
+        )))
     }
 
     fn check_peer(stream: &UnixStream) -> io::Result<()> {

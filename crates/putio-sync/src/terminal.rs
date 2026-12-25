@@ -497,8 +497,12 @@ fn task(args: &[String]) -> Result<Task, Failure> {
 }
 
 fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), Failure> {
-    let task = task(args)?;
+    let task = match task(args) {
+        Err(wrong @ Failure::Usage(_)) => return Err(wrong),
+        task => task,
+    };
     let service = Service::new(profile)?;
+    let task = task?;
     match task {
         Task::Status => say(&describe(service.status()?)),
         Task::Login => login(&service),

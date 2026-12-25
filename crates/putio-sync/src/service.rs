@@ -27,7 +27,10 @@ impl Service {
         let service = Self { profile };
         match fs::symlink_metadata(&service.profile) {
             Err(error) => Err(service.unusable(&reason(&error))),
-            Ok(_) => service.check().map(|()| service),
+            Ok(_) => {
+                check_profile(&service.profile)?;
+                Ok(service)
+            }
         }
     }
 
@@ -38,15 +41,6 @@ impl Service {
     fn unusable(&self, why: &str) -> Failure {
         let path = self.profile.display();
         Failure::Failed(format!("Sync cannot use the folder \"{path}\". {why}"))
-    }
-
-    fn check(&self) -> Result<(), Failure> {
-        check_profile(&self.profile).map_err(|_| {
-            let path = self.profile.display();
-            self.unusable(&format!(
-                "It must be a folder that is yours and that nobody else can open. Try: chmod 700 \"{path}\""
-            ))
-        })
     }
 
     fn explain(&self, error: io::Error) -> Failure {

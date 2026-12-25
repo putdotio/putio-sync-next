@@ -2,7 +2,7 @@
 
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,6 +64,10 @@ fn help_and_wrong_usage_have_their_own_exit_codes() -> io::Result<()> {
         (&["plan", "x", "films"], "plan ACCOUNT NAME"),
         (&["folders", "remove"], "folders retry ACCOUNT NAME"),
         (&["status"], "putio-sync --profile DIR COMMAND"),
+        (
+            &["folders", "preview", "7", "2", "missing.toml"],
+            "putio-sync --profile DIR COMMAND",
+        ),
         (&["--profile"], "\"--profile\" needs a folder."),
         (&[], "Usage: putio-sync"),
     ] {
@@ -102,6 +106,21 @@ fn failures_say_what_to_do_without_a_system_error() -> io::Result<()> {
     DirBuilder::new().mode(0o755).create(&open)?;
     let (_, text) = failure(&open, "status")?;
     assert!(text.contains("Try: chmod 700"), "{text}");
+    fs::write(path.join("file"), "")?;
+    symlink(path, path.join("link"))?;
+    let mut wrong = vec![
+        (path.join("file"), "It is not a folder."),
+        (path.join("link"), "It is a link."),
+    ];
+    if fs::metadata("/")?.uid() != fs::metadata(path)?.uid() {
+        wrong.push(("/".into(), "It belongs to another user."));
+    }
+    for (profile, why) in wrong {
+        let (code, text) = failure(&profile, "status")?;
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(why), "{text}");
+        assert!(!text.contains("chmod"), "{text}");
+    }
     let long = path.join("x".repeat(120));
     DirBuilder::new().mode(0o700).create(&long)?;
     let (_, text) = failure(&long, "status")?;
