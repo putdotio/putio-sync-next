@@ -527,12 +527,20 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Whether Sync can open this folder and write to it.
+pub fn access(path: &Path) -> io::Result<()> {
+    writable(&open(path)?.0)
+}
+
+/// Why a paired folder that cannot be opened is unavailable.
+pub const RECONNECT: &str = "Reconnect the original folder. Use a direct path without symlinks.";
+
 #[derive(Debug)]
 struct RootOpen(io::Error);
 
 impl std::fmt::Display for RootOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Reconnect the original folder. Use a direct path without symlinks.")
+        f.write_str(RECONNECT)
     }
 }
 

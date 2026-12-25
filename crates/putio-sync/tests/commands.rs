@@ -61,8 +61,8 @@ fn help_and_wrong_usage_have_their_own_exit_codes() -> io::Result<()> {
         (&["sotp"][..], "Unknown command \"sotp\"."),
         (&["--verbose"], "Unknown option \"--verbose\"."),
         (&["stop", "now"], "\"stop\" takes no arguments."),
-        (&["plan", "x", "films"], "plan ACCOUNT NAME"),
-        (&["folders", "remove"], "folders retry ACCOUNT NAME"),
+        (&["plan", "x", "films"], "plan NAME"),
+        (&["folders", "remove"], "folders retry NAME"),
         (&["--profile"], "\"--profile\" needs a folder."),
         (&[], "Usage: putio-sync"),
     ] {

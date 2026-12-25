@@ -392,7 +392,7 @@ fn a_deleted_folder_returns_with_the_newest_versions() -> io::Result<()> {
 #[test]
 fn a_restored_file_that_put_io_refuses_waits_for_the_user_and_says_why() -> io::Result<()> {
     const REFUSED: &str = "films: Cannot download bad.mkv: put.io no longer has this file.";
-    const WAITS: &str = "films: bad.mkv waits after three failed attempts. put.io no longer has this file. Run folders retry.";
+    const WAITS: &str = "films: bad.mkv did not arrive after three attempts. put.io no longer has this file. Run \"putio-sync folders retry films\".";
     let mut ids = Vec::new();
     let mut case = Case::new(1, |library, remote| {
         ids.push(library.file(remote, "bad.mkv", 1_000));

@@ -80,7 +80,7 @@ fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<
         case.call(prepare(SECOND, 2))
             .unwrap_err()
             .to_string()
-            .contains("Sync stopped")
+            .contains("Sync is stopped")
     );
     case.call(Command::Start)?;
     assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
@@ -92,7 +92,7 @@ fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<
         case.call(prepare(SECOND, 2))
             .unwrap_err()
             .to_string()
-            .contains("Sync stopped")
+            .contains("Sync is stopped")
     );
     case.files(&[(2, "movie?.mp4", b"old")])?;
     case.call(Command::Start)?;

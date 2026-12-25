@@ -36,6 +36,7 @@ const TALLY: &str = "crates/sync-core/src/folders/tally.rs";
 const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
+const SHORT: &str = "crates/putio-sync/src/short.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
@@ -79,6 +80,54 @@ const ALONE: &str = "an unusable item holds back only itself";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a deleted put.io folder is only a failed check",
+        file: DOWNLOADS,
+        from: "if is_gone(&error) {",
+        to: "if false && is_gone(&error) {",
+        catch: Catch::Test("short", "a_put_io_folder_that_is_gone_says_which_one_and_what_helps"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a folder that returned stays gone",
+        file: DISPATCH,
+        from: "known.follow(&catalog, remote);",
+        to: "",
+        catch: Catch::Test("short", "a_folder_that_returns_is_never_called_gone"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a deleted put.io folder is a failed request",
+        file: CLIENT,
+        from: "Some(\"FileNotFound\" | \"NotFound\") =>",
+        to: "Some(\"FileNotFound\") =>",
+        catch: Catch::Test("short", "a_deleted_folder_does_not_stop_the_others"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a web page can say that a put.io folder is gone",
+        file: CATALOG,
+        from: "== (Some(404), Some(ApiCode::FileNotFound)) =>",
+        to: "== (Some(404), error.code) =>",
+        catch: Catch::Test("short", "only_put_io_can_say_that_a_folder_is_gone"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a failed command hides every folder",
+        file: DISPATCH,
+        from: "Listing::Verified(known) if Some(known.account()) == account => known,",
+        to: "Listing::Verified(known) if false && Some(known.account()) == account => known,",
+        catch: Catch::Test("short", "a_failed_command_keeps_the_folders"),
+    },
+    Bug {
+        breaks: "a folder command needs only the name of the folder",
+        name: "a short command sends an old revision",
+        file: SHORT,
+        from: "return Ok((account, seen.revision));",
+        to: "return Ok((account, 1));",
+        catch: Catch::Test("short", "a_folder_name_is_enough_for_every_folder_command"),
+    },
     Bug {
         breaks: ALONE,
         name: "an odd folder takes the name of a normal folder",
@@ -690,7 +739,7 @@ const BUGS: &[Bug] = &[
     Bug {
         breaks: REVIEW,
         name: "a put.io name writes its own line in the terminal",
-        file: FOLDER,
+        file: SHORT,
         from: "text.replace('\\n', r\"\\n\")",
         to: "text.to_owned()",
         catch: Catch::Test("commands", "add_says_why_it_refuses_and_no_name_changes_the_terminal"),
