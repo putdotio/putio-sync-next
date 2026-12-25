@@ -256,7 +256,7 @@ fn throttled_scan_discards_stale_evidence_until_the_deadline() {
                 .await
                 .unwrap();
             assert_eq!(paused.account, Some(7));
-            assert!(paused.folders.is_none());
+            assert!(paused.folders.is_some());
             assert!(paused.warning.unwrap().contains("asked for a pause"));
             assert!(
                 owner

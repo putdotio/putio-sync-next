@@ -351,7 +351,7 @@ impl Auth {
 
     /// A refusal alone does not say what helps.
     fn advise(&self, error: io::Error) -> io::Error {
-        match (&self.state, self.state.why(false)) {
+        match (&self.state, self.why()) {
             (State::Refused(_), Some(why)) => io::Error::other(why),
             _ => error,
         }

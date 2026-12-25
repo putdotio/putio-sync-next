@@ -83,7 +83,7 @@ pub fn parse(args: &[&str]) -> Option<(Short, String)> {
         }
         _ => return None,
     };
-    // A name of an option is a mistake, and must not start Sync.
+    // The name of an option is a mistake, and must not start Sync.
     (!name.starts_with("--")).then(|| (command, (*name).to_owned()))
 }
 
@@ -171,6 +171,10 @@ fn plan_text(name: &str, items: &[PlanItem]) -> String {
 }
 
 pub fn run(service: &Service, command: Short, name: String) -> Result<(), Failure> {
+    // This is most likely a wrong option, so it must not start Sync.
+    if name.starts_with('-') {
+        service.status()?;
+    }
     let (account, revision) = find(service, &command, &name)?;
     let change = match command {
         Short::Change(change) => change,
