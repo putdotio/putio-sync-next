@@ -998,17 +998,22 @@ const REVIEW: &str = "Changed: films
   The local folder was ~/films. The files there stay.
   Download /Films to ~/drive/films: 3 files, 3 KB.
   ~/drive/films does not exist yet. Sync creates it.
-  Deleted here before, and downloaded again: 1 file.
+  Files that you deleted here before can download again.
 
 New: shows
   Download /Shows to ~/shows: 3 files, 3 KB.
   ~/shows does not exist yet. Sync creates it.
 
-Renamed: music is now tunes
-  Nothing downloads again. Files that you deleted here stay deleted.
+New: tunes
+  Download /Music to ~/music: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Files that you deleted here before can download again.
+
+Removed: music
+  Both copies stay, here and on put.io.
 
 Removed: old
-  New files no longer arrive in ~/old. Both copies stay, here and on put.io.
+  Both copies stay, here and on put.io.
 
 Limits or exclude patterns change too.
 Nothing on put.io will change.
@@ -1052,17 +1057,16 @@ fn apply_shows_every_folder_change_and_does_what_it_says() -> io::Result<()> {
             .iter()
             .all(|name| pairs.files(name).is_ok_and(|files| files == all))
     });
-    pairs.settles(2, "up to date")?;
+    pairs.settles(3, "3 files, up to date")?;
+    assert_eq!(pairs.files("music")?, all);
     thread::sleep(3 * EVERY);
-    for name in ["films", "music", "old"] {
+    for name in ["films", "old"] {
         assert_eq!(pairs.files(name)?, all[1..], "{name}");
     }
     assert_eq!(settings(&pairs.lab)?, edited);
     let output = piped(&pairs.lab, &pairs.home, &["apply", "--yes"], "")?;
     assert_eq!(text(&output.stdout), "Nothing to apply.\n");
     assert!(output.status.success());
-    let plan = text(&piped(&pairs.lab, &pairs.home, &["plan", "tunes"], "")?.stdout);
-    assert!(plan.contains("Deleted here, kept on put.io:"), "{plan}");
     assert_eq!(pairs.lab.cloud.take_unexpected(), [""; 0]);
     Ok(())
 }
@@ -1143,7 +1147,7 @@ fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result
         ),
         (
             before.clone() + &pairs.table("shows", "shows", 987_654),
-            "shows: put.io has no folder with the ID 987654.\n".into(),
+            "put.io has no folder with the ID 987654.\n".into(),
         ),
     ] {
         pairs.save(&edit)?;
@@ -1181,14 +1185,12 @@ fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result
 }
 
 #[test]
-fn apply_never_mixes_what_sync_knows_about_two_folders() -> io::Result<()> {
+fn apply_says_what_happens_when_pairs_trade_their_names() -> io::Result<()> {
     let pairs = Pairs::new(64)?;
     let run = |args: &[&str]| piped(&pairs.lab, &pairs.home, args, "");
     assert!(run(&["folders", "pause", "old"])?.status.success());
-    let before = settings(&pairs.lab)?;
     let films = fs::read(pairs.home.join("films/b.mkv"))?;
-    // Two pairs trade their names, and one gets another put.io folder.
-    let edited = before
+    let edited = settings(&pairs.lab)?
         .replace("pairs.music", "pairs.new")
         .replace("pairs.old", "pairs.music")
         .replace("pairs.new", "pairs.old")
@@ -1198,41 +1200,94 @@ fn apply_never_mixes_what_sync_knows_about_two_folders() -> io::Result<()> {
         );
     pairs.save(&edited)?;
     let output = run(&["apply", "--yes"])?;
-    let shown = text(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     let expected = "Changed: films
   The put.io folder was /Films. Files from there stay here.
   Download /Shows to ~/films: 1 file, 1 KB.
   Skipped, because another file or folder is in the way, here or on put.io: 2 files.
 
-Renamed: old is now music
-  Nothing downloads again. Files that you deleted here stay deleted.
+Changed: music
+  The local folder was ~/music. The files there stay.
+  The put.io folder was /Music.
+  Download /Old to ~/old: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Files that you deleted here before can download again.
 
-Renamed: music is now old
-  Nothing downloads again. Files that you deleted here stay deleted.
+Changed: old
+  The local folder was ~/old. The files there stay.
+  The put.io folder was /Old.
+  Download /Music to ~/music: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Files that you deleted here before can download again.
+  It stays paused.
 
 Nothing on put.io will change.
 Applied. You can close this terminal.
 ";
-    assert_eq!(shown, expected);
-    // The file that was deleted came from another put.io folder.
-    wait("the new file", || pairs.home.join("films/a.mkv").exists());
-    let late = |library: &mut Library| {
-        let folders = library.tree(0);
-        for name in ["Music", "Old"] {
-            library.file(folders[Path::new(name)], "late.mkv", 10);
-        }
-    };
-    pairs.lab.cloud.library(late);
-    wait("a late file", || pairs.home.join("music/late.mkv").exists());
-    thread::sleep(3 * EVERY);
-    assert_eq!(pairs.files("music")?, ["b.mkv", "c.mkv", "late.mkv"]);
-    assert_eq!(pairs.files("old")?, ["b.mkv", "c.mkv"], "it stays paused");
-    assert_eq!(fs::read(pairs.home.join("films/b.mkv"))?, films);
-    assert!(run(&["folders", "resume", "music"])?.status.success());
-    wait("the paused folder", || {
-        pairs.home.join("old/late.mkv").exists()
+    assert_eq!(text(&output.stdout), expected);
+    let all = ["a.mkv", "b.mkv", "c.mkv"];
+    wait("the files of the pairs that run", || {
+        let arrived = |name| pairs.files(name).is_ok_and(|files| files == all);
+        arrived("films") && arrived("old")
     });
-    assert_eq!(pairs.files("old")?, ["b.mkv", "c.mkv", "late.mkv"]);
+    thread::sleep(3 * EVERY);
+    assert_eq!(pairs.files("music")?, all[1..], "it stays paused");
+    assert_eq!(fs::read(pairs.home.join("films/b.mkv"))?, films);
+    assert!(run(&["folders", "resume", "old"])?.status.success());
+    wait("the paused folder", || {
+        pairs.home.join("music/a.mkv").exists()
+    });
+    Ok(())
+}
+
+#[test]
+fn apply_says_what_happens_when_a_pair_takes_the_folder_of_another() -> io::Result<()> {
+    let pairs = Pairs::new(65)?;
+    let run = |args: &[&str]| piped(&pairs.lab, &pairs.home, args, "");
+    for name in ["music", "old"] {
+        assert!(run(&["folders", "pause", name])?.status.success());
+    }
+    let before = settings(&pairs.lab)?;
+    let start = before.find("[folders").expect("a pair");
+    let edited = before[start..]
+        .split("\n\n")
+        .filter(|table| !table.contains("pairs.films"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .replace("pairs.music", "pairs.films")
+        .replace("pairs.old", "pairs.archive");
+    pairs.save(&(before[..start].to_owned() + &edited))?;
+    let output = run(&["apply", "--yes"])?;
+    assert!(output.status.success(), "{output:?}");
+    let expected = "New: archive
+  Download /Old to ~/old: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Files that you deleted here before can download again.
+  It stays paused.
+
+Changed: films
+  The local folder was ~/films. The files there stay.
+  The put.io folder was /Films.
+  Download /Music to ~/music: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+  Files that you deleted here before can download again.
+
+Removed: music
+  Both copies stay, here and on put.io.
+
+Removed: old
+  Both copies stay, here and on put.io.
+
+Nothing on put.io will change.
+Applied. You can close this terminal.
+";
+    assert_eq!(text(&output.stdout), expected);
+    wait("the deleted file", || {
+        pairs.home.join("music/a.mkv").exists()
+    });
+    thread::sleep(3 * EVERY);
+    for name in ["films", "old"] {
+        assert_eq!(pairs.files(name)?, ["b.mkv", "c.mkv"], "{name}");
+    }
     Ok(())
 }

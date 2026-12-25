@@ -9,8 +9,8 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
 use sync_client::{
-    Addition, Amount, Answer, Changed, Command, EXPIRED, Found, Refusal, Removal, Removed, Review,
-    Skipped, Snapshot,
+    Addition, Amount, Answer, Changed, Command, EXPIRED, Found, Refusal, Removal, Review, Skipped,
+    Snapshot,
 };
 
 fn failed(text: impl ToString) -> Failure {
@@ -228,13 +228,12 @@ fn changed(pair: &Changed) -> String {
             ));
         }
         if before.remote != now.remote {
-            text.push_str(&match &before.remote_path {
-                Some(path) => {
-                    let path = one_line(&path.display().to_string());
-                    format!("\nThe put.io folder was {path}. Files from there stay here.")
-                }
-                None => "\nThe put.io folder was another one. Files from there stay here.".into(),
-            });
+            let path = before.remote_path.as_ref();
+            let path = path.map_or("another one".into(), |path| path.display().to_string());
+            text.push_str(&format!("\nThe put.io folder was {}.", one_line(&path)));
+            if before.local == now.local {
+                text.push_str(" Files from there stay here.");
+            }
         }
     }
     if pair.two_way {
@@ -246,11 +245,8 @@ fn changed(pair: &Changed) -> String {
     } else {
         text.push_str(&format!("\n{}{}", headline(now), details(now)));
     }
-    if pair.again > 0 {
-        let again = files(pair.again);
-        text.push_str(&format!(
-            "\nDeleted here before, and downloaded again: {again}."
-        ));
+    if pair.again {
+        text.push_str("\nFiles that you deleted here before can download again.");
     }
     if pair.paused {
         text.push_str("\nIt stays paused.");
@@ -260,14 +256,10 @@ fn changed(pair: &Changed) -> String {
 
 fn review(review: &Review) -> String {
     let changed = review.changed.iter().map(changed);
-    let renamed = review.renamed.iter().map(|(old, new)| {
-        format!("Renamed: {old} is now {new}\nNothing downloads again. Files that you deleted here stay deleted.")
+    let removed = review.removed.iter().map(|Removal { name, .. }| {
+        format!("Removed: {name}\nBoth copies stay, here and on put.io.")
     });
-    let removed = review.removed.iter().map(|Removed { name, local, .. }| {
-        let local = short(local);
-        format!("Removed: {name}\nNew files no longer arrive in {local}. Both copies stay, here and on put.io.")
-    });
-    let parts = changed.chain(renamed).chain(removed);
+    let parts = changed.chain(removed);
     let mut text: String = parts
         .map(|part| part.replace('\n', "\n  ") + "\n\n")
         .collect();

@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-mod carry;
 mod successors;
-pub(super) use carry::Carry;
 pub(super) use successors::{Gone, RECORDS};
 #[cfg(test)]
 pub(super) mod tests;
@@ -831,13 +829,37 @@ impl Journal {
         let mut found = Vec::new();
         for (key, pair) in &self.downloads {
             let (directory, identity): (Directory, _) = serde_json::from_slice(key)?;
-            if directory.account == account && !directory.pair.contains('.') {
+            if directory.account == account {
                 let last = pair.files.values().chain(pair.cancelled.values());
                 let last = last.map(|op| op.revision).max().unwrap_or_default();
                 found.push((directory, identity, last));
             }
         }
         Ok(found)
+    }
+
+    /// Whether one of these downloads arrived before, in any folder pair of the account. The user
+    /// can have deleted it since, and only the pair with that name and folders knows it.
+    pub(super) fn were_here(
+        &self,
+        account: u64,
+        items: &[crate::folders::PlanItem],
+    ) -> io::Result<bool> {
+        let downloads = items
+            .iter()
+            .filter(|item| item.action == crate::planner::Action::Download);
+        let downloads: BTreeSet<_> = downloads.filter_map(|item| item.remote).collect();
+        for (key, pair) in &self.downloads {
+            let (directory, _): (Directory, Vec<u8>) = serde_json::from_slice(key)?;
+            let arrived = |id| match pair.files.get(id).map(|op| op.outcome) {
+                Some(Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)) => true,
+                _ => false,
+            };
+            if directory.account == account && downloads.iter().any(arrived) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The folder pairs with requests that can still have a staged file.

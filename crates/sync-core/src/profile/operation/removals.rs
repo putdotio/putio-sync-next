@@ -457,7 +457,6 @@ impl Profile {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
         self.running()?;
-        self.carry_records()?;
         let catalog = &source.catalog;
         if catalog.account() != account {
             return Err(stale());

@@ -102,9 +102,7 @@ pub struct Review {
     pub token: String,
     /// New pairs, and pairs with another folder or mode.
     pub changed: Vec<Changed>,
-    /// The old and the new name. Sync keeps what it knows about these folders.
-    pub renamed: Vec<(String, String)>,
-    pub removed: Vec<Removed>,
+    pub removed: Vec<Removal>,
     /// Limits or exclude patterns change too.
     pub rules: bool,
 }
@@ -115,20 +113,10 @@ pub struct Changed {
     /// Sync shows only a plan for it.
     pub two_way: bool,
     pub paused: bool,
-    /// `None` for a new pair.
-    pub before: Option<Removed>,
-    /// Files that the user deleted in the folder before, and that download again.
-    pub again: u64,
-}
-
-/// The folders of a pair before the change.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Removed {
-    pub name: String,
-    pub local: PathBuf,
-    pub remote: u64,
-    /// `None` when put.io no longer has it.
-    pub remote_path: Option<PathBuf>,
+    /// The folders until now. `None` for a new pair.
+    pub before: Option<Removal>,
+    /// Files that were here before download again, also those that the user deleted.
+    pub again: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

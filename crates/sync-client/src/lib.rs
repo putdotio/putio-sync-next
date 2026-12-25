@@ -8,9 +8,7 @@ mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
-pub use answer::{
-    Addition, Amount, Answer, Changed, Found, Refusal, Removal, Removed, Review, Skipped,
-};
+pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Review, Skipped};
 
 /// How the error starts when a preview no longer fits.
 pub const EXPIRED: &str = "Preview expired.";

@@ -225,13 +225,6 @@ impl Baseline {
         })
     }
 
-    /// The same records under another name of the folder pair.
-    pub(crate) fn renamed(mut self, pair: String) -> Self {
-        self.names.rename(pair.clone());
-        self.directory.pair = pair;
-        self
-    }
-
     /// Whether this item is a saved file at its own name. File systems use the inode of a deleted
     /// or replaced file again, so the record of another file can have the same identity.
     pub(crate) fn is_at_home(&self, item: &Local) -> bool {

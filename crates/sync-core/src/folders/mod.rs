@@ -181,8 +181,6 @@ pub struct Preview {
     pub settings: Settings,
     pub reviewed: BTreeSet<String>,
     pub removed: Vec<String>,
-    /// The old name of each pair that only got a new one.
-    pub(crate) renamed: BTreeMap<String, String>,
     pub observations: Vec<Observation>,
     bindings: Bindings,
     catalog: Catalog,
@@ -203,8 +201,6 @@ pub(crate) enum Change {
 pub(crate) struct ReviewPlan {
     reviewed: BTreeSet<String>,
     rebind: bool,
-    /// The old name of each pair that only got a new one.
-    renamed: BTreeMap<String, String>,
 }
 
 impl ReviewPlan {
@@ -220,41 +216,21 @@ impl ReviewPlan {
             .collect()
     }
 
-    /// The pairs that a change of the settings file asks about.
-    pub(crate) fn names(previous: &Settings, next: &Settings) -> impl Iterator<Item = String> {
-        let plan = Self::between(previous, next, Change::File);
-        plan.reviewed.into_iter()
-    }
-
     fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
         let file = change == Change::File;
         let full = !file && (next == previous || next.exclude != previous.exclude);
         let mut reviewed = BTreeSet::new();
         let mut rebind = false;
-        let mut renamed = BTreeMap::new();
         for (name, pair) in &next.pairs {
             let before = previous.pairs.get(name);
-            let same = |old: &Pair| old.is_same(pair);
-            if file && !before.is_some_and(same) {
-                let mut old = previous.pairs.iter();
-                if let Some((old, _)) = old.find(|(_, old)| same(old)) {
-                    renamed.insert(name.clone(), old.clone());
-                    rebind = true;
-                    continue;
-                }
-            }
-            if full || before.is_none_or(|old| old != pair && !(file && same(old))) {
+            if full || before.is_none_or(|old| old != pair && !(file && old.is_same(pair))) {
                 reviewed.insert(name.clone());
             }
             if before.is_none_or(|old| old.local != pair.local || old.remote != pair.remote) {
                 rebind = true;
             }
         }
-        Self {
-            reviewed,
-            rebind,
-            renamed,
-        }
+        Self { reviewed, rebind }
     }
 }
 
@@ -477,7 +453,6 @@ impl Preview {
         let plan = ReviewPlan::between(&previous, &settings, change);
         let file = change == Change::File;
         let mut roots = BTreeMap::new();
-        let mut found = BTreeMap::new();
         let mut handles = BTreeMap::new();
         let mut proposed = bindings.clone();
         let mut saved = BTreeMap::new();
@@ -492,30 +467,21 @@ impl Preview {
                     let reason = Forbidden::OtherPair(name.clone(), error.to_string());
                     forbid(reason, io::Error::other(format!("{name}: {error}")))
                 };
-                // A pair that goes away can have lost its folders.
-                let stays = |same: fn(&Pair, &Pair) -> bool| {
-                    !file || settings.pairs.values().any(|next| same(next, pair))
-                };
-                if stays(|a, b| a.remote == b.remote) {
-                    let remote = catalog.directory(pair.remote);
-                    remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
+                // A pair that goes away or gets other folders can have lost the old ones.
+                let next = settings.pairs.get(name);
+                if file && !next.is_some_and(|next| next.is_same(pair)) {
+                    continue;
                 }
-                if stays(|a, b| a.local == b.local) {
-                    let saved = &saved_pair(name)?.root;
-                    let (root, _) =
-                        Root::inspect(&pair.local, profile, Some(saved)).map_err(other)?;
-                    found.insert(name.clone(), root);
-                }
+                let remote = catalog.directory(pair.remote);
+                remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
+                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
+                    .map_err(other)?;
+                roots.insert(name.clone(), root);
             }
-        }
-        if !file {
-            roots.append(&mut found);
         }
         for (name, pair) in &settings.pairs {
             if !plan.reviewed.contains(name) {
-                let old = plan.renamed.get(name).unwrap_or(name);
-                let binding = saved_pair(old)?;
-                roots.extend(found.remove(old).map(|root| (name.clone(), root)));
+                let binding = saved_pair(name)?;
                 roots
                     .entry(name.clone())
                     .or_insert_with(|| binding.root.clone());
@@ -576,13 +542,20 @@ impl Preview {
                     }
                 }
             }
+            // A new name for the same two folders does not start a paused pair.
+            let mut gone = previous.pairs.iter();
+            let renamed = |(key, spec): &(&String, &Pair)| {
+                !settings.pairs.contains_key(*key)
+                    && (&spec.local, spec.remote) == (&pair.local, pair.remote)
+            };
+            let known = match previous.pairs.contains_key(name) || !file {
+                true => name,
+                false => gone.find(renamed).map_or(name, |(key, _)| key),
+            };
             saved.insert(
                 name.clone(),
                 Binding {
-                    paused: existing
-                        .filter(|_| file)
-                        .or_else(|| old?.get(name))
-                        .is_some_and(|b| b.paused),
+                    paused: old.and_then(|m| m.get(known)).is_some_and(|b| b.paused),
                     staging: existing.and_then(|b| b.staging.clone()),
                     root: root.clone(),
                 },
@@ -651,10 +624,8 @@ impl Preview {
             .pairs
             .into_keys()
             .filter(|name| !settings.pairs.contains_key(name))
-            .filter(|name| !plan.renamed.values().any(|old| old == name))
             .collect();
         Ok(Self {
-            renamed: plan.renamed,
             settings,
             reviewed: plan.reviewed,
             removed,
@@ -682,16 +653,10 @@ impl Preview {
             settings,
             reviewed: BTreeSet::new(),
             removed: vec![name.to_owned()],
-            renamed: BTreeMap::new(),
             observations: Vec::new(),
             bindings,
             catalog: Catalog::new(account, [])?,
         })
-    }
-
-    /// The folder of a pair after this change.
-    pub(crate) fn root(&self, name: &str) -> Option<&Root> {
-        self.bindings.root(self.catalog.account, name)
     }
 
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {

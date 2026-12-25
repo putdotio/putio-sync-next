@@ -27,7 +27,6 @@ const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
 const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
-const CARRY: &str = "crates/sync-core/src/profile/journal/carry.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -88,27 +87,19 @@ const APPLIED: &str = "apply does only what it showed";
 const BUGS: &[Bug] = &[
     Bug {
         breaks: APPLIED,
-        name: "a new name of a folder pair forgets the deleted files",
-        file: REVIEW_FILE,
-        from: "Some(old) => old.clone(),",
-        to: "Some(_) => continue,",
-        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
+        name: "a new name starts a paused folder pair",
+        file: FOLDERS,
+        from: ".map_or(name, |(key, _)| key)",
+        to: ".map_or(name, |_| name)",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_a_new_name_for_the_same_folders_keeps_the_pause"),
     },
     Bug {
         breaks: APPLIED,
-        name: "a crash after a new name forgets the deleted files",
-        file: PROFILE,
-        from: "carry: self.carry.clone(),",
-        to: "carry: Vec::new(),",
-        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
-    },
-    Bug {
-        breaks: APPLIED,
-        name: "older records under the new name of a folder pair stay in the way",
-        file: CARRY,
-        from: "for old in [true, false] {",
-        to: "for old in [false] {",
-        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
+        name: "a preview hides that deleted files download again",
+        file: JOURNAL,
+        from: "Some(Outcome::Committed(_) | Outcome::Recovered(_) | Outcome::Removed(_)) => true,",
+        to: "Some(Outcome::Committed(_) | Outcome::Recovered(_)) => true,",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_crash_leaves_the_old_settings_or_the_new_ones"),
     },
     Bug {
         breaks: APPLIED,
