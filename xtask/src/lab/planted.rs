@@ -498,6 +498,22 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
     },
     Bug {
+        breaks: DONE,
+        name: "a new folder with a used inode counts as the deleted one",
+        file: LOCAL,
+        from: "born.is_some_and(|born| born > file.changed)",
+        to: "born.is_some_and(|born| born < 0)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_new_version_arrives_in_a_younger_folder_and_the_moved_copy_stays"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a folder without a birth time counts as a new one",
+        file: LOCAL,
+        from: "born.is_some_and(|born| born > file.changed)",
+        to: "born.is_none_or(|born| born > file.changed)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_new_version_waits_unless_the_folder_is_surely_younger"),
+    },
+    Bug {
         breaks: SIGNS,
         name: "a restart waits for a client to sign in",
         file: SERVICE,
