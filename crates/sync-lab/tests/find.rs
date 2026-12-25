@@ -26,6 +26,7 @@ fn a_path_finds_its_folder_with_one_request_for_each_level() -> io::Result<()> {
     let composed = library.folder(0, "\u{c9}t\u{e9}");
     library.folder(0, "E\u{301}t\u{e9}");
     let odd = library.folder(0, "AC/DC");
+    let bell = library.folder(0, "Be\u{7}l");
     let lab = Lab::new(DAEMON, library)?;
     let daemon = lab.headless(&lab.cloud.token())?;
     lab.cloud.take_requests();
@@ -87,6 +88,12 @@ fn a_path_finds_its_folder_with_one_request_for_each_level() -> io::Result<()> {
     let shown = format!("AC_DC-{odd}");
     let path = PathBuf::from(format!("/{shown}"));
     assert_eq!(find(&daemon, &shown)?, Found::Folder { id: odd, path });
+    let bell = format!("Be_l-{bell}");
+    for (path, expected) in [("/AC_DC", &shown), ("/Be_l", &bell)] {
+        assert_eq!(find(&daemon, path)?, missing(path, &[expected]));
+        let found = find(&daemon, &format!("/{expected}"))?;
+        assert!(matches!(found, Found::Folder { .. }), "{found:?}");
+    }
     let requests = lab.cloud.take_requests();
     assert!(!requests.iter().any(|line| line.contains("parent_id=-1")));
     Ok(())
