@@ -463,6 +463,42 @@ fn an_edit_that_sync_cannot_save_is_named_and_tried_again() -> io::Result<()> {
     Ok(())
 }
 
+/// Without a free file descriptor, Sync sees that the file changed, but cannot open it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_edit_that_sync_cannot_read_for_a_moment_is_tried_again() -> io::Result<()> {
+    let (case, daemon) = Case::new(1, HOUR)?;
+    let text = case.text()?;
+    case.settle(&daemon)?;
+    let files = |limit: libc::rlim_t| {
+        let pid = libc::pid_t::try_from(daemon.id()).expect("a process ID");
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let kind = libc::RLIMIT_NOFILE;
+        // SAFETY: the structure lives through both calls.
+        let result = unsafe {
+            let read = libc::prlimit(pid, kind, std::ptr::null(), &raw mut old);
+            let before = old.rlim_cur;
+            old.rlim_cur = limit;
+            let set = libc::prlimit(pid, kind, &raw const old, std::ptr::null_mut());
+            (read | set == 0).then_some(before)
+        };
+        result.ok_or_else(io::Error::last_os_error)
+    };
+    let before = files(0)?;
+    fs::write(case.config(), format!("{text}exclude = ['a*']\n"))?;
+    thread::sleep(Duration::from_secs(4));
+    files(before)?;
+    let notice = "Sync cannot read config.toml at the moment and keeps the old settings. It tries again by itself.\n";
+    let status = case.cli(&["status"])?.out;
+    assert!(status.contains(notice), "{status}");
+    assert_eq!(case.cli(&["problems"])?, done(notice));
+    until("taken", || Ok(case.taken().contains("a*")))?;
+    case.status("films   1 file, up to date\nSigned in as altay.\n")
+}
+
 #[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn an_edit_on_a_full_drive_waits_for_space() -> io::Result<()> {

@@ -88,6 +88,22 @@ const APPLIED: &str = "apply does only what it showed";
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
     Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot read for a moment is forgotten",
+        file: EDITS,
+        from: "Some((error.to_string(), Instant::now() + AGAIN))",
+        to: "None",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_read_for_a_moment_is_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a retry of the settings never ends",
+        file: EDITS,
+        from: "self.edits.failed = match &edit {",
+        to: "let _ = match &edit {",
+        catch: Catch::Core("profile::edits::tests::a_retry_ends_when_nothing_waits"),
+    },
+    Bug {
         breaks: APPLIED,
         name: "a failed save shows the error of the system",
         file: PROFILE,
@@ -147,8 +163,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "an edit that Sync cannot save is written every second",
         file: EDITS,
-        from: "Instant::now() + AGAIN",
-        to: "Instant::now()",
+        from: "(text.clone(), Instant::now() + AGAIN)",
+        to: "(text.clone(), Instant::now())",
         catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
     },
     Bug {
