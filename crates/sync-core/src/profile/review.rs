@@ -150,7 +150,7 @@ impl Profile {
                 }
                 directory
             };
-            let poll = preview.poll(
+            let mut poll = preview.poll(
                 &self.root,
                 folders::Request {
                     name,
@@ -167,6 +167,10 @@ impl Profile {
                 },
                 |root, identity| self.history(catalog, &known(root), identity, None, false),
             )?;
+            let directory = &mut poll.baseline.directory;
+            let new = std::mem::replace(directory, known(directory));
+            self.hold_shared(catalog, &mut poll)?;
+            poll.baseline.directory = new;
             totals = preview.totals(name, &poll)?;
             let deleted = self.deleted_before(catalog.account(), name, was.as_ref())?;
             let download = poll.items.iter();

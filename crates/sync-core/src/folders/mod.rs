@@ -405,6 +405,19 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
 }
 
+fn nested(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// macOS gives two names that differ only in capitals to one new folder.
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        crate::filenames::key(&path.to_string_lossy()).into()
+    } else {
+        path.to_owned()
+    }
+}
+
 fn check_overlap(
     name: &str,
     settings: &Settings,
@@ -416,12 +429,12 @@ fn check_overlap(
         if other == name {
             continue;
         }
-        if pair.local.starts_with(&spec.local)
-            || spec.local.starts_with(&pair.local)
-            || roots
-                .get(name)
-                .zip(roots.get(other))
-                .is_some_and(|(a, b)| a.overlaps(b))
+        let both = roots.get(name).zip(roots.get(other));
+        if nested(&pair.local, &spec.local)
+            || both.is_some_and(|(a, b)| {
+                let new = a.is_new() && b.is_new();
+                a.overlaps(b) || (new && nested(&folded(&pair.local), &folded(&spec.local)))
+            })
         {
             return Err(overlap(name, other, "local"));
         }

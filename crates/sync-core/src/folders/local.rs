@@ -932,7 +932,8 @@ impl Root {
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.id == other.id
+        // Folders that are still to be created have no identity. Their paths decide.
+        (self.id == other.id && !self.is_new())
             || self.parents.contains(&other.id)
             || other.parents.contains(&self.id)
             || (self.marker.is_some() && self.marker == other.marker)

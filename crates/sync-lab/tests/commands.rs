@@ -896,6 +896,13 @@ fn a_home_folder_that_is_not_known_is_refused() -> io::Result<()> {
     Ok(())
 }
 
+fn table(home: &Path, name: &str, local: &str, remote: u64) -> String {
+    let local = home.join(local);
+    format!(
+        "\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+    )
+}
+
 /// Three pairs whose files arrived. The user deleted one file in each.
 struct Pairs {
     lab: Lab,
@@ -904,8 +911,6 @@ struct Pairs {
     films: u64,
     shows: u64,
 }
-
-const HERE: &str = "films   2 of 3 files, 1 deleted here";
 
 impl Pairs {
     fn new(seed: u64) -> io::Result<Self> {
@@ -921,16 +926,20 @@ impl Pairs {
         lab.downloads = Some((2, EVERY));
         let home = lab.local("home")?;
         let daemon = lab.headless(&lab.cloud.token())?;
+        let mut config = settings(&lab)?;
         for (name, id) in [("films", films), ("music", music), ("old", old)] {
-            let local = home.join(name);
-            fs::create_dir(&local)?;
-            daemon.pair(name, &local, id)?;
-            wait("the files", || {
-                ["a.mkv", "b.mkv", "c.mkv"]
-                    .iter()
-                    .all(|file| local.join(file).exists())
-            });
+            fs::create_dir(home.join(name))?;
+            config += &table(&home, name, name, id);
         }
+        let revision = daemon.call(sync_client::Command::Snapshot)?.revision;
+        let preview = daemon.call(sync_client::Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config,
+        })?;
+        let preview = preview.folders.and_then(|folders| folders.preview);
+        let token = preview.expect("a preview").token;
+        daemon.call(sync_client::Command::Apply { token })?;
         let pairs = Self {
             lab,
             home,
@@ -938,11 +947,11 @@ impl Pairs {
             films,
             shows,
         };
-        pairs.settles(3, "up to date")?;
+        pairs.settles(3, "3 files, up to date")?;
         for name in ["films", "music", "old"] {
             fs::remove_file(pairs.home.join(name).join("a.mkv"))?;
         }
-        pairs.settles(3, "deleted here")?;
+        pairs.settles(3, "2 files, up to date")?;
         Ok(pairs)
     }
 
@@ -968,10 +977,7 @@ impl Pairs {
     }
 
     fn table(&self, name: &str, local: &str, remote: u64) -> String {
-        let local = self.home.join(local);
-        format!(
-            "\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
-        )
+        table(&self.home, name, local, remote)
     }
 
     /// The names of the files in a local folder.
@@ -1078,9 +1084,10 @@ fn apply_never_does_something_else_than_it_showed() -> io::Result<()> {
             pairs.lab.cloud.library(file);
             Ok(())
         }),
-        ("Here already: 1 file, 5 bytes.", &|| {
-            fs::write(pairs.home.join("shows/d.mkv"), "mine!")
-        }),
+        (
+            "Skipped, because another file or folder is in the way, here or on put.io: 1 file.",
+            &|| fs::write(pairs.home.join("shows/d.mkv"), "mine!"),
+        ),
         ("Download /Shows to ~/series: 4 files, 3 KB.", &|| {
             pairs.save(&other)
         }),
@@ -1171,5 +1178,63 @@ fn apply_names_what_it_cannot_use_and_writes_a_missing_file_back() -> io::Result
     assert_eq!(shown, format!("{question}y\n{written}"));
     assert!(status.success());
     assert_eq!(settings(&pairs.lab)?, before);
+    Ok(())
+}
+
+#[test]
+fn apply_never_mixes_what_sync_knows_about_two_folders() -> io::Result<()> {
+    let pairs = Pairs::new(64)?;
+    let run = |args: &[&str]| piped(&pairs.lab, &pairs.home, args, "");
+    assert!(run(&["folders", "pause", "old"])?.status.success());
+    let before = settings(&pairs.lab)?;
+    let films = fs::read(pairs.home.join("films/b.mkv"))?;
+    // Two pairs trade their names, and one gets another put.io folder.
+    let edited = before
+        .replace("pairs.music", "pairs.new")
+        .replace("pairs.old", "pairs.music")
+        .replace("pairs.new", "pairs.old")
+        .replace(
+            &format!("remote = {}\n", pairs.films),
+            &format!("remote = {}\n", pairs.shows),
+        );
+    pairs.save(&edited)?;
+    let output = run(&["apply", "--yes"])?;
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let expected = "Changed: films
+  The put.io folder was /Films.
+  Files that are here already stay, also in the folder from before.
+  Download /Shows to ~/films: 1 file, 1 KB.
+  Here already: 2 files, 2 KB. Sync compares them first. If one differs, it stays, and the one on put.io does not arrive.
+
+Renamed: old is now music
+  Nothing downloads again. Files that you deleted here stay deleted.
+
+Renamed: music is now old
+  Nothing downloads again. Files that you deleted here stay deleted.
+
+Nothing on put.io will change.
+Applied. You can close this terminal.
+";
+    assert_eq!(shown, expected);
+    // The file that was deleted came from another put.io folder.
+    wait("the new file", || pairs.home.join("films/a.mkv").exists());
+    let late = |library: &mut Library| {
+        let folders = library.tree(0);
+        for name in ["Music", "Old"] {
+            library.file(folders[Path::new(name)], "late.mkv", 10);
+        }
+    };
+    pairs.lab.cloud.library(late);
+    wait("a late file", || pairs.home.join("music/late.mkv").exists());
+    thread::sleep(3 * EVERY);
+    assert_eq!(pairs.files("music")?, ["b.mkv", "c.mkv", "late.mkv"]);
+    assert_eq!(pairs.files("old")?, ["b.mkv", "c.mkv"], "it stays paused");
+    assert_eq!(fs::read(pairs.home.join("films/b.mkv"))?, films);
+    assert!(run(&["folders", "resume", "music"])?.status.success());
+    wait("the paused folder", || {
+        pairs.home.join("old/late.mkv").exists()
+    });
+    assert_eq!(pairs.files("old")?, ["b.mkv", "c.mkv", "late.mkv"]);
     Ok(())
 }

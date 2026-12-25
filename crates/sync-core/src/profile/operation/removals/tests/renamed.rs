@@ -14,7 +14,7 @@ impl Pair {
     }
 
     /// Finish the only file that `name` still wants.
-    fn arrives(&mut self, name: &str, id: u64, bytes: &[u8]) -> io::Result<()> {
+    fn gets(&mut self, name: &str, id: u64, bytes: &[u8]) -> io::Result<()> {
         let source = self.source()?;
         let profile = &mut self.profile;
         let request = profile.request_download(&source, name, id, |_| Ok(()))?;
@@ -47,7 +47,7 @@ impl Pair {
 fn deleted() -> io::Result<(Pair, String)> {
     let mut pair = Pair::new(&FILES)?;
     for (id, bytes) in [(2, b"one"), (3, b"two")] {
-        pair.arrives("films", id, bytes)?;
+        pair.gets("films", id, bytes)?;
     }
     fs::remove_file(pair.local.join("a"))?;
     assert_eq!(pair.next("films")?, [Next::Download(4)]);
@@ -71,7 +71,7 @@ fn a_new_name_keeps_the_records_after_a_crash_at_any_step() -> io::Result<()> {
                 // The other commands do not carry records, so both names have some.
                 pair.configure(&cinema)?;
                 assert!(pair.next("cinema")?.contains(&Next::Download(2)));
-                pair.arrives("cinema", 2, b"one")?;
+                pair.gets("cinema", 2, b"one")?;
                 pair.configure(&films)?;
                 fs::remove_file(pair.local.join("a"))?;
                 assert!(!pair.next("films")?.contains(&Next::Download(2)));
@@ -102,11 +102,25 @@ fn a_new_name_keeps_the_records_after_a_crash_at_any_step() -> io::Result<()> {
 #[test]
 fn an_unfinished_download_goes_on_under_the_new_name() -> io::Result<()> {
     let (mut pair, request) = deleted()?;
-    let staged = pair.fetch(&request, b"three")?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let now = pair.ready(&request)?;
+    let started = pair
+        .profile
+        .start_fetch(7, &request, now, read, |_| Ok(()))?;
+    let Started::Fetch(fetch) = started else {
+        panic!("the file is here already");
+    };
     let cinema = pair.films().replace("pairs.films", "pairs.cinema");
     pair.edit(&cinema, None)?;
-    // This worker ran during the change.
-    pair.publish(staged)?;
+    // This worker still knows the old name.
+    let write = |_: &Operation, offset: u64, stage: &mut Stage<'_>| {
+        stage.write_all(&b"three"[offset as usize..])
+    };
+    let late = fetch.run(|| false, write);
+    assert!(pair.publish(late).is_err());
+    assert!(!pair.local.join("c").exists());
+    assert_eq!(pair.next("cinema")?, [Next::Resume(request.clone())]);
+    pair.complete(&request, b"three")?;
     assert_eq!(fs::read(pair.local.join("c"))?, b"three");
     assert_eq!(pair.next("cinema")?, []);
     Ok(())

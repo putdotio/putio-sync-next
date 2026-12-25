@@ -26,6 +26,8 @@ const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
+const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
+const CARRY: &str = "crates/sync-core/src/profile/journal/carry.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
@@ -80,9 +82,50 @@ const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
+const APPLIED: &str = "apply does only what it showed";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: APPLIED,
+        name: "a new name of a folder pair forgets the deleted files",
+        file: REVIEW_FILE,
+        from: "Some(old) => old.clone(),",
+        to: "Some(_) => continue,",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a crash after a new name forgets the deleted files",
+        file: PROFILE,
+        from: "carry: self.carry.clone(),",
+        to: "carry: Vec::new(),",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "older records under the new name of a folder pair stay in the way",
+        file: CARRY,
+        from: "for old in [true, false] {",
+        to: "for old in [false] {",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_new_name_keeps_the_records_after_a_crash_at_any_step"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a settings file that came back is written over",
+        file: REVIEW_FILE,
+        from: "RenameFlags::NOREPLACE",
+        to: "RenameFlags::empty()",
+        catch: Catch::Test("commands", "apply_names_what_it_cannot_use_and_writes_a_missing_file_back"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "apply uses an edit from after its preview",
+        file: PROFILE,
+        from: "|| self.config()? != proposal.observed",
+        to: "|| (proposal.change != Change::File && self.config()? != proposal.observed)",
+        catch: Catch::Test("commands", "apply_never_does_something_else_than_it_showed"),
+    },
     Bug {
         breaks: EDITED,
         name: "a list goes on after an edit of the settings",
