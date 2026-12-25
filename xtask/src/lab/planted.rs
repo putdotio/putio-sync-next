@@ -794,6 +794,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("status", "a_folder_that_gets_the_name_of_another_one_waits"),
     },
     Bug {
+        breaks: ALONE,
+        name: "a folder that waits itself is named as the cause",
+        file: PLAN,
+        from: "!matches!(change.action, Action::Conflict | Action::Blocked(_))",
+        to: "!matches!(change.action, Action::Blocked(_))",
+        catch: Catch::Test("status", "a_folder_that_waits_itself_is_not_named_as_the_cause"),
+    },
+    Bug {
         breaks: DONE,
         name: "a deleted file counts as a deleted folder",
         file: JOURNAL,

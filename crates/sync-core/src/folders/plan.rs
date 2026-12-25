@@ -293,7 +293,8 @@ fn namesakes(
     found
 }
 
-/// The item that has the name of each folder with another name here.
+/// The item that has the name of each folder with another name here. An item that waits itself does
+/// not have it.
 fn displaced(catalog: &Catalog, changes: &[Change]) -> Vec<(u64, u64)> {
     let away = changes.iter().filter_map(|change| {
         let id = change.remote.filter(|id| catalog.is_folder(*id))?;
@@ -306,7 +307,10 @@ fn displaced(catalog: &Catalog, changes: &[Change]) -> Vec<(u64, u64)> {
     if away.is_empty() {
         return Vec::new();
     }
-    let owners = changes.iter().filter_map(|change| {
+    let owners = changes
+        .iter()
+        .filter(|change| !matches!(change.action, Action::Conflict | Action::Blocked(_)));
+    let owners = owners.filter_map(|change| {
         let id = change.remote?;
         let name = key(&change.local);
         (catalog.folded_name(id)? == name).then_some((name, id))

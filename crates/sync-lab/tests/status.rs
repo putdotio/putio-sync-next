@@ -732,6 +732,33 @@ fn a_folder_that_gets_the_name_of_another_one_waits() -> io::Result<()> {
     Ok(())
 }
 
+/// The file of the user has the name, so a rename of the other folder on put.io does not help.
+#[test]
+fn a_folder_that_waits_itself_is_not_named_as_the_cause() -> io::Result<()> {
+    let mut folders = Vec::new();
+    let case = Case::new(|library, remote| {
+        for name in ["Show", "SHOW"] {
+            let folder = library.folder(remote, name);
+            library.file(folder, "in.mkv", 500);
+            folders.push(folder);
+        }
+    })?;
+    fs::write(case.local.join("Show"), "mine")?;
+    let daemon = case.pair()?;
+    let text = "The folder SHOW cannot have that name here, because another file or folder here has it or had it. On put.io, rename the folder.";
+    let both = [(Reason::FolderName, 1), (Reason::FolderTaken, 1)];
+    assert_eq!(finds(&daemon, &both)?[0].text, text);
+    case.put(|library| library.rename(folders[0], "Series"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "not here", |pair| counts(pair) == [2, 1, 1, 0])?;
+    assert_eq!(finds(&daemon, &both[..1])?[0].text, text);
+    case.put(|library| library.rename(folders[1], "Other"))?;
+    look_again(&daemon)?;
+    wait(&daemon, "still waits", at(State::UpToDate))?;
+    assert_eq!(fs::read(case.local.join("Show"))?, b"mine");
+    Ok(())
+}
+
 /// Only an item that keeps the other one away is named.
 #[test]
 fn an_item_that_is_not_the_cause_is_not_named() -> io::Result<()> {
