@@ -8,6 +8,7 @@ on:
         required: true
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: &inputs
       - .github/workflows/native-vault.yml
       - crates/sync-daemon/src/lib.rs
@@ -45,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}", ubuntu-24.04]
+        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-24.04"]') || fromJSON(format('["{0}", "ubuntu-24.04"]', vars.CI_RUNNER_MACOS || 'zci-macos')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -68,11 +69,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libglib2.0-bin
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-macos-
       - name: Fetch locked dependencies
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS' && github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
       - name: Build the opt-in daemon test offline
         env:
           SYNC_BUILD_NATIVE_VAULT: isolated

@@ -30,6 +30,8 @@ If Cargo fails before xtask starts, check the linker and repeat locked setup.
 [CI](.github/workflows/verify.yml) runs both commands with an [empty home and only loopback networking](testing/environments/ci.sh).
 It splits the lab tests from `verify` with `--without-lab` and runs them in parts with `cargo xtask lab test --shard 1/4`.
 A push to `main` builds the Linux job from nothing. Other jobs, and pull requests, start from saved dependency builds.
+The Mac jobs skip draft pull requests. Mark a pull request ready when its Linux jobs pass.
+The [APFS job](.github/workflows/apfs.yml) runs the unit tests of `sync-core` every night and when you start it by hand. Linux runs them on every change.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline

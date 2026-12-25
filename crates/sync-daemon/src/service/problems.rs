@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause};
+use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause, Taken, Twin};
 use sync_core::profile::{EditedVersion, Profile};
 
 const ASKED: &str = "put.io asked for a pause of";
@@ -72,6 +72,72 @@ pub(super) fn trouble(action: &str, reason: Reason, error: &io::Error) -> Proble
 
 fn clock(at: Instant) -> SystemTime {
     SystemTime::now() + at.saturating_duration_since(Instant::now())
+}
+
+/// Why a file waits when put.io has other items with its path.
+fn same_path(listed: &Path, others: &[Twin]) -> String {
+    let path = listed.display();
+    let folders = others.iter().filter(|other| other.folder).count();
+    let files = 1 + others.len() - folders;
+    let own = path.to_string();
+    let named = |other: &&Twin| !same_text(&own, &other.listed.to_string_lossy());
+    let items = if let Some(other) = others.iter().find(named) {
+        let kind = if other.folder { "folder" } else { "file" };
+        let more = match others.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more)"),
+        };
+        let other = other.listed.display();
+        format!("The file {path} and the {kind} {other}{more} on put.io need the same name here")
+    } else {
+        let files_text = if files == 1 {
+            "a file"
+        } else {
+            "several files"
+        };
+        let folders_text = match folders {
+            0 => "",
+            1 => " and a folder",
+            _ => " and several folders",
+        };
+        format!("put.io has {files_text}{folders_text} with the path {path}")
+    };
+    let folder = if folders == 1 {
+        "the folder"
+    } else {
+        "the folders"
+    };
+    let rename = match (files, folders) {
+        (_, 0) => "all but one".to_owned(),
+        (1, _) => folder.to_owned(),
+        _ => format!("{folder} and all but one of the files"),
+    };
+    format!(
+        "{items}, and Sync cannot tell which one replaces the file here. On put.io, rename {rename}."
+    )
+}
+
+fn folder_name(listed: &Path, taken: &Taken) -> String {
+    let path = listed.display();
+    let why = match taken {
+        Taken::Never => String::new(),
+        Taken::Here => ", because another file or folder here has it or had it".into(),
+        Taken::By(other)
+            if other.folder && same_text(&path.to_string(), &other.listed.to_string_lossy()) =>
+        {
+            return format!(
+                "put.io has several folders with the path {path}. On put.io, rename all but one."
+            );
+        }
+        Taken::By(other) => {
+            let kind = if other.folder { "folder" } else { "file" };
+            format!(
+                ", because the {kind} {} on put.io has it",
+                other.listed.display()
+            )
+        }
+    };
+    format!("The folder {path} cannot have that name here{why}. On put.io, rename the folder.")
 }
 
 /// Why the last survey left something alone, and what the user can do.
@@ -204,22 +270,15 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 "Sync cannot tell yet why {path} is not here. It compares the folders again at the next check."
             ),
         ),
-        Cause::FolderName => (
-            Reason::FolderName,
-            format!(
-                "The folder {listed} cannot have that name here, or another item has it. On put.io, rename the folder."
-            ),
-        ),
-        Cause::SamePath => (
+        Cause::FolderName(taken) => (Reason::FolderName, folder_name(&kept.listed, taken)),
+        Cause::SamePath(others) if !others.is_empty() => {
+            (Reason::SamePath, same_path(&kept.listed, others))
+        }
+        Cause::SamePath(_) => (
             Reason::SamePath,
-            match kept.files {
-                1 => format!(
-                    "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
-                ),
-                _ => format!(
-                    "put.io has several items with the path {path}. On put.io, rename all but one."
-                ),
-            },
+            format!(
+                "Sync cannot tell which file here the {path} on put.io replaces. Rename it on put.io to download it."
+            ),
         ),
         Cause::Unlisted => (
             Reason::NoChecksum,

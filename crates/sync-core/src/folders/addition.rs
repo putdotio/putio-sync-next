@@ -1,9 +1,11 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
-use super::plan::{PairHistory, Poll, Request};
-use super::{Catalog, FileId, Filters, Preview, Root, Settings, accounts};
-use crate::filenames::Directory;
-use crate::planner::{Action, Baseline};
+use super::catalog::Below;
+use super::plan::{PairHistory, PlanItem, Poll, Request};
+use super::tally::linked_here;
+use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
+use crate::filenames::{Directory, key};
+use crate::planner::{Action, Baseline, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
@@ -332,6 +334,36 @@ impl Preview {
         let listed = self
             .catalog
             .below(pair.remote, pair.remote, true, &filters)?;
+        let linked = poll.moves.kept.iter();
+        let linked = linked.filter(|kept| kept.reason == Reason::Linked);
+        let linked: BTreeSet<_> = linked.filter_map(|kept| kept.remote).collect();
+        let own = poll
+            .items
+            .iter()
+            .filter_map(|item| Some((item.remote?, item)));
+        let own: BTreeMap<_, _> = own.collect();
+        let has_links = |id| {
+            own.get(&id)
+                .is_some_and(|item| linked_here(poll, &self.catalog, item, id))
+        };
+        // Whether the file here had the listed version when it arrived.
+        let is_listed = |item: &Below<'_>| {
+            let own = poll.tracked.get(&item.id).map(|own| own.file);
+            let own = own.or_else(|| Some(poll.away.get(&item.id)?.file));
+            own.is_some_and(|file| Some(file.content.version) == item.node.version)
+        };
+        let places = poll.moves.ready.iter();
+        let places = places.map(|next| (next.folder.as_path(), key(&next.mapping.local)));
+        let places: BTreeSet<_> = places.collect();
+        // A file that moves first takes the name of a new folder.
+        let loses_name = |item: &PlanItem| {
+            let mut above = item.path.ancestors().skip(1);
+            above.any(|path| {
+                let name = path.file_name().and_then(|name| name.to_str());
+                let place = path.parent().zip(name.map(key));
+                place.is_some_and(|place| places.contains(&place))
+            })
+        };
         let mut totals = Totals::default();
         for item in listed.iter().filter(|item| !item.node.directory) {
             let size = item.node.version.map_or(0, |version| version.size);
@@ -348,7 +380,22 @@ impl Preview {
                 _ if item.excluded => Some(Skipped::Excluded),
                 _ if deleted.contains(&item.id) => Some(Skipped::Deleted),
                 Some(Action::Unlisted) => Some(Skipped::NoChecksum),
+                Some(Action::Download)
+                    if !places.is_empty()
+                        && own.get(&item.id).is_some_and(|item| loses_name(item)) =>
+                {
+                    Some(Skipped::Name)
+                }
                 Some(Action::Download) => {
+                    totals.download.add(size);
+                    continue;
+                }
+                // The user moved the file, so nothing arrives.
+                _ if poll.away.contains_key(&item.id) => {
+                    (!is_listed(item)).then_some(Skipped::Conflict)
+                }
+                // The user deleted the old version, and this one is new.
+                Some(Action::ReviewMissing(Side::Local)) => {
                     totals.download.add(size);
                     continue;
                 }
@@ -362,6 +409,8 @@ impl Preview {
                     None
                 }
                 Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
+                // The file is here, perhaps under its old name.
+                _ if is_listed(item) && (linked.contains(&item.id) || has_links(item.id)) => None,
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };

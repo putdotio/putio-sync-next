@@ -17,6 +17,12 @@
       "semanticCommitType": "ci"
     },
     {
+      "description": "Move digests once a week. A Git dependency can get several commits a day, and each one runs every check.",
+      "matchUpdateTypes": ["digest"],
+      "schedule": ["* 0-5 * * 1"],
+      "updateNotScheduled": false
+    },
+    {
       "description": "Update Rune, its CLI and the installer checks together.",
       "matchFileNames": ["testing/environments/rune/Cargo.toml"],
       "matchDepNames": ["rune", "rune-update"],

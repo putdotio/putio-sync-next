@@ -2,6 +2,7 @@ name: Rune probe
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - testing/environments/rune/**
       - .github/workflows/rune.yml
@@ -14,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}", windows-2025]
+        os: ${{ github.event.pull_request.draft && fromJSON('["windows-2025"]') || fromJSON(format('["{0}", "windows-2025"]', vars.CI_RUNNER_MACOS || 'zci-macos')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
