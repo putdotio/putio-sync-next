@@ -1,7 +1,7 @@
 {
   "5,000 files": {
     "1 start": {
-      "allocations": 388,
+      "allocations": 386,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
@@ -12,7 +12,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 218451,
+      "allocations": 218474,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -23,7 +23,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 173609,
+      "allocations": 163576,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1413,
+      "allocations": 1412,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -56,7 +56,7 @@
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 186990,
+      "allocations": 176924,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 187021,
+      "allocations": 176972,
       "database writes": 10,
       "deletes": 1,
       "disk syncs": 5,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 186974,
+      "allocations": 176938,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -103,7 +103,7 @@
   },
   "near the item limit": {
     "1 start": {
-      "allocations": 388,
+      "allocations": 386,
       "database writes": 16,
       "deletes": 2,
       "disk syncs": 11,
@@ -114,7 +114,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 1596479,
+      "allocations": 1596773,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -125,7 +125,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1242622,
+      "allocations": 1178028,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1413,
+      "allocations": 1414,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
