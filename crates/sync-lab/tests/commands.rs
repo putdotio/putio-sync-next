@@ -8,6 +8,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, ptr, thread};
+use sync_lab::installed::{Installed, OFF, STOPPED, done, off};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -85,8 +86,11 @@ struct Terminal {
 
 impl Terminal {
     fn open(lab: &Lab, home: &Path, args: &[&str]) -> io::Result<Self> {
+        Self::run(client(lab, home, args))
+    }
+
+    fn run(mut command: Command) -> io::Result<Self> {
         let (ours, theirs) = terminal()?;
-        let mut command = client(lab, home, args);
         command
             .stdin(theirs.try_clone()?)
             .stdout(theirs.try_clone()?)
@@ -123,8 +127,15 @@ impl Terminal {
     }
 
     fn asks(self, question: &str) -> Self {
-        wait(question, || self.shown.lock().unwrap().ends_with(question));
-        self
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let shown = self.shown.lock().unwrap().clone();
+            if shown.ends_with(question) {
+                return self;
+            }
+            assert!(Instant::now() < deadline, "no question: {shown}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn press(&mut self, keys: &[u8]) -> io::Result<()> {
@@ -586,5 +597,80 @@ Removed. Both copies stay.
 "
     );
     assert_eq!(shown, expected);
+    Ok(())
+}
+
+#[test]
+fn remove_works_while_sync_is_stopped_and_starts_nothing() -> io::Result<()> {
+    let mut library = Library::new(59);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 1_600_000);
+    let sync = Installed::new(CLI, DAEMON, library)?;
+    let lab = &sync.lab;
+    let films = lab.local("films")?;
+    let profile = lab.profile().to_string_lossy().into_owned();
+    let cli = |args: &[&str]| sync.cli(&[&["--profile", &profile], args].concat());
+    let daemon = lab.daemon()?;
+    daemon.sign_in(&lab.cloud)?;
+    let revision = daemon.call(sync_client::Command::Snapshot)?.revision;
+    daemon.call(sync_client::Command::SetLimit { revision, kib: 16 })?;
+    let original = settings(lab)?;
+    daemon.pair("films", &films, remote)?;
+    drop(daemon);
+    assert_eq!(cli(&["stop"])?, done(STOPPED));
+    lab.cloud.take_requests();
+
+    let open = || -> io::Result<Terminal> {
+        let mut command = sync.command("putio-sync");
+        command.args(["--profile", &profile, "remove", "films"]);
+        Ok(Terminal::run(command)?.asks("[y/N] "))
+    };
+    let paired = settings(lab)?;
+    let (status, shown) = open()?.types("n\n")?;
+    assert_eq!(
+        (status.code(), settings(lab)?),
+        (Some(1), paired),
+        "{shown}"
+    );
+
+    let question = open()?;
+    assert!(
+        sync.services()?.is_empty(),
+        "a process waits for the answer"
+    );
+    let other = lab.local("other")?;
+    let daemon = lab.daemon()?;
+    let gone = daemon.call(sync_client::Command::Remove {
+        account: None,
+        name: "films".into(),
+    })?;
+    let Some(sync_client::Answer::Remove(gone)) = gone.answer else {
+        panic!("{gone:?}");
+    };
+    daemon.call(sync_client::Command::Apply { token: gone.token })?;
+    daemon.call(sync_client::Command::Start)?;
+    wait("not signed in", || {
+        let seen = daemon.call(sync_client::Command::Snapshot);
+        seen.is_ok_and(|seen| seen.account.is_some())
+    });
+    daemon.pair("films", &other, remote)?;
+    daemon.call(sync_client::Command::Stop)?;
+    drop(daemon);
+    let moved = settings(lab)?;
+    let (status, shown) = question.types("y\n")?;
+    assert!(shown.contains("changed after the question"), "{shown}");
+    assert_eq!((status.code(), settings(lab)?), (Some(1), moved));
+    lab.cloud.take_requests();
+
+    let refused = cli(&["remove", "nothing", "--yes"])?;
+    let names = "There is no folder named nothing. Sync has: films.\n";
+    assert_eq!((refused.code, &*refused.err), (Some(1), names));
+    let removed = cli(&["remove", "films", "--yes"])?;
+    assert_eq!(removed.code, Some(0), "{removed:?}");
+    assert!(removed.out.ends_with("Removed. Both copies stay.\n"));
+    assert_eq!(settings(lab)?, original);
+    assert_eq!(cli(&["status"])?, off(OFF));
+    assert!(sync.services()?.is_empty());
+    assert_eq!(lab.cloud.take_requests(), [""; 0]);
     Ok(())
 }

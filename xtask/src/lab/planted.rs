@@ -676,6 +676,14 @@ const BUGS: &[Bug] = &[
         to: "_ if let Some(file) = moving.get(&item.id).filter(|_| false)",
         catch: Catch::Test("add", "files_in_a_folder_that_put_io_renamed_count_as_here"),
     },
+    Bug {
+        breaks: REVIEW,
+        name: "a removal while stopped takes a folder that the user did not see",
+        file: FOLDER,
+        from: "if shown(&again) != shown(&removed)",
+        to: "if false && shown(&again) != shown(&removed)",
+        catch: Catch::Test("commands", "remove_works_while_sync_is_stopped_and_starts_nothing"),
+    },
 ];
 
 impl Bug {

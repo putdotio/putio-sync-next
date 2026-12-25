@@ -9,7 +9,8 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile, end_other_version,
+    Command, LOG, OWNED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile,
+    end_other_version, wire,
 };
 
 const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
@@ -274,6 +275,22 @@ impl Service {
         }
     }
 
+    /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
+    /// saved state and ends with the link.
+    pub fn link(&self) -> Result<Link<'_>, Failure> {
+        let mut step = None;
+        if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
+            let mut command = self.command("--step")?;
+            let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let child = command.stderr(Stdio::piped()).spawn();
+            step = Some(child.map_err(|error| failed(&reason(&error)))?);
+        }
+        Ok(Link {
+            service: self,
+            step,
+        })
+    }
+
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
@@ -320,6 +337,49 @@ impl Service {
                 _ => "Sync is not running. Run \"putio-sync start\".",
             };
             return Err(Failure::NotRunning(text.into()));
+        }
+    }
+}
+
+pub struct Link<'a> {
+    service: &'a Service,
+    step: Option<Child>,
+}
+
+impl Link<'_> {
+    /// Whether the previews of this link end with it.
+    pub fn is_step(&self) -> bool {
+        self.step.is_some()
+    }
+
+    pub fn send(&mut self, command: Command) -> Result<Snapshot, Failure> {
+        let Some(child) = &mut self.step else {
+            return self.service.send(command);
+        };
+        let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
+            return Err(slow());
+        };
+        let reply = wire::send(input, command).and_then(|()| wire::receive::<Reply>(output));
+        match reply {
+            Ok(reply) => Ok(reply.map_err(io::Error::other)?),
+            Err(_) => {
+                let child = self.step.take().ok_or_else(slow)?;
+                let output = child.wait_with_output();
+                let output = output.map_err(|error| failed(&reason(&error)))?;
+                Err(match output.status.code() {
+                    Some(OWNED) => slow(),
+                    _ => self.service.unusable(&last_line(&output.stderr)),
+                })
+            }
+        }
+    }
+}
+
+impl Drop for Link<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.step {
+            drop(child.stdin.take());
+            let _ = child.wait();
         }
     }
 }

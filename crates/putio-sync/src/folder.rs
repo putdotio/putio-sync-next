@@ -1,7 +1,7 @@
 //! `add` and `remove`: show what will happen, ask, then apply.
 
 use crate::failure::{Failure, reason};
-use crate::service::Service;
+use crate::service::{Link, Service};
 use crate::terminal::{say, visible};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
@@ -61,7 +61,10 @@ fn confirm(question: &str, yes: bool) -> Result<(), Failure> {
 }
 
 /// Ctrl-C ends this program, but the service can have the request already.
-fn apply(service: &Service, token: String) -> Result<(), Failure> {
+fn apply(
+    send: impl FnOnce(Command) -> Result<Snapshot, Failure>,
+    token: String,
+) -> Result<(), Failure> {
     extern "C" fn interrupted(_: libc::c_int) {
         let text = b"\nSync can still finish this. Check with \"putio-sync status\".\n";
         // SAFETY: a signal handler can call both, and the text outlives the call.
@@ -73,7 +76,7 @@ fn apply(service: &Service, token: String) -> Result<(), Failure> {
     let handler = interrupted as extern "C" fn(libc::c_int);
     // SAFETY: the handler calls only functions that a signal handler can call.
     unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
-    service.send(Command::Apply { token }).map(drop)
+    send(Command::Apply { token }).map(drop)
 }
 
 /// The absolute form of a typed path. The service follows the links in it.
@@ -268,7 +271,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     };
     say(&summary(&added, account))?;
     confirm("Start?", yes)?;
-    apply(service, added.token)?;
+    apply(|command| service.send(command), added.token)?;
     // Install Service::autostart() from cli/22-login here, and announce it in `summary`.
     say(if added.download.files > 0 {
         "Downloading. You can close this terminal."
@@ -277,19 +280,40 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     })
 }
 
-pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
-    check_filled(&[name])?;
-    check_terminal(yes)?;
-    let mut seen = service.send(Command::Remove {
+fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {
+    let mut seen = link.send(Command::Remove {
         account: None,
         name: name.to_owned(),
     })?;
-    let Answer::Remove(removed) = answer(&mut seen)? else {
-        return Err(unexpected());
-    };
+    match answer(&mut seen)? {
+        Answer::Remove(removed) => Ok(removed),
+        _ => Err(unexpected()),
+    }
+}
+
+/// This also works while Sync is stopped, and Sync stays stopped.
+pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
+    check_filled(&[name])?;
+    check_terminal(yes)?;
+    let mut link = service.link()?;
+    let mut removed = removal(&mut link, name)?;
+    let step = link.is_step();
+    // Nothing owns the profile while the question is open.
+    drop(link);
     say(&farewell(&removed))?;
     confirm("Remove?", yes)?;
-    apply(service, removed.token)?;
+    let mut link = service.link()?;
+    if step {
+        let again = removal(&mut link, name)?;
+        let shown = |removed: &Removal| (removed.account, removed.local.clone(), removed.remote);
+        if shown(&again) != shown(&removed) {
+            return Err(failed(
+                "This folder changed after the question. Nothing changed now. Try again.",
+            ));
+        }
+        removed = again;
+    }
+    apply(|command| link.send(command), removed.token)?;
     say("Removed. Both copies stay.")
 }
 
