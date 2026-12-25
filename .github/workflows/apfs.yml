@@ -1,6 +1,8 @@
 name: APFS folder pairs
 
 on:
+  schedule:
+    - cron: '17 1 * * *'
   workflow_dispatch:
     inputs:
       revision:
@@ -8,6 +10,7 @@ on:
         required: true
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: &inputs
       - .github/workflows/apfs.yml
       - .cargo/config.toml
@@ -55,6 +58,7 @@ concurrency:
 
 jobs:
   apfs:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}
     timeout-minutes: 35
     env:
@@ -72,6 +76,16 @@ jobs:
         run: |
           test "$CHECKED_OUT" = "$APFS_REVISION"
           echo "APFS revision=$CHECKED_OUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-macos-
       - name: Install pinned Rust and fetch locked dependencies
         timeout-minutes: 8
         run: |
@@ -79,6 +93,14 @@ jobs:
           rustup toolchain install --no-self-update
           rustc -vV
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS' && github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
       - name: Check folder policy and planning offline
         env:
           CARGO_NET_OFFLINE: 'true'
@@ -86,7 +108,14 @@ jobs:
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal
           cargo test --frozen -p sync-daemon --features fixture --test recovery
-          cargo test --frozen -p sync-core --lib --test folders --test planner
+          cargo test --frozen -p sync-core --test folders --test planner
+      - name: Check the whole sync core offline
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-core --lib
       - name: Exercise disposable APFS images and negative controls
         env:
           CARGO_NET_OFFLINE: 'true'
