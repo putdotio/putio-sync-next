@@ -1003,8 +1003,7 @@ impl Journal {
                 others = others.saturating_add(reserved.saturating_sub(staged(&other)));
             }
         }
-        let volume = rustix::fs::fstatvfs(scratch)?;
-        let free = volume.f_bavail.saturating_mul(volume.f_frsize);
+        let free = crate::folders::free(scratch)?;
         Ok(required <= free.saturating_sub(others))
     }
 

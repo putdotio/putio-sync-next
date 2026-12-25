@@ -58,7 +58,7 @@ impl Pair {
         Ok((request, stage))
     }
 
-    fn request_in(&mut self, apart: bool) -> io::Result<String> {
+    pub(super) fn request_in(&mut self, apart: bool) -> io::Result<String> {
         OTHER_DEVICE.set(apart);
         let request = self.request(2);
         OTHER_DEVICE.set(false);

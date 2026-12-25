@@ -14,11 +14,11 @@ pub(in crate::service) struct Owner {
     pub(super) auth: Option<Auth>,
     pub(super) listing: Listing,
     /// The folders that the listing has in full, for the first download check after a change.
-    fresh: Option<(Vec<FileId>, Instant)>,
+    pub(super) fresh: Option<(Vec<FileId>, Instant)>,
 }
 
 /// A download check does not list a folder again that was listed this shortly before.
-const FRESH: Duration = Duration::from_secs(10);
+pub(super) const FRESH: Duration = Duration::from_secs(10);
 
 fn warn(snapshot: &mut Snapshot, message: String) {
     let warning = snapshot.warning.get_or_insert_with(|| message.clone());

@@ -367,3 +367,115 @@ fn a_large_directory_crosses_ipc_in_bounded_pages() {
     assert_eq!(ids, (0..=600).collect::<Vec<_>>());
     api.done();
 }
+
+#[test]
+fn a_removal_names_its_account_and_never_guesses_between_two() {
+    use sync_client::{Answer, Refusal};
+    use sync_core::folders::{Catalog, Entry};
+    run(async {
+        let api = Server::new([ok(VALIDATE, USER)]);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("profile");
+        fs::create_dir(&path).unwrap();
+        let mut config = String::from("download_limit_kib = 1\n");
+        fs::write(path.join("config.toml"), &config).unwrap();
+        let mut profile = Profile::open(&path).unwrap();
+        for (account, name) in [(8, "both"), (8, "theirs"), (7, "both")] {
+            let local = base.join(format!("{account}-{name}"));
+            fs::create_dir(&local).unwrap();
+            let remote = if name == "both" { 1 } else { 2 };
+            config += &format!(
+                "[folders.{account}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+            );
+            let entries = [1, 2].map(|id| Entry {
+                id: FileId::new(id),
+                parent: FileId::ROOT,
+                name: format!("Folder {id}"),
+                directory: true,
+                version: None,
+            });
+            let roots = [1, 2].map(FileId::new);
+            let catalog = Catalog::new(account, entries).unwrap();
+            let catalog = catalog.with_complete_trees(&roots).unwrap();
+            let revision = profile.current().unwrap().0;
+            let preview = profile.preview(&catalog, revision, config.clone()).unwrap();
+            let token = preview.token.clone();
+            profile.apply(&catalog, &token, |_| Ok(())).unwrap();
+        }
+        let vault = Memory::default();
+        let mut nobody = owner(&api, &vault);
+        let mut user = Owner::new(headless(&api).await);
+        let remove = |account, name: &str| Command::Remove {
+            account,
+            name: name.into(),
+        };
+        let account = |answer: io::Result<Snapshot>| match answer.unwrap().answer {
+            Some(Answer::Remove(removal)) => removal.account,
+            other => panic!("{other:?}"),
+        };
+        let ask = nobody.dispatch(&mut profile, &path, remove(None, "both"));
+        assert_eq!(
+            ask.await.unwrap_err().to_string(),
+            "More than one put.io account has a folder named both. Sign in first."
+        );
+        for (given, name, expected) in [
+            (Some(7), "both", 7),
+            (Some(8), "both", 8),
+            (None, "theirs", 8),
+        ] {
+            let ask = nobody.dispatch(&mut profile, &path, remove(given, name));
+            assert_eq!(account(ask.await), expected);
+        }
+        let ask = user.dispatch(&mut profile, &path, remove(None, "both"));
+        assert_eq!(account(ask.await), 7);
+        let ask = user.dispatch(&mut profile, &path, remove(None, "theirs"));
+        let name = String::from("theirs");
+        assert_eq!(
+            ask.await.unwrap().answer,
+            Some(Answer::Refused(Refusal::NoPair { name }))
+        );
+        for name in ["both", "theirs"] {
+            let ask = user.dispatch(&mut profile, &path, remove(Some(8), name));
+            assert_eq!(ask.await.unwrap_err().to_string(), changed().to_string());
+        }
+        api.done();
+    });
+}
+
+#[test]
+fn a_download_check_reuses_only_a_recent_listing_of_its_own_folder() {
+    use crate::service::auth::dispatch::FRESH;
+    let info = || {
+        let info = json!({"status":"OK","info":{"user_id":7,"download_token":"synthetic"}});
+        ok("GET /v2/account/info?download_token=1", &info.to_string())
+    };
+    run(async {
+        let script = [ok(VALIDATE, USER)].into_iter().chain(scan()).chain(scan());
+        let script = script.chain([info()]).chain(scan()).chain([info()]);
+        let api = Server::new(script.chain(scan()).chain([info()]));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (path, local) = (base.join("profile"), base.join("Films"));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(&local).unwrap();
+        let initial = "download_limit_kib = 1\n";
+        fs::write(path.join("config.toml"), initial).unwrap();
+        let mut profile = Profile::open(&path).unwrap();
+        let mut user = Owner::new(headless(&api).await);
+        let config = format!(
+            "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 1\nmode = 'download'\n"
+        );
+        let preview = user.dispatch(&mut profile, &path, preview(1, &config));
+        let apply = confirmation(preview.await.unwrap());
+        user.dispatch(&mut profile, &path, apply).await.unwrap();
+        // The script has no listing for this check, and one for each of the others.
+        user.listing(&mut profile, 1).await.unwrap();
+        assert!(user.fresh.is_none());
+        user.fresh = Some((vec![FileId::new(1)], Instant::now() - FRESH));
+        user.listing(&mut profile, 1).await.unwrap();
+        user.fresh = Some((vec![FileId::new(2)], Instant::now()));
+        user.listing(&mut profile, 1).await.unwrap();
+        api.done();
+    });
+}

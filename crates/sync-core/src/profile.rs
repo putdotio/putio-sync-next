@@ -726,16 +726,11 @@ impl Profile {
         Self::saved_settings(&self.active, account)
     }
 
-    /// Check a local folder for a new pair before anything is listed. The result has no links.
-    pub fn place(&self, local: &Path) -> io::Result<PathBuf> {
-        folders::place(local)
-    }
-
     /// Preview one new download-only pair on the current settings.
     pub fn add(&mut self, catalog: &Catalog, remote: u64, local: &Path) -> io::Result<Added> {
         let account = catalog.account();
         let settings = self.settled(account)?;
-        let local = self.place(local)?;
+        let local = folders::place(local)?;
         let (name, taken) = self.name(catalog, remote, &local, &settings)?;
         let path = local.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let text = folders::with_pair(&self.active, account, &name, path, remote);
@@ -745,6 +740,8 @@ impl Profile {
             let reason = Forbidden::NameTaken(pair);
             return Err(folders::forbid(reason, io::Error::other(text)));
         }
+        self.clear_left()?;
+        self.check_copy(account, &local)?;
         let token = self.propose(self.revision, text, Change::Add, preview)?;
         let token = token.token.clone();
         let proposal = self
@@ -765,10 +762,13 @@ impl Profile {
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| self.history(catalog, root, identity, None, false),
         )?;
+        let mut existing = local.ancestors().map(File::open);
+        let drive = existing.find_map(Result::ok);
+        let drive = drive.ok_or(io::ErrorKind::NotFound)?;
         Ok(Added {
             create: preview.creates(&name),
             totals: preview.totals(&name, &poll)?,
-            free: folders::free(&local)?,
+            free: folders::free(&drive)?,
             pair: preview.settings.pairs[&name].clone(),
             token,
             name,
@@ -787,7 +787,7 @@ impl Profile {
     ) -> io::Result<(String, Option<String>)> {
         let histories = self.journal.histories(catalog.account())?;
         let mut last = None;
-        if let Some((marker, identity)) = folders::known(local, &self.root) {
+        if let Some((marker, identity, _)) = folders::known(local, &self.root) {
             let same = histories.iter().filter(|(directory, id, _)| {
                 directory.root_marker == marker && directory.parent == remote && *id == identity
             });

@@ -26,6 +26,15 @@ impl Left {
         Root::inspect(&self.local, profile, Some(&self.root)).map(|(_, dir)| dir)
     }
 
+    /// Whether a new pair of this local folder can use the private folder.
+    pub(crate) fn fits(&self, account: u64, local: &Path, profile: &Path) -> bool {
+        let open = || {
+            let (_, root) = Root::inspect(local, profile, Some(&self.root))?;
+            self.staging.open(&root, &File::open(profile)?)
+        };
+        self.account == account && open().is_ok()
+    }
+
     /// Delete the private folder once it is empty. Return whether it is gone.
     pub(crate) fn discard(&self, profile: &Path) -> io::Result<bool> {
         self.staging
@@ -63,14 +72,9 @@ impl Bindings {
                 let Some(pair) = pair.filter(|_| binding.staging.is_none()) else {
                     continue;
                 };
-                let usable = |left: &&Left| {
-                    let open = || {
-                        let (_, root) = Root::inspect(&pair.local, profile, Some(&left.root))?;
-                        left.staging.open(&root, &File::open(profile)?)
-                    };
-                    left.account == *account && open().is_ok()
-                };
-                let found = left.iter().find(usable);
+                let found = left
+                    .iter()
+                    .find(|left| left.fits(*account, &pair.local, profile));
                 binding.staging = found.map(|left| left.staging.clone());
             }
         }

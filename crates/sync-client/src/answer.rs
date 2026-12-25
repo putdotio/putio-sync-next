@@ -81,6 +81,8 @@ pub enum Skipped {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Removal {
     pub token: String,
+    /// Show this before the user confirms. Without a sign-in, it can be any account.
+    pub account: u64,
     pub name: String,
     pub local: PathBuf,
     pub remote: u64,
@@ -113,6 +115,10 @@ pub enum Refusal {
     },
     /// This folder below the local folder has the marker of a folder pair.
     Nested {
+        path: PathBuf,
+    },
+    /// This hidden folder came with a copy of a paired folder.
+    Copied {
         path: PathBuf,
     },
     /// Another pair has a problem.
@@ -182,6 +188,13 @@ impl fmt::Display for Refusal {
                 write!(
                     f,
                     "{path} in the local folder was a Sync folder. If no folder pair uses it now, delete the hidden file {path}/.putio-sync-root and try again. Files that you deleted there can then come back."
+                )
+            }
+            Self::Copied { path } => {
+                let path = path.display();
+                write!(
+                    f,
+                    "The local folder is a copy of a Sync folder and has its hidden folder {path}. Move {path} out of the local folder and try again, or choose another folder. It can hold old versions of your files."
                 )
             }
             Self::OtherPair { pair, reason } => {

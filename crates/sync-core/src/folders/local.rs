@@ -139,13 +139,27 @@ impl Staging {
         Self::allocate(root, owner, seed, Mode::RWXU)
     }
 
-    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
+    fn nonce(seed: &str) -> [u8; 16] {
         let mut nonce = [0; 16];
         let digest = Sha256::new()
             .chain_update(STAGING)
             .chain_update(seed)
             .finalize();
         nonce.copy_from_slice(&digest[..16]);
+        nonce
+    }
+
+    /// The private folder that already has the name that a new pair of this folder needs.
+    pub(crate) fn in_the_way(root: &File, marker: &str) -> io::Result<Option<String>> {
+        let name = Self::leaf(Self::nonce(marker));
+        match statat(root, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            found => Ok(found.map(|_| Some(name))?),
+        }
+    }
+
+    fn allocate(root: &File, owner: &File, seed: &str, mode: Mode) -> io::Result<Self> {
+        let nonce = Self::nonce(seed);
         let name = Self::leaf(nonce);
         match rustix::fs::mkdirat(root, &name, mode) {
             Err(rustix::io::Errno::EXIST) => {

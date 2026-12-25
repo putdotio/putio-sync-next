@@ -26,6 +26,8 @@ pub enum Forbidden {
     Link(PathBuf),
     /// This folder below the local folder was the root of a pair.
     Nested(PathBuf),
+    /// This private folder came with a copy of a paired folder.
+    Copied(PathBuf),
     /// Another pair has a problem.
     OtherPair(String, String),
     /// Sync knows the files of this folder under the name of another pair.
@@ -86,13 +88,13 @@ pub(super) fn unusable(path: &Path, error: io::Error) -> io::Error {
 }
 
 /// The marker and the identity of a local folder that Sync used before.
-pub(crate) fn known(local: &Path, profile: &Path) -> Option<(String, Vec<u8>)> {
-    let (root, _) = Root::inspect(local, profile, None).ok()?;
-    Some((root.marker.clone()?, root.key().ok()?))
+pub(crate) fn known(local: &Path, profile: &Path) -> Option<(String, Vec<u8>, File)> {
+    let (root, dir) = Root::inspect(local, profile, None).ok()?;
+    Some((root.marker.clone()?, root.key().ok()?, dir))
 }
 
 /// Follow the links in a path that the user typed. The end of the path can be missing.
-pub(crate) fn place(path: &Path) -> io::Result<PathBuf> {
+pub fn place(path: &Path) -> io::Result<PathBuf> {
     let invalid = || {
         forbid(
             Forbidden::Path,
@@ -256,11 +258,8 @@ impl Preview {
         let local = &self.settings.pairs[name].local;
         // A folder that does not exist yet compares as an empty one.
         let empty = profile.join("preview.empty");
-        if binding.root.is_new() {
-            match fs::create_dir(&empty) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-                _ => (),
-            }
+        if binding.root.is_new() && !empty.exists() {
+            fs::create_dir(&empty)?;
         }
         let inspect = || {
             let (mut root, dir) = Root::expect(local, profile)?;
@@ -334,19 +333,9 @@ impl Preview {
     }
 }
 
-/// Free bytes on the drive where this folder is or will be.
-pub(crate) fn free(path: &Path) -> io::Result<u64> {
-    let mut found = Err(io::ErrorKind::NotFound.into());
-    for above in path.ancestors() {
-        match rustix::fs::statvfs(above) {
-            Err(rustix::io::Errno::NOENT) => (),
-            result => {
-                found = result.map_err(io::Error::from);
-                break;
-            }
-        }
-    }
-    let volume = found?;
+/// Free bytes on the drive of this folder.
+pub(crate) fn free(dir: &File) -> io::Result<u64> {
+    let volume = rustix::fs::fstatvfs(dir)?;
     Ok(volume.f_bavail.saturating_mul(volume.f_frsize))
 }
 

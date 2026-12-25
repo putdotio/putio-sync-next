@@ -219,6 +219,7 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::OtherAccount => Refusal::OtherAccount,
         Core::Contents(reason) => Refusal::Contents { reason },
         Core::Link(path) => Refusal::Link { path },
+        Core::Copied(path) => Refusal::Copied { path },
         Core::Nested(path) => Refusal::Nested { path },
         Core::OtherPair(pair, reason) => Refusal::OtherPair { pair, reason },
         Core::NameTaken(pair) => Refusal::NameTaken { pair },

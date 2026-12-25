@@ -1,8 +1,10 @@
 use super::{Directory, Operation, Poll, Profile, Unpublished, stale};
+use crate::folders::{Forbidden, Left, Staging, forbid, known};
 use rustix::fs::{AtFlags, FileType, Stat, statat, unlinkat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 #[cfg(test)]
 pub(super) mod volume;
@@ -83,6 +85,23 @@ impl Profile {
         match &op.staging {
             Some(staging) => staging.open(&self.staging_root(op)?, &owner),
             None => Ok(owner),
+        }
+    }
+
+    /// Check that downloads of a new pair can have a private folder on another drive. A copied
+    /// folder brings the one of its original, and Sync never uses or deletes that.
+    pub(in crate::profile) fn check_copy(&self, account: u64, local: &Path) -> io::Result<()> {
+        let Some((marker, _, dir)) = known(local, &self.root) else {
+            return Ok(());
+        };
+        let apart = dir.metadata()?.dev() != profile_device(&self.journal.scratch(&self.root)?)?;
+        let ours = |left: &Left| left.fits(account, local, &self.root);
+        match Staging::in_the_way(&dir, &marker)? {
+            Some(name) if apart && !self.left.iter().any(ours) => {
+                let error = io::Error::other(format!("Move {name} outside the paired folder."));
+                Err(forbid(Forbidden::Copied(name.into()), error))
+            }
+            _ => Ok(()),
         }
     }
 

@@ -2,9 +2,11 @@
 
 use super::stages::State;
 use super::*;
+use crate::folders::{Forbidden, forbidden};
 use crate::profile::SavePhase;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 impl Pair {
     fn remove(&mut self, crash: Option<SavePhase>) -> io::Result<()> {
@@ -178,5 +180,68 @@ fn a_crash_at_any_point_of_a_removal_can_be_continued() -> io::Result<()> {
         }
         pair.returns()?;
     }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    fs::set_permissions(to, from.metadata()?.permissions())?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.metadata()?.is_dir() {
+            copy(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_copy_with_a_private_folder_is_refused_until_the_user_moves_it() -> io::Result<()> {
+    let (mut pair, _, stage) = Pair::stopped(State::Allocated, true)?;
+    let private = stage.parent().unwrap().file_name().unwrap().to_owned();
+    let other = pair.local.with_file_name("copy");
+    copy(&pair.local, &other)?;
+    pair.remove(None)?;
+    let local = pair.local.clone();
+    let mut add = |local: &Path, apart| {
+        OTHER_DEVICE.set(apart);
+        let added = pair.profile.add(&pair.catalog, 0, local);
+        OTHER_DEVICE.set(false);
+        added
+    };
+    assert!(add(&local, true).is_ok(), "our own private folder");
+    assert!(add(&other, false).is_ok(), "no private folder is needed");
+    let error = add(&other, true).err().expect("a refusal");
+    let expected = Forbidden::Copied(private.clone().into());
+    assert_eq!(forbidden(&error), Some(&expected));
+    assert!(
+        other
+            .join(&private)
+            .join(stage.file_name().unwrap())
+            .exists()
+    );
+    fs::rename(other.join(&private), other.with_file_name("moved"))?;
+    assert!(add(&other, true).is_ok());
+    pair.tidy()?;
+    pair.local = other;
+    pair.returns()
+}
+
+#[test]
+fn a_private_folder_stays_while_a_request_can_still_use_it() -> io::Result<()> {
+    let mut pair = Pair::new(&[(2, "a", b"new bytes")])?;
+    let request = pair.request_in(true)?;
+    let op = pair.profile.operation(7, &request)?;
+    let private = pair.local.join(op.staging.unwrap().name());
+    pair.remove(None)?;
+    pair.clean()?;
+    assert!(private.exists());
+    pair.tidy()?;
+    assert!(!private.exists());
+    assert!(pair.profile.journal.unfinished()?.is_empty());
+    assert_eq!(pair.profile.left, []);
     Ok(())
 }

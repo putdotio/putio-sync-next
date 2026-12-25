@@ -559,6 +559,41 @@ fn a_folder_can_be_removed_while_a_file_arrives() -> io::Result<()> {
     Ok(())
 }
 
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    fs::set_permissions(to, from.metadata()?.permissions())?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.metadata()?.is_dir() {
+            copy(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_copy_of_a_known_folder_is_another_folder() -> io::Result<()> {
+    let mut library = Library::new(36);
+    let movies = library.folder(0, "Movies");
+    library.file(movies, "a.mkv", 30);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let local = lab.local("movies")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, movies)?;
+    wait("the file did not arrive", || local.join("a.mkv").exists());
+    thread::sleep(EVERY);
+    end(&daemon, "films")?;
+    let other = local.with_file_name("copy");
+    copy(&local, &other)?;
+    assert_eq!(add(&daemon, movies, &other)?.name, "Movies");
+    assert_eq!(add(&daemon, movies, &local)?.name, "films");
+    Ok(())
+}
+
 /// The private folders of Sync on the drive of a paired folder.
 #[cfg(target_os = "linux")]
 fn private(local: &Path) -> io::Result<Vec<PathBuf>> {
@@ -618,6 +653,22 @@ fn a_folder_on_another_drive_downloads_again_after_remove_and_add() -> io::Resul
         let bytes = lab.cloud.library(|library| library.bytes(big))?;
         wait("no download after remove and add", || {
             fs::read(local.join("big.mkv")).is_ok_and(|found| found == bytes)
+        });
+
+        let copied = local.with_file_name("copy");
+        copy(&local, &copied)?;
+        fs::remove_file(copied.join("big.mkv"))?;
+        end(&daemon, "Films")?;
+        let refusal = refused(&daemon, films, &copied)?;
+        let [stage] = &private(&copied)?[..] else {
+            panic!("no private folder in the copy")
+        };
+        let path = PathBuf::from(stage.file_name().expect("a name"));
+        assert_eq!(refusal, Refusal::Copied { path });
+        fs::rename(stage, drive.path().join("moved"))?;
+        apply(&daemon, &add(&daemon, films, &copied)?.token)?;
+        wait("no download into the copy", || {
+            fs::read(copied.join("big.mkv")).is_ok_and(|found| found == bytes)
         });
     }
     Ok(())

@@ -7,6 +7,7 @@ use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
 use sync_client::{Answer, Refusal, Removal};
+use sync_core::folders::place;
 use sync_core::profile::Profile;
 
 impl Owner {
@@ -17,7 +18,7 @@ impl Owner {
         remote: u64,
         local: &Path,
     ) -> io::Result<Answer> {
-        if let Err(error) = profile.place(local) {
+        if let Err(error) = place(local) {
             return refusal(error).map(Answer::Refused);
         }
         let roots = [FileId::new(remote)];
@@ -48,6 +49,7 @@ impl Owner {
         match profile.remove(account.or(active), &name) {
             Ok((proposal, pair)) => Ok(Answer::Remove(Removal {
                 token: proposal.token.clone(),
+                account: proposal.preview.account(),
                 name,
                 local: pair.local,
                 remote: pair.remote,
