@@ -910,19 +910,15 @@ impl Profile {
         Ok(())
     }
 
-    /// Undo interrupted updates while their folder pair is still configured, unless the new file
-    /// already arrived. This moves the user's own files back, so it also works while Sync is stopped.
+    /// Undo interrupted updates while their folder pair is still configured. This moves the user's
+    /// own files back, so it also works while Sync is stopped.
     pub(in crate::profile) fn return_files(&mut self) -> io::Result<()> {
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.resumable_download() && op.claimed() {
                 let path = op.local_path();
-                let result = match self.record_arrived(&op) {
-                    Ok(true) => Ok(()),
-                    _ => self.undo(op),
-                };
-                if let Err(error) = result {
+                if let Err(error) = self.end(op, true) {
                     eprintln!("Cannot undo the update of {}: {error}", path.display());
                 }
             }
@@ -930,29 +926,50 @@ impl Profile {
         Ok(())
     }
 
-    /// Finish an interrupted update whose files are all in their final places.
-    fn record_arrived(&mut self, op: &Operation) -> io::Result<bool> {
-        let settings = Self::saved_settings(&self.active, op.directory.account)?;
-        let dir = op.destination(&self.root, &self.bindings, &settings)?;
-        let scratch = self.scratch(op)?;
-        let file = op.receipt().ok_or_else(stale)?;
-        let backup = match op.change {
-            Change::Replace(old) => Some(old),
-            _ => None,
+    /// What was read of an arrived file, so that no later scan has to read it again.
+    pub(super) fn digest(
+        &self,
+        op: &Operation,
+        dir: &File,
+        file: Receipt,
+    ) -> io::Result<Option<Digest>> {
+        let Some(reading) = self.seen.reading(dir, &op.mapping.local)? else {
+            return Ok(None);
         };
-        if self.seen.receipt(&dir, &op.mapping.local)? != Some(file)
+        Ok(Some(Digest {
+            scope: op.root().1.to_vec(),
+            inode: file.identity,
+            stamp: reading.stamp,
+            content: reading.content,
+        }))
+    }
+
+    /// Finish an interrupted update whose files are all in their final places.
+    fn record_arrived(&mut self, op: &Operation, dir: &File) -> io::Result<bool> {
+        let Some(scratch) = self.cancellation_scratch(op)? else {
+            return Ok(false);
+        };
+        let file = op.receipt().ok_or_else(stale)?;
+        let kept = self.seen.receipt(&scratch, &op.backup())?;
+        if self.seen.receipt(dir, &op.mapping.local)? != Some(file)
             || self.seen.receipt(&scratch, &op.stage())?.is_some()
-            || self.seen.receipt(&scratch, &op.backup())? != backup
+            || kept.is_some_and(|kept| op.change != Change::Replace(kept))
         {
             return Ok(false);
         }
         let baseline = self.journal.baseline(op.directory.clone(), &op.identity)?;
-        op.check_baseline(&baseline)?;
+        if op.check_baseline(&baseline).is_err() {
+            return Ok(false);
+        }
+        // The crash can have come before the move was safe on the drive.
+        dir.sync_all()?;
+        scratch.sync_all()?;
         let mut op = op.clone();
         op.baseline = baseline.revision;
         op.outcome = Outcome::Recovered(file);
         (op.lost, op.retry) = (0, None);
-        self.journal.finish(&op, Some(baseline), |_| Ok(()))?;
+        let digest = self.digest(&op, dir, file)?;
+        self.journal.commit(&op, baseline, digest, |_| Ok(()))?;
         Ok(true)
     }
 
@@ -1062,9 +1079,15 @@ impl Profile {
         Ok(found)
     }
 
-    /// Undo an interrupted update without asking put.io. The request can publish its file again,
-    /// or ends when the user changed the file in the meantime.
-    pub(super) fn undo(&mut self, mut op: Operation) -> io::Result<()> {
+    /// End an interrupted update without asking put.io. A new file that is in its place stays there
+    /// and is recorded. Otherwise the request can publish its file again, or ends when the user
+    /// changed the file in the meantime.
+    pub(super) fn undo(&mut self, op: Operation) -> io::Result<()> {
+        self.end(op, false)
+    }
+
+    /// Before its settings change, an edit of the previous version returns to its name.
+    fn end(&mut self, mut op: Operation, leaving: bool) -> io::Result<()> {
         let settings = Self::saved_settings(&self.active, op.directory.account)?;
         if self.bound(&op, &settings)?.is_none() {
             if self.holds_backup(&op) {
@@ -1078,13 +1101,14 @@ impl Profile {
             return self.drop_download(op, |_| Ok(()));
         }
         let (root, identity) = op.root();
-        let present = || {
-            let bindings = &self.bindings;
-            bindings.recovery_root(&self.root, &settings, &root, identity)
+        let present = |profile: &Self| {
+            let bindings = &profile.bindings;
+            bindings.recovery_root(&profile.root, &settings, &root, identity)
         };
-        present()?;
+        present(self)?;
         let ready = match op.destination(&self.root, &self.bindings, &settings) {
-            Ok(dir) => self.put_back(&op, &dir)?,
+            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),
+            Ok(dir) => self.put_back(&op, &dir, leaving)?,
             Err(error) if folder_changed(&error) => {
                 if self.holds_backup(&op) {
                     return Err(io::Error::other(format!(
@@ -1098,7 +1122,7 @@ impl Profile {
         };
         if !ready {
             // Something is missing. The drive can have disappeared in the meantime.
-            present()?;
+            present(self)?;
             self.keep_attempts(&op, true)?;
             if self.left_stage(&op) {
                 self.journal
@@ -1134,7 +1158,7 @@ impl Profile {
 
     /// Return whether the downloaded file is staged again. A program that still has one of the
     /// files open can change it in private storage, so both can hold an edit.
-    fn put_back(&self, op: &Operation, dir: &File) -> io::Result<bool> {
+    fn put_back(&self, op: &Operation, dir: &File, leaving: bool) -> io::Result<bool> {
         let Some(scratch) = self.cancellation_scratch(op)? else {
             return Ok(false);
         };
@@ -1159,9 +1183,7 @@ impl Profile {
         if staged.is_some() && staged != file {
             return Err(edited(&stage));
         }
-        if staged.is_none()
-            && saved.is_some() == old.is_some()
-            && self.seen.receipt(dir, target)? == file
+        if leaving && staged.is_none() && saved.is_some() && self.seen.receipt(dir, target)? == file
         {
             move_exclusive(dir, target, &scratch, &stage)?;
             self.seen.moved(&scratch, &stage)?;

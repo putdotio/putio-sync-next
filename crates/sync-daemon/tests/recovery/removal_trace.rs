@@ -175,9 +175,10 @@ fn replay_removal() -> io::Result<()> {
     })?;
     let owner = trace.restart(&case)?;
     let finished = case.call(scan())?;
-    let op = finished.operation.unwrap();
-    assert_eq!(op.outcome, Outcome::Committed);
-    assert!(trace.requests.contains(&op.request));
+    assert_eq!(finished.operation, None);
+    let recovered = trace.journal(&case)?;
+    assert!(matches!(recovered.outcome, State::Recovered(_)));
+    assert!(trace.requests.contains(&recovered.id));
     trace.observe(&case, "Finish")?;
     drop(owner);
     let owner = trace.restart(&case)?;

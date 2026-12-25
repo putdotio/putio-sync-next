@@ -1,4 +1,3 @@
-use super::reads::Digest;
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
 use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, WriteDenied, receipt};
@@ -1607,13 +1606,7 @@ impl Profile {
                     Outcome::Committed(file)
                 };
                 (op.lost, op.retry) = (0, None);
-                let reading = self.seen.reading(&poll.dir, &op.mapping.local)?;
-                let digest = reading.map(|reading| Digest {
-                    scope: poll.scope,
-                    inode: file.identity,
-                    stamp: reading.stamp,
-                    content: reading.content,
-                });
+                let digest = self.digest(&op, &poll.dir, file)?;
                 self.journal
                     .commit(&op, poll.baseline, digest, &mut observe)?;
                 observe(Boundary::Committed)?;

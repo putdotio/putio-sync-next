@@ -354,7 +354,17 @@ fn an_interrupted_update_keeps_the_replaced_version() -> io::Result<()> {
         pass(&mut pair.profile, SystemTime::now() + 2 * DAYS_30)?;
         assert_eq!(fs::read(&copy)?, OLD, "{step:?}");
         pair.survey()?;
-        assert_eq!(fs::read(pair.local.join("a"))?, OLD, "{step:?}");
+        let arrived = step == Boundary::Installed;
+        let kept: &[u8] = if arrived { b"new" } else { OLD };
+        assert_eq!(fs::read(pair.local.join("a"))?, kept, "{step:?}");
+        if arrived {
+            let mut pair = pair.reopen()?;
+            let now = SystemTime::now();
+            pass(&mut pair.profile, now)?;
+            assert_eq!(fs::read(&copy)?, OLD);
+            pass(&mut pair.profile, now + DAYS_30)?;
+            assert!(!copy.try_exists()?);
+        }
     }
     Ok(())
 }

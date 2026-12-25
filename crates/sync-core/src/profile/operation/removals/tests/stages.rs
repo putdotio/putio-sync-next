@@ -372,9 +372,22 @@ fn a_file_that_was_ever_published_is_never_deleted() -> io::Result<()> {
             stage.clone()
         };
         let mut program = fs::File::options().append(true).open(published)?;
-        assert_eq!(pair.survey()?, [Next::Resume(request.clone())], "{case}");
+        let next = pair.survey()?;
         program.write_all(b" and an edit")?;
         pair.catalog = listing(&[(2, "a", b"newest")])?;
+        if step == Boundary::Installed {
+            assert_eq!(next, [], "{case}");
+            for _ in 0..2 {
+                pair.survey()?;
+                pair.profile.reads.wait_idle();
+                assert_eq!(pair.survey()?, [], "{case}");
+                pair = pair.reopen()?;
+            }
+            assert_eq!(fs::read(pair.local.join("a"))?, b"new and an edit");
+            assert!(!stage.try_exists()?, "{case}");
+            continue;
+        }
+        assert_eq!(next, [Next::Resume(request.clone())], "{case}");
         for _ in 0..2 {
             pair.survey()?;
             pair = pair.reopen()?;
