@@ -40,14 +40,13 @@ jobs:
   vault:
     if: >-
       github.repository == 'putdotio/putio-sync-next' &&
-      !github.event.pull_request.draft &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
-        os: ["${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}", ubuntu-24.04]
+        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-24.04"]') || fromJSON(format('["{0}", "ubuntu-24.04"]', vars.CI_RUNNER_MACOS || 'zci-macos')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
