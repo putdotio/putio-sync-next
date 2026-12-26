@@ -48,6 +48,14 @@ fn first_download(case: &Case) -> io::Result<String> {
     Ok(op.request)
 }
 
+fn crash_download(case: &Case, owner: Owner, phase: &str) -> io::Result<String> {
+    case.crash(owner, phase, rescan_films())?;
+    Ok(sync_core::profile::Profile::open(&case.root)?
+        .latest(7)?
+        .expect(phase)
+        .id)
+}
+
 fn prepare(request: &str, remote: u64) -> Command {
     Command::PrepareLocal {
         account: 7,
@@ -246,6 +254,28 @@ impl Case {
 
     fn paused(&self, phase: &str) -> io::Result<()> {
         wait(|| Ok(fs::read_to_string(self.root.join("paused")).is_ok_and(|text| text == phase)))
+    }
+
+    fn paused_download(&self) -> io::Result<String> {
+        self.paused("Verified")?;
+        let db = Connection::open_with_flags(
+            self.root.join("runtime.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let data: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM operations ORDER BY updated DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let operation: sync_core::profile::Operation = serde_json::from_slice(&data)?;
+        assert!(matches!(
+            operation.outcome,
+            sync_core::profile::Outcome::Verified(_)
+        ));
+        Ok(operation.id)
     }
 
     fn release(&self) -> io::Result<()> {
@@ -506,13 +536,7 @@ fn check_replacements(mode: Replacement) -> io::Result<()> {
                 case.crash(owner, phase, commands.next().unwrap())?;
                 SECOND.to_owned()
             }
-            Replacement::Automatic => {
-                case.crash(owner, phase, rescan_films())?;
-                sync_core::profile::Profile::open(&case.root)?
-                    .latest(7)?
-                    .expect(phase)
-                    .id
-            }
+            Replacement::Automatic => crash_download(&case, owner, phase)?,
         };
         assert_ne!(request, first, "{mode:?} {phase}");
         let target = case.local.join(MOVIE);
@@ -765,38 +789,42 @@ fn a_late_remote_edit_or_missing_backup_blocks_the_commit() -> io::Result<()> {
         let case = Case::new()?;
         let owner = case.pair()?;
         if replace {
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
             case.files(&[(2, MOVIE, b"new")])?;
         }
-        case.verify(SECOND, 2)?;
         let boundary = if replace { "Backup" } else { "Publishing" };
-        case.hold(boundary)?;
-        thread::scope(|scope| -> io::Result<()> {
-            let reply = scope.spawn(|| case.call(commit(SECOND)));
+        case.hold("Verified")?;
+        let request = thread::scope(|scope| -> io::Result<_> {
+            let reply = scope.spawn(|| case.call(rescan_films()));
+            let request = case.paused_download()?;
+            case.hold(boundary)?;
             case.paused(boundary)?;
             case.files(&[(2, MOVIE, b"bad")])?;
             case.release()?;
             assert!(reply.join().unwrap().is_err());
-            Ok(())
+            Ok(request)
         })?;
         assert!(!case.local.join(MOVIE).try_exists()?);
-        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Ambiguous
+        );
         drop(owner);
         let _next = case.start()?;
-        let stage = case.root.join(format!("{SECOND}.stage"));
+        let stage = case.root.join(format!("{request}.stage"));
         let expected = if replace { b"new" } else { b"old" };
         assert_eq!(fs::read(&stage)?, expected);
         case.files(&[(2, MOVIE, expected)])?;
         if replace {
-            let backup = case.root.join(format!("{SECOND}.previous"));
+            let backup = case.root.join(format!("{request}.previous"));
             let saved = case.root.join("saved");
             fs::rename(&backup, &saved)?;
-            assert!(case.call(commit(SECOND)).is_err());
+            assert!(case.call(commit(&request)).is_err());
             assert_eq!(fs::read(&saved)?, b"old");
             assert!(!case.local.join(MOVIE).try_exists()?);
             fs::rename(saved, backup)?;
         }
-        assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
+        assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
         assert_eq!(fs::read(case.local.join(MOVIE))?, expected);
         assert!(case.plan()?.is_empty());
     }
@@ -806,9 +834,7 @@ fn a_late_remote_edit_or_missing_backup_blocks_the_commit() -> io::Result<()> {
 #[test]
 fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
-    drop(owner);
+    let request = crash_download(&case, case.pair()?, "Verified")?;
     let path = case.root.join("runtime.sqlite");
     let db = Connection::open(&path).unwrap();
     let mode: String = db
@@ -817,6 +843,7 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     assert_eq!(mode, "wal");
     drop(db);
     let owner = case.start()?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     assert!(case.call(Command::Stop)?.stopped);
     drop(owner);
     for suffix in ["", "-wal", "-shm"] {
@@ -837,8 +864,8 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     assert!(!stopped(&copy));
     let next = case.start()?;
     assert!(case.call(Command::Snapshot)?.stopped);
-    assert!(case.call(commit(FIRST)).is_err());
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    assert!(case.call(commit(&request)).is_err());
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     assert!(!case.local.join(MOVIE).try_exists()?);
     drop(next);
     let db = Connection::open(&path).unwrap();
@@ -854,9 +881,9 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     assert!(stopped(&checkpointed));
     let _owner = case.start()?;
     assert!(case.call(Command::Snapshot)?.stopped);
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     assert!(!case.call(Command::Start)?.stopped);
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(case.status(commit(&request))?, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
@@ -864,17 +891,18 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
 #[test]
 fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
+    let request = crash_download(&case, case.pair()?, "Verified")?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     case.call(Command::Stop)?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     drop(owner);
     let _next = case.start()?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     case.call(Command::Start)?;
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(case.status(commit(&request))?, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
@@ -1036,7 +1064,7 @@ fn a_missing_or_inconsistent_checkpoint_cannot_be_reused() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         drop(owner);
         let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
         assert_eq!(db.execute(damage, []).unwrap(), 1);
@@ -1704,23 +1732,21 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        let request = if replacing {
-            case.commit(FIRST, 2)?;
-            SECOND
-        } else {
-            FIRST
-        };
+        if replacing {
+            first_download(&case)?;
+        }
         case.files(&[(2, MOVIE, b"new")])?;
-        case.verify(request, 2)?;
-        let stage = case.root.join(format!("{request}.stage"));
-        let inode = stage.metadata()?.ino();
         let away = case.local.with_file_name("away");
         let old = replacing
             .then(|| case.local.join(MOVIE).metadata().map(|m| m.ino()))
             .transpose()?;
-        case.hold(phase)?;
-        thread::scope(|scope| -> io::Result<()> {
-            let result = scope.spawn(|| case.call(commit(request)));
+        case.hold("Verified")?;
+        let (request, stage, inode) = thread::scope(|scope| -> io::Result<_> {
+            let result = scope.spawn(|| case.call(rescan_films()));
+            let request = case.paused_download()?;
+            let stage = case.root.join(format!("{request}.stage"));
+            let inode = stage.metadata()?.ino();
+            case.hold(phase)?;
             case.paused(phase)?;
             fs::rename(&case.local, &away)?;
             fs::create_dir(&case.local)?;
@@ -1731,9 +1757,14 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
             substitute.populate(&away, &case.local)?;
             case.release()?;
             assert!(result.join().unwrap().is_err());
-            Ok(())
+            Ok((request, stage, inode))
         })?;
-        assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Ambiguous);
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Ambiguous
+        );
+        assert!(stage.try_exists()?, "lost the private stage at {phase}");
+        assert_eq!(stage.metadata()?.ino(), inode);
         assert_eq!(fs::read(&stage)?, b"new");
         let backup = case.root.join(format!("{request}.previous"));
         if phase == "BeforeBackup" {
@@ -1746,7 +1777,7 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
         fs::rename(&case.local, case.local.with_file_name("substitute"))?;
         fs::rename(away, &case.local)?;
         let _owner = case.start()?;
-        assert_eq!(case.status(commit(request))?, Outcome::Recovered);
+        assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
         assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
         assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
         assert!(case.plan()?.is_empty());
