@@ -44,6 +44,9 @@ pub(super) fn missing_folder(local: &Path) -> String {
 /// Why Sync cannot use a paired folder that is there. `None` when access is not the reason.
 pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
     let error = folders::access(local).err()?;
+    if folders::is_waiting(&error) {
+        return Some((Reason::Unreadable, error.to_string()));
+    }
     let shown = local.display();
     read_only(error.kind()).then(|| match std::fs::read_dir(local) {
         Err(_) => (

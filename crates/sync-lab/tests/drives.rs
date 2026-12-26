@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::thread;
@@ -599,5 +599,36 @@ fn two_pairs_stop_when_a_mount_puts_one_inside_the_other() -> io::Result<()> {
     assert!(!films_here.join("a.mkv").exists() && !inner.join("a.mkv").exists());
     daemon.kill()?;
     drop(mount);
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes a group with sudo"]
+fn a_folder_with_a_group_of_other_users_still_gets_the_file() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let at = dir.path().canonicalize()?;
+    let own = fs::metadata(&at)?.gid();
+    root(&["chgrp", "65534", text(&at)])?;
+    root(&["chmod", "2777", text(&at)])?;
+    let mut library = Library::new(43);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 300);
+    let tools = tempfile::tempdir()?;
+    let program = tools.path().join("daemon");
+    let script = format!("#!/bin/sh\numask 002\nexec '{DAEMON}' \"$@\"\n");
+    fs::write(&program, script)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let mut lab = Lab::new(program, library)?;
+    lab.downloads = Some((1, EVERY));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &at, remote)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let film = at.join("film.mkv");
+    while !film.exists() {
+        assert!(Instant::now() < deadline, "the file did not arrive");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let found = fs::metadata(film)?;
+    assert_eq!((found.mode() & 0o777, found.gid()), (0o644, own));
     Ok(())
 }

@@ -132,6 +132,7 @@ struct State {
     stuck: Option<String>,
     damaged: Option<String>,
     refused_files: HashMap<u64, StatusCode>,
+    refused_folders: HashMap<u64, (StatusCode, &'static str)>,
     name: String,
     name_fault: Option<Fault>,
     hiding: bool,
@@ -203,6 +204,7 @@ impl Cloud {
             stuck: None,
             damaged: None,
             refused_files: HashMap::new(),
+            refused_folders: HashMap::new(),
             name: "altay".into(),
             name_fault: None,
             hiding: false,
@@ -320,6 +322,17 @@ impl Cloud {
             Some(status) => files.insert(id, status),
             None => files.remove(&id),
         };
+    }
+
+    /// Answer every request about this folder itself with this status and error type.
+    pub fn refuse_folder(&self, id: u64, refusal: Option<(u16, &'static str)>) {
+        let folders = &mut lock(&self.state).refused_folders;
+        folders.remove(&id);
+        let refusal = refusal.and_then(|(status, error)| {
+            let status = StatusCode::from_u16(status).ok()?;
+            Some((status, error))
+        });
+        folders.extend(refusal.map(|refusal| (id, refusal)));
     }
 
     /// Close every new connection after one reply. A client that keeps connections opens more or
@@ -886,6 +899,14 @@ impl State {
         }
         if !self.authorized(call) {
             return Some(refuse(StatusCode::UNAUTHORIZED, "invalid_token"));
+        }
+        let folder = match path {
+            "files/list" => call.query.get("parent_id").map(String::as_str),
+            path => path.strip_prefix("files/"),
+        };
+        let folder = folder.and_then(|id| id.parse().ok());
+        if let Some((status, error)) = folder.and_then(|id: u64| self.refused_folders.get(&id)) {
+            return Some(refuse(*status, error));
         }
         let size = || call.query.get("per_page")?.parse::<usize>().ok();
         match (call.method.as_str(), path) {

@@ -569,6 +569,9 @@ impl std::error::Error for RootOpen {
 }
 
 fn root_error(error: io::Error) -> io::Error {
+    if super::is_waiting(&error) {
+        return error;
+    }
     #[cfg(target_os = "linux")]
     if error
         .get_ref()
@@ -614,11 +617,22 @@ pub(super) fn open_folder(root: &File, path: &Path) -> io::Result<File> {
     let mut seen = std::path::PathBuf::new();
     for part in path.components() {
         seen.push(part);
-        if marker(&destination_parent(root, &seen)?)?.is_some() {
+        if nested(&destination_parent(root, &seen)?, &seen)? {
             return Err(nested_marker());
         }
     }
     destination_parent(root, path)
+}
+
+/// Whether this folder below the paired folder has a marker.
+fn nested(dir: &File, path: &Path) -> io::Result<bool> {
+    match marker(dir) {
+        Err(error) if error.kind() == io::ErrorKind::Other => Err(io::Error::other(format!(
+            "The folder {} here has a damaged .putio-sync-root file. Move that folder away, or delete the file if Sync does not use that folder.",
+            path.display()
+        ))),
+        found => found.map(|found| found.is_some()),
+    }
 }
 
 fn nested_marker() -> io::Error {
@@ -633,7 +647,7 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
         match destination_parent(root, &seen) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(seen)),
             result => {
-                if marker(&result?)?.is_some() {
+                if nested(&result?, &seen)? {
                     return Err(nested_marker());
                 }
             }
@@ -774,6 +788,10 @@ fn reconnect_requires_a_missing_root() {
 }
 
 fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
+    super::door::open(path, open_now)
+}
+
+fn open_now(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     let mut dir = File::open("/")?;
     let mut parents = Vec::new();
     for part in path.components() {
@@ -875,7 +893,7 @@ impl Root {
         if let Some(original) = expected {
             original.check_identity(&id)?;
         }
-        let (owner, ancestors) = open(&profile.canonicalize()?)?;
+        let (owner, ancestors) = open_now(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
         if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
             return Err(in_profile());
@@ -906,7 +924,7 @@ impl Root {
         };
         let (_, dir, mut parents) = above(path)?.ok_or(missing)?;
         parents.push(identity(&dir)?);
-        if parents.contains(&identity(&open(&profile.canonicalize()?)?.0)?) {
+        if parents.contains(&identity(&open_now(&profile.canonicalize()?)?.0)?) {
             return Err(in_profile());
         }
         writable(&dir)?;
@@ -961,7 +979,7 @@ impl Root {
 
     /// Whether this folder, whose path is `local`, is the one at `path`, inside it or above it.
     /// When nothing is at `path`, the place that it would get decides.
-    pub fn overlaps_location(&self, local: &Path, path: &Path) -> bool {
+    pub fn overlaps_location(&self, local: &Path, path: &Path) -> io::Result<bool> {
         let find = || -> io::Result<bool> {
             let (found, dir, mut parents) = match open(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -979,7 +997,10 @@ impl Root {
             parents.push(nearest);
             Ok(inside || parents.contains(&self.id))
         };
-        find().unwrap_or(false)
+        match find() {
+            Err(error) if super::is_waiting(&error) => Err(error),
+            found => Ok(found.unwrap_or(false)),
+        }
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -1081,7 +1102,7 @@ pub(super) fn walk(
                 if opened.ino() != stat.st_ino {
                     return Err(io::Error::other("Folder changed. Preview again."));
                 }
-                if marker(&sub)?.is_some() {
+                if nested(&sub, &path)? {
                     let nested = super::Forbidden::Nested(path.clone());
                     return Err(super::forbid(nested, nested_marker()));
                 }
@@ -1139,10 +1160,37 @@ fn a_missing_folder_overlaps_by_the_place_that_it_would_get() -> io::Result<()> 
         let local = base.join(local);
         let (root, _) = Root::expect(&local, &profile)?;
         assert_eq!(
-            root.overlaps_location(&local, &missing),
+            root.overlaps_location(&local, &missing)?,
             expected,
             "{local:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wait_on_the_way_to_a_missing_folder_is_no_answer() -> io::Result<()> {
+    use std::fs;
+    super::before_open(|folder| {
+        while folder.with_extension("held").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let (profile, media) = (base.join("profile"), base.join("media"));
+    fs::create_dir(&profile)?;
+    fs::create_dir(&media)?;
+    let (local, missing) = (base.join("docs"), media.join("Films"));
+    let (root, _) = Root::expect(&local, &profile)?;
+    assert!(!root.overlaps_location(&local, &missing)?);
+    for waits in [&missing, &media] {
+        let held = waits.with_extension("held");
+        fs::write(&held, "")?;
+        let error = root.overlaps_location(&local, &missing).unwrap_err();
+        fs::remove_file(held)?;
+        assert!(super::is_waiting(&error), "{waits:?}: {error}");
+        assert!(!root_was_missing(&error));
     }
     Ok(())
 }

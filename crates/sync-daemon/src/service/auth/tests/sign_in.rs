@@ -630,3 +630,17 @@ fn a_sign_in_of_another_build_stays_until_the_user_acts() {
         }
     });
 }
+
+#[test]
+fn a_locked_database_neither_starts_nor_ends_the_automatic_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::open(dir.path()).unwrap();
+    let mut owner = Owner::new(offline(&saved()));
+    let now = Instant::now();
+    let other = rusqlite::Connection::open(dir.path().join("runtime.sqlite")).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(owner.next_sign_in(&profile, now).unwrap() > Duration::ZERO);
+    assert!(!owner.begin_sign_in(&profile, now));
+    other.execute_batch("COMMIT").unwrap();
+    assert!(owner.begin_sign_in(&profile, now));
+}

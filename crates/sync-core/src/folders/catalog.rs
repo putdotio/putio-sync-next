@@ -48,6 +48,8 @@ pub struct Catalog {
     pub(super) account: u64,
     pub(super) entries: BTreeMap<u64, Node>,
     pub(super) complete: BTreeSet<u64>,
+    /// Folders that can be on put.io although the entries do not have them, and what went wrong.
+    pub(super) unknown: BTreeMap<u64, Option<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +110,7 @@ impl Catalog {
             account,
             entries: BTreeMap::new(),
             complete: BTreeSet::new(),
+            unknown: BTreeMap::new(),
         };
         catalog.entries.insert(
             FileId::ROOT.get(),
@@ -149,6 +152,9 @@ impl Catalog {
     /// Take the place of this folder from a newer listing.
     pub fn follow(&mut self, newer: &Self, folder: u64) {
         let node = newer.entries.get(&folder).map(|node| (folder, node));
+        if node.is_some() {
+            self.unknown.remove(&folder);
+        }
         let chain: Vec<_> = node.into_iter().chain(newer.above(folder)).collect();
         if chain
             .iter()
@@ -160,9 +166,24 @@ impl Catalog {
         }
     }
 
+    /// Keep the last known place of each folder that put.io did not tell this time.
+    pub fn keep(&mut self, older: &Self) {
+        for &folder in self
+            .unknown
+            .keys()
+            .filter(|_| older.account == self.account)
+        {
+            let node = older.entries.get(&folder).map(|node| (folder, node));
+            for (id, node) in node.into_iter().chain(older.above(folder)) {
+                self.entries.entry(id).or_insert_with(|| node.clone());
+            }
+        }
+    }
+
     /// put.io no longer has this folder.
     pub fn forget(&mut self, folder: u64) {
         self.entries.remove(&folder);
+        self.unknown.remove(&folder);
         self.complete.clear();
     }
 
@@ -410,6 +431,15 @@ impl Catalog {
             self.complete.insert(root.get());
         }
         Ok(self)
+    }
+
+    pub fn with_unknown(
+        mut self,
+        folders: impl IntoIterator<Item = (FileId, Option<String>)>,
+    ) -> Self {
+        let folders = folders.into_iter().map(|(id, why)| (id.get(), why));
+        self.unknown.extend(folders);
+        self
     }
 
     pub fn directories(&self) -> impl Iterator<Item = (u64, &std::path::Path)> {

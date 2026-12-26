@@ -1,7 +1,6 @@
 //! The shipped command line client, built next to the lab daemon.
 //! `lab-cli other-version PROFILE VERSION` plays a running service of another version.
 //! `SYNC_LAB_PATIENCE` is the time in seconds that the client waits for an answer.
-//! `lab-cli autostart install | remove | state` calls what the client uses for the start at login.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()> {
@@ -21,25 +20,6 @@ fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn autostart(action: &str) -> Result<(), putio_sync::failure::Failure> {
-    use putio_sync::{failure::Failure, service::Service};
-    let usage = || Failure::Usage("Use install, remove or state.".into());
-    let service = Service::new(None)?;
-    let login = service.autostart()?.ok_or_else(usage)?;
-    match action {
-        "install" => {
-            if let Some(hint) = service.install()?.hint() {
-                println!("{hint}");
-            }
-        }
-        "remove" => login.remove()?,
-        "state" => println!("{:?}", login.state()),
-        _ => return Err(usage()),
-    }
-    Ok(())
-}
-
 fn main() -> std::process::ExitCode {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -54,13 +34,6 @@ fn main() -> std::process::ExitCode {
                 other_version(profile.as_ref(), version).expect("another version");
                 std::process::ExitCode::SUCCESS
             }
-            [command, action] if command == "autostart" => match autostart(action) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(failure) => {
-                    eprintln!("{}", failure.text());
-                    failure.code().into()
-                }
-            },
             _ => putio_sync::run(),
         }
     }
