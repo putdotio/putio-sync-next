@@ -4,16 +4,16 @@
 //! On macOS, `launchd` means that the test unloads and loads the agent as a login does.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Child, Command as Process};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::REFUSED;
-use sync_lab::Library;
 use sync_lab::installed::{IDLE, Installed, LABEL, OFF, answer, done, end, off, wait};
+use sync_lab::{Library, host};
 
 const WHILE_LOGGED_IN: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger";
 
@@ -363,6 +363,79 @@ impl Login {
     }
 }
 
+/// The keyrings of this test. They have a known password, so none of a user can be there.
+struct Keyrings(PathBuf);
+
+impl Keyrings {
+    fn new() -> io::Result<Self> {
+        let data = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty());
+        let data = data.map(PathBuf::from).or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            Some(Path::new(&home).join(".local/share"))
+        });
+        let folder = data.ok_or(io::ErrorKind::NotFound)?.join("keyrings");
+        let used = fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some());
+        assert!(!used, "{} has keyrings of a user.", folder.display());
+        Ok(Self(folder))
+    }
+}
+
+impl Drop for Keyrings {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Unlock the keyring as the login of a desktop does.
+struct Keyring(Child);
+
+impl Keyring {
+    fn unlock() -> io::Result<Self> {
+        let mut child = Process::new("gnome-keyring-daemon")
+            .args(["--foreground", "--replace", "--unlock"])
+            .args(["--components", "secrets"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut password = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        password.write_all(b"sync-lab")?;
+        Ok(Self(child))
+    }
+}
+
+impl Drop for Keyring {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Login {
+    /// After a login the keyring can stay locked. Sync waits for it and keeps the saved sign-in.
+    fn keyring(&self) -> io::Result<()> {
+        self.ok(&["stop"])?;
+        let script = self.sync.root.join("sync-daemon");
+        let text = fs::read_to_string(&script)?;
+        let store = format!("\nexport {}=", host::SECRETS);
+        let system = format!("{store}{} #", host::SYSTEM);
+        fs::write(&script, text.replace(&store, &system))?;
+        let says = |text: &str| wait(text, || Ok(self.cli(&["status"])?.out.contains(text)));
+
+        let open = Keyring::unlock()?;
+        self.ok(&["start"])?;
+        says("Not signed in. Run \"putio-sync login\".")?;
+        self.sync.sign_in()?;
+        self.login()?;
+        drop(open);
+        let service = self.running("no service with a locked keyring")?;
+        says("Unlock secure storage and try again. Sync tries again by itself.")?;
+        let _open = Keyring::unlock()?;
+        says("Signed in")?;
+        assert_eq!(self.running("no service after the unlock")?, service);
+        Ok(())
+    }
+}
+
 fn alive(program: &str) -> io::Result<bool> {
     let list = Process::new("ps").args(["-axwwo", "args="]).output()?;
     Ok(String::from_utf8_lossy(&list.stdout).contains(program))
@@ -413,6 +486,7 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         eprintln!("Skipped: SYNC_LAB_LOGIN is not set.");
         return Ok(());
     };
+    let _keyrings = cfg!(target_os = "linux").then(Keyrings::new).transpose()?;
     forget()?;
     assert!(!known()?, "{LABEL} is still registered.");
     let cli = env!("CARGO_BIN_EXE_lab-cli");
@@ -575,6 +649,7 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         for interrupted in [false, true] {
             login.first_add(always, interrupted)?;
         }
+        login.keyring()?;
     }
     Ok(())
 }
