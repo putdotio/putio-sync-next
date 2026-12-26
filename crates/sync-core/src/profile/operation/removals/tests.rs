@@ -895,21 +895,27 @@ impl Pair {
             let request = pair.request(2)?;
             (pair, request)
         };
-        let fetched = pair.fetch_apart(&request, b"new")?;
+        pair = pair.interrupt(&request, step)?;
+        Ok((pair, request))
+    }
+
+    fn interrupt(mut self, request: &str, step: Boundary) -> io::Result<Self> {
+        let pair = &mut self;
+        let fetched = pair.fetch_apart(request, b"new")?;
         let now = SystemTime::now();
         pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
         let read = || Source::new(pair.catalog.clone(), Default::default());
         let profile = &mut pair.profile;
-        profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
+        profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
         let stop = |at| match at == step {
             true => Err(io::Error::other("interrupted")),
             false => Ok(()),
         };
-        let result = profile.advance(7, &request, Goal::Commit, now, read, stop);
+        let result = profile.advance(7, request, Goal::Commit, now, read, stop);
         assert!(result.is_err());
-        let pair = pair.reopen()?;
-        assert!(pair.profile.operation(7, &request)?.claimed());
-        Ok((pair, request))
+        let pair = self.reopen()?;
+        assert!(pair.profile.operation(7, request)?.claimed());
+        Ok(pair)
     }
 
     pub fn private(&self, name: &str) -> PathBuf {
@@ -1226,6 +1232,38 @@ fn a_new_pattern_returns_the_old_file_of_an_interrupted_update() -> io::Result<(
     assert_eq!(std::fs::read(&file)?, b"old");
     assert!(pair.survey()?.is_empty());
     assert_eq!(std::fs::read(&file)?, b"old");
+    Ok(())
+}
+
+/// Let this folder not open while the returned file exists.
+fn hold(folder: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    crate::folders::before_open(|folder| {
+        while folder.with_extension("held").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let held = folder.with_extension("held");
+    std::fs::write(&held, "")?;
+    Ok(held)
+}
+
+#[test]
+fn an_edit_in_private_storage_is_not_forgotten_while_its_folder_waits() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let backup = pair.private(&format!("{request}.previous"));
+    std::fs::write(&backup, b"mine")?;
+    let held = hold(&pair.local)?;
+    let token = pair.profile.remove(None, "films")?.0.token.clone();
+    let error = pair.profile.apply_removal(&token, |_| Ok(())).unwrap_err();
+    assert!(crate::folders::is_waiting(&error), "{error}");
+    assert_eq!(std::fs::read(&backup)?, b"mine");
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    std::fs::remove_file(held)?;
+    while let Err(error) = pair.configure("") {
+        assert!(crate::folders::is_waiting(&error), "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"mine");
     Ok(())
 }
 

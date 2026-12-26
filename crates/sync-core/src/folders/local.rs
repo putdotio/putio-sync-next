@@ -556,6 +556,9 @@ impl std::error::Error for RootOpen {
 }
 
 fn root_error(error: io::Error) -> io::Error {
+    if super::is_waiting(&error) {
+        return error;
+    }
     #[cfg(target_os = "linux")]
     if error
         .get_ref()
@@ -772,6 +775,10 @@ fn reconnect_requires_a_missing_root() {
 }
 
 fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
+    super::door::open(path, open_now)
+}
+
+fn open_now(path: &Path) -> io::Result<(File, Vec<Identity>)> {
     let mut dir = File::open("/")?;
     let mut parents = Vec::new();
     for part in path.components() {
@@ -873,7 +880,7 @@ impl Root {
         if let Some(original) = expected {
             original.check_identity(&id)?;
         }
-        let (owner, ancestors) = open(&profile.canonicalize()?)?;
+        let (owner, ancestors) = open_now(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
         if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
             return Err(in_profile());
@@ -904,7 +911,7 @@ impl Root {
         };
         let (_, dir, mut parents) = above(path)?.ok_or(missing)?;
         parents.push(identity(&dir)?);
-        if parents.contains(&identity(&open(&profile.canonicalize()?)?.0)?) {
+        if parents.contains(&identity(&open_now(&profile.canonicalize()?)?.0)?) {
             return Err(in_profile());
         }
         writable(&dir)?;
@@ -942,11 +949,14 @@ impl Root {
         Ok(root)
     }
 
-    pub fn overlaps_location(&self, path: &Path) -> bool {
-        open(path).is_ok_and(|(dir, parents)| {
-            parents.contains(&self.id)
-                || identity(&dir).is_ok_and(|id| self.id == id || self.parents.contains(&id))
-        })
+    pub fn overlaps_location(&self, path: &Path) -> io::Result<bool> {
+        let (dir, parents) = match open(path) {
+            Err(error) if super::is_waiting(&error) => return Err(error),
+            Err(_) => return Ok(false),
+            Ok(found) => found,
+        };
+        Ok(parents.contains(&self.id)
+            || identity(&dir).is_ok_and(|id| self.id == id || self.parents.contains(&id)))
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {

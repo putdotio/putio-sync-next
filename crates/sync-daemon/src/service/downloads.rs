@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Problem, Reason};
-use sync_core::folders::{self, Tally, closed_folder, destination_was_missing, root_was_missing};
+use sync_core::folders::{
+    self, Tally, closed_folder, destination_was_missing, is_waiting, root_was_missing,
+};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -327,6 +329,8 @@ impl Pair {
                         format!("Sync cannot open {shown}. Restore access to it.")
                     })),
                 )
+            } else if is_waiting(error) {
+                (Reason::Unreadable, Some(error.to_string()))
             } else if root_was_missing(error) {
                 (Reason::FolderMissing, Some(missing_folder(local)))
             } else if destination_was_missing(error) {
@@ -484,8 +488,24 @@ impl Downloads {
         self.check_now(name);
     }
 
-    /// Ready once a worker ended.
+    /// Look again at the pairs whose folders opened late. One that always opens late waits longer
+    /// each time.
+    fn wake(&mut self) {
+        let returned = folders::returned();
+        let paused = |pair: &&mut Pair| {
+            pair.surveys.reason.is_some() && returned.contains(&pair.settings.local)
+        };
+        for pair in self.pairs.values_mut().filter(paused) {
+            let wait = Duration::from_secs(pair.surveys.failures.into());
+            pair.survey = pair.survey.min(Some(Instant::now() + wait));
+        }
+    }
+
+    /// Ready once a worker ended, or a folder opened late.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if folders::poll_returned(cx).is_ready() {
+            return Poll::Ready(());
+        }
         match self.workers.poll_join_next_with_id(cx) {
             Poll::Ready(Some(ended)) => {
                 self.ended.push_back(ended);
@@ -504,6 +524,7 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<Option<Duration>> {
+        self.wake();
         let Some(schedule) = self.schedule else {
             return Ok(None);
         };
@@ -784,7 +805,7 @@ impl Downloads {
                     pair.next.push_back(key);
                 } else if error.kind() == io::ErrorKind::StorageFull {
                     pair.no_space(profile, (account, &name), key, &error);
-                } else if destination_was_missing(&error) {
+                } else if destination_was_missing(&error) || is_waiting(&error) {
                     pair.next.push_front(key);
                     pair.pause(&name, "download", &error);
                 } else {
@@ -848,6 +869,10 @@ impl Downloads {
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) if error.kind() == io::ErrorKind::StorageFull => {
                 pair.no_space(profile, (account, &worker.pair), next, &error);
+            }
+            Err(error) if is_waiting(&error) => {
+                pair.aside.insert(next);
+                pair.pause(&worker.pair, "download", &error);
             }
             Err(error) => pair.fail(profile, (account, &worker.pair), next, &error),
         }

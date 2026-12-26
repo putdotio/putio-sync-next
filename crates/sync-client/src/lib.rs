@@ -12,6 +12,8 @@ pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Rev
 
 /// How the error starts when a preview no longer fits.
 pub const EXPIRED: &str = "Preview expired.";
+/// In the reason of a command that can work once a folder opens.
+pub const NOT_OPEN: &str = "does not open yet.";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
