@@ -15,7 +15,7 @@ pub const EXPIRED: &str = "Preview expired.";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
-    check_profile, received, request, respond,
+    check_profile, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -536,6 +536,20 @@ mod unix {
         exchange(connect(profile)?, command)
     }
 
+    fn peer(stream: &UnixStream) -> io::Result<i32> {
+        use nix::sys::socket::{getsockopt, sockopt};
+        #[cfg(target_os = "macos")]
+        let id = getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
+        #[cfg(target_os = "linux")]
+        let id = getsockopt(stream, sockopt::PeerCredentials)?.pid();
+        Ok(id)
+    }
+
+    /// The process of the running service.
+    pub fn process(profile: &Path) -> io::Result<i32> {
+        peer(&connect(profile)?)
+    }
+
     /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.
     pub fn call_or_end(
         profile: &Path,
@@ -543,12 +557,8 @@ mod unix {
         ends: impl FnOnce(&io::Result<Snapshot>) -> bool,
     ) -> io::Result<Snapshot> {
         use nix::sys::signal::{Signal, kill};
-        use nix::sys::socket::{getsockopt, sockopt};
         let stream = connect(profile)?;
-        #[cfg(target_os = "macos")]
-        let id = getsockopt(&stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
-        #[cfg(target_os = "linux")]
-        let id = getsockopt(&stream, sockopt::PeerCredentials)?.pid();
+        let id = peer(&stream)?;
         let result = exchange(stream, command);
         if ends(&result) && id > 1 {
             let id = nix::unistd::Pid::from_raw(id);

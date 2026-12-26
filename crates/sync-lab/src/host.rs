@@ -19,6 +19,8 @@ pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 pub const LIVE: &str = "put.io";
 pub const CERTIFICATE: &str = "SYNC_LAB_CERTIFICATE";
 pub const SECRETS: &str = "SYNC_LAB_SECRETS";
+/// The [`SECRETS`] of a check with the real credential store of a disposable machine.
+pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
 /// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`. Without it,
@@ -73,7 +75,10 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
     let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
-    keyring::set_default_credential_builder(Box::new(Secrets(setting(SECRETS)?.into())));
+    let secrets = setting(SECRETS)?;
+    if secrets != SYSTEM {
+        keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
+    }
     if setting(ROUTE)? == LIVE {
         return Ok(Network {
             downloads,

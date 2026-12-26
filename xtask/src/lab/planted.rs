@@ -1447,6 +1447,14 @@ const BUGS: &[Bug] = &[
         to: "",
         catch: Catch::Test("autostart", "a_service_that_starts_while_signals_wait_still_obeys_them"),
     },
+    Bug {
+        breaks: LOGIN,
+        name: "add hands Sync over to a systemd that cannot reach the keyring",
+        file: "crates/putio-sync/src/autostart.rs",
+        from: "(!same).then_some(",
+        to: "(!same && false).then_some(",
+        catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
+    },
 ];
 
 impl Bug {
