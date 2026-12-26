@@ -578,7 +578,7 @@ mod manager {
             .any(|arg| arg == b"--token-stdin")
         {
             return Some(
-                "its sign-in came from standard input and is not saved. To save one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".",
+                "its sign-in came from standard input and is not saved. Sync can save one only with a keyring, such as GNOME Keyring. If you have one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".",
             );
         }
         let own = String::from_utf8_lossy(&own);

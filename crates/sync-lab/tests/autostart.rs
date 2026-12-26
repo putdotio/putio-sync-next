@@ -948,7 +948,7 @@ fn a_sync_with_a_piped_token_is_never_handed_over() -> io::Result<()> {
         Ok(cli(&["status"])?.out.contains("Signed in"))
     })?;
     let service = sync.services()?;
-    let why = "Sync cannot start at login by itself, because its sign-in came from standard input and is not saved. To save one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".\n";
+    let why = "Sync cannot start at login by itself, because its sign-in came from standard input and is not saved. Sync can save one only with a keyring, such as GNOME Keyring. If you have one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".\n";
     let added = cli(&["add", "/Movies", "~/Movies", "--yes"])?;
     assert_eq!(added, done(&format!("{MOVIES}Downloading. {CLOSE}{why}")));
     assert!(!cli(&["status"])?.out.contains(HINT));
