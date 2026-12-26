@@ -567,10 +567,11 @@ impl Preview {
                 {
                     return Err(other(absent(catalog, name, pair.remote)));
                 }
+                let unreviewed = next == Some(pair) && !plan.reviewed.contains(name);
                 let known = &saved_pair(name)?.root;
                 let root = match Root::inspect(&pair.local, profile, Some(known)) {
                     // Nothing of this pair changes, so its saved identity is compared below.
-                    Err(error) if change != Change::Edit && known.is_away(&pair.local, &error) => {
+                    Err(error) if (file || unreviewed) && known.is_away(&pair.local, &error) => {
                         continue;
                     }
                     found => found.map_err(other)?.0,

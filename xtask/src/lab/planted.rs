@@ -239,9 +239,17 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: APPLIED,
+        name: "folders preview needs an unchanged missing pair",
+        file: FOLDERS,
+        from: "(file || unreviewed) && known.is_away",
+        to: "(file || (change == Change::Add && unreviewed)) && known.is_away",
+        catch: Catch::Test("commands", "folders_preview_keeps_an_unchanged_missing_pair"),
+    },
+    Bug {
+        breaks: APPLIED,
         name: "a missing drive blocks the changes of every folder",
         file: FOLDERS,
-        from: "if change != Change::Edit && known.is_away(&pair.local, &error) =>",
+        from: "if (file || unreviewed) && known.is_away(&pair.local, &error) =>",
         to: "if false && known.is_away(&pair.local, &error) =>",
         catch: Catch::Test("add", "a_missing_drive_stops_only_its_own_pair"),
     },
