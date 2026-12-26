@@ -61,6 +61,12 @@ pub(super) enum Check {
 
 type Key = (u64, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Poll,
+    Sweep,
+}
+
 #[derive(Default)]
 struct State {
     folders: BTreeMap<Key, Folder>,
@@ -86,6 +92,24 @@ struct Shared {
     digests: Digests,
     #[cfg(test)]
     attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl State {
+    fn end_sweep(&mut self, key: &Key) -> bool {
+        let Some(folder) = self.folders.get_mut(key) else {
+            return false;
+        };
+        let current = self
+            .current
+            .as_ref()
+            .is_some_and(|(pair, file)| pair == key && folder.moves.contains_key(&file.inode));
+        self.dropped |= current;
+        folder
+            .files
+            .retain(|file| !folder.moves.contains_key(&file.inode));
+        folder.moves.clear();
+        current
+    }
 }
 
 impl Shared {
@@ -250,6 +274,7 @@ impl Reads {
         name: &str,
         mut folder: Folder,
         poll: &mut Poll,
+        purpose: Purpose,
     ) -> io::Result<bool> {
         let key = (account, name.to_owned());
         let mut state = self.shared.lock();
@@ -264,10 +289,13 @@ impl Reads {
         let mut checking = false;
         for next in std::mem::take(&mut poll.moves.ready) {
             let inode = next.file.identity;
-            let checked = previous.and_then(|old| old.moves.get(&inode));
-            let check = checked
-                .filter(|(old, _)| *old == next)
-                .map_or(Check::Reading, |(_, check)| check.clone());
+            let checked = previous
+                .and_then(|old| old.moves.get(&inode))
+                .filter(|(old, _)| *old == next);
+            if purpose == Purpose::Poll && checked.is_none() {
+                continue;
+            }
+            let check = checked.map_or(Check::Reading, |(_, check)| check.clone());
             match &check {
                 Check::Reading => {
                     checking = true;
@@ -322,13 +350,10 @@ impl Reads {
         }
     }
 
-    /// The next survey starts a new sweep. Blocked moves need fresh checks.
-    pub(super) fn retry_moves(&self, account: u64, name: &str) {
+    pub(super) fn end_sweep(&self, account: u64, name: &str) {
         let mut state = self.shared.lock();
-        if let Some(folder) = state.folders.get_mut(&(account, name.to_owned())) {
-            folder
-                .moves
-                .retain(|_, (_, check)| !matches!(check, Check::Deferred(_)));
+        if state.end_sweep(&(account, name.to_owned())) {
+            self.shared.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -337,8 +362,8 @@ impl Reads {
         let mut state = self.shared.lock();
         state.held = held;
         if held {
-            for folder in state.folders.values_mut() {
-                folder.moves.clear();
+            for key in state.folders.keys().cloned().collect::<Vec<_>>() {
+                state.end_sweep(&key);
             }
             self.shared.cancel.store(true, Ordering::Relaxed);
         } else {

@@ -13,7 +13,7 @@ use crate::folders::{
     root_was_missing, tally,
 };
 use crate::planner::{Action, Receipt};
-use crate::profile::reads::Digest;
+use crate::profile::reads::{Digest, Purpose};
 use rustix::fs::{AtFlags, statat};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -442,13 +442,29 @@ impl Profile {
     ) -> io::Result<Survey> {
         let mut survey = self.compare(account, pair, source, read, observe);
         if !survey.as_ref().is_ok_and(|s| s.again || s.checking) {
-            self.reads.retry_moves(account, pair);
+            self.reads.end_sweep(account, pair);
         }
         if let Ok(survey) = &mut survey {
             let stuck = std::mem::take(&mut survey.stuck).into_iter();
             survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
         }
         survey.map_err(unattended)
+    }
+
+    fn survey_reads(
+        &self,
+        catalog: &Catalog,
+        pair: &str,
+        key: &[u8],
+        scan: Poll,
+    ) -> io::Result<Poll> {
+        let purpose = if self.journal.can_resume(key) {
+            Purpose::Sweep
+        } else {
+            self.reads.end_sweep(catalog.account(), pair);
+            Purpose::Poll
+        };
+        self.schedule_reads(catalog, pair, scan, purpose)
     }
 
     fn compare(
@@ -464,7 +480,7 @@ impl Profile {
         if catalog.account() != account {
             return Err(stale());
         }
-        let mut scan = self.poll(catalog, pair)?;
+        let mut scan = self.poll_file(catalog, pair, None, (false, true))?;
         if scan.mode != Mode::Download {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
@@ -486,8 +502,10 @@ impl Profile {
             });
         }
         if changed {
-            scan = self.poll(catalog, pair)?;
+            self.reads.end_sweep(account, pair);
+            scan = self.poll_file(catalog, pair, None, (false, true))?;
         }
+        let mut scan = self.survey_reads(catalog, pair, &key, scan)?;
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let mut successors = renewed.successors;
@@ -861,7 +879,7 @@ impl Profile {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
         self.running.forget_all_attempts();
-        self.reads.retry_moves(account, pair);
+        self.reads.end_sweep(account, pair);
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;

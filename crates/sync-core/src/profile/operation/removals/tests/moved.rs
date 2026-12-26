@@ -25,7 +25,12 @@ pub(super) fn library(files: &[Listed]) -> io::Result<Catalog> {
 
 impl Pair {
     pub(super) fn check_moves(&self) -> io::Result<()> {
-        self.profile.plan(&self.catalog, "films")?;
+        let scan = self
+            .profile
+            .poll_file(&self.catalog, "films", None, (false, true))?;
+        let key = super::super::scope(&scan.baseline.directory, &scan.identity)?;
+        self.profile
+            .survey_reads(&self.catalog, "films", &key, scan)?;
         self.profile.reads.wait_idle();
         Ok(())
     }
@@ -525,6 +530,7 @@ fn failed_moves_wait_while_the_other_batches_finish() -> io::Result<()> {
     let mut batches = 0;
     for _ in 0..=TOTAL * 2 {
         let survey = pair.survey_once()?;
+        pair.profile.plan(&pair.catalog, "films")?;
         pair.profile.reads.wait_idle();
         assert!(survey.next.is_empty(), "{survey:?}");
         if survey.checking {
@@ -601,6 +607,73 @@ fn a_later_batch_waits_for_the_name_of_a_failed_move() -> io::Result<()> {
 }
 
 #[test]
+fn a_blocked_survey_cannot_confirm_a_later_move() -> io::Result<()> {
+    const HAND: &str = "0123456789abcdef0123456789abcdef";
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[A, B])?;
+    let source = pair.source()?;
+    let revision = pair.profile.current()?.0;
+    pair.profile
+        .prepare_local(&source, revision, "films", 3, HAND, |_| Ok(()))?;
+    pair.catalog = library(&[(2, NEW, "a", b"one"), B])?;
+    let before = pair.profile.reads.attempts();
+    for _ in 0..2 {
+        assert!(pair.survey_once()?.next.is_empty());
+        pair.profile.reads.wait_idle();
+    }
+    assert_eq!(pair.profile.reads.attempts(), before);
+    hide_edit(&pair)?;
+    let source = pair.source()?;
+    pair.profile.cancel(7, HAND, || Ok(source), |_| Ok(()))?;
+    check_edit(&mut pair)
+}
+
+#[test]
+fn a_plan_cannot_confirm_a_later_move() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one")])?;
+    let before = pair.profile.reads.attempts();
+    pair.profile.plan(&pair.catalog, "films")?;
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.profile.reads.attempts(), before);
+    hide_edit(&pair)?;
+    check_edit(&mut pair)
+}
+
+#[test]
+fn retry_discards_a_confirmed_move() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one")])?;
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    hide_edit(&pair)?;
+    pair.profile.retry_downloads(7, "films")?;
+    check_edit(&mut pair)
+}
+
+fn hide_edit(pair: &Pair) -> io::Result<()> {
+    let file = pair.local.join("Old/a");
+    fs::write(&file, b"two")?;
+    let stat = rustix::fs::stat(&file)?;
+    let stamp = crate::folders::Stamp::of(&stat).expect("a file");
+    pair.profile
+        .reads
+        .hide_stamp_change(stat.st_ino, stamp, crate::planner::Verified::of(b"one"))
+}
+
+fn check_edit(pair: &mut Pair) -> io::Result<()> {
+    let attempts = pair.profile.reads.attempts();
+    let first = pair.survey_once()?;
+    pair.profile.reads.wait_idle();
+    let last = pair.survey_once()?;
+    assert_eq!(pair.tree()?, tree(&[("Old/a", "two")]));
+    assert!(first.checking && !last.checking && !last.again);
+    assert_eq!(pair.profile.reads.attempts(), attempts + 1);
+    assert_eq!(last.kept[0].reason, Reason::Edited);
+    Ok(())
+}
+
+#[test]
 fn a_failed_move_checks_the_file_again_before_retrying() -> io::Result<()> {
     let mut pair = Pair::with(&[A])?;
     pair.catalog = library(&[(2, NEW, "a", b"one")])?;
@@ -614,14 +687,7 @@ fn a_failed_move_checks_the_file_again_before_retrying() -> io::Result<()> {
     let failed = pair.survey_once()?;
     assert!(!failed.checking && !failed.again && failed.next.is_empty());
     assert!(matches!(failed.kept[0].reason, Reason::Failed(_)));
-    let file = pair.local.join("Old/a");
-    fs::write(&file, b"two")?;
-    let stat = rustix::fs::stat(&file)?;
-    let stamp = crate::folders::Stamp::of(&stat).expect("a file");
-    let old = crate::planner::Verified::of(b"one");
-    pair.profile
-        .reads
-        .hide_stamp_change(stat.st_ino, stamp, old)?;
+    hide_edit(&pair)?;
     fs::set_permissions(&destination, permissions)?;
     let attempts = pair.profile.reads.attempts();
     let retry = pair.survey_once()?;
