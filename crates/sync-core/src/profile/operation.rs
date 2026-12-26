@@ -12,6 +12,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+mod access;
 mod fetch;
 mod moves;
 mod previous;
@@ -1524,6 +1525,7 @@ impl Profile {
                     }
                     op.original(&self.seen, &poll)?;
                     op.staged(&self.seen, &scratch, &poll)?;
+                    self.give_access(&op, &scratch, &poll.dir, file)?;
                     op.outcome = Outcome::Ambiguous(file);
                     op.unpublished = None;
                     self.journal.save(&op, &mut observe)?;

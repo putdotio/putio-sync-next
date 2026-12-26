@@ -32,6 +32,7 @@ const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
 const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
+const ACCESS_FILE: &str = "crates/sync-core/src/profile/operation/access.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -88,9 +89,35 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const ACCESS: &str =
+    "a downloaded file has the access of any new file there, and only once it is whole";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ACCESS,
+        name: "a downloaded file stays private",
+        file: OPERATION,
+        from: "                    self.give_access(&op, &scratch, &poll.dir, file)?;\n",
+        to: "",
+        catch: Catch::Test("access", "a_download_has_the_access_of_any_new_file_in_its_folder"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a part of a file has the access of a whole one",
+        file: OPERATION,
+        from: "            Mode::RUSR | Mode::WUSR,\n",
+        to: "            Mode::RUSR | Mode::WUSR | Mode::RGRP,\n",
+        catch: Catch::Test("access", "a_kill_around_the_change_of_access_changes_nothing"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a new version loses the access of the old one",
+        file: ACCESS_FILE,
+        from: "(old.mode() & 0o777, old.gid())",
+        to: "(0o600, old.gid())",
+        catch: Catch::Test("access", "a_new_version_keeps_the_access_of_the_old_file"),
+    },
     Bug {
         breaks: APPLIED,
         name: "a file that arrives ends every preview",

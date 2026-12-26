@@ -96,7 +96,7 @@ To check a new assertion, break the code it covers and confirm that it fails.
 Run `cargo test --frozen -p sync-lab --test crash -- --ignored --nocapture` to kill the daemon 2,000 times during updates. It takes about four minutes.
 
 On Linux, run `cargo test --frozen -p sync-lab --test drives -- --ignored --test-threads 1` to change the drive below a stopped daemon.
-It mounts images of ext4, Btrfs and XFS. Install `btrfs-progs`, `e2fsprogs` and `xfsprogs`, and allow `sudo` without a password for `mount`, `umount` and `losetup`.
+It mounts images of ext4, Btrfs and XFS. Install `btrfs-progs`, `e2fsprogs` and `xfsprogs`, and allow `sudo` without a password for `chgrp`, `chmod`, `mount`, `umount` and `losetup`.
 
 ## Check downloads with a real account
 
