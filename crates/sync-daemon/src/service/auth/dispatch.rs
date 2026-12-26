@@ -551,7 +551,8 @@ impl Owner {
         let mut ready = None;
         let command = match &command {
             Command::Login => {
-                let attempt = auth.begin(now).await?;
+                auth.prepare()?;
+                let attempt = auth.begin(Instant::now()).await?;
                 link = Some(DeviceLink {
                     ticket: attempt.ticket,
                     code: attempt.code,

@@ -15,13 +15,13 @@ use sync_client::REFUSED;
 use sync_lab::installed::{IDLE, Installed, LABEL, OFF, answer, done, end, off, wait};
 use sync_lab::{Library, host};
 
-const WHILE_LOGGED_IN: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger";
+const WHILE_LOGGED_IN: &str = "Sync ends when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger";
 
 fn plan(always: bool) -> &'static str {
     if always {
-        "Sync will start when this computer starts."
+        "Sync will start when this computer starts. After a restart, downloads may wait until you log in with your password."
     } else {
-        "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
+        "Sync will start when you log in and end when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger"
     }
 }
 
@@ -348,7 +348,7 @@ impl Login {
         let code = (!interrupted).then_some(0);
         assert_eq!((added.code, &*added.err), (code, ""), "{added:?}");
         let end = if always {
-            "Downloading. You can close this terminal.\nSync starts when this computer starts.\n"
+            "Downloading. You can close this terminal.\nSync starts when this computer starts. After a restart, downloads may wait until you log in with your password.\n"
                 .into()
         } else {
             format!("Downloading.\n{WHILE_LOGGED_IN}\n")
@@ -437,7 +437,19 @@ impl Keyring {
             .spawn()?;
         let mut password = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         password.write_all(b"sync-lab")?;
-        Ok(Self(child))
+        drop(password);
+        let owner = format!("u {}", child.id());
+        let keyring = Self(child);
+        // Any other question makes D-Bus start a closed keyring before this one has the name.
+        wait("the open keyring does not answer", || {
+            let bus = "org.freedesktop.DBus";
+            let mut ask = Process::new("busctl");
+            ask.args(["--user", "call", bus, "/org/freedesktop/DBus", bus]);
+            ask.args(["GetConnectionUnixProcessID", "s", "org.freedesktop.secrets"]);
+            let answer = String::from_utf8_lossy(&ask.output()?.stdout).into_owned();
+            Ok(answer.trim() == owner)
+        })?;
+        Ok(keyring)
     }
 }
 
@@ -459,18 +471,54 @@ impl Login {
         fs::write(&script, text.replace(&store, &system))?;
         let says = |text: &str| wait(text, || Ok(self.cli(&["status"])?.out.contains(text)));
 
+        let text = fs::read_to_string(&script)?;
+        let start = |bus: &str| {
+            fs::write(&script, text.replace(&store, &format!("\n{bus}{store}")))?;
+            self.ok(&["start"])
+        };
+        let profile = self.sync.profile();
+        let fails = |cause: &str| -> io::Result<()> {
+            self.sync.lab.cloud.take_requests();
+            let error = sync_client::call(&profile, sync_client::Command::Login);
+            let error = error.expect_err("a code without a keyring").to_string();
+            assert!(error.starts_with(cause), "{error}");
+            assert_eq!(self.sync.lab.cloud.take_requests(), [""; 0]);
+            Ok(())
+        };
+        start("export DBUS_SESSION_BUS_ADDRESS=unix:path=/nowhere")?;
+        fails("Sync needs a keyring to save your sign-in, and none answers.")?;
+        let leaves = |cause: &str| -> io::Result<()> {
+            let left = self.cli(&["logout"])?;
+            assert_eq!((left.code, &*left.out), (Some(1), ""), "{left:?}");
+            assert!(left.err.contains(cause), "{left:?}");
+            Ok(())
+        };
+        leaves("Sync cannot look for a saved sign-in, because no keyring answers.")?;
+        self.ok(&["stop"])?;
+
+        start("")?;
+        let begun = Instant::now();
+        fails("Your keyring is closed.")?;
+        leaves("Sync cannot look for a saved sign-in, because your keyring is closed.")?;
+        assert!(begun.elapsed() < Duration::from_secs(20), "no quick answer");
         let open = Keyring::unlock()?;
-        self.ok(&["start"])?;
+        self.ok(&["logout"])?;
         says("Not signed in. Run \"putio-sync login\".")?;
         self.sync.sign_in()?;
         self.login()?;
         drop(open);
         let service = self.running("no service with a locked keyring")?;
-        says("Unlock secure storage and try again. Sync tries again by itself.")?;
-        let _open = Keyring::unlock()?;
+        says(
+            "Your keyring is closed. To open it, log in to this computer with your password. Sync tries again by itself.",
+        )?;
+        let begun = Instant::now();
+        fails("Your keyring is closed.")?;
+        assert!(begun.elapsed() < Duration::from_secs(20), "no quick answer");
+        let open = Keyring::unlock()?;
         says("Signed in")?;
         assert_eq!(self.running("no service after the unlock")?, service);
-        Ok(())
+        drop(open);
+        leaves("The saved credential is still in secure storage.")
     }
 }
 

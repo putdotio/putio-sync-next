@@ -384,7 +384,7 @@ pub fn closing(service: &Service, text: &str, login: Option<Result<Runs, Failure
     let line = runs.map(|runs| {
         let line = runs
             .hint()
-            .unwrap_or("Sync starts when this computer starts.");
+            .unwrap_or("Sync starts when this computer starts. After a restart, downloads may wait until you log in with your password.");
         format!("\n{}", one_line(line))
     });
     format!("{text}{stays}{}", line.unwrap_or_default())

@@ -5,26 +5,68 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const CONNECT: Duration = Duration::from_secs(2);
+/// A client waits 60 seconds for its answer.
+const DIALOG: u64 = 50;
+
+fn connect() -> Result<SecretService, Failure> {
+    SecretService::connect_with_connection_timeout(EncryptionType::Plain, CONNECT)
+        .map_err(|_| Failure::Absent)
+}
+
+/// Open the keyring that gets a new item. A closed one shows a password dialog if the system can.
+pub(super) fn open(entry: &keyring::Entry) -> Result<(), Failure> {
+    if !entry.get_credential().is::<SsCredential>() {
+        // The store of the lab.
+        return match entry.get_password() {
+            Err(error @ keyring::Error::NoStorageAccess(_)) => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    // Only this one gives up on a silent bus.
+    connect()?;
+    let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Plain, DIALOG)
+        .map_err(|_| Failure::Absent)?;
+    let open = || {
+        let keyring = service.get_default_collection()?;
+        if keyring.is_locked()? {
+            keyring.unlock()?;
+        }
+        Ok::<_, dbus_secret_service::Error>(())
+    };
+    open().map_err(|_| Failure::Locked)
+}
 
 /// To read a locked item opens a password dialog, so look for one first.
 pub(super) fn require_unlocked(entry: &keyring::Entry) -> Result<(), Failure> {
+    match locked(entry)? {
+        Some(true) => Err(Failure::Locked),
+        _ => Ok(()),
+    }
+}
+
+/// What a failed removal leaves. A closed keyring does not have to show its items.
+pub(super) fn left(entry: &keyring::Entry, failure: Failure) -> Failure {
+    match locked(entry) {
+        Ok(Some(false)) => Failure::Unseen,
+        Err(Failure::Absent) => Failure::Absent,
+        _ => failure,
+    }
+}
+
+/// Whether the keyring shows a locked item. `None` in the lab, which has another store.
+fn locked(entry: &keyring::Entry) -> Result<Option<bool>, Failure> {
     let Some(credential) = entry.get_credential().downcast_ref::<SsCredential>() else {
-        return Ok(());
+        return Ok(None);
     };
     let attributes: HashMap<&str, &str> = ["target", "service", "username"]
         .into_iter()
         .filter_map(|key| Some((key, credential.attributes.get(key)?.as_str())))
         .collect();
-    let service = SecretService::connect_with_connection_timeout(EncryptionType::Plain, CONNECT)
-        .map_err(|_| Failure::Unavailable)?;
+    let service = connect()?;
     let found = service
         .search_items(attributes)
         .map_err(|_| Failure::Unavailable)?;
-    if found.locked.is_empty() {
-        Ok(())
-    } else {
-        Err(Failure::Locked)
-    }
+    Ok(Some(!found.locked.is_empty()))
 }
 
 #[cfg(test)]
@@ -42,7 +84,8 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let credential = SsCredential::new_with_target(None, "io.put.sync", "/p").unwrap();
             let entry = keyring::Entry::new_with_credential(Box::new(credential));
-            assert_eq!(require_unlocked(&entry), Err(Failure::Unavailable));
+            assert_eq!(require_unlocked(&entry), Err(Failure::Absent));
+            assert_eq!(open(&entry), Err(Failure::Absent));
             return;
         }
         let dir = tempfile::tempdir().unwrap();

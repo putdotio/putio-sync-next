@@ -92,7 +92,14 @@ fn storage(error: Failure) -> io::Error {
             "No saved sign-in. Run \"putio-sync login\".",
         ),
         Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
+        Failure::Unseen => storage(Failure::Locked),
+        Failure::Locked if cfg!(target_os = "linux") => io::Error::other(
+            "Your keyring is closed. To open it, log in to this computer with your password.",
+        ),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
+        Failure::Absent => io::Error::other(
+            "Sync needs a keyring to save your sign-in, and none answers. Install gnome-keyring, then log in to this computer again with your password.",
+        ),
         Failure::Unreadable => io::Error::other(Unreadable),
         Failure::Unavailable => {
             io::Error::other("Secure storage unavailable. Check the OS credential service.")
@@ -264,9 +271,11 @@ impl Auth {
         remove: impl FnOnce(&dyn Vault) -> Result<(), Failure>,
     ) -> Result<(), String> {
         let removed = self.vault.as_deref().map_or(Ok(()), remove);
-        let rest = removed
-            .err()
-            .map(|error| format!("{LEFT} {} {LOGOUT}", storage(error)));
+        let rest = removed.err().map(|error| match error {
+            Failure::Absent => "Sync cannot look for a saved sign-in, because no keyring answers. When one answers, run \"putio-sync logout\" again.".into(),
+            Failure::Unseen => "Sync cannot look for a saved sign-in, because your keyring is closed. When it is open, run \"putio-sync logout\" again.".into(),
+            error => format!("{LEFT} {} {LOGOUT}", storage(error)),
+        });
         self.piped = None;
         self.state = State::Out(rest.clone());
         rest.map_or(Ok(()), Err)
@@ -288,6 +297,14 @@ impl Auth {
         self.ready()?;
         self.next_login = Some(now + POLL);
         Ok(())
+    }
+
+    /// Make sure that a new sign-in can be saved, before the user approves it.
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        match self.account() {
+            Some(_) => Ok(()),
+            None => self.vault()?.prepare().map_err(storage),
+        }
     }
 
     pub(super) async fn begin(&mut self, now: Instant) -> io::Result<Link> {

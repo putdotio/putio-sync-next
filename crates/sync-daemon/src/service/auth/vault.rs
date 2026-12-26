@@ -16,6 +16,12 @@ pub(super) enum Failure {
     /// The store is open, but another build of Sync saved this entry.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Unreadable,
+    /// No keyring answers.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Absent,
+    /// The keyring is closed and does not show whether it has the entry.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unseen,
     Unavailable,
 }
 
@@ -35,6 +41,10 @@ impl From<keyring::Error> for Failure {
 }
 
 pub(super) trait Vault {
+    /// Fails if a save cannot work. Linux can open a password dialog for a closed keyring.
+    fn prepare(&self) -> Result<(), Failure> {
+        Ok(())
+    }
     /// The user asks for it. Linux can open a password dialog, macOS never does.
     fn load(&self) -> Result<(Session, AccessToken), Failure>;
     /// Fails instead of asking the user for a password.
@@ -91,6 +101,11 @@ pub(super) fn encode(session: &Session, token: &AccessToken) -> String {
 }
 
 impl Vault for OsVault {
+    #[cfg(target_os = "linux")]
+    fn prepare(&self) -> Result<(), Failure> {
+        linux::open(&self.0)
+    }
+
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
         #[cfg(target_os = "macos")]
         let _quiet = macos::quiet()?;
@@ -117,6 +132,8 @@ impl Vault for OsVault {
         let removed = self.0.delete_credential().map_err(Failure::from);
         match removed {
             Err(Failure::Missing) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Err(failure) => Err(linux::left(&self.0, failure)),
             removed => removed,
         }
     }
@@ -176,6 +193,10 @@ impl<V: Vault> ProfileVault<V> {
 }
 
 impl<V: Vault> Vault for ProfileVault<V> {
+    fn prepare(&self) -> Result<(), Failure> {
+        self.entry()?.prepare()
+    }
+
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
         mark::clear(&self.profile)?;
         self.entry()?.load()

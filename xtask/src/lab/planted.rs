@@ -810,6 +810,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: SIGNS,
+        name: "login shows a code whose sign-in it cannot save",
+        file: "crates/sync-daemon/src/service/auth/dispatch.rs",
+        from: "auth.prepare()?;",
+        to: "",
+        catch: Catch::Test("sign_in", "a_closed_keyring_fails_the_sign_in_before_the_code"),
+    },
+    Bug {
+        breaks: SIGNS,
         name: "a pair stops after the undo of an interrupted update",
         file: DOWNLOADS,
         from: "        if std::mem::take(&mut self.undoing) {",
