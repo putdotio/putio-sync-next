@@ -5,9 +5,9 @@ cd "$(dirname "$0")"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# check MODEL FAULT EVENTS EXPECTED_EXITS
+# check MODEL FAULT EVENTS EXPECTED_EXITS [ONLY_MOVES]
 check() {
-  sed "s/\"None\"/\"$2\"/; s/Events = 2/Events = $3/" "$1.cfg" > "$scratch/$1.cfg"
+  sed "s/\"None\"/\"$2\"/; s/Events = 2/Events = $3/; s/OnlyMoves = FALSE/OnlyMoves = ${5:-FALSE}/" "$1.cfg" > "$scratch/$1.cfg"
   code=0
   "$EVERYSTATE" -workers auto -config "$scratch/$1.cfg" "$1.tla" > "$scratch/log" 2>&1 || code=$?
   case " $4 " in
@@ -25,6 +25,8 @@ fi
 check TwoWay None 0 0
 for fault in OldDeletion KeepSeen; do check TwoWay "$fault" 0 "12 13"; done
 check Records None 2 0
+check Records None 3 0 TRUE
+check Records TwoMoves 3 "12 13" TRUE
 for fault in MoveFirst ByPath InodeOnly RowAfter AnyHeir NewFolder OneList WrongAnswer FolderHeir \
   FolderRace AnyClaim GlobalId EarlyGone NoReturn EditGone UnclearGone NoDrive Excluded EarlyNew \
   Shared TakeFolder OldPath WorkFirst NotAgain; do

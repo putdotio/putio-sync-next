@@ -148,7 +148,8 @@ EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
 
 The first command also runs in [CI](../../.github/workflows/models.yml). It checks every order of two
 outside events, then plants each fault and expects a violation. An outside event is a step of the
-user, of put.io or of the drive. `long` takes three events.
+user, of put.io or of the drive. It also checks three moves on put.io. `long` takes three events of
+any kind.
 [TwoWay](TwoWay.tla) checks when a deletion here may reach put.io.
 
 The model leaves out: names that differ only in capitals, two-way states and uploads, retry waits,

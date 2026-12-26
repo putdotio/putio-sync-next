@@ -1,7 +1,7 @@
 ---------------------------- MODULE Records ----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Fault, Events
+CONSTANTS Fault, Events, OnlyMoves
 VARIABLES cloud, list, miss, was, disk, drive, recs, req, kept, mem, left, gone, mine, count, once
 vars == <<cloud, list, miss, was, disk, drive, recs, req, kept, mem, left, gone, mine, count, once>>
 
@@ -328,8 +328,11 @@ Make(r) ==
        ELSE Undo(r) /\ UNCHANGED disk
     /\ Same(<<kept, mem>>)
 
+(* One folder moves at a time. A second open move could record two folders inside each other. *)
+FolderMove(r) == req[r].k = "move" /\ recs[r].k = "d"
 Move(r) ==
     /\ Ready /\ Free(r) /\ Here(r) /\ Listed(recs[r].id) /\ ~Placed(r, recs[r].id) /\ Clean(r)
+    /\ (recs[r].k = "d" /\ Fault # "TwoMoves" => \A q \in Nums : ~FolderMove(q))
     /\ \E p \in ParentOf(recs[r].id) :
         LET n == C[recs[r].id].n IN
         /\ Open(p) /\ ~Covered(recs[r].id) /\ Spot(p, n) = {} /\ ~Taken(p, n, r)
@@ -461,8 +464,10 @@ Lose == /\ Tick /\ Once("lose") /\ gone' = {} /\ mem' = 0
         /\ was' = [i \in Files |-> i]
         /\ UNCHANGED <<cloud, list, miss, drive, left, mine>>
 
-World ==
+Moves ==
     \/ \E i \in Ids, p \in Dirs \cup {0}, n \in Names, h \in BOOLEAN : Put(i, p, n, h)
+    \/ Crash
+World ==
     \/ \E i \in {3, 6}, p \in Dirs \cup {0}, n \in Names : Upload(i, p, n)
     \/ \E i \in Files, v \in 1..2 : Overwrite(i, v)
     \/ \E i \in Ids : Discard(i)
@@ -471,7 +476,7 @@ World ==
     \/ \E d \in Inodes \cup {0}, n \in Names :
           Create("d", d, n, 0) \/ Create("f", d, n, 1) \/ (Fresh # {} /\ Create("f", d, n, Min(Fresh)))
     \/ \E r \in Nums : Wipe(r)
-    \/ Unplug("gone") \/ Unplug("part") \/ Plug \/ Lose \/ Crash
+    \/ Unplug("gone") \/ Unplug("part") \/ Plug \/ Lose
 
 (* The starts: folder a with file a, and file b in folder a or b; folder a deleted here; two
    records of one place, one deleted and gone from put.io; a deleted file with its new ID and
@@ -511,7 +516,7 @@ Init ==
     /\ list = cloud /\ miss = {i \in Ids : cloud[i].k = "-"} /\ drive = "ok" /\ mem = 0
     /\ req = [r \in Nums |-> NoReq] /\ kept = [x \in Inodes |-> 0]
     /\ mine = {} /\ count = 0
-Next == Sync \/ World
+Next == Sync \/ Moves \/ (~OnlyMoves /\ World)
 Spec == Init /\ [][Next]_vars
 
 (* The rules. *)
@@ -520,6 +525,9 @@ Settled == drive = "ok" /\ mem = 0 /\ list = cloud /\ miss = Absent /\ ~ENABLED 
 Kept ==
     /\ \A b \in mine : \E x \in Inodes : disk[x].b = b
     /\ mem < 20 => \A x \in Inodes : disk[x].d = Private => kept[x] # 0 \/ \E r \in Nums : req[r].x = x
+RECURSIVE Rises(_, _)
+Rises(r, n) == IF r = 0 THEN TRUE ELSE n > 0 /\ Rises(recs[r].p, n - 1)
+NoLoop == \A r \in Nums : Live(r) => Rises(r, 6)
 OneRecord == \A r, q \in Nums : r # q /\ Live(r) /\ Live(q) =>
     /\ recs[r].id # recs[q].id
     /\ ~(Here(r) /\ Here(q) /\ recs[r].p = recs[q].p /\ recs[r].n = recs[q].n)
@@ -568,6 +576,7 @@ Blocks(q, a) == Here(q) => Listed(recs[q].id) \/ (\E r \in Of(a) : Here(r))
 Reason(i) == \E a \in Above(i) :
     \/ Tied(a)
     \/ \E r \in Of(a) : Stays(r)
+    \/ \E r \in Of(a) : ~Placed(r, a) /\ recs[r].k = "d" /\ \E q \in Nums : FolderMove(q) /\ ~Sure(req[q].p)
     \/ \E p \in ParentOf(a) :
           LET mine0 == IF Of(a) = {} THEN 0 ELSE Min(Of(a)) IN
           \/ \E x \in Spot(p, C[a].n) :
