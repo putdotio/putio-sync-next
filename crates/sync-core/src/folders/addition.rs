@@ -96,6 +96,9 @@ pub fn forbidden(error: &io::Error) -> Option<&Forbidden> {
 
 /// The reason in the error of a folder that cannot become the root of a new pair.
 pub(super) fn unusable(path: &Path, error: io::Error) -> io::Error {
+    if let Some(advice) = super::advice(&error, path) {
+        return forbid(Forbidden::Contents(advice), error);
+    }
     let path = path.to_owned();
     let reason = match error.kind() {
         io::ErrorKind::NotADirectory => Forbidden::NotFolder(path),

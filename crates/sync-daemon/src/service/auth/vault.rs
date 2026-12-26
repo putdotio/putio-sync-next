@@ -13,6 +13,9 @@ pub(super) enum Failure {
     Missing,
     Locked,
     Invalid,
+    /// The store is open, but another build of Sync saved this entry.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unreadable,
     Unavailable,
 }
 
@@ -22,16 +25,17 @@ impl From<keyring::Error> for Failure {
             keyring::Error::NoEntry => Self::Missing,
             keyring::Error::BadEncoding(_) => Self::Invalid,
             #[cfg(target_os = "macos")]
-            error if macos::locked(&error, macos::user_status) => Self::Locked,
+            error => macos::failure(&error, macos::user_status),
             #[cfg(not(target_os = "macos"))]
             keyring::Error::NoStorageAccess(_) => Self::Locked,
+            #[cfg(not(target_os = "macos"))]
             _ => Self::Unavailable,
         }
     }
 }
 
 pub(super) trait Vault {
-    /// The user asks for it. The system can open a password dialog.
+    /// The user asks for it. Linux can open a password dialog, macOS never does.
     fn load(&self) -> Result<(Session, AccessToken), Failure>;
     /// Fails instead of asking the user for a password.
     fn load_quietly(&self) -> Result<(Session, AccessToken), Failure>;
@@ -88,6 +92,8 @@ pub(super) fn encode(session: &Session, token: &AccessToken) -> String {
 
 impl Vault for OsVault {
     fn load(&self) -> Result<(Session, AccessToken), Failure> {
+        #[cfg(target_os = "macos")]
+        let _quiet = macos::quiet()?;
         decode(self.0.get_password()?)
     }
 
@@ -96,14 +102,22 @@ impl Vault for OsVault {
     }
 
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
-        self.0.set_password(&encode(session, token))?;
+        let text = encode(session, token);
+        #[cfg(target_os = "macos")]
+        macos::save(&self.0, &text)?;
+        #[cfg(not(target_os = "macos"))]
+        self.0.set_password(&text)?;
         Ok(())
     }
 
     fn remove(&self) -> Result<(), Failure> {
-        match self.0.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error.into()),
+        #[cfg(target_os = "macos")]
+        let removed = macos::remove(&self.0);
+        #[cfg(not(target_os = "macos"))]
+        let removed = self.0.delete_credential().map_err(Failure::from);
+        match removed {
+            Err(Failure::Missing) => Ok(()),
+            removed => removed,
         }
     }
 
