@@ -804,6 +804,15 @@ const BUGS: &[Bug] = &[
         to: "Ok(())",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: SIGNS,
+        name: "login shows a code whose sign-in it cannot save",
+        file: "crates/sync-daemon/src/service/auth/dispatch.rs",
+        from: "auth.prepare()?;",
+        to: "",
+        catch: Catch::Test("sign_in", "a_closed_keyring_fails_the_sign_in_before_the_code"),
+    },
     Bug {
         breaks: SIGNS,
         name: "a pair stops after the undo of an interrupted update",
