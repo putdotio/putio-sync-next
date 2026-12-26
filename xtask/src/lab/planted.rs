@@ -1019,9 +1019,9 @@ const BUGS: &[Bug] = &[
     Bug {
         breaks: SIGNS,
         name: "a 403 from a server in between ends the tries",
-        file: CLIENT,
-        from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
-        to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
+        file: AUTH,
+        from: "error.code == Some(ApiCode::InvalidToken)",
+        to: "error.status == Some(403) || error.code == Some(ApiCode::InvalidToken)",
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
     Bug {
