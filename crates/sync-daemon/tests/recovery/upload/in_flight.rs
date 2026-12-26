@@ -118,12 +118,11 @@ enum Held {
 
 fn begin(data: &[u8]) -> io::Result<(Case, Owner, TcpListener)> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     fs::write(case.local.join(MOVIE), data)?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     set_clock(&case, 100000)?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     let server = TcpListener::bind(("127.0.0.1", 0))?;
     server.set_nonblocking(true)?;
     fs::write(case.root.join("endpoint"), server.local_addr()?.to_string())?;
@@ -582,35 +581,22 @@ fn queued_download_cancel_runs_before_start_recovery() -> io::Result<()> {
     let track = (4, "Music/track.flac", b"old".as_slice());
     case.files(&[film, track])?;
     let owner = case.start()?;
-    let preview = case.call(Command::Preview {
-        account: 7,
-        revision: 1,
-        config: format!(
+    let config = |mode: &str| {
+        format!(
             "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'download'\n\
-             [folders.7.pairs.music]\nlocal = {music:?}\nremote = 3\nmode = 'two-way'\n",
+             [folders.7.pairs.music]\nlocal = {music:?}\nremote = 3\nmode = '{mode}'\n",
             case.local
-        ),
-    })?;
-    let token = preview.folders.unwrap().preview.unwrap().token;
-    case.call(Command::Apply { token })?;
-    let prepare_track = |id: &str| Command::PrepareLocal {
-        account: 7,
-        revision: 2,
-        name: "music".into(),
-        remote: 4,
-        request: id.into(),
+        )
     };
-    case.call(prepare_track(FIRST))?;
-    for step in [Step::Stage, Step::Verify, Step::Commit] {
-        case.call(op(FIRST, step))?;
-    }
+    configure(&case, 1, config("download"))?;
+    enable_uploads(&case, "music", config("two-way"))?;
     case.files(&[film])?;
     for marker in ["range-download", "resume-downloads", "interrupt-range"] {
         fs::write(case.root.join(marker), b"")?;
     }
     let scan = Command::RescanLocal {
         account: 7,
-        revision: 2,
+        revision: 3,
         name: "films".into(),
     };
     assert!(
@@ -625,7 +611,16 @@ fn queued_download_cancel_runs_before_start_recovery() -> io::Result<()> {
     fs::write(music.join("track.flac"), b"new")?;
     fs::write(case.root.join("drop-upload-reply-4"), b"")?;
     set_clock(&case, 100000)?;
-    assert_eq!(case.status(prepare_track(SECOND))?, Outcome::Ambiguous);
+    assert_eq!(
+        case.status(Command::PrepareLocal {
+            account: 7,
+            revision: 3,
+            name: "music".into(),
+            remote: 4,
+            request: SECOND.into(),
+        })?,
+        Outcome::Ambiguous
+    );
     let server = TcpListener::bind(("127.0.0.1", 0))?;
     server.set_nonblocking(true)?;
     let endpoint = case.root.join("endpoint");
@@ -681,7 +676,7 @@ fn edit_beyond_the_chunk_while_head_is_pending_blocks_patch_across_restart() -> 
     assert_eq!(snapshot.operation.unwrap().outcome, Outcome::Ambiguous);
     assert!(snapshot.warning.unwrap().contains("Check the source"));
     assert_eq!(
-        case.call(prepare(THIRD, 2)).unwrap_err().to_string(),
+        case.call(prepare_upload(THIRD)).unwrap_err().to_string(),
         format!("File already reserved. Inspect request {SECOND} before retrying.")
     );
     let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
@@ -738,9 +733,9 @@ fn edit_beyond_the_chunk_while_head_is_pending_blocks_patch_across_restart() -> 
     fs::write(&endpoint, &case._fixture.address)?;
     let owner = case.start()?;
     case.files(&[(2, MOVIE, b"abcdef")])?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     case.files(&[(42, MOVIE, b"abcdef")])?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Recovered);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Recovered);
     assert!(case.call(op(SECOND, Step::Inspect))?.warning.is_none());
     assert!(case.plan()?.is_empty());
     assert_eq!(fs::read(local)?, b"abcdef");
@@ -781,7 +776,7 @@ fn deferred_commands_keep_order_across_head_and_patch() -> io::Result<()> {
     let edit = send(
         &case,
         Command::SetLimit {
-            revision: 2,
+            revision: 3,
             kib: 512,
         },
     )?;
@@ -809,9 +804,9 @@ fn deferred_commands_keep_order_across_head_and_patch() -> io::Result<()> {
     answer(patch, 204, 3, "Upload-Offset: 3\r\nPutio-File-Id: 42\r\n")?;
     assert!(reply(retry)?.operation.unwrap().retry.is_none());
     let before = reply(before)?;
-    assert_eq!((before.revision, before.download_limit_kib), (2, 100));
+    assert_eq!((before.revision, before.download_limit_kib), (3, 100));
     assert!(before.operation.unwrap().retry.is_none());
-    assert_eq!(reply(edit)?.revision, 3);
+    assert_eq!(reply(edit)?.revision, 4);
     assert_eq!(reply(sign_out).unwrap_err().to_string(), logout);
     let listing = reply(folders)?;
     assert_eq!(listing.download_limit_kib, 512);
