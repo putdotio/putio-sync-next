@@ -95,6 +95,46 @@ impl Disk {
 }
 
 #[test]
+fn a_last_known_path_can_be_shown_but_cannot_authorize_a_resume() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let full = catalog(7)?;
+    let mut profile = disk.configured(&full)?;
+    profile.pause(&full, 2, "films", true)?;
+    let missing = || -> io::Result<Catalog> {
+        Ok(Catalog::new(7, [entry(2, 0, "Music", true)])?
+            .with_unknown([(FileId::new(1), Some("Cannot check Films".into()))]))
+    };
+    let mut first = missing()?;
+    first.keep(&full);
+    let mut next = missing()?;
+    next.keep(&first);
+    let films = profile.folders(&next)?.1.remove(0);
+    assert!(films.paused);
+    assert_eq!(films.remote_path, Some(PathBuf::from("/Films")));
+    assert!(profile.pause(&next, 3, "films", false).is_err());
+    let mut other_missing = Catalog::new(7, [entry(1, 0, "Films", true)])?
+        .with_unknown([(FileId::new(2), Some("Cannot check Music".into()))]);
+    other_missing.keep(&full);
+    assert!(profile.pause(&other_missing, 3, "films", false).is_err());
+    assert!(next.choices(0, None)?.all(|(id, _)| id != 1));
+    assert!(next.choices(1, None).is_err());
+    assert!(next.clone().with_complete_trees(&[FileId::new(1)]).is_err());
+    let mut nested = Catalog::new(7, [entry(2, 0, "Music", true), entry(1, 2, "Films", true)])?
+        .with_complete_trees(&[FileId::new(2)])?
+        .with_unknown([(FileId::new(1), Some("Cannot check Films".into()))]);
+    nested.keep(&full);
+    let films = profile.folders(&nested)?.1.remove(0);
+    assert_eq!(films.remote_path, Some("/Music/Films".into()));
+    assert!(profile.plan(&nested, "music").is_err());
+    let mut other = missing()?;
+    other.keep(&catalog(8)?);
+    assert!(profile.folders(&other)?.1[0].remote_path.is_none());
+    next.forget(1);
+    assert!(profile.folders(&next)?.1[0].remote_path.is_none());
+    Ok(())
+}
+
+#[test]
 fn excluded_subtree_reserves_its_name_against_a_remote_file() -> io::Result<()> {
     let disk = Disk::new()?;
     let profile = disk.configured(&catalog(7)?)?;

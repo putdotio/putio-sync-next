@@ -177,11 +177,9 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Pre
     }
 }
 
-/// Where put.io has this folder.
+/// The current or last known path for display.
 pub(super) fn path(catalog: &Catalog, id: u64) -> Option<PathBuf> {
-    let mut folders = catalog.directories();
-    let (_, path) = folders.find(|(found, _)| *found == id)?;
-    Some(path.to_owned())
+    catalog.display_path(id).map(PathBuf::from)
 }
 
 pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition {
