@@ -100,6 +100,22 @@ const ACCESS: &str =
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
     Bug {
+        breaks: REVIEW,
+        name: "add progress repeats a count instead of a heartbeat",
+        file: SERVICE,
+        from: "Some(items) if last != Some(items)",
+        to: "Some(items) if true || last != Some(items)",
+        catch: Catch::Test("commands", "add_reports_a_count_once_during_a_wait_and_stop_cancels_it"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add progress warns one item too late",
+        file: ADDING,
+        from: "count >= (most * 4).div_ceil(5)",
+        to: "count > (most * 4).div_ceil(5)",
+        catch: Catch::Test("commands", "add_names_each_limit_at_four_fifths_before_the_question"),
+    },
+    Bug {
         breaks: ACCESS,
         name: "a downloaded file stays private",
         file: OPERATION,

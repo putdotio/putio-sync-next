@@ -80,6 +80,13 @@ impl Budget {
         Self { limit, left: limit }
     }
 
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.limit.items - self.left.items,
+            self.limit.folders - self.left.folders,
+        )
+    }
+
     /// Count one item with a path of this many bytes.
     pub fn charge(&mut self, path: usize, folder: bool) -> Result<(), Excess> {
         let (limit, left) = (&self.limit, &mut self.left);

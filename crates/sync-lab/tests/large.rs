@@ -15,7 +15,7 @@ const EVERY: Duration = Duration::from_millis(300);
 /// Items and folders of a new folder pair, then of a synced one.
 const LIMITS: [usize; 4] = [10, 3, 20, 3];
 const STOPPED: &str = "Stopped, too large. Run \"putio-sync problems\".";
-const ADD: &str = "Then Sync continues by itself. To sync what you moved, add its new folder.";
+const ADD: &str = "Then Sync continues by itself. To sync what you moved, add the new folder. It must fit the limits of \"putio-sync add\".";
 const STAYS: &str = "Files that are here stay, but no new files arrive.";
 
 struct Case {
@@ -371,7 +371,7 @@ fn a_whole_account_that_is_too_large_can_be_split() -> io::Result<()> {
     case.put(case.music, names(10..20));
     pair(&daemon, "putio", |pair| pair.too_large)?;
     let text = format!(
-        "The put.io folder / has more than 20 items, so Sync stopped it. {STAYS} You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most 10 items, here too, and 3 folders. If this is true, run \"putio-sync remove putio\" and add each folder at the place that it has here. Files that you deleted here can come back."
+        "The put.io folder / has more than 20 items, so Sync stopped it. {STAYS} You can sync its folders one by one, but files directly in / then stop syncing. First divide any folder with more than 10 items on either side or 3 folders on put.io. Then run \"putio-sync remove putio\" and add each folder at the place that it has here. Files that you deleted here can come back."
     );
     assert_eq!(problems(&daemon)?[0].text, text);
 

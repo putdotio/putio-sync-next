@@ -435,6 +435,144 @@ fn an_empty_argument_never_means_everything() -> io::Result<()> {
 }
 
 #[test]
+fn add_names_each_limit_at_four_fifths_before_the_question() -> io::Result<()> {
+    let setup = setup(95)?;
+    let (lab, home, movies) = (&setup.lab, &setup.home, setup.movies);
+    let local = home.join("Movies");
+    fs::create_dir(&local)?;
+    for i in 0..26_214 {
+        fs::write(local.join(i.to_string()), [])?;
+    }
+    lab.cloud
+        .library(|library| library.grow(movies, 3_276, 26_214 - 3_276 - 2));
+    let _daemon = start(&setup)?;
+    let original = settings(lab)?;
+    let preview = |folders: usize| -> io::Result<String> {
+        lab.cloud.take_requests();
+        let terminal = Terminal::open(lab, home, &["add", "/Movies", "Movies"])?;
+        let (status, shown) = terminal.asks("Start? [y/N] ").types("n\n")?;
+        assert_eq!(status.code(), Some(1), "{shown}");
+        let requests = lab.cloud.take_requests();
+        let lists = requests
+            .iter()
+            .filter_map(|line| line.strip_prefix("GET /v2/files/list?parent_id="));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut roots = 0;
+        for list in lists {
+            let parent = list.split('&').next().unwrap();
+            if parent == "0" {
+                roots += 1;
+            } else {
+                assert!(seen.insert(parent), "listed {parent} twice");
+            }
+        }
+        assert_eq!(roots, 2, "one path lookup and one ancestry check");
+        assert!(seen.contains(movies.to_string().as_str()));
+        assert_eq!(seen.len(), folders + 1);
+        assert_eq!(settings(lab)?, original);
+        Ok(shown)
+    };
+    let below = preview(3_276)?;
+    assert!(!below.contains("The limit for add"), "{below}");
+    fs::create_dir(local.join("folder"))?;
+    lab.cloud.library(|library| library.folder(movies, "last"));
+    let at = preview(3_277)?;
+    let warnings = "On put.io: 26,215 items. The limit for add is 32,768.
+Here: 26,215 items. The limit for add is 32,768.
+On put.io: 3,277 folders. The limit for add is 4,096.
+Start? [y/N] ";
+    assert!(at.contains(warnings), "{at}");
+
+    lab.cloud.library(|library| library.folder(0, "Empty"));
+    let args = ["add", "/Empty", "Movies"];
+    let (status, shown) = Terminal::open(lab, home, &args)?
+        .asks("Start? [y/N] ")
+        .types("n\n")?;
+    assert_eq!(status.code(), Some(1));
+    assert!(shown.contains("Here: 26,215 items."), "{shown}");
+    assert!(!shown.contains("On put.io:"), "{shown}");
+    lab.cloud.fail_call(1, sync_lab::Fault::Limited(7));
+    let output = piped(lab, home, &["add", "/Empty", "Movies", "--yes"], "")?;
+    assert!(lab.cloud.take_unused().is_empty());
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "Download /Empty to ~/Movies: 0 files, 0 bytes.\nNothing on put.io will change.\nStarted. New files arrive by themselves. You can close this terminal.\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn add_reports_a_count_once_during_a_wait_and_stop_cancels_it() -> io::Result<()> {
+    for stop in [true, false] {
+        let setup = setup(96)?;
+        let (lab, home) = (&setup.lab, &setup.home);
+        lab.cloud
+            .library(|library| library.grow(setup.movies, 80, 200));
+        let daemon = start(&setup)?;
+        let original = settings(lab)?;
+        lab.cloud.fail(
+            20,
+            sync_lab::Fault::Spent {
+                seconds: 13,
+                early: 0,
+            },
+        );
+        let mut command = client(lab, home, &["add", "/Movies", "Movies"]);
+        command.env("SYNC_LAB_PATIENCE", "7");
+        let open = Terminal::run(command)?.asks(" so far.\n");
+        let shown = open.shown.lock().unwrap().clone();
+        assert!(shown.starts_with("Listing on put.io: "), "{shown}");
+        assert!(!shown.contains(": 0 items"), "{shown}");
+        let (status, shown) = if stop {
+            daemon.call(sync_client::Command::Stop)?;
+            open.ends()?
+        } else {
+            open.asks("Start? [y/N] ").types("n\n")?
+        };
+        assert_eq!(status.code(), Some(1), "{shown}");
+        assert_eq!(shown.matches("Listing on put.io:").count(), 1, "{shown}");
+        assert_eq!(shown.contains("Start?"), !stop, "{shown}");
+        assert_eq!(shown.contains("Cancelled by stop."), stop, "{shown}");
+        assert_eq!(settings(lab)?, original);
+        assert!(!home.join("Movies").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wire_20_client_cannot_apply_a_wire_21_preview() -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use sync_client::{Answer, Command, Reply, SOCKET, wire};
+    assert_eq!(wire::VERSION, 21);
+    let setup = setup(97)?;
+    let daemon = start(&setup)?;
+    let original = settings(&setup.lab)?;
+    let local = setup.home.join("Movies");
+    let add = Command::Add {
+        account: ACCOUNT,
+        remote: setup.movies,
+        local: local.clone(),
+    };
+    let Some(Answer::Add(added)) = daemon.call(add)?.answer else {
+        panic!("no preview")
+    };
+    let mut socket = UnixStream::connect(setup.lab.profile().join(SOCKET))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    writeln!(
+        socket,
+        "[20,{{\"Apply\":{{\"token\":\"{}\"}}}}]",
+        added.token
+    )?;
+    let error = wire::receive::<Reply>(socket)?.unwrap_err();
+    assert!(error.contains("different versions"), "{error}");
+    assert_eq!(settings(&setup.lab)?, original);
+    assert!(!local.exists());
+    Ok(())
+}
+
+#[test]
 fn only_an_answer_to_the_question_counts() -> io::Result<()> {
     let setup = setup(54)?;
     let (lab, home) = (&setup.lab, &setup.home);

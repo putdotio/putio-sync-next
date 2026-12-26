@@ -85,13 +85,13 @@ pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
     };
     let step = if path.parent().is_some() {
         format!(
-            "Move {what} out of it, on put.io and here. Then Sync continues by itself. To sync what you moved, add its new folder."
+            "Move {what} out of it, on put.io and here. Then Sync continues by itself. To sync what you moved, add the new folder. It must fit the limits of \"putio-sync add\"."
         )
     } else {
         // Nothing is outside of the whole account.
         let (items, folders) = (folders::grouped(new.items), folders::grouped(new.folders));
         format!(
-            "You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most {items} items, here too, and {folders} folders. If this is true, run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
+            "You can sync its folders one by one, but files directly in / then stop syncing. First divide any folder with more than {items} items on either side or {folders} folders on put.io. Then run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
         )
     };
     format!(
