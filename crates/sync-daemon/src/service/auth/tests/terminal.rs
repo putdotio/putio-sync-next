@@ -356,6 +356,13 @@ fn settled(path: &Path) -> io::Result<sync_client::Snapshot> {
     }
 }
 
+/// The folder pair is there, and nothing claims to know its place on put.io.
+fn only_named(status: &sync_client::Snapshot) {
+    let pair = &status.folders.as_ref().unwrap().pairs[0];
+    assert_eq!((pair.name.as_str(), &pair.remote_path), ("films", &None));
+    assert_eq!(pair.unavailable, None);
+}
+
 #[test]
 fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Result<()> {
     use sync_client::{Command, call};
@@ -381,9 +388,10 @@ fn stalled_scan_serves_status_before_timeout_and_recovers_on_request() -> io::Re
         Some("Looking for your folders on put.io...")
     );
     assert_eq!(pending.account, Some(7));
-    assert!(pending.folders.is_none());
+    only_named(&pending);
     let failed = settled(&path)?;
-    assert!(failed.folders.is_none() && failed.warning.is_some());
+    assert!(failed.warning.is_some());
+    only_named(&failed);
     assert_eq!(failed.account, Some(7));
     let recovered = call(&path, Command::Folders)?;
     assert!(recovered.warning.is_none());
@@ -440,15 +448,25 @@ fn cold_start_scan_failure_keeps_ipc_and_pauses_folders() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = configured(&dir.path().canonicalize()?, &[("films", 1)])?;
         let limited = failure.raw.contains("Retry-After");
-        let api = Server::new([ok(VALIDATE, USER), ok(VALIDATE, USER), failure]);
+        let refused = !limited && failure.raw.starts_with("HTTP/1.1 503");
+        let api = Server::new(
+            [ok(VALIDATE, USER), ok(VALIDATE, USER), failure]
+                .into_iter()
+                .chain(refused.then(|| ok(VALIDATE, USER))),
+        );
         let daemon = start_headless(&path, &api)?;
         for _ in 0..4 {
             let status = settled(&path)?;
             assert_eq!(status.account, Some(7));
-            assert!(status.folders.is_none());
             assert_eq!(status.revision, 2);
-            let warning = status.warning.unwrap();
-            assert!(!warning.contains(TOKEN));
+            let warning = if refused {
+                let pairs = &status.folders.as_ref().unwrap().pairs;
+                pairs[0].unavailable.clone()
+            } else {
+                only_named(&status);
+                status.warning
+            };
+            assert!(!warning.unwrap().contains(TOKEN));
             if limited {
                 assert!(
                     call(&path, Command::Folders)

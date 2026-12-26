@@ -88,6 +88,8 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const APART: &str = "one folder with a problem never stops the others";
+const TRUTH: &str = "status says what is wrong and what Sync waits for";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
@@ -965,6 +967,54 @@ const BUGS: &[Bug] = &[
         from: "let marked = mark::set(&self.profile, false);\n        self.entry()?.remove()?;\n        marked?;",
         to: "self.entry()?.remove()?;\n        mark::set(&self.profile, false)?;",
         catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
+    },
+    Bug {
+        breaks: APART,
+        name: "every 403 signs the user out",
+        file: AUTH,
+        from: "(error.kind == ErrorKind::Auth && error.status != Some(403))",
+        to: "error.kind == ErrorKind::Auth",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: APART,
+        name: "one refused folder fails the whole list",
+        file: CATALOG,
+        from: "&& !matches!(error.status, None | Some(404))",
+        to: "&& false",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a status without a list has no folders",
+        file: DISPATCH,
+        from: "let Some(account) = self.account() else {\n            return Ok(None);",
+        to: "let Some(account) = self.account().filter(|_| false) else {\n            return Ok(None);",
+        catch: Catch::Test("truth", "a_sign_in_that_the_client_leaves_still_shows_the_folders"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides a broken config.toml",
+        file: SERVICE,
+        from: "let before = text.take()",
+        to: "let before = text.take().filter(|_| false)",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides the wait for put.io",
+        file: SERVICE,
+        from: "if let Ok(snapshot) = &mut reply {",
+        to: "if let (Ok(snapshot), false) = (&mut reply, true) {",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a damaged marker does not name its folder",
+        file: LOCAL,
+        from: "Err(error) if error.kind() == io::ErrorKind::Other =>",
+        to: "Err(error) if false && error.kind() == io::ErrorKind::Other =>",
+        catch: Catch::Test("truth", "a_damaged_marker_in_a_subfolder_names_that_folder"),
     },
     Bug {
         breaks: SIGNS,

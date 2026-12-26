@@ -350,7 +350,13 @@ impl Bindings {
             let remote = remote.map_err(|_| io::Error::other(gone(name, None)));
             let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
             let valid = (|| -> io::Result<()> {
-                remote?;
+                if let Err(gone) = remote {
+                    match catalog.unknown.get(&pair.remote) {
+                        None => return Err(gone),
+                        Some(Some(why)) => return Err(io::Error::other(why.clone())),
+                        Some(None) => (),
+                    }
+                }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
                 let (root, _) = expected.inspect(&pair.local, profile)?;

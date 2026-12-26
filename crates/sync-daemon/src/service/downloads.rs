@@ -623,16 +623,16 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<()> {
-        let mut pending = owner.peek(profile)?;
+        let mut pending = owner.glance(profile)?;
         let line = self.show(profile, &mut pending);
         pending.warning = pending.warning.or(line);
         self.show_check(name, &mut pending);
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let start = Instant::now();
+        let (start, limits) = (Instant::now(), profile.deadlines());
         let listing = owner.listing(profile, pair.settings.remote);
-        match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
+        match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, listing)) {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
