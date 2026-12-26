@@ -840,6 +840,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: FILES,
+        name: "a cached digest lets an edited file move",
+        file: "crates/sync-core/src/profile/reads.rs",
+        from: "checked.is_some_and(|(old, ok)| *ok && old == next)",
+        to: "checked.is_none_or(|(old, ok)| *ok && old == next)",
+        catch: Catch::Core("profile::operation::fetch::tests::an_automatic_rename_leaves_an_edit_hidden_by_a_cached_digest_in_place"),
+    },
+    Bug {
+        breaks: FILES,
         name: "a move replaces a file that just got the new name",
         file: MOVES,
         from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",

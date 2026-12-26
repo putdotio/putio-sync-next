@@ -24,6 +24,12 @@ pub(super) fn library(files: &[Listed]) -> io::Result<Catalog> {
 }
 
 impl Pair {
+    pub(super) fn check_moves(&self) -> io::Result<()> {
+        self.profile.plan(&self.catalog, "films")?;
+        self.profile.reads.wait_idle();
+        Ok(())
+    }
+
     pub(super) fn with(files: &[Listed]) -> io::Result<Self> {
         let mut pair = Pair::new(&[])?;
         fs::create_dir(pair.local.join("New"))?;
@@ -417,11 +423,36 @@ fn a_file_follows_its_place_on_putio() -> io::Result<()> {
 }
 
 #[test]
+fn a_move_check_only_confirms_the_same_move_until_stop_or_restart() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    for (name, stop) in [("first", false), ("second", true), ("second", false)] {
+        pair.catalog = library(&[(2, NEW, name, b"one")])?;
+        let attempts = pair.profile.reads.attempts();
+        assert!(pair.survey_once()?.checking);
+        pair.profile.reads.wait_idle();
+        assert_eq!(pair.profile.reads.attempts(), attempts + 1);
+        assert_eq!(pair.tree()?, tree(&[("Old/a", "one")]));
+        if stop {
+            pair.profile.stop(true)?;
+            pair.profile.stop(false)?;
+        }
+    }
+    pair = pair.reopen()?;
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    assert!(pair.survey_once()?.again);
+    assert_eq!(pair.tree()?, tree(&[("New/second", "one")]));
+    Ok(())
+}
+
+#[test]
 fn a_moved_file_is_not_read_again_after_a_restart() -> io::Result<()> {
     let mut pair = Pair::with(&[A, B])?;
     pair.catalog = library(&[(2, NEW, "a", b"one"), B])?;
     let source = pair.source()?;
     let read = || Ok(source.clone());
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
     pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
     assert!(pair.local.join("New/a").exists());
     let mut pair = pair.reopen()?;
@@ -521,6 +552,8 @@ fn a_change_just_before_the_move_wins() -> io::Result<()> {
         pair.lists(&[A, B])?;
         pair.catalog = library(&listed)?;
         let (source, local) = (pair.source()?, pair.local.clone());
+        assert!(pair.survey_once()?.checking);
+        pair.profile.reads.wait_idle();
         let read = || Ok(source.clone());
         pair.profile.survey(7, "films", &source, read, |at| {
             if at == Boundary::Moving {
@@ -553,6 +586,7 @@ fn a_crash_during_a_move_loses_nothing() -> io::Result<()> {
         pair.catalog = library(&listed)?;
         for skip in 0..3 {
             let source = pair.source()?;
+            pair.check_moves()?;
             let mut left = skip;
             let _ = pair.profile.survey(
                 7,
@@ -595,6 +629,9 @@ fn many_files_move_in_steps() -> io::Result<()> {
     pair.catalog = library(&listed)?;
     let source = pair.source()?;
     let (mut found, mut next) = (Vec::new(), Vec::new());
+    let attempts = pair.profile.reads.attempts();
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
     for _ in 0..3 {
         let read = || Ok(source.clone());
         let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
@@ -602,6 +639,7 @@ fn many_files_move_in_steps() -> io::Result<()> {
         found.push((fs::read_dir(pair.local.join("New"))?.count(), survey.again));
     }
     let all = names.len();
+    assert_eq!(pair.profile.reads.attempts(), attempts + all);
     assert_eq!(found, [(MOVES, true), (all, true), (all, false)]);
     assert_eq!(next[0], [], "the name is not free yet");
     assert_eq!(next[2], [Next::Download(5)]);

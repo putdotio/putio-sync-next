@@ -756,8 +756,13 @@ impl Profile {
                 local: pair.local.clone(),
                 root: root.clone(),
                 files,
+                moves: Default::default(),
             };
-            self.reads.want(account, name, folder)?;
+            poll.checking |= self
+                .reads
+                .want(account, name, folder, &mut poll.moves.ready)?;
+        } else {
+            poll.moves.ready.clear();
         }
         Ok(poll)
     }

@@ -62,6 +62,7 @@ fn a_survey_waits_for_the_bytes_of_every_moved_file() -> io::Result<()> {
     pair.catalog = library(&[(2, OLD, "c", b"one"), B])?;
     assert!(pair.look()?.checking, "renamed on put.io");
     pair.profile.reads.wait_idle();
+    pair.check_moves()?;
     pair.look()?;
     assert_eq!(pair.tree()?, tree(&[("Old/b", "other"), ("Old/c", "one")]));
 
@@ -74,6 +75,7 @@ fn a_survey_waits_for_the_bytes_of_every_moved_file() -> io::Result<()> {
         pair.catalog = library(&[(2, NEW, "a", bytes), B])?;
         assert!(pair.look()?.checking, "moved on put.io, {exists}");
         pair.profile.reads.wait_idle();
+        pair.check_moves()?;
         pair.look()?;
         assert_eq!(pair.tree()?, tree(&[("New/a", "one"), ("Old/b", "other")]));
     }
@@ -332,6 +334,9 @@ fn a_step_creates_folders_only_for_its_own_files() -> io::Result<()> {
     pair.catalog = list(true)?;
     let folders = |pair: &Pair| io::Result::Ok(fs::read_dir(&pair.local)?.count());
     let before = folders(&pair)?;
+    assert!(pair.look()?.checking);
+    pair.profile.reads.wait_idle();
+    assert_eq!(folders(&pair)?, before);
     assert!(pair.look()?.again);
     assert_eq!(folders(&pair)? - before, MOVES);
     assert!(pair.look()?.again);
@@ -357,6 +362,7 @@ fn a_moved_file_with_a_new_id_is_checked_again_at_once() -> io::Result<()> {
         pair.profile.operation(7, &request)?.outcome,
         Outcome::Dropped
     );
+    pair.check_moves()?;
     pair.look()?;
     assert_eq!(pair.place(12)?, PathBuf::from("New/a"));
     Ok(())
@@ -418,6 +424,7 @@ fn a_file_changed_just_before_its_move_stays() -> io::Result<()> {
                 (false, _) => b"longer than before",
             };
             let mut moves = 0;
+            pair.check_moves()?;
             pair.profile.survey(7, "films", &source, read, |at| {
                 if at == Boundary::Moving {
                     moves += 1;

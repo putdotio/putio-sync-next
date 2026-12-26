@@ -1,7 +1,7 @@
 //! Reads existing files on one thread, so that a plan can compare them with put.io.
 
 use super::journal::Digests;
-use crate::folders::{Outcome, Root, Stamp, read_existing};
+use crate::folders::{Move, Outcome, Root, Stamp, read_existing};
 use crate::planner::Verified;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -48,6 +48,8 @@ pub(crate) struct Folder {
     pub local: PathBuf,
     pub root: Root,
     pub files: VecDeque<Unread>,
+    /// Only a read for this move can confirm it. A saved digest can be stale.
+    pub moves: BTreeMap<u64, (Move, bool)>,
 }
 
 type Key = (u64, String);
@@ -166,6 +168,13 @@ impl Shared {
             }
             match (outcome, scope) {
                 (Outcome::Read(content), Some(scope)) if !dropped => {
+                    if let Some(folder) = state.folders.get_mut(&key)
+                        && let Some((next, confirmed)) = folder.moves.get_mut(&file.inode)
+                        && content == next.file.content
+                    {
+                        *confirmed = true;
+                        continue;
+                    }
                     if state.done.is_empty() {
                         last_save = Instant::now();
                     }
@@ -226,14 +235,40 @@ impl Reads {
         }
     }
 
-    /// Replace the unread files of one folder pair. A read that is still wanted continues.
-    pub(super) fn want(&self, account: u64, name: &str, mut folder: Folder) -> io::Result<()> {
+    /// Keep only confirmed moves. Return whether any move waits for the reader.
+    /// A read that is still wanted continues.
+    pub(super) fn want(
+        &self,
+        account: u64,
+        name: &str,
+        mut folder: Folder,
+        moves: &mut Vec<Move>,
+    ) -> io::Result<bool> {
         let key = (account, name.to_owned());
         let mut state = self.shared.lock();
         if let Some(finished) = state.finished.remove(&key) {
             let unread = |file: &Unread| !finished.contains(&(file.inode, file.stamp));
             folder.files.retain(unread);
         }
+        let previous = state
+            .folders
+            .get(&key)
+            .filter(|old| old.scope == folder.scope);
+        let count = moves.len();
+        moves.retain(|next| {
+            let inode = next.file.identity;
+            let checked = previous.and_then(|old| old.moves.get(&inode));
+            let confirmed = checked.is_some_and(|(old, ok)| *ok && old == next);
+            folder.moves.insert(inode, (next.clone(), confirmed));
+            if !confirmed {
+                folder.files.push_back(Unread {
+                    path: next.path.clone(),
+                    inode,
+                    stamp: next.stamp,
+                });
+            }
+            confirmed
+        });
         folder.files.retain(|file| {
             let failed = state.failed.get(&(folder.scope.clone(), file.inode));
             failed.is_none_or(|(at, since)| *at != file.stamp || since.elapsed() >= READ_AGAIN)
@@ -242,7 +277,9 @@ impl Reads {
         if let Some((current, file)) = &state.current
             && *current == key
         {
-            let wanted = folder.files.iter().position(|other| other == file);
+            let same = previous
+                .is_some_and(|old| old.moves.get(&file.inode) == folder.moves.get(&file.inode));
+            let wanted = folder.files.iter().position(|other| same && other == file);
             if let Some(at) = wanted.filter(|_| !state.dropped) {
                 folder.files.remove(at);
             } else {
@@ -259,7 +296,7 @@ impl Reads {
             let reader = std::thread::Builder::new().name("reader".into());
             *thread = Some(reader.spawn(move || shared.run())?);
         }
-        Ok(())
+        Ok(moves.len() != count)
     }
 
     /// Stop reading until released. The file being read starts again from its first byte.
@@ -267,6 +304,9 @@ impl Reads {
         let mut state = self.shared.lock();
         state.held = held;
         if held {
+            for folder in state.folders.values_mut() {
+                folder.moves.clear();
+            }
             self.shared.cancel.store(true, Ordering::Relaxed);
         } else {
             state.failed.clear();

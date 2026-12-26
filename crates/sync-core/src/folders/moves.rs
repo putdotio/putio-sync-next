@@ -45,7 +45,7 @@ pub(super) struct Arrival<'a> {
 }
 
 /// An unchanged file that Sync has to move.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Move {
     pub id: u64,
     /// Below the paired folder, like `folder`.

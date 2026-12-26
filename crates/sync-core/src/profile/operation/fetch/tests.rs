@@ -264,12 +264,16 @@ fn hide_edit(profile: &Profile, file: &std::path::Path, old: &[u8], new: &[u8]) 
     let mut hidden = Reading::of(&mut std::fs::File::open(file)?, || false)?.expect("a reading");
     hidden.content = Verified::of(old);
     profile.seen.learn(hidden);
+    save_reading(profile, file, hidden)
+}
+
+fn save_reading(profile: &Profile, file: &std::path::Path, reading: Reading) -> io::Result<()> {
     let scopes = profile.bindings.scopes()?;
     profile.journal.digests().save(&[Digest {
         scope: scopes.into_iter().next().expect("a folder"),
         inode: file.metadata()?.ino(),
-        stamp: hidden.stamp,
-        content: hidden.content,
+        stamp: reading.stamp,
+        content: reading.content,
     }])
 }
 
@@ -338,11 +342,55 @@ fn an_automatic_rename_leaves_an_edit_hidden_by_a_cached_digest_in_place() -> io
     hide_edit(&profile, &file, b"abc", b"xyz")?;
 
     let source = read()?;
+    let attempts = profile.reads.attempts();
+    let first = profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    profile.reads.wait_idle();
     let survey = profile.survey(7, "films", &source, read, |_| Ok(()))?;
     let target = base.join("films/renamed.bin");
     assert!(!target.try_exists()?);
     assert_eq!(std::fs::read(&file)?, b"xyz");
+    assert!(first.checking && first.next.is_empty());
+    assert!(!survey.checking && !survey.again);
     assert!(survey.next.is_empty());
+    assert!(
+        survey.kept.iter().any(|item| {
+            item.remote == Some(42) && item.reason == crate::folders::Reason::Edited
+        })
+    );
+    profile.reads.wait_idle();
+    assert_eq!(profile.reads.attempts(), attempts + 1);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_move_waits_even_with_a_saved_digest() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, base, mut profile, catalog, request) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, &request, b"abc")?;
+    let file = base.join("films/fixture.bin");
+    let mut open = std::fs::File::open(&file)?;
+    open.set_permissions(PermissionsExt::from_mode(0o000))?;
+    if std::fs::File::open(&file).is_ok() {
+        return Ok(());
+    }
+    let saved = Reading::of(&mut open, || false)?.expect("a reading");
+    save_reading(&profile, &file, saved)?;
+    let renamed = Catalog::new(7, [listed(42, "renamed.bin", b"abc")])?;
+    let renamed = renamed.with_complete_trees(&[FileId::ROOT])?;
+    let read = || Source::new(renamed.clone(), Default::default());
+    let source = read()?;
+    let first = profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    assert!(first.checking);
+    profile.reads.wait_idle();
+    let next = profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    assert!(!next.checking && next.next.is_empty());
+    assert!(
+        next.kept
+            .iter()
+            .any(|item| item.reason == crate::folders::Reason::Unreadable)
+    );
+    assert!(file.exists());
+    assert!(!base.join("films/renamed.bin").exists());
     Ok(())
 }
 
