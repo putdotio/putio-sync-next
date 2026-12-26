@@ -10,13 +10,6 @@ fn rescan(revision: u64) -> Command {
     }
 }
 
-fn first_download(case: &Case) -> io::Result<String> {
-    let op = case.call(rescan(2))?.operation.expect("first download");
-    assert_eq!(op.remote, 2);
-    assert_eq!(op.outcome, Outcome::Committed);
-    Ok(op.request)
-}
-
 /// The first rescan after a crash finishes the interrupted download. It records a file that was
 /// already in its place before it looks for work, so it then has none.
 fn finished(

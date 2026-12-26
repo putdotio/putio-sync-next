@@ -32,6 +32,18 @@ const FOURTH: &str = "00000000000000000000000000000004";
 const MOVIE: &str = "movie.mp4";
 const INITIAL: &str = "download_limit_kib = 100\n";
 
+fn first_download(case: &Case) -> io::Result<String> {
+    let snapshot = case.call(Command::RescanLocal {
+        account: 7,
+        revision: 2,
+        name: "films".into(),
+    })?;
+    let op = snapshot.operation.expect("first download");
+    assert_eq!(op.remote, 2);
+    assert_eq!(op.outcome, Outcome::Committed);
+    Ok(op.request)
+}
+
 fn prepare(request: &str, remote: u64) -> Command {
     Command::PrepareLocal {
         account: 7,

@@ -1,17 +1,5 @@
 use super::*;
 
-pub(super) fn first_download(case: &Case) -> io::Result<()> {
-    let snapshot = case.call(Command::RescanLocal {
-        account: 7,
-        revision: 2,
-        name: "films".into(),
-    })?;
-    let op = snapshot.operation.expect("first download");
-    assert_eq!(op.remote, 2);
-    assert_eq!(op.outcome, Outcome::Committed);
-    Ok(())
-}
-
 pub(super) fn interrupted(case: &Case, phase: &str) -> io::Result<Owner> {
     let owner = case.pair()?;
     first_download(case)?;
