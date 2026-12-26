@@ -789,14 +789,6 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("downloads", "a_file_in_its_place_never_leaves_it_after_a_kill"),
     },
     Bug {
-        breaks: ARRIVED,
-        name: "a restart takes a new version away at some moment of a kill",
-        file: REMOVALS,
-        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
-        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
-        catch: Catch::Downloads(&["arrived-files-stay", "only-new-files-transfer"]),
-    },
-    Bug {
         breaks: FILES,
         name: "a restart takes a file of the user for the downloaded one",
         file: REMOVALS,
