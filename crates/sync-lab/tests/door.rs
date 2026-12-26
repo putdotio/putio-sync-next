@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, thread};
 use sync_client::{Addition, Answer, Command, NOT_OPEN, Problem, Reason, Refusal, Snapshot};
 use sync_lab::installed::{answer, wait};
-use sync_lab::{ACCOUNT, Daemon, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
@@ -163,14 +163,21 @@ fn many_waiting_folders_pause_only_their_own_pairs() -> io::Result<()> {
                 Ok(waiting(&daemon)?.len() == 10)
             })?;
         }
+        // Their own next try must be far away, so that only the opened folder can wake them.
+        for pause in [10, 18] {
+            wait("the pairs try again too often", || {
+                let next = SystemTime::now() + Duration::from_secs(pause);
+                let mut found = problems(&daemon)?.into_iter();
+                Ok(found.all(|problem| problem.again.is_some_and(|again| again > next)))
+            })?;
+        }
         lab.release()?;
         let released = Instant::now();
         for local in &locals[..11] {
             here(&local.join(&new))?;
         }
-        // Nobody asked again. The pairs go on long before their own next try.
         assert!(
-            released.elapsed() < Duration::from_secs(25),
+            released.elapsed() < Duration::from_secs(16),
             "{:?}",
             released.elapsed()
         );
@@ -289,6 +296,36 @@ fn a_wait_at_any_open_never_looks_like_another_folder() -> io::Result<()> {
     wait("a folder still waits", || Ok(waiting(&daemon)?.is_empty()))?;
     assert_eq!(tree(&local)?, before);
     Ok(())
+}
+
+#[test]
+fn a_file_that_finishes_during_the_wait_arrives_after_it() -> io::Result<()> {
+    let mut library = Library::new(54);
+    let films = library.folder(0, "Films");
+    library.file(films, "a.mkv", 2_000_000);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    lab.cloud.set_link(Link {
+        delay: Duration::ZERO,
+        pace: Duration::from_millis(20),
+    });
+    let local = lab.local("films")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    wait("no download", || {
+        let private = tree(&lab.profile())?;
+        Ok(private.values().any(|bytes| bytes.len() > 100_000))
+    })?;
+    lab.hold(&local, 0)?;
+    wait("the folder does not wait", || {
+        Ok(!waiting(&daemon)?.is_empty())
+    })?;
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(waiting(&daemon)?, ["films"]);
+    assert!(!local.join("a.mkv").exists());
+    lab.release()?;
+    here(&local.join("a.mkv"))?;
+    wait("a problem stays", || Ok(problems(&daemon)?.is_empty()))
 }
 
 #[test]

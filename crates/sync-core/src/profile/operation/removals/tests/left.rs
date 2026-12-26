@@ -231,6 +231,33 @@ fn a_copy_with_a_private_folder_is_refused_until_the_user_moves_it() -> io::Resu
 }
 
 #[test]
+fn no_check_takes_a_waiting_folder_for_another_one() -> io::Result<()> {
+    let (mut pair, _, stage) = Pair::stopped(State::Allocated, true)?;
+    fs::write(stage.parent().unwrap().join("mine"), "mine")?;
+    pair.remove(None)?;
+    pair.tidy()?;
+    let (local, profile) = (pair.local.clone(), pair.private(""));
+    let other = local.with_file_name("other");
+    fs::create_dir(&other)?;
+    let (root, _) = crate::folders::Root::inspect(&other, &profile, None)?;
+    let held = hold(&local)?;
+    let errors = [
+        crate::folders::known(&local, &profile).err(),
+        root.overlaps_location(&local).err(),
+        crate::folders::nearest(&local.join("new")).err(),
+        pair.profile.left[0].fits(7, &local, &profile).err(),
+    ];
+    for (check, error) in errors.into_iter().enumerate() {
+        let error = error.unwrap_or_else(|| panic!("check {check} gave an answer"));
+        assert!(
+            crate::folders::is_waiting(&error) && !super::super::folder_changed(&error),
+            "{check}: {error}"
+        );
+    }
+    fs::remove_file(held)
+}
+
+#[test]
 fn a_private_folder_stays_while_a_request_can_still_use_it() -> io::Result<()> {
     let mut pair = Pair::new(&[(2, "a", b"new bytes")])?;
     let request = pair.request_in(true)?;

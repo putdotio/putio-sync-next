@@ -1117,8 +1117,9 @@ impl Profile {
     ) -> io::Result<()> {
         self.clear_left()?;
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
-        self.left.extend(leaving);
-        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
+        let left = [&self.left[..], &leaving].concat();
+        bindings.claim(&left, &parse(&text)?.2, &self.root)?;
+        self.left = left;
         if observed == text {
             if self.config()? != text {
                 return Err(io::Error::other(EXPIRED));

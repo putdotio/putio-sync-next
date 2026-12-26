@@ -1229,24 +1229,30 @@ fn a_new_pattern_returns_the_old_file_of_an_interrupted_update() -> io::Result<(
     Ok(())
 }
 
-#[test]
-fn an_edit_in_private_storage_is_not_forgotten_while_its_folder_waits() -> io::Result<()> {
-    let held = |folder: &std::path::Path| folder.with_extension("held");
+/// Let this folder not open while the returned file exists.
+fn hold(folder: &std::path::Path) -> io::Result<std::path::PathBuf> {
     crate::folders::before_open(|folder| {
         while folder.with_extension("held").exists() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
+    let held = folder.with_extension("held");
+    std::fs::write(&held, "")?;
+    Ok(held)
+}
+
+#[test]
+fn an_edit_in_private_storage_is_not_forgotten_while_its_folder_waits() -> io::Result<()> {
     let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
     let backup = pair.private(&format!("{request}.previous"));
     std::fs::write(&backup, b"mine")?;
-    std::fs::write(held(&pair.local), "")?;
+    let held = hold(&pair.local)?;
     let token = pair.profile.remove(None, "films")?.0.token.clone();
     let error = pair.profile.apply_removal(&token, |_| Ok(())).unwrap_err();
     assert!(crate::folders::is_waiting(&error), "{error}");
     assert_eq!(std::fs::read(&backup)?, b"mine");
     assert!(pair.profile.operation(7, &request)?.claimed());
-    std::fs::remove_file(held(&pair.local))?;
+    std::fs::remove_file(held)?;
     while let Err(error) = pair.configure("") {
         assert!(crate::folders::is_waiting(&error), "{error}");
         std::thread::sleep(std::time::Duration::from_millis(5));
