@@ -5,7 +5,8 @@ use std::io;
 
 const MIB: usize = 1024 * 1024;
 
-/// The most that one folder can have. The folders count only on put.io, where each needs a request.
+/// The most that one folder can have. Only put.io has a limit of folders, because each needs a
+/// request. Folders here count as items.
 #[derive(Clone, Copy, Debug)]
 pub struct Limit {
     pub items: usize,
@@ -56,7 +57,7 @@ impl fmt::Display for Excess {
 }
 
 /// With a comma between thousands.
-fn grouped(number: usize) -> String {
+pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (at, digit) in digits.chars().enumerate() {

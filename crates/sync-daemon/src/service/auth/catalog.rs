@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sync_client::Refusal;
-use sync_core::folders::{Budget, Excess, listed_name};
+use sync_core::folders::{Budget, Excess, Limit, listed_name};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -40,8 +40,8 @@ pub(in super::super) enum TooLarge {
         id: FileId,
         path: PathBuf,
         excess: Excess,
-        /// A folder in it that is too large for its own pair, even without its subfolders.
-        packed: Option<PathBuf>,
+        /// What each part of it can have as a pair of its own.
+        new: Limit,
     },
     /// The folder that must hold it.
     Above { path: PathBuf, excess: Excess },
@@ -269,8 +269,7 @@ impl Auth {
         let mut budgets = vec![Budget::new(limits.new)];
         let mut expand = HashMap::new();
         let mut needed = HashSet::new();
-        let mut packed = HashMap::new();
-        let too_large = |tree: &Tree, at, excess, packed: Option<FileId>| {
+        let too_large = |tree: &Tree, at, excess| {
             let mut above = tree.above(at).map(|file| file.id);
             let id = above.find(|id| roots.contains(id));
             let id = id.unwrap_or(FileId::ROOT);
@@ -278,7 +277,7 @@ impl Auth {
                 id,
                 path: tree.path(id),
                 excess,
-                packed: packed.map(|id| tree.path(id)),
+                new: limits.new,
             })
         };
         let review = matches!(scope, Scope::Review { .. });
@@ -362,7 +361,7 @@ impl Auth {
                     Err(error) if error.kind == ErrorKind::PageLimit => {
                         if let Some(&at) = expand.get(&parent) {
                             let excess = Excess::Items(budgets[at].limit.items);
-                            return Err(too_large(&tree, parent, excess, Some(parent)));
+                            return Err(too_large(&tree, parent, excess));
                         }
                         if needed.contains(&parent) {
                             return Err(io::Error::other(TooLarge::Above {
@@ -399,12 +398,6 @@ impl Auth {
             if review && listing.is_none() {
                 narrow.insert(parent, files.clone());
             }
-            if let Some(at) = listing {
-                let folders = files.iter().filter(|file| file.folder).count();
-                if files.len() > limits.new.items || folders > limits.new.folders {
-                    packed.entry(at).or_insert(parent);
-                }
-            }
             for file in files {
                 let wanted = children.remove(&file.id);
                 let folder = file.folder && review;
@@ -421,8 +414,7 @@ impl Auth {
                 if let Some(path) = tree.insert(file)?
                     && let Err(excess) = budgets[at].charge(path, folder)
                 {
-                    let packed = packed.get(&at).copied();
-                    return Err(too_large(&tree, parent, excess, packed));
+                    return Err(too_large(&tree, parent, excess));
                 }
             }
             if !children.is_empty() {

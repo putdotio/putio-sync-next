@@ -15,6 +15,7 @@ const EVERY: Duration = Duration::from_millis(300);
 /// Items and folders of a new folder pair, then of a synced one.
 const LIMITS: [usize; 4] = [10, 3, 20, 3];
 const STOPPED: &str = "Stopped, too large. Run \"putio-sync problems\".";
+const ADD: &str = "Then Sync continues by itself. To sync what you moved, add its new folder.";
 const STAYS: &str = "Files that are here stay, but no new files arrive.";
 
 struct Case {
@@ -256,7 +257,7 @@ fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> i
     let more: Vec<_> = (0..30).map(|at| format!("-{at}.mkv")).collect();
     let more = case.put(case.films, more);
     let text = format!(
-        "The put.io folder /Films has more than 20 items, so Sync stopped it. {STAYS} Too many items are directly in /Films, so adding its subfolders one by one does not help. On put.io, move some of them out of /Films. Then Sync continues by itself."
+        "The put.io folder /Films has more than 20 items, so Sync stopped it. {STAYS} Move items out of it, on put.io and here. {ADD}"
     );
     pair(&daemon, "Films", |pair| {
         let files = pair.files.expect("counts");
@@ -290,46 +291,111 @@ fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> i
 }
 
 #[test]
-fn a_folder_that_can_be_split_says_how() -> io::Result<()> {
-    let mut parts = Vec::new();
-    let case = Case::new(LIMITS, |library, films| {
-        parts.extend(["A", "B"].map(|name| library.folder(films, name)));
-    })?;
-    case.put(parts[0], names(0..4));
-    case.put(parts[1], names(4..8));
-    let daemon = case.synced()?;
-    case.put(parts[0], names(10..15));
-    case.put(parts[1], names(15..21));
-    let split = "To sync all of it, run \"putio-sync remove Films\" and add its subfolders one by one at the places that they have here. Files that you deleted here can then come back.";
-    let items = format!(
-        "The put.io folder /Films has more than 20 items, so Sync stopped it. {STAYS} {split}"
+fn a_folder_that_moves_out_continues_as_its_own_pair_without_a_download() -> io::Result<()> {
+    for (what, limit, here_first) in [("items", 20, false), ("folders", 3, true)] {
+        let mut parts = Vec::new();
+        let case = Case::new(LIMITS, |library, films| {
+            parts.extend(["A", "B"].map(|name| library.folder(films, name)));
+        })?;
+        let [part, other] = parts[..] else {
+            panic!("two folders");
+        };
+        case.put(part, names(0..4));
+        case.put(other, names(4..8));
+        let daemon = case.synced()?;
+        let here = case.home.join("Films");
+        case.put(part, names(10..14));
+        arrives(&daemon, "Films", &here.join("A/00013.mkv"))?;
+        up_to_date(&daemon, "Films")?;
+        if what == "items" {
+            case.put(other, names(15..22));
+        } else {
+            case.lab.cloud.library(|library| {
+                let inner = library.folder(part, "1");
+                library.folder(inner, "2");
+                library.file(other, "00020.mkv", 5);
+            });
+        }
+        let text = format!(
+            "The put.io folder /Films has more than {limit} {what}, so Sync stopped it. {STAYS} Move {what} out of it, on put.io and here. {ADD}"
+        );
+        case.stops(&daemon, 0, &text)?;
+
+        let moved = case.home.join("A");
+        let before = contents(&here.join("A"))?;
+        if here_first {
+            fs::rename(here.join("A"), &moved)?;
+        }
+        case.lab.cloud.library(|library| library.move_to(part, 0))?;
+        if !here_first {
+            fs::rename(here.join("A"), &moved)?;
+        }
+        let last = here.join("B/00020.mkv");
+        until("the folder did not go on", || last.exists());
+        up_to_date(&daemon, "Films")?;
+
+        case.lab.cloud.take_requests();
+        let answer = ask(&daemon, part, &moved)?;
+        let Answer::Add(added) = answer else {
+            panic!("{what}: {answer:?}");
+        };
+        assert_eq!((added.present.files, added.download.files), (8, 0));
+        daemon.call(Command::Apply { token: added.token })?;
+        up_to_date(&daemon, "A")?;
+        let mut requests = case.lab.cloud.take_requests().into_iter();
+        assert!(!requests.any(|line| line.contains("/download")), "{what}");
+        for (path, bytes) in before {
+            let name = path
+                .strip_prefix(here.join("A"))
+                .map_err(io::Error::other)?;
+            assert_eq!(fs::read(moved.join(name))?, bytes, "{name:?}");
+        }
+        case.put(part, ["new.mkv".into()]);
+        arrives(&daemon, "A", &moved.join("new.mkv"))?;
+    }
+    Ok(())
+}
+
+/// Nothing can move out of the whole account.
+#[test]
+fn a_whole_account_that_is_too_large_can_be_split() -> io::Result<()> {
+    let case = Case::new(LIMITS, |_, _| ())?;
+    let daemon = case.start()?;
+    let here = case.home.join("all");
+    case.put(case.films, names(0..7));
+    let loose = case.put(0, ["loose.mkv".into()])[0];
+    apply(&daemon, 0, &here)?;
+    arrives(&daemon, "putio", &here.join("Films/00006.mkv"))?;
+    up_to_date(&daemon, "putio")?;
+    case.put(case.films, names(7..10));
+    case.put(case.music, names(10..20));
+    pair(&daemon, "putio", |pair| pair.too_large)?;
+    let text = format!(
+        "The put.io folder / has more than 20 items, so Sync stopped it. {STAYS} You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most 10 items, here too, and 3 folders. If this is true, run \"putio-sync remove putio\" and add each folder at the place that it has here. Files that you deleted here can come back."
     );
-    case.stops(&daemon, 0, &items)?;
+    assert_eq!(problems(&daemon)?[0].text, text);
 
     let remove = Command::Remove {
         account: Some(ACCOUNT),
-        name: "Films".into(),
+        name: "putio".into(),
     };
     let Some(Answer::Remove(removal)) = daemon.call(remove)?.answer else {
         panic!("not removed");
     };
     let token = removal.token;
     daemon.call(Command::Apply { token })?;
-    let here = case.home.join("Films");
-    apply(&daemon, parts[0], &here.join("A"))?;
-    arrives(&daemon, "A", &here.join("A/00014.mkv"))?;
-
-    case.lab.cloud.library(|library| {
-        let mut at = parts[0];
-        for name in ["1", "2", "3", "4"] {
-            at = library.folder(at, name);
-        }
-    });
-    let folders = pair(&daemon, "A", |pair| pair.too_large)?;
-    assert_eq!(folders.problems, 1);
-    let text = &problems(&daemon)?[0].text;
-    let start = "The put.io folder /Films/A has more than 3 folders, so Sync stopped it.";
-    assert!(text.starts_with(start), "{text}");
+    let parts = [(case.films, "Films"), (case.music, "Music")];
+    for ((part, name), last) in parts.into_iter().zip(["00009.mkv", "00019.mkv"]) {
+        apply(&daemon, part, &here.join(name))?;
+        arrives(&daemon, name, &here.join(name).join(last))?;
+    }
+    let old = fs::read(here.join("loose.mkv"))?;
+    case.lab
+        .cloud
+        .library(|library| library.rewrite(loose, 7))?;
+    case.put(case.music, ["a.mp3".into()]);
+    arrives(&daemon, "Music", &here.join("Music/a.mp3"))?;
+    assert_eq!(fs::read(here.join("loose.mkv"))?, old);
     Ok(())
 }
 
@@ -513,6 +579,37 @@ fn apply_keeps_a_grown_folder_and_limits_every_new_one() -> io::Result<()> {
     until("it did not go on", || file.exists());
     pair(&daemon, "films", |pair| {
         !pair.too_large && pair.state == Some(State::UpToDate)
+    })?;
+    Ok(())
+}
+
+/// put.io ends such a listing after its pages, before Sync counts one item.
+#[test]
+fn a_folder_with_more_pages_than_its_limit_never_looks_empty() -> io::Result<()> {
+    let case = Case::new([10, 3, 3_000, 3], |_, _| ())?;
+    case.put(case.films, names(0..3));
+    let daemon = case.synced()?;
+    let before = contents(&case.home.join("Films"))?;
+    case.lab
+        .cloud
+        .library(|library| library.grow(case.films, 0, 4_500));
+    pair(&daemon, "Films", |pair| {
+        let files = pair.files.expect("counts");
+        assert_eq!((files.total, files.here), (3, 3), "an empty listing");
+        pair.too_large
+    })?;
+    let found = problems(&daemon)?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let start = "The put.io folder /Films has more than 3,000 items, so Sync stopped it.";
+    assert!(found[0].text.starts_with(start), "{found:?}");
+    case.others_go_on("a.mp3");
+    assert_eq!(contents(&case.home.join("Films"))?, before);
+
+    drop(daemon);
+    let daemon = case.start()?;
+    pair(&daemon, "Films", |pair| {
+        assert_ne!(pair.state, Some(State::UpToDate), "{pair:?}");
+        pair.too_large
     })?;
     Ok(())
 }

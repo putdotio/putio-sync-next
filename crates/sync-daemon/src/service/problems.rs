@@ -62,18 +62,13 @@ pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
 
 const STAYS: &str = "Files that are here stay, but no new files arrive.";
 
-/// A synced folder grew above its limit on put.io.
+/// A synced folder grew above its limit on put.io. Files here count too, also those that put.io no
+/// longer has, so the user moves things out on both sides.
 pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
-    let split = format!(
-        "run \"putio-sync remove {name}\" and add its subfolders one by one at the places that they have here. Files that you deleted here can then come back."
-    );
-    let (path, excess, packed) = match found {
+    let (path, excess, new) = match found {
         TooLarge::Folder {
-            path,
-            excess,
-            packed,
-            ..
-        } => (path, excess, packed),
+            path, excess, new, ..
+        } => (path, excess, new),
         TooLarge::Above { path, excess } => {
             return format!(
                 "The put.io folder {} has {excess} directly in it, so Sync cannot find this folder there. {STAYS} On put.io, move some of these items into another folder. Then Sync continues by itself.",
@@ -81,23 +76,20 @@ pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
             );
         }
     };
-    let step = match packed {
-        None => format!("To sync all of it, {split}"),
-        Some(packed) => {
-            let why = format!(
-                "Too many items are directly in {}, so adding its subfolders one by one does not help.",
-                packed.display()
-            );
-            match path.parent() {
-                Some(_) => format!(
-                    "{why} On put.io, move some of them out of {}. Then Sync continues by itself.",
-                    path.display()
-                ),
-                None => {
-                    format!("{why} On put.io, move some of them into new folders. Then {split}")
-                }
-            }
-        }
+    let what = match excess {
+        Excess::Items(_) | Excess::Paths(_) => "items",
+        Excess::Folders(_) => "folders",
+    };
+    let step = if path.parent().is_some() {
+        format!(
+            "Move {what} out of it, on put.io and here. Then Sync continues by itself. To sync what you moved, add its new folder."
+        )
+    } else {
+        // Nothing is outside of the whole account.
+        let (items, folders) = (folders::grouped(new.items), folders::grouped(new.folders));
+        format!(
+            "You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most {items} items, here too, and {folders} folders. If this is true, run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
+        )
     };
     format!(
         "The put.io folder {} has {excess}, so Sync stopped it. {STAYS} {step}",

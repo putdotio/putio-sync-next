@@ -1299,8 +1299,8 @@ const BUGS: &[Bug] = &[
         breaks: GROWS,
         name: "a listing that ends at its limit counts as complete",
         file: CATALOG,
-        from: "let packed = packed.get(&at).copied();",
-        to: "let packed = packed.get(&at).copied();\n                    if at > 0 {\n                        return Ok(tree.entries);\n                    }",
+        from: "{\n                    return Err(too_large(&tree, parent, excess));",
+        to: "{\n                    if at > 0 {\n                        return Ok(tree.entries);\n                    }\n                    return Err(too_large(&tree, parent, excess));",
         catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
     },
     Bug {
@@ -1337,11 +1337,11 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: GROWS,
-        name: "a folder that cannot be split says to split it",
+        name: "a listing with too many pages counts as an empty folder",
         file: CATALOG,
-        from: "if files.len() > limits.new.items || folders",
-        to: "if false || folders",
-        catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
+        from: "if let Some(&at) = expand.get(&parent) {",
+        to: "if let Some(&at) = expand.get(&parent).filter(|_| false) {",
+        catch: Catch::Test("large", "a_folder_with_more_pages_than_its_limit_never_looks_empty"),
     },
     Bug {
         breaks: GROWS,

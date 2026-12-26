@@ -32,7 +32,7 @@ pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
-pub use size::{Budget, Excess, Limit, Limits, local_excess};
+pub use size::{Budget, Excess, Limit, Limits, grouped, local_excess};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
@@ -456,7 +456,7 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
 }
 
-/// Count one item here.
+/// Count one item here. A folder is an item like every other one.
 fn charge(budget: &mut Budget, path: &Path) -> io::Result<()> {
     let bytes = path.as_os_str().len();
     budget.charge(bytes, false).map_err(size::too_large)
