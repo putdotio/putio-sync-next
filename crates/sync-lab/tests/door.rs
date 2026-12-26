@@ -164,12 +164,15 @@ fn many_waiting_folders_pause_only_their_own_pairs() -> io::Result<()> {
             })?;
         }
         // The next try of one pair must be far away, so that only the opened folder can wake it.
+        // A pair that has not failed yet names its hourly check instead.
         let mut late = None;
         for pause in [10, 18] {
             wait("the pairs try again too often", || {
-                let next = SystemTime::now() + Duration::from_secs(pause);
+                let now = SystemTime::now();
+                let far = now + Duration::from_secs(pause)..now + Duration::from_secs(120);
                 let mut found = problems(&daemon)?.into_iter();
-                late = found.find(|problem| problem.again.is_some_and(|again| again > next));
+                late =
+                    found.find(|problem| problem.again.is_some_and(|again| far.contains(&again)));
                 Ok(late.is_some())
             })?;
         }
