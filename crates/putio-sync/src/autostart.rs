@@ -172,7 +172,7 @@ impl Autostart {
     pub fn state(&self) -> State {
         match fs::read(&self.file) {
             Ok(text) if text.is_empty() && cfg!(target_os = "linux") => State::Masked,
-            Ok(text) if text == self.text.as_bytes() => {
+            Ok(text) if manager::same(&text, &self.text) => {
                 if !manager::enabled(self) {
                     State::Disabled
                 } else if manager::refuses(self) {
@@ -396,6 +396,10 @@ mod manager {
         )
     }
 
+    pub fn same(file: &[u8], wanted: &str) -> bool {
+        file == wanted.as_bytes()
+    }
+
     pub const OFF: &str = NOT_YET;
     const NOT_YET: &str = "The start at login is not available on macOS yet.";
 
@@ -503,11 +507,30 @@ mod manager {
         text.replace('%', "%%")
     }
 
+    /// systemd starts a service with a umask of its own, so the unit names the one of the user.
+    const UMASK: &str = "UMask=";
+
+    fn umask() -> String {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mask = status.lines().find_map(|line| line.strip_prefix("Umask:"));
+        mask.map_or(String::new(), |mask| format!("{UMASK}{}\n", mask.trim()))
+    }
+
+    /// Another terminal can have another umask, which is no reason to repair the unit.
+    pub fn same(file: &[u8], wanted: &str) -> bool {
+        let rest = |text: &str| -> String {
+            let lines = text.split_inclusive('\n');
+            lines.filter(|line| !line.starts_with(UMASK)).collect()
+        };
+        std::str::from_utf8(file).is_ok_and(|file| rest(file) == rest(wanted))
+    }
+
     /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
     /// 203 when it cannot run the program, and would try a deleted one again without end.
     pub fn text(program: &str, profile: &str) -> String {
+        let umask = umask();
         format!(
-            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\n{umask}Restart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
             escape(program),
             escape(profile).replace('$', "$$")
         )
