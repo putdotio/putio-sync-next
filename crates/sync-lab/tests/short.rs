@@ -540,3 +540,84 @@ fn a_deleted_folder_does_not_stop_the_others() -> io::Result<()> {
     assert!(healthy.join("c.mkv").exists());
     Ok(())
 }
+
+/// A sandbox stands in for the privacy settings: both refuse to open a folder with `EPERM`.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_that_macos_refuses_has_its_own_advice() -> io::Result<()> {
+    use sync_client::{Answer, Refusal};
+    const CLOSED: &str = "macOS does not let Sync open {}. If \"sync-daemon\" is in System Settings > Privacy & Security > Files & Folders, allow it there.";
+    const LOCKED: &str =
+        "macOS does not let Sync change {}. If it is locked in Finder, unlock it there.";
+    let tools = tempfile::tempdir()?;
+    let program = tools.path().join("sync-daemon");
+    let guard = tools.path().join("guard");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] || exec '{DAEMON}' \"$@\"\nexec /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-read-data (regex #\"/closed[a-z]*$\"))' '{DAEMON}' \"$@\"\n",
+            guard.display()
+        ),
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+
+    let mut library = Library::new(27);
+    let remote = library.folder(0, "Films");
+    let other = library.folder(0, "Music");
+    library.file(remote, "a.mkv", 1_000);
+    let mut lab = Lab::new(&program, library)?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let local = lab.local("closed")?;
+    let new = lab.local("closednew")?;
+    let text = |text: &str, path: &std::path::Path| text.replace("{}", &path.to_string_lossy());
+    let flag = |flag: &str| {
+        let mut change = Process::new("/usr/bin/chflags");
+        change
+            .arg(flag)
+            .arg(&local)
+            .status()
+            .map(|status| assert!(status.success()))
+    };
+    let add = |daemon: &Daemon| -> io::Result<Option<Answer>> {
+        let command = Command::Add {
+            account: ACCOUNT,
+            remote: other,
+            local: new.clone(),
+        };
+        Ok(daemon.call(command)?.answer)
+    };
+    let retry = || Command::Retry {
+        account: ACCOUNT,
+        name: "films".into(),
+    };
+
+    fs::write(&guard, "")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let reason = text(CLOSED, &new);
+    let refusal = Refusal::Contents { reason };
+    assert_eq!(add(&daemon)?, Some(Answer::Refused(refusal)));
+    daemon.kill()?;
+    fs::remove_file(&guard)?;
+
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, remote)?;
+    settled(&daemon)?;
+    assert!(matches!(add(&daemon)?, Some(Answer::Add(_))));
+    flag("uchg")?;
+    let seen = daemon
+        .call(retry())
+        .and_then(|_| problem(&daemon, Reason::ReadOnly));
+    flag("nouchg")?;
+    assert_eq!(seen?.text, text(LOCKED, &local));
+    daemon.kill()?;
+
+    fs::write(&guard, "")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let seen = problem(&daemon, Reason::Unreadable)?;
+    assert_eq!(seen.text, text(CLOSED, &local));
+    let pair = "films".into();
+    let reason = text(CLOSED, &local);
+    let refusal = Refusal::OtherPair { pair, reason };
+    assert_eq!(add(&daemon)?, Some(Answer::Refused(refusal)));
+    Ok(())
+}

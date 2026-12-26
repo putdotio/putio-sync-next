@@ -21,6 +21,7 @@ on:
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/*.rs
       - crates/sync-daemon/src/service/background.rs
+      - crates/sync-daemon/src/service/problems.rs
       - crates/sync-lab/Cargo.toml
       - crates/sync-lab/src/*.rs
       - crates/sync-lab/src/bin/lab-cli.rs
@@ -78,7 +79,7 @@ jobs:
       - name: Build offline
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-lab --test login --no-run
+          cargo test --frozen -p sync-lab --test login --test short --no-run
       - name: Remember the linger setting and remove an earlier test unit
         if: runner.os == 'Linux'
         run: &forget |
@@ -91,6 +92,11 @@ jobs:
           rm -f "$HOME/.config/systemd/user/io.put.sync.lab.service"
           systemctl --user daemon-reload || true
           sudo loginctl "$(cat "$RUNNER_TEMP/linger")-linger" "$USER"
+      - name: Name the reason of a folder that macOS refuses
+        if: runner.os == 'macOS'
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-lab --test short -- --exact a_folder_that_macos_refuses_has_its_own_advice
       - name: Follow a real launchd login
         if: runner.os == 'macOS'
         env:
