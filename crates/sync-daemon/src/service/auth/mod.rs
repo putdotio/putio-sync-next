@@ -94,11 +94,11 @@ fn storage(error: Failure) -> io::Error {
         Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
         Failure::Unseen => storage(Failure::Locked),
         Failure::Locked if cfg!(target_os = "linux") => io::Error::other(
-            "Your keyring is closed. To open it, log in to this computer with your password.",
+            "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.",
         ),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
         Failure::Absent => io::Error::other(
-            "Sync needs a keyring to save your sign-in, and none answers. Install gnome-keyring, then log in to this computer again with your password.",
+            "Sync needs a keyring to save your sign-in, and none answers. Install gnome-keyring, then log in to this computer again with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.",
         ),
         Failure::Unreadable => io::Error::other(Unreadable),
         Failure::Unavailable => {

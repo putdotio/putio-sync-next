@@ -14,7 +14,7 @@ const QUIET: Duration = Duration::from_secs(4);
 const LOCKED: &str = if cfg!(target_os = "macos") {
     "Secure storage unavailable."
 } else {
-    "Your keyring is closed. To open it, log in to this computer with your password."
+    "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d."
 };
 
 struct Films {
