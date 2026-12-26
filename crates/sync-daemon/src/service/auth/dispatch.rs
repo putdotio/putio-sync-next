@@ -3,6 +3,7 @@ use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
 use crate::service::{folders::path, handle};
 use putio_sdk::FileId;
+use std::borrow::Cow;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -250,10 +251,15 @@ impl Owner {
         now: Instant,
     ) -> Option<Duration> {
         let auth = self.auth.as_ref()?;
-        let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);
-        auth.state
-            .wait(now)
-            .filter(|_| !stopped || auth.state.runs_while_stopped())
+        let wait = auth.state.wait(now)?;
+        if auth.state.runs_while_stopped() {
+            return Some(wait);
+        }
+        match profile.runtime() {
+            Ok((_, stopped)) => (!stopped).then_some(wait),
+            // Nobody knows whether the user stopped Sync, so look again before a try.
+            Err(_) => Some(wait.max(Duration::from_secs(30))),
+        }
     }
 
     /// End an unused link code, and start the automatic sign-in if its time has come.
@@ -297,22 +303,37 @@ impl Owner {
     }
 
     pub(in crate::service) fn glance(&self, profile: &Profile) -> io::Result<Snapshot> {
-        let warning = match &self.listing {
-            Listing::Paused(reason) => Some(reason.clone()),
-            Listing::Unverified | Listing::Verified(_) => None,
-        };
-        let mut snapshot = crate::service::glance(profile, self.listing.catalog(), None, warning)?;
+        self.view(profile, None)
+    }
+
+    /// The state now, also with what is wrong in the settings file. This reads that file.
+    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
+        self.view(profile, profile.unused())
+    }
+
+    fn view(&self, profile: &Profile, warning: Option<String>) -> io::Result<Snapshot> {
+        let known = self.known(profile)?;
+        let mut snapshot = crate::service::glance(profile, known.as_deref(), None, warning)?;
+        if let Listing::Paused(reason) = &self.listing {
+            warn(&mut snapshot, reason.clone());
+        }
         snapshot.account = self.account();
         snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
         Ok(snapshot)
     }
 
-    /// The state now, also with what is wrong in the settings.
-    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
-        let mut snapshot = self.glance(profile)?;
-        snapshot.warning = snapshot.warning.or_else(|| profile.unused());
-        Ok(snapshot)
+    /// The listing for a status. Without one, the folder pairs still have their names.
+    fn known(&self, profile: &Profile) -> io::Result<Option<Cow<'_, Catalog>>> {
+        if let Some(catalog) = self.listing.catalog() {
+            return Ok(Some(Cow::Borrowed(catalog)));
+        }
+        let Some(account) = self.account() else {
+            return Ok(None);
+        };
+        let roots = profile.remote_roots(account, None)?.into_iter();
+        let catalog = Catalog::new(account, [])?.with_unknown(roots.map(|id| (id, None)));
+        Ok(Some(Cow::Owned(catalog)))
     }
 
     pub(in crate::service) async fn resume(&mut self, profile: &mut Profile) -> io::Result<()> {
@@ -342,7 +363,10 @@ impl Owner {
     ) -> io::Result<()> {
         self.fresh = None;
         match result {
-            Ok(catalog) => {
+            Ok(mut catalog) => {
+                if let Listing::Verified(known) = &self.listing {
+                    catalog.keep(known);
+                }
                 self.listing = Listing::Verified(catalog);
                 Ok(())
             }
@@ -453,7 +477,7 @@ impl Owner {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let catalog = Catalog::new(account, entries)?;
+        let catalog = Catalog::new(account, entries)?.with_unknown(auth.unknown.drain(..));
         if complete {
             catalog.with_complete_trees(roots)
         } else {
@@ -682,7 +706,11 @@ impl Owner {
             self.fresh = applies.then(|| (roots, Instant::now()));
         }
         let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);
-        let mut snapshot = handle(profile, root, self.listing.catalog(), command)?;
+        let known = match status {
+            true => self.known(profile)?,
+            false => self.listing.catalog().map(Cow::Borrowed),
+        };
+        let mut snapshot = handle(profile, root, known.as_deref(), command)?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {
                 Some(warning) => format!("{warning}\n{reason}"),

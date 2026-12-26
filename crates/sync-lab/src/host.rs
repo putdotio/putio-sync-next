@@ -10,6 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
 use sync_daemon::{Limit, Limits, Network, Schedule};
@@ -26,6 +27,7 @@ pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
 /// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`. Without it,
 /// the shipped limits hold.
 pub const LIMITS: &str = "SYNC_LAB_LIMITS";
+pub(crate) const SLOW: &str = "SYNC_LAB_SLOW";
 
 /// Set when standard output is a socket that the parent holds.
 pub const LEASE: &str = "SYNC_LAB_LEASE";
@@ -76,6 +78,7 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 pub fn install() -> io::Result<Network> {
     let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
     let secrets = setting(SECRETS)?;
+    sync_daemon::before_open(wait_held);
     if secrets != SYSTEM {
         keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
     }
@@ -132,6 +135,46 @@ pub(crate) fn pass(secrets: &Path, time: Duration) -> io::Result<()> {
     let staged = secrets.with_extension("clock-new");
     fs::write(&staged, seconds.to_string())?;
     fs::rename(staged, secrets.with_extension("clock"))
+}
+
+fn held(secrets: &Path) -> PathBuf {
+    secrets.with_extension("held")
+}
+
+/// Hold each open of `folder` and of what is below it, after this many of them.
+pub(crate) fn hold(secrets: &Path, folder: &Path, after: usize) -> io::Result<()> {
+    let staged = secrets.with_extension("held-new");
+    fs::write(&staged, format!("{after} {}", folder.display()))?;
+    fs::rename(staged, held(secrets))
+}
+
+pub(crate) fn release(secrets: &Path) -> io::Result<()> {
+    fs::remove_file(held(secrets))
+}
+
+/// A held folder opens as on macOS while it asks the user: not before the answer.
+fn wait_held(path: &Path) {
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    let secrets = PathBuf::from(env::var_os(SECRETS).unwrap_or_default());
+    if env::var_os(SLOW).is_some_and(|folder| path.starts_with(folder)) {
+        thread::sleep(Duration::from_millis(150));
+    }
+    let held = held(&secrets);
+    let after = || {
+        let text = fs::read_to_string(&held).ok()?;
+        let (after, folder) = text.split_once(' ')?;
+        path.starts_with(folder).then(|| after.parse().unwrap_or(0))
+    };
+    let Some(first) = held.exists().then(after).flatten() else {
+        return;
+    };
+    if OPENED.fetch_add(1, Ordering::SeqCst) < first {
+        return;
+    }
+    while after().is_some() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    OPENED.store(0, Ordering::SeqCst);
 }
 
 fn clock() -> SystemTime {

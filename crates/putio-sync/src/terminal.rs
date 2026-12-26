@@ -1,7 +1,7 @@
 use crate::args::{self, Request};
+use crate::autostart::{self, Runs};
 use crate::failure::{Failure, reason};
 use crate::folder::closing;
-use crate::hold::Hold;
 use crate::service::{Off, Service};
 use crate::short::{Short, one_line};
 use crate::status::{problems, status};
@@ -502,6 +502,9 @@ fn operation(args: &[String]) -> Option<Command> {
 
 enum Task {
     Start,
+    Autostart,
+    TurnOn,
+    TurnOff,
     Stop,
     Status {
         json: bool,
@@ -557,6 +560,9 @@ fn task(args: &[String]) -> Result<Task, Failure> {
         ["apply", ..] if rest.len() == 1 && flags.len() < 2 => Task::Apply { yes },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
+        ["autostart"] => Task::Autostart,
+        ["autostart", "on"] => Task::TurnOn,
+        ["autostart", "off"] => Task::TurnOff,
         ["status"] => Task::Status { json: false },
         ["problems"] => Task::Problems { json: false },
         ["status", "--json"] | ["--json", "status"] => Task::Status { json: true },
@@ -576,6 +582,18 @@ fn task(args: &[String]) -> Result<Task, Failure> {
     })
 }
 
+/// The saved stop decides at each login, so a stopped Sync stays off.
+fn turned_on(service: &Service, runs: &Runs) -> String {
+    let (on, plan) = (autostart::ON, runs.plan());
+    match service.status() {
+        Ok(Err(Off::Stopped)) => format!(
+            "{on} Sync is stopped, and stays off after a login too, until you run \"putio-sync start\"."
+        ),
+        Ok(Err(off)) => format!("{on} {}\n{plan}", off.text()),
+        _ => format!("{on}\n{plan}"),
+    }
+}
+
 fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), Failure> {
     let task = match task(args) {
         Err(wrong @ Failure::Usage(_)) => return Err(wrong),
@@ -586,11 +604,32 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
     match task {
         Task::Start => {
             service.start()?;
-            let login = service.has_promise().then(|| {
-                let _hold = Hold::new();
-                service.hand_over()
-            });
-            say(&closing(&service, "Sync is running.", login))
+            say(&closing(&service, "Sync is running.", service.complete()))
+        }
+        Task::Autostart => {
+            let login = service.registration()?;
+            match login.text() {
+                text if text == autostart::ON => say(&turned_on(&service, &login.runs())),
+                text => say(&text),
+            }
+        }
+        Task::TurnOn => {
+            let runs = service.turn_on()?;
+            say(&turned_on(&service, &runs))
+        }
+        Task::TurnOff => {
+            service.turn_off()?;
+            match service.status() {
+                Ok(Ok(_)) => {
+                    let goes = match cfg!(target_os = "linux") {
+                        true => "Sync goes on, but does not start again by itself.",
+                        false => "Sync goes on.",
+                    };
+                    let text = format!("{} {goes}", autostart::OFF);
+                    say(&closing(&service, &text, None))
+                }
+                _ => say(autostart::OFF),
+            }
         }
         Task::Stop if service.stop()? => {
             say("Stopped. Sync stays off until you run \"putio-sync start\".")

@@ -9,8 +9,8 @@ use super::{
 use crate::filenames;
 use crate::folders::{
     Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
-    Successor, Tally, create_folders, destination_parent, first_missing, nonce, root_was_missing,
-    tally,
+    Successor, Tally, create_folders, destination_parent, first_missing, is_waiting, nonce,
+    root_was_missing, tally,
 };
 use crate::planner::{Action, Receipt};
 use crate::profile::reads::Digest;
@@ -751,6 +751,7 @@ impl Profile {
         }
         let settings = Self::saved_settings(&self.active, op.directory.account)?;
         match op.destination(&self.root, &self.bindings, &settings) {
+            Err(error) if is_waiting(&error) => Err(error),
             Err(error) if error.raw_os_error().is_none() => Ok(root_was_missing(&error)),
             _ => Ok(true),
         }
@@ -911,14 +912,23 @@ impl Profile {
     }
 
     /// Undo interrupted updates while their folder pair is still configured. This moves the user's
-    /// own files back, so it also works while Sync is stopped.
-    pub(in crate::profile) fn return_files(&mut self) -> io::Result<()> {
+    /// own files back, so it also works while Sync is stopped. Fail while the folder of a pair that
+    /// `leaves` waits to open.
+    pub(in crate::profile) fn return_files(
+        &mut self,
+        leaves: impl Fn(&Directory) -> bool,
+    ) -> io::Result<()> {
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.resumable_download() && op.claimed() {
-                let path = op.local_path();
+                let (path, edited) = (op.local_path(), self.holds_backup(&op));
+                let directory = op.directory.clone();
                 if let Err(error) = self.end(op, true) {
+                    // Without its pair, nothing would return this file later.
+                    if edited && is_waiting(&error) && leaves(&directory) {
+                        return Err(error);
+                    }
                     eprintln!("Cannot undo the update of {}: {error}", path.display());
                 }
             }
@@ -1209,6 +1219,9 @@ impl Profile {
 /// The folder of a file was moved or deleted, and another one may have its name.
 fn folder_changed(error: &io::Error) -> bool {
     use rustix::io::Errno;
+    if is_waiting(error) {
+        return false;
+    }
     let code = error.raw_os_error();
     code.is_none_or(|code| {
         [Errno::NOTDIR, Errno::LOOP]

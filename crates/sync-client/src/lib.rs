@@ -12,6 +12,8 @@ pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Rev
 
 /// How the error starts when a preview no longer fits.
 pub const EXPIRED: &str = "Preview expired.";
+/// In the reason of a command that can work once a folder opens.
+pub const NOT_OPEN: &str = "does not open yet.";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
@@ -547,7 +549,11 @@ mod unix {
 
     /// The process of the running service.
     pub fn process(profile: &Path) -> io::Result<i32> {
-        peer(&connect(profile)?)
+        let stream = connect(profile)?;
+        let id = peer(&stream)?;
+        // The service logs a connection that asks nothing as a failure.
+        let _ = exchange(stream, Command::Snapshot);
+        Ok(id)
     }
 
     /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.

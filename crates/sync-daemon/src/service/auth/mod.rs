@@ -15,7 +15,7 @@ mod tests;
 pub(super) use catalog::{Scope, TooLarge, is_gone, too_large};
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
-use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
+use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, FileId, Session};
 use state::{LEFT, LOGOUT, State};
 use std::fmt;
 use std::io::{self, Read};
@@ -55,6 +55,8 @@ pub(super) struct Auth {
     next_login: Option<Instant>,
     /// The last known name of an account.
     named: Option<(u64, String)>,
+    /// The paired folders that put.io refused to show in the last listing, and why.
+    unknown: Vec<(FileId, Option<String>)>,
 }
 
 /// The credential cannot work again.
@@ -112,18 +114,16 @@ fn changed() -> io::Error {
     io::Error::other(Refused("Account or credential changed."))
 }
 
+/// Whether this sign-in cannot work again. Any other 403 is only about one request.
 fn revoked(error: &putio_sdk::Error) -> bool {
-    error.kind == ErrorKind::Auth
-        || matches!(
-            error.code,
-            Some(ApiCode::InvalidToken | ApiCode::InvalidScope)
-        )
+    error.code == Some(ApiCode::InvalidToken)
+        || (error.kind == ErrorKind::Auth && error.status != Some(403))
 }
 
 fn remote(error: putio_sdk::Error) -> io::Error {
-    match error.kind {
-        ErrorKind::Auth => io::Error::other(Refused("Credential refused.")),
-        _ => io::Error::other(error),
+    match revoked(&error) {
+        true => io::Error::other(Refused("Credential refused.")),
+        false => io::Error::other(error),
     }
 }
 
@@ -165,6 +165,7 @@ impl Auth {
             state: State::Trying(0),
             next_login: None,
             named: None,
+            unknown: Vec::new(),
         }
     }
 

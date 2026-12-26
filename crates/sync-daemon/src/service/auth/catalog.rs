@@ -1,5 +1,5 @@
 use super::transport::{Https, PATIENCE};
-use super::{Auth, signed_out};
+use super::{Auth, revoked, signed_out};
 use putio_sdk::{ApiCode, Cause, Client, ErrorKind, File, FileId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -211,6 +211,7 @@ impl Auth {
         mut id: FileId,
         required: bool,
     ) -> io::Result<()> {
+        let folder = id;
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         while id != FileId::ROOT && !tree.positions.contains_key(&id) {
@@ -235,6 +236,17 @@ impl Auth {
                         return Err(io::Error::other(Gone { id, text: None }));
                     }
                     tree.unavailable.insert(id);
+                    return Ok(());
+                }
+                // One folder must not hold up the others.
+                Err(error)
+                    if !required
+                        && !matches!(error.status, None | Some(404))
+                        && !limited(&error)
+                        && !revoked(&error) =>
+                {
+                    let why = format!("Cannot check put.io: {error}");
+                    self.unknown.push((folder, Some(why)));
                     return Ok(());
                 }
                 Err(error) => return Err(self.failure(error)),
@@ -264,6 +276,7 @@ impl Auth {
 
     async fn scan(&mut self, roots: &[FileId], scope: Scope) -> io::Result<Vec<File>> {
         self.verify().await?;
+        self.unknown.clear();
         let mut tree = Tree::default();
         let limits = self.transport.limits;
         let mut budgets = vec![Budget::new(limits.new)];

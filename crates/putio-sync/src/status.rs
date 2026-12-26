@@ -142,10 +142,16 @@ fn problems_text(report: &Problems) -> String {
 
 pub fn status(service: &Service, as_json: bool) -> Result<(), Failure> {
     let status = service.status()?.map_or_else(Status::from, Status::from);
-    let text = match as_json {
+    let mut text = match as_json {
         true => json(&status)?,
         false => status_text(&status),
     };
+    let folders = status.folders.as_ref().is_some_and(|all| !all.is_empty());
+    if !as_json && folders && service.lacks_autostart() {
+        text.push_str(
+            "\nSync does not start at login. To turn it on, run: putio-sync autostart on",
+        );
+    }
     match status.sync {
         Sync::Running => say(&text),
         _ => Err(Failure::NotRunning(text)),

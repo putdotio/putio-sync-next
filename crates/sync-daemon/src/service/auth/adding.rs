@@ -7,7 +7,7 @@ use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
 use sync_client::{Answer, Changed, Refusal, Removal, Review};
-use sync_core::folders::{Mode, Pair, named, place, refused_pair};
+use sync_core::folders::{Mode, Pair, access, is_waiting, named, place, refused_pair};
 use sync_core::profile::{Profile, Waiting};
 
 /// Say which folder pair a refusal is about, if it is known.
@@ -29,7 +29,12 @@ impl Owner {
         remote: u64,
         local: &Path,
     ) -> io::Result<Answer> {
-        if let Err(error) = place(local) {
+        // A client asks again while the folder waits, so nothing is listed before that.
+        let opens = place(local).and_then(|local| match access(&local) {
+            Err(error) if is_waiting(&error) => Err(error),
+            _ => Ok(()),
+        });
+        if let Err(error) = opens {
             return refusal(error).map(Answer::Refused);
         }
         let roots = [FileId::new(remote)];

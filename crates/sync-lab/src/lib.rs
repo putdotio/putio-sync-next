@@ -49,6 +49,8 @@ pub struct Lab {
     pub downloads: Option<(usize, Duration)>,
     /// Items and folders of a new folder pair, then of a synced one. `None` keeps the shipped ones.
     pub limits: Option<[usize; 4]>,
+    /// Each open of this folder or a descendant takes an extra 150 ms.
+    pub slow: Option<PathBuf>,
     program: PathBuf,
     root: TempDir,
 }
@@ -69,6 +71,7 @@ impl Lab {
             cloud: Cloud::start(library)?,
             downloads: None,
             limits: None,
+            slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
         };
@@ -103,6 +106,16 @@ impl Lab {
         host::pass(&self.root.path().join("secrets.json"), time)
     }
 
+    /// Let no open of `folder`, or of a folder below it, come back before `release`. The first
+    /// `after` of them still do.
+    pub fn hold(&self, folder: &Path, after: usize) -> io::Result<()> {
+        host::hold(&self.root.path().join("secrets.json"), folder, after)
+    }
+
+    pub fn release(&self) -> io::Result<()> {
+        host::release(&self.root.path().join("secrets.json"))
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);
@@ -117,7 +130,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
-            self.limits,
+            (self.limits, self.slow.as_deref()),
             None,
             args,
         )
@@ -146,7 +159,7 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
-    limits: Option<[usize; 4]>,
+    (limits, slow): (Option<[usize; 4]>, Option<&Path>),
     log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
@@ -173,6 +186,9 @@ fn launch(
             host::LIMITS,
             limits.map(|limit| limit.to_string()).join(" "),
         );
+    }
+    if let Some(folder) = slow {
+        command.env(host::SLOW, folder);
     }
     let lease = match log {
         Some(log) => {
@@ -242,7 +258,11 @@ impl Daemon {
             }
             thread::sleep(POLL);
         }
-        while self.call(Command::Snapshot)?.warning.as_deref() == Some(SIGNING_IN) {
+        while self
+            .call(Command::Snapshot)?
+            .warning
+            .is_some_and(|text| text.lines().any(|line| line == SIGNING_IN))
+        {
             if late() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, SIGNING_IN));
             }
