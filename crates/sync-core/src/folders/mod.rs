@@ -559,8 +559,12 @@ impl Preview {
                 if file && !next.is_some_and(|next| next.is_same(pair)) {
                     continue;
                 }
-                let remote = catalog.directory(pair.remote);
-                remote.map_err(|_| other(absent(catalog, name, pair.remote)))?;
+                // The last known place is not enough for a change.
+                if catalog.unknown.contains_key(&pair.remote)
+                    || catalog.directory(pair.remote).is_err()
+                {
+                    return Err(other(absent(catalog, name, pair.remote)));
+                }
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
                     .map_err(other)?;
                 roots.insert(name.clone(), root);

@@ -358,7 +358,10 @@ impl Owner {
     ) -> io::Result<()> {
         self.fresh = None;
         match result {
-            Ok(catalog) => {
+            Ok(mut catalog) => {
+                if let Listing::Verified(known) = &self.listing {
+                    catalog.keep(known);
+                }
                 self.listing = Listing::Verified(catalog);
                 Ok(())
             }

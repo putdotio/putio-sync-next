@@ -152,6 +152,9 @@ impl Catalog {
     /// Take the place of this folder from a newer listing.
     pub fn follow(&mut self, newer: &Self, folder: u64) {
         let node = newer.entries.get(&folder).map(|node| (folder, node));
+        if node.is_some() {
+            self.unknown.remove(&folder);
+        }
         let chain: Vec<_> = node.into_iter().chain(newer.above(folder)).collect();
         if chain
             .iter()
@@ -160,6 +163,20 @@ impl Catalog {
             let chain = chain.into_iter().map(|(id, node)| (id, node.clone()));
             self.entries.extend(chain);
             self.complete.clear();
+        }
+    }
+
+    /// Keep the last known place of each folder that put.io did not tell this time.
+    pub fn keep(&mut self, older: &Self) {
+        for &folder in self
+            .unknown
+            .keys()
+            .filter(|_| older.account == self.account)
+        {
+            let node = older.entries.get(&folder).map(|node| (folder, node));
+            for (id, node) in node.into_iter().chain(older.above(folder)) {
+                self.entries.entry(id).or_insert_with(|| node.clone());
+            }
         }
     }
 

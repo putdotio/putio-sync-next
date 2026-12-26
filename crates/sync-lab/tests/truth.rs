@@ -138,6 +138,28 @@ fn a_failed_lookup_at_the_start_hides_no_folder() -> io::Result<()> {
 }
 
 #[test]
+fn a_failed_lookup_during_a_command_changes_no_other_folder() -> io::Result<()> {
+    let (mut two, daemon) = Two::new()?;
+    daemon.kill()?;
+    two.lab.downloads = Some((2, Duration::from_secs(3_600)));
+    let _daemon = two.lab.daemon()?;
+    two.says("status", &FINE)?;
+    let refusal = Some((503, "ServiceUnavailable"));
+    two.lab.cloud.refuse_folder(two.films, refusal);
+    let paused = two.cli(&["folders", "pause", "Music"])?;
+    assert_eq!(paused, "Music is paused.\n");
+    let status = two.cli(&["status"])?;
+    assert!(status.contains(FINE[0]), "{status}");
+    let extra = two.local.join("Extra");
+    fs::create_dir(&extra)?;
+    let added = two.cli(&["add", "/Extra", &extra.to_string_lossy(), "--yes"])?;
+    assert!(added.contains("(HTTP 503)"), "{added}");
+    let status = two.cli(&["status"])?;
+    assert!(status.contains(FINE[0]), "{status}");
+    Ok(())
+}
+
+#[test]
 fn a_sign_in_that_the_client_leaves_still_shows_the_folders() -> io::Result<()> {
     let (two, daemon) = Two::new()?;
     for name in ["Films", "Music"] {

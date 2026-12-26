@@ -986,6 +986,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: TRUTH,
+        name: "one failed question loses the known place of a folder",
+        file: DISPATCH,
+        from: "catalog.keep(known);",
+        to: "let _ = known;",
+        catch: Catch::Test("truth", "a_failed_lookup_during_a_command_changes_no_other_folder"),
+    },
+    Bug {
+        breaks: TRUTH,
         name: "a status without a list has no folders",
         file: DISPATCH,
         from: "let Some(account) = self.account() else {\n            return Ok(None);",
