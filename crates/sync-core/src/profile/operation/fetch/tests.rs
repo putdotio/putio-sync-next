@@ -281,15 +281,17 @@ fn the_old_file_is_read_again_before_it_is_replaced() -> io::Result<()> {
     publish(&mut profile, &catalog, &request, b"abc")?;
     catalog.verify_bytes(42, b"next")?;
     let next = || Source::new(catalog.clone(), [(42, b"next".to_vec())].into());
-    let (revision, now) = (profile.current()?.0, SystemTime::now());
-    profile.prepare_local(&next()?, revision, "films", 42, NEXT, |_| Ok(()))?;
+    let now = SystemTime::now();
+    let replacement = profile
+        .request_download(&next()?, "films", 42, |_| Ok(()))?
+        .expect("a request");
     for goal in [Goal::Stage, Goal::Verify] {
-        profile.advance(7, NEXT, goal, now, next, |_| Ok(()))?;
+        profile.advance(7, &replacement, goal, now, next, |_| Ok(()))?;
     }
     let file = base.join("films/fixture.bin");
     hide_edit(&profile, &file, b"abc", b"xyz")?;
     let mut backups = 0;
-    let result = profile.advance(7, NEXT, Goal::Commit, now, next, |boundary| {
+    let result = profile.advance(7, &replacement, Goal::Commit, now, next, |boundary| {
         backups += usize::from(boundary == Boundary::BeforeBackup);
         Ok(())
     });
@@ -361,11 +363,13 @@ fn a_downloaded_file_that_could_not_be_read_is_tried_again() -> io::Result<()> {
     )?;
     let both = both.with_complete_trees(&[FileId::ROOT])?;
     let source = || Source::new(both.clone(), [(43, b"two".to_vec())].into());
-    let (revision, now) = (profile.current()?.0, SystemTime::now());
-    profile.prepare_local(&source()?, revision, "films", 43, NEXT, |_| Ok(()))?;
+    let now = SystemTime::now();
+    let next = profile
+        .request_download(&source()?, "films", 43, |_| Ok(()))?
+        .expect("a request");
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
         std::thread::sleep(Duration::from_millis(250));
-        profile.advance(7, NEXT, goal, now, source, |_| Ok(()))?;
+        profile.advance(7, &next, goal, now, source, |_| Ok(()))?;
     }
 
     access(0o600)?;

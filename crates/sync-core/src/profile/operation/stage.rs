@@ -341,14 +341,13 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
     let token = profile.preview(&catalog, 1, config)?.token.clone();
     profile.apply(&catalog, &token, |_| Ok(()))?;
     let read = || Source::new(catalog.clone(), Default::default());
-    let request = "0123456789abcdef0123456789abcdef";
-    profile.prepare_local(&read()?, profile.current()?.0, "films", 42, request, |_| {
-        Ok(())
-    })?;
+    let request = profile
+        .request_download(&read()?, "films", 42, |_| Ok(()))?
+        .expect("a request");
     let error = profile
         .stage_with(
             7,
-            request,
+            &request,
             SystemTime::now(),
             read,
             |_, offset, stage| {
@@ -366,12 +365,12 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
     drop(profile);
     let mut profile = Profile::open(&root)?;
     assert!(matches!(
-        profile.operation(7, request)?.outcome,
+        profile.operation(7, &request)?.outcome,
         Outcome::Allocated(_)
     ));
     let resumed = profile.stage_with(
         7,
-        request,
+        &request,
         SystemTime::now(),
         read,
         |_, offset, stage| {
