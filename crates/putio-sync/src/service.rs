@@ -102,7 +102,7 @@ fn login_folder() -> Result<PathBuf, Failure> {
 }
 
 /// No service took the connection.
-fn unreached(error: &io::Error) -> bool {
+pub(crate) fn unreached(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -466,6 +466,10 @@ impl Service {
     /// Install the start at login if the system can. Otherwise a service that does not start is
     /// removed again, and Sync runs without it.
     pub fn hand_over(&self) -> Result<Runs, Failure> {
+        // Nothing changes then, and a later `start` can still keep the promise.
+        if let Ok(Some(login)) = self.autostart() {
+            login.check()?;
+        }
         let result = self.install().or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
                 // The user stopped Sync in the meantime. That does not end the start at login.

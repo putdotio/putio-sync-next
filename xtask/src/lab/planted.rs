@@ -1338,9 +1338,9 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "add hands Sync over to a systemd that cannot reach the keyring",
         file: "crates/putio-sync/src/autostart.rs",
-        from: "if same_bus(",
-        to: "if true || same_bus(",
-        catch: Catch::Test("autostart", "a_terminal_with_its_own_bus_keeps_its_sync"),
+        from: "(!same).then_some(",
+        to: "(!same && false).then_some(",
+        catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
     },
 ];
 

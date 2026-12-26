@@ -73,6 +73,8 @@ pub struct Autostart {
     file: PathBuf,
     #[cfg(target_os = "linux")]
     program: String,
+    #[cfg(target_os = "linux")]
+    profile: PathBuf,
     text: String,
     user: u32,
 }
@@ -155,6 +157,8 @@ impl Autostart {
             text: manager::text(&program, &text(profile)?),
             #[cfg(target_os = "linux")]
             program,
+            #[cfg(target_os = "linux")]
+            profile: profile.to_owned(),
         })
     }
 
@@ -180,7 +184,7 @@ impl Autostart {
 
     /// The error says what to do on a system without login services. Sync works without one.
     pub(crate) fn check(&self) -> Result<Runs, Failure> {
-        manager::check().map(|()| self.runs())
+        manager::check(self).map(|()| self.runs())
     }
 
     /// When the system runs this service.
@@ -354,7 +358,7 @@ mod manager {
         )
     }
 
-    pub fn check() -> Result<(), Failure> {
+    pub fn check(_: &Autostart) -> Result<(), Failure> {
         Ok(())
     }
 
@@ -426,6 +430,8 @@ mod manager {
 #[cfg(target_os = "linux")]
 mod manager {
     use super::{Autostart, Failure, ask, label, quiet, tool};
+    use crate::service::unreached;
+    use std::fs;
 
     pub const ENDING: &str = ".service";
     const SYSTEMCTL: &str = "systemctl";
@@ -449,14 +455,14 @@ mod manager {
         )
     }
 
-    pub fn check() -> Result<(), Failure> {
+    pub fn check(service: &Autostart) -> Result<(), Failure> {
         let shown = tool(SYSTEMCTL, &["--user", "show-environment"]).output();
         let why = match shown {
             Ok(shown) if shown.status.success() => {
-                if same_bus(&String::from_utf8_lossy(&shown.stdout)) {
-                    return Ok(());
+                match unreachable(service, &String::from_utf8_lossy(&shown.stdout)) {
+                    None => return Ok(()),
+                    Some(why) => why,
                 }
-                "this terminal has its own D-Bus session, so systemd cannot reach its keyring"
             }
             _ => "this system has no systemd for your user",
         };
@@ -465,18 +471,26 @@ mod manager {
         )))
     }
 
-    /// Whether the service finds the sign-in that this terminal can read. Another bus, as from
-    /// `dbus-run-session`, has another keyring.
-    fn same_bus(service: &str) -> bool {
-        const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
-        let Ok(ours) = std::env::var(BUS) else {
-            return true;
+    /// Why systemd cannot reach the keyring that has the sign-in of the running Sync. Without an
+    /// answer Sync stays where it is, because there it can read its sign-in.
+    fn unreachable(service: &Autostart, systemd: &str) -> Option<&'static str> {
+        let id = match sync_client::process(&service.profile) {
+            Err(error) if unreached(&error) => return None,
+            id => id,
         };
-        let ours = ours.split(",guid=").next().unwrap_or_default();
-        let theirs = service
-            .lines()
-            .find_map(|line| line.strip_prefix(BUS)?.strip_prefix('='));
-        theirs.and_then(|theirs| theirs.split(",guid=").next()) == Some(ours)
+        let Ok(own) = id.and_then(|id| fs::read(format!("/proc/{id}/environ"))) else {
+            return Some("the D-Bus session of the running Sync is unknown");
+        };
+        let own = String::from_utf8_lossy(&own);
+        let own = own.split('\0').find_map(bus)?;
+        let same = systemd.lines().find_map(bus) == Some(own);
+        (!same).then_some("it runs in its own D-Bus session, which systemd cannot reach")
+    }
+
+    /// The address in one line of an environment. Its `guid` only names the running bus.
+    fn bus(line: &str) -> Option<&str> {
+        let address = line.strip_prefix("DBUS_SESSION_BUS_ADDRESS=")?;
+        address.split(",guid=").next().filter(|bus| !bus.is_empty())
     }
 
     pub fn enabled(service: &Autostart) -> bool {
