@@ -504,6 +504,28 @@ Start? [y/N] ";
 }
 
 #[test]
+fn add_with_yes_keeps_progress_off_the_terminal() -> io::Result<()> {
+    let setup = setup(98)?;
+    let lab = &setup.lab;
+    lab.cloud
+        .library(|library| library.grow(setup.movies, 80, 200));
+    let _daemon = start(&setup)?;
+    lab.cloud.fail(
+        20,
+        sync_lab::Fault::Spent {
+            seconds: 8,
+            early: 0,
+        },
+    );
+    let args = ["add", "/Movies", "Movies", "--yes"];
+    let (status, shown) = Terminal::open(lab, &setup.home, &args)?.ends()?;
+    assert!(status.success(), "{shown}");
+    assert!(lab.cloud.take_refused() > 0);
+    assert!(!shown.contains("Listing on put.io:"), "{shown}");
+    Ok(())
+}
+
+#[test]
 fn add_reports_a_count_once_during_a_wait_and_stop_cancels_it() -> io::Result<()> {
     for stop in [true, false] {
         let setup = setup(96)?;

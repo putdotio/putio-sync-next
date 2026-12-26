@@ -91,7 +91,7 @@ pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
         // Nothing is outside of the whole account.
         let (items, folders) = (folders::grouped(new.items), folders::grouped(new.folders));
         format!(
-            "You can sync its folders one by one, but files directly in / then stop syncing. First divide any folder with more than {items} items on either side or {folders} folders on put.io. Then run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
+            "You can sync its folders one by one, but files directly in / then stop syncing. First divide any folder with more than {items} items on either side or {folders} folders on put.io. Divide it the same way on put.io and here to avoid downloading files again. Then run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
         )
     };
     format!(

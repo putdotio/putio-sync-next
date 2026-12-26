@@ -101,6 +101,14 @@ const ACCESS: &str =
 const BUGS: &[Bug] = &[
     Bug {
         breaks: REVIEW,
+        name: "add progress reaches a terminal with --yes",
+        file: FOLDER,
+        from: "if !yes && io::stderr().is_terminal()",
+        to: "if io::stderr().is_terminal()",
+        catch: Catch::Test("commands", "add_with_yes_keeps_progress_off_the_terminal"),
+    },
+    Bug {
+        breaks: REVIEW,
         name: "add progress repeats a count instead of a heartbeat",
         file: SERVICE,
         from: "Some(items) if last != Some(items)",
