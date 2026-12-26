@@ -25,6 +25,7 @@ const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
 const FILENAMES: &str = "crates/sync-core/src/filenames.rs";
 const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
+const DOOR: &str = "crates/sync-core/src/folders/door.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
@@ -1341,6 +1342,25 @@ const BUGS: &[Bug] = &[
         from: "(!same).then_some(",
         to: "(!same && false).then_some(",
         catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
+    },
+    Bug {
+        breaks: "a folder that does not open yet keeps everything as it is",
+        name: "a folder that does not open yet counts as missing",
+        file: DOOR,
+        from: "            return true;",
+        to: "            return false;",
+        catch: Catch::Test(
+            "door",
+            "a_wait_at_any_open_never_looks_like_another_folder",
+        ),
+    },
+    Bug {
+        breaks: "one folder that does not open never stops the others",
+        name: "an open has no limit",
+        file: DOOR,
+        from: "const LIMIT: Duration = Duration::from_secs(1);",
+        to: "const LIMIT: Duration = Duration::from_secs(60);",
+        catch: Catch::Test("door", "many_waiting_folders_pause_only_their_own_pairs"),
     },
 ];
 
