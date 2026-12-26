@@ -2,6 +2,7 @@
 
 use crate::autostart::{Autostart, Runs, State};
 use crate::failure::{Failure, reason};
+use crate::hold::Hold;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
@@ -24,6 +25,9 @@ const NAME: &str = "io.put.sync";
 
 /// This file in the profile says that the start at login is promised, but not complete.
 const PROMISE: &str = "login.promised";
+
+/// This file in the profile says that the user turned the start at login off with this program.
+const TURNED_OFF: &str = "login.off";
 
 pub struct Service {
     profile: PathBuf,
@@ -102,7 +106,7 @@ fn login_folder() -> Result<PathBuf, Failure> {
 }
 
 /// No service took the connection.
-fn unreached(error: &io::Error) -> bool {
+pub(crate) fn unreached(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -399,7 +403,7 @@ impl Service {
     /// How Sync would run with the start at login, or why it cannot. `None` when there is nothing
     /// to register. macOS waits for a proof on a real login.
     pub fn offer(&self) -> Option<Result<Runs, Failure>> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(target_os = "linux") || self.turned_off() {
             return None;
         }
         match self.autostart() {
@@ -411,12 +415,69 @@ impl Service {
         }
     }
 
+    pub fn registration(&self) -> Result<Autostart, Failure> {
+        self.autostart()?.ok_or_else(|| {
+            Failure::Usage("Sync starts at login only without \"--profile\".".into())
+        })
+    }
+
+    fn turned_off(&self) -> bool {
+        self.profile.join(TURNED_OFF).exists()
+    }
+
+    /// Turn the start at login on because the user asks for it. This never starts Sync.
+    pub fn turn_on(&self) -> Result<Runs, Failure> {
+        let login = self.registration()?;
+        let running = self.ask(Command::Snapshot)?.is_some();
+        login.check()?;
+        let _hold = Hold::new();
+        match fs::remove_file(self.profile.join(TURNED_OFF)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(self.unusable(&reason(&error)));
+            }
+            _ => self.promise(),
+        }
+        let result = if running {
+            self.hand_over()
+        } else {
+            self.install()
+        };
+        self.forget_promise();
+        match result {
+            Ok(Runs::Refused(why)) => Err(Failure::Failed(why)),
+            result => result,
+        }
+    }
+
+    /// Turn the start at login off until the user turns it on again. A running Sync goes on.
+    pub fn turn_off(&self) -> Result<(), Failure> {
+        let login = self.registration()?;
+        let _hold = Hold::new();
+        let saved = fs::write(self.profile.join(TURNED_OFF), "");
+        saved.map_err(|error| self.unusable(&reason(&error)))?;
+        self.forget_promise();
+        login.remove()
+    }
+
+    /// Whether to tell the user of a running Sync about `autostart on`. This never asks systemd.
+    pub fn lacks_autostart(&self) -> bool {
+        self.own
+            && !self.turned_off()
+            && matches!(self.autostart(), Ok(Some(login)) if login.is_off() && login.possible())
+    }
+
+    /// Complete a handover that a kill interrupted.
+    pub fn complete(&self) -> Option<Result<Runs, Failure>> {
+        self.has_promise().then(|| {
+            let _hold = Hold::new();
+            self.hand_over()
+        })
+    }
+
     /// Register the start at login, and hand a running daemon over to it, so that the system
     /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
     pub fn install(&self) -> Result<Runs, Failure> {
-        let login = self.autostart()?.ok_or_else(|| {
-            Failure::Usage("Sync starts at login only without \"--profile\".".into())
-        })?;
+        let login = self.registration()?;
         // Another version is refused before anything changes.
         self.ask(Command::Snapshot)?;
         let runs = login.register()?;
@@ -460,19 +521,23 @@ impl Service {
     }
 
     pub fn has_promise(&self) -> bool {
-        self.own && self.profile.join(PROMISE).exists()
+        self.own && !self.turned_off() && self.profile.join(PROMISE).exists()
     }
 
     /// Install the start at login if the system can. Otherwise a service that does not start is
     /// removed again, and Sync runs without it.
     pub fn hand_over(&self) -> Result<Runs, Failure> {
+        // Nothing changes then, and a later `start` can still keep the promise.
+        if let Ok(Some(login)) = self.autostart() {
+            login.check()?;
+        }
         let result = self.install().or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
                 // The user stopped Sync in the meantime. That does not end the start at login.
                 if matches!(self.off(), Off::Stopped) {
                     return Ok(login.runs());
                 }
-                failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login.".into()));
+                failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
             }
             // The caller asks whether Sync runs.
             let _ = self.join_alone();
