@@ -626,14 +626,22 @@ fn verify_independent_edit(local: Local, remote_missing: bool) -> io::Result<()>
         edit.replace("**/cache/**", "cache"),
         edit.replace("Films", "Other"),
         edit.replace("remote = 1", "remote = 8"),
-        edit.replace("Music", "Other"),
-        edit.replace("remote = 2", "remote = 8"),
-        format!("{edit}[folders.7.pairs.extra]\nlocal = {next:?}\nremote = 8\nmode = 'download'\n"),
     ] {
         assert_eq!(
             p.preview(active, 3, affected.clone()).is_ok(),
             healthy,
             "{local:?}, remote missing: {remote_missing}: {affected}"
+        );
+    }
+    for independent in [
+        edit.replace("Music", "Other"),
+        edit.replace("remote = 2", "remote = 8"),
+        format!("{edit}[folders.7.pairs.extra]\nlocal = {next:?}\nremote = 8\nmode = 'download'\n"),
+    ] {
+        assert_eq!(
+            p.preview(active, 3, independent.clone()).is_ok(),
+            local != Local::Replacement && !remote_missing,
+            "{local:?}, remote missing: {remote_missing}: {independent}"
         );
     }
     for invalid in [

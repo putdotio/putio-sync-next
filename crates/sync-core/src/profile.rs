@@ -704,7 +704,19 @@ impl Profile {
             .2
             .remove(&catalog.account())
             .unwrap_or_default();
-        let statuses = self.bindings.status(&self.root, catalog, &settings);
+        let statuses = self.bindings.status(
+            &self.root,
+            catalog,
+            &settings,
+            #[cfg(target_os = "linux")]
+            || {
+                if !self.unchanged(&self.active) || self.root.join("config.pending").try_exists()? {
+                    return Ok(false);
+                }
+                self.persist(self.revision, &self.active, &self.bindings, None)?;
+                Ok(true)
+            },
+        )?;
         Ok((settings, statuses))
     }
 

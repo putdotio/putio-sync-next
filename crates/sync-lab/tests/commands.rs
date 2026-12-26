@@ -1513,3 +1513,62 @@ fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::
     assert!(unit.exists());
     Ok(())
 }
+
+#[test]
+fn folders_preview_keeps_an_unchanged_missing_pair() -> io::Result<()> {
+    let mut library = Library::new(57);
+    let films = library.folder(0, "Films");
+    let docs = library.folder(0, "Docs");
+    let lab = Lab::new(DAEMON, library)?;
+    let home = lab.local("home")?;
+    let here = lab.local("films")?;
+    let away = home.join("away");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let base = settings(&lab)?;
+    let revision = daemon.pair("films", &here, films)?.revision.to_string();
+    let before = settings(&lab)?;
+    fs::rename(&here, &away)?;
+    fs::create_dir(away.join("inside"))?;
+    let local = home.join("docs");
+    fs::create_dir(&local)?;
+    let account = ACCOUNT.to_string();
+    let preview = |config: &str| {
+        fs::write(home.join("copy.toml"), config)?;
+        let args = ["folders", "preview", &account, &revision, "copy.toml"];
+        piped(&lab, &home, &args, "")
+    };
+    let extra = table(&home, "docs", "docs", docs);
+    for invalid in [
+        base.clone() + &extra,
+        base + &table(&home, "films", "docs", films),
+        before.clone() + "exclude = ['*.tmp']\n" + &extra,
+        before.clone() + &table(&home, "docs", "away/inside", docs),
+        before.clone() + &table(&home, "docs", "docs", films),
+    ] {
+        let output = preview(&invalid)?;
+        assert_eq!(output.status.code(), Some(1), "{invalid}: {output:?}");
+    }
+    let next = before.clone() + &extra;
+    let ask = || -> io::Result<String> {
+        let output = preview(&next)?;
+        assert!(output.status.success(), "{output:?}");
+        let shown = text(&output.stdout);
+        let token = shown
+            .split_once("Confirm with: folders apply ")
+            .expect("a token")
+            .1;
+        Ok(token.trim().to_owned())
+    };
+    let apply = |token: &str| piped(&lab, &home, &["folders", "apply", token], "");
+    let token = ask()?;
+    fs::create_dir(&here)?;
+    assert_eq!(apply(&token)?.status.code(), Some(1));
+    fs::remove_dir(&here)?;
+    assert_eq!(settings(&lab)?, before);
+    assert!(!local.join(".putio-sync-root").exists());
+    let output = apply(&ask()?)?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(settings(&lab)?, next);
+    assert!(local.join(".putio-sync-root").exists() && !here.exists());
+    Ok(())
+}

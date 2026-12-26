@@ -91,6 +91,7 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const GROWS: &str = "a large folder says that it stopped, and loses nothing";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
+const SEPARATE: &str = "two pairs never work in one folder";
 const APPLIED: &str = "apply does only what it showed";
 const APART: &str = "one folder with a problem never stops the others";
 const TRUTH: &str = "status says what is wrong and what Sync waits for";
@@ -179,6 +180,95 @@ const BUGS: &[Bug] = &[
         from: "if file && !next.is_some_and(|next| next.is_same(pair)) {",
         to: "if false && !next.is_some_and(|next| next.is_same(pair)) {",
         catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "a folder inside the one of a missing pair is accepted",
+        file: LOCAL,
+        from: "|| self.parents.contains(&other.id)",
+        to: "",
+        catch: Catch::Test("add", "two_pairs_never_work_in_one_folder_after_the_drive_comes_back_elsewhere"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "another way to the place of a missing folder is accepted",
+        file: LOCAL,
+        from: "*id == nearest && super::nested(",
+        to: "false && *id == nearest && super::nested(",
+        catch: Catch::Core("folders::local::a_missing_folder_overlaps_by_the_place_that_it_would_get"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "a folder that does not open counts as missing",
+        file: LOCAL,
+        from: "root_was_missing(error) || other() == Some(true)",
+        to: "root_was_missing(error) || other() != Some(true)",
+        catch: Catch::Test("add", "a_folder_that_sync_cannot_open_is_not_missing"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: SEPARATE,
+        name: "a device number counts as the ID of a drive",
+        file: LOCAL,
+        from: "self.volume().filter(|id| *id > u64::from(u32::MAX))",
+        to: "self.volume()",
+        catch: Catch::Core("folders::local::a_drive_without_an_id_of_its_own_never_counts_as_away"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "the place of a removed missing folder stays taken",
+        file: FOLDERS,
+        from: "Err(error) if root_was_missing(&error) => (),",
+        to: "Err(error) if false && root_was_missing(&error) => (),",
+        catch: Catch::Test("add", "a_missing_drive_stops_only_its_own_pair"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "a missing folder whose parent does not open yet overlaps nothing",
+        file: LOCAL,
+        from: "Err(error) if super::is_waiting(&error) => Err(error),",
+        to: "Err(error) if false && super::is_waiting(&error) => Err(error),",
+        catch: Catch::Test("door", "a_missing_folder_that_does_not_open_yet_still_blocks"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "an existing parent can be a returned pair",
+        file: LOCAL,
+        from: "if known.iter().any(|root| root.id == id) {",
+        to: "if false && known.iter().any(|root| root.id == id) {",
+        catch: Catch::Core("folders::local::a_pair_returns_when_mkdir_finds_an_existing_folder"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "the nearest existing parent hides a returned pair",
+        file: LOCAL,
+        from: "|| known.iter().any(|root| parents.contains(&root.id))",
+        to: "",
+        catch: Catch::Core("folders::local::a_pair_returns_before_the_parent_search"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "a new folder keeps the identity of a missing one",
+        file: LOCAL,
+        from: "Ok(known.any(|root| root.id == id || root.parents.contains(&id)))",
+        to: "Ok(known.any(|root| root.id == id && root.parents.contains(&id)))",
+        catch: Catch::Core("folders::local::a_new_folder_never_gets_the_identity_of_a_missing_pair"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "folders preview needs an unchanged missing pair",
+        file: FOLDERS,
+        from: "(file || unreviewed) && known.is_away",
+        to: "(file || (change == Change::Add && unreviewed)) && known.is_away",
+        catch: Catch::Test("commands", "folders_preview_keeps_an_unchanged_missing_pair"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a missing drive blocks the changes of every folder",
+        file: FOLDERS,
+        from: "if (file || unreviewed) && known.is_away(&pair.local, &error) =>",
+        to: "if false && known.is_away(&pair.local, &error) =>",
+        catch: Catch::Test("add", "a_missing_drive_stops_only_its_own_pair"),
     },
     Bug {
         breaks: APPLIED,

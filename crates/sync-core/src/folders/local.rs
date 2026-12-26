@@ -18,7 +18,7 @@ mod linux;
 mod macos;
 
 pub(super) const MARKER: &str = ".putio-sync-root";
-/// How many new folders may get the identity of a known one before Sync takes what it gets.
+/// How many times to retry a reused folder identity.
 const FOLDERS: usize = 16;
 const STAGING: &str = ".putio-sync-stage-";
 const SAFE: OFlags = OFlags::NOFOLLOW
@@ -49,6 +49,19 @@ impl Identity {
         #[cfg(target_os = "linux")]
         {
             (self.volume != 0).then_some(self.volume)
+        }
+    }
+
+    /// The ID that the drive itself has. On Linux, a device number can stand in for one, and those
+    /// fit in 32 bits.
+    fn drive(&self) -> Option<Volume> {
+        #[cfg(target_os = "macos")]
+        {
+            self.volume()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.volume().filter(|id| *id > u64::from(u32::MAX))
         }
     }
 }
@@ -616,6 +629,8 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
 
 #[cfg(test)]
 thread_local! {
+    static RETURNED: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
     /// The next new folder is this one, as if the file system used its inode again.
     pub(crate) static REUSED: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -627,6 +642,19 @@ thread_local! {
 pub(crate) fn create_folders(
     root: &File,
     path: &Path,
+    taken: impl FnMut(&Path, &File) -> io::Result<bool>,
+) -> io::Result<()> {
+    create_path(root, path, &[], taken)
+}
+
+fn changed() -> io::Error {
+    io::Error::other("Folder changed. Preview again.")
+}
+
+fn create_path(
+    root: &File,
+    path: &Path,
+    known: &[Root],
     mut taken: impl FnMut(&Path, &File) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut dir = root.try_clone()?;
@@ -649,6 +677,10 @@ pub(crate) fn create_folders(
                 .map_err(Into::into),
             None => create(),
         };
+        #[cfg(test)]
+        if let Some(old) = RETURNED.take() {
+            rustix::fs::renameat(rustix::fs::CWD, old, &dir, name)?;
+        }
         let mut held = Vec::new();
         while create()? && held.len() < FOLDERS {
             let new = child(&dir, name)?;
@@ -657,11 +689,24 @@ pub(crate) fn create_folders(
             }
             // An open folder keeps its inode, so the next one gets another.
             held.push(new);
-            if rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_err() {
+            if let Err(error) = rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR) {
+                if !known.is_empty() {
+                    return Err(error.into());
+                }
                 break;
+            }
+            if !known.is_empty() && held.len() == FOLDERS {
+                return Err(changed());
             }
         }
         dir = child(&dir, name)?;
+        // Check the handle we descend through, including after EEXIST. Siblings can share a parent.
+        if !known.is_empty() {
+            let id = identity(&dir)?;
+            if known.iter().any(|root| root.id == id) {
+                return Err(changed());
+            }
+        }
     }
     Ok(())
 }
@@ -833,6 +878,17 @@ fn create_marker(dir: &File) -> io::Result<String> {
     written.map(|()| value)
 }
 
+#[derive(Debug)]
+struct Replaced;
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.")
+    }
+}
+
+impl std::error::Error for Replaced {}
+
 impl Root {
     pub(crate) fn key(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.id)?)
@@ -903,31 +959,80 @@ impl Root {
         self.id.inode == 0
     }
 
-    /// Create the folder that [`Self::expect`] did not find.
-    pub(super) fn create(&self, path: &Path, profile: &Path) -> io::Result<Self> {
-        let changed = || io::Error::other("Folder changed. Preview again.");
+    /// Create the folder that [`Self::expect`] did not find. It never gets the identity of a folder
+    /// in `known`, which can be deleted or on a drive that is away.
+    pub(super) fn create(&self, path: &Path, profile: &Path, known: &[Self]) -> io::Result<Self> {
         let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
         parents.push(identity(&dir)?);
-        if !parents.starts_with(&self.parents) {
+        if !parents.starts_with(&self.parents)
+            || known.iter().any(|root| parents.contains(&root.id))
+        {
             return Err(changed());
         }
         let missing = path.strip_prefix(found).map_err(io::Error::other)?;
-        create_folders(&dir, missing, |_, _| Ok(false))?;
+        create_path(&dir, missing, known, |_, new| {
+            let id = identity(new)?;
+            let mut known = known.iter();
+            Ok(known.any(|root| root.id == id || root.parents.contains(&id)))
+        })?;
         let (root, _) = Self::inspect(path, profile, None)?;
-        if root.marker.is_some() {
+        if root.marker.is_some() || known.iter().any(|other| root.overlaps(other)) {
             return Err(changed());
         }
         Ok(root)
     }
 
-    pub fn overlaps_location(&self, path: &Path) -> io::Result<bool> {
-        let (dir, parents) = match open(path) {
-            Err(error) if super::is_waiting(&error) => return Err(error),
-            Err(_) => return Ok(false),
-            Ok(found) => found,
+    #[cfg(target_os = "linux")]
+    pub(super) fn verified_serial(&self, dir: &File) -> bool {
+        (1..=u64::from(u32::MAX)).contains(&self.id.volume)
+            && linux::serial(dir) == Some(self.id.volume)
+    }
+
+    /// Whether this known folder is surely not at its path after [`Self::inspect`] failed there:
+    /// nothing has the path, or a folder on another drive, such as an empty mount point.
+    pub(super) fn is_away(&self, path: &Path, error: &io::Error, serial: bool) -> bool {
+        let other = || {
+            if !error.get_ref().is_some_and(|cause| cause.is::<Replaced>()) {
+                return None;
+            }
+            let dir = open(path).ok()?.0;
+            let now = identity(&dir).ok()?.drive();
+            #[cfg(target_os = "linux")]
+            let now = now.or_else(|| linux::serial(&dir));
+            let saved = if serial {
+                self.id.volume()
+            } else {
+                self.id.drive()
+            };
+            Some(saved? != now?)
         };
-        Ok(parents.contains(&self.id)
-            || identity(&dir).is_ok_and(|id| self.id == id || self.parents.contains(&id)))
+        root_was_missing(error) || other() == Some(true)
+    }
+
+    /// Whether this folder, whose path is `local`, is the one at `path`, inside it or above it.
+    /// When nothing is at `path`, the place that it would get decides.
+    pub fn overlaps_location(&self, local: &Path, path: &Path) -> io::Result<bool> {
+        let find = || -> io::Result<bool> {
+            let (found, dir, mut parents) = match open(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    above(path)?.ok_or(error)?
+                }
+                opened => opened.map(|(dir, parents)| (path, dir, parents))?,
+            };
+            let nearest = identity(&dir)?;
+            let missing = super::folded(path.strip_prefix(found).map_err(io::Error::other)?);
+            let inside = |(at, id): (usize, &Identity)| {
+                let rest: std::path::PathBuf = local.components().skip(at + 1).collect();
+                *id == nearest && super::nested(&super::folded(&rest), &missing)
+            };
+            let inside = self.parents.iter().enumerate().any(inside);
+            parents.push(nearest);
+            Ok(inside || parents.contains(&self.id))
+        };
+        match find() {
+            Err(error) if super::is_waiting(&error) => Err(error),
+            found => Ok(found.unwrap_or(false)),
+        }
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -960,9 +1065,7 @@ impl Root {
     }
 
     fn replaced() -> io::Error {
-        io::Error::other(
-            "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
-        )
+        io::Error::other(Replaced)
     }
 
     pub fn mark(&mut self, dir: File) -> io::Result<()> {
@@ -1054,12 +1157,123 @@ fn a_new_folder_is_never_created_below_a_replaced_parent() -> io::Result<()> {
     assert!(planned.is_new() && dir.is_none());
     fs::rename(&media, base.join("away"))?;
     fs::create_dir(&media)?;
-    let error = planned.create(&local, &profile).unwrap_err();
+    let error = planned.create(&local, &profile, &[]).unwrap_err();
     assert_eq!(error.to_string(), "Folder changed. Preview again.");
     assert_eq!(fs::read_dir(&media)?.count(), 0);
     fs::remove_dir(&media)?;
     fs::rename(base.join("away"), &media)?;
-    assert!(!planned.create(&local, &profile)?.is_new());
+    assert!(!planned.create(&local, &profile, &[])?.is_new());
+    Ok(())
+}
+
+#[test]
+fn a_missing_folder_overlaps_by_the_place_that_it_would_get() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    fs::create_dir(&profile)?;
+    fs::create_dir_all(base.join("media/other"))?;
+    let missing = base.join("media/Gig/Films");
+    let mac = cfg!(target_os = "macos");
+    for (local, expected) in [
+        ("media/Gig/Films", true),
+        ("media/Gig/Films/New", true),
+        ("media/Gig", true),
+        ("media", true),
+        ("media/gig/films/New", mac),
+        ("media/Gig/Music", false),
+        ("media/Gi", false),
+        ("media/other", false),
+        ("docs", false),
+    ] {
+        let local = base.join(local);
+        let (root, _) = Root::expect(&local, &profile)?;
+        assert_eq!(
+            root.overlaps_location(&local, &missing)?,
+            expected,
+            "{local:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wait_on_the_way_to_a_missing_folder_is_no_answer() -> io::Result<()> {
+    use std::fs;
+    super::before_open(|folder| {
+        while folder.with_extension("held").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let (profile, media) = (base.join("profile"), base.join("media"));
+    fs::create_dir(&profile)?;
+    fs::create_dir(&media)?;
+    let (local, missing) = (base.join("docs"), media.join("Films"));
+    let (root, _) = Root::expect(&local, &profile)?;
+    assert!(!root.overlaps_location(&local, &missing)?);
+    for waits in [&missing, &media] {
+        let held = waits.with_extension("held");
+        fs::write(&held, "")?;
+        let error = root.overlaps_location(&local, &missing).unwrap_err();
+        fs::remove_file(held)?;
+        assert!(super::is_waiting(&error), "{waits:?}: {error}");
+        assert!(!root_was_missing(&error));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let now = identity(&File::open(&base)?)?;
+    assert!(now.volume > u64::from(u32::MAX), "the drive has no ID");
+    let error = Root::replaced();
+    for (volume, expected) in [
+        (now.volume ^ (1 << 40), true),
+        (now.volume, false),
+        (u64::from(u32::MAX), false),
+        (0x801, false),
+        (0, false),
+    ] {
+        let id = Identity { volume, inode: 1 };
+        let parents = Vec::new();
+        let marker = None;
+        let root = Root {
+            id,
+            parents,
+            marker,
+        };
+        assert!(!root.is_away(&base, &io::Error::other("inaccessible"), true));
+        assert_eq!(root.is_away(&base, &error, false), expected, "{volume:x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_folder_never_gets_the_identity_of_a_missing_pair() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    fs::create_dir(&profile)?;
+    for inner in ["", "Films"] {
+        let gone = base.join("gone");
+        fs::create_dir_all(gone.join(inner))?;
+        let (known, _) = Root::inspect(&gone.join(inner), &profile, None)?;
+        let local = base.join(format!("new{inner}"));
+        let (planned, _) = Root::expect(&local, &profile)?;
+        if !inner.is_empty() {
+            fs::remove_dir(gone.join(inner))?;
+        }
+        REUSED.set(Some(gone));
+        let created = planned.create(&local, &profile, std::slice::from_ref(&known))?;
+        assert!(!created.overlaps(&known), "{inner:?}");
+    }
     Ok(())
 }
 
@@ -1126,5 +1340,91 @@ fn refuse_a_directory_swapped_between_stat_and_open() -> io::Result<()> {
         "Folder changed. Preview again."
     );
     assert_eq!(fs::read(child.join("unrelated"))?, b"preserve");
+    Ok(())
+}
+
+#[test]
+fn a_pair_returns_before_the_parent_search() -> io::Result<()> {
+    returned_pair(true)
+}
+
+#[test]
+fn a_pair_returns_when_mkdir_finds_an_existing_folder() -> io::Result<()> {
+    returned_pair(false)
+}
+
+#[cfg(test)]
+fn returned_pair(early: bool) -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let gone = base.join("gone");
+    fs::create_dir(&profile)?;
+    fs::create_dir_all(gone.join("existing"))?;
+    let (mut known, dir) = Root::inspect(&gone, &profile, None)?;
+    known.mark(dir)?;
+    let parent = base.join("returned");
+    let local = parent.join("existing/new");
+    let (planned, _) = Root::expect(&local, &profile)?;
+    if early {
+        fs::rename(gone, &parent)?;
+    } else {
+        RETURNED.set(Some(gone));
+    }
+    let result = planned.create(&local, &profile, &[known]);
+    assert!(!local.exists(), "created a folder inside the returned pair");
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_rejected_parent_never_gets_a_child() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let gone = base.join("gone");
+    fs::create_dir(&profile)?;
+    fs::create_dir(&gone)?;
+    let (known, _) = Root::inspect(&gone, &profile, None)?;
+    let known = &[known];
+    let dir = File::open(&base)?;
+    let path = Path::new("new/child");
+    let mut attempts = 0;
+    let result = create_path(&dir, path, known, |_, _| {
+        attempts += 1;
+        Ok(true)
+    });
+    assert!(result.is_err() && !base.join(path).exists());
+    assert_eq!(attempts, FOLDERS);
+    let occupied = base.join("occupied");
+    fs::create_dir(&occupied)?;
+    fs::write(occupied.join("mine"), "mine")?;
+    REUSED.set(Some(occupied));
+    let result = create_path(&dir, path, known, |at, _| Ok(at == Path::new("new")));
+    assert!(result.is_err() && !base.join(path).exists());
+    assert_eq!(fs::read(base.join("new/mine"))?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn a_returned_common_parent_can_have_a_new_pair_beside_the_old_one() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let parent = base.join("parent");
+    let old = parent.join("old");
+    fs::create_dir(&profile)?;
+    fs::create_dir_all(&old)?;
+    let (known, _) = Root::inspect(&old, &profile, None)?;
+    let away = base.join("away");
+    fs::rename(&parent, &away)?;
+    let local = parent.join("new");
+    let (planned, _) = Root::expect(&local, &profile)?;
+    RETURNED.set(Some(away));
+    planned.create(&local, &profile, &[known])?;
+    assert!(old.is_dir() && local.is_dir());
     Ok(())
 }

@@ -341,10 +341,24 @@ fn a_folder_that_cannot_be_paired_is_refused_and_nothing_changes() -> io::Result
     let away = home.join("away");
     fs::rename(&films_here, &away)?;
     let new = home.join("new");
-    assert_eq!(
-        refused(&daemon, music, &new)?.to_string(),
-        "Sync cannot check the folder pair Films. Reconnect the original folder. Use a direct path without symlinks."
-    );
+    add(&daemon, music, &new)?;
+    let same = refused(&daemon, music, &films_here)?;
+    assert!(matches!(same, Refusal::Contents { .. }), "{same:?}");
+    for local in [
+        films_here.join("new"),
+        home.clone(),
+        away.clone(),
+        away.join("new"),
+    ] {
+        let expected = Refusal::LocalOverlap { pair: films_pair() };
+        assert_eq!(refused(&daemon, music, &local)?, expected, "{local:?}");
+    }
+    let expected = Refusal::NotFolder {
+        path: alias.clone(),
+    };
+    assert_eq!(refused(&daemon, music, &alias.join("new"))?, expected);
+    let expected = Refusal::RemoteOverlap { pair: films_pair() };
+    assert_eq!(refused(&daemon, inner, &new)?, expected);
     assert_eq!(fs::read_to_string(config(&lab))?, before);
     assert!(!new.exists() && !lab.profile().join("preview.empty").exists());
     assert_eq!(pairs(&daemon)?, ["Films"]);
@@ -360,6 +374,203 @@ fn a_folder_that_cannot_be_paired_is_refused_and_nothing_changes() -> io::Result
     assert!(refusal.to_string().contains("films/.putio-sync-root"));
     fs::remove_file(films_here.join(".putio-sync-root"))?;
     apply(&daemon, &add(&daemon, music, &home)?.token)
+}
+
+/// What `apply` would do with this text in the settings file.
+fn edit(daemon: &Daemon, lab: &Lab, text: &str) -> io::Result<Answer> {
+    fs::write(config(lab), text)?;
+    answer(daemon, Command::Review)
+}
+
+fn accept(daemon: &Daemon, lab: &Lab, text: &str) -> io::Result<()> {
+    match edit(daemon, lab, text)? {
+        Answer::Review(seen) => apply(daemon, &seen.token),
+        other => Err(io::Error::other(format!("{other:?}"))),
+    }
+}
+
+fn section(name: &str, local: &Path, remote: u64) -> String {
+    format!(
+        "\n[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+    )
+}
+
+#[test]
+fn a_missing_drive_stops_only_its_own_pair() -> io::Result<()> {
+    let mut library = Library::new(51);
+    let [films, docs, music, shows] =
+        ["Films", "Docs", "Music", "Shows"].map(|name| library.folder(0, name));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let media = lab.local("media")?;
+    let (drive, away) = (media.join("Gig"), home.join("away"));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let arrives = |remote, name: &str, local: &Path| {
+        lab.cloud.library(|library| library.file(remote, name, 300));
+        wait(name, || local.join(name).exists());
+    };
+    let films_here = drive.join("films");
+    accept(
+        &daemon,
+        &lab,
+        &section("films", &films_here, films).replacen('\n', "download_limit_kib = 1048576\n", 1),
+    )?;
+    arrives(films, "1.mkv", &films_here);
+    thread::sleep(EVERY);
+    let alone = fs::read_to_string(config(&lab))?;
+
+    fs::rename(&drive, &away)?;
+    let docs_here = home.join("docs");
+    apply(&daemon, &add(&daemon, docs, &docs_here)?.token)?;
+    arrives(docs, "2.mkv", &docs_here);
+    let text = fs::read_to_string(config(&lab))?;
+    let more = text.clone() + &section("music", &home.join("music"), music);
+    accept(&daemon, &lab, &more)?;
+    arrives(music, "3.mkv", &home.join("music"));
+
+    // A change of the missing pair needs its folder, and only that pair is named.
+    let local = format!("{films_here:?}");
+    let own = more.replacen(
+        &format!("remote = {films}"),
+        &format!("remote = {shows}"),
+        1,
+    );
+    let mode = more.replacen("'download'", "'two-way'", 1);
+    assert!(own != more && mode != more && more.contains(&local));
+    for changed in [own, mode] {
+        let seen = edit(&daemon, &lab, &changed)?;
+        let Answer::Refused(Refusal::Pair { name, .. }) = &seen else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(name, "films");
+    }
+    for inside in [films_here.join("a"), drive.clone(), away.join("films/a")] {
+        let seen = edit(
+            &daemon,
+            &lab,
+            &(more.clone() + &section("shows", &inside, shows)),
+        )?;
+        let Answer::Refused(Refusal::Pair { name, reason }) = seen else {
+            panic!("{inside:?}: {seen:?}");
+        };
+        assert_eq!(name, "shows");
+        let pair = "films".into();
+        assert_eq!(*reason, Refusal::LocalOverlap { pair }, "{inside:?}");
+    }
+
+    // An edit waits, so remove leaves the file alone. After apply it works.
+    let edited = more.clone() + &section("shows", &home.join("shows"), shows);
+    fs::write(config(&lab), &edited)?;
+    let error = remove(&daemon, "films").unwrap_err().to_string();
+    assert!(
+        error.starts_with("config.toml has folder changes."),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(config(&lab))?, edited);
+    accept(&daemon, &lab, &edited)?;
+    assert!(!drive.exists(), "something wrote to the place of the drive");
+    assert!(matches!(remove(&daemon, "films")?, Answer::Remove(_)));
+
+    fs::rename(&away, &drive)?;
+    arrives(films, "4.mkv", &films_here);
+    arrives(docs, "5.mkv", &docs_here);
+    fs::rename(&drive, &away)?;
+    // Its place is free once the pair goes away.
+    let own = alone.split_once('\n').map_or("", |(_, rest)| rest);
+    let without = edited.replacen(own, "", 1);
+    assert_ne!(without, edited);
+    accept(&daemon, &lab, &(without + &section("other", &drive, films)))?;
+    arrives(films, "6.mkv", &drive);
+    assert_eq!(pairs(&daemon)?, ["Docs", "music", "other", "shows"]);
+    assert_eq!(
+        fs::read_dir(away.join("films"))?
+            .flatten()
+            .filter(|file| file.path().extension().is_some())
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_sync_cannot_open_is_not_missing() -> io::Result<()> {
+    let mut library = Library::new(52);
+    let films = library.folder(0, "Films");
+    let music = library.folder(0, "Music");
+    let lab = Lab::new(DAEMON, library)?;
+    let home = lab.local("home")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let (media, away) = (home.join("media"), home.join("away"));
+    let here = media.join("films");
+    apply(&daemon, &add(&daemon, films, &here)?.token)?;
+    let check = |case: &str| -> io::Result<()> {
+        let seen = refused(&daemon, music, &home.join("music"))?;
+        let Refusal::OtherPair { pair, .. } = &seen else {
+            panic!("{case}: {seen:?}");
+        };
+        assert_eq!(pair, "Films", "{case}");
+        Ok(())
+    };
+    fs::set_permissions(&media, fs::Permissions::from_mode(0o000))?;
+    let closed = check("no permission");
+    fs::set_permissions(&media, fs::Permissions::from_mode(0o700))?;
+    closed?;
+    fs::rename(&here, &away)?;
+    symlink(&away, &here)?;
+    check("a link")?;
+    fs::remove_file(&here)?;
+    fs::create_dir(&here)?;
+    check("another folder on the same drive")?;
+    fs::remove_dir(&here)?;
+    add(&daemon, music, &home.join("music")).map(drop)
+}
+
+/// Another folder can never take over what Sync knows, wherever the drive appears.
+#[test]
+fn two_pairs_never_work_in_one_folder_after_the_drive_comes_back_elsewhere() -> io::Result<()> {
+    let mut library = Library::new(53);
+    let [films, docs, shows] = ["Films", "Docs", "Shows"].map(|name| library.folder(0, name));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (gig, away, docs_here) = (home.join("media/Gig"), home.join("away"), home.join("docs"));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &gig.join("films"))?.token)?;
+    fs::rename(&gig, &away)?;
+    apply(&daemon, &add(&daemon, docs, &docs_here)?.token)?;
+    let file = |remote, name: &str| lab.cloud.library(|library| library.file(remote, name, 300));
+
+    // At another path only the new pair works, and no pair can start in the old folder there.
+    file(films, "1.mkv");
+    file(docs, "2.mkv");
+    wait("2.mkv", || docs_here.join("2.mkv").exists());
+    for local in [away.clone(), away.join("films"), away.join("films/new")] {
+        let expected = Refusal::LocalOverlap {
+            pair: "Films".into(),
+        };
+        assert_eq!(refused(&daemon, shows, &local)?, expected, "{local:?}");
+    }
+
+    // At the path of the new pair, neither of them works.
+    let held = home.join("held");
+    fs::rename(&docs_here, &held)?;
+    fs::rename(away.join("films"), &docs_here)?;
+    file(docs, "3.mkv");
+    thread::sleep(EVERY * 5);
+    for name in ["1.mkv", "2.mkv", "3.mkv"] {
+        assert!(!docs_here.join(name).exists(), "{name}");
+    }
+    let folders = daemon.call(Command::Folders)?.folders.expect("the folders");
+    assert!(folders.pairs.iter().all(|pair| pair.unavailable.is_some()));
+
+    fs::create_dir_all(&gig)?;
+    fs::rename(&docs_here, gig.join("films"))?;
+    fs::rename(&held, &docs_here)?;
+    wait("1.mkv", || gig.join("films/1.mkv").exists());
+    wait("3.mkv", || docs_here.join("3.mkv").exists());
+    assert!(!docs_here.join("1.mkv").exists() && !gig.join("films/3.mkv").exists());
+    Ok(())
 }
 
 #[test]
@@ -726,6 +937,8 @@ fn a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused() -> io::Resul
     {
         if round == 1 {
             fs::rename(&local, &moved)?;
+            // The old path has another folder now, which is not a missing one.
+            fs::create_dir(&local)?;
         }
         let seen = review(&daemon, &lab, (name, place, remote, mode))?;
         let Answer::Review(seen) = seen else {
