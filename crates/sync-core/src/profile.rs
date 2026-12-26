@@ -104,11 +104,8 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .inspect_err(|_| {
-            let _ = fs::remove_file(path);
-        })
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 fn stage_pending(pending: &Path, next: &str) -> io::Result<()> {
@@ -1239,7 +1236,12 @@ impl Profile {
         renameat_with(CWD, &pending, CWD, &path, RenameFlags::EXCHANGE)?;
         File::open(&self.root)?.sync_all()?;
         observe(SavePhase::Exchanged)?;
-        if read(&pending, MAX_CONFIG)? != self.active {
+        let displaced = read(&pending, MAX_CONFIG)?;
+        if displaced != self.active {
+            // Recovery must not mistake this editor save for an unexchanged command.
+            if displaced == next {
+                self.persist(self.revision, &self.active, &self.bindings, None)?;
+            }
             return Err(io::Error::other(CONFLICT));
         }
         fs::remove_file(pending)?;
@@ -1462,29 +1464,41 @@ mod tests {
         Ok(())
     }
 
+    const ORIGINAL: &str = "download_limit_kib = 1\n# one\n# two\n";
+    const PROPOSED: &str = "download_limit_kib = 3\n# one\n# two\n";
+    const PREFIX: &str = "download_limit_kib = 3\n# one\n";
+
+    #[test]
+    fn a_restart_keeps_an_identical_edit_after_a_third_edit() -> io::Result<()> {
+        saved_conflict(PROPOSED, "download_limit_kib = 4\n")
+    }
+
+    #[test]
+    fn a_restart_keeps_an_identical_edit_after_restoring_the_original() -> io::Result<()> {
+        saved_conflict(PROPOSED, ORIGINAL)
+    }
+
     #[test]
     fn a_restart_keeps_an_edit_that_only_removed_lines() -> io::Result<()> {
-        prefix_conflict("download_limit_kib = 3\n# one\n# two\n")
+        saved_conflict(PREFIX, PROPOSED)
     }
 
     #[test]
     fn a_restart_keeps_a_prefix_after_a_third_edit() -> io::Result<()> {
-        prefix_conflict("download_limit_kib = 4\n")
+        saved_conflict(PREFIX, "download_limit_kib = 4\n")
     }
 
     #[test]
     fn a_restart_keeps_a_prefix_after_restoring_the_original() -> io::Result<()> {
-        prefix_conflict("download_limit_kib = 1\n# one\n# two\n")
+        saved_conflict(PREFIX, ORIGINAL)
     }
 
-    fn prefix_conflict(config: &str) -> io::Result<()> {
+    fn saved_conflict(mine: &str, config: &str) -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let pending = dir.path().join("config.pending");
-        fs::write(&path, "download_limit_kib = 1\n# one\n# two\n")?;
+        fs::write(&path, ORIGINAL)?;
         let mut profile = Profile::open(dir.path())?;
-        // The text of the command starts with the text of the user.
-        let mine = "download_limit_kib = 3\n# one\n";
         let edited = profile.set_limit(1, 3, |phase| match phase {
             Checked => fs::write(&path, mine),
             _ => Ok(()),
