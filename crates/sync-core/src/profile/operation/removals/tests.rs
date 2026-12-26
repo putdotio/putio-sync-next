@@ -1495,6 +1495,8 @@ fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
     for step in [Boundary::Ambiguous, Boundary::Installed] {
         let mut pair = Pair::new(&files)?;
         let request = pair.request(2)?;
+        let source = pair.source()?;
+        let read = || Ok(source.clone());
         let fetched = pair.fetch(&request, b"new")?;
         let now = SystemTime::now();
         pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
@@ -1528,6 +1530,17 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     use crate::profile::journal::tests::directory_sync::{fail, failed, set_broken};
     let mut audit = Audit::default();
 
+    fn cancel(pair: &mut Pair, request: &str, audit: &mut Audit) -> io::Result<()> {
+        let source = pair.source()?;
+        let cancelled = fail(|| {
+            pair.profile
+                .cancel(7, request, || Ok(source.clone()), |_| Ok(()))
+        });
+        assert!(failed(&cancelled.unwrap_err()));
+        assert_eq!(audit.check(pair)?, 0);
+        Ok(())
+    }
+
     let mut pair = Pair::new(&FILES)?;
     let (source, revision) = (pair.source()?, pair.profile.current()?.0);
     let profile = &mut pair.profile;
@@ -1535,6 +1548,7 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     assert!(failed(&fail(&mut prepare).unwrap_err()));
     assert_eq!(prepare()?.outcome, Outcome::Intent);
     assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    cancel(&mut pair, REQUEST, &mut audit)?;
 
     let mut pair = Pair::new(&FILES[..1])?;
     assert!(failed(&fail(|| pair.request(2)).unwrap_err()));
@@ -1545,13 +1559,7 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     assert_eq!(pair.profile.operation(7, request)?.outcome, Outcome::Intent);
     assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
     assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
-    let source = pair.source()?;
-    let cancelled = fail(|| {
-        pair.profile
-            .cancel(7, request, || Ok(source.clone()), |_| Ok(()))
-    });
-    assert!(failed(&cancelled.unwrap_err()));
-    assert_eq!(audit.check(&pair)?, 0);
+    cancel(&mut pair, request, &mut audit)?;
 
     let mut pair = Pair::new(&FILES)?;
     let requested = fail(|| pair.request(2));
