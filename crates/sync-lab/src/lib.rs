@@ -50,6 +50,8 @@ pub struct Lab {
     pub downloads: Option<(usize, Duration)>,
     /// Listen for messages about changes on put.io.
     pub events: bool,
+    /// Items and folders of a new folder pair, then of a synced one. `None` keeps the shipped ones.
+    pub limits: Option<[usize; 4]>,
     /// Each open of this folder or a descendant takes an extra 150 ms.
     pub slow: Option<PathBuf>,
     program: PathBuf,
@@ -72,6 +74,7 @@ impl Lab {
             cloud: Cloud::start(library)?,
             downloads: None,
             events: false,
+            limits: None,
             slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
@@ -182,6 +185,12 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
+    if let Some(limits) = lab.and_then(|lab| lab.limits) {
+        command.env(
+            host::LIMITS,
+            limits.map(|limit| limit.to_string()).join(" "),
+        );
+    }
     if lab.is_some_and(|lab| lab.events) {
         command.env(host::EVENTS, "1");
     }

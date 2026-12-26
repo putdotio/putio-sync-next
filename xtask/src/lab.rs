@@ -87,6 +87,17 @@ fn part(shard: &str) -> Option<(usize, usize)> {
     (1..=count).contains(&index).then(|| (index - 1, count))
 }
 
+fn order_suites(files: &mut [String]) {
+    let rank = |file: &str| match file {
+        "live" => 0,
+        "door" => 1,
+        DOWNLOADS => 2,
+        "autostart" => 3,
+        _ => 4,
+    };
+    files.sort_unstable_by(|a, b| (rank(a), a).cmp(&(rank(b), b)));
+}
+
 /// Run one part of the lab tests. The first part also runs the unit tests.
 fn test(shard: &str) -> Result<ExitCode, String> {
     let (index, count) = part(shard).ok_or(USAGE)?;
@@ -99,7 +110,7 @@ fn test(shard: &str) -> Result<ExitCode, String> {
             files.push(name.ok_or("Use UTF-8 file names.")?.to_owned());
         }
     }
-    files.sort_unstable();
+    order_suites(&mut files);
     let mut args = vec!["test", "--frozen", "--no-fail-fast", "-p", "sync-lab"];
     if index == 0 {
         args.extend(["--lib", "--bins"]);
@@ -251,7 +262,16 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, part};
+    use super::{options, order_suites, part};
+
+    #[test]
+    fn new_suites_keep_long_tests_on_separate_shards() {
+        let mut files =
+            ["door", "downloads", "edits", "large", "live", "autostart"].map(String::from);
+        order_suites(&mut files);
+        assert_eq!(files[..4], ["live", "door", "downloads", "autostart"]);
+        assert_eq!(files[4..], ["edits", "large"]);
+    }
 
     #[test]
     fn parts_count_from_one() {

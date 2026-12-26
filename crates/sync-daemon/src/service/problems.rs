@@ -1,7 +1,7 @@
 //! The list of what holds files back, and the state of each folder pair. The warning line and the
 //! counts of a status come from the same list.
 
-use super::auth::Owner;
+use super::auth::{Owner, TooLarge};
 use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Command, Files, Mode, Problem, Reason, Snapshot, State};
 use sync_core::filenames::same_text;
-use sync_core::folders::{self, Kept, RECONNECT, Reason as Cause, Taken, Twin};
+use sync_core::folders::{self, Excess, Kept, RECONNECT, Reason as Cause, Taken, Twin};
 use sync_core::profile::{EditedVersion, Profile};
 
 const ASKED: &str = "put.io asked for a pause of";
@@ -61,6 +61,51 @@ pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
             }),
         ),
     })
+}
+
+const STAYS: &str = "Files that are here stay, but no new files arrive.";
+
+/// A synced folder grew above its limit on put.io. Files here count too, also those that put.io no
+/// longer has, so the user moves things out on both sides.
+pub(super) fn large_on_putio(name: &str, found: &TooLarge) -> String {
+    let (path, excess, new) = match found {
+        TooLarge::Folder {
+            path, excess, new, ..
+        } => (path, excess, new),
+        TooLarge::Above { path, excess } => {
+            return format!(
+                "The put.io folder {} has {excess} directly in it, so Sync cannot find this folder there. {STAYS} On put.io, move some of these items into another folder. Then Sync continues by itself.",
+                path.display()
+            );
+        }
+    };
+    let what = match excess {
+        Excess::Items(_) | Excess::Paths(_) => "items",
+        Excess::Folders(_) => "folders",
+    };
+    let step = if path.parent().is_some() {
+        format!(
+            "Move {what} out of it, on put.io and here. Then Sync continues by itself. To sync what you moved, add its new folder."
+        )
+    } else {
+        // Nothing is outside of the whole account.
+        let (items, folders) = (folders::grouped(new.items), folders::grouped(new.folders));
+        format!(
+            "You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most {items} items, here too, and {folders} folders. If this is true, run \"putio-sync remove {name}\" and add each folder at the place that it has here. Files that you deleted here can come back."
+        )
+    };
+    format!(
+        "The put.io folder {} has {excess}, so Sync stopped it. {STAYS} {step}",
+        path.display()
+    )
+}
+
+/// The same for the local folder.
+pub(super) fn large_here(local: &Path, excess: Excess) -> String {
+    let local = local.display();
+    format!(
+        "There are {excess} in {local}, your own files included, so Sync stopped this folder. {STAYS} Move files that are not on put.io out of it. Then Sync continues by itself."
+    )
 }
 
 /// What put.io asked for when it refused more requests.
@@ -496,6 +541,7 @@ impl Downloads {
                 let pair = pair.filter(|_| !stopped && !shown.paused);
                 if let Some(pair) = pair {
                     let downloads = self.progress(&shown.name, pair);
+                    shown.too_large = pair.is_too_large() && downloads.running == 0;
                     shown.downloads = Some(downloads).filter(|found| *found != Default::default());
                     shown.files = pair.tally.as_ref().map(|tally| Files {
                         total: tally.total,
@@ -516,6 +562,7 @@ impl Downloads {
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
                     Some(pair) if pair.is_gone() => Some(State::Unavailable),
+                    Some(_) if shown.too_large => Some(State::Unavailable),
                     Some(pair) => Some(self.state(shown, pair, held, loaded)),
                     None => (self.is_on() && !loaded).then_some(State::Looking),
                 };

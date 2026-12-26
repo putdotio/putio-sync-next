@@ -14,7 +14,7 @@ const QUIET: Duration = Duration::from_secs(4);
 const LOCKED: &str = if cfg!(target_os = "macos") {
     "Secure storage unavailable."
 } else {
-    "Unlock secure storage"
+    "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d. If it stays closed, restart this computer."
 };
 
 struct Films {
@@ -119,6 +119,24 @@ fn a_closed_store_delays_the_sign_in_and_never_ends_the_daemon() -> io::Result<(
         daemon.kill()?;
         films.lab.cloud.take_requests();
     }
+    Ok(())
+}
+
+/// Without a place for the sign-in, nobody approves a code for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closed_keyring_fails_the_sign_in_before_the_code() -> io::Result<()> {
+    let lab = Lab::new(DAEMON, Library::new(19))?;
+    lab.set_store(Store::Locked)?;
+    let daemon = lab.daemon()?;
+    for _ in 0..2 {
+        shows(&daemon, LOCKED)?;
+        let error = daemon.call(Command::Login).unwrap_err().to_string();
+        assert_eq!(error, LOCKED);
+        assert_eq!(lab.cloud.take_requests(), [""; 0]);
+    }
+    lab.set_store(Store::Open)?;
+    daemon.sign_in(&lab.cloud)?;
     Ok(())
 }
 

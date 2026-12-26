@@ -544,6 +544,7 @@ fn listings_and_follow_up_pages_wait_for_separate_quotas() {
         window,
         downloads: None,
         clock: std::time::SystemTime::now,
+        limits: sync_core::folders::Limits::SHIPPED,
     })
     .unwrap();
     let urls = ["list?parent_id=1", "list/continue?per_page=1000", "1"]

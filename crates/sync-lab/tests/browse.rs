@@ -9,7 +9,7 @@ use sync_lab::{ACCOUNT, Lab, Library};
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const MARKER: &str = ".putio-sync-root";
 const EXPIRED: &str = "This list expired. Run the command again.";
-const TOO_LARGE: &str = "Folder scan exceeded its limit. Select a smaller folder.";
+const TOO_LARGE: &str = "The put.io folder /Films has more than 32,768 items.";
 
 fn assert_downloads(items: &[PlanItem], expected: &BTreeMap<PathBuf, u64>) {
     let found: BTreeMap<_, _> = items
@@ -94,7 +94,8 @@ fn a_large_folder_plans_in_full_until_the_scan_limit() -> io::Result<()> {
     let mut library = Library::new(220);
     let films = library.folder(0, "Films");
     library.grow(films, 100, 30_000);
-    let lab = Lab::new(DAEMON, library)?;
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.limits = Some([32_768, 4_096, 32_768, 4_096]);
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &local, films)?;

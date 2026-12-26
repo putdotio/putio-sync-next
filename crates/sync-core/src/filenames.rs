@@ -210,8 +210,15 @@ impl NameMap {
 }
 
 pub(crate) fn key(name: &str) -> String {
-    name.trim_end_matches(['.', ' '])
-        .nfd()
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
+    folded(name)
+}
+
+fn folded(name: &str) -> String {
+    name.nfd()
         .default_case_fold()
         .flat_map(char::to_uppercase)
         .nfd()
@@ -307,4 +314,44 @@ fn allocate(
         }
     }
     None
+}
+
+#[test]
+fn an_ascii_name_has_the_key_that_the_full_folding_gives_it() {
+    let all: String = (0..=127_u8).map(char::from).collect();
+    let mut names = vec![String::new(), all.clone()];
+    for a in all.chars() {
+        names.push(a.into());
+        names.extend(all.chars().map(|b| format!("{a}{b}")));
+        names.extend(
+            ["x{}", "{}x", "{}. .", "{} . "].map(|form| form.replace("{}", &a.to_string())),
+        );
+    }
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for length in (1..=255).cycle().take(5_000) {
+        let next = |_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from((seed >> 32) as u8 & 127)
+        };
+        let name: String = (0..length).map(next).collect();
+        names.push(name + [".", " ", ". .", ""][length % 4]);
+    }
+    for name in names {
+        assert_eq!(
+            key(&name),
+            folded(name.trim_end_matches(['.', ' '])),
+            "{name:?}"
+        );
+    }
+    for (ascii, other) in [
+        ("s", "\u{17f}"),
+        ("K", "\u{212a}"),
+        ("ss", "\u{df}"),
+        ("I", "\u{131}"),
+        ("Straße", "STRASSE. "),
+    ] {
+        assert_eq!(key(ascii), key(other), "{other}");
+    }
 }

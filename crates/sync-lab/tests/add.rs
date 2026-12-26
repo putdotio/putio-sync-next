@@ -367,21 +367,32 @@ fn a_too_large_folder_is_refused_and_the_others_go_on() -> io::Result<()> {
     let mut library = Library::new(26);
     let films = library.folder(0, "Films");
     let wide = library.folder(0, "Wide");
-    library.grow(wide, 100, 32_700);
+    library.grow(wide, 100, 32_669);
     let flat = library.folder(0, "Flat");
-    library.grow(flat, 0, 32_100);
+    library.grow(flat, 0, 32_768);
+    let nested = library.folder(0, "Nested");
+    library.grow(nested, 4_097, 0);
     let mut lab = Lab::new(DAEMON, library)?;
     lab.downloads = Some((2, EVERY));
     let home = lab.local("home")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     let here = home.join("films");
     apply(&daemon, &add(&daemon, films, &here)?.token)?;
-    for large in [wide, flat] {
+    let full = add(&daemon, flat, &home.join("flat"))?;
+    assert_eq!(full.total.files, 32_768);
+    for (large, text) in [
+        (wide, "The put.io folder /Wide has more than 32,768 items."),
+        (
+            nested,
+            "The put.io folder /Nested has more than 4,096 folders.",
+        ),
+    ] {
         let refusal = refused(&daemon, large, &home.join("large"))?;
-        assert_eq!(refusal, Refusal::TooLarge);
+        let help = "Choose a smaller one, or move items out of it on put.io.";
+        assert_eq!(refusal.to_string(), format!("{text} {help}"));
     }
     let warning = daemon.call(Command::Snapshot)?.warning.unwrap_or_default();
-    assert!(!warning.contains("limit"), "{warning}");
+    assert!(!warning.contains("more than"), "{warning}");
     lab.cloud.library(|library| library.file(films, "a.mkv", 5));
     wait("the other pair stopped", || here.join("a.mkv").exists());
     Ok(())

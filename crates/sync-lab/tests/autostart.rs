@@ -181,8 +181,8 @@ const MUSIC: &str = "Download /Music to ~/Music: 1 file, 10 bytes.
 ~/Music does not exist yet. Sync creates it.
 Nothing on put.io will change.
 ";
-const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger\n";
-const ENDS: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger\n";
+const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger\n";
+const ENDS: &str = "Sync ends when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger\n";
 const CLOSE: &str = "You can close this terminal.\n";
 
 #[test]
@@ -440,8 +440,8 @@ fn only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close() -> io
     fs::write(sync.home.path().join("lingers"), "")?;
     let systemd = working(&sync, "");
     let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
-    let plan = "Sync will start when this computer starts.\n";
-    let starts = "Sync starts when this computer starts.\n";
+    let plan = "Sync will start when this computer starts. After a restart, downloads may wait until you log in with your password.\n";
+    let starts = "Sync starts when this computer starts. After a restart, downloads may wait until you log in with your password.\n";
     let added = cli(&["add", "/Movies", "~/Movies", "--yes"])?;
     let end = format!("{MOVIES}{plan}Downloading. {CLOSE}{starts}");
     assert_eq!(added, done(&end));

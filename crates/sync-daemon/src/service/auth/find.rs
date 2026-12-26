@@ -72,7 +72,7 @@ impl Owner {
         auth.account().ok_or_else(signed_out)?;
         let (mut id, mut found) = (FileId::ROOT, PathBuf::from("/"));
         for part in path.split('/').filter(|part| !part.is_empty()) {
-            let files = auth.level(id).await?;
+            let files = auth.level(id, &found).await?;
             found.push(part);
             let answer = match matching(&files, part)[..] {
                 [_, _, ..] => Found::Ambiguous { path: found },

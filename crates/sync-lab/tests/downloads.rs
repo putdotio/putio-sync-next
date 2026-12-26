@@ -91,7 +91,19 @@ impl Case {
     fn wait(&self, what: &str, done: impl Fn(&Files) -> io::Result<bool>) -> io::Result<()> {
         let (mut last, mut deadline) = (0, Instant::now() + Duration::from_secs(40));
         loop {
-            let found = files(&self.local)?;
+            let found = match files(&self.local) {
+                Ok(found) => found,
+                // A move between read_dir and read invalidates the whole observation.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.local.is_dir()
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if found.len() != last {
                 (last, deadline) = (found.len(), Instant::now() + Duration::from_secs(40));
             }
@@ -1957,7 +1969,9 @@ fn a_synced_file_follows_odd_names_and_stays_without_a_usable_place() -> io::Res
         library.remove(new)?;
         library.rename(show, "Show")
     })?;
-    fs::remove_file(case.local.join(format!("4-{new}.mkv")))?;
+    let copy = format!("4-{new}.mkv");
+    fs::remove_file(case.local.join(&copy))
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot remove {copy}: {error}")))?;
     case.check(&daemon)?;
     case.synced()?;
     let plan = daemon.settled_plan("films")?;

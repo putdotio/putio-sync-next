@@ -1465,7 +1465,7 @@ fn apply_changes_nothing_while_sync_is_stopped() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::Result<()> {
-    const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger";
+    const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger";
     use std::os::unix::fs::PermissionsExt;
     let mut library = Library::new(60);
     let movies = library.folder(0, "Movies");
@@ -1486,7 +1486,7 @@ fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::
         ("n", "Nothing changed."),
         (
             "y",
-            "^CDownloading.\nSync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger",
+            "^CDownloading.\nSync ends when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger",
         ),
     ] {
         assert!(!unit.exists());

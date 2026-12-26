@@ -41,7 +41,11 @@ fn failed_tries_wait_longer_up_to_a_limit() {
         }
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(LONGEST.as_secs(), 60);
-        assert!(auth.why().unwrap().contains("Unlock secure storage"));
+        assert!(
+            auth.why()
+                .unwrap()
+                .contains(&storage(Failure::Locked).to_string())
+        );
         vault.locked.set(false);
         assert!(auth.state.begin(now));
         auth.sign_in(now).await.unwrap();

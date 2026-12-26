@@ -410,7 +410,11 @@ fn private_storage_can_recover_before_a_single_creation() -> io::Result<()> {
                     },
                 )
                 .unwrap_err();
-            assert!(error.to_string().contains("Unlock secure storage"));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&storage(Failure::Locked).to_string())
+            );
             assert_eq!(profile.runtime()?, before);
             assert!(profile.operation(7, REQUEST).is_err());
             drop(profile);

@@ -144,7 +144,11 @@ pub enum Refusal {
         pair: String,
     },
     OtherAccount,
-    TooLarge,
+    /// The put.io folder is above a limit, such as "more than 32,768 items".
+    TooLarge {
+        path: PathBuf,
+        excess: String,
+    },
     Contents {
         reason: String,
     },
@@ -223,8 +227,10 @@ impl fmt::Display for Refusal {
                 "This put.io folder is inside the one of {pair}, or holds it."
             ),
             Self::OtherAccount => f.write_str("Another put.io account uses this folder."),
-            Self::TooLarge => f.write_str(
-                "This put.io folder has more than 32,768 items or 4,096 folders. Choose a smaller one.",
+            Self::TooLarge { path, excess } => write!(
+                f,
+                "The put.io folder {} has {excess}. Choose a smaller one, or move items out of it on put.io.",
+                path.display()
             ),
             Self::Contents { reason } if reason.contains(crate::NOT_OPEN) => f.write_str(reason),
             Self::Contents { reason } => write!(f, "Sync cannot use this local folder. {reason}"),

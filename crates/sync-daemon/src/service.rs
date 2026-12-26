@@ -122,7 +122,9 @@ fn prepare(root: &Path, network: Network, headless: bool) -> io::Result<Ready> {
     };
     #[cfg(not(feature = "fixture"))]
     let catalog = None;
-    let profile = profile.with_clock(network.clock);
+    let profile = profile
+        .with_clock(network.clock)
+        .with_limits(network.limits);
     let schedule = network.downloads;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
