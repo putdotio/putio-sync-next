@@ -659,9 +659,9 @@ impl Downloads {
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let start = Instant::now();
+        let (start, limits) = (Instant::now(), profile.deadlines());
         let listing = owner.listing(profile, pair.settings.remote);
-        match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
+        match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, listing)) {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);

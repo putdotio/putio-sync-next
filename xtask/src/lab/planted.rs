@@ -34,6 +34,7 @@ const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
 const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
+const ACCESS_FILE: &str = "crates/sync-core/src/profile/operation/access.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -90,9 +91,46 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const APART: &str = "one folder with a problem never stops the others";
+const TRUTH: &str = "status says what is wrong and what Sync waits for";
+const ACCESS: &str =
+    "a downloaded file has the access of any new file there, and only once it is whole";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ACCESS,
+        name: "a downloaded file stays private",
+        file: OPERATION,
+        from: "                    self.give_access(&op, &scratch, &poll.dir, file)?;\n",
+        to: "",
+        catch: Catch::Test("access", "a_download_has_the_access_of_any_new_file_in_its_folder"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a part of a file has the access of a whole one",
+        file: OPERATION,
+        from: "            Mode::RUSR | Mode::WUSR,\n",
+        to: "            Mode::RUSR | Mode::WUSR | Mode::RGRP,\n",
+        catch: Catch::Test("access", "a_kill_around_the_change_of_access_changes_nothing"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a new version loses the access of the old one",
+        file: ACCESS_FILE,
+        from: "(old.mode() & 0o777, old.gid())",
+        to: "(0o600, old.gid())",
+        catch: Catch::Test("access", "a_new_version_keeps_the_access_of_the_old_file"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: ACCESS,
+        name: "an ACL that cannot be copied counts as none",
+        file: ACCESS_FILE,
+        from: "if copied == Ok(false) {",
+        to: "if copied != Ok(true) {",
+        catch: Catch::Test("access", "a_download_stays_private_when_its_acl_cannot_be_copied"),
+    },
     Bug {
         breaks: APPLIED,
         name: "a file that arrives ends every preview",
@@ -538,7 +576,7 @@ const BUGS: &[Bug] = &[
         breaks: PLACE,
         name: "a Sync folder inside another one is accepted",
         file: LOCAL,
-        from: "if marker(&sub)?.is_some() {",
+        from: "if nested(&sub, &path)? {",
         to: "if marker(&sub)?.is_none() && false {",
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
@@ -969,11 +1007,67 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
     },
     Bug {
+        breaks: APART,
+        name: "every 403 signs the user out",
+        file: AUTH,
+        from: "(error.kind == ErrorKind::Auth && error.status != Some(403))",
+        to: "error.kind == ErrorKind::Auth",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: APART,
+        name: "one refused folder fails the whole list",
+        file: CATALOG,
+        from: "&& !matches!(error.status, None | Some(404))",
+        to: "&& false",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "one failed question loses the known place of a folder",
+        file: DISPATCH,
+        from: "catalog.keep(known);",
+        to: "let _ = known;",
+        catch: Catch::Test("truth", "a_failed_lookup_during_a_command_changes_no_other_folder"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a status without a list has no folders",
+        file: DISPATCH,
+        from: "let Some(account) = self.account() else {\n            return Ok(None);",
+        to: "let Some(account) = self.account().filter(|_| false) else {\n            return Ok(None);",
+        catch: Catch::Test("truth", "a_sign_in_that_the_client_leaves_still_shows_the_folders"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides a broken config.toml",
+        file: SERVICE,
+        from: "let before = text.take()",
+        to: "let before = text.take().filter(|_| false)",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides the wait for put.io",
+        file: SERVICE,
+        from: "if let Ok(snapshot) = &mut reply {",
+        to: "if let (Ok(snapshot), false) = (&mut reply, true) {",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a damaged marker does not name its folder",
+        file: LOCAL,
+        from: "Err(error) if error.kind() == io::ErrorKind::Other =>",
+        to: "Err(error) if false && error.kind() == io::ErrorKind::Other =>",
+        catch: Catch::Test("truth", "a_damaged_marker_in_a_subfolder_names_that_folder"),
+    },
+    Bug {
         breaks: SIGNS,
         name: "a 403 from a server in between ends the tries",
-        file: CLIENT,
-        from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
-        to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
+        file: AUTH,
+        from: "error.code == Some(ApiCode::InvalidToken)",
+        to: "error.status == Some(403) || error.code == Some(ApiCode::InvalidToken)",
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
     Bug {
