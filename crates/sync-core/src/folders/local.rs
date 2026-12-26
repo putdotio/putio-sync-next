@@ -601,11 +601,22 @@ pub(super) fn open_folder(root: &File, path: &Path) -> io::Result<File> {
     let mut seen = std::path::PathBuf::new();
     for part in path.components() {
         seen.push(part);
-        if marker(&destination_parent(root, &seen)?)?.is_some() {
+        if nested(&destination_parent(root, &seen)?, &seen)? {
             return Err(nested_marker());
         }
     }
     destination_parent(root, path)
+}
+
+/// Whether this folder below the paired folder has a marker.
+fn nested(dir: &File, path: &Path) -> io::Result<bool> {
+    match marker(dir) {
+        Err(error) if error.kind() == io::ErrorKind::Other => Err(io::Error::other(format!(
+            "The folder {} here has a damaged .putio-sync-root file. Move that folder away, or delete the file if Sync does not use that folder.",
+            path.display()
+        ))),
+        found => found.map(|found| found.is_some()),
+    }
 }
 
 fn nested_marker() -> io::Error {
@@ -620,7 +631,7 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
         match destination_parent(root, &seen) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(seen)),
             result => {
-                if marker(&result?)?.is_some() {
+                if nested(&result?, &seen)? {
                     return Err(nested_marker());
                 }
             }
@@ -1037,7 +1048,7 @@ pub(super) fn walk(
                 if opened.ino() != stat.st_ino {
                     return Err(io::Error::other("Folder changed. Preview again."));
                 }
-                if marker(&sub)?.is_some() {
+                if nested(&sub, &path)? {
                     let nested = super::Forbidden::Nested(path.clone());
                     return Err(super::forbid(nested, nested_marker()));
                 }
