@@ -678,7 +678,7 @@ impl Run<'_, '_> {
             self.home,
             &route,
             Some(SCHEDULE),
-            false,
+            None,
             Some(log),
             &["--token-stdin"],
         )?

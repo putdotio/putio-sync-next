@@ -149,6 +149,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match (self.kind, self.status) {
             (ErrorKind::Validation, _) => "The put.io request was invalid",
+            (ErrorKind::Auth, Some(403)) => "put.io refused the request",
             (ErrorKind::Auth, _) => "put.io refused the credential",
             (ErrorKind::Api, Some(500..=599)) => "put.io is unavailable",
             (ErrorKind::Api, _) => "put.io refused the request",

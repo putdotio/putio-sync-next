@@ -27,12 +27,18 @@ impl Left {
     }
 
     /// Whether a new pair of this local folder can use the private folder.
-    pub(crate) fn fits(&self, account: u64, local: &Path, profile: &Path) -> bool {
+    pub(crate) fn fits(&self, account: u64, local: &Path, profile: &Path) -> io::Result<bool> {
+        if self.account != account {
+            return Ok(false);
+        }
         let open = || {
             let (_, root) = Root::inspect(local, profile, Some(&self.root))?;
             self.staging.open(&root, &File::open(profile)?)
         };
-        self.account == account && open().is_ok()
+        match open() {
+            Err(error) if super::is_waiting(&error) => Err(error),
+            result => Ok(result.is_ok()),
+        }
     }
 
     /// Delete the private folder once it is empty. Return whether it is gone.
@@ -64,20 +70,32 @@ impl Bindings {
         left
     }
 
-    /// Let new pairs use the private folders that are still in their local folders.
-    pub(crate) fn claim(&mut self, left: &[Left], accounts: &Accounts, profile: &Path) {
+    /// Let new pairs use the private folders that are still in their local folders. A pair that is
+    /// the same in `previous` can wait to open, and needs nothing.
+    pub(crate) fn claim(
+        &mut self,
+        previous: &Self,
+        left: &[Left],
+        accounts: &Accounts,
+        profile: &Path,
+    ) -> io::Result<()> {
         for (account, pairs) in &mut self.0 {
             for (name, binding) in pairs {
                 let pair = accounts.get(account).and_then(|all| all.pairs.get(name));
-                let Some(pair) = pair.filter(|_| binding.staging.is_none()) else {
+                let before = previous.0.get(account).and_then(|all| all.get(name));
+                let new = binding.staging.is_none() && before != Some(&*binding);
+                let Some(pair) = pair.filter(|_| new) else {
                     continue;
                 };
-                let found = left
-                    .iter()
-                    .find(|left| left.fits(*account, &pair.local, profile));
-                binding.staging = found.map(|left| left.staging.clone());
+                for left in left {
+                    if left.fits(*account, &pair.local, profile)? {
+                        binding.staging = Some(left.staging.clone());
+                        break;
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     /// Whether a private folder in this folder belongs to a pair. A copy has another identity.

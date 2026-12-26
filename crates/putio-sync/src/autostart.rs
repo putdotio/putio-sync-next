@@ -31,7 +31,12 @@ pub enum State {
     Refused,
     /// It names another program or profile. The next `start` repairs it.
     Outdated,
+    /// The user forbade it with `systemctl --user mask`, so nothing here replaces the file.
+    Masked,
 }
+
+pub const ON: &str = "The start at login is on.";
+pub const OFF: &str = "The start at login is off.";
 
 /// When the system runs a registered service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +169,7 @@ impl Autostart {
 
     pub fn state(&self) -> State {
         match fs::read(&self.file) {
+            Ok(text) if text.is_empty() && cfg!(target_os = "linux") => State::Masked,
             Ok(text) if text == self.text.as_bytes() => {
                 if !manager::enabled(self) {
                     State::Disabled
@@ -182,13 +188,40 @@ impl Autostart {
         self.state() != State::Missing
     }
 
+    /// Whether `autostart on` would change this. It asks files only, so it never waits.
+    pub(crate) fn is_off(&self) -> bool {
+        match fs::metadata(&self.file) {
+            Ok(meta) => meta.is_file() && meta.len() > 0 && !manager::enabled(self),
+            Err(_) => true,
+        }
+    }
+
+    /// Whether the system of this user looks as if it can start Sync at login, without waiting.
+    pub(crate) fn possible(&self) -> bool {
+        manager::possible(self)
+    }
+
+    /// Whether Sync starts at login, for the user.
+    pub fn text(&self) -> String {
+        match self.state() {
+            State::Masked => format!("The start at login is off. {}", manager::masked()),
+            _ if self.is_off() => manager::OFF.into(),
+            State::Outdated => "The start at login is on, but for an earlier place of Sync. To repair it, run: putio-sync start".into(),
+            State::Refused => format!("The start at login does not work, because {}", manager::odd(self)),
+            _ => ON.into(),
+        }
+    }
+
     /// The error says what to do on a system without login services. Sync works without one.
     pub(crate) fn check(&self) -> Result<Runs, Failure> {
+        if self.state() == State::Masked {
+            return Err(Failure::Failed(manager::masked()));
+        }
         manager::check(self).map(|()| self.runs())
     }
 
     /// When the system runs this service.
-    pub(crate) fn runs(&self) -> Runs {
+    pub fn runs(&self) -> Runs {
         if self.lingers() == Some(true) {
             Runs::Always
         } else {
@@ -266,6 +299,9 @@ impl Autostart {
     /// End the start at login. A running daemon goes on.
     pub fn remove(&self) -> Result<(), Failure> {
         manager::unregister(self);
+        if self.state() == State::Masked {
+            return Ok(());
+        }
         match fs::remove_file(&self.file) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 let path = self.file.display();
@@ -290,7 +326,7 @@ impl Autostart {
 
 #[cfg(target_os = "macos")]
 mod manager {
-    use super::{Autostart, Failure, label, quiet, tool};
+    use super::{Autostart, Failure, LABEL, label, quiet, tool};
     use std::time::Duration;
 
     pub const ENDING: &str = ".plist";
@@ -358,8 +394,27 @@ mod manager {
         )
     }
 
+    pub const OFF: &str = NOT_YET;
+    const NOT_YET: &str = "The start at login is not available on macOS yet.";
+
+    /// The lab still follows a real login.
     pub fn check(_: &Autostart) -> Result<(), Failure> {
-        Ok(())
+        match LABEL.get() {
+            Some(_) => Ok(()),
+            None => Err(Failure::Failed(NOT_YET.into())),
+        }
+    }
+
+    pub fn possible(_: &Autostart) -> bool {
+        false
+    }
+
+    pub fn masked() -> String {
+        NOT_YET.into()
+    }
+
+    pub fn odd(_: &Autostart) -> String {
+        NOT_YET.into()
     }
 
     pub fn enabled(_: &Autostart) -> bool {
@@ -432,6 +487,7 @@ mod manager {
     use super::{Autostart, Failure, ask, label, quiet, tool};
     use crate::service::unreached;
     use std::fs;
+    use std::path::{Path, PathBuf};
 
     pub const ENDING: &str = ".service";
     const SYSTEMCTL: &str = "systemctl";
@@ -464,32 +520,78 @@ mod manager {
                     Some(why) => why,
                 }
             }
-            _ => "this system has no systemd for your user",
+            _ => {
+                "this system has no systemd for your user. Run \"putio-sync start\" after each login."
+            }
         };
         Err(Failure::Failed(format!(
-            "Sync cannot start at login by itself, because {why}. Run \"putio-sync start\" after each login."
+            "Sync cannot start at login by itself, because {why}"
         )))
     }
 
-    /// Why systemd cannot reach the keyring that has the sign-in of the running Sync. Without an
-    /// answer Sync stays where it is, because there it can read its sign-in.
+    pub const OFF: &str = "The start at login is off. To turn it on, run: putio-sync autostart on";
+
+    pub fn possible(service: &Autostart) -> bool {
+        let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+            return false;
+        };
+        let bus = format!("{BUS}unix:path={}", run.join("bus").display());
+        !is_odd(service)
+            && run.join("systemd/private").exists()
+            && unreachable(service, &bus).is_none()
+    }
+
+    pub fn masked() -> String {
+        let unit = unit();
+        format!("You masked its service. To allow it again, run: systemctl --user unmask {unit}")
+    }
+
+    fn is_odd(service: &Autostart) -> bool {
+        service.program.contains(['"', '\'', '\\'])
+    }
+
+    pub fn odd(service: &Autostart) -> String {
+        let path = &service.program;
+        format!(
+            "systemd does not accept a quote or a backslash in \"{path}\". Move Sync to a folder without them, then run \"putio-sync stop\" and \"putio-sync start\"."
+        )
+    }
+
+    const BUS: &str = "DBUS_SESSION_BUS_ADDRESS=";
+
+    /// Why a Sync that systemd starts cannot read the sign-in of the running one, and what helps.
+    /// Without an answer Sync stays where it is, because there it has its sign-in.
     fn unreachable(service: &Autostart, systemd: &str) -> Option<&'static str> {
         let id = match sync_client::process(&service.profile) {
             Err(error) if unreached(&error) => return None,
             id => id,
         };
-        let Ok(own) = id.and_then(|id| fs::read(format!("/proc/{id}/environ"))) else {
-            return Some("the D-Bus session of the running Sync is unknown");
+        let read = |id, what| fs::read(format!("/proc/{id}/{what}"));
+        let Ok((args, own)) = id.and_then(|id| Ok((read(id, "cmdline")?, read(id, "environ")?)))
+        else {
+            return Some(
+                "the D-Bus session of the running Sync is unknown. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
+            );
         };
+        if args
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--token-stdin")
+        {
+            return Some(
+                "its sign-in came from standard input and is not saved. Sync can save one only with a keyring, such as GNOME Keyring. If you have one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".",
+            );
+        }
         let own = String::from_utf8_lossy(&own);
         let own = own.split('\0').find_map(bus)?;
         let same = systemd.lines().find_map(bus) == Some(own);
-        (!same).then_some("it runs in its own D-Bus session, which systemd cannot reach")
+        (!same).then_some(
+            "it runs in its own D-Bus session, which systemd cannot reach. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
+        )
     }
 
     /// The address in one line of an environment. Its `guid` only names the running bus.
     fn bus(line: &str) -> Option<&str> {
-        let address = line.strip_prefix("DBUS_SESSION_BUS_ADDRESS=")?;
+        let address = line.strip_prefix(BUS)?;
         address.split(",guid=").next().filter(|bus| !bus.is_empty())
     }
 
@@ -499,7 +601,7 @@ mod manager {
     }
 
     pub fn refuses(service: &Autostart) -> bool {
-        service.program.contains(['"', '\'', '\\']) && {
+        is_odd(service) && {
             let mut command = tool(
                 SYSTEMCTL,
                 &["--user", "show", "--property=LoadState", &unit()],
@@ -511,10 +613,8 @@ mod manager {
 
     pub fn refused(service: &Autostart) -> String {
         if refuses(service) {
-            let path = &service.program;
-            format!(
-                "Sync runs now, but it will not start at login, because systemd does not accept a quote or a backslash in \"{path}\". Move Sync to a folder without them, then run \"putio-sync stop\" and \"putio-sync start\"."
-            )
+            let why = odd(service);
+            format!("Sync runs now, but it will not start at login, because {why}")
         } else {
             format!(
                 "Sync runs now, but systemd did not start its service, so it may not start at login. To see why, run: systemctl --user status {}",
@@ -526,7 +626,7 @@ mod manager {
     pub fn register(_: &Autostart) -> Result<(), Failure> {
         reload();
         if !quiet(SYSTEMCTL, &["--user", "enable", &unit()]) {
-            return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login.".into()));
+            return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
         }
         Ok(())
     }
@@ -537,8 +637,12 @@ mod manager {
         Some(text == "Linger=yes")
     }
 
-    pub fn active(_: &Autostart) -> Option<bool> {
-        ask(SYSTEMCTL, &["--user", "is-active", &unit()]).map(|(active, _)| active)
+    pub fn active(service: &Autostart) -> Option<bool> {
+        let (active, text) = ask(SYSTEMCTL, &["--user", "is-active", &unit()])?;
+        // Without its variables, as after `sudo -u`, systemctl cannot reach a systemd that runs.
+        let hidden =
+            text.is_empty() && Path::new(&format!("/run/user/{}/systemd", service.user)).exists();
+        (active || !hidden).then_some(active)
     }
 
     pub fn running(_: &Autostart) -> bool {
@@ -600,6 +704,17 @@ fn a_repair_follows_the_program_and_never_adds_a_service() -> io::Result<()> {
         assert_eq!(read(1)?.trim_end(), r#"/home/x/"quoted" \ name"#);
     }
     fs::remove_dir_all(folder)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_says_that_it_has_no_start_at_login_yet() {
+    let service = sample(Path::new("/unused"));
+    let failure = service.check().expect_err("no start at login");
+    let text = "The start at login is not available on macOS yet.";
+    assert_eq!((failure.code(), failure.text()), (1, text));
+    assert_eq!(service.text(), text);
+    assert!(!service.possible());
 }
 
 #[cfg(target_os = "linux")]

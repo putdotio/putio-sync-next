@@ -226,6 +226,7 @@ impl fmt::Display for Refusal {
             Self::TooLarge => f.write_str(
                 "This put.io folder has more than 32,768 items or 4,096 folders. Choose a smaller one.",
             ),
+            Self::Contents { reason } if reason.contains(crate::NOT_OPEN) => f.write_str(reason),
             Self::Contents { reason } => write!(f, "Sync cannot use this local folder. {reason}"),
             Self::Drive { format } => write!(
                 f,

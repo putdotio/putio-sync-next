@@ -16,7 +16,7 @@ use tear_host::{
 const PAIR: &str = "films";
 const HIDDEN: &str = "listing-hides-an-item";
 const UNMARKED: [&str; 1] = ["Restore the original"];
-const DAMAGED: &str = "Check the folder marker.";
+const DAMAGED: &str = "has a damaged .putio-sync-root file";
 const NESTED: &str = "Move the nested Sync folder";
 const EXPIRED: &str = "Preview expired.";
 

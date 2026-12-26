@@ -9,11 +9,15 @@ use crate::terminal::{say, visible};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
-use std::{env, fs};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 use sync_client::{
-    Addition, Amount, Answer, Changed, Command, EXPIRED, Found, Refusal, Removal, Review, Skipped,
-    Snapshot,
+    Addition, Amount, Answer, Changed, Command, EXPIRED, Found, NOT_OPEN, Refusal, Removal, Review,
+    Skipped, Snapshot,
 };
+
+/// How long `add` and `apply` wait for a folder to open.
+const OPENS: Duration = Duration::from_secs(5 * 60);
 
 fn failed(text: impl ToString) -> Failure {
     Failure::Failed(one_line(&text.to_string()))
@@ -306,6 +310,41 @@ fn unexpected() -> Failure {
     failed("Sync gave no answer to this command. Try again.")
 }
 
+/// Ask again until every folder opens. Nothing changes during the wait, so Ctrl-C can end it.
+fn once_open<T>(
+    limit: Duration,
+    mut ask: impl FnMut() -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let deadline = Instant::now() + limit;
+    let mut pause = Duration::from_millis(500);
+    let mut told = String::new();
+    loop {
+        let why = match ask() {
+            Err(Failure::Failed(why)) if why.contains(NOT_OPEN) => why,
+            done => return done,
+        };
+        if Instant::now() >= deadline {
+            let minutes = count(limit.as_secs() / 60, "minute");
+            return Err(failed(format!(
+                "{why} Then run the same command again. Nothing changed in {minutes}."
+            )));
+        }
+        let text = if cfg!(target_os = "macos") {
+            "macOS may ask about \"sync-daemon\" on the screen. Waiting for your answer...".into()
+        } else {
+            let folder = why.split(NOT_OPEN).next().unwrap_or_default();
+            format!("{folder}{NOT_OPEN} Waiting for the drive or network share...")
+        };
+        if told != text {
+            say(&text)?;
+            told = text;
+        }
+        thread::sleep(pause);
+        // Each question about config.toml lists folders on put.io.
+        pause = (pause * 2).min(Duration::from_secs(5));
+    }
+}
+
 pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<(), Failure> {
     check_filled(&[remote, local])?;
     check_terminal(yes)?;
@@ -318,12 +357,15 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         _ => return Err(unexpected()),
     };
     let account = found.account.ok_or_else(unexpected)?;
-    let mut added = service.send(Command::Add {
-        account,
-        remote,
-        local,
+    let added = once_open(OPENS, || {
+        let local = local.clone();
+        answer(&mut service.send(Command::Add {
+            account,
+            remote,
+            local,
+        })?)
     })?;
-    let Answer::Add(added) = answer(&mut added)? else {
+    let Answer::Add(added) = added else {
         return Err(unexpected());
     };
     say(&summary(&added))?;
@@ -352,7 +394,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     };
     // The folder pair is saved, so nothing after this is a failure of `add`.
     let Some(offer) = login else {
-        return say(&closing(service, started, None));
+        return say(&closing(service, started, service.complete()));
     };
     let login = offer.and_then(|_| service.hand_over());
     let off = match service.status() {
@@ -405,8 +447,8 @@ fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {
 pub fn edits(service: &Service, yes: bool) -> Result<(), Failure> {
     check_terminal(yes)?;
     loop {
-        let mut seen = service.send(Command::Review)?;
-        let seen = match answer(&mut seen)? {
+        let seen = once_open(OPENS, || answer(&mut service.send(Command::Review)?))?;
+        let seen = match seen {
             Answer::Unchanged => return say("Nothing to apply."),
             Answer::Missing => {
                 say("config.toml is missing. Sync still has its last text, with your comments.")?;
@@ -464,6 +506,19 @@ pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
     }
     apply(|command| link.send(command), removed.token)?;
     say("Removed. Both copies stay.")
+}
+
+#[test]
+fn a_wait_for_a_folder_ends_with_its_reason() {
+    let mut asked = 0;
+    let seen = once_open(Duration::from_millis(700), || {
+        asked += 1;
+        Err::<(), _>(failed(format!("/films {NOT_OPEN} Check the drive.")))
+    });
+    let text = "/films does not open yet. Check the drive. Then run the same command again. Nothing changed in 0 minutes.";
+    assert_eq!((seen, asked), (Err(failed(text)), 3));
+    let other = once_open(OPENS, || Err::<(), _>(failed("No.")));
+    assert_eq!(other, Err(failed("No.")));
 }
 
 #[test]

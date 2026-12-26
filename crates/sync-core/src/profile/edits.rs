@@ -163,7 +163,7 @@ impl Profile {
             return Ok(());
         };
         let saved = match filters {
-            true => self.return_files(),
+            true => self.return_changed(&text),
             false => Ok(()),
         };
         let saved = saved.and_then(|()| self.commit(text, self.bindings.clone()));

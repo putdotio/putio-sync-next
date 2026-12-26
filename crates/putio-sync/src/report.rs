@@ -28,7 +28,7 @@ pub struct Status {
     pub message: Option<String>,
     pub signed_in: Option<bool>,
     pub user: Option<String>,
-    /// `None` until Sync has checked them.
+    /// `None` while nobody is signed in.
     pub folders: Option<Vec<Folder>>,
     pub problems: Option<u64>,
 }

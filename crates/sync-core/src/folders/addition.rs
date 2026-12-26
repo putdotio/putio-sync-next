@@ -111,13 +111,22 @@ pub(super) fn unusable(path: &Path, error: io::Error) -> io::Error {
 }
 
 /// The marker and the identity of a local folder that Sync used before.
-pub(crate) fn known(local: &Path, profile: &Path) -> Option<(String, Vec<u8>, File)> {
-    let (root, dir) = Root::inspect(local, profile, None).ok()?;
-    Some((root.marker.clone()?, root.key().ok()?, dir))
+pub(crate) fn known(local: &Path, profile: &Path) -> io::Result<Option<(String, Vec<u8>, File)>> {
+    let (root, dir) = match Root::inspect(local, profile, None) {
+        Err(error) if super::is_waiting(&error) => return Err(error),
+        Err(_) => return Ok(None),
+        Ok(found) => found,
+    };
+    let key = root.key().ok();
+    Ok(root.marker.zip(key).map(|(marker, key)| (marker, key, dir)))
 }
 
 /// Follow the links in a path that the user typed. The end of the path can be missing.
 pub fn place(path: &Path) -> io::Result<PathBuf> {
+    super::door::open(path, place_now)
+}
+
+fn place_now(path: &Path) -> io::Result<PathBuf> {
     let invalid = |reason| forbid(reason, io::Error::other("Choose another folder path."));
     let usable = |path: &Path| {
         path.to_str()
@@ -158,9 +167,14 @@ pub fn place(path: &Path) -> io::Result<PathBuf> {
 
 /// The folder itself, or the closest one above it that exists.
 pub(crate) fn nearest(local: &Path) -> io::Result<File> {
-    let mut existing = local.ancestors().map(File::open);
-    let found = existing.find_map(Result::ok);
-    found.ok_or_else(|| io::ErrorKind::NotFound.into())
+    for folder in local.ancestors() {
+        match super::door::open(folder, |folder| File::open(folder)) {
+            Err(error) if super::is_waiting(&error) => return Err(error),
+            Err(_) => (),
+            found => return found,
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 /// Refuse a drive that cannot hold unfinished downloads: its file numbers change, or it has no

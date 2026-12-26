@@ -40,6 +40,7 @@ on:
       - '!crates/sync-daemon/src/service/auth/media/tests/**'
       - crates/sync-daemon/tests/apfs.rs
       - crates/sync-daemon/tests/apfs/**
+      - crates/sync-lab/tests/door.rs
       - crates/sync-lab/tests/short.rs
       - crates/sync-testkit/Cargo.toml
       - crates/sync-testkit/src/api.rs
@@ -117,6 +118,12 @@ jobs:
           cargo test --frozen -p sync-lab --test short -- --exact a_folder_that_macos_refuses_has_its_own_advice \
             | tee "$RUNNER_TEMP/refused.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/refused.log"
+      - name: Go on while a folder does not open
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-lab --test door
       - name: Exercise disposable APFS images and negative controls
         env:
           CARGO_NET_OFFLINE: 'true'

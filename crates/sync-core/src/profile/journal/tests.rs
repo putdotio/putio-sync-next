@@ -351,7 +351,7 @@ pub(in crate::profile) mod directory_sync {
     pub(in crate::profile) fn failed(error: &std::io::Error) -> bool {
         let error = error.get_ref().and_then(|error| error.downcast_ref());
         matches!(error, Some(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == ffi::SQLITE_IOERR_DIR_FSYNC)
+            if error.extended_code.get() == ffi::SQLITE_IOERR_DIR_FSYNC)
     }
 }
 

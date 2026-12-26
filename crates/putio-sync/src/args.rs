@@ -15,6 +15,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("restore", "Sign in again with the saved sign-in"),
     ("start", "Start Sync, also after \"stop\""),
     ("stop", "End Sync and keep it off until \"start\""),
+    ("autostart [on|off]", "Start Sync at login, or not"),
     ("status [--json]", "Show what Sync does now"),
     ("problems [--json]", "Show what holds files back"),
     ("plan NAME", "Show what Sync would change"),

@@ -17,6 +17,14 @@ use sync_lab::{Library, host};
 
 const WHILE_LOGGED_IN: &str = "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger";
 
+fn plan(always: bool) -> &'static str {
+    if always {
+        "Sync will start when this computer starts."
+    } else {
+        "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
+    }
+}
+
 struct Login {
     sync: Installed,
     again: String,
@@ -96,7 +104,15 @@ impl Login {
     }
 
     fn state(&self) -> io::Result<String> {
-        Ok(self.cli(&["autostart", "state"])?.out.trim_end().to_owned())
+        let text = self.cli(&["autostart"])?.out;
+        Ok(match &*text {
+            text if text.starts_with("The start at login is on.") => "Installed",
+            text if text.contains("is on, but for an earlier place") => "Outdated",
+            text if text.contains("does not work, because systemd") => "Refused",
+            _ if cfg!(target_os = "linux") && known()? => "Disabled",
+            _ => "Missing",
+        }
+        .into())
     }
 
     /// What the system runs under the name of the service.
@@ -269,10 +285,10 @@ impl Login {
             self.wrap()?;
             self.ok(&["start"])?;
             if to == &quoted {
-                let install = self.cli(&["autostart", "install"])?;
-                assert_eq!(install.code, Some(0), "{install:?}");
+                let install = self.cli(&["autostart", "on"])?;
+                assert_eq!(install.code, Some(1), "{install:?}");
                 let cause = "does not accept a quote or a backslash";
-                assert!(install.out.contains(cause), "{install:?}");
+                assert!(install.err.contains(cause), "{install:?}");
                 assert!(!self.supervised()?);
                 assert_eq!(self.state()?, "Refused");
             }
@@ -298,7 +314,9 @@ impl Login {
         let bytes = cloud.library(|library| library.bytes(here))?;
         fs::write(local.join("here.mkv"), bytes)?;
         self.ok(&["stop"])?;
-        self.ok(&["autostart", "remove"])?;
+        self.ok(&["autostart", "off"])?;
+        // As if the user never chose, so that `add` offers it.
+        fs::remove_file(self.sync.profile().join("login.off"))?;
         self.ok(&["start"])?;
         if !interrupted {
             self.sync.sign_in()?;
@@ -335,11 +353,7 @@ impl Login {
         } else {
             format!("Downloading.\n{WHILE_LOGGED_IN}\n")
         };
-        let plan = if always {
-            "Sync will start when this computer starts."
-        } else {
-            "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
-        };
+        let plan = plan(always);
         let end = format!("{plan}\n{end}");
         assert!(added.out.ends_with(&end), "{added:?}");
         assert_eq!(self.state()?, "Installed");
@@ -357,7 +371,31 @@ impl Login {
             "{requests:?}"
         );
         self.login()?;
-        self.running("no service at the login after add")?;
+        let service = self.running("no service at the login after add")?;
+        let hint = "To turn it on, run: putio-sync autostart on";
+        let hinted = || Ok(self.cli(&["status"])?.out.contains(hint));
+        assert!(!hinted()?);
+        let unit = format!("{LABEL}.service");
+        let mut disable = Process::new("systemctl");
+        assert!(
+            disable
+                .args(["--user", "disable", &unit])
+                .output()?
+                .status
+                .success()
+        );
+        wait("status does not name autostart on", hinted)?;
+        self.ok(&["autostart", "on"])?;
+        assert_eq!(self.running("on changed the service")?, service);
+        assert!(!hinted()?);
+        // Without its variables systemctl does not see the service that it runs.
+        let mut blind = self.command(&["start"]);
+        blind
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        let blind = answer(blind.spawn()?)?;
+        assert_eq!(blind.code, Some(0), "{blind:?}");
+        assert_eq!(blind.out.contains("You can close"), always, "{blind:?}");
         self.ok(&["remove", &name.replace(' ', "-"), "--yes"])?;
         Ok(())
     }
@@ -444,7 +482,7 @@ fn alive(program: &str) -> io::Result<bool> {
 impl Drop for Login {
     fn drop(&mut self) {
         let _ = self.cli(&["stop"]);
-        let _ = self.cli(&["autostart", "remove"]);
+        let _ = self.cli(&["autostart", "off"]);
         let _ = forget();
     }
 }
@@ -499,25 +537,24 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     assert!(!login.supervised()?);
     assert_eq!(login.state()?, "Missing", "start added a service");
     let first = login.sync.services()?;
-    let hint = format!("{WHILE_LOGGED_IN}\n");
     let always = cfg!(target_os = "macos") || lingers()?;
-    let hint = done(if always { "" } else { &hint });
-    assert_eq!(login.cli(&["autostart", "install"])?, hint);
+    let hint = done(&format!("The start at login is on.\n{}\n", plan(always)));
+    assert_eq!(login.cli(&["autostart", "on"])?, hint);
     assert_eq!(login.state()?, "Installed");
     let handed = login.running("install does not hand the daemon over")?;
     assert_ne!(first, [handed]);
-    assert_eq!(login.cli(&["autostart", "install"])?, hint);
+    assert_eq!(login.cli(&["autostart", "on"])?, hint);
     assert_eq!(login.running("a second install ends the service")?, handed);
 
     for delay in [0, 40, 120, 250, 500] {
         login.ok(&["stop"])?;
         wait("remove leaves the agent of a stopped service", || {
-            login.ok(&["autostart", "remove"])?;
+            login.ok(&["autostart", "off"])?;
             Ok(!known()?)
         })?;
         login.ok(&["start"])?;
         assert!(!login.supervised()?);
-        let mut install = login.spawn(&["autostart", "install"])?;
+        let mut install = login.spawn(&["autostart", "on"])?;
         thread::sleep(Duration::from_millis(delay));
         install.kill()?;
         install.wait()?;
@@ -525,7 +562,7 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
         assert!(status.code == Some(0) || status == off(IDLE), "{status:?}");
         login.ok(&["start"])?;
         login.sync.settles("not one service after a kill", 1)?;
-        assert_eq!(login.cli(&["autostart", "install"])?, hint);
+        assert_eq!(login.cli(&["autostart", "on"])?, hint);
         login.running("no service after a killed install")?;
     }
 
@@ -640,7 +677,7 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     }
 
     let service = login.running("no service before the removal")?;
-    login.ok(&["autostart", "remove"])?;
+    login.ok(&["autostart", "off"])?;
     assert_eq!(login.state()?, "Missing");
     assert_eq!(login.sync.services()?, [service], "remove ended Sync");
     login.login()?;
