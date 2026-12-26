@@ -291,12 +291,8 @@ fn profiles() {
             store.expect_item(&profile, true);
             store.expect_denial(open(&profile), Failure::Unreadable);
         }
-        "quiet" => {
-            #[cfg(target_os = "macos")]
-            keychain::expect_quiet_reads();
-            #[cfg(target_os = "linux")]
-            assert_eq!(a.load_quietly().err(), Some(Failure::Locked));
-        }
+        #[cfg(target_os = "linux")]
+        "quiet" => assert_eq!(a.load_quietly().err(), Some(Failure::Locked)),
         "locked" => {
             uploads::locked(&first, &second);
             assert!(matches!(upload_slot().load(), Err(Failure::Locked)));

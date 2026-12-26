@@ -71,7 +71,7 @@ pub(super) fn failure(error: &keyring::Error, status: impl FnOnce() -> Option<u3
 }
 
 /// `None` for the entries of tests.
-pub(super) fn item(entry: &keyring::Entry) -> Option<&MacCredential> {
+fn item(entry: &keyring::Entry) -> Option<&MacCredential> {
     entry.get_credential().downcast_ref()
 }
 
@@ -83,16 +83,24 @@ pub(super) fn save(entry: &keyring::Entry, text: &str) -> Result<(), Failure> {
     };
     // The error of a save can hide why the present entry stays as it is.
     match (entry.get_password().map_err(Failure::from), item(entry)) {
-        (Err(Failure::Unreadable), Some(item)) => remove(item)?,
+        (Err(Failure::Unreadable), Some(item)) => delete(item)?,
         (Err(Failure::Locked), _) => return Err(Failure::Locked),
         _ => return Err(error.into()),
     }
     Ok(entry.set_password(text)?)
 }
 
-/// Delete this entry without reading it. That needs no dialog, also when another build saved it.
-pub(super) fn remove(item: &MacCredential) -> Result<(), Failure> {
+/// Remove without a dialog.
+pub(super) fn remove(entry: &keyring::Entry) -> Result<(), Failure> {
     let _quiet = quiet()?;
+    match item(entry) {
+        Some(item) => delete(item),
+        None => Ok(entry.delete_credential()?),
+    }
+}
+
+/// Delete this entry without reading it. That also works when another build saved it.
+fn delete(item: &MacCredential) -> Result<(), Failure> {
     let length = |text: &str| u32::try_from(text.len()).map_err(|_| Failure::Invalid);
     let (service, account) = (&item.service, &item.account);
     let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)
@@ -113,10 +121,7 @@ pub(super) fn remove(item: &MacCredential) -> Result<(), Failure> {
         )
     };
     if result != 0 {
-        return match Failure::from(decode_error(Error::from_code(result))) {
-            Failure::Missing => Ok(()),
-            failure => Err(failure),
-        };
+        return Err(decode_error(Error::from_code(result)).into());
     }
     // SAFETY: A successful search returns one retained item.
     let found = unsafe { CFType::wrap_under_create_rule(found) };
@@ -132,7 +137,77 @@ pub(super) fn remove(item: &MacCredential) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{OsVault, Vault};
     use super::*;
+    use keyring::credential::CredentialApi;
+    use putio_sdk::{AccessToken, Session};
+    use std::sync::Mutex;
+
+    /// Notes for each call whether the Keychain could open a dialog. It never uses a Keychain.
+    #[derive(Default)]
+    struct Probe(Mutex<Vec<(&'static str, bool)>>);
+
+    impl Probe {
+        fn note(&self, call: &'static str) -> keyring::Error {
+            let allowed = SecKeychain::user_interaction_allowed().unwrap();
+            self.0.lock().unwrap().push((call, allowed));
+            keyring::Error::NoEntry
+        }
+    }
+
+    impl CredentialApi for Probe {
+        fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
+            Err(self.note("set"))
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            Err(self.note("get"))
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            Err(self.note("delete"))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Whether dialogs are allowed is a setting of the whole process, so this test runs alone in one.
+    #[test]
+    fn no_vault_call_can_open_a_dialog() {
+        const ALONE: &str = "SYNC_DIALOG_PROBE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "service::auth::vault::macos::tests::no_vault_call_can_open_a_dialog";
+            let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
+            let probe = probe.args(["--exact", name]).env(ALONE, "1").output();
+            let text = String::from_utf8(probe.unwrap().stdout).unwrap();
+            assert!(text.contains("test result: ok. 1 passed"), "{text}");
+            return;
+        }
+        let allowed = || SecKeychain::user_interaction_allowed().unwrap();
+        assert!(allowed());
+        let guard = quiet().unwrap();
+        assert!(!allowed());
+        assert!(quiet().unwrap().is_none());
+        drop(guard);
+
+        let entry = keyring::Entry::new_with_credential(Box::new(Probe::default()));
+        let vault = OsVault(entry);
+        let session = Session {
+            user_id: 7,
+            token_id: 8,
+        };
+        let token = AccessToken::new("synthetic".into()).unwrap();
+        assert_eq!(vault.load_quietly().err(), Some(Failure::Missing));
+        assert_eq!(vault.load().err(), Some(Failure::Missing));
+        assert_eq!(vault.save(&session, &token), Err(Failure::Missing));
+        assert_eq!(vault.remove(), Ok(()));
+        assert!(allowed());
+        let probe = vault.0.get_credential().downcast_ref::<Probe>().unwrap();
+        let calls = ["get", "get", "set", "get", "delete"];
+        assert_eq!(*probe.0.lock().unwrap(), calls.map(|call| (call, false)));
+    }
 
     #[test]
     fn a_denial_is_a_lock_or_an_entry_of_another_build() {

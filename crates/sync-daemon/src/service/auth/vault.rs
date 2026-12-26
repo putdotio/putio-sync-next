@@ -112,12 +112,12 @@ impl Vault for OsVault {
 
     fn remove(&self) -> Result<(), Failure> {
         #[cfg(target_os = "macos")]
-        if let Some(item) = macos::item(&self.0) {
-            return macos::remove(item);
-        }
-        match self.0.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error.into()),
+        let removed = macos::remove(&self.0);
+        #[cfg(not(target_os = "macos"))]
+        let removed = self.0.delete_credential().map_err(Failure::from);
+        match removed {
+            Err(Failure::Missing) => Ok(()),
+            removed => removed,
         }
     }
 

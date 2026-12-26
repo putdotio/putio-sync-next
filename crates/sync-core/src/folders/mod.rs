@@ -75,9 +75,9 @@ fn advice(error: &io::Error, folder: &Path) -> Option<String> {
     refused(error, folder.display(), writes)
 }
 
-/// What helps when macOS itself refuses `shown`. Its permissions are not the cause then: macOS gives
-/// them another error (`EACCES`). `None` for every other error and system.
-pub fn refused(error: &io::Error, shown: impl std::fmt::Display, writes: bool) -> Option<String> {
+/// Whether macOS itself refused. The permissions are not the cause then: macOS gives them another
+/// error (`EACCES`). Never on another system.
+pub fn is_refused(error: &io::Error) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     let causes = std::iter::from_fn(|| {
         let this = cause?;
@@ -86,7 +86,11 @@ pub fn refused(error: &io::Error, shown: impl std::fmt::Display, writes: bool) -
     });
     let refusal = Some(rustix::io::Errno::PERM.raw_os_error());
     let mut numbers = causes.filter_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error());
-    let refused = cfg!(target_os = "macos") && numbers.any(|number| Some(number) == refusal);
+    cfg!(target_os = "macos") && numbers.any(|number| Some(number) == refusal)
+}
+
+/// What helps when macOS itself refuses the folder `shown`.
+pub fn refused(error: &io::Error, shown: impl std::fmt::Display, writes: bool) -> Option<String> {
     let (action, advice) = if writes {
         ("change", "If it is locked in Finder, unlock it there.")
     } else {
@@ -96,7 +100,7 @@ pub fn refused(error: &io::Error, shown: impl std::fmt::Display, writes: bool) -
              allow it there.",
         )
     };
-    refused.then(|| format!("macOS does not let Sync {action} {shown}. {advice}"))
+    is_refused(error).then(|| format!("macOS does not let Sync {action} {shown}. {advice}"))
 }
 
 #[test]

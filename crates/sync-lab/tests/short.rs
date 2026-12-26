@@ -549,6 +549,7 @@ fn a_folder_that_macos_refuses_has_its_own_advice() -> io::Result<()> {
     const CLOSED: &str = "macOS does not let Sync open {}. If \"sync-daemon\" is in System Settings > Privacy & Security > Files & Folders, allow it there.";
     const LOCKED: &str =
         "macOS does not let Sync change {}. If it is locked in Finder, unlock it there.";
+    const LOCKED_FILE: &str = "macOS does not let Sync change a.mkv or its folder. If one of them is locked in Finder, unlock it there.";
     let tools = tempfile::tempdir()?;
     let program = tools.path().join("sync-daemon");
     let guard = tools.path().join("guard");
@@ -564,17 +565,17 @@ fn a_folder_that_macos_refuses_has_its_own_advice() -> io::Result<()> {
     let mut library = Library::new(27);
     let remote = library.folder(0, "Films");
     let other = library.folder(0, "Music");
-    library.file(remote, "a.mkv", 1_000);
+    let film = library.file(remote, "a.mkv", 1_000);
     let mut lab = Lab::new(&program, library)?;
     lab.downloads = Some((2, Duration::from_secs(3600)));
     let local = lab.local("closed")?;
     let new = lab.local("closednew")?;
     let text = |text: &str, path: &std::path::Path| text.replace("{}", &path.to_string_lossy());
-    let flag = |flag: &str| {
+    let flag = |flag: &str, path: &std::path::Path| {
         let mut change = Process::new("/usr/bin/chflags");
         change
             .arg(flag)
-            .arg(&local)
+            .arg(path)
             .status()
             .map(|status| assert!(status.success()))
     };
@@ -603,12 +604,27 @@ fn a_folder_that_macos_refuses_has_its_own_advice() -> io::Result<()> {
     daemon.pair("films", &local, remote)?;
     settled(&daemon)?;
     assert!(matches!(add(&daemon)?, Some(Answer::Add(_))));
-    flag("uchg")?;
+    flag("uchg", &local)?;
     let seen = daemon
         .call(retry())
         .and_then(|_| problem(&daemon, Reason::ReadOnly));
-    flag("nouchg")?;
+    flag("nouchg", &local)?;
     assert_eq!(seen?.text, text(LOCKED, &local));
+
+    let file = local.join("a.mkv");
+    lab.cloud
+        .library(|library| library.overwrite(film, 2_000))?;
+    flag("uchg", &file)?;
+    let seen = daemon.call(retry()).and_then(|_| {
+        let seen = problem(&daemon, Reason::ReadOnly);
+        seen.map(|seen| (seen, fs::metadata(&file).map(|meta| meta.len())))
+    });
+    flag("nouchg", &file)?;
+    let (seen, size) = seen?;
+    assert_eq!((seen.text.as_str(), size?), (LOCKED_FILE, 1_000));
+    daemon.call(retry())?;
+    settled(&daemon)?;
+    assert_eq!(fs::metadata(&file)?.len(), 2_000);
     daemon.kill()?;
 
     fs::write(&guard, "")?;

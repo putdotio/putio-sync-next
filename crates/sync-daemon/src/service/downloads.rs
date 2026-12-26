@@ -195,10 +195,13 @@ impl Pair {
                 return problem(Reason::Failed, format!("Cannot download {name}: {error}"));
             }
             let place = place.unwrap_or(name.into_owned());
-            let folder = format!("the folder of {place}");
-            let text = folders::refused(error, &folder, true).unwrap_or_else(|| {
-                format!("Sync cannot write to {folder}. Restore write access to it.")
-            });
+            let text = if folders::is_refused(error) {
+                format!(
+                    "macOS does not let Sync change {place} or its folder. If one of them is locked in Finder, unlock it there."
+                )
+            } else {
+                format!("Sync cannot write to the folder of {place}. Restore write access to it.")
+            };
             problem(Reason::ReadOnly, text)
         });
         let later = self.later.entry(next).or_default();
