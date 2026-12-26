@@ -233,8 +233,8 @@ deeper folder trees, a change between the last check and a rename, and old profi
 
 [Removal](Removal.tla) follows one file ID through a move and a same-size content change.
 The [replay](../../crates/sync-daemon/tests/recovery/removal_trace.rs) reads the owner lock,
-journal, replica and local files across restarts. `requests` counts distinct rescan download
-IDs. `writes` counts distinct file identities observed at the moved destination.
+journal, replica and local files across restarts. `requests` counts distinct download IDs
+for the moved file's new version. `writes` counts distinct file identities observed at the moved destination.
 The model combines eligibility checks in `gate`; the trace leaves `gate` and `error` unobserved.
 
 Use `check` and `removal.jsonl` from the setup above. Expect exit `12` for `Confirmed`,
