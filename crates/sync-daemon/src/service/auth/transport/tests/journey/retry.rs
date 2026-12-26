@@ -52,7 +52,7 @@ fn failed_binding_after_private_save_keeps_the_original_claim() -> io::Result<()
                     RemoteDecision::Inspect
                 );
                 let blocked = profile
-                    .remote_update(&source, 2, "files", 2, OTHER)
+                    .remote_update(&source, 3, "files", 2, OTHER)
                     .unwrap_err();
                 assert!(blocked.to_string().contains(REQUEST));
                 assert_eq!(profile.runtime()?, cursor);
@@ -490,7 +490,7 @@ fn cancelled_wait_keeps_claim_and_never_replays() -> io::Result<()> {
             }
             check_pending(root, Phase::Bound, (0, 4))?;
             let error = Profile::open(root)?
-                .remote_update(&listing(2, b"old")?, 2, "files", 2, OTHER)
+                .remote_update(&listing(2, b"old")?, 3, "files", 2, OTHER)
                 .unwrap_err();
             assert!(error.to_string().contains(REQUEST));
             Ok(())
