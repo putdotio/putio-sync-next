@@ -231,7 +231,11 @@ impl Daemon {
             }
             thread::sleep(POLL);
         }
-        while self.call(Command::Snapshot)?.warning.as_deref() == Some(SIGNING_IN) {
+        while self
+            .call(Command::Snapshot)?
+            .warning
+            .is_some_and(|text| text.lines().any(|line| line == SIGNING_IN))
+        {
             if late() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, SIGNING_IN));
             }

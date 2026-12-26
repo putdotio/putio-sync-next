@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
 #[cfg(feature = "fixture")]
 use sync_client::request;
@@ -15,7 +15,7 @@ use sync_client::respond;
 use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, received, wire};
 use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
-use sync_core::profile::{Profile, SavePhase};
+use sync_core::profile::{Deadlines, Profile, SavePhase};
 
 const READERS: usize = 32;
 const BEAT: Duration = Duration::from_secs(5);
@@ -332,14 +332,16 @@ fn serve(
                 }
                 _ => None,
             };
-            let pending = owner
-                .glance(&profile)
+            let pending = match &command {
+                // These end at once.
+                Command::Snapshot | Command::More { .. } => owner.glance(&profile),
+                _ => owner.peek(&profile),
+            };
+            let pending = pending
                 .map(|mut snapshot| {
                     fetches.show(&profile, &mut snapshot);
                     let known = "Another command is running. This is the last known state.";
-                    for line in [&mut snapshot.warning, &mut snapshot.notice] {
-                        line.get_or_insert_with(|| known.into());
-                    }
+                    tell(&mut snapshot, known);
                     snapshot
                 })
                 .map_err(|error| error.to_string());
@@ -358,9 +360,10 @@ fn serve(
                 // Without downloads, nobody looks for edits.
                 let _ = profile.refresh();
             }
+            let limits = profile.deadlines();
             let work = owner.dispatch(&mut profile, root, command);
             let result = runtime
-                .block_on(attend(&inbox, Some(response), &pending, work))
+                .block_on(attend(&inbox, Some(response), &pending, &limits, work))
                 .map_err(str::to_owned)
                 .and_then(|result| {
                     result.map_err(|error| {
@@ -411,21 +414,24 @@ fn sign_in(
     runtime: &tokio::runtime::Runtime,
     inbox: &Inbox,
 ) -> io::Result<()> {
-    let pending = Ok(owner.glance(profile)?);
+    let pending = Ok(owner.peek(profile)?);
+    let limits = profile.deadlines();
     match runtime.block_on(attend_or_yield(
         inbox,
         None,
         &pending,
+        &limits,
         true,
         owner.sign_in(),
     )) {
         Ok(result) => result?,
         Err(_) => return Ok(()),
     }
-    let mut pending = owner.glance(profile)?;
-    pending.warning = Some("Looking for your folders on put.io...".into());
+    let mut pending = owner.peek(profile)?;
+    pending.notice.clone_from(&pending.warning);
+    tell(&mut pending, "Looking for your folders on put.io...");
     let scan = owner.resume(profile);
-    match runtime.block_on(attend(inbox, None, &Ok(pending), scan)) {
+    match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, scan)) {
         Ok(Err(error)) => Err(io::Error::other(format!("Folders paused: {error}"))),
         _ => Ok(()),
     }
@@ -751,13 +757,31 @@ impl UploadIo<'_> {
     }
 }
 
+/// Add a line that is about this moment.
+fn tell(snapshot: &mut Snapshot, line: &str) {
+    for text in [&mut snapshot.warning, &mut snapshot.notice] {
+        let before = text.take().map_or(String::new(), |text| text + "\n");
+        *text = Some(before + line);
+    }
+}
+
+fn tell_wait(snapshot: &mut Snapshot, limits: &Deadlines) {
+    let now = SystemTime::now();
+    let limit = limits.api(now).ok().flatten();
+    if let Some(wait) = limit.and_then(|at| at.duration_since(now).ok()) {
+        let asked = problems::asked(wait);
+        tell(snapshot, &format!("Waiting, because {asked}"));
+    }
+}
+
 async fn attend<T>(
     inbox: &Inbox,
     client: Option<&mut Responder>,
     pending: &sync_client::Reply,
+    limits: &Deadlines,
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
-    attend_or_yield(inbox, client, pending, false, work).await
+    attend_or_yield(inbox, client, pending, limits, false, work).await
 }
 
 /// Like [`attend`]. With `yields`, every command that needs the service cancels the work.
@@ -765,6 +789,7 @@ async fn attend_or_yield<T>(
     inbox: &Inbox,
     mut client: Option<&mut Responder>,
     pending: &sync_client::Reply,
+    limits: &Deadlines,
     yields: bool,
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
@@ -803,7 +828,13 @@ async fn attend_or_yield<T>(
         };
         let result = request.and_then(|(command, response)| {
             let cancelled = match command {
-                Command::Snapshot => return response.reply(pending.clone()).map(|()| None),
+                Command::Snapshot => {
+                    let mut reply = pending.clone();
+                    if let Ok(snapshot) = &mut reply {
+                        tell_wait(snapshot, limits);
+                    }
+                    return response.reply(reply).map(|()| None);
+                }
                 Command::Stop | Command::End => "Cancelled by stop.",
                 Command::Logout => "Cancelled by sign-out.",
                 _ => {
