@@ -1604,7 +1604,9 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     case.files(&[(2, MOVIE, b"newer"), (4, "other", b"next")])?;
     let newer = case.call(rescan(2))?.operation.expect("new version");
     assert_eq!(newer.outcome, Outcome::Committed);
+    assert_eq!(newer.remote, 2);
     assert_ne!(newer.request, first);
+    assert_ne!(newer.request, SECOND);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"newer");
     assert_eq!(fs::read(target)?, b"next");
     assert!(case.plan()?.is_empty());
@@ -2426,8 +2428,12 @@ fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
     let _owner = case.pair()?;
     let other = "b.mp4";
     let moved = "Extras/movie.mp4";
+    let first = first_download(&case)?;
     case.files(&[(2, MOVIE, b"old"), (3, other, b"other")])?;
-    assert_eq!(case.status(rescan(2))?, Outcome::Committed);
+    let second = case.call(rescan(2))?.operation.expect("second download");
+    assert_eq!(second.outcome, Outcome::Committed);
+    assert_eq!(second.remote, 3);
+    assert_ne!(second.request, first);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     assert_eq!(fs::read(case.local.join(other))?, b"other");
     assert!(case.plan()?.is_empty());
