@@ -65,6 +65,66 @@ pub(crate) fn write_error(errno: rustix::io::Errno) -> io::Error {
     }
 }
 
+/// Like [`refused`], for the folder that Sync could not open or change.
+fn advice(error: &io::Error, folder: &Path) -> Option<String> {
+    let writes = std::iter::successors(
+        error.get_ref().map(|cause| cause as &dyn std::error::Error),
+        |cause| cause.source(),
+    )
+    .any(|cause| cause.is::<WriteDenied>());
+    refused(error, folder.display(), writes)
+}
+
+/// Whether macOS itself refused. The permissions are not the cause then: macOS gives them another
+/// error (`EACCES`). Never on another system.
+pub fn is_refused(error: &io::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let causes = std::iter::from_fn(|| {
+        let this = cause?;
+        cause = this.source();
+        Some(this)
+    });
+    let refusal = Some(rustix::io::Errno::PERM.raw_os_error());
+    let mut numbers = causes.filter_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error());
+    cfg!(target_os = "macos") && numbers.any(|number| Some(number) == refusal)
+}
+
+/// What helps when macOS itself refuses the folder `shown`.
+pub fn refused(error: &io::Error, shown: impl std::fmt::Display, writes: bool) -> Option<String> {
+    let (action, advice) = if writes {
+        ("change", "If it is locked in Finder, unlock it there.")
+    } else {
+        (
+            "open",
+            "If \"sync-daemon\" is in System Settings > Privacy & Security > Files & Folders, \
+             allow it there.",
+        )
+    };
+    is_refused(error).then(|| format!("macOS does not let Sync {action} {shown}. {advice}"))
+}
+
+#[test]
+fn only_a_refusal_by_macos_gets_its_own_advice() {
+    use rustix::io::Errno;
+    let mac = cfg!(target_os = "macos");
+    let wrapped = |errno: Errno| forbid(Forbidden::Profile, write_error(errno));
+    for (error, expected) in [
+        (io::Error::from(Errno::PERM), mac),
+        (wrapped(Errno::PERM), mac),
+        (io::Error::from(Errno::ACCESS), false),
+        (wrapped(Errno::ACCESS), false),
+        (wrapped(Errno::ROFS), false),
+        (io::ErrorKind::PermissionDenied.into(), false),
+    ] {
+        assert_eq!(
+            refused(&error, "/a", false).is_some(),
+            expected,
+            "{error:?}"
+        );
+        assert_eq!(refused(&error, "/a", true).is_some(), expected, "{error:?}");
+    }
+}
+
 #[test]
 fn write_errors_preserve_the_native_reason() {
     use rustix::io::Errno;
@@ -487,8 +547,12 @@ impl Preview {
         if plan.rebind {
             for (name, pair) in &previous.pairs {
                 let other = |error: io::Error| {
-                    let reason = Forbidden::OtherPair(name.clone(), error.to_string());
-                    forbid(reason, io::Error::other(format!("{name}: {error}")))
+                    let why = advice(&error, &pair.local).unwrap_or_else(|| error.to_string());
+                    let text = format!("{name}: {why}");
+                    forbid(
+                        Forbidden::OtherPair(name.clone(), why),
+                        io::Error::other(text),
+                    )
                 };
                 // A pair that goes away or gets other folders can have lost the old ones.
                 let next = settings.pairs.get(name);

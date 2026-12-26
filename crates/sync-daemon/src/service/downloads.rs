@@ -195,8 +195,13 @@ impl Pair {
                 return problem(Reason::Failed, format!("Cannot download {name}: {error}"));
             }
             let place = place.unwrap_or(name.into_owned());
-            let text =
-                format!("Sync cannot write to the folder of {place}. Restore write access to it.");
+            let text = if folders::is_refused(error) {
+                format!(
+                    "macOS does not let Sync change {place} or its folder. If one of them is locked in Finder, unlock it there."
+                )
+            } else {
+                format!("Sync cannot write to the folder of {place}. Restore write access to it.")
+            };
             problem(Reason::ReadOnly, text)
         });
         let later = self.later.entry(next).or_default();
@@ -295,23 +300,26 @@ impl Pair {
         let closed = closed_folder(error);
         let local = &self.settings.local;
         let refused = denied(local).filter(|_| read_only(error.kind()));
-        let (reason, text) = if let Some(closed) = closed {
-            let closed = closed.display();
-            (
-                Reason::Unreadable,
-                Some(format!(
-                    "Sync cannot open the folder {closed} here, so it cannot compare any folder of {name}. Restore access to it."
-                )),
-            )
-        } else if root_was_missing(error) {
-            (Reason::FolderMissing, Some(missing_folder(local)))
-        } else if destination_was_missing(error) {
-            (Reason::FolderMissing, None)
-        } else if let Some((reason, text)) = refused {
-            (reason, Some(text))
-        } else {
-            (Reason::CannotCompare, None)
-        };
+        let (reason, text) =
+            if let Some(closed) = closed {
+                let closed = closed.display();
+                let shown =
+                    format!("the folder {closed} here, so it cannot compare any folder of {name}");
+                (
+                    Reason::Unreadable,
+                    Some(folders::refused(error, &shown, false).unwrap_or_else(|| {
+                        format!("Sync cannot open {shown}. Restore access to it.")
+                    })),
+                )
+            } else if root_was_missing(error) {
+                (Reason::FolderMissing, Some(missing_folder(local)))
+            } else if destination_was_missing(error) {
+                (Reason::FolderMissing, None)
+            } else if let Some((reason, text)) = refused {
+                (reason, Some(text))
+            } else {
+                (Reason::CannotCompare, None)
+            };
         let found = trouble(action, reason, error);
         self.aside.extend(self.next.drain(..));
         self.surveys.fail(LONGEST);

@@ -48,11 +48,14 @@ pub(super) fn denied(local: &Path) -> Option<(Reason, String)> {
     read_only(error.kind()).then(|| match std::fs::read_dir(local) {
         Err(_) => (
             Reason::Unreadable,
-            format!("Sync cannot open {shown}. Restore access to it."),
+            folders::refused(&error, &shown, false)
+                .unwrap_or_else(|| format!("Sync cannot open {shown}. Restore access to it.")),
         ),
         Ok(_) => (
             Reason::ReadOnly,
-            format!("Sync cannot write to {shown}. Restore write access to it."),
+            folders::refused(&error, &shown, true).unwrap_or_else(|| {
+                format!("Sync cannot write to {shown}. Restore write access to it.")
+            }),
         ),
     })
 }

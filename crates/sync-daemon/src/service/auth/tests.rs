@@ -293,6 +293,8 @@ pub(super) fn receipt_server(
 #[derive(Clone, Default)]
 struct Memory {
     locked: Rc<Cell<bool>>,
+    /// Another build saved the entry, so this one can only replace or remove it.
+    unreadable: Rc<Cell<bool>>,
     /// Only a password dialog opens it.
     asks: Rc<Cell<bool>>,
     /// Reads that can open a password dialog.
@@ -321,11 +323,15 @@ impl Vault for Memory {
         if self.asks.get() {
             return Err(Failure::Unavailable);
         }
+        if self.unreadable.get() {
+            return Err(Failure::Unreadable);
+        }
         vault::decode(self.saved.borrow().clone().ok_or(Failure::Missing)?)
     }
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
         self.check()?;
         self.saved.replace(Some(vault::encode(session, token)));
+        self.unreadable.set(false);
         Ok(())
     }
     fn remove(&self) -> Result<(), Failure> {

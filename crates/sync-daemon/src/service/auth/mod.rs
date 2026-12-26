@@ -71,6 +71,22 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The saved sign-in is there, but only a new one helps.
+#[derive(Debug)]
+struct Unreadable;
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "macOS does not let this version of Sync read your saved sign-in. {}",
+            state::LOGIN
+        )
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 fn storage(error: Failure) -> io::Error {
     match error {
         Failure::Missing => io::Error::new(
@@ -79,6 +95,7 @@ fn storage(error: Failure) -> io::Error {
         ),
         Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
+        Failure::Unreadable => io::Error::other(Unreadable),
         Failure::Unavailable => {
             io::Error::other("Secure storage unavailable. Check the OS credential service.")
         }

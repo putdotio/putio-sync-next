@@ -956,8 +956,8 @@ const BUGS: &[Bug] = &[
         breaks: LEAVES,
         name: "a sign-out only reads the token",
         file: VAULT,
-        from: "match self.0.delete_credential() {",
-        to: "match self.0.get_password().map(drop) {",
+        from: "let removed = self.0.delete_credential().map_err(Failure::from);",
+        to: "let removed = self.0.get_password().map(drop).map_err(Failure::from);",
         catch: Catch::Test("lifecycle", "a_sign_out_without_a_service_sends_nothing_and_resumes_nothing"),
     },
     Bug {

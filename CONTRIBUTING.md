@@ -55,7 +55,8 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
   Run it only in [CI](.github/workflows/login.yml) or on a disposable machine.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
-  These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
+  These tries never open a password dialog. Run `restore` to try at once. On Linux it allows the dialog.
+  macOS lets only the build that saved the credential read it. Another build says so. Run `login` to replace it.
   After a sign-out or a refused credential, run `login`. While Sync is stopped, it signs in after `start`.
   `start` also ends the stop without a sign-in. Then follow the reason in `status`.
   A sign-out holds after a restart, even when the store was closed. `login` or `restore` ends it.
