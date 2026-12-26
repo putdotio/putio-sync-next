@@ -538,7 +538,7 @@ const BUGS: &[Bug] = &[
         breaks: PLACE,
         name: "a Sync folder inside another one is accepted",
         file: LOCAL,
-        from: "if marker(&sub)?.is_some() {",
+        from: "if nested(&sub, &path)? {",
         to: "if marker(&sub)?.is_none() && false {",
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
