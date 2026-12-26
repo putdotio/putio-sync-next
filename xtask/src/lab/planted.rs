@@ -848,6 +848,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: FILES,
+        name: "a failed move keeps its earlier confirmation",
+        file: "crates/sync-core/src/profile/reads.rs",
+        from: "folder.moves.remove(&inode);",
+        to: "let _ = folder.moves.get(&inode);",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_failed_move_checks_the_file_again_before_retrying"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a pending move releases the name of a dependent file",
+        file: "crates/sync-core/src/profile.rs",
+        from: "poll.moves.ready.clear();\n                poll.checking = true;",
+        to: "poll.moves.ready.remove(0);\n                poll.checking = true;",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_pending_move_reserves_every_name_in_its_chain"),
+    },
+    Bug {
+        breaks: FILES,
         name: "a move replaces a file that just got the new name",
         file: MOVES,
         from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",

@@ -60,10 +60,13 @@ fn a_survey_waits_for_the_bytes_of_every_moved_file() -> io::Result<()> {
     let mut pair = Pair::with(&[A, B])?;
     pair.touch("Old/a")?;
     pair.catalog = library(&[(2, OLD, "c", b"one"), B])?;
+    let attempts = pair.profile.reads.attempts();
     assert!(pair.look()?.checking, "renamed on put.io");
     pair.profile.reads.wait_idle();
+    assert_eq!(pair.profile.reads.attempts(), attempts + 1);
     pair.check_moves()?;
     pair.look()?;
+    assert_eq!(pair.profile.reads.attempts(), attempts + 2);
     assert_eq!(pair.tree()?, tree(&[("Old/b", "other"), ("Old/c", "one")]));
 
     for (exists, bytes) in [(true, &b"one"[..]), (false, b"one"), (false, b"second")] {

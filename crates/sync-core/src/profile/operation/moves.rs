@@ -116,6 +116,8 @@ impl Profile {
                             continue;
                         }
                         Err(error) => {
+                            self.reads
+                                .attempted(root.account, &root.pair, next.file.identity);
                             scan.moves.keep(&next, failed(error));
                             continue;
                         }
@@ -156,6 +158,8 @@ impl Profile {
             for next in batch {
                 self.running()?;
                 let file = &files[&next.from];
+                self.reads
+                    .attempted(root.account, &root.pair, file.file.identity);
                 let old = file.path.parent().unwrap_or(Path::new(""));
                 let name = file.path.file_name().and_then(|name| name.to_str());
                 let name = name.ok_or_else(stale)?;

@@ -235,14 +235,14 @@ impl Reads {
         }
     }
 
-    /// Keep only confirmed moves. Return whether any move waits for the reader.
+    /// Return whether any move waits for the reader.
     /// A read that is still wanted continues.
     pub(super) fn want(
         &self,
         account: u64,
         name: &str,
         mut folder: Folder,
-        moves: &mut Vec<Move>,
+        moves: &[Move],
     ) -> io::Result<bool> {
         let key = (account, name.to_owned());
         let mut state = self.shared.lock();
@@ -254,21 +254,21 @@ impl Reads {
             .folders
             .get(&key)
             .filter(|old| old.scope == folder.scope);
-        let count = moves.len();
-        moves.retain(|next| {
+        let mut checking = false;
+        for next in moves {
             let inode = next.file.identity;
             let checked = previous.and_then(|old| old.moves.get(&inode));
             let confirmed = checked.is_some_and(|(old, ok)| *ok && old == next);
             folder.moves.insert(inode, (next.clone(), confirmed));
             if !confirmed {
+                checking = true;
                 folder.files.push_back(Unread {
                     path: next.path.clone(),
                     inode,
                     stamp: next.stamp,
                 });
             }
-            confirmed
-        });
+        }
         folder.files.retain(|file| {
             let failed = state.failed.get(&(folder.scope.clone(), file.inode));
             failed.is_none_or(|(at, since)| *at != file.stamp || since.elapsed() >= READ_AGAIN)
@@ -296,7 +296,14 @@ impl Reads {
             let reader = std::thread::Builder::new().name("reader".into());
             *thread = Some(reader.spawn(move || shared.run())?);
         }
-        Ok(moves.len() != count)
+        Ok(checking)
+    }
+
+    pub(super) fn attempted(&self, account: u64, name: &str, inode: u64) {
+        let mut state = self.shared.lock();
+        if let Some(folder) = state.folders.get_mut(&(account, name.to_owned())) {
+            folder.moves.remove(&inode);
+        }
     }
 
     /// Stop reading until released. The file being read starts again from its first byte.
@@ -313,6 +320,29 @@ impl Reads {
         }
         drop(state);
         self.shared.wake.notify_one();
+    }
+
+    /// Simulate a mapped edit: both the saved digest and any outstanding check still fit.
+    #[cfg(test)]
+    pub(super) fn hide_stamp_change(
+        &self,
+        inode: u64,
+        stamp: Stamp,
+        old: Verified,
+    ) -> io::Result<()> {
+        let mut state = self.shared.lock();
+        let folder = state.folders.get_mut(&(7, "films".into())).expect("a pair");
+        if let Some((next, _)) = folder.moves.get_mut(&inode) {
+            next.stamp = stamp;
+        }
+        let scope = folder.scope.clone();
+        drop(state);
+        self.shared.digests.save(&[Digest {
+            scope,
+            inode,
+            stamp,
+            content: old,
+        }])
     }
 
     #[cfg(test)]

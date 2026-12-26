@@ -758,9 +758,11 @@ impl Profile {
                 files,
                 moves: Default::default(),
             };
-            poll.checking |= self
-                .reads
-                .want(account, name, folder, &mut poll.moves.ready)?;
+            if self.reads.want(account, name, folder, &poll.moves.ready)? {
+                // A partial chain could release a name for a competing download.
+                poll.moves.ready.clear();
+                poll.checking = true;
+            }
         } else {
             poll.moves.ready.clear();
         }

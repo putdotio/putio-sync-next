@@ -423,6 +423,64 @@ fn a_file_follows_its_place_on_putio() -> io::Result<()> {
 }
 
 #[test]
+fn a_failed_move_checks_the_file_again_before_retrying() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one")])?;
+    let destination = pair.local.join("New");
+    let permissions = destination.metadata()?.permissions();
+    fs::set_permissions(&destination, PermissionsExt::from_mode(0o555))?;
+    if fs::File::create(destination.join("probe")).is_ok() {
+        return Ok(());
+    }
+    pair.check_moves()?;
+    let failed = pair.survey_once()?;
+    assert!(!failed.checking && !failed.again && failed.next.is_empty());
+    assert!(matches!(failed.kept[0].reason, Reason::Failed(_)));
+    let file = pair.local.join("Old/a");
+    fs::write(&file, b"two")?;
+    let stat = rustix::fs::stat(&file)?;
+    let stamp = crate::folders::Stamp::of(&stat).expect("a file");
+    let old = crate::planner::Verified::of(b"one");
+    pair.profile
+        .reads
+        .hide_stamp_change(stat.st_ino, stamp, old)?;
+    fs::set_permissions(&destination, permissions)?;
+    let attempts = pair.profile.reads.attempts();
+    let retry = pair.survey_once()?;
+    pair.profile.reads.wait_idle();
+    let settled = pair.survey_once()?;
+    assert_eq!(pair.tree()?, tree(&[("Old/a", "two")]));
+    assert!(retry.checking && !retry.again);
+    assert_eq!(pair.profile.reads.attempts(), attempts + 1);
+    assert!(!settled.checking && !settled.again && settled.next.is_empty());
+    assert_eq!(settled.kept[0].reason, Reason::Edited);
+    Ok(())
+}
+
+#[test]
+fn a_pending_move_reserves_every_name_in_its_chain() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    let first = (2, OLD, "b", &b"one"[..]);
+    pair.catalog = library(&[first, (3, OLD, "c", b"other")])?;
+    pair.check_moves()?;
+    let attempts = pair.profile.reads.attempts();
+    let listed = [first, (3, OLD, "d", b"other"), (4, OLD, "a", b"new")];
+    pair.catalog = library(&listed)?;
+    let waiting = pair.survey_once()?;
+    assert!(waiting.checking);
+    assert!(waiting.next.is_empty(), "{waiting:?}");
+    assert!(waiting.kept.is_empty(), "{waiting:?}");
+    assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
+    pair.profile.reads.wait_idle();
+    let moved = pair.survey_once()?;
+    assert!(moved.again && moved.next.is_empty());
+    assert_eq!(pair.profile.reads.attempts(), attempts + 1);
+    assert_eq!(pair.tree()?, tree(&[("Old/b", "one"), ("Old/d", "other")]));
+    assert_eq!(pair.survey()?, [Next::Download(4)]);
+    Ok(())
+}
+
+#[test]
 fn a_move_check_only_confirms_the_same_move_until_stop_or_restart() -> io::Result<()> {
     let mut pair = Pair::with(&[A])?;
     for (name, stop) in [("first", false), ("second", true), ("second", false)] {
