@@ -136,6 +136,26 @@ request and repeat `commit` with the same ID. If the plan is stale, run
 interrupted local commit. Keep both copies if verification fails.
 An unclaimed `REQUEST.stage` stays in place after cancellation. Use a fresh ID.
 
+## Check the design of one saved record per file
+
+[Records](Records.tla) is the design in [#293](https://github.com/putdotio/putio-sync-next/issues/293):
+one saved record per file and folder. Update both together. No trace connects it to code yet.
+
+```sh
+EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh
+EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
+```
+
+The first command also runs in [CI](../../.github/workflows/models.yml). It checks every order of two
+outside events, then plants each fault and expects a violation. An outside event is a step of the
+user, of put.io or of the drive. `long` takes three events.
+[TwoWay](TwoWay.tla) checks when a deletion here may reach put.io.
+
+The model leaves out: names that differ only in capitals, two-way states and uploads, retry waits,
+the 30-day end of a kept version, birth times, equal checksums of different bytes,
+deeper folder trees, a file restored from the put.io Trash, a change between the last
+check and a rename, and old profile versions.
+
 ## Replay a download-only removal
 
 [Removal](Removal.tla) follows one file ID through a move and a same-size content change.
