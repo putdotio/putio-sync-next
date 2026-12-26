@@ -20,9 +20,11 @@ on:
       - crates/sync-core/src/profile/journal.rs
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/*.rs
+      - crates/sync-daemon/src/service/auth/mod.rs
       - crates/sync-daemon/src/service/auth/state.rs
       - crates/sync-daemon/src/service/auth/vault.rs
       - crates/sync-daemon/src/service/auth/vault/linux.rs
+      - crates/sync-daemon/src/service/auth/vault/mark.rs
       - crates/sync-daemon/src/service/background.rs
       - crates/sync-lab/Cargo.toml
       - crates/sync-lab/src/*.rs

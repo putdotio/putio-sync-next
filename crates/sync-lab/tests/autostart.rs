@@ -285,29 +285,69 @@ fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
     Ok(())
 }
 
-/// systemd would start a Sync that cannot read the saved sign-in.
+const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+const OWN: &str = "Sync cannot start at login by itself, because it runs in its own D-Bus session, which systemd cannot reach. Run \"putio-sync start\" after each login.\n";
+
+/// A [`working`] systemd with the session bus `/run/bus`.
+fn on_a_bus(sync: &Installed) -> String {
+    let shows = format!(" show-environment) echo {BUS}=unix:path=/run/bus;;");
+    format!("{shows}\n{}", working(sync, ""))
+}
+
+/// The running Sync holds the sign-in, so the session of the terminal does not matter.
 #[test]
-fn a_terminal_with_its_own_bus_keeps_its_sync() -> io::Result<()> {
-    let own = "Sync cannot start at login by itself, because this terminal has its own D-Bus session, so systemd cannot reach its keyring. Run \"putio-sync start\" after each login.\n";
-    let add = ["add", "/Movies", "~/Movies", "--yes"];
-    for (seed, bus, end) in [
-        (60, "/tmp/dbus-own", format!("Downloading. {CLOSE}{own}")),
-        (61, "/run/bus", format!("{PLAN}Downloading.\n{ENDS}")),
+fn only_a_sync_on_the_bus_of_systemd_is_handed_over() -> io::Result<()> {
+    let own = "unix:path=/tmp/dbus-own,guid=1";
+    let shared = "unix:path=/run/bus,guid=1";
+    let handed = format!("{PLAN}Downloading.\n{ENDS}");
+    for (seed, runs, terminal, end) in [
+        (60, own, shared, format!("Downloading. {CLOSE}{OWN}")),
+        (61, shared, own, handed.clone()),
+        (62, "", own, handed),
     ] {
         let (sync, _) = signed_in(seed, 10)?;
+        sync.stop()?;
+        let systemd = on_a_bus(&sync);
+        let cli = |bus: &str, args: &[&str]| {
+            answer(command(&sync, &systemd, args)?.env(BUS, bus).spawn()?)
+        };
+        assert_eq!(cli(runs, &["start"])?.code, Some(0));
         let first = sync.services()?;
-        let systemd = format!(
-            " show-environment) echo DBUS_SESSION_BUS_ADDRESS=unix:path=/run/bus;;\n{}",
-            working(&sync, "")
-        );
-        let mut command = command(&sync, &systemd, &add)?;
-        let bus = format!("unix:path={bus},guid=1");
-        let command = command.env("DBUS_SESSION_BUS_ADDRESS", bus);
-        let added = answer(command.spawn()?)?;
-        assert_eq!(added, done(&format!("{MOVIES}{end}")));
+        let added = cli(terminal, &["add", "/Movies", "~/Movies", "--yes"])?;
+        assert_eq!(added, done(&format!("{MOVIES}{end}")), "{seed}");
         sync.settles("not one service", 1)?;
         assert_eq!(sync.services()? == first, seed == 60);
     }
+    Ok(())
+}
+
+#[test]
+fn a_promise_outlives_a_start_in_another_session() -> io::Result<()> {
+    let (sync, _) = signed_in(63, 10)?;
+    let systemd = on_a_bus(&sync);
+    let kill = at(&working(&sync, ""), "enable", "kill -s KILL $PPID; exit 1");
+    let killed = with_systemd(&sync, &kill, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(killed.code, None, "{killed:?}");
+    let start = |bus: &str| {
+        // systemd cannot start its service either, so the client does.
+        let systemd = systemd.replace(" start)", " start) [ -e \"$HOME/broken\" ] && exit 1;");
+        answer(
+            command(&sync, &systemd, &["start"])?
+                .env(BUS, bus)
+                .spawn()?,
+        )
+    };
+    let broken = sync.home.path().join("broken");
+    fs::write(&broken, "")?;
+    sync.kill()?;
+    let started = start("unix:path=/tmp/dbus-own")?;
+    assert_eq!(started, done(&format!("Sync is running. {CLOSE}{OWN}")));
+    fs::remove_file(broken)?;
+    sync.kill()?;
+    let started = start("unix:path=/run/bus")?;
+    assert_eq!(started, done(&format!("Sync is running.\n{ENDS}")));
+    let state = with_systemd(&sync, &systemd, &["autostart", "state"])?;
+    assert_eq!(state, done("Installed\n"));
     Ok(())
 }
 
