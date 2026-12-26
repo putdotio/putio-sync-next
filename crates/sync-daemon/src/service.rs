@@ -262,7 +262,14 @@ fn serve(
             if delay.is_some() {
                 sync_testkit::save_barrier(root, "UploadTimer")?;
             }
-            match runtime.block_on(event(&inbox, &mut fetches, &mut profile, delay)) {
+            match runtime.block_on(event(
+                &inbox,
+                &mut fetches,
+                &mut profile,
+                delay,
+                &failed,
+                owner.hints(),
+            )) {
                 Some(incoming) => incoming,
                 None => continue,
             }
@@ -433,13 +440,14 @@ fn sign_in(
     }
 }
 
-/// Wait for the next command. `None` when a worker ended, the delay is over or the user edited the
-/// settings.
+/// Wait for the next command. `None` when other work is ready.
 async fn event(
     inbox: &Inbox,
     fetches: &mut downloads::Downloads,
     profile: &mut Profile,
     delay: Option<Duration>,
+    failed: &downloads::Backoff,
+    hints: Option<&auth::Hints>,
 ) -> Option<io::Result<(Command, Responder)>> {
     let delay = delay.map(|delay| delay.min(Duration::from_secs(60)));
     let mut timer = std::pin::pin!(tokio::time::sleep(delay.unwrap_or_default()));
@@ -450,6 +458,7 @@ async fn event(
             return Poll::Ready(Some(incoming));
         }
         if fetches.poll_ended(cx).is_ready()
+            || (!failed.waits() && hints.is_some_and(|hints| hints.poll(cx).is_ready()))
             || (delay.is_some() && timer.as_mut().poll(cx).is_ready())
         {
             return Poll::Ready(None);

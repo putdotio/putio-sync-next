@@ -107,7 +107,7 @@ impl Hints {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn post(&self, found: Found) {
+    pub(super) fn post(&self, found: Found) {
         let mut held = self.lock();
         held.0.add(found);
         if let Some(waker) = held.1.take() {
@@ -115,13 +115,17 @@ impl Hints {
         }
     }
 
-    pub fn poll(&self, cx: &mut Context<'_>) -> Poll<Found> {
+    pub fn take(&self) -> Found {
+        std::mem::take(&mut self.lock().0)
+    }
+
+    pub fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut held = self.lock();
         if held.0.is_empty() {
             held.1 = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        Poll::Ready(std::mem::take(&mut held.0))
+        Poll::Ready(())
     }
 }
 
@@ -168,11 +172,14 @@ impl Hint {
 }
 
 /// The running connection. It ends with this value.
-pub(super) struct Listener(tokio::task::JoinHandle<()>);
+pub(super) struct Listener {
+    task: tokio::task::JoinHandle<()>,
+    pub hints: Hints,
+}
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -181,11 +188,13 @@ impl Listener {
         transport: &Https,
         token: AccessToken,
         events: Events,
-        hints: Hints,
         runtime: &tokio::runtime::Runtime,
     ) -> Self {
         let client = transport.client();
-        Self(runtime.spawn(listen(client, token, events, hints)))
+        // An aborted task can still post to its own queue.
+        let hints = Hints::default();
+        let task = runtime.spawn(listen(client, token, events, hints.clone()));
+        Self { task, hints }
     }
 }
 
@@ -361,6 +370,58 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_wait_for_the_scheduler_retry_without_losing_items() -> std::io::Result<()> {
+        use crate::service::{
+            Inbox,
+            downloads::{Backoff, Downloads, Schedule},
+            event,
+        };
+        use sync_core::profile::Profile;
+
+        let dir = tempfile::tempdir()?;
+        let mut profile = Profile::open(dir.path())?;
+        let inbox = Inbox::new(tokio::net::UnixListener::bind(
+            dir.path().join("test.sock"),
+        )?);
+        let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+        let hints = Hints::default();
+        let mut failed = Backoff {
+            failures: 6,
+            ..Default::default()
+        };
+        let delay = failed.after(Err(std::io::Error::other("database is locked")));
+        {
+            let mut next = std::pin::pin!(event(
+                &inbox,
+                &mut downloads,
+                &mut profile,
+                delay,
+                &failed,
+                Some(&hints)
+            ));
+            let mut poll = || next.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(poll().is_pending());
+            for id in 1..=10 {
+                tokio::time::advance(Duration::from_secs(3)).await;
+                hints.post(Found {
+                    items: [(id, None)].into(),
+                    ..Default::default()
+                });
+                assert!(poll().is_pending());
+            }
+            tokio::time::advance(Duration::from_secs(31)).await;
+            assert!(poll().is_ready());
+        }
+        assert!(
+            hints
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        assert_eq!(hints.take().items, (1..=10).map(|id| (id, None)).collect());
+        Ok(())
+    }
 
     #[test]
     fn a_message_names_an_item_or_everything_or_nothing() {

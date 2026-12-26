@@ -1,7 +1,7 @@
 //! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
 //! time. Workers fetch and check bytes, and write only private staged files.
 
-use super::auth::{Events, Found, Hint, Hints, Owner, Route, is_gone};
+use super::auth::{Events, Hint, Owner, Route, is_gone};
 use super::folders::path;
 use super::pace::Pace;
 use super::problems::{denied, explain, missing_folder, problem, read_only, trouble};
@@ -74,7 +74,7 @@ impl Backoff {
         (self.failures, self.until) = (0, None);
     }
 
-    fn waits(&self) -> bool {
+    pub(super) fn waits(&self) -> bool {
         self.until.is_some_and(|at| at > Instant::now())
     }
 
@@ -396,8 +396,6 @@ pub(super) struct Downloads {
     running: HashMap<Id, Worker>,
     ended: VecDeque<Result<(Id, Fetched), JoinError>>,
     pub(super) offline: Backoff,
-    hints: Hints,
-    found: Found,
     /// Checks wait until downloads had as much time as the last check.
     pub(super) quiet: Instant,
     /// The pair whose file started last. Others go first.
@@ -423,8 +421,6 @@ impl Downloads {
             running: HashMap::new(),
             ended: VecDeque::new(),
             offline: Backoff::default(),
-            hints: Hints::default(),
-            found: Found::default(),
             quiet: Instant::now(),
             last: String::new(),
             surveyed: false,
@@ -499,7 +495,10 @@ impl Downloads {
     /// Check the folder pairs that hold what the messages named. Something that is in no known
     /// folder can be anywhere.
     fn hear(&mut self, owner: &mut Owner) {
-        let found = std::mem::take(&mut self.found);
+        let Some(hints) = owner.hints() else {
+            return;
+        };
+        let found = hints.take();
         let holds = |pair: &Pair, (id, parent): &(u64, Option<u64>)| {
             let known = pair.source.as_ref().map(|source| &source.catalog);
             known.is_some_and(|known| known.holds(*id) || parent.is_some_and(|id| known.holds(id)))
@@ -528,7 +527,7 @@ impl Downloads {
         }
     }
 
-    /// Ready once a worker ended, a folder opened late or put.io reported changes.
+    /// Ready once a worker ended or a folder opened late.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if folders::poll_returned(cx).is_ready() {
             return Poll::Ready(());
@@ -538,7 +537,7 @@ impl Downloads {
                 self.ended.push_back(ended);
                 Poll::Ready(())
             }
-            _ => self.hints.poll(cx).map(|found| self.found.add(found)),
+            _ => Poll::Pending,
         }
     }
 
@@ -560,7 +559,7 @@ impl Downloads {
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
-        owner.listen(account.and(schedule.events), &self.hints, runtime);
+        owner.listen(account.and(schedule.events), runtime);
         let ended = self.ended.pop_front();
         if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
             self.settle(profile, ended)?;

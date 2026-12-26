@@ -303,7 +303,6 @@ impl Owner {
     pub(in crate::service) fn listen(
         &mut self,
         events: Option<super::Events>,
-        hints: &super::Hints,
         runtime: &tokio::runtime::Runtime,
     ) {
         let Some(auth) = &mut self.auth else {
@@ -314,13 +313,16 @@ impl Owner {
                 let Ok(token) = AccessToken::new(token.expose().to_owned()) else {
                     return;
                 };
-                let (transport, hints) = (&auth.transport, hints.clone());
-                let listener = Listener::start(transport, token, events, hints, runtime);
+                let listener = Listener::start(&auth.transport, token, events, runtime);
                 auth.listener = Some(listener);
             }
             (Some(_), Some(_)) => (),
             _ => auth.listener = None,
         }
+    }
+
+    pub(in crate::service) fn hints(&self) -> Option<&super::Hints> {
+        Some(&self.auth.as_ref()?.listener.as_ref()?.hints)
     }
 
     pub(in crate::service) fn account(&self) -> Option<u64> {

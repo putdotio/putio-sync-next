@@ -16,7 +16,7 @@ mod tests;
 pub(super) use catalog::{Scope, is_gone};
 pub(super) use dispatch::Owner;
 pub use events::Events;
-pub(super) use events::{Found, Hint, Hints};
+pub(super) use events::{Hint, Hints};
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, FileId, Session};
 use state::{LEFT, LOGOUT, State};
@@ -436,6 +436,7 @@ impl Auth {
         } else if let Some(vault) = &self.vault {
             vault.save(&session, &token).map_err(storage)?;
         }
+        self.listener = None;
         self.client = client;
         self.token = Some(token);
         self.state = State::Active(session);
