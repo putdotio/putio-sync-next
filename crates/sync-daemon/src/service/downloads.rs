@@ -72,6 +72,22 @@ impl Backoff {
     fn waits(&self) -> bool {
         self.until.is_some_and(|at| at > Instant::now())
     }
+
+    /// When to take the next step. A failed one, for example without the database, comes again.
+    pub fn after(&mut self, step: io::Result<Option<Duration>>) -> Option<Duration> {
+        let error = match step {
+            Ok(wait) => {
+                *self = Self::default();
+                return wait;
+            }
+            Err(error) => error,
+        };
+        if !self.waits() {
+            eprintln!("Cannot schedule downloads: {error}");
+            self.fail(SHORT);
+        }
+        self.until.map(remaining)
+    }
 }
 
 pub(super) struct Pair {
@@ -491,7 +507,8 @@ impl Downloads {
         let Some(schedule) = self.schedule else {
             return Ok(None);
         };
-        let account = owner.account().filter(|_| !stopped(profile));
+        let stopped = profile.runtime()?.1;
+        let account = owner.account().filter(|_| !stopped);
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
@@ -819,9 +836,9 @@ impl Downloads {
                 pair.arrived(worker.file);
             }
             Err(_) if cancelled => {
-                profile.drop_orphans(account)?;
                 pair.aside.insert(next);
                 pair.survey = Some(Instant::now());
+                profile.drop_orphans(account)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
                 self.offline.fail(SHORT);
@@ -856,10 +873,6 @@ fn limited_api(profile: &Profile) -> bool {
 
 fn active(deadline: io::Result<Option<SystemTime>>, now: SystemTime) -> bool {
     deadline.is_ok_and(|at| at.is_some_and(|at| at > now))
-}
-
-fn stopped(profile: &Profile) -> bool {
-    profile.runtime().map_or(true, |(_, stopped)| stopped)
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
@@ -975,6 +988,21 @@ fn downloads_that_fail_together_wait_once() {
     offline.fail(SHORT);
     let wait = remaining(offline.until.expect("a wait"));
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
+}
+
+#[test]
+fn steps_that_fail_wait_longer_up_to_a_limit() {
+    let mut failed = Backoff::default();
+    let error = || Err(io::Error::other("database is locked"));
+    for wanted in [1, 2, 4, 8, 16, 32, 60, 60] {
+        for _ in 0..2 {
+            let wait = failed.after(error()).expect("another step");
+            assert_eq!(wait.as_secs_f64().ceil() as u64, wanted);
+        }
+        failed.until = Some(Instant::now());
+    }
+    assert_eq!(failed.after(Ok(None)), None);
+    assert_eq!(failed.failures, 0);
 }
 
 #[cfg(test)]
