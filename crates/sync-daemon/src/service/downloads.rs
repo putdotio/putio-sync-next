@@ -478,7 +478,7 @@ impl Downloads {
 
     /// Check the folder pairs that hold what the messages named. Something that is in no known
     /// folder can be anywhere.
-    fn hear(&mut self) {
+    fn hear(&mut self, owner: &mut Owner) {
         let found = std::mem::take(&mut self.found);
         let holds = |pair: &Pair, (id, parent): &(u64, Option<u64>)| {
             let known = pair.source.as_ref().map(|source| &source.catalog);
@@ -489,6 +489,8 @@ impl Downloads {
         for pair in self.pairs.values_mut() {
             if everything || found.items.iter().any(|item| holds(pair, item)) {
                 pair.hint.note(Instant::now());
+                // Its listing can be older than the change.
+                owner.fresh = None;
             }
         }
     }
@@ -530,7 +532,7 @@ impl Downloads {
             return Ok(None);
         };
         self.reload(profile, account)?;
-        self.hear();
+        self.hear(owner);
         let waiting = |pair: &Pair| pair.next_check(self.quiet);
         let due = self
             .pairs

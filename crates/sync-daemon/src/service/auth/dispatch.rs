@@ -16,7 +16,7 @@ pub(in crate::service) struct Owner {
     pub(super) auth: Option<Auth>,
     pub(super) listing: Listing,
     /// The folders that the listing has in full, for the first download check after a change.
-    pub(super) fresh: Option<(Vec<FileId>, Instant)>,
+    pub(in crate::service) fresh: Option<(Vec<FileId>, Instant)>,
 }
 
 /// A download check does not list a folder again that was listed this shortly before.

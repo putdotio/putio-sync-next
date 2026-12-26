@@ -40,32 +40,37 @@ impl Case {
         (lab.downloads, lab.events) = (Some((2, HOUR)), true);
         let locals = [lab.local("films")?, lab.local("shows")?];
         let daemon = lab.headless(&lab.cloud.token())?;
-        let [films, shows] = &locals;
-        let config = format!(
-            "download_limit_kib = 1048576\n[folders.{ACCOUNT}.pairs.films]\nlocal = {films:?}\nremote = {}\nmode = 'download'\n\
-             [folders.{ACCOUNT}.pairs.shows]\nlocal = {shows:?}\nremote = {}\nmode = 'download'\n",
-            remotes[0], remotes[1]
-        );
-        let revision = daemon.call(Command::Snapshot)?.revision;
-        let preview = daemon.call(Command::Preview {
-            account: ACCOUNT,
-            revision,
-            config,
-        })?;
-        let preview = preview.folders.and_then(|folders| folders.preview);
-        let token = preview.ok_or(io::ErrorKind::NotFound)?.token;
-        daemon.call(Command::Apply { token })?;
         let case = Self {
             lab,
             daemon,
             locals,
             remotes,
         };
+        case.keep(2)?;
         for pair in 0..2 {
             case.arrives(pair, "first.mkv")?;
         }
         case.settled()?;
         Ok(case)
+    }
+
+    /// Apply settings with only the first folder pairs.
+    fn keep(&self, count: usize) -> io::Result<()> {
+        let mut config = String::from("download_limit_kib = 1048576\n");
+        for (local, remote) in self.locals.iter().zip(self.remotes).take(count) {
+            config += &format!(
+                "[folders.{ACCOUNT}.pairs.pair-{remote}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+            );
+        }
+        let revision = self.daemon.call(Command::Snapshot)?.revision;
+        let preview = self.daemon.call(Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config,
+        })?;
+        let preview = preview.folders.and_then(|folders| folders.preview);
+        let token = preview.ok_or(io::ErrorKind::NotFound)?.token;
+        self.daemon.call(Command::Apply { token }).map(drop)
     }
 
     fn arrives(&self, pair: usize, name: &str) -> io::Result<()> {
@@ -110,6 +115,13 @@ impl Case {
         })
     }
 
+    /// The same, once a check has started and nothing follows it.
+    fn checked(&self) -> io::Result<[usize; 2]> {
+        wait("no check", || Ok(self.lab.cloud.was_asked()))?;
+        thread::sleep(QUIET);
+        Ok(self.listed())
+    }
+
     fn ends(&self) -> io::Result<()> {
         wait("the connection stays", || {
             Ok(self.lab.cloud.listeners() == 0)
@@ -152,8 +164,7 @@ fn a_message_that_sync_cannot_place_checks_every_folder_and_changes_nothing() ->
         ("file_unknown", "null"),
     ] {
         case.lab.cloud.tell(message(kind, value));
-        thread::sleep(QUIET);
-        assert_eq!(case.listed(), [1, 1], "{kind} {value}");
+        assert_eq!(case.checked()?, [1, 1], "{kind} {value}");
     }
     let first = case
         .lab
@@ -161,8 +172,7 @@ fn a_message_that_sync_cannot_place_checks_every_folder_and_changes_nothing() ->
         .library(|library| library.tree(case.remotes[0])["first.mkv".as_ref() as &std::path::Path]);
     let value = format!(r#"{{"id":{first}}}"#);
     case.lab.cloud.tell(message("file_delete", &value));
-    thread::sleep(QUIET);
-    assert_eq!(case.listed(), [1, 0]);
+    assert_eq!(case.checked()?, [1, 0]);
     assert!(case.locals[0].join("first.mkv").exists());
     Ok(())
 }
@@ -228,18 +238,48 @@ fn a_storm_of_messages_causes_few_checks_and_status_answers() -> io::Result<()> 
 }
 
 #[test]
+fn slow_messages_without_end_make_checks_rare_and_never_late() -> io::Result<()> {
+    let case = Case::new()?;
+    for _ in 0..12 {
+        case.lab.cloud.tell(message("file_create", "{}"));
+        thread::sleep(Duration::from_secs(1));
+    }
+    let checks = case.listed();
+    assert!(
+        checks.iter().all(|count| (3..=7).contains(count)),
+        "{checks:?}"
+    );
+    case.add(0, "new.mkv");
+    case.lab.cloud.tell(message("file_create", "{}"));
+    case.arrives(0, "new.mkv")
+}
+
+/// Settings without a change list the only folder pair, but start no check. That listing is older
+/// than the file.
+#[test]
+fn a_message_after_new_settings_never_uses_their_listing() -> io::Result<()> {
+    let case = Case::new()?;
+    case.keep(1)?;
+    case.settled()?;
+    case.keep(1)?;
+    case.add(0, "new.mkv");
+    case.lab.cloud.tell(message("file_create", "{}"));
+    case.arrives(0, "new.mkv")
+}
+
+#[test]
 fn messages_never_end_the_wait_of_a_refused_file() -> io::Result<()> {
     let case = Case::new()?;
     let id = case.add(0, "refused.mkv");
     case.lab.cloud.refuse_file(id, Some(500));
-    for _ in 0..8 {
+    for _ in 0..22 {
         case.lab.cloud.tell(message("file_create", "{}"));
         thread::sleep(Duration::from_millis(900));
     }
     let requests = case.lab.cloud.take_requests();
     let asked = format!("/files/{id}/download");
     let count = requests.iter().filter(|line| line.contains(&asked)).count();
-    assert!((1..=4).contains(&count), "{count}");
+    assert!((1..=5).contains(&count), "{count}");
     Ok(())
 }
 

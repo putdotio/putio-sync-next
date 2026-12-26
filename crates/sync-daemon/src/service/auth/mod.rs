@@ -242,7 +242,8 @@ impl Auth {
         })
     }
 
-    /// Drop the credential of the current client, its connection for changes and its name.
+    /// Drop the credential of the current client and its name. Also end its connection for changes
+    /// now, because the removal from the credential store can wait for the user.
     fn detach(&mut self) {
         self.client = Client::new(self.transport.clone(), None);
         self.named = None;

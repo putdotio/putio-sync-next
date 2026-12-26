@@ -129,6 +129,8 @@ impl Hints {
 pub(in crate::service) struct Hint {
     wanted: bool,
     calm: Time,
+    /// The gap starts small again after this much time without a check for messages.
+    forget: Time,
     streak: u32,
 }
 
@@ -137,12 +139,13 @@ impl Hint {
         Self {
             wanted: false,
             calm: now,
+            forget: now,
             streak: 0,
         }
     }
 
     pub fn note(&mut self, now: Time) {
-        if !self.wanted && now >= self.calm {
+        if !self.wanted && now >= self.forget {
             self.streak = 0;
         }
         self.wanted = true;
@@ -156,8 +159,9 @@ impl Hint {
     /// messages without end leave time for downloads and requests for other apps.
     pub fn checked(&mut self, now: Time, took: Duration, gap: Duration) {
         if std::mem::take(&mut self.wanted) {
-            let gap = gap * (1 << self.streak.min(4)).min(12);
-            self.calm = now + gap.max(took * 10);
+            let longer = gap * (1 << self.streak.min(4)).min(12);
+            self.calm = now + longer.max(took * 10);
+            self.forget = self.calm + gap * 60;
             self.streak += 1;
         }
     }
@@ -439,7 +443,16 @@ mod tests {
             gaps.push((hint.calm - now).as_secs());
         }
         assert_eq!(gaps, [5, 10, 20, 40, 60, 60, 60]);
-        now += 60 * second;
+        // Slow messages keep the gap, but the next check starts at once.
+        now += 90 * second;
+        hint.note(now);
+        assert!(hint.at().is_some_and(|at| at <= now));
+        hint.checked(now, second / 10, 5 * second);
+        assert_eq!(hint.calm - now, 60 * second);
+        now += 360 * second;
+        hint.note(now);
+        hint.checked(now, second / 10, 5 * second);
+        assert_eq!(hint.calm - now, 5 * second);
         hint.note(now);
         hint.checked(now, 240 * second, 5 * second);
         assert_eq!(hint.calm - now, 2400 * second);
