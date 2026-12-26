@@ -840,7 +840,8 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         fs::remove_file(&fault)?;
         fs::write(&clock, (deadline - 1).to_string())?;
         for step in [Step::Stage, Step::Retry] {
-            assert!(case.call(op(FIRST, step)).is_err());
+            let error = case.call(op(FIRST, step)).unwrap_err();
+            assert_eq!(error.to_string(), saved.message);
             assert_eq!(inspect()?, saved);
         }
         assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
