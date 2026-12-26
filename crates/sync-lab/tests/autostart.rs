@@ -71,6 +71,29 @@ fn a_refused_service_leaves_nothing_behind() -> io::Result<()> {
     Ok(())
 }
 
+/// systemd has a umask of its own, and downloads get the one of the service.
+#[test]
+fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
+    let sync = installed(35)?;
+    for (umask, wanted) in [(0o077, "\nUMask=0077\n"), (0o022, "\nUMask=0022\n")] {
+        let mut on = command(&sync, "", &["autostart", "on"])?;
+        // SAFETY: the call is safe between fork and exec.
+        unsafe {
+            on.pre_exec(move || {
+                libc::umask(umask);
+                Ok(())
+            })
+        };
+        let on = answer(on.spawn()?)?;
+        assert_eq!(on.code, Some(0), "{on:?}");
+        let text = fs::read_to_string(unit(&sync))?;
+        assert!(text.contains(wanted), "{text}");
+        // Another umask in the next terminal is no earlier place of Sync.
+        assert!(!sync.cli(&["autostart"])?.out.contains("earlier place"));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_slow_login_service_gets_as_long_as_a_direct_start() -> io::Result<()> {
     let sync = installed(32)?;
