@@ -164,6 +164,23 @@ const BUGS: &[Bug] = &[
         to: "root_was_missing(error) || other() != Some(true)",
         catch: Catch::Test("add", "a_folder_that_sync_cannot_open_is_not_missing"),
     },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: SEPARATE,
+        name: "a device number counts as the ID of a drive",
+        file: LOCAL,
+        from: "self.volume().filter(|id| *id > u64::from(u32::MAX))",
+        to: "self.volume()",
+        catch: Catch::Core("folders::local::a_drive_without_an_id_of_its_own_never_counts_as_away"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "the place of a removed missing folder stays taken",
+        file: FOLDERS,
+        from: "Err(error) if root_was_missing(&error) => (),",
+        to: "Err(error) if false && root_was_missing(&error) => (),",
+        catch: Catch::Test("add", "a_missing_drive_stops_only_its_own_pair"),
+    },
     Bug {
         breaks: SEPARATE,
         name: "a new folder keeps the identity of a missing one",

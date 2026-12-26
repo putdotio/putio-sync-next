@@ -476,12 +476,13 @@ fn a_missing_drive_stops_only_its_own_pair() -> io::Result<()> {
     arrives(films, "4.mkv", &films_here);
     arrives(docs, "5.mkv", &docs_here);
     fs::rename(&drive, &away)?;
-    accept(
-        &daemon,
-        &lab,
-        &edited.replacen(alone.split_once('\n').map_or("", |(_, rest)| rest), "", 1),
-    )?;
-    assert_eq!(pairs(&daemon)?, ["Docs", "music", "shows"]);
+    // Its place is free once the pair goes away.
+    let own = alone.split_once('\n').map_or("", |(_, rest)| rest);
+    let without = edited.replacen(own, "", 1);
+    assert_ne!(without, edited);
+    accept(&daemon, &lab, &(without + &section("other", &drive, films)))?;
+    arrives(films, "6.mkv", &drive);
+    assert_eq!(pairs(&daemon)?, ["Docs", "music", "other", "shows"]);
     assert_eq!(
         fs::read_dir(away.join("films"))?
             .flatten()

@@ -1147,6 +1147,34 @@ fn a_missing_folder_overlaps_by_the_place_that_it_would_get() -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let now = identity(&File::open(&base)?)?;
+    assert!(now.volume > u64::from(u32::MAX), "the drive has no ID");
+    let error = Root::replaced();
+    for (volume, expected) in [
+        (now.volume ^ (1 << 40), true),
+        (now.volume, false),
+        (u64::from(u32::MAX), false),
+        (0x801, false),
+        (0, false),
+    ] {
+        let id = Identity { volume, inode: 1 };
+        let parents = Vec::new();
+        let marker = None;
+        let root = Root {
+            id,
+            parents,
+            marker,
+        };
+        assert_eq!(root.is_away(&base, &error), expected, "{volume:x}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_new_folder_never_gets_the_identity_of_a_missing_pair() -> io::Result<()> {
     use std::fs;
