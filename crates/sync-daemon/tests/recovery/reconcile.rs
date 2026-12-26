@@ -236,14 +236,17 @@ fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
             source.try_exists()?,
             "{boundary}: moved the substituted file"
         );
-        assert!(reply.is_err(), "{boundary}");
+        let refusal = format!(
+            "Cannot prove ownership. Keep {MOVIE:?}, {request}.previous and {request}.stage. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback."
+        );
+        assert_refusal(reply, &refusal);
         drop(owner);
         let _owner = case.start()?;
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
             Outcome::RollingBack
         );
-        assert!(case.call(undo()).is_err());
+        assert_refusal(case.call(undo()), &refusal);
         assert_eq!(fs::read(source)?, b"bad");
         if stop == "Installed" {
             assert!(!stage.try_exists()?);
