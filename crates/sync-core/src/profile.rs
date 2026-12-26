@@ -108,6 +108,17 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
     file.sync_all()
 }
 
+fn stage_pending(pending: &Path, next: &str) -> io::Result<()> {
+    let id = getrandom::u64().map_err(|_| io::Error::other("Cannot stage settings."))?;
+    let staged = pending.with_file_name(format!("config.{id:016x}.tmp"));
+    write_new(&staged, next)?;
+    renameat_with(CWD, &staged, CWD, pending, RenameFlags::NOREPLACE)
+        .map_err(io::Error::from)
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })
+}
+
 fn missing() -> io::Error {
     let text = "config.toml is missing from this profile. Restore the file.";
     io::Error::new(io::ErrorKind::NotFound, Lasting::Told(text.into()))
@@ -461,15 +472,11 @@ impl Profile {
         let mut conflict = pending.try_exists()?;
         if conflict {
             let kept = read(&pending, MAX_CONFIG);
-            // A crash can leave a part of the text that a command wanted to save. After the
-            // exchange, the file is the text of the user.
+            // A prefix of a prepared save can also be the editor's only copy.
             let known = |text: String| {
-                let part = |next: &String| {
-                    next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)
-                };
                 text == profile.active
                     || profile.unchanged(&text)
-                    || prepared.as_ref().is_some_and(|(next, _)| part(next))
+                    || prepared.as_ref().is_some_and(|(next, _)| text == *next)
             };
             if kept.is_ok_and(known) {
                 fs::remove_file(pending)?;
@@ -1219,7 +1226,7 @@ impl Profile {
         )?;
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");
-        write_new(&pending, &next)?;
+        stage_pending(&pending, &next)?;
         observe(SavePhase::Staged)?;
         if self.config()? != self.active {
             fs::remove_file(pending)?;
@@ -1229,7 +1236,12 @@ impl Profile {
         renameat_with(CWD, &pending, CWD, &path, RenameFlags::EXCHANGE)?;
         File::open(&self.root)?.sync_all()?;
         observe(SavePhase::Exchanged)?;
-        if read(&pending, MAX_CONFIG)? != self.active {
+        let displaced = read(&pending, MAX_CONFIG)?;
+        if displaced != self.active {
+            // Recovery must not mistake this editor save for an unexchanged command.
+            if displaced == next {
+                self.persist(self.revision, &self.active, &self.bindings, None)?;
+            }
             return Err(io::Error::other(CONFLICT));
         }
         fs::remove_file(pending)?;
@@ -1452,23 +1464,54 @@ mod tests {
         Ok(())
     }
 
+    const ORIGINAL: &str = "download_limit_kib = 1\n# one\n# two\n";
+    const PROPOSED: &str = "download_limit_kib = 3\n# one\n# two\n";
+    const PREFIX: &str = "download_limit_kib = 3\n# one\n";
+
+    #[test]
+    fn a_restart_keeps_an_identical_edit_after_a_third_edit() -> io::Result<()> {
+        saved_conflict(PROPOSED, "download_limit_kib = 4\n")
+    }
+
+    #[test]
+    fn a_restart_keeps_an_identical_edit_after_restoring_the_original() -> io::Result<()> {
+        saved_conflict(PROPOSED, ORIGINAL)
+    }
+
     #[test]
     fn a_restart_keeps_an_edit_that_only_removed_lines() -> io::Result<()> {
+        saved_conflict(PREFIX, PROPOSED)
+    }
+
+    #[test]
+    fn a_restart_keeps_a_prefix_after_a_third_edit() -> io::Result<()> {
+        saved_conflict(PREFIX, "download_limit_kib = 4\n")
+    }
+
+    #[test]
+    fn a_restart_keeps_a_prefix_after_restoring_the_original() -> io::Result<()> {
+        saved_conflict(PREFIX, ORIGINAL)
+    }
+
+    fn saved_conflict(mine: &str, config: &str) -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let pending = dir.path().join("config.pending");
-        fs::write(&path, "download_limit_kib = 1\n# one\n# two\n")?;
+        fs::write(&path, ORIGINAL)?;
         let mut profile = Profile::open(dir.path())?;
-        // The text of the command starts with the text of the user.
-        let mine = "download_limit_kib = 3\n# one\n";
         let edited = profile.set_limit(1, 3, |phase| match phase {
             Checked => fs::write(&path, mine),
             _ => Ok(()),
         });
         assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
+        assert_eq!(fs::read_to_string(&pending)?, mine);
+        fs::write(&path, config)?;
         drop(profile);
         for _ in 0..2 {
             let mut profile = Profile::open(dir.path())?;
+            assert_eq!(fs::read_to_string(&path)?, config);
+            assert!(pending.try_exists()?, "restart deleted the editor's copy");
+            assert_eq!(profile.current()?, (1, 1));
             assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
             assert_eq!(fs::read_to_string(&pending)?, mine);
         }
@@ -1476,7 +1519,42 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_during_a_save_leaves_no_question() -> io::Result<()> {
+    fn staging_never_replaces_an_existing_pending_edit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pending = dir.path().join("config.pending");
+        fs::write(&pending, "mine")?;
+        let error = stage_pending(&pending, DEFAULT_CONFIG).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&pending)?, "mine");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_stage_does_not_block_the_next_save() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::open(dir.path())?;
+        let next = "download_limit_kib = 3\n";
+        profile.persist(
+            1,
+            DEFAULT_CONFIG,
+            &profile.bindings,
+            Some((next.into(), Bindings::default())),
+        )?;
+        let other = dir.path().join("config.0123456789abcdef.tmp");
+        fs::write(&other, "download_li")?;
+        drop(profile);
+        let mut profile = Profile::open(dir.path())?;
+        profile.refresh()?;
+        assert_eq!(profile.current()?, (1, 1_048_576));
+        profile.set_limit(1, 3, |_| Ok(()))?;
+        assert_eq!(fs::read_to_string(dir.path().join("config.toml"))?, next);
+        assert_eq!(fs::read_to_string(other)?, "download_li");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_keeps_an_ambiguous_partial_save() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let pending = dir.path().join("config.pending");
@@ -1486,10 +1564,12 @@ mod tests {
         assert!(crash.is_err());
         drop(profile);
         fs::write(&pending, "download_li")?;
-        let mut profile = Profile::open(dir.path())?;
-        profile.refresh()?;
-        assert!(!pending.exists());
-        assert_eq!(profile.current()?, (1, 1));
+        for _ in 0..2 {
+            let mut profile = Profile::open(dir.path())?;
+            assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
+            assert_eq!(fs::read_to_string(&pending)?, "download_li");
+            assert_eq!(profile.current()?, (1, 1));
+        }
         Ok(())
     }
 
