@@ -18,17 +18,20 @@ pub(super) fn measured(
     mut child: Process,
     start: Instant,
 ) -> io::Result<(std::process::Output, Duration)> {
-    while child.0.try_wait()?.is_none() {
-        if start.elapsed() >= TIMEOUT {
+    loop {
+        let status = child.0.try_wait()?;
+        let elapsed = start.elapsed();
+        if elapsed >= TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Comparison child timed out.",
             ));
         }
+        if status.is_some() {
+            return Ok((child.output()?, elapsed));
+        }
         std::thread::sleep(Duration::from_micros(100));
     }
-    let elapsed = start.elapsed();
-    Ok((child.output()?, elapsed))
 }
 
 pub(super) fn command(root: &Path, args: &[&str]) -> io::Result<String> {
@@ -264,7 +267,7 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
         "rust": "fixture daemon, local replica, read-only CLI plan",
         "rust_build_directory": build_directory()?,
         "rust_debug_assertions": cfg!(debug_assertions),
-        "limits": "Different work; no speed ratio. Requested poll sleep: 100 us. No transfers.",
+        "limits": "Different work; no speed ratio. Requested sleep between exit polls: 100 us. Rust timing includes all plan launches and requested 10 ms waits for file checks. No transfers.",
         "rust_head": sync_testkit::runner::revision()?,
         "clean": sync_testkit::runner::require_clean_source().is_ok(),
         "expected_go_source": "1d3581a6eb02e8dddc5b1c8d4ce48dbd0afc7e0a",
@@ -277,6 +280,15 @@ pub(super) fn run(seed: u64, samples: u8) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_rejects_an_exit_observed_after_the_deadline() -> io::Result<()> {
+        let mut child = Process::spawn(&mut std::process::Command::new("/usr/bin/true"))?;
+        assert!(child.0.wait()?.success());
+        let error = measured(child, Instant::now() - TIMEOUT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
 
     #[test]
     fn comparison_requires_exact_library_files() -> io::Result<()> {
