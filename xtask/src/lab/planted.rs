@@ -888,6 +888,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: FILES,
+        name: "a manual request leaves a move confirmed",
+        file: "crates/sync-core/src/profile/operation.rs",
+        from: "self.reads.end_sweep(op.directory.account, pair);",
+        to: "",
+        catch: Catch::Core("profile::operation::removals::tests::moved::manual_work_ends_a_sweep_before_the_next_survey"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an ordinary read releases a name in a move chain",
+        file: "crates/sync-core/src/folders/moves.rs",
+        from: "names.extend(waiting.iter().map(|&id| (id, Name::Free)));",
+        to: "",
+        catch: Catch::Core("profile::operation::removals::tests::moved::an_ordinary_read_reserves_every_name_in_its_chain"),
+    },
+    Bug {
+        breaks: FILES,
         name: "a pending move releases the name of a dependent file",
         file: "crates/sync-core/src/profile.rs",
         from: "poll.moves.ready.clear();\n                poll.checking = true;",

@@ -326,6 +326,7 @@ impl<'a> View<'a, '_> {
     pub fn moves(&self, arrived: &BTreeSet<u64>) -> Moves {
         let mut found = Moves::default();
         let mut ready = BTreeMap::new();
+        let mut unread = BTreeSet::new();
         for (&id, known) in self.installed {
             let Some((parent, name)) = self.catalog.place(id) else {
                 continue;
@@ -397,6 +398,7 @@ impl<'a> View<'a, '_> {
             let content = self.observed.content(&known.file);
             if content.is_none() && self.observed.holds(id, &known.file) {
                 found.leaving.insert(leaving);
+                unread.insert(id);
                 continue;
             }
             let usable = |name: &std::ffi::OsStr| {
@@ -441,13 +443,18 @@ impl<'a> View<'a, '_> {
             });
         }
         if !ready.is_empty() {
-            self.find_names(ready, &mut found);
+            self.find_names(ready, unread, &mut found);
         }
         found.kept.sort_by(|a, b| a.path.cmp(&b.path));
         found
     }
 
-    fn find_names(&self, mut ready: BTreeMap<u64, (Move, (PathBuf, String))>, found: &mut Moves) {
+    fn find_names(
+        &self,
+        mut ready: BTreeMap<u64, (Move, (PathBuf, String))>,
+        mut waiting: BTreeSet<u64>,
+        found: &mut Moves,
+    ) {
         let folders: BTreeSet<_> = ready
             .values()
             .map(|(next, _)| next.folder.clone())
@@ -488,10 +495,16 @@ impl<'a> View<'a, '_> {
             };
             names.insert(id, if open[place.0] { other } else { Name::Taken });
         }
+        // Order chains behind unread files too, but only reserve their names until the read finishes.
+        names.extend(waiting.iter().map(|&id| (id, Name::Free)));
         for (id, _) in in_order(&names, false) {
             if let Some((next, leaving)) = ready.remove(&id) {
                 found.leaving.insert(leaving);
-                found.ready.push(next);
+                if matches!(names[&id], Name::After(other) if waiting.contains(&other)) {
+                    waiting.insert(id);
+                } else {
+                    found.ready.push(next);
+                }
             }
         }
         found.staying.extend(ready.keys());

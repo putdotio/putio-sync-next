@@ -16,7 +16,7 @@ impl Pair {
     }
 
     /// Give a file another time, so that its bytes must be read again.
-    fn touch(&self, path: &str) -> io::Result<()> {
+    pub(super) fn touch(&self, path: &str) -> io::Result<()> {
         let file = File::options().write(true).open(self.local.join(path))?;
         file.set_modified(SystemTime::UNIX_EPOCH)
     }

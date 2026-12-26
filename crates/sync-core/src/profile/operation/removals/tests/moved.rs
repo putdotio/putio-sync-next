@@ -629,6 +629,22 @@ fn a_blocked_survey_cannot_confirm_a_later_move() -> io::Result<()> {
 }
 
 #[test]
+fn manual_work_ends_a_sweep_before_the_next_survey() -> io::Result<()> {
+    const HAND: &str = "0123456789abcdef0123456789abcdef";
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one"), B])?;
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    let source = pair.source()?;
+    let revision = pair.profile.current()?.0;
+    pair.profile
+        .prepare_local(&source, revision, "films", 3, HAND, |_| Ok(()))?;
+    hide_edit(&pair)?;
+    pair.profile.cancel(7, HAND, || Ok(source), |_| Ok(()))?;
+    check_edit(&mut pair)
+}
+
+#[test]
 fn a_plan_cannot_confirm_a_later_move() -> io::Result<()> {
     let mut pair = Pair::with(&[A])?;
     pair.catalog = library(&[(2, NEW, "a", b"one")])?;
@@ -703,24 +719,45 @@ fn a_failed_move_checks_the_file_again_before_retrying() -> io::Result<()> {
 
 #[test]
 fn a_pending_move_reserves_every_name_in_its_chain() -> io::Result<()> {
+    check_chain(false)
+}
+
+#[test]
+fn an_ordinary_read_reserves_every_name_in_its_chain() -> io::Result<()> {
+    check_chain(true)
+}
+
+fn check_chain(touch: bool) -> io::Result<()> {
     let mut pair = Pair::with(&[A, B])?;
     let first = (2, OLD, "b", &b"one"[..]);
     pair.catalog = library(&[first, (3, OLD, "c", b"other")])?;
     pair.check_moves()?;
+    if touch {
+        pair.touch("Old/b")?;
+    }
     let attempts = pair.profile.reads.attempts();
     let listed = [first, (3, OLD, "d", b"other"), (4, OLD, "a", b"new")];
     pair.catalog = library(&listed)?;
-    let waiting = pair.survey_once()?;
-    assert!(waiting.checking);
-    assert!(waiting.next.is_empty(), "{waiting:?}");
-    assert!(waiting.kept.is_empty(), "{waiting:?}");
-    assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
-    pair.profile.reads.wait_idle();
+    let passes = if touch { 2 } else { 1 };
+    for _ in 0..passes {
+        let waiting = pair.survey_once()?;
+        assert!(waiting.next.is_empty(), "{waiting:?}");
+        assert!(waiting.kept.is_empty(), "{waiting:?}");
+        assert!(waiting.checking, "{waiting:?}");
+        assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
+        pair.profile.reads.wait_idle();
+    }
     let moved = pair.survey_once()?;
-    assert!(moved.again && moved.next.is_empty());
-    assert_eq!(pair.profile.reads.attempts(), attempts + 1);
+    assert!(moved.again && moved.next.is_empty(), "{moved:?}");
     assert_eq!(pair.tree()?, tree(&[("Old/b", "one"), ("Old/d", "other")]));
     assert_eq!(pair.survey()?, [Next::Download(4)]);
+    let reads = pair.profile.reads.attempts() - attempts;
+    assert!(if touch { reads <= 3 } else { reads == 1 }, "{reads} reads");
+    assert_eq!(pair.lists(&listed)?, [4]);
+    assert_eq!(
+        pair.tree()?,
+        tree(&[("Old/a", "new"), ("Old/b", "one"), ("Old/d", "other")])
+    );
     Ok(())
 }
 
