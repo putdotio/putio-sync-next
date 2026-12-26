@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_client::Command;
-use sync_lab::{Daemon, Lab, Library};
+use sync_client::{Answer, Command, Refusal};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 use tempfile::TempDir;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -447,5 +447,157 @@ fn a_btrfs_snapshot_in_place_of_the_original_is_refused() -> io::Result<()> {
         let daemon = case.start()?;
         case.goes_on(daemon)?;
     }
+    Ok(())
+}
+
+fn answer(daemon: &Daemon, command: Command) -> io::Result<Answer> {
+    let answer = daemon.call(command)?.answer;
+    answer.ok_or_else(|| io::Error::other("The daemon gave no answer."))
+}
+
+fn ask(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<Answer> {
+    let (account, local) = (ACCOUNT, local.to_owned());
+    let command = Command::Add {
+        account,
+        remote,
+        local,
+    };
+    answer(daemon, command)
+}
+
+fn add(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<()> {
+    match ask(daemon, remote, local)? {
+        Answer::Add(added) => {
+            let token = added.token;
+            daemon.call(Command::Apply { token }).map(drop)
+        }
+        other => Err(io::Error::other(format!("{local:?}: {other:?}"))),
+    }
+}
+
+/// No new pair can have this folder, because the pair `films` has it.
+fn overlaps(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<()> {
+    let pair = "films".into();
+    let expected = Answer::Refused(Refusal::LocalOverlap { pair });
+    assert_eq!(ask(daemon, remote, local)?, expected, "{local:?}");
+    Ok(())
+}
+
+/// Show the folder `from` at the new folder `at` too.
+fn bind(from: &Path, at: &Path) -> io::Result<Mount> {
+    fs::create_dir_all(at)?;
+    root(&["mount", "--bind", text(from), text(at)])?;
+    Ok(Mount {
+        at: at.to_owned(),
+        device: None,
+    })
+}
+
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn other_folders_change_while_a_drive_is_away_and_after_it_comes_back() -> io::Result<()> {
+    for kind in KINDS {
+        let mut case = Case::new(kind, Place::Folder)?;
+        let other = tempfile::tempdir()?;
+        let other = other.path().canonicalize()?;
+        let new = |name: &str| case.lab.cloud.library(|library| library.folder(0, name));
+        let [docs, music, shows] = ["Docs", "Music", "Shows"].map(new);
+        let file = |remote, name: &str| {
+            let add = |library: &mut Library| library.file(remote, name, 300);
+            case.lab.cloud.library(add)
+        };
+        let below = case.local.strip_prefix(&case.drive.at).expect("a place");
+        let mount = case.drive.at.clone();
+        case.drive.disconnect()?;
+        let daemon = case.start()?;
+        let mut view = bind(mount.parent().expect("a folder"), &other.join("view"))?;
+        let seen = view.at.join("drive");
+        // First nothing has the path. Then a folder of another drive has it.
+        for (remote, name) in [(docs, "docs"), (music, "music")] {
+            if name == "music" {
+                fs::create_dir_all(&case.local)?;
+            }
+            for place in [&mount, &seen] {
+                overlaps(&daemon, shows, place)?;
+                overlaps(&daemon, shows, &place.join(below).join("new"))?;
+            }
+            overlaps(&daemon, shows, &seen.join(below))?;
+            let same = ask(&daemon, shows, &case.local)?;
+            assert!(matches!(same, Answer::Refused(_)), "{same:?}");
+            add(&daemon, remote, &other.join(name))?;
+            file(remote, "new.mkv");
+            wait(name, || other.join(name).join("new.mkv").exists());
+        }
+        view.end()?;
+        file(case.remote, "late.mkv");
+
+        // The drive appears at another path. Its pair waits, and nobody else gets its folder.
+        let original = case.drive.image.clone();
+        case.drive.at = other.join("elsewhere");
+        fs::create_dir(&case.drive.at)?;
+        case.drive.connect(&original, None)?;
+        let elsewhere = case.drive.at.join(below);
+        for local in [elsewhere.clone(), elsewhere.join("new"), case.drive.top()] {
+            overlaps(&daemon, shows, &local)?;
+        }
+        file(docs, "2.mkv");
+        wait("2.mkv", || other.join("docs/2.mkv").exists());
+        assert!(!elsewhere.join("late.mkv").exists());
+
+        // Both paths lead to it. Only its own pair works there.
+        let mut both = bind(&case.drive.at, &mount)?;
+        wait("late.mkv", || elsewhere.join("late.mkv").exists());
+        overlaps(&daemon, shows, &elsewhere.join("new"))?;
+        file(docs, "3.mkv");
+        wait("3.mkv", || other.join("docs/3.mkv").exists());
+        assert!(!elsewhere.join("3.mkv").exists());
+        daemon.kill()?;
+        both.end()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn two_pairs_stop_when_a_mount_puts_one_inside_the_other() -> io::Result<()> {
+    let mut library = Library::new(42);
+    let films = library.folder(0, "Films");
+    let docs = library.folder(0, "Docs");
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (films_here, away, outer) = (home.join("films"), home.join("away"), home.join("outer"));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    fs::create_dir(&films_here)?;
+    daemon.pair("films", &films_here, films)?;
+    fs::rename(&films_here, &away)?;
+    let inner = outer.join("docs");
+    add(&daemon, docs, &inner)?;
+    fs::rename(&inner, away.join("docs"))?;
+    let mount = bind(&away, &outer)?;
+    fs::rename(&away, &films_here)?;
+    let file = |remote| {
+        lab.cloud
+            .library(|library| library.file(remote, "a.mkv", 300))
+    };
+    file(films);
+    file(docs);
+    thread::sleep(EVERY * 20);
+    let folders = daemon.call(Command::Folders)?.folders.expect("the folders");
+    for pair in &folders.pairs {
+        let why = pair.unavailable.as_deref().unwrap_or_default();
+        assert!(why.contains("overlaps"), "{pair:?}");
+    }
+    assert!(!films_here.join("a.mkv").exists() && !inner.join("a.mkv").exists());
+    daemon.kill()?;
+    drop(mount);
     Ok(())
 }

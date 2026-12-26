@@ -553,8 +553,14 @@ impl Preview {
                 }
                 let remote = catalog.directory(pair.remote);
                 remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
-                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
-                    .map_err(other)?;
+                let known = &saved_pair(name)?.root;
+                let root = match Root::inspect(&pair.local, profile, Some(known)) {
+                    // Nothing of this pair changes, so its saved identity is compared below.
+                    Err(error) if change != Change::Edit && known.is_away(&pair.local, &error) => {
+                        continue;
+                    }
+                    found => found.map_err(other)?.0,
+                };
                 roots.insert(name.clone(), root);
             }
         }
@@ -602,7 +608,7 @@ impl Preview {
                     if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
-                        || (existing.is_none() && root.overlaps_location(&spec.local))
+                        || (existing.is_none() && root.overlaps_location(&pair.local, &spec.local))
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
                         return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
@@ -611,13 +617,17 @@ impl Preview {
             }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    if root.overlaps_location(&spec.local) {
+                    if root.overlaps_location(&pair.local, &spec.local) {
                         if let Some(retained) = settings.pairs.get(key)
                             && retained.local == spec.local
                         {
                             return Err(overlap(name, key, "local"));
                         }
-                        Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root))?;
+                        match Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root)) {
+                            // This pair goes away, and so did its folder.
+                            Err(error) if root_was_missing(&error) => (),
+                            found => drop(found?),
+                        }
                     }
                 }
             }
@@ -739,6 +749,8 @@ impl Preview {
     }
 
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {
+        let known = self.bindings.0.values().flat_map(BTreeMap::values);
+        let known: Vec<_> = known.map(|binding| binding.root.clone()).collect();
         if let Some(pairs) = self.bindings.0.get_mut(&self.catalog.account) {
             for (name, binding) in pairs {
                 if !self.reviewed.contains(name) {
@@ -747,7 +759,7 @@ impl Preview {
                 let local = &self.settings.pairs[name].local;
                 let mut claim = || {
                     if binding.root.is_new() {
-                        binding.root = binding.root.create(local, profile)?;
+                        binding.root = binding.root.create(local, profile, &known)?;
                     }
                     let (current, dir) = Root::inspect(local, profile, None)?;
                     if current != binding.root {
