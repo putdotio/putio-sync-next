@@ -285,6 +285,32 @@ fn an_add_without_a_start_at_login_still_succeeds() -> io::Result<()> {
     Ok(())
 }
 
+/// systemd would start a Sync that cannot read the saved sign-in.
+#[test]
+fn a_terminal_with_its_own_bus_keeps_its_sync() -> io::Result<()> {
+    let own = "Sync cannot start at login by itself, because this terminal has its own D-Bus session, so systemd cannot reach its keyring. Run \"putio-sync start\" after each login.\n";
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    for (seed, bus, end) in [
+        (60, "/tmp/dbus-own", format!("Downloading. {CLOSE}{own}")),
+        (61, "/run/bus", format!("{PLAN}Downloading.\n{ENDS}")),
+    ] {
+        let (sync, _) = signed_in(seed, 10)?;
+        let first = sync.services()?;
+        let systemd = format!(
+            " show-environment) echo DBUS_SESSION_BUS_ADDRESS=unix:path=/run/bus;;\n{}",
+            working(&sync, "")
+        );
+        let mut command = command(&sync, &systemd, &add)?;
+        let bus = format!("unix:path={bus},guid=1");
+        let command = command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        let added = answer(command.spawn()?)?;
+        assert_eq!(added, done(&format!("{MOVIES}{end}")));
+        sync.settles("not one service", 1)?;
+        assert_eq!(sync.services()? == first, seed == 60);
+    }
+    Ok(())
+}
+
 /// Then no login service can be registered.
 #[test]
 fn sync_works_without_a_folder_for_the_start_at_login() -> io::Result<()> {

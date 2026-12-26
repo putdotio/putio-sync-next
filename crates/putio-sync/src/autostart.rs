@@ -450,10 +450,33 @@ mod manager {
     }
 
     pub fn check() -> Result<(), Failure> {
-        if quiet(SYSTEMCTL, &["--user", "show-environment"]) {
-            return Ok(());
-        }
-        Err(Failure::Failed("Sync cannot start at login by itself, because this system has no systemd for your user. Run \"putio-sync start\" after each login.".into()))
+        let shown = tool(SYSTEMCTL, &["--user", "show-environment"]).output();
+        let why = match shown {
+            Ok(shown) if shown.status.success() => {
+                if same_bus(&String::from_utf8_lossy(&shown.stdout)) {
+                    return Ok(());
+                }
+                "this terminal has its own D-Bus session, so systemd cannot reach its keyring"
+            }
+            _ => "this system has no systemd for your user",
+        };
+        Err(Failure::Failed(format!(
+            "Sync cannot start at login by itself, because {why}. Run \"putio-sync start\" after each login."
+        )))
+    }
+
+    /// Whether the service finds the sign-in that this terminal can read. Another bus, as from
+    /// `dbus-run-session`, has another keyring.
+    fn same_bus(service: &str) -> bool {
+        const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+        let Ok(ours) = std::env::var(BUS) else {
+            return true;
+        };
+        let ours = ours.split(",guid=").next().unwrap_or_default();
+        let theirs = service
+            .lines()
+            .find_map(|line| line.strip_prefix(BUS)?.strip_prefix('='));
+        theirs.and_then(|theirs| theirs.split(",guid=").next()) == Some(ours)
     }
 
     pub fn enabled(service: &Autostart) -> bool {

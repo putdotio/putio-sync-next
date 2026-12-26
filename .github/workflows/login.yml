@@ -20,6 +20,9 @@ on:
       - crates/sync-core/src/profile/journal.rs
       - crates/sync-daemon/Cargo.toml
       - crates/sync-daemon/src/*.rs
+      - crates/sync-daemon/src/service/auth/state.rs
+      - crates/sync-daemon/src/service/auth/vault.rs
+      - crates/sync-daemon/src/service/auth/vault/linux.rs
       - crates/sync-daemon/src/service/background.rs
       - crates/sync-lab/Cargo.toml
       - crates/sync-lab/src/*.rs
@@ -109,6 +112,11 @@ jobs:
               launchctl bootout "$target" ;;
             *) echo "An agent from another place has the name of the test: $file"; exit 1 ;;
           esac
+      - name: Install Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gnome-keyring
       - name: Follow a restart of the systemd user manager
         if: runner.os == 'Linux'
         run: |
