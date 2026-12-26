@@ -1,7 +1,7 @@
 ---------------------------- MODULE Records ----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Fault, Events, OnlyMoves
+CONSTANTS Fault, Events, Scope
 VARIABLES cloud, list, miss, was, disk, drive, recs, req, kept, mem, left, gone, mine, count, once
 vars == <<cloud, list, miss, was, disk, drive, recs, req, kept, mem, left, gone, mine, count, once>>
 
@@ -64,6 +64,7 @@ Spot(p, n) == IF Open(p) THEN At(Ino(p), n) ELSE {}
 (* What the drive says about a record. *)
 Proven(r, x) ==
     \/ Fault = "InodeOnly"
+    \/ Fault = "FolderInode" /\ recs[r].k = "d"
     \/ recs[r].k = "f" /\ D[x].b = recs[r].v
     \/ recs[r].k = "d" /\ \E q \in Nums : Here(q) /\ recs[q].k = "f" /\ recs[q].p = r /\ recs[q].x # 0
            /\ D[recs[q].x].k = "f" /\ D[recs[q].x].d = x /\ D[recs[q].x].b = recs[q].v
@@ -91,6 +92,7 @@ Find(r) ==
        ELSE IF away /\ Fault # "UnclearGone" THEN "unclear"
        ELSE "missing"
 Clean(r) == Find(r) = "home" /\ (recs[r].k = "d" \/ D[recs[r].x].b = recs[r].v)
+Movable(r) == Clean(r) \/ (Fault = "MoveEdit" /\ Find(r) = "home")
 RECURSIVE Sure(_)
 Sure(p) == IF p = 0 THEN TRUE
            ELSE /\ ~(Here(p) /\ Find(p) \in {"unclear", "again"}) /\ Sure(recs[p].p)
@@ -122,10 +124,16 @@ Taken(p, n, r) == \E q \in Nums \ {r} :
     \/ req[q].k # "-" /\ req[q].p = p /\ req[q].n = n
 ParentOf(i) == IF C[i].p = 0 THEN {0} ELSE Of(C[i].p)
 
+RECURSIVE Under(_, _)
+Under(p, r) == IF p = 0 THEN FALSE ELSE p = r \/ Under(recs[p].p, r)
+SafeParent(r, p) == Fault = "ParentLoop" \/ ~Under(p, r)
 (* A local file belongs to one record: the one that took it last. *)
-Save(r, new) == recs' = [q \in Nums |->
-    IF q = r THEN new
-    ELSE IF new.x # 0 /\ recs[q].x = new.x /\ Fault # "Shared" THEN [recs[q] EXCEPT !.x = 0] ELSE recs[q]]
+Save(r, new) ==
+    /\ new.p = recs[r].p \/ SafeParent(r, new.p)
+    /\ recs' = [q \in Nums |->
+        IF q = r THEN new
+        ELSE IF new.x # 0 /\ recs[q].x = new.x /\ Fault # "Shared"
+             THEN [recs[q] EXCEPT !.x = 0] ELSE recs[q]]
 Ask(r, new) == req' = [req EXCEPT ![r] = new]
 World0 == UNCHANGED <<cloud, was, drive, left, mine, count, once>>
 Same(S) == World0 /\ UNCHANGED <<list, miss, gone>> /\ UNCHANGED S
@@ -169,6 +177,7 @@ Again(r) ==
     /\ ~Taken(recs[r].p, recs[r].n, r) /\ ~Passed(r)
     /\ Deleted(r) \/ Find(r) = "again"
        \/ (IF recs[r].k = "f" /\ recs[r].x # 0 THEN D[recs[r].x].b # recs[r].v ELSE FALSE)
+    /\ ~(Fault = "IgnoreReturn" /\ Deleted(r) /\ recs[r].k = "d" /\ recs[r].n = "b")
     /\ ~(Fault = "NewFolder" /\ recs[r].k = "d") /\ ~(Fault = "NotAgain" /\ recs[r].k = "f")
     /\ \E x \in Twin(r) :
         /\ Save(r, [recs[r] EXCEPT !.s = "here", !.x = x, !.v = D[x].b,
@@ -218,7 +227,7 @@ Fits(i, r, p) ==
     /\ IF r = 0 THEN New(i) /\ ~Waits(i) /\ Spot(p, n) = {}
        ELSE CASE recs[r].s = "coming" -> Spot(p, n) = {}
               [] recs[r].s = "deleted" -> C[i].v # recs[r].v /\ Spot(p, n) = {}
-              [] OTHER -> C[i].v # recs[r].v /\ ~recs[r].yours /\ Placed(r, i) /\ Clean(r)
+              [] OTHER -> C[i].v # recs[r].v /\ (~recs[r].yours \/ Fault = "ReplaceYours") /\ Placed(r, i) /\ Clean(r)
 
 Get(i, r) ==
     /\ Ready /\ Of(i) = {r} \ {0} /\ (IF r = 0 THEN TRUE ELSE Free(r))
@@ -264,7 +273,7 @@ Publish(r) ==
            spot == Near(q.p, q.n)
            new == D[q.x].k # "-" /\ D[q.x].d = Private /\ (Fault = "WorkFirst" \/ D[q.x].own = Root(q.id))
            aside == IF q.old = 0 THEN FALSE ELSE D[q.old].k # "-" /\ D[q.old].d = Private
-           swap == ~aside /\ q.old # 0 /\ spot = {q.old} /\ D[q.old].b = recs[r].v
+           swap == ~aside /\ q.old # 0 /\ spot = {q.old} /\ (D[q.old].b = recs[r].v \/ Fault = "AsideEdit")
            known == mem = 10 + r \/ ~Seat(q.p) \/ ~aside \/ Fault = "NoReturn"
            away == D[q.x].k = "f" /\ q.x \notin spot
                    /\ D[q.x].d # Private /\ ~Held(q.x, r)
@@ -331,12 +340,12 @@ Make(r) ==
 (* One folder moves at a time. A second open move could record two folders inside each other. *)
 FolderMove(r) == req[r].k = "move" /\ recs[r].k = "d"
 Move(r) ==
-    /\ Ready /\ Free(r) /\ Here(r) /\ Listed(recs[r].id) /\ ~Placed(r, recs[r].id) /\ Clean(r)
+    /\ Ready /\ Free(r) /\ Here(r) /\ Listed(recs[r].id) /\ ~Placed(r, recs[r].id) /\ Movable(r)
     /\ (recs[r].k = "d" /\ Fault # "TwoMoves" => \A q \in Nums : ~FolderMove(q))
     /\ \E p \in ParentOf(recs[r].id) :
         LET n == C[recs[r].id].n IN
         /\ Open(p) /\ ~Covered(recs[r].id) /\ Spot(p, n) = {} /\ ~Taken(p, n, r)
-        /\ Ino(p) \notin Below(recs[r].x)
+        /\ SafeParent(r, p) /\ Ino(p) \notin Below(recs[r].x)
         /\ IF Fault = "MoveFirst"
            THEN /\ disk' = [disk EXCEPT ![recs[r].x].d = Ino(p), ![recs[r].x].n = n]
                 /\ mem' = 30 + r /\ UNCHANGED req
@@ -348,7 +357,7 @@ Carry(r) ==
     /\ LET q == req[r]
            x == recs[r].x
            moved == Near(q.p, q.n) = {x} /\ D[x].k = recs[r].k
-           can == Seat(q.p) /\ Near(q.p, q.n) = {} /\ Clean(r) /\ Ino(q.p) \notin Below(x)
+           can == Seat(q.p) /\ Near(q.p, q.n) = {} /\ Movable(r) /\ Ino(q.p) \notin Below(x)
        IN IF can
           THEN /\ disk' = [disk EXCEPT ![x].d = Ino(q.p), ![x].n = q.n]
                /\ UNCHANGED <<recs, req>>
@@ -384,7 +393,8 @@ Put(i, p, n, h) ==
     /\ Tick /\ cloud[i].k # "-" /\ <<p, n>> # <<cloud[i].p, cloud[i].n>>
     /\ IsDir(p) /\ i \notin Over(p)
     /\ cloud' = [cloud EXCEPT ![i].p = p, ![i].n = n]
-    /\ IF h THEN /\ i \in Dirs /\ Once("short") /\ miss' = Absent
+    /\ IF h THEN /\ i \in Dirs \/ (Scope = "All" /\ p # cloud[i].p)
+                 /\ Once("short") /\ miss' = Absent
                  /\ list' = [j \in Ids |-> IF i \in Over(j) THEN NoItem ELSE cloud[j]]
        ELSE UNCHANGED <<list, miss, once>>
     /\ was' = IF i \in Files /\ Of(i) = {} THEN [was EXCEPT ![i] = i] ELSE was
@@ -481,7 +491,7 @@ World ==
 (* The starts: folder a with file a, and file b in folder a or b; folder a deleted here; two
    records of one place, one deleted and gone from put.io; a deleted file with its new ID and
    another new file at its place; a new folder at the place of a deleted one. *)
-Starts == {"one", "two", "deleted", "claims", "heirs", "reborn"}
+Starts == IF Scope = "Nested" THEN {"nested"} ELSE {"one", "two", "deleted", "claims", "heirs", "reborn"}
 File(p, n) == Item("f", p, n, 1)
 CloudAt(s) == [i \in Ids |->
     CASE i = 1 /\ s \in {"one", "two", "deleted"} -> File(4, "a")
@@ -509,14 +519,19 @@ RecsAt(s) == LET is == IF s \in {"deleted", "reborn"} THEN "deleted" ELSE "here"
 LeftAt(s) == CASE s \in {"deleted", "reborn"} -> {<<4, 0>>, <<1, 1>>, <<2, 1>>}
                [] s \in {"claims", "heirs"} -> {<<1, 1>>} [] OTHER -> {}
 Init ==
-    /\ \E s \in Starts : /\ cloud = CloudAt(s) /\ disk = DiskAt(s) /\ recs = RecsAt(s)
+    /\ \E s \in Starts : /\ IF s = "nested"
+                            THEN /\ cloud = [CloudAt("two") EXCEPT ![5].p = 4]
+                                 /\ disk = [DiskAt("two") EXCEPT ![2].d = 1]
+                                 /\ recs = [RecsAt("two") EXCEPT ![2].p = 1]
+                            ELSE cloud = CloudAt(s) /\ disk = DiskAt(s) /\ recs = RecsAt(s)
                          /\ left = LeftAt(s) /\ gone = LeftAt(s)
                          /\ was = [i \in Files |-> IF i = 3 /\ s = "heirs" THEN 1 ELSE i]
                          /\ once = (CASE s = "heirs" -> {"new"} [] s = "reborn" -> {"new", "folder"} [] OTHER -> {})
     /\ list = cloud /\ miss = {i \in Ids : cloud[i].k = "-"} /\ drive = "ok" /\ mem = 0
     /\ req = [r \in Nums |-> NoReq] /\ kept = [x \in Inodes |-> 0]
     /\ mine = {} /\ count = 0
-Next == Sync \/ Moves \/ (~OnlyMoves /\ World)
+Next == Sync \/ Moves \/ (Scope = "All" /\ World)
+        \/ (Scope = "Nested" /\ \E x \in Inodes : Remove(x))
 Spec == Init /\ [][Next]_vars
 
 (* The rules. *)
@@ -528,14 +543,29 @@ Kept ==
 RECURSIVE Rises(_, _)
 Rises(r, n) == IF r = 0 THEN TRUE ELSE n > 0 /\ Rises(recs[r].p, n - 1)
 NoLoop == \A r \in Nums : Live(r) => Rises(r, 6)
+Serial == Cardinality({r \in Nums : FolderMove(r)}) <= 1
+(* When a/b becomes b/a and the user removes a, both marks follow their IDs. *)
+ParentReady == Scope = "Nested" /\ Settled /\ cloud[4].p = 5 /\ cloud[5].p = 0
+    /\ disk[1].k = "-" /\ disk[2].k = "-" =>
+    /\ Deleted(1) /\ Deleted(2) /\ recs[1].p = 2 /\ recs[2].p = 0
+    /\ \A r \in Nums : req[r].k = "-"
+Returned == Settled => \A r \in Nums : Deleted(r) /\ recs[r].k = "d" /\ Listed(recs[r].id)
+    /\ Placed(r, recs[r].id) /\ ~Taken(recs[r].p, recs[r].n, r) => Twin(r) = {}
+(* Moving a folder does not change its children's immediate parent on disk. *)
+Protected == [][count' = count => \A r \in Nums : Here(r) /\ recs[r].k = "f" =>
+    \A x \in Place(r) : x = recs[r].x /\ disk[x].k = "f" =>
+        /\ disk[x].b # recs[r].v => disk'[x] = disk[x]
+        /\ recs[r].yours => disk'[x].d # Private]_vars
 OneRecord == \A r, q \in Nums : r # q /\ Live(r) /\ Live(q) =>
     /\ recs[r].id # recs[q].id
-    /\ ~(Here(r) /\ Here(q) /\ recs[r].p = recs[q].p /\ recs[r].n = recs[q].n)
+    /\ ~(~Deleted(r) /\ ~Deleted(q) /\ recs[r].p = recs[q].p /\ recs[r].n = recs[q].n)
 Agrees == Settled => \A r \in Nums :
     /\ (req[r].k = "-" \/ ~Sure(req[r].p))
     /\ (Here(r) /\ Free(r) => Find(r) \in {"home", "moved", "edited", "unclear"} \/ ~Sure(recs[r].p))
 NoStranger == \A r \in Nums : drive = "ok" /\ Free(r) /\ Here(r) /\ Find(r) = "moved" =>
-    disk[recs[r].x].own \in {Root(recs[r].id), 0} /\ (recs[r].k = "f" => disk[recs[r].x].b = recs[r].v)
+    LET file == disk[recs[r].x] IN
+    /\ file.own = Root(recs[r].id) \/ (file.own = 0 /\ (recs[r].k = "f" \/ "lose" \in once))
+    /\ recs[r].k = "f" => file.b = recs[r].v
 OnlyUserMoves == Settled => \A r \in Nums : Here(r) /\ Free(r) /\ Find(r) = "moved" =>
     <<0, recs[r].x>> \in left \/ disk[recs[r].x].own = 0
 Remembered == \A r \in Nums : req[r].k = "get" /\ ~req[r].pub => <<Root(req[r].id), req[r].v>> \notin gone
@@ -575,6 +605,7 @@ Blocks(q, a) == Here(q) => Listed(recs[q].id) \/ (\E r \in Of(a) : Here(r))
                            \/ recs[q].k # C[a].k \/ ~Placed(q, a)
 Reason(i) == \E a \in Above(i) :
     \/ Tied(a)
+    \/ \E r \in Of(a) : \E p \in ParentOf(a) : Under(p, r)
     \/ \E r \in Of(a) : Stays(r)
     \/ \E r \in Of(a) : ~Placed(r, a) /\ recs[r].k = "d" /\ \E q \in Nums : FolderMove(q) /\ ~Sure(req[q].p)
     \/ \E p \in ParentOf(a) :

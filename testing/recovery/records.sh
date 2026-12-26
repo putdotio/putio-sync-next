@@ -6,9 +6,14 @@ cd "$(dirname "$0")"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# check MODEL FAULT EVENTS EXPECTED_EXITS [ONLY_MOVES]
+# check MODEL FAULT EVENTS EXPECTED_EXITS [SCOPE] [CHECK]
 check() {
-  sed "s/\"None\"/\"$2\"/; s/Events = 2/Events = $3/; s/OnlyMoves = FALSE/OnlyMoves = ${5:-FALSE}/" "$1.cfg" > "$scratch/$1.cfg"
+  sed "s/\"None\"/\"$2\"/; s/Events = 2/Events = $3/; s/Scope = \"All\"/Scope = \"${5:-All}\"/" "$1.cfg" > "$scratch/$1.cfg"
+  if [ -n "${6:-}" ]; then
+    sed '/^INVARIANTS/,$d' "$scratch/$1.cfg" > "$scratch/fault.cfg"
+    echo "$6" >> "$scratch/fault.cfg"
+    mv "$scratch/fault.cfg" "$scratch/$1.cfg"
+  fi
   code=0
   "$EVERYSTATE" -workers auto -config "$scratch/$1.cfg" "$1.tla" > "$scratch/log" 2>&1 || code=$?
   case " $4 " in
@@ -18,7 +23,10 @@ check() {
 }
 
 if [ "${1:-short}" = long ]; then
-  for fault in FolderEdited OldRecord NewOnly AnyFile; do check Records "$fault" 3 "12 13"; done
+  check Records FolderEdited 3 13 All "PROPERTY MarkRight"
+  check Records OldRecord 3 12 All "INVARIANT Explained"
+  check Records NewOnly 3 13 All "PROPERTY MarkRight"
+  check Records AnyFile 3 13 All "PROPERTY Arrived"
   echo "The correct design with three events of any kind is not checked here. See README.md."
   exit
 fi
@@ -26,8 +34,12 @@ fi
 check TwoWay None 0 0
 for fault in OldDeletion KeepSeen; do check TwoWay "$fault" 0 "12 13"; done
 check Records None 2 0
-check Records None 3 0 TRUE
-check Records TwoMoves 3 "12 13" TRUE
+check Records None 3 0 Moves
+check Records TwoMoves 3 12 Moves
+check Records None 3 0 Nested
+check Records ParentLoop 3 12 Nested
+for fault in FolderInode IgnoreReturn; do check Records "$fault" 2 12; done
+for fault in ReplaceYours MoveEdit AsideEdit; do check Records "$fault" 2 13; done
 for fault in MoveFirst ByPath InodeOnly RowAfter AnyHeir NewFolder OneList WrongAnswer FolderHeir \
   FolderRace AnyClaim GlobalId EarlyGone NoReturn EditGone UnclearGone NoDrive Excluded EarlyNew \
   Shared TakeFolder OldPath WorkFirst NotAgain; do

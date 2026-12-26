@@ -147,21 +147,48 @@ EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
 ```
 
 The first command also runs in [CI](../../.github/workflows/models.yml). An outside event is a step of
-the user, of put.io or of the drive. `long` runs only the four faults that need three events.
+the user, of put.io or of the drive. `long` checks each fault against its intended rule:
+`FolderEdited` and `NewOnly` against `MarkRight`, `OldRecord` against `Explained`, and `AnyFile`
+against `Arrived`. An unrelated failure cannot count as detection of those faults.
 
 | Checked | Extent |
 | --- | --- |
-| Every order of two outside events | Complete |
-| Three moves on put.io, with crashes | Complete |
-| Each planted fault | Found |
-| Three outside events of any kind | **Not proven.** One run was clean within 12 steps. It stopped at step 13, after 5,302,237 states, because the model's drive has only seven places. No command here repeats it |
+| Every order of two outside events from the six standard starts | Complete |
+| Three moves on put.io, with crashes, from the same starts | Complete |
+| Three moves or local removals in any order, starting with `b` inside `a`, with crashes | Complete |
+| Three outside events of any kind | **Known counterexample to `NoStranger`.** Neither command runs this full search |
 
-[TwoWay](TwoWay.tla) checks when a deletion here may reach put.io.
+Delete local `a` with its file `a/a`. Create `b/a` with the old folder inode, then `b/a/a`
+with the old file inode and bytes. Without birth times Sync can treat the unrelated folder as
+moved. This breaks `NoStranger` even with no planted fault.
 
-The model leaves out: a full drive, names that differ only in capitals, two-way states and uploads,
+The following counts apply only to [9c1ec0f6](https://github.com/putdotio/putio-sync-next/commit/9c1ec0f6).
+Its unrestricted three-event search was clean through 12 steps. It stopped at step 13 after
+5,302,237 distinct states. All seven places on the model's drive were in use. A full drive is outside the model.
+
+In the nested start, a record waits if its proposed parent is itself or one of its descendants.
+`ParentReady` checks that after the user removes `a` and put.io reverses the nesting,
+both deletion records follow their IDs and no request remains when Sync runs out of work.
+This checks the final state, not fairness.
+
+`Records` has no action for Sync to delete anything on put.io.
+[TwoWay](TwoWay.tla) checks separately when a deletion here may reach put.io.
+
+Limits of the search:
+
+- The model reuses free record numbers. A short list can miss a moved folder and its contents,
+  or a file that changes folders in the two-event search.
+- `Crash` clears the current operation's memory in one step. It can recur when there is new work
+  in memory. The model allows only one database loss and one `Wipe`. It skips partial private files.
+  `Wipe` can lose a private update. It excludes first downloads because Sync flushes the private
+  file and its containing folder before saving the publishing step.
+- After database loss, unknown private files get `kept` rows immediately. The daily scan,
+  restoring an old database and the proposal to treat matching files as Sync downloads are outside the model.
+- The model skips user-requested restores and restores from the put.io Trash.
+
+It also leaves out names that differ only in capitals, two-way states and uploads,
 retry waits, the 30-day end of a kept version, birth times, equal checksums of different bytes,
-deeper folder trees, a file restored from the put.io Trash, a change between the last
-check and a rename, and old profile versions.
+deeper folder trees, a change between the last check and a rename, and old profile versions.
 
 ## Replay a download-only removal
 
