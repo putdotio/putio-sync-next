@@ -7,6 +7,7 @@ mod local;
 mod moves;
 mod plan;
 mod seen;
+mod size;
 mod tally;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, named, place, refused_pair};
@@ -33,6 +34,7 @@ pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
+pub use size::{Budget, Excess, Limit, Limits, grouped, local_excess};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
@@ -458,6 +460,12 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
 }
 
+/// Count one item here. A folder is an item like every other one.
+fn charge(budget: &mut Budget, path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().len();
+    budget.charge(bytes, false).map_err(size::too_large)
+}
+
 /// Why a listing does not have the put.io folder of a pair.
 fn absent(catalog: &Catalog, name: &str, folder: u64) -> io::Error {
     let refused = catalog.unknown.get(&folder).cloned().flatten();
@@ -528,6 +536,7 @@ impl Preview {
         mut next: Accounts,
         bindings: &Bindings,
         change: Change,
+        limits: Limits,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
@@ -662,7 +671,6 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
-        let mut budget = local::Budget::default();
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
@@ -675,6 +683,10 @@ impl Preview {
                     excluded,
                 });
             };
+            // A pair is as large as a synced one only while it keeps its put.io folder. The files
+            // of another one arrive beside those that are here.
+            let known = previous.pairs.values().any(|old| old.remote == pair.remote);
+            let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =
                 |path: &Path, kind: rustix::fs::FileType, _: &rustix::fs::Stat| -> io::Result<()> {
@@ -687,7 +699,7 @@ impl Preview {
                         let reason = Forbidden::Link(path.to_owned());
                         return Err(about(name, reason, io::Error::other(text)));
                     }
-                    budget.charge(path)?;
+                    charge(budget, path)?;
                     let directory = kind == FileType::Directory;
                     let excluded = if directory {
                         filters.excluded_directory(path)

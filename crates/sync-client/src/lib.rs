@@ -341,6 +341,8 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// It stopped above its limit.
+    pub too_large: bool,
     /// `None` for a two-way folder pair and in a preview.
     pub state: Option<State>,
     /// `None` until the folders were compared once.

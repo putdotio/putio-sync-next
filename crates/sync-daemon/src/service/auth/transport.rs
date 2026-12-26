@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+use sync_core::folders::Limits;
 use sync_core::profile::{Deadlines, limit_wait};
 use tokio::time::Instant;
 
@@ -32,6 +33,8 @@ pub struct Network {
     pub downloads: Option<Schedule>,
     /// The clock for the waits of downloads.
     pub clock: fn() -> SystemTime,
+    /// How large folder pairs can be.
+    pub limits: Limits,
 }
 
 impl From<ClientBuilder> for Network {
@@ -41,6 +44,7 @@ impl From<ClientBuilder> for Network {
             window: Duration::from_secs(60),
             downloads: (!cfg!(feature = "fixture")).then_some(Schedule::SHIPPED),
             clock: SystemTime::now,
+            limits: Limits::SHIPPED,
         }
     }
 }
@@ -50,6 +54,7 @@ pub(super) struct Https {
     isolated: bool,
     client: Client,
     window: Duration,
+    pub(super) limits: Limits,
     sent: Arc<Mutex<[VecDeque<Instant>; 2]>>,
     retry: Arc<Mutex<Option<SystemTime>>>,
     deadlines: Arc<OnceLock<Deadlines>>,
@@ -103,7 +108,12 @@ impl Https {
     }
 
     pub(super) fn new(network: impl Into<Network>) -> io::Result<Self> {
-        let Network { client, window, .. } = network.into();
+        let Network {
+            client,
+            window,
+            limits,
+            ..
+        } = network.into();
         client
             .no_proxy()
             .https_only(true)
@@ -118,6 +128,7 @@ impl Https {
                 isolated: false,
                 client,
                 window,
+                limits,
                 sent: Arc::default(),
                 retry: Arc::default(),
                 deadlines: Arc::default(),

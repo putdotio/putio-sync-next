@@ -1,10 +1,12 @@
 //! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
 //! time. Workers fetch and check bytes, and write only private staged files.
 
-use super::auth::{Owner, Route, is_gone};
+use super::auth::{Owner, Route, is_gone, too_large};
 use super::folders::path;
 use super::pace::Pace;
-use super::problems::{denied, explain, missing_folder, problem, read_only, trouble};
+use super::problems::{
+    denied, explain, large_here, large_on_putio, missing_folder, problem, read_only, trouble,
+};
 use super::{Inbox, attend};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
@@ -15,7 +17,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Problem, Reason};
 use sync_core::folders::{
-    self, Tally, closed_folder, destination_was_missing, is_waiting, root_was_missing,
+    self, Tally, closed_folder, destination_was_missing, is_waiting, local_excess, root_was_missing,
 };
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
@@ -53,6 +55,8 @@ pub(super) struct Backoff {
     pub until: Option<Instant>,
     /// Why it waits.
     pub reason: Option<Problem>,
+    /// The folder pair is above its limit.
+    pub too_large: bool,
 }
 
 impl Backoff {
@@ -308,6 +312,11 @@ impl Pair {
         reason.is_some_and(|reason| reason.reason == Reason::FolderMissing)
     }
 
+    /// Whether nothing more arrives, because this folder is above its limit.
+    pub(super) fn is_too_large(&self) -> bool {
+        self.next.is_empty() && (self.checks.too_large || self.surveys.too_large)
+    }
+
     /// Whether this is the folder pair of the same name in a snapshot.
     pub(super) fn is_shown(&self, shown: &sync_client::Pair) -> bool {
         self.settings.local == shown.local && self.settings.remote == shown.remote
@@ -316,6 +325,7 @@ impl Pair {
     /// Nothing in this folder can continue now, for example without space or without its drive.
     fn pause(&mut self, name: &str, action: &str, error: &io::Error) {
         let closed = closed_folder(error);
+        let excess = local_excess(error);
         let local = &self.settings.local;
         let refused = denied(local).filter(|_| read_only(error.kind()));
         let (reason, text) =
@@ -338,11 +348,13 @@ impl Pair {
             } else if let Some((reason, text)) = refused {
                 (reason, Some(text))
             } else {
-                (Reason::CannotCompare, None)
+                let text = excess.map(|excess| large_here(local, excess));
+                (Reason::CannotCompare, text)
             };
         let found = trouble(action, reason, error);
         self.aside.extend(self.next.drain(..));
         self.surveys.fail(LONGEST);
+        self.surveys.too_large = excess.is_some();
         self.surveys.reason = Some(Problem {
             path: closed.map(Into::into),
             text: text.unwrap_or(found.text),
@@ -685,7 +697,7 @@ impl Downloads {
                 pair.check = Instant::now() + schedule.every;
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
-                pair.surveys = Backoff::default();
+                pair.surveys.end();
                 pair.later.values_mut().for_each(Backoff::end);
                 self.route = Some(route);
                 self.offline = Backoff::default();
@@ -696,6 +708,11 @@ impl Downloads {
                 if is_gone(&error) {
                     let text = folders::gone(name, pair.place.as_deref());
                     reason = problem(Reason::FolderMissing, text);
+                }
+                let large = too_large(&error);
+                pair.checks.too_large = large.is_some();
+                if let Some(large) = large {
+                    reason = problem(Reason::CannotCheck, large_on_putio(name, large));
                 }
                 // The list has one entry for a limit of the whole account.
                 pair.checks.reason = (!limited_api(profile)).then_some(reason);

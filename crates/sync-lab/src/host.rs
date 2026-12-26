@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
-use sync_daemon::{Network, Schedule};
+use sync_daemon::{Limit, Limits, Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 /// The [`ROUTE`] of a live check: public DNS and certificates, as in the shipped program.
@@ -24,6 +24,9 @@ pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
+/// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`. Without it,
+/// the shipped limits hold.
+pub const LIMITS: &str = "SYNC_LAB_LIMITS";
 pub(crate) const SLOW: &str = "SYNC_LAB_SLOW";
 
 /// Set when standard output is a socket that the parent holds.
@@ -92,6 +95,31 @@ pub fn install() -> io::Result<Network> {
         window: crate::WINDOW,
         downloads,
         clock,
+        limits: limits()?,
+    })
+}
+
+fn limits() -> io::Result<Limits> {
+    let shipped = Limits::SHIPPED;
+    let Some(text) = env::var_os(LIMITS) else {
+        return Ok(shipped);
+    };
+    let text = text.to_string_lossy();
+    let numbers = text
+        .split(' ')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>();
+    let [new, new_folders, synced, folders] = numbers.map_err(io::Error::other)?[..] else {
+        return Err(io::Error::other(format!("Set {LIMITS} to four numbers.")));
+    };
+    let limit = |items, folders, shipped| Limit {
+        items,
+        folders,
+        ..shipped
+    };
+    Ok(Limits {
+        new: limit(new, new_folders, shipped.new),
+        synced: limit(synced, folders, shipped.synced),
     })
 }
 
