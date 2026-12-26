@@ -78,7 +78,7 @@ fn emit(case: &Case, action: &str, params: &[u8]) -> io::Result<()> {
 fn replay_volatile_receipt() -> io::Result<()> {
     let case = Case::new()?;
     let setup = case.pair()?;
-    case.commit(FIRST, 2)?;
+    reconcile::first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.verify(SECOND, 2)?;
     case.verify(THIRD, 2)?;
@@ -192,7 +192,7 @@ fn observe_rollback(case: &Case, action: &str) -> io::Result<()> {
 fn replay_stranded_backup() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    reconcile::first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.verify(SECOND, 2)?;
     case.hold("Ambiguous")?;

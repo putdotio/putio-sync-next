@@ -1,8 +1,20 @@
 use super::*;
 
+pub(super) fn first_download(case: &Case) -> io::Result<()> {
+    let snapshot = case.call(Command::RescanLocal {
+        account: 7,
+        revision: 2,
+        name: "films".into(),
+    })?;
+    let op = snapshot.operation.expect("first download");
+    assert_eq!(op.remote, 2);
+    assert_eq!(op.outcome, Outcome::Committed);
+    Ok(())
+}
+
 pub(super) fn interrupted(case: &Case, phase: &str) -> io::Result<Owner> {
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.verify(SECOND, 2)?;
     case.crash(owner, phase, commit(SECOND))?;
@@ -99,7 +111,7 @@ fn unrelated_commit_while_backup_needs_inspection() -> io::Result<()> {
 fn edit_to_original_while_confirmation_is_pending() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.verify(SECOND, 2)?;
     case.hold("BeforeBackup")?;
@@ -132,7 +144,7 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
         for delete in [false, true] {
             let case = Case::new()?;
             let owner = case.pair()?;
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
             let phase = if rename {
                 case.files(&[(2, "renamed.mp4", b"old")])?;
                 "Ambiguous"
@@ -308,7 +320,7 @@ fn rollback_rechecks_retracted_bytes_after_a_crash() -> io::Result<()> {
         let case = Case::new()?;
         let owner = case.pair()?;
         if replace {
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
         }
         case.files(&[(2, MOVIE, b"new")])?;
         case.verify(SECOND, 2)?;
@@ -481,7 +493,7 @@ fn only_an_existing_claim_can_reconcile_unrelated_drift() -> io::Result<()> {
 fn reverse_rename_keeps_an_edit_at_the_new_name_until_repaired() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     case.files(&[(2, "other", b"old")])?;
     case.verify(SECOND, 2)?;
     case.crash(owner, "Installed", commit(SECOND))?;
@@ -525,7 +537,7 @@ fn installed_create_and_rename_can_be_undone_without_removing_edits() -> io::Res
         let case = Case::new()?;
         let owner = case.pair()?;
         if rename {
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
         }
         case.files(&[(2, "other", b"old")])?;
         case.verify(SECOND, 2)?;
@@ -560,7 +572,7 @@ fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io:
             let case = Case::new()?;
             let owner = case.pair()?;
             if change != "create" {
-                case.commit(FIRST, 2)?;
+                first_download(&case)?;
             }
             let name = if change == "replace" { MOVIE } else { "other" };
             let content = if change == "rename" { b"old" } else { b"new" };
