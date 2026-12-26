@@ -487,7 +487,7 @@ mod manager {
     use super::{Autostart, Failure, ask, label, quiet, tool};
     use crate::service::unreached;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     pub const ENDING: &str = ".service";
     const SYSTEMCTL: &str = "systemctl";
@@ -513,20 +513,19 @@ mod manager {
 
     pub fn check(service: &Autostart) -> Result<(), Failure> {
         let shown = tool(SYSTEMCTL, &["--user", "show-environment"]).output();
-        let (why, or) = match shown {
+        let why = match shown {
             Ok(shown) if shown.status.success() => {
                 match unreachable(service, &String::from_utf8_lossy(&shown.stdout)) {
                     None => return Ok(()),
-                    Some(why) => (
-                        why,
-                        ", or restart Sync in a normal session and run \"putio-sync autostart on\"",
-                    ),
+                    Some(why) => why,
                 }
             }
-            _ => ("this system has no systemd for your user", ""),
+            _ => {
+                "this system has no systemd for your user. Run \"putio-sync start\" after each login."
+            }
         };
         Err(Failure::Failed(format!(
-            "Sync cannot start at login by itself, because {why}. Run \"putio-sync start\" after each login{or}."
+            "Sync cannot start at login by itself, because {why}"
         )))
     }
 
@@ -560,20 +559,34 @@ mod manager {
 
     const BUS: &str = "DBUS_SESSION_BUS_ADDRESS=";
 
-    /// Why systemd cannot reach the keyring that has the sign-in of the running Sync. Without an
-    /// answer Sync stays where it is, because there it can read its sign-in.
+    /// Why a Sync that systemd starts cannot read the sign-in of the running one, and what helps.
+    /// Without an answer Sync stays where it is, because there it has its sign-in.
     fn unreachable(service: &Autostart, systemd: &str) -> Option<&'static str> {
         let id = match sync_client::process(&service.profile) {
             Err(error) if unreached(&error) => return None,
             id => id,
         };
-        let Ok(own) = id.and_then(|id| fs::read(format!("/proc/{id}/environ"))) else {
-            return Some("the D-Bus session of the running Sync is unknown");
+        let read = |id, what| fs::read(format!("/proc/{id}/{what}"));
+        let Ok((args, own)) = id.and_then(|id| Ok((read(id, "cmdline")?, read(id, "environ")?)))
+        else {
+            return Some(
+                "the D-Bus session of the running Sync is unknown. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
+            );
         };
+        if args
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--token-stdin")
+        {
+            return Some(
+                "its sign-in came from standard input and is not saved. To save one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".",
+            );
+        }
         let own = String::from_utf8_lossy(&own);
         let own = own.split('\0').find_map(bus)?;
         let same = systemd.lines().find_map(bus) == Some(own);
-        (!same).then_some("it runs in its own D-Bus session, which systemd cannot reach")
+        (!same).then_some(
+            "it runs in its own D-Bus session, which systemd cannot reach. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
+        )
     }
 
     /// The address in one line of an environment. Its `guid` only names the running bus.
@@ -624,8 +637,12 @@ mod manager {
         Some(text == "Linger=yes")
     }
 
-    pub fn active(_: &Autostart) -> Option<bool> {
-        ask(SYSTEMCTL, &["--user", "is-active", &unit()]).map(|(active, _)| active)
+    pub fn active(service: &Autostart) -> Option<bool> {
+        let (active, text) = ask(SYSTEMCTL, &["--user", "is-active", &unit()])?;
+        // Without its variables, as after `sudo -u`, systemctl cannot reach a systemd that runs.
+        let hidden =
+            text.is_empty() && Path::new(&format!("/run/user/{}/systemd", service.user)).exists();
+        (active || !hidden).then_some(active)
     }
 
     pub fn running(_: &Autostart) -> bool {

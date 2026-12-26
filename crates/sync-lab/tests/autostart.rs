@@ -2,13 +2,15 @@
 //! The answers of systemd that a test cannot ask of a real one.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use sync_lab::installed::{Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, off, wait};
+use sync_lab::installed::{
+    Answer, IDLE, Installed, LABEL, OFF, STOPPED, answer, done, end, off, wait,
+};
 use sync_lab::{ACCOUNT, Library, Link};
 
 const ON: &str = "The start at login is on.";
@@ -33,7 +35,7 @@ fn with_systemd(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Answ
 fn command(sync: &Installed, cases: &str, args: &[&str]) -> io::Result<Command> {
     let tools = sync.root.join("tools");
     fs::create_dir_all(&tools)?;
-    let cases = format!("case \"$2\" in\n{cases}\n is-active) exit 3;;\nesac");
+    let cases = format!("case \"$2\" in\n{cases}\n is-active) echo inactive; exit 3;;\nesac");
     script(&tools.join("systemctl"), &cases)?;
     script(
         &tools.join("loginctl"),
@@ -150,7 +152,7 @@ fn working(sync: &Installed, before: &str) -> String {
     let (program, profile) = (program.display(), sync.profile());
     let profile = profile.display();
     format!(
-        " is-active) [ -e '{active}' ]; exit;;
+        " is-active) [ -e '{active}' ] && echo active || {{ echo inactive; exit 3; }};;
  enable) {before}
   echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
  start) touch '{active}'; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
@@ -719,7 +721,9 @@ fn a_start_at_login_that_was_turned_off_stays_off() -> io::Result<()> {
     let calls = || fs::read_to_string(sync.root.join("active-calls"));
     assert_eq!(cli(&["add", "/Movies", "~/Movies", "--yes"])?.code, Some(0));
     let service = sync.services()?;
-    let off_now = done(&format!("The start at login is off. Sync goes on.\n{ENDS}"));
+    let off_now = done(&format!(
+        "The start at login is off. Sync goes on, but does not start again by itself.\n{ENDS}"
+    ));
     for _ in 0..2 {
         assert_eq!(cli(&["autostart", "off"])?, off_now);
         assert_eq!(sync.services()?, service, "off ended Sync");
@@ -914,5 +918,77 @@ fn autostart_refuses_wrong_words_and_other_profiles() -> io::Result<()> {
         let text = "Sync starts at login only without \"--profile\".\n";
         assert_eq!((seen.code, &*seen.err), (Some(2), text), "{words:?}");
     }
+    Ok(())
+}
+
+/// Only this process has the token, so a Sync that systemd starts would be signed out.
+#[test]
+fn a_sync_with_a_piped_token_is_never_handed_over() -> io::Result<()> {
+    let (sync, _) = signed_in(76, 10)?;
+    sync.kill()?;
+    let mut piped = sync.command("sync-daemon");
+    piped.arg(sync.profile()).arg("--token-stdin");
+    let mut piped = piped
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = piped.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    input.write_all(sync.lab.cloud.token().as_bytes())?;
+    drop(input);
+    let run = sync.home.path().join("run");
+    fs::create_dir_all(run.join("systemd"))?;
+    fs::write(run.join("systemd/private"), "")?;
+    let systemd = working(&sync, "");
+    let cli = |args: &[&str]| {
+        let mut command = command(&sync, &systemd, args)?;
+        answer(command.env("XDG_RUNTIME_DIR", &run).spawn()?)
+    };
+    wait("not signed in", || {
+        Ok(cli(&["status"])?.out.contains("Signed in"))
+    })?;
+    let service = sync.services()?;
+    let why = "Sync cannot start at login by itself, because its sign-in came from standard input and is not saved. To save one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".\n";
+    let added = cli(&["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(added, done(&format!("{MOVIES}Downloading. {CLOSE}{why}")));
+    assert!(!cli(&["status"])?.out.contains(HINT));
+    let on = cli(&["autostart", "on"])?;
+    assert_eq!((on.code, &*on.err), (Some(1), why), "{on:?}");
+    fs::write(sync.profile().join("login.promised"), "")?;
+    let started = cli(&["start"])?;
+    assert_eq!(started, done(&format!("Sync is running. {CLOSE}{why}")));
+    let added = cli(&["add", "/Music", "~/Music", "--yes"])?;
+    assert_eq!(added, done(&format!("{MUSIC}Downloading. {CLOSE}{why}")));
+    assert_eq!(sync.services()?, service, "systemd took over");
+    assert!(!unit(&sync).exists());
+    end(&service);
+    piped.wait()?;
+    Ok(())
+}
+
+#[test]
+fn autostart_on_leaves_no_service_that_systemd_does_not_start() -> io::Result<()> {
+    let sync = installed(77)?;
+    sync.start()?;
+    let on = with_systemd(&sync, " start) ;;", &["autostart", "on"])?;
+    let cause = "because systemd did not start its service.";
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains(cause), "{on:?}");
+    assert!(!unit(&sync).exists());
+    sync.settles("not one service", 1)
+}
+
+#[test]
+fn a_choice_that_sync_cannot_save_changes_nothing() -> io::Result<()> {
+    let sync = installed(78)?;
+    sync.start()?;
+    let systemd = working(&sync, "");
+    let cli = |args: &[&str]| with_systemd(&sync, &systemd, args);
+    assert_eq!(cli(&["autostart", "on"])?.code, Some(0));
+    fs::create_dir(sync.profile().join("login.off"))?;
+    let off = cli(&["autostart", "off"])?;
+    assert_eq!((off.code, &*off.out), (Some(1), ""), "{off:?}");
+    assert!(unit(&sync).exists(), "off without a saved choice");
+    assert_eq!(state(&sync, &systemd)?, ON);
     Ok(())
 }

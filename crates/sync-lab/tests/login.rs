@@ -388,6 +388,14 @@ impl Login {
         self.ok(&["autostart", "on"])?;
         assert_eq!(self.running("on changed the service")?, service);
         assert!(!hinted()?);
+        // Without its variables systemctl does not see the service that it runs.
+        let mut blind = self.command(&["start"]);
+        blind
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        let blind = answer(blind.spawn()?)?;
+        assert_eq!(blind.code, Some(0), "{blind:?}");
+        assert_eq!(blind.out.contains("You can close"), always, "{blind:?}");
         self.ok(&["remove", &name.replace(' ', "-"), "--yes"])?;
         Ok(())
     }

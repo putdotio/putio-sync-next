@@ -621,7 +621,11 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
             service.turn_off()?;
             match service.status() {
                 Ok(Ok(_)) => {
-                    let text = format!("{} Sync goes on.", autostart::OFF);
+                    let goes = match cfg!(target_os = "linux") {
+                        true => "Sync goes on, but does not start again by itself.",
+                        false => "Sync goes on.",
+                    };
+                    let text = format!("{} {goes}", autostart::OFF);
                     say(&closing(&service, &text, None))
                 }
                 _ => say(autostart::OFF),
