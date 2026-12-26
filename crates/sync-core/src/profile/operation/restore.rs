@@ -79,7 +79,7 @@ impl Profile {
         let files: Vec<_> = files.filter(chosen).collect();
         if files.is_empty() {
             return Err(io::Error::other(format!(
-                "Nothing with ID {id} was deleted on this computer. Run plan to list deleted files."
+                "Nothing with ID {id} was deleted on this computer. To list deleted files, run \"putio-sync plan {name}\"."
             )));
         }
         for &file in &files {
@@ -144,7 +144,7 @@ impl Profile {
         let missing = again.items.iter().map(|item| (item.remote, item));
         let missing: BTreeMap<_, _> = missing.collect();
         let account = catalog.account();
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let mut folders = BTreeMap::<_, Vec<Operation>>::new();
         let (mut open, mut count) = (None, 0);
         for (id, item) in missed {
@@ -205,14 +205,13 @@ impl Profile {
             return Ok(None);
         }
         let mut changed = false;
-        let (profile, bindings, active) = (&self.root, &self.bindings, &self.active);
+        let (profile, bindings) = (&self.root, &self.bindings);
         let recorded = self.journal.remove(groups, |phase, ops| {
             observe(phase)?;
             let now = read()?;
             if !std::sync::Arc::ptr_eq(&now.catalog, catalog) && now.catalog != *catalog {
                 return Err(stale());
             }
-            let settings = Self::checked_settings(profile, active, account)?;
             let first = ops.first().ok_or_else(stale)?;
             let dir = first.destination(profile, bindings, &settings)?;
             for op in ops {

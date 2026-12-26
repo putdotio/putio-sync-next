@@ -293,6 +293,8 @@ pub(super) fn receipt_server(
 #[derive(Clone, Default)]
 struct Memory {
     locked: Rc<Cell<bool>>,
+    /// Another build saved the entry, so this one can only replace or remove it.
+    unreadable: Rc<Cell<bool>>,
     /// Only a password dialog opens it.
     asks: Rc<Cell<bool>>,
     /// Reads that can open a password dialog.
@@ -321,11 +323,15 @@ impl Vault for Memory {
         if self.asks.get() {
             return Err(Failure::Unavailable);
         }
+        if self.unreadable.get() {
+            return Err(Failure::Unreadable);
+        }
         vault::decode(self.saved.borrow().clone().ok_or(Failure::Missing)?)
     }
     fn save(&self, session: &Session, token: &AccessToken) -> Result<(), Failure> {
         self.check()?;
         self.saved.replace(Some(vault::encode(session, token)));
+        self.unreadable.set(false);
         Ok(())
     }
     fn remove(&self) -> Result<(), Failure> {
@@ -689,7 +695,7 @@ fn redirects_truncation_and_rate_limits_never_replay_a_request() {
             assert!(auth.begin(now).await.is_err());
             if headers.contains("Retry-After") {
                 assert!(
-                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("Rate limited"))
+                    matches!(auth.begin(now + POLL).await, Err(error) if error.to_string().contains("asked for a pause"))
                 );
             }
             api.done();
@@ -892,7 +898,7 @@ fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
             (Scope::Browse(FileId::new(1)), vec![regular(1, FILMS)]),
             (
                 Scope::Browse(FileId::ROOT),
-                vec![reply(FILMS, 404, ""), root()],
+                vec![reply(FILMS, 404, r#"{"error_type":"NotFound"}"#), root()],
             ),
         ] {
             let api = Server::new(
@@ -976,7 +982,7 @@ fn logout_stops_an_active_session_even_when_vault_deletion_fails() {
         auth.restore(Instant::now()).await.unwrap();
         vault.locked.set(true);
         let err = auth.logout().unwrap_err();
-        assert!(err.to_string().contains("Retry logout"));
+        assert!(err.to_string().contains("Run \"putio-sync logout\" again."));
         assert!(auth.verify().await.is_err());
         assert_eq!(auth.account(), None);
         vault.locked.set(false);

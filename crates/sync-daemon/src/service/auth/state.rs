@@ -1,18 +1,22 @@
 //! How the service gets signed in, and why it is not. Nothing here reads a clock, the credential
 //! store or the network.
 
-use super::{Pending, refused};
+use super::{Pending, Unreadable, refused};
 use putio_sdk::Session;
 use std::io;
 use std::time::{Duration, Instant};
 
 pub(super) const LEFT: &str = "The saved credential is still in secure storage.";
+pub(super) const LOGOUT: &str = "Run \"putio-sync logout\" again.";
+pub(super) const LOGIN: &str = "Run \"putio-sync login\".";
 pub(super) const LONGEST: Duration = Duration::from_secs(60);
 
 pub(super) struct Wait {
     failures: u32,
     until: Instant,
     reason: String,
+    /// The reason names the only step that helps.
+    complete: bool,
 }
 
 pub(super) enum State {
@@ -62,6 +66,11 @@ impl State {
         matches!(self, Self::Trying(_) | Self::Waiting(_))
     }
 
+    /// Whether a start is enough to sign in, as far as Sync knows.
+    pub(super) fn needs_only_start(&self) -> bool {
+        self.hopeful() && !matches!(self, Self::Waiting(wait) if wait.complete)
+    }
+
     /// How long until the next automatic try or the end of a link code. `None` waits for the user.
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
         match self {
@@ -87,6 +96,9 @@ impl State {
     /// A try with the saved sign-in failed. A try by the user keeps the time of the next one.
     pub(super) fn missed(&mut self, error: &io::Error, now: Instant) {
         let reason = error.to_string();
+        let complete = error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<Unreadable>());
         if refused(error) {
             *self = Self::Refused(reason);
         } else if error.kind() == io::ErrorKind::NotFound {
@@ -95,6 +107,7 @@ impl State {
             }
         } else if let Self::Waiting(wait) = self {
             wait.reason = reason;
+            wait.complete = complete;
         } else {
             let failures = match self {
                 Self::Trying(failures) => *failures,
@@ -104,6 +117,7 @@ impl State {
                 failures: failures.saturating_add(1),
                 until: now + Duration::from_secs(1 << failures.min(16)).min(LONGEST),
                 reason,
+                complete,
             });
         }
     }
@@ -113,20 +127,21 @@ impl State {
         Some(match self {
             Self::Active(_) => return None,
             Self::Trying(_) => "Signing in.".into(),
+            Self::Waiting(wait) if wait.complete => wait.reason.clone(),
             Self::Waiting(Wait { reason, .. }) => format!(
-                "Sign-in not checked yet. {reason} Sync tries again by itself. Run restore to try now."
+                "Sign-in not checked yet. {reason} Sync tries again by itself. To try now, run \"putio-sync login\" or \"putio-sync restore\"."
             ),
             Self::Linking(..) => "Not signed in. The link code waits for your approval.".into(),
             Self::Refused(reason) if piped => format!(
                 "Token validation failed: {reason} Restart the daemon to supply a credential."
             ),
-            Self::Refused(reason) => format!("Not signed in. {reason}"),
-            Self::Removing => format!("Not signed in. {LEFT} Retry logout."),
+            Self::Refused(reason) => format!("Not signed in. {reason} {LOGIN}"),
+            Self::Removing => format!("Not signed in. {LEFT} {LOGOUT}"),
             Self::Out(Some(rest)) => format!("Not signed in. {rest}"),
             Self::Out(None) if piped => {
                 "Not signed in. Restart the daemon to supply a credential.".into()
             }
-            Self::Out(None) => "Not signed in. Run login.".into(),
+            Self::Out(None) => format!("Not signed in. {LOGIN}"),
         })
     }
 }

@@ -7,8 +7,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use sync_client::{Command, call};
 use tempfile::TempDir;
 
+/// The name of the login service in the lab. The one of a user is `io.put.sync`.
+pub const LABEL: &str = "io.put.sync.lab";
 pub const STOPPED: &str = "Stopped. Sync stays off until you run \"putio-sync start\".\n";
 pub const OFF: &str = "Sync is stopped. Run \"putio-sync start\".\n";
 pub const IDLE: &str = "Sync is not running. Run \"putio-sync start\".\n";
@@ -77,15 +80,21 @@ impl Installed {
         self.home.path().join(parent).join("io.put.sync")
     }
 
+    /// Sign the running service in, as the owner of the account would.
+    pub fn sign_in(&self) -> io::Result<()> {
+        let link = call(&self.profile(), Command::Login)?.link;
+        let link = link.ok_or_else(|| io::Error::other("Login returned no link."))?;
+        self.lab.cloud.approve(&link.code)?;
+        wait("not signed in", || {
+            let ticket = link.ticket.clone();
+            let checked = call(&self.profile(), Command::Check { ticket })?;
+            Ok(checked.account.is_some())
+        })
+    }
+
     /// Every service process of this installation.
     pub fn services(&self) -> io::Result<Vec<i32>> {
-        let program = self.root.join("sync-daemon");
-        let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
-        assert!(list.status.success());
-        let list = String::from_utf8_lossy(&list.stdout).into_owned();
-        let ours = |line: &&str| line.contains(&*program.to_string_lossy());
-        let id = |line: &str| line.split_whitespace().next()?.parse().ok();
-        Ok(list.lines().filter(ours).filter_map(id).collect())
+        processes(&self.root.join("sync-daemon"))
     }
 
     pub fn kill(&self) -> io::Result<()> {
@@ -116,8 +125,22 @@ impl Installed {
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        let _ = self.kill();
+        // The folder of this lab is unique, also when a test moved the installation in it.
+        let folder = self.root.parent().unwrap_or(&self.root).join("");
+        if let Ok(left) = processes(&folder) {
+            end(&left);
+        }
     }
+}
+
+/// Every process with this path in its arguments.
+fn processes(path: &std::path::Path) -> io::Result<Vec<i32>> {
+    let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
+    assert!(list.status.success());
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    let ours = |line: &&str| line.contains(&*path.to_string_lossy());
+    let id = |line: &str| line.split_whitespace().next()?.parse().ok();
+    Ok(list.lines().filter(ours).filter_map(id).collect())
 }
 
 pub fn end(services: &[i32]) {

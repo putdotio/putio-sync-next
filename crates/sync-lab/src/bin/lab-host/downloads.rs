@@ -165,6 +165,8 @@ struct Seen {
     hit: Option<Hit>,
     /// A kill came after an old version left and before the new one arrived.
     split: bool,
+    /// A kill came when the new version just had its name.
+    landed: bool,
     /// A version arrived that put.io had already removed.
     late: bool,
 }
@@ -279,6 +281,16 @@ struct Progress {
     wanted: BTreeSet<u64>,
     sent: Vec<u64>,
     late: bool,
+    /// A new version that was in its place when a kill came.
+    landed: Option<(PathBuf, Option<Place>)>,
+}
+
+/// The inode and the time of its last rename, which a move away and back changes.
+type Place = (u64, i64, i64);
+
+fn place(path: &Path) -> Option<Place> {
+    let found = fs::symlink_metadata(path).ok()?;
+    Some((found.ino(), found.ctime(), found.ctime_nsec()))
 }
 
 /// The file whose bytes this request asks for.
@@ -907,10 +919,18 @@ impl App {
                 // These came before anything that the user does now.
                 self.check_requests(progress)?;
                 split = old.iter().any(|path| !self.local.join(path).exists());
+                let files = &progress.settled.model.files;
+                for path in open {
+                    let file = self.local.join(path);
+                    if fs::read(&file).is_ok_and(|bytes| files.get(path) == Some(&bytes)) {
+                        progress.landed = Some((path.clone(), place(&file)));
+                    }
+                }
                 self.mark().map_err(broken("remote-edit"))?;
                 self.lab.cloud.take_unused();
                 if let Some(path) = delete.and_then(|item| pick(here.into_iter(), item)) {
                     self.take(&path).map_err(broken("local-edit"))?;
+                    progress.landed.take_if(|(landed, _)| *landed == path);
                 }
                 self.launch()?;
                 Some(Hit::Kill)
@@ -984,6 +1004,7 @@ impl App {
             faulted: false,
             hit: None,
             split: false,
+            landed: false,
             late: false,
         };
         let mut progress = Progress {
@@ -991,6 +1012,7 @@ impl App {
             settled,
             sent: Vec::new(),
             late: false,
+            landed: None,
         };
         let clean = self.rested && look.fault.is_none() && look.during.is_none();
         if let Some((skip, fault)) = look.fault {
@@ -1070,6 +1092,13 @@ impl App {
         let unexpected = self.lab.cloud.take_unexpected();
         expect_eq!("known-requests", unexpected, Vec::<String>::new());
         let found = self.watch(&mut progress)?;
+        if let Some((path, before)) = &progress.landed {
+            seen.landed = true;
+            if place(&self.local.join(path)) != *before {
+                let text = format!("{} was in its place and left it", path.display());
+                return Err(Failure::assert("arrived-files-stay", text));
+            }
+        }
         progress.sent.sort_unstable();
         let total = progress.sent.len();
         progress.sent.dedup();
@@ -1371,6 +1400,7 @@ impl Test for Downloads {
                     "a delete during a transfer",
                 ),
                 (seen.split, "a kill inside an update"),
+                (seen.landed, "a kill right after a file got its name"),
                 (seen.late, "a removed version arrived late"),
             ],
             Some(Reply::Quiet) => vec![(true, "a stop held")],

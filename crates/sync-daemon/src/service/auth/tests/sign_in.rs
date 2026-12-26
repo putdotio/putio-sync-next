@@ -82,7 +82,7 @@ fn only_the_user_continues_after_sign_out_or_a_refusal() {
             assert!(auth.sign_in(now).await.is_err());
             assert_eq!(auth.state.wait(now + far), NEVER);
             let why = auth.why().unwrap();
-            assert!(why.contains(reason) && why.contains("Sign in again."));
+            assert!(why.contains(reason) && why.contains("Run \"putio-sync login\"."));
             assert!(!why.contains(TOKEN));
             api.done();
         }
@@ -94,11 +94,18 @@ fn only_the_user_continues_after_sign_out_or_a_refusal() {
         vault.locked.set(true);
         assert!(auth.logout().is_err());
         assert_eq!(auth.state.wait(now + far), NEVER);
-        assert!(auth.why().unwrap().contains("Retry logout."));
+        assert!(
+            auth.why()
+                .unwrap()
+                .contains("Run \"putio-sync logout\" again.")
+        );
         vault.locked.set(false);
         auth.logout().unwrap();
         assert_eq!(auth.state.wait(now + far), NEVER);
-        assert_eq!(auth.why().as_deref(), Some("Not signed in. Run login."));
+        assert_eq!(
+            auth.why().as_deref(),
+            Some("Not signed in. Run \"putio-sync login\".")
+        );
     });
 }
 
@@ -165,7 +172,11 @@ fn a_start_removes_a_leftover_credential_once_without_a_dialog() {
             assert_eq!(vault.dialogs.get(), 0);
             let status = owner.glance(&profile).unwrap().warning.unwrap();
             assert_eq!(status.contains("still in secure storage"), asks, "{status}");
-            assert_eq!(status.contains("Run login."), !asks, "{status}");
+            assert_eq!(
+                status.contains("Run \"putio-sync login\"."),
+                !asks,
+                "{status}"
+            );
             api.done();
         }
     });
@@ -187,7 +198,10 @@ fn an_expired_link_code_shows_the_earlier_reason_again() {
             assert!(!owner.begin_sign_in(&profile, end));
             assert_eq!(owner.next_sign_in(&profile, end), None);
             let status = owner.glance(&profile).unwrap().warning.unwrap();
-            assert_eq!(status, "Not signed in. Credential refused. Sign in again.");
+            assert_eq!(
+                status,
+                "Not signed in. Credential refused. Run \"putio-sync login\"."
+            );
             api.done();
         }
     });
@@ -572,4 +586,47 @@ fn a_mark_that_is_no_regular_file_never_changes_another_file_or_blocks() {
         work.join().unwrap();
     }
     result.expect("a pipe blocked the mark");
+}
+
+#[test]
+fn a_sign_in_of_another_build_stays_until_the_user_acts() {
+    const REASON: &str = "macOS does not let this version of Sync read your saved sign-in. Run \"putio-sync login\".";
+    run(async {
+        for logout in [false, true] {
+            let (dir, mut profile) = profile();
+            let vault = saved();
+            vault.unreadable.set(true);
+            let api = Server::new(
+                [ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, USER)]
+                    .into_iter()
+                    .filter(|_| !logout),
+            );
+            let mut owner = Owner::new(api.auth(&vault));
+            assert_eq!(owner.sign_in().await.unwrap_err().to_string(), REASON);
+            for name in ["restore", "folders"] {
+                let error = owner.dispatch(&mut profile, dir.path(), command(name));
+                assert_eq!(error.await.unwrap_err().to_string(), REASON, "{name}");
+            }
+            for stopped in [false, true] {
+                profile.stop(stopped).unwrap();
+                let shown = owner.glance(&profile).unwrap();
+                assert_eq!(shown.warning.as_deref(), Some(REASON));
+                assert_eq!(shown.account, None);
+            }
+            assert_eq!(vault.saved.borrow().as_deref(), Some(SAVED));
+
+            let auth = owner.auth.as_mut().unwrap();
+            if logout {
+                auth.logout().unwrap();
+                assert!(vault.saved.borrow().is_none());
+            } else {
+                let now = Instant::now() + POLL;
+                let link = auth.begin(now).await.unwrap();
+                auth.poll(&link.ticket, now + POLL).await.unwrap();
+                assert_eq!(auth.account(), Some(7));
+                assert!(vault.load_quietly().is_ok());
+            }
+            api.done();
+        }
+    });
 }

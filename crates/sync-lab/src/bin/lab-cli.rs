@@ -1,8 +1,9 @@
 //! The shipped command line client, built next to the lab daemon.
-//! `lab-cli other-version PROFILE` plays a running service of another version.
+//! `lab-cli other-version PROFILE VERSION` plays a running service of another version.
+//! `SYNC_LAB_PATIENCE` is the time in seconds that the client waits for an answer.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
+fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()> {
     use std::fs::{self, File};
     use std::io::{BufRead, BufReader, Write};
     let lock = File::options()
@@ -14,7 +15,7 @@ fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
     for stream in std::os::unix::net::UnixListener::bind(socket)?.incoming() {
         let mut stream = stream?;
         BufReader::new(&stream).read_line(&mut String::new())?;
-        stream.write_all(b"[1,{\"Err\":\"Restart the service.\"}]\n")?;
+        writeln!(stream, "[{version},{{\"Err\":\"Restart the service.\"}}]")?;
     }
     Ok(())
 }
@@ -22,10 +23,15 @@ fn other_version(profile: &std::path::Path) -> std::io::Result<()> {
 fn main() -> std::process::ExitCode {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let patience = std::env::var("SYNC_LAB_PATIENCE").ok();
+        if let Some(seconds) = patience.and_then(|text| text.parse().ok()) {
+            let _ = sync_client::PATIENCE.set(std::time::Duration::from_secs(seconds));
+        }
+        let _ = putio_sync::autostart::LABEL.set(sync_lab::installed::LABEL);
         let args: Vec<_> = std::env::args().skip(1).collect();
         match args.as_slice() {
-            [command, profile] if command == "other-version" => {
-                other_version(profile.as_ref()).expect("another version");
+            [command, profile, version] if command == "other-version" => {
+                other_version(profile.as_ref(), version).expect("another version");
                 std::process::ExitCode::SUCCESS
             }
             _ => putio_sync::run(),

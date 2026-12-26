@@ -21,6 +21,13 @@ pub struct Pair {
     pub exclude: Vec<String>,
 }
 
+impl Pair {
+    /// Whether only limits and patterns differ. Those need no question.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        (&self.local, self.remote, self.mode) == (&other.local, other.remote, other.mode)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Download,
@@ -107,13 +114,9 @@ impl Filters {
 }
 
 fn pair(table: &Table) -> io::Result<Pair> {
-    if table.iter().any(|(k, _)| {
-        !matches!(
-            k,
-            "local" | "remote" | "mode" | "download_limit_kib" | "exclude"
-        )
-    }) {
-        return Err(io::Error::other("Remove unknown pair fields."));
+    let known = ["local", "remote", "mode", "download_limit_kib", "exclude"];
+    if let Some((key, _)) = table.iter().find(|(key, _)| !known.contains(key)) {
+        return Err(io::Error::other(format!("{key:?} is not a setting.")));
     }
     let local = table
         .get("local")

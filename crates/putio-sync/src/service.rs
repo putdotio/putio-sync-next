@@ -1,26 +1,60 @@
 //! Find, start, join and end the service of one profile. The service owns every decision.
 
+use crate::autostart::{Autostart, Runs, State};
 use crate::failure::{Failure, reason};
+use crate::hold::Hold;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, SOCKET, STOPPED, Snapshot, UNUSED, call, check_profile, end_other_version,
+    Command, LOG, OWNED, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
+    check_profile, wire,
 };
 
-const STOPPED_TEXT: &str = "Sync is stopped. Run \"putio-sync start\".";
+const THEN: &str = "Then run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// This name differs from the folders of the earlier `putio-sync` and of its desktop app.
 const NAME: &str = "io.put.sync";
 
+/// This file in the profile says that the start at login is promised, but not complete.
+const PROMISE: &str = "login.promised";
+
+/// This file in the profile says that the user turned the start at login off with this program.
+const TURNED_OFF: &str = "login.off";
+
 pub struct Service {
     profile: PathBuf,
+    /// The profile of the user, not one from `--profile`.
+    own: bool,
+}
+
+/// Why no service answers.
+#[derive(Debug)]
+pub enum Off {
+    Stopped,
+    Idle,
+    /// It ended with this reason.
+    Because(String),
+    /// A service starts or ends at this moment.
+    Changing,
+}
+
+impl Off {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".".into(),
+            Self::Idle => "Sync is not running. Run \"putio-sync start\".".into(),
+            Self::Because(why) => format!("Sync is not running. {}", then_start(why)),
+            Self::Changing => "Sync starts or ends now. Try again in a moment.".into(),
+        }
+    }
 }
 
 enum Saved {
@@ -32,29 +66,47 @@ enum Saved {
     Busy,
 }
 
-fn home() -> Result<PathBuf, Failure> {
+/// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
+fn home(variable: &str, mac: &str, linux: &str) -> Result<PathBuf, Failure> {
     let absolute = |name| {
         let path = env::var_os(name).map(PathBuf::from);
         path.filter(|path| path.is_absolute())
     };
     if cfg!(target_os = "linux")
-        && let Some(state) = absolute("XDG_STATE_HOME")
+        && let Some(path) = absolute(variable)
     {
-        return Ok(state.join(NAME));
+        return Ok(path);
     }
     let home = absolute("HOME").ok_or_else(|| {
         Failure::Failed("HOME is not set, so Sync has no place for its settings. Set HOME, or use \"--profile DIR\".".into())
     })?;
-    let parent = if cfg!(target_os = "macos") {
-        "Library/Application Support"
+    Ok(home.join(if cfg!(target_os = "macos") {
+        mac
     } else {
-        ".local/state"
-    };
-    Ok(home.join(parent).join(NAME))
+        linux
+    }))
+}
+
+fn own_profile() -> Result<PathBuf, Failure> {
+    let parent = home(
+        "XDG_STATE_HOME",
+        "Library/Application Support",
+        ".local/state",
+    )?;
+    Ok(parent.join(NAME))
+}
+
+fn login_folder() -> Result<PathBuf, Failure> {
+    let folder = home("XDG_CONFIG_HOME", "Library", ".config")?;
+    Ok(folder.join(if cfg!(target_os = "macos") {
+        "LaunchAgents"
+    } else {
+        "systemd/user"
+    }))
 }
 
 /// No service took the connection.
-fn unreached(error: &io::Error) -> bool {
+pub(crate) fn unreached(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -65,12 +117,20 @@ impl Service {
     /// Use this profile, or the one of the user.
     pub fn new(profile: Option<PathBuf>) -> Result<Self, Failure> {
         let own = profile.is_none();
-        let profile = profile.map_or_else(home, Ok)?;
-        let service = Self { profile };
+        let profile = profile.map_or_else(own_profile, Ok)?;
+        let service = Self { profile, own };
         match fs::symlink_metadata(&service.profile) {
             Err(error) if own && error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(service.unusable(&reason(&error))),
             Ok(_) => check_profile(&service.profile)?,
+        }
+        // The next login can complete a killed handover. After that, only the user decides.
+        if service.has_promise()
+            && let Ok(Some(login)) = service.login()
+            && login.state() == State::Installed
+            && login.active() == Some(true)
+        {
+            service.forget_promise();
         }
         Ok(service)
     }
@@ -113,18 +173,27 @@ impl Service {
         }
     }
 
-    /// Like [`Self::ask`], but a service of another version gets a signal to end.
-    fn tell(&self, command: Command) -> Result<Option<Snapshot>, Failure> {
-        let error = match call(&self.profile, command) {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                end_other_version(&self.profile).err()
+    /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
+    fn tell(
+        &self,
+        command: Command,
+        ends: fn(&io::Error) -> bool,
+    ) -> Result<Option<Snapshot>, Failure> {
+        let told = call_or_end(&self.profile, command, |result| {
+            let useless = result.as_ref().is_err_and(ends);
+            if useless {
+                // A login service would start the earlier program again.
+                match self.login() {
+                    Ok(login) => login.iter().for_each(Autostart::halt),
+                    Err(failure) => eprintln!("Warning: {}", failure.text()),
+                }
             }
-            Err(error) => Some(error),
-            Ok(snapshot) => return Ok(Some(snapshot)),
-        };
-        match error.filter(|error| !self.absent(error)) {
-            Some(error) => Err(self.explain(error)),
-            None => Ok(None),
+            useless
+        });
+        match told {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error) if ends(&error) || self.absent(&error) => Ok(None),
+            Err(error) => Err(self.explain(error)),
         }
     }
 
@@ -182,25 +251,50 @@ impl Service {
         Ok(command)
     }
 
+    /// The reason of a daemon that ended. Some name the folder already.
+    fn told(&self, output: &[u8]) -> Failure {
+        let line = last_line(output);
+        let real = fs::canonicalize(&self.profile).unwrap_or_default();
+        if line.contains(&*real.to_string_lossy()) {
+            Failure::Failed(line)
+        } else {
+            self.unusable(&line)
+        }
+    }
+
     /// Read or change the saved stop without a service.
     fn saved(&self, flag: &str) -> Result<Saved, Failure> {
         if !self.profile.is_dir() {
             return Ok(Saved::Unused);
         }
-        let output = self.command(flag)?.stderr(Stdio::piped()).output();
+        let mut command = self.command(flag)?;
+        // A Ctrl-C for the client must not look like an answer.
+        let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
             Some(0) => Ok(Saved::Allowed),
             Some(STOPPED) => Ok(Saved::Stopped),
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
-            _ => Err(self.unusable(&last_line(&output.stderr))),
+            _ => Err(self.told(&output.stderr)),
         }
     }
 
     fn launch(&self) -> Result<Child, Failure> {
         let mut command = self.command("--background")?;
         command.stderr(Stdio::null());
+        // SAFETY: these calls are safe between fork and exec, and the set lives through them. The
+        // daemon leaves the terminal before a Ctrl-C for the client can reach it, and never
+        // inherits the signals that a [`Hold`](crate::hold::Hold) blocks.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                let mut none = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+                Ok(())
+            })
+        };
         command.spawn().map_err(|error| failed(&reason(&error)))
     }
 
@@ -210,33 +304,303 @@ impl Service {
         meta.map_or((0, 0), |meta| (meta.ino(), meta.len()))
     }
 
+    /// `Ok` when another try can help.
     fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
-        match status.code() {
-            Some(OWNED) => Ok(()),
-            Some(0) => Err(Failure::Failed(STOPPED_TEXT.into())),
-            _ => Err(self.log_says(log)),
+        if status.code() == Some(OWNED) {
+            return Ok(());
+        }
+        if let Some(why) = self.refused(log) {
+            return Err(Failure::Failed(format!("{REFUSED}{why}")));
+        }
+        if status.code() != Some(0) {
+            return Err(self.log_says(log));
+        }
+        match self.saved("--is-stopped")? {
+            Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
+            _ => Ok(()),
         }
     }
 
-    /// Why the service that started after `log` ended.
-    fn log_says(&self, (file, end): (u64, u64)) -> Failure {
+    /// The last line of the log after this end.
+    fn log_line(&self, (file, end): (u64, u64)) -> Result<String, Failure> {
         let path = self.profile.join(LOG);
         let meta = fs::symlink_metadata(&path);
         if meta.as_ref().is_ok_and(|meta| !meta.is_file()) {
-            return self.taken(LOG);
+            return Err(self.taken(LOG));
+        }
+        let path = path.display();
+        let user = fs::metadata(&self.profile).map(|meta| meta.uid());
+        let own = match (&meta, user) {
+            (Ok(meta), Ok(user)) => meta.uid() == user,
+            _ => true,
+        };
+        let closed = || {
+            let text = if own {
+                format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\"")
+            } else {
+                format!(
+                    "Sync has no access to \"{path}\", because it belongs to another user. Run: sudo chown \"$(id -un)\" \"{path}\""
+                )
+            };
+            Failure::Failed(format!("{text}. {THEN}"))
+        };
+        if meta.as_ref().is_ok_and(|meta| meta.mode() & 0o600 != 0o600) {
+            return Err(closed());
         }
         let start = if meta.is_ok_and(|meta| meta.ino() == file) {
             end
         } else {
             0
         };
-        let line = last_line(&tail(&path, start).unwrap_or_default());
-        failed(&format!("{line}\nMore: \"{}\"", path.display()))
+        match tail(&self.profile.join(LOG), start) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(closed()),
+            text => Ok(last_line(&text.unwrap_or_default())),
+        }
+    }
+
+    /// Why the service that started after `log` ended.
+    fn log_says(&self, log: (u64, u64)) -> Failure {
+        let path = self.profile.join(LOG);
+        self.log_line(log).map_or_else(
+            |failure| failure,
+            |line| failed(&format!("{line}\nMore: \"{}\"", path.display())),
+        )
+    }
+
+    /// Why the last service could not use its profile.
+    fn refused(&self, log: (u64, u64)) -> Option<String> {
+        match self.log_line(log) {
+            Ok(line) => line.strip_prefix(REFUSED).map(str::to_owned),
+            Err(failure) => Some(failure.text().into()),
+        }
+    }
+
+    /// The start at login. A profile from `--profile` has none.
+    pub fn autostart(&self) -> Result<Option<Autostart>, Failure> {
+        if !self.own {
+            return Ok(None);
+        }
+        self.create()?;
+        let folder = login_folder().map_err(|_| {
+            Failure::Failed(
+                "Sync cannot start at login by itself, because HOME is not set. Run \"putio-sync start\" after each login.".into(),
+            )
+        })?;
+        let user = self.profile.metadata();
+        let user = user.map_err(|error| self.unusable(&reason(&error)))?.uid();
+        Autostart::new(&folder, user, &self.program()?, &self.profile).map(Some)
+    }
+
+    /// The registered start at login.
+    fn login(&self) -> Result<Option<Autostart>, Failure> {
+        // Without its folder, Sync cannot find a registered service and goes on as if none exists.
+        if login_folder().is_err() {
+            return Ok(None);
+        }
+        Ok(self.autostart()?.filter(Autostart::exists))
+    }
+
+    /// How Sync would run with the start at login, or why it cannot. `None` when there is nothing
+    /// to register. macOS waits for a proof on a real login.
+    pub fn offer(&self) -> Option<Result<Runs, Failure>> {
+        if !cfg!(target_os = "linux") || self.turned_off() {
+            return None;
+        }
+        match self.autostart() {
+            Ok(login) => {
+                let login = login.filter(|login| !login.exists())?;
+                Some(login.check())
+            }
+            Err(failure) => Some(Err(failure)),
+        }
+    }
+
+    pub fn registration(&self) -> Result<Autostart, Failure> {
+        self.autostart()?.ok_or_else(|| {
+            Failure::Usage("Sync starts at login only without \"--profile\".".into())
+        })
+    }
+
+    fn turned_off(&self) -> bool {
+        self.profile.join(TURNED_OFF).exists()
+    }
+
+    /// Turn the start at login on because the user asks for it. This never starts Sync.
+    pub fn turn_on(&self) -> Result<Runs, Failure> {
+        let login = self.registration()?;
+        let running = self.ask(Command::Snapshot)?.is_some();
+        login.check()?;
+        let _hold = Hold::new();
+        match fs::remove_file(self.profile.join(TURNED_OFF)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(self.unusable(&reason(&error)));
+            }
+            _ => self.promise(),
+        }
+        let result = if running {
+            self.hand_over()
+        } else {
+            self.install()
+        };
+        self.forget_promise();
+        match result {
+            Ok(Runs::Refused(why)) => Err(Failure::Failed(why)),
+            result => result,
+        }
+    }
+
+    /// Turn the start at login off until the user turns it on again. A running Sync goes on.
+    pub fn turn_off(&self) -> Result<(), Failure> {
+        let login = self.registration()?;
+        let _hold = Hold::new();
+        let saved = fs::write(self.profile.join(TURNED_OFF), "");
+        saved.map_err(|error| self.unusable(&reason(&error)))?;
+        self.forget_promise();
+        login.remove()
+    }
+
+    /// Whether to tell the user of a running Sync about `autostart on`. This never asks systemd.
+    pub fn lacks_autostart(&self) -> bool {
+        self.own
+            && !self.turned_off()
+            && matches!(self.autostart(), Ok(Some(login)) if login.is_off() && login.possible())
+    }
+
+    /// Complete a handover that a kill interrupted.
+    pub fn complete(&self) -> Option<Result<Runs, Failure>> {
+        self.has_promise().then(|| {
+            let _hold = Hold::new();
+            self.hand_over()
+        })
+    }
+
+    /// Register the start at login, and hand a running daemon over to it, so that the system
+    /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
+    pub fn install(&self) -> Result<Runs, Failure> {
+        let login = self.registration()?;
+        // Another version is refused before anything changes.
+        self.ask(Command::Snapshot)?;
+        let runs = login.register()?;
+        // `start` completes the rest without the promise.
+        self.forget_promise();
+        if login.running() {
+            return Ok(runs);
+        }
+        match call_or_end(&self.profile, Command::Snapshot, Result::is_ok) {
+            Ok(_) => (),
+            Err(error) if self.absent(&error) => return Ok(runs),
+            Err(error) => return Err(self.explain(error)),
+        }
+        let deadline = Instant::now() + DEADLINE;
+        while matches!(self.saved("--is-stopped")?, Saved::Busy) {
+            if Instant::now() > deadline {
+                return Err(slow());
+            }
+            thread::sleep(POLL);
+        }
+        self.join()?;
+        // Without the service, `join` starts the daemon itself.
+        let handed = Instant::now() + Duration::from_secs(3);
+        while !login.running() {
+            if Instant::now() > handed {
+                return Ok(login.refused());
+            }
+            thread::sleep(POLL);
+        }
+        Ok(runs)
+    }
+
+    /// Remember that the user agreed to the start at login, so that `start` completes it after a
+    /// kill. Without this, a half registered service looks like one that the user turned off.
+    pub fn promise(&self) {
+        let _ = fs::write(self.profile.join(PROMISE), "");
+    }
+
+    pub fn forget_promise(&self) {
+        let _ = fs::remove_file(self.profile.join(PROMISE));
+    }
+
+    pub fn has_promise(&self) -> bool {
+        self.own && !self.turned_off() && self.profile.join(PROMISE).exists()
+    }
+
+    /// Install the start at login if the system can. Otherwise a service that does not start is
+    /// removed again, and Sync runs without it.
+    pub fn hand_over(&self) -> Result<Runs, Failure> {
+        // Nothing changes then, and a later `start` can still keep the promise.
+        if let Ok(Some(login)) = self.autostart() {
+            login.check()?;
+        }
+        let result = self.install().or_else(|mut failure| {
+            if let Ok(Some(login)) = self.login() {
+                // The user stopped Sync in the meantime. That does not end the start at login.
+                if matches!(self.off(), Off::Stopped) {
+                    return Ok(login.runs());
+                }
+                failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
+            }
+            // The caller asks whether Sync runs.
+            let _ = self.join_alone();
+            Err(failure)
+        });
+        self.forget_promise();
+        result
+    }
+
+    /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
+    /// SSH connection. `None` when the system does not answer soon.
+    pub fn ends_at_logout(&self) -> Option<bool> {
+        // The service can run on without its file.
+        match self.autostart() {
+            Ok(Some(login)) if !login.lingers()? => login.active(),
+            _ => Some(false),
+        }
+    }
+
+    /// Start the daemon through the login service, if the user has one.
+    fn launch_login(&self) -> Result<Option<Snapshot>, Failure> {
+        let Some(login) = self.login()? else {
+            return Ok(None);
+        };
+        let log = self.log_end();
+        let mut launched = false;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
+                return Err(Failure::Failed(Off::Stopped.text()));
+            }
+            if !launched && !login.launch() {
+                return Ok(None);
+            }
+            launched = true;
+            let next = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < next {
+                if let Some(snapshot) = self.ask(Command::Snapshot)? {
+                    return Ok(Some(snapshot));
+                }
+                if let Some(why) = self.refused(log) {
+                    return Err(Failure::Failed(format!("{REFUSED}{why}")));
+                }
+                thread::sleep(POLL);
+            }
+        }
+        Err(slow())
     }
 
     /// Join the service, or start it. Of several that start together, one stays.
     pub fn join(&self) -> Result<Snapshot, Failure> {
         self.create()?;
+        if let Some(snapshot) = self.ask(Command::Snapshot)? {
+            return Ok(snapshot);
+        }
+        if let Some(snapshot) = self.launch_login()? {
+            return Ok(snapshot);
+        }
+        self.join_alone()
+    }
+
+    /// Join the service, or start it without the login service.
+    fn join_alone(&self) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + DEADLINE;
         let mut child: Option<Child> = None;
         let mut log = self.log_end();
@@ -274,13 +638,78 @@ impl Service {
         }
     }
 
+    /// Sign out. This never starts the service, because it would continue the downloads. The saved
+    /// sign-in belongs to the path of the profile, so it can exist without a saved state.
+    pub fn logout(&self) -> Result<(), Failure> {
+        self.create()?;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            if self.ask(Command::Logout)?.is_some() {
+                return Ok(());
+            }
+            let mut link = Link {
+                service: self,
+                step: Some(self.step()?),
+            };
+            if let Some(reply) = link.exchange(Command::Logout)? {
+                return reply.map(drop);
+            }
+            thread::sleep(POLL);
+        }
+        Err(slow())
+    }
+
+    /// Reach the service. While the user keeps Sync stopped, reach a process that changes only the
+    /// saved state and ends with the link. `None` when Sync never ran here, and that stays so.
+    pub fn link(&self) -> Result<Option<Link<'_>>, Failure> {
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            let mut link = Link {
+                service: self,
+                step: None,
+            };
+            if self.ask(Command::Snapshot)?.is_some() {
+                return Ok(Some(link));
+            }
+            match self.saved("--is-stopped")? {
+                Saved::Busy => (),
+                Saved::Stopped => {
+                    link.step = Some(self.step()?);
+                    if link.opens()? {
+                        return Ok(Some(link));
+                    }
+                }
+                Saved::Allowed => return Ok(Some(link)),
+                Saved::Unused => return Ok(None),
+            }
+            thread::sleep(POLL);
+        }
+        Err(slow())
+    }
+
+    fn step(&self) -> Result<Child, Failure> {
+        let mut command = self.command("--step")?;
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn();
+        child.map_err(|error| failed(&reason(&error)))
+    }
+
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if self.tell(Command::Start)?.is_some() {
+            let older = |error: &io::Error| {
+                error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
+            };
+            if self.tell(Command::Start, older)?.is_some() {
+                if let Some(login) = self.login()? {
+                    login.repair();
+                }
                 return Ok(());
             }
-            match self.saved("--clear-stopped")? {
+            let saved = self
+                .saved("--clear-stopped")
+                .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
+            match saved {
                 Saved::Busy => thread::sleep(POLL),
                 _ => return self.join().map(drop),
             }
@@ -290,37 +719,107 @@ impl Service {
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
     pub fn stop(&self) -> Result<bool, Failure> {
-        let deadline = Instant::now() + DEADLINE;
-        while Instant::now() < deadline {
-            if self.tell(Command::End)?.is_some() {
+        let useless = |error: &io::Error| {
+            [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
+        };
+        let mut deadline = None;
+        loop {
+            if self.tell(Command::End, useless)?.is_some() {
                 return Ok(true);
             }
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);
             match self.saved("--set-stopped")? {
-                Saved::Busy => thread::sleep(POLL),
+                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
+                Saved::Busy => return Err(slow()),
                 Saved::Unused => return Ok(false),
                 _ => return Ok(true),
             }
         }
-        Err(slow())
     }
 
-    pub fn status(&self) -> Result<Snapshot, Failure> {
+    pub fn off(&self) -> Off {
+        match self.saved("--is-stopped") {
+            Ok(Saved::Stopped) => Off::Stopped,
+            Ok(Saved::Busy) => Off::Changing,
+            Ok(_) => self.refused((0, 0)).map_or(Off::Idle, Off::Because),
+            Err(failure) => Off::Because(failure.text().into()),
+        }
+    }
+
+    pub fn status(&self) -> Result<Result<Snapshot, Off>, Failure> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                return Ok(snapshot);
+                return Ok(Ok(snapshot));
             }
-            let text = match self.saved("--is-stopped") {
-                Ok(Saved::Stopped) => STOPPED_TEXT,
-                Ok(Saved::Busy) if Instant::now() < deadline => {
-                    thread::sleep(POLL);
-                    continue;
-                }
-                Ok(Saved::Busy) => "Sync starts or ends now. Try again in a moment.",
-                _ => "Sync is not running. Run \"putio-sync start\".",
-            };
-            return Err(Failure::NotRunning(text.into()));
+            match self.off() {
+                Off::Changing if Instant::now() < deadline => thread::sleep(POLL),
+                off => return Ok(Err(off)),
+            }
         }
+    }
+}
+
+pub struct Link<'a> {
+    service: &'a Service,
+    step: Option<Child>,
+}
+
+impl Link<'_> {
+    /// Whether the previews of this link end with it.
+    pub fn is_step(&self) -> bool {
+        self.step.is_some()
+    }
+
+    pub fn send(&mut self, command: Command) -> Result<Snapshot, Failure> {
+        if self.step.is_none() {
+            return self.service.send(command);
+        }
+        let reply = self.exchange(command)?;
+        reply.unwrap_or_else(|| Err(slow()))
+    }
+
+    /// Whether the process got the profile. Another one can own it for a moment.
+    fn opens(&mut self) -> Result<bool, Failure> {
+        let reply = self.exchange(Command::Snapshot)?;
+        reply.transpose().map(|reply| reply.is_some())
+    }
+
+    /// `None` when another process owns the profile.
+    fn exchange(&mut self, command: Command) -> Result<Option<Result<Snapshot, Failure>>, Failure> {
+        let mut child = self.step.take().ok_or_else(slow)?;
+        let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
+            return Err(slow());
+        };
+        let reply = wire::send(input, command).and_then(|()| wire::receive::<Reply>(output));
+        if let Ok(reply) = reply {
+            self.step = Some(child);
+            return Ok(Some(reply.map_err(|text| io::Error::other(text).into())));
+        }
+        let output = child.wait_with_output();
+        let output = output.map_err(|error| failed(&reason(&error)))?;
+        match output.status.code() {
+            Some(OWNED) => Ok(None),
+            _ => Err(self.service.told(&output.stderr)),
+        }
+    }
+}
+
+impl Drop for Link<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.step {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+    }
+}
+
+/// End a reason with the command that the user needs after the repair.
+fn then_start(why: &str) -> String {
+    if why.contains("\"putio-sync start\"") {
+        why.to_owned()
+    } else {
+        format!("{why} {THEN}")
     }
 }
 

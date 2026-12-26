@@ -4,6 +4,9 @@ edition.workspace = true
 publish.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sync-client = { path = "../sync-client" }
 
 [target.'cfg(windows)'.dev-dependencies]

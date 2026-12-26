@@ -1,22 +1,28 @@
 use crate::args::{self, Request};
+use crate::autostart::{self, Runs};
 use crate::failure::{Failure, reason};
-use crate::service::Service;
+use crate::folder::closing;
+use crate::service::{Off, Service};
+use crate::short::{Short, one_line};
+use crate::status::{problems, status};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{Action, Command, Downloads, Mode, Pair, Snapshot, Step, call};
 
+const LOST: &str = "Disconnected. Reconnecting…";
+
 /// Characters that can move the cursor, change the terminal or reorder the text around them.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Text for the terminal, with every hidden character except a line break as an escape.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         if hidden(c) && c != '\n' {
@@ -282,7 +288,8 @@ fn describe(snapshot: Snapshot) -> String {
     text
 }
 
-fn watch(profile: &Path) -> io::Result<()> {
+fn watch(service: &Service) -> io::Result<()> {
+    let profile = service.profile();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Open the TUI in a terminal."));
     }
@@ -297,9 +304,13 @@ fn watch(profile: &Path) -> io::Result<()> {
     let mut previous = String::new();
     let mut message = String::new();
     let mut proposal: Option<Snapshot> = None;
+    let mut lost: Option<(Instant, String)> = None;
     loop {
         let current = match call(profile, Command::Snapshot) {
             Ok(snapshot) => {
+                if lost.take().is_some() {
+                    message.clear();
+                }
                 let shown = proposal.as_ref();
                 if let Some(shown) = shown.and_then(|shown| kept(shown, snapshot.clone())) {
                     render(shown)
@@ -310,7 +321,20 @@ fn watch(profile: &Path) -> io::Result<()> {
             }
             Err(_) => {
                 proposal = None;
-                "Disconnected. Reconnecting…".to_owned()
+                let fresh = lost.take();
+                let fresh = fresh.filter(|(since, _)| since.elapsed() < Duration::from_secs(1));
+                let (since, why) = fresh.unwrap_or_else(|| {
+                    let off = service.off();
+                    let why = match off {
+                        Off::Stopped => off.text(),
+                        Off::Because(_) => format!("{LOST}\n{}", visible(&off.text())),
+                        Off::Idle | Off::Changing => LOST.into(),
+                    };
+                    (Instant::now(), why)
+                });
+                let shown = format!("{why}{message}");
+                lost = Some((since, why));
+                shown
             }
         };
         if previous != current {
@@ -322,7 +346,9 @@ fn watch(profile: &Path) -> io::Result<()> {
             Ok(line) => {
                 message.clear();
                 proposal = None;
-                if line.trim() != "status" {
+                if lost.is_some() {
+                    message.push_str("\nThis command was not sent, because Sync is not running.");
+                } else if line.trim() != "status" {
                     let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
                     match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
@@ -404,8 +430,9 @@ fn login(service: &Service) -> Result<(), Failure> {
         return Err(failed("Open a terminal to display a link code."));
     }
     let link = service.send(Command::Login)?.link;
-    let link = link.ok_or_else(|| failed("put.io gave no code. Run login again."))?;
-    say(&format!("Enter {} at https://app.put.io/link", link.code))?;
+    let link =
+        link.ok_or_else(|| failed("put.io gave no code. Run \"putio-sync login\" again."))?;
+    say(&format!("Open put.io/link and enter {}.", link.code))?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(2));
         let result = call(
@@ -415,14 +442,15 @@ fn login(service: &Service) -> Result<(), Failure> {
             },
         )?;
         if result.account.is_some() {
-            return say(&describe(result));
+            let user = result.user.map(|user| one_line(&user));
+            return say(&user.map_or("Signed in.".into(), |user| format!("Signed in as {user}.")));
         }
     }
-    Err(failed("The code expired. Run login again."))
+    Err(failed("The code expired. Run \"putio-sync login\" again."))
 }
 
 /// Print one answer. A reader that has enough, such as `head`, is no failure.
-fn say(text: &str) -> Result<(), Failure> {
+pub fn say(text: &str) -> Result<(), Failure> {
     let mut out = io::stdout();
     let written = writeln!(out, "{}", visible(text)).and_then(|()| out.flush());
     match written {
@@ -474,21 +502,72 @@ fn operation(args: &[String]) -> Option<Command> {
 
 enum Task {
     Start,
+    Autostart,
+    TurnOn,
+    TurnOff,
     Stop,
-    Status,
+    Status {
+        json: bool,
+    },
+    Problems {
+        json: bool,
+    },
+    /// What the test scenarios read.
+    Snapshot,
+    Short(Short, String),
     Login,
     Logout,
     Watch,
+    Add {
+        remote: String,
+        local: String,
+        yes: bool,
+    },
+    Remove {
+        name: String,
+        yes: bool,
+    },
+    Apply {
+        yes: bool,
+    },
     Send(Command),
 }
 
 fn task(args: &[String]) -> Result<Task, Failure> {
     let wrong = || args::wrong(args);
     let words: Vec<_> = args.iter().map(String::as_str).collect();
+    if let Some((command, name)) = crate::short::parse(&words) {
+        return Ok(Task::Short(command, name));
+    }
+    let (flags, rest): (Vec<&str>, Vec<_>) = words.iter().partition(|word| **word == "--yes");
+    let yes = flags.len() == 1;
     Ok(match words.as_slice() {
+        ["add", ..] => match rest[1..] {
+            [remote, local] if flags.len() < 2 => Task::Add {
+                remote: remote.to_owned(),
+                local: local.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
+        ["remove", ..] => match rest[1..] {
+            [name] if flags.len() < 2 => Task::Remove {
+                name: name.to_owned(),
+                yes,
+            },
+            _ => return Err(wrong()),
+        },
+        ["apply", ..] if rest.len() == 1 && flags.len() < 2 => Task::Apply { yes },
         ["start"] => Task::Start,
         ["stop"] => Task::Stop,
-        ["status"] => Task::Status,
+        ["autostart"] => Task::Autostart,
+        ["autostart", "on"] => Task::TurnOn,
+        ["autostart", "off"] => Task::TurnOff,
+        ["status"] => Task::Status { json: false },
+        ["problems"] => Task::Problems { json: false },
+        ["status", "--json"] | ["--json", "status"] => Task::Status { json: true },
+        ["problems", "--json"] | ["--json", "problems"] => Task::Problems { json: true },
+        ["snapshot"] => Task::Snapshot,
         ["login"] => Task::Login,
         ["logout"] => Task::Logout,
         ["tui"] => Task::Watch,
@@ -503,6 +582,18 @@ fn task(args: &[String]) -> Result<Task, Failure> {
     })
 }
 
+/// The saved stop decides at each login, so a stopped Sync stays off.
+fn turned_on(service: &Service, runs: &Runs) -> String {
+    let (on, plan) = (autostart::ON, runs.plan());
+    match service.status() {
+        Ok(Err(Off::Stopped)) => format!(
+            "{on} Sync is stopped, and stays off after a login too, until you run \"putio-sync start\"."
+        ),
+        Ok(Err(off)) => format!("{on} {}\n{plan}", off.text()),
+        _ => format!("{on}\n{plan}"),
+    }
+}
+
 fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), Failure> {
     let task = match task(args) {
         Err(wrong @ Failure::Usage(_)) => return Err(wrong),
@@ -513,21 +604,55 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
     match task {
         Task::Start => {
             service.start()?;
-            say("Sync is running. You can close this terminal.")
+            say(&closing(&service, "Sync is running.", service.complete()))
+        }
+        Task::Autostart => {
+            let login = service.registration()?;
+            match login.text() {
+                text if text == autostart::ON => say(&turned_on(&service, &login.runs())),
+                text => say(&text),
+            }
+        }
+        Task::TurnOn => {
+            let runs = service.turn_on()?;
+            say(&turned_on(&service, &runs))
+        }
+        Task::TurnOff => {
+            service.turn_off()?;
+            match service.status() {
+                Ok(Ok(_)) => {
+                    let goes = match cfg!(target_os = "linux") {
+                        true => "Sync goes on, but does not start again by itself.",
+                        false => "Sync goes on.",
+                    };
+                    let text = format!("{} {goes}", autostart::OFF);
+                    say(&closing(&service, &text, None))
+                }
+                _ => say(autostart::OFF),
+            }
         }
         Task::Stop if service.stop()? => {
             say("Stopped. Sync stays off until you run \"putio-sync start\".")
         }
         Task::Stop => say("Sync was never started here, so there is nothing to stop."),
-        Task::Status => say(&describe(service.status()?)),
+        Task::Status { json } => status(&service, json),
+        Task::Problems { json } => problems(&service, json),
+        Task::Snapshot => match service.status()? {
+            Ok(snapshot) => say(&describe(snapshot)),
+            Err(off) => Err(Failure::NotRunning(off.text())),
+        },
+        Task::Short(command, name) => crate::short::run(&service, command, name),
         Task::Login => login(&service),
         Task::Logout => {
-            service.send(Command::Logout)?;
+            service.logout()?;
             say("Signed out. Folder pairs are paused.")
         }
+        Task::Add { remote, local, yes } => crate::folder::add(&service, &remote, &local, yes),
+        Task::Remove { name, yes } => crate::folder::remove(&service, &name, yes),
+        Task::Apply { yes } => crate::folder::edits(&service, yes),
         Task::Watch => {
             service.join()?;
-            Ok(watch(service.profile())?)
+            Ok(watch(&service)?)
         }
         Task::Send(command) => say(&describe(service.send(command)?)),
     }
@@ -601,6 +726,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         revision: 1,
         download_limit_kib: 100,
         warning: None,
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,
@@ -693,6 +819,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             revision: 1,
             download_limit_kib: 100,
             warning: None,
+            notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
                 account: 7,
@@ -798,6 +925,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         revision: 1,
         download_limit_kib: 100,
         warning: Some(format!("First {name}\nSecond {name}")),
+        notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
             account: 7,

@@ -8,11 +8,14 @@ mod answer;
 #[cfg(all(windows, feature = "fixture-pipe"))]
 pub mod pipe;
 pub mod wire;
-pub use answer::{Addition, Amount, Answer, Found, Refusal, Removal, Skipped};
+pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Review, Skipped};
+
+/// How the error starts when a preview no longer fits.
+pub const EXPIRED: &str = "Preview expired.";
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, Responder, SOCKET, STOPPED, UNUSED, call, check_profile, end_other_version,
-    received, request, respond,
+    LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
+    check_profile, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -80,6 +83,10 @@ pub enum Command {
         account: Option<u64>,
         name: String,
     },
+    /// Preview the folder changes that the user wrote in the settings file.
+    Review,
+    /// Write the last settings back to a missing file. This needs no put.io.
+    WriteBack,
     More {
         token: String,
         after: u64,
@@ -179,6 +186,8 @@ pub struct Snapshot {
     pub download_limit_kib: u32,
     /// One line for a person. The first problem is in it if nothing else is more urgent.
     pub warning: Option<String>,
+    /// The part of the warning that neither a problem nor the state of a folder says.
+    pub notice: Option<String>,
     /// How many entries the list of problems has.
     pub problems: u64,
     pub folders: Option<Folders>,
@@ -423,6 +432,10 @@ mod unix {
     pub const SOCKET: &str = "owner.sock";
     /// The output of a service that runs in the background.
     pub const LOG: &str = "sync.log";
+    /// The log line of a background service that cannot use its profile begins with this.
+    pub const REFUSED: &str = "Sync could not start. ";
+    /// How long a client waits for a sign of life. The lab sets a shorter time.
+    pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
@@ -441,6 +454,8 @@ mod unix {
             "It belongs to another user.".into()
         } else if meta.mode() & 0o077 != 0 {
             format!("Other users can open it. Try: chmod 700 \"{path}\"")
+        } else if meta.mode() & 0o700 != 0o700 {
+            format!("You have no access to it. Try: chmod 700 \"{path}\"")
         } else {
             return Ok(());
         };
@@ -503,7 +518,7 @@ mod unix {
     fn exchange(mut stream: UnixStream, command: Command) -> io::Result<Snapshot> {
         let ends = matches!(command, Command::End);
         send(&mut stream, command).map_err(ended)?;
-        let idle = Duration::from_secs(60);
+        let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
         let mut stream = TimedStream {
             stream: &stream,
             deadline: Instant::now() + idle,
@@ -519,28 +534,41 @@ mod unix {
         exchange(connect(profile)?, command)
     }
 
-    /// Ask the service of another version to end. A service of this version goes on.
-    pub fn end_other_version(profile: &Path) -> io::Result<()> {
-        use nix::sys::signal::{Signal, kill};
+    fn peer(stream: &UnixStream) -> io::Result<i32> {
         use nix::sys::socket::{getsockopt, sockopt};
-        let stream = connect(profile)?;
         #[cfg(target_os = "macos")]
-        let id = getsockopt(&stream, sockopt::LocalPeerPid)?;
+        let id = getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
         #[cfg(target_os = "linux")]
-        let id = getsockopt(&stream, sockopt::PeerCredentials)?.pid();
-        match exchange(stream, Command::Snapshot) {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => (),
-            result => return result.map(drop),
+        let id = getsockopt(stream, sockopt::PeerCredentials)?.pid();
+        Ok(id)
+    }
+
+    /// The process of the running service.
+    pub fn process(profile: &Path) -> io::Result<i32> {
+        let stream = connect(profile)?;
+        let id = peer(&stream)?;
+        // The service logs a connection that asks nothing as a failure.
+        let _ = exchange(stream, Command::Snapshot);
+        Ok(id)
+    }
+
+    /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.
+    pub fn call_or_end(
+        profile: &Path,
+        command: Command,
+        ends: impl FnOnce(&io::Result<Snapshot>) -> bool,
+    ) -> io::Result<Snapshot> {
+        use nix::sys::signal::{Signal, kill};
+        let stream = connect(profile)?;
+        let id = peer(&stream)?;
+        let result = exchange(stream, command);
+        if ends(&result) && id > 1 {
+            let id = nix::unistd::Pid::from_raw(id);
+            let _ = kill(id, Signal::SIGTERM);
+            // A suspended process takes the signal only when it goes on.
+            let _ = kill(id, Signal::SIGCONT);
         }
-        if id <= 1 {
-            return Err(io::Error::other(
-                "Another version of Sync still runs, and this program cannot end it. Restart the computer.",
-            ));
-        }
-        match kill(nix::unistd::Pid::from_raw(id), Signal::SIGTERM) {
-            Err(nix::errno::Errno::ESRCH) => Ok(()),
-            result => Ok(result?),
-        }
+        result
     }
 
     pub struct Responder(UnixStream);

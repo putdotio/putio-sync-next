@@ -1,5 +1,5 @@
 use crate::folders::{
-    self, Accounts, Bindings, Catalog, FileId, Forbidden, Preview, Settings, Status, Totals,
+    self, Accounts, Bindings, Catalog, Change, FileId, Forbidden, Preview, Settings, Status, Totals,
 };
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -7,39 +7,73 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod edits;
 mod journal;
 mod operation;
 mod reads;
+mod review;
+pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
     EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
     Retry, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
+pub use review::{Review, Reviewed, Waiting};
 
-const CONFLICT: &str =
-    "Concurrent save. Compare config.pending and config.toml before removing config.pending.";
+const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const EXPIRED: &str =
     "Preview expired. Something changed after it, so nothing was applied. Run the command again.";
+/// What failed when Sync cannot save an accepted preview.
+pub(crate) const SAVE: &str = "save this change and keeps the old settings";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
+/// The files that Sync itself keeps in the profile. A user can have others there.
+const FILES: [&str; 9] = [
+    "config.pending",
+    "config.toml",
+    "owner.lock",
+    "runtime.sqlite",
+    "runtime.sqlite-journal",
+    "runtime.sqlite-shm",
+    "runtime.sqlite-wal",
+    "sync.db",
+    "sync.log",
+];
 const MAX_REVIEWED: usize = 65_536;
 const MAX_DB: u64 = 4 * 1024 * 1024;
 
 /// Open a regular file of the profile. This never follows a link or waits for a pipe.
 pub fn open_regular(path: &Path) -> io::Result<File> {
+    check_place(path)?;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags.bits().cast_signed())
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("A profile file is not a regular file."));
+        return Err(occupied(path));
     }
     Ok(file)
+}
+
+/// Name a link, a folder or a special file in the place of a file. It stays until the user moves
+/// it, and the system reports each one with another error.
+fn check_place(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(occupied(path)),
+        _ => Ok(()),
+    }
+}
+
+fn occupied(path: &Path) -> io::Error {
+    let path = path.display();
+    lasting(format!(
+        "Sync needs a file at \"{path}\", but a link or a folder is there. Put the file itself there."
+    ))
 }
 
 /// Replace a file of the profile in one step that survives a crash. This never follows a link.
@@ -55,14 +89,7 @@ pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
     let mut text = String::new();
-    let file = open_regular(path).map_err(|error| match error.kind() {
-        io::ErrorKind::PermissionDenied => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let text = format!("Sync has no permission to read {name} in its folder.");
-            io::Error::new(error.kind(), format!("{text} Allow it with chmod 600."))
-        }
-        _ => error,
-    })?;
+    let file = open_regular(path).map_err(|error| name_closed(path, error))?;
     let mut file = file.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
@@ -82,10 +109,8 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn missing() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "config.toml is missing from this profile. Restore the file.",
-    )
+    let text = "config.toml is missing from this profile. Restore the file.";
+    io::Error::new(io::ErrorKind::NotFound, Lasting::Told(text.into()))
 }
 
 fn owned() -> io::Error {
@@ -104,6 +129,8 @@ pub(crate) fn lock(file: &File) -> io::Result<()> {
 
 /// Become the only owner of the profile. `ResourceBusy` when another process owns it.
 fn own(root: &Path) -> io::Result<File> {
+    let path = root.join("owner.lock");
+    check_place(&path)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -111,9 +138,122 @@ fn own(root: &Path) -> io::Result<File> {
         .write(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .mode(0o600)
-        .open(root.join("owner.lock"))?;
+        .open(&path)
+        .map_err(|error| name_closed(&path, error))?;
     lock(&file)?;
     Ok(file)
+}
+
+/// A cause that stays until the user changes something.
+#[derive(Debug)]
+enum Lasting {
+    Damaged(&'static str),
+    Told(String),
+}
+
+impl std::fmt::Display for Lasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Damaged(text) => text,
+            Self::Told(text) => text,
+        })
+    }
+}
+
+impl std::error::Error for Lasting {}
+
+fn is_lasting(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<Lasting>())
+}
+
+/// An error that stays until the user follows this text.
+pub fn lasting(text: impl std::fmt::Display) -> io::Error {
+    io::Error::other(Lasting::Told(text.to_string()))
+}
+
+fn damaged(text: &'static str) -> io::Error {
+    io::Error::other(Lasting::Damaged(text))
+}
+
+/// Why the profile does not open.
+pub struct Unopened {
+    pub text: String,
+    /// A later try cannot succeed. Only for a known cause: a login service gives up then.
+    pub stays: bool,
+}
+
+pub fn refusal(root: &Path, error: &io::Error) -> Unopened {
+    let source = error.get_ref();
+    let mut broken = false;
+    let mut told = false;
+    // Without a path of its own, the error can come from any file of Sync.
+    let mut denied = false;
+    if let Some(lasting) = source.and_then(|source| source.downcast_ref()) {
+        broken = matches!(lasting, Lasting::Damaged(_));
+        told = !broken;
+    } else if let Some(error) = source.and_then(|source| source.downcast_ref()) {
+        let kind = journal::kind(error);
+        broken = kind == io::ErrorKind::InvalidData;
+        denied = kind == io::ErrorKind::PermissionDenied;
+    } else if source.is_none() {
+        denied = error.kind() == io::ErrorKind::PermissionDenied;
+    }
+    let path = root.display().to_string();
+    let closed = denied.then(|| FILES.iter().find_map(|name| closed(&root.join(name))));
+    let (why, stays) = match closed.flatten() {
+        Some(text) => (text, true),
+        None if broken && journal::is_newer(root) => (journal::NEWER.into(), true),
+        None if broken => (
+            format!(
+                "The saved state of Sync in \"{path}\" is damaged. A new one keeps your sign-in and your files, but you add your folders again, and files that you deleted on this computer can download again. Rename this folder."
+            ),
+            true,
+        ),
+        None => (error.to_string(), told),
+    };
+    let why = why.split(" (os error").next().unwrap_or(&why);
+    let end = if why.ends_with('.') { "" } else { "." };
+    let text = if why.contains(&path) {
+        format!("{why}{end}")
+    } else {
+        format!("Sync cannot use the folder \"{path}\". {why}{end}")
+    };
+    Unopened { text, stays }
+}
+
+/// What gives Sync access to this file. `None` when its owner and permissions are right.
+fn closed(path: &Path) -> Option<String> {
+    let user = fs::metadata(path.parent()?).ok()?.uid();
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let path = path.display();
+    if meta.uid() != user {
+        return Some(foreign(&path));
+    }
+    (meta.mode() & 0o600 != 0o600)
+        .then(|| format!("Sync has no access to \"{path}\". Run: chmod 600 \"{path}\""))
+}
+
+fn foreign(path: &impl std::fmt::Display) -> String {
+    format!(
+        "Sync has no access to \"{path}\", because it belongs to another user. Run: sudo chown \"$(id -un)\" \"{path}\""
+    )
+}
+
+/// Keep the path of a file that did not open. The folder needs other permissions than its files.
+fn name_closed(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return error;
+    }
+    match closed(path) {
+        Some(text) => io::Error::new(error.kind(), Lasting::Told(text)),
+        None => {
+            let text = format!("Sync has no access to \"{}\".", path.display());
+            io::Error::new(error.kind(), text)
+        }
+    }
 }
 
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
@@ -182,6 +322,7 @@ pub struct Profile {
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
     clock: fn() -> SystemTime,
+    edits: edits::Edits,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,15 +353,6 @@ pub struct Proposal {
     change: Change,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
-    Edit,
-    /// The local folder of the new pair can be missing.
-    Add,
-    /// Local only.
-    Remove,
-}
-
 /// What a new download-only pair would do. Its proposal has the token.
 pub struct Added {
     pub token: String,
@@ -231,6 +363,8 @@ pub struct Added {
     pub totals: Totals,
     /// Free bytes on the drive of the local folder.
     pub free: u64,
+    pub fits: bool,
+    drive: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,14 +394,13 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
         let lock = own(root)?;
+        let broken = || damaged("Invalid checkpoint.");
         let (revision, active, bindings, prepared, left) = match read(&root.join("sync.db"), MAX_DB)
         {
             Ok(record) => {
-                let (revision, active) = record
-                    .split_once('\n')
-                    .ok_or_else(|| io::Error::other("Invalid checkpoint."))?;
+                let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
                 let checkpoint = match active.strip_prefix('\0') {
-                    Some(json) => serde_json::from_str::<Checkpoint>(json)?,
+                    Some(json) => serde_json::from_str::<Checkpoint>(json).map_err(|_| broken())?,
                     None => Checkpoint {
                         active: active.to_owned(),
                         bindings: Bindings::default(),
@@ -275,9 +408,10 @@ impl Profile {
                         left: Vec::new(),
                     },
                 };
-                checkpoint.bindings.check(&parse(&checkpoint.active)?.2)?;
+                let accounts = parse(&checkpoint.active).map_err(|_| broken())?.2;
+                checkpoint.bindings.check(&accounts).map_err(|_| broken())?;
                 (
-                    revision.parse().map_err(io::Error::other)?,
+                    revision.parse().map_err(|_| broken())?,
                     checkpoint.active,
                     checkpoint.bindings,
                     checkpoint.prepared,
@@ -287,6 +421,13 @@ impl Profile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 start_new(root, &lock)?;
                 (0, String::new(), Bindings::default(), None, Vec::new())
+            }
+            Err(error)
+                if !is_lasting(&error)
+                    && error.raw_os_error().is_none()
+                    && error.kind() != io::ErrorKind::PermissionDenied =>
+            {
+                return Err(broken());
             }
             Err(error) => return Err(error),
         };
@@ -306,17 +447,34 @@ impl Profile {
             proposals: Default::default(),
             planned: None,
             clock: SystemTime::now,
+            edits: edits::Edits::new(root),
         };
         let pending = root.join("config.pending");
-        if pending.try_exists()? {
-            if profile.config()? != profile.active && read(&pending, MAX_CONFIG)? != profile.active
-            {
-                return Err(io::Error::other(CONFLICT));
+        let mut conflict = pending.try_exists()?;
+        if conflict {
+            let kept = read(&pending, MAX_CONFIG);
+            // A crash can leave a part of the text that a command wanted to save. After the
+            // exchange, the file is the text of the user.
+            let known = |text: String| {
+                let part = |next: &String| {
+                    next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)
+                };
+                text == profile.active
+                    || profile.unchanged(&text)
+                    || prepared.as_ref().is_some_and(|(next, _)| part(next))
+            };
+            if kept.is_ok_and(known) {
+                fs::remove_file(pending)?;
+                conflict = false;
+            } else if profile.revision == 0 {
+                return Err(lasting(CONFLICT));
             }
-            fs::remove_file(pending)?;
         }
-        if let Some((text, bindings)) = prepared {
-            if profile.config()? == text {
+        if let Some((text, bindings)) = prepared
+            && !conflict
+            && let Ok(config) = profile.config()
+        {
+            if config == text {
                 profile.commit(text, bindings)?;
             } else {
                 profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
@@ -324,7 +482,8 @@ impl Profile {
         }
         if profile.revision == 0 {
             let text = profile.config()?;
-            let (limit, _, accounts) = parse(&text)?;
+            let (limit, _, accounts) = parse(&text)
+                .map_err(|error| lasting(format!("Sync cannot use config.toml. {error}")))?;
             let initial = if accounts.is_empty() {
                 text
             } else {
@@ -364,26 +523,6 @@ impl Profile {
 
     pub fn current(&self) -> io::Result<(u64, u32)> {
         Ok((self.revision, parse(&self.active)?.0))
-    }
-
-    pub fn refresh(&mut self) -> io::Result<()> {
-        if self.root.join("config.pending").try_exists()? {
-            return Err(io::Error::other(CONFLICT));
-        }
-        let text = self.config()?;
-        if text == self.active {
-            return Ok(());
-        }
-        let accounts = parse(&text)?.2;
-        let previous = parse(&self.active)?.2;
-        if accounts != previous {
-            let text = "Review folder changes with folders preview before applying.";
-            return Err(folders::forbid(
-                Forbidden::SettingsChanged,
-                io::Error::other(text),
-            ));
-        }
-        self.commit(text, self.bindings.clone())
     }
 
     fn persist(
@@ -473,12 +612,7 @@ impl Profile {
     pub fn plan_pages(&mut self, catalog: &Catalog, name: String) -> io::Result<&Planned> {
         self.planned = None;
         let mut poll = self.poll(catalog, &name)?;
-        if poll.mode == folders::Mode::Download {
-            let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
-            let gone = self.journal.gone(&key, catalog);
-            self.journal
-                .hold_shared(&key, catalog, &gone, &mut poll.items);
-        }
+        self.hold_shared(catalog, &mut poll)?;
         let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
@@ -489,13 +623,23 @@ impl Profile {
         }))
     }
 
+    fn hold_shared(&self, catalog: &Catalog, poll: &mut folders::Poll) -> io::Result<()> {
+        if poll.mode == folders::Mode::Download {
+            let key = journal::scope(&poll.baseline.directory, &poll.identity)?;
+            let gone = self.journal.gone(&key, catalog);
+            poll.shared = self
+                .journal
+                .hold_shared(&key, catalog, &gone, &mut poll.items);
+        }
+        Ok(())
+    }
+
     fn unchanged(&self, observed: &str) -> bool {
         self.config().is_ok_and(|text| text == observed)
     }
 
     pub fn planned(&self, token: &str) -> Option<&Planned> {
-        let plan = self.planned.as_ref().filter(|plan| plan.token == token)?;
-        self.unchanged(&self.active).then_some(plan)
+        self.planned.as_ref().filter(|plan| plan.token == token)
     }
 
     pub fn proposal(&self, token: &str) -> Option<&Proposal> {
@@ -503,18 +647,28 @@ impl Profile {
         self.unchanged(&proposal.observed).then_some(proposal)
     }
 
+    /// The error when an edit or another command ended this preview.
+    pub fn check_preview(&self, token: &str) -> io::Result<()> {
+        let proposal = self.proposal(token);
+        proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
+    }
+
     pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
         let mut accounts = parse(config.unwrap_or(&self.active))?.2;
         let settings = accounts.remove(&account).unwrap_or_default();
         if config.is_some() {
             let mut active = parse(&self.active)?.2;
             let previous = active.remove(&account).unwrap_or_default();
             if active != accounts {
-                return Err(io::Error::other(
-                    "Change folders only for the signed-in account.",
-                ));
+                return Err(folders::other_account(&active, &accounts));
             }
-            return Ok(folders::ReviewPlan::remote_trees(&previous, &settings));
+            return Ok(folders::ReviewPlan::remote_trees(
+                &previous, &settings, change,
+            ));
         }
         Ok(settings
             .pairs
@@ -526,7 +680,7 @@ impl Profile {
     pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.remote_roots(account, Some(&proposal.text))
+        self.roots(account, Some(&proposal.text), proposal.change)
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
@@ -546,23 +700,14 @@ impl Profile {
         Ok((settings, statuses))
     }
 
-    fn checked_settings(root: &Path, active: &str, account: u64) -> io::Result<Settings> {
-        if root.join("config.pending").try_exists()?
-            || read(&root.join("config.toml"), MAX_CONFIG)? != active
-        {
-            return Err(io::Error::other(STALE));
-        }
-        Self::saved_settings(active, account)
-    }
-
-    /// The settings in use, even while an edit of the file waits for a review.
+    /// The settings in use. An edit of the file can wait.
     fn saved_settings(active: &str, account: u64) -> io::Result<Settings> {
         Ok(parse(active)?.2.remove(&account).unwrap_or_default())
     }
 
     /// The folder pairs that download and are not paused.
     pub fn download_pairs(&self, account: u64) -> io::Result<Vec<(String, folders::Pair)>> {
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         let pairs = settings.pairs.into_iter().filter(|(name, pair)| {
             pair.mode == folders::Mode::Download && self.bindings.active(account, name).is_some()
         });
@@ -575,7 +720,7 @@ impl Profile {
     }
 
     pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
-        Self::checked_settings(&self.root, &self.active, account)?
+        Self::saved_settings(&self.active, account)?
             .pairs
             .get(name)
             .map(|pair| FileId::new(pair.remote))
@@ -593,7 +738,7 @@ impl Profile {
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
         let account = catalog.account();
-        let settings = Self::checked_settings(&self.root, &self.active, account)?;
+        let settings = Self::saved_settings(&self.active, account)?;
         if let (Some(root), Some(pair)) =
             (self.bindings.root(account, name), settings.pairs.get(name))
         {
@@ -616,7 +761,6 @@ impl Profile {
         file: Option<u64>,
         (alone, read): (bool, bool),
     ) -> io::Result<folders::Poll> {
-        self.plan_root(catalog.account(), name)?;
         let (settings, statuses) = self.folder_status(catalog)?;
         let status = statuses
             .into_iter()
@@ -641,7 +785,6 @@ impl Profile {
             |directory, identity| self.journal.baseline(directory, identity),
             |root, identity| self.history(catalog, root, identity, file, alone),
         )?;
-        self.plan_root(catalog.account(), name)?;
         Ok(items)
     }
 
@@ -693,10 +836,11 @@ impl Profile {
         name: &str,
         paused: bool,
     ) -> io::Result<()> {
-        self.refresh()?;
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
+        // This does not write config.toml, so an edit can wait.
+        let _ = self.refresh();
         let status = self
             .folder_status(catalog)?
             .1
@@ -720,13 +864,13 @@ impl Profile {
     fn inspect(&self, catalog: &Catalog, text: &str, change: Change) -> io::Result<Preview> {
         let (limit, _, accounts) = parse(&self.active)?;
         let (next, _, proposed) = parse(text)?;
-        if next != limit {
+        if next != limit && change != Change::File {
             return Err(io::Error::other(
                 "Edit the global download limit separately.",
             ));
         }
-        let (bindings, create) = (&self.bindings, change == Change::Add);
-        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, create)
+        let bindings = &self.bindings;
+        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, change)
     }
 
     pub fn preview(
@@ -747,7 +891,8 @@ impl Profile {
         preview: Preview,
     ) -> io::Result<&Proposal> {
         let observed = self.config()?;
-        if revision != self.revision || (observed != self.active && observed != text) {
+        let known = observed == self.active && change != Change::File;
+        if revision != self.revision || !(known || observed == text) {
             return Err(io::Error::other(STALE));
         }
         let mut reviewed = preview.observations.len();
@@ -792,35 +937,47 @@ impl Profile {
         self.check_copy(account, &local)?;
         let token = self.propose(self.revision, text, Change::Add, preview)?;
         let token = token.token.clone();
-        let proposal = self
-            .proposal(&token)
-            .ok_or_else(|| io::Error::other(STALE))?;
-        let preview = &proposal.preview;
-        let poll = preview.poll(
-            &self.root,
-            folders::Request {
-                name: &name,
-                revision: self.revision,
-                file: None,
-                alone: false,
-                read: false,
-                seen: &self.seen,
-                saved: &|scope, inode| self.reads.saved(scope, inode),
-            },
-            |directory, identity| self.journal.baseline(directory, identity),
-            |root, identity| self.history(catalog, root, identity, None, false),
-        )?;
-        let mut existing = local.ancestors().map(File::open);
-        let drive = existing.find_map(Result::ok);
-        let drive = drive.ok_or(io::ErrorKind::NotFound)?;
-        Ok(Added {
-            create: preview.creates(&name),
-            totals: preview.totals(&name, &poll)?,
-            free: folders::free(&drive)?,
-            pair: preview.settings.pairs[&name].clone(),
-            token,
-            name,
-        })
+        Ok(self.measure(catalog, &token, &name)?.0)
+    }
+
+    /// What this preview does with one pair, and whether files that were here before download again.
+    fn measure(&self, catalog: &Catalog, token: &str, name: &str) -> io::Result<(Added, bool)> {
+        let proposal = self.proposal(token);
+        let preview = &proposal.ok_or_else(|| io::Error::other(STALE))?.preview;
+        let pair = preview.settings.pairs[name].clone();
+        let (mut totals, mut again) = (Totals::default(), false);
+        if pair.mode == folders::Mode::Download {
+            let mut poll = preview.poll(
+                &self.root,
+                folders::Request {
+                    name,
+                    revision: self.revision,
+                    file: None,
+                    alone: false,
+                    read: false,
+                    seen: &self.seen,
+                    saved: &|scope, inode| self.reads.saved(scope, inode),
+                },
+                |directory, identity| self.journal.baseline(directory, identity),
+                |root, identity| self.history(catalog, root, identity, None, false),
+            )?;
+            self.hold_shared(catalog, &mut poll)?;
+            totals = preview.totals(name, &poll)?;
+            again = self.journal.were_here(catalog.account(), &poll.items)?;
+        }
+        let nearest = folders::nearest(&pair.local)?;
+        let free = folders::free(&nearest)?;
+        let added = Added {
+            create: preview.creates(name),
+            fits: totals.download.bytes <= free,
+            totals,
+            free,
+            drive: nearest.metadata()?.dev(),
+            pair,
+            token: token.to_owned(),
+            name: name.to_owned(),
+        };
+        Ok((added, again))
     }
 
     /// The name for a new pair. The history of a folder belongs to its pair name, so a folder that
@@ -873,7 +1030,11 @@ impl Profile {
             [(id, pair)] => (id, pair.clone()),
             [] => {
                 let error = io::Error::other("Choose a configured folder pair.");
-                return Err(folders::forbid(Forbidden::NoPair(name.to_owned()), error));
+                let mine = |id: &u64| account.is_none_or(|account| account == *id);
+                let known = accounts.iter().filter(|(id, _)| mine(id));
+                let known = known.flat_map(|(_, settings)| settings.pairs.keys().cloned());
+                let reason = Forbidden::NoPair(name.to_owned(), known.collect());
+                return Err(folders::forbid(reason, error));
             }
             _ => {
                 return Err(io::Error::other(format!(
@@ -932,7 +1093,8 @@ impl Profile {
         }
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
-            let current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            let mut current = self.inspect(catalog, &proposal.text, proposal.change)?;
+            self.forgive_arrivals(&proposal.preview, &mut current)?;
             if current != proposal.preview {
                 return Err(stale());
             }
@@ -941,24 +1103,37 @@ impl Profile {
             return Ok(());
         }
         self.return_files()?;
-        let mut bindings = proposal.preview.bind(&self.root)?;
+        let bindings = proposal.preview.bind(&self.root)?;
+        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
+        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    fn save(
+        &mut self,
+        observed: String,
+        text: String,
+        mut bindings: Bindings,
+        mut observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.clear_left()?;
-        bindings.claim(&self.left, &parse(&proposal.text)?.2, &self.root);
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         self.left.extend(leaving);
-        if proposal.observed == proposal.text {
-            if self.config()? != proposal.text {
-                return Err(stale());
+        bindings.claim(&self.left, &parse(&text)?.2, &self.root);
+        if observed == text {
+            if self.config()? != text {
+                return Err(io::Error::other(EXPIRED));
             }
-            return self.commit(proposal.text, bindings);
+            observe(SavePhase::Staged)?;
+            self.commit(text, bindings)?;
+            return observe(SavePhase::Exchanged);
         }
-        self.exchange(proposal.text, Some(bindings), observe)
+        self.exchange(text, bindings, observe)
     }
 
     /// Delete the empty private folders of removed pairs. One that is out of reach, still has a
     /// file or is not ours stays, and so does what Sync knows about it.
     fn clear_left(&mut self) -> io::Result<()> {
-        if self.left.is_empty() || Self::checked_settings(&self.root, &self.active, 0).is_err() {
+        if self.left.is_empty() || !self.unchanged(&self.active) {
             return Ok(());
         }
         let busy = self.journal.unfinished()?;
@@ -997,24 +1172,22 @@ impl Profile {
         if next == self.active {
             return Ok(());
         }
-        self.exchange(next, None, observe)
+        self.exchange(next, self.bindings.clone(), observe)
     }
 
     fn exchange(
         &mut self,
         next: String,
-        bindings: Option<Bindings>,
+        bindings: Bindings,
         mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
         parse(&next)?;
-        if let Some(ids) = &bindings {
-            self.persist(
-                self.revision,
-                &self.active,
-                &self.bindings,
-                Some((next.clone(), ids.clone())),
-            )?;
-        }
+        self.persist(
+            self.revision,
+            &self.active,
+            &self.bindings,
+            Some((next.clone(), bindings.clone())),
+        )?;
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");
         write_new(&pending, &next)?;
@@ -1034,8 +1207,65 @@ impl Profile {
         if self.config()? != next {
             return Err(io::Error::other(STALE));
         }
-        self.commit(next, bindings.unwrap_or_else(|| self.bindings.clone()))
+        self.commit(next, bindings)
     }
+}
+
+#[test]
+fn only_a_known_cause_stays() -> io::Result<()> {
+    use rusqlite::{Error, ffi};
+    let root = tempfile::tempdir()?;
+    drop(Profile::open(root.path())?);
+    let sqlite = |code| io::Error::other(Error::SqliteFailure(ffi::Error::new(code), None));
+    let system = |errno: rustix::io::Errno| io::Error::from(errno);
+    use rustix::io::Errno;
+    for error in [
+        sqlite(ffi::SQLITE_CANTOPEN),
+        sqlite(ffi::SQLITE_FULL),
+        sqlite(ffi::SQLITE_IOERR),
+        sqlite(ffi::SQLITE_NOMEM),
+        sqlite(ffi::SQLITE_BUSY),
+        system(Errno::NOSPC),
+        system(Errno::DQUOT),
+        system(Errno::IO),
+        system(Errno::MFILE),
+        system(Errno::NFILE),
+        system(Errno::NOENT),
+        system(Errno::ACCESS),
+        system(Errno::ROFS),
+        io::Error::other("something new"),
+    ] {
+        let refusal = refusal(root.path(), &error);
+        assert!(!refusal.stays, "{}", refusal.text);
+    }
+    for error in [sqlite(ffi::SQLITE_NOTADB), sqlite(ffi::SQLITE_CORRUPT)] {
+        assert!(refusal(root.path(), &error).stays);
+    }
+    let lock = root.path().join("owner.lock");
+    fs::set_permissions(lock, std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+    for error in [sqlite(ffi::SQLITE_CANTOPEN), system(Errno::ACCESS)] {
+        assert!(refusal(root.path(), &error).stays, "a named file");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_files_of_sync_are_blamed() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    drop(Profile::open(root.path())?);
+    let note = root.path().join("a-note.txt");
+    fs::write(&note, "mine")?;
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o444))?;
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+    assert!(!refusal(root.path(), &denied).stays);
+    let path = root.path().join("sync.db");
+    let kept = name_closed(&path, io::ErrorKind::PermissionDenied.into());
+    let kept = refusal(root.path(), &kept);
+    assert!(kept.text.contains("sync.db"), "{}", kept.text);
+    assert!(!kept.stays, "nothing explains it");
+    assert!(foreign(&path.display()).contains("Run: sudo chown"));
+    Ok(())
 }
 
 #[test]
@@ -1046,7 +1276,8 @@ fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()>
     let config = root.path().join("config.toml");
     fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
     let text = profile.refresh().unwrap_err().to_string();
-    assert!(text.contains("no permission to read config.toml"), "{text}");
+    let named = format!("chmod 600 \"{}\"", config.display());
+    assert!(text.contains(&named), "{text}");
     assert!(!text.contains("os error"), "{text}");
     Ok(())
 }
@@ -1068,10 +1299,8 @@ mod tests {
         fs::remove_file(&config)?;
         let mut profile = Profile::open(dir.path())?;
         assert_eq!(profile.current()?, (1, 1_048_576));
-        assert_eq!(
-            profile.refresh().unwrap_err().to_string(),
-            missing().to_string()
-        );
+        let error = profile.refresh().unwrap_err().to_string();
+        assert!(error.starts_with("config.toml is missing."), "{error}");
         assert!(!config.exists());
         Ok(())
     }
@@ -1131,17 +1360,24 @@ mod tests {
                 let recovered = Profile::open(dir.path());
                 let current = fs::read_to_string(&path)?;
                 if edited && edit == Some(Checked) && exchanged {
-                    assert!(recovered.is_err());
+                    let mut profile = recovered?;
+                    assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
+                    assert_eq!(profile.current()?, (1, 1));
                     assert_eq!(current, proposed);
                     assert_eq!(fs::read_to_string(&pending)?, manual);
+                    fs::rename(&pending, &path)?;
+                    profile.refresh()?;
+                    assert_eq!(profile.current()?, (2, 2));
                 } else if edited {
                     assert_eq!(current, manual);
-                    if let Ok(mut profile) = recovered {
-                        profile.refresh()?;
-                        assert_eq!(profile.current()?, (2, 2));
-                    } else {
+                    let mut profile = recovered?;
+                    if pending.exists() {
+                        assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
                         assert_eq!(fs::read_to_string(&pending)?, proposed);
+                        fs::remove_file(&pending)?;
                     }
+                    profile.refresh()?;
+                    assert_eq!(profile.current()?, (2, 2));
                 } else {
                     let mut profile = recovered?;
                     profile.refresh()?;
@@ -1151,6 +1387,80 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_keeps_the_only_copy_of_an_edit() -> io::Result<()> {
+        let (old, mine) = (
+            "download_limit_kib = 1\n",
+            "# mine\ndownload_limit_kib = 2\n",
+        );
+        let saved = "download_limit_kib = 3\n";
+        for (config, kept) in [(old, true), (saved, true), (mine, false)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("config.toml");
+            let pending = dir.path().join("config.pending");
+            fs::write(&path, old)?;
+            let mut profile = Profile::open(dir.path())?;
+            let edited = profile.set_limit(1, 3, |phase| match phase {
+                Checked => fs::write(&path, mine),
+                _ => Ok(()),
+            });
+            assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
+            assert_eq!(fs::read_to_string(&pending)?, mine);
+            fs::write(&path, config)?;
+            drop(profile);
+            for _ in 0..2 {
+                let mut profile = Profile::open(dir.path())?;
+                assert_eq!(profile.refresh().is_err(), kept, "{config}");
+                assert_eq!(pending.exists(), kept, "{config}");
+            }
+            if kept {
+                assert_eq!(fs::read_to_string(&pending)?, mine);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_keeps_an_edit_that_only_removed_lines() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let pending = dir.path().join("config.pending");
+        fs::write(&path, "download_limit_kib = 1\n# one\n# two\n")?;
+        let mut profile = Profile::open(dir.path())?;
+        // The text of the command starts with the text of the user.
+        let mine = "download_limit_kib = 3\n# one\n";
+        let edited = profile.set_limit(1, 3, |phase| match phase {
+            Checked => fs::write(&path, mine),
+            _ => Ok(()),
+        });
+        assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
+        drop(profile);
+        for _ in 0..2 {
+            let mut profile = Profile::open(dir.path())?;
+            assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
+            assert_eq!(fs::read_to_string(&pending)?, mine);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_during_a_save_leaves_no_question() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let pending = dir.path().join("config.pending");
+        fs::write(&path, "download_limit_kib = 1\n")?;
+        let mut profile = Profile::open(dir.path())?;
+        let crash = profile.set_limit(1, 3, |_| Err(io::Error::other("process exit")));
+        assert!(crash.is_err());
+        drop(profile);
+        fs::write(&pending, "download_li")?;
+        let mut profile = Profile::open(dir.path())?;
+        profile.refresh()?;
+        assert!(!pending.exists());
+        assert_eq!(profile.current()?, (1, 1));
         Ok(())
     }
 

@@ -12,6 +12,8 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -55,7 +57,8 @@ const SAFE: OFlags = OFlags::NOFOLLOW
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Identity {
     #[cfg(target_os = "linux")]
-    device: u64,
+    #[serde(alias = "device")]
+    volume: u64,
     #[cfg(target_os = "macos")]
     volume_uuid: Option<[u8; 16]>,
     inode: u64,
@@ -74,7 +77,7 @@ impl Identity {
         }
         #[cfg(target_os = "linux")]
         {
-            (self.device != 0).then_some(self.device)
+            (self.volume != 0).then_some(self.volume)
         }
     }
 }
@@ -87,7 +90,7 @@ fn identity(file: &File) -> io::Result<Identity> {
     let meta = file.metadata()?;
     Ok(Identity {
         #[cfg(target_os = "linux")]
-        device: meta.dev(),
+        volume: linux::volume_id(file)?,
         #[cfg(target_os = "macos")]
         volume_uuid: Some(macos::volume_uuid(file)?),
         inode: meta.ino(),
@@ -173,7 +176,9 @@ impl Staging {
             result => result?,
         }
         let dir = Self::private(root, owner, &name)?;
-        let marker = create_marker(&dir)?;
+        let marker = create_marker(&dir).inspect_err(|_| {
+            let _ = rustix::fs::unlinkat(root, &name, AtFlags::REMOVEDIR);
+        })?;
         root.sync_all()?;
         Ok(Self {
             nonce,
@@ -305,6 +310,24 @@ impl Stamp {
         let age = SystemTime::now().duration_since(UNIX_EPOCH + Duration::from_nanos(latest));
         age.map_or(Duration::ZERO, |age| step.saturating_sub(age))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The birth time that every folder reports, or `None` inside for a drive without one.
+    pub(crate) static BORN: std::cell::Cell<Option<Option<SystemTime>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether this folder is younger than the last change of a file, a move included. Then the file
+/// was never in it, and the folder only has the inode of a deleted one.
+pub(super) fn born_after(dir: &File, file: &Stamp) -> bool {
+    let born = dir.metadata().and_then(|meta| meta.created()).ok();
+    #[cfg(test)]
+    let born = BORN.get().unwrap_or(born);
+    let born = born.and_then(|born| born.duration_since(UNIX_EPOCH).ok());
+    let born = born.and_then(|born| i64::try_from(born.as_nanos()).ok());
+    born.is_some_and(|born| born > file.changed)
 }
 
 pub(crate) enum Outcome {
@@ -509,12 +532,20 @@ pub(crate) fn descendant(root: &File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Whether Sync can open this folder and write to it.
+pub fn access(path: &Path) -> io::Result<()> {
+    writable(&open(path)?.0)
+}
+
+/// Why a paired folder that cannot be opened is unavailable.
+pub const RECONNECT: &str = "Reconnect the original folder. Use a direct path without symlinks.";
+
 #[derive(Debug)]
 struct RootOpen(io::Error);
 
 impl std::fmt::Display for RootOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Reconnect the original folder. Use a direct path without symlinks.")
+        f.write_str(RECONNECT)
     }
 }
 
@@ -522,6 +553,17 @@ impl std::error::Error for RootOpen {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
     }
+}
+
+fn root_error(error: io::Error) -> io::Error {
+    #[cfg(target_os = "linux")]
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<linux::Unidentified>())
+    {
+        return error;
+    }
+    io::Error::new(error.kind(), RootOpen(error))
 }
 
 pub fn root_was_missing(error: &io::Error) -> bool {
@@ -791,10 +833,15 @@ fn create_marker(dir: &File) -> io::Result<String> {
         SAFE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
         Mode::RUSR | Mode::WUSR,
     )?);
-    file.write_all(value.as_bytes())?;
-    file.sync_all()?;
-    dir.sync_all()?;
-    Ok(value)
+    let written = file
+        .write_all(value.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| dir.sync_all());
+    if written.is_err() {
+        // A part of a marker would block this folder, also after the drive has space again.
+        let _ = rustix::fs::unlinkat(dir, MARKER, AtFlags::empty());
+    }
+    written.map(|()| value)
 }
 
 impl Root {
@@ -810,7 +857,7 @@ impl Root {
         if path.iter().any(staging_name) {
             return Err(io::Error::other("Choose a folder outside private staging."));
         }
-        let (dir, parents) = open(path).map_err(|e| io::Error::new(e.kind(), RootOpen(e)))?;
+        let (dir, parents) = open(path).map_err(root_error)?;
         let id = identity(&dir)?;
         if let Some(original) = expected {
             original.check_identity(&id)?;
@@ -892,7 +939,8 @@ impl Root {
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.id == other.id
+        // Folders that are still to be created have no identity. Their paths decide.
+        (self.id == other.id && !self.is_new())
             || self.parents.contains(&other.id)
             || other.parents.contains(&self.id)
             || (self.marker.is_some() && self.marker == other.marker)

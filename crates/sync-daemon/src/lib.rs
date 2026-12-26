@@ -46,6 +46,7 @@ pub fn pipe_fixture(shared: bool) -> std::io::Result<()> {
                         revision: 1,
                         download_limit_kib: 100,
                         warning: None,
+                        notice: None,
                         problems: 0,
                         folders: None,
                         answer: None,

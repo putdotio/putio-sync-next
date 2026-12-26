@@ -5,12 +5,13 @@
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
+use super::catalog::Below;
 use super::moves::{Arrival, Installed, Moves, View, other_case};
-use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Stamp, local};
-use crate::filenames::{Directory, Mapping};
+use super::{Bindings, Catalog, Filters, Mode, Root, Seen, Settings, Shared, Stamp, local};
+use crate::filenames::{Directory, Mapping, key};
 use crate::planner::{
-    Action, Baseline, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side, Verified,
-    Version,
+    Action, Baseline, Change, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side,
+    Verified, Version,
 };
 use crate::profile::Unread;
 use rustix::fs::FileType;
@@ -56,6 +57,10 @@ pub(crate) struct Poll {
     pub unreadable: BTreeSet<PathBuf>,
     /// Files that the user deleted here, while put.io lists no checksum for them.
     pub unchecked: BTreeSet<u64>,
+    /// The item with the name of each folder that got another name here.
+    pub owners: BTreeMap<u64, u64>,
+    /// The put.io items with one path, when files wait because of it.
+    pub shared: Shared,
     pub dir: File,
     pub identity: Vec<u8>,
     pub baseline: Baseline,
@@ -247,6 +252,73 @@ fn excluded(filters: &Filters, path: &Path, directory: bool) -> bool {
     } else {
         filters.excluded(path)
     }
+}
+
+/// The folders whose exact name another folder beside them has here. A name belongs to the folder
+/// whose files Sync put there, or else to the first one.
+fn namesakes(
+    catalog: &Catalog,
+    listed: &[Below<'_>],
+    installed: &BTreeMap<u64, Installed<'_>>,
+    observed: &Observed,
+) -> BTreeSet<u64> {
+    let folders = listed.iter();
+    let folders = folders.filter(|item| item.node.directory && !item.excluded);
+    let mut folders: Vec<_> = folders
+        .map(|item| (item.node.parent, item.path, item.id))
+        .collect();
+    folders.sort_unstable();
+    let mut found = BTreeSet::new();
+    for same in folders.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let [(_, path, first), _, ..] = *same else {
+            continue;
+        };
+        let (mut home, mut recorded) = (BTreeSet::new(), BTreeSet::new());
+        for (&id, known) in installed {
+            if known.folder.starts_with(path) {
+                let above = catalog.above(known.parent).map(|(id, _)| id);
+                let above = above.chain([known.parent]);
+                match observed.is_home(id, &known.file) {
+                    true => home.extend(above),
+                    false => recorded.extend(above),
+                }
+            }
+        }
+        let ids = || same.iter().map(|(.., id)| *id);
+        let owner = ids().find(|id| home.contains(id));
+        let owner = owner.or_else(|| ids().find(|id| recorded.contains(id)));
+        let owner = owner.unwrap_or(first);
+        found.extend(ids().filter(|id| *id != owner));
+    }
+    found
+}
+
+/// The item that has the name of each folder with another name here. An item that waits itself does
+/// not have it.
+fn displaced(catalog: &Catalog, changes: &[Change]) -> Vec<(u64, u64)> {
+    let away = changes.iter().filter_map(|change| {
+        let id = change.remote.filter(|id| catalog.is_folder(*id))?;
+        let path = &catalog.entries.get(&id)?.path;
+        let away = path.file_name()? != change.local.as_str();
+        let name = catalog.folded_name(id).filter(|_| away)?;
+        (key(&change.local) != name).then_some((id, name))
+    });
+    let away: Vec<_> = away.collect();
+    if away.is_empty() {
+        return Vec::new();
+    }
+    let owners = changes
+        .iter()
+        .filter(|change| !matches!(change.action, Action::Conflict | Action::Blocked(_)));
+    let owners = owners.filter_map(|change| {
+        let id = change.remote?;
+        let name = key(&change.local);
+        (catalog.folded_name(id)? == name).then_some((name, id))
+    });
+    let owners: BTreeMap<_, _> = owners.collect();
+    let away = away.into_iter();
+    away.filter_map(|(id, name)| Some((id, *owners.get(&name)?)))
+        .collect()
 }
 
 /// What a scan learns about each file by its inode: its stamp and its size.
@@ -451,6 +523,12 @@ impl Settings {
                 .map(|(&inode, &(_, content))| (inode, content))
                 .collect(),
         };
+        let top = if only.is_some() { focus } else { pair.remote };
+        let below = catalog.below(pair.remote, top, only.is_none(), &filters)?;
+        let namesakes = match pair.mode {
+            Mode::Download => namesakes(catalog, &below, &installed, &observed),
+            Mode::TwoWay => BTreeSet::new(),
+        };
         let places = local.iter();
         let places: BTreeMap<_, _> = places
             .filter(|(_, item)| matches!(item.kind, Kind::File(_)))
@@ -469,6 +547,7 @@ impl Settings {
                 places: &places,
                 observed: &observed,
                 busy: &busy,
+                namesakes: &namesakes,
                 stamps: &stamps,
                 filters: &filters,
             };
@@ -497,7 +576,7 @@ impl Settings {
             let file = known.file;
             Some((id, Away { path, file }))
         });
-        let away: BTreeMap<_, _> = away.collect();
+        let mut away: BTreeMap<_, _> = away.collect();
         let mut arrived = Vec::new();
         let mut locals = BTreeMap::<_, Vec<_>>::new();
         for (path, item) in &local {
@@ -509,8 +588,7 @@ impl Settings {
         let mut remotes = BTreeMap::<_, Vec<_>>::new();
         let (mut listed, mut missing) = (BTreeSet::new(), Vec::new());
         let mut files = Vec::new();
-        let top = if only.is_some() { focus } else { pair.remote };
-        for item in catalog.below(pair.remote, top, only.is_none(), &filters)? {
+        for item in below {
             let (path, node) = (item.path, item.node);
             let parent = node.parent.ok_or_else(incomplete)?;
             if node.directory {
@@ -550,6 +628,7 @@ impl Settings {
         let mut items = Vec::new();
         let (mut deleted, mut returned) = (Vec::new(), Vec::new());
         let (mut tracked, mut unchecked) = (BTreeMap::new(), BTreeSet::new());
+        let mut owners = BTreeMap::new();
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
         let mut selected = None;
         let mut missing_parents = BTreeSet::new();
@@ -626,6 +705,25 @@ impl Settings {
             for next in renewed.remove(&directory.parent).into_iter().flatten() {
                 if next.directory == directory && next.identity == key {
                     saved.rebind(next.from, &next.mapping, next.file);
+                }
+            }
+            if subfolder.is_some()
+                && !away.is_empty()
+                && let Some(folder) = &handle
+            {
+                for (id, file) in &saved.files {
+                    let version = catalog.version(*id);
+                    if away.contains_key(id)
+                        && !moves.staying.contains(id)
+                        && catalog.lists(directory.parent, *id)
+                        && version.is_some_and(|version| version != file.content.version)
+                        && let Some(stamp) = stamps.get(&file.identity)
+                        && local::born_after(folder, stamp)
+                    {
+                        // The file left with the deleted folder and belongs to the user now.
+                        away.remove(id);
+                        observed.sizes.remove(&file.identity);
+                    }
                 }
             }
             let folder_deleted = handle.is_none()
@@ -796,13 +894,15 @@ impl Settings {
             }
             let room = room(&pair.local, &prefix);
             let mut plan = saved
-                .plan(
+                .plan_without(
+                    &namesakes,
                     &generation,
                     &Observation::Complete(generation.clone(), observations),
                     &Observation::Complete(generation.clone(), children),
                     room,
                 )
                 .map_err(|_| incomplete())?;
+            owners.extend(displaced(catalog, &plan.changes));
             for change in &mut plan.changes {
                 let record = change
                     .remote
@@ -991,6 +1091,8 @@ impl Settings {
             away,
             unreadable,
             unchecked,
+            owners,
+            shared: Shared::new(),
             dir,
             identity,
             baseline,

@@ -66,7 +66,7 @@ jobs:
           unset RUSTUP_TOOLCHAIN
           mkdir "$SYNC_LAB_SMALL_DRIVE"
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
-          cargo test --frozen -p sync-lab --test downloads -- --ignored --test-threads 1
+          cargo test --frozen -p sync-lab --test commands --test downloads --test edits -- --ignored --test-threads 1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
@@ -105,7 +105,7 @@ jobs:
       matrix:
         shard: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

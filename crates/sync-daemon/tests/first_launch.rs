@@ -105,7 +105,7 @@ fn preview_preconfigured_folders_in_a_terminal_then_confirm_from_cli() -> io::Re
             .stdout(pty.slave)
             .spawn()?,
     );
-    expect(&mut terminal, "Review folder changes")?;
+    expect(&mut terminal, "config.toml has folder changes.")?;
     writeln!(terminal, "folders preview 7 1 config.toml")?;
     let preview = expect(&mut terminal, "Confirm with:")?;
     assert!(preview.contains("local folder | excluded | \"Extras/cache\""));

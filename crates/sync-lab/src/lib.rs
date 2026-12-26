@@ -54,11 +54,20 @@ pub struct Lab {
 impl Lab {
     /// `program` is the `lab-daemon` executable.
     pub fn new(program: impl Into<PathBuf>, library: Library) -> io::Result<Self> {
+        Self::new_in(std::env::temp_dir(), program, library)
+    }
+
+    /// Keep the profile and the local folders in a new directory below `parent`.
+    pub fn new_in(
+        parent: impl AsRef<Path>,
+        program: impl Into<PathBuf>,
+        library: Library,
+    ) -> io::Result<Self> {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
             program: program.into(),
-            root: TempDir::new()?,
+            root: TempDir::new_in(parent)?,
         };
         fs::create_dir(lab.profile())?;
         fs::set_permissions(lab.profile(), Permissions::from_mode(0o700))?;
@@ -78,6 +87,12 @@ impl Lab {
     /// Change how the credential store answers, also for a running daemon.
     pub fn set_store(&self, store: host::Store) -> io::Result<()> {
         store.save(&self.root.path().join("secrets.json"))
+    }
+
+    /// Whether the credential store holds the sign-in of any profile.
+    pub fn has_secret(&self) -> io::Result<bool> {
+        let secrets = fs::read_to_string(self.root.path().join("secrets.json"))?;
+        Ok(secrets.contains("io.put.sync"))
     }
 
     /// Let this time pass for downloads that wait. A daemon notices it at its next check.

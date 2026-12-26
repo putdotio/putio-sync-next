@@ -12,11 +12,11 @@ mod media;
 #[cfg(test)]
 mod tests;
 
-pub(super) use catalog::Scope;
+pub(super) use catalog::{Scope, is_gone};
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
-use state::{LEFT, State};
+use state::{LEFT, LOGOUT, State};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
@@ -69,16 +69,31 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The saved sign-in is there, but only a new one helps.
+#[derive(Debug)]
+struct Unreadable;
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "macOS does not let this version of Sync read your saved sign-in. {}",
+            state::LOGIN
+        )
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 fn storage(error: Failure) -> io::Error {
     match error {
         Failure::Missing => io::Error::new(
             io::ErrorKind::NotFound,
-            "No saved sign-in. Request a new link.",
+            "No saved sign-in. Run \"putio-sync login\".",
         ),
-        Failure::Invalid => io::Error::other(Refused(
-            "Invalid saved credential. Sign out and link again.",
-        )),
+        Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
+        Failure::Unreadable => io::Error::other(Unreadable),
         Failure::Unavailable => {
             io::Error::other("Secure storage unavailable. Check the OS credential service.")
         }
@@ -90,11 +105,11 @@ fn expired() -> io::Error {
 }
 
 fn signed_out() -> io::Error {
-    io::Error::other("Sign in before accessing folders.")
+    io::Error::other("Not signed in. Run \"putio-sync login\".")
 }
 
 fn changed() -> io::Error {
-    io::Error::other(Refused("Account or credential changed. Sign in again."))
+    io::Error::other(Refused("Account or credential changed."))
 }
 
 fn revoked(error: &putio_sdk::Error) -> bool {
@@ -107,7 +122,7 @@ fn revoked(error: &putio_sdk::Error) -> bool {
 
 fn remote(error: putio_sdk::Error) -> io::Error {
     match error.kind {
-        ErrorKind::Auth => io::Error::other(Refused("Credential refused. Sign in again.")),
+        ErrorKind::Auth => io::Error::other(Refused("Credential refused.")),
         _ => io::Error::other(error),
     }
 }
@@ -251,7 +266,7 @@ impl Auth {
         let removed = self.vault.as_deref().map_or(Ok(()), remove);
         let rest = removed
             .err()
-            .map(|error| format!("{LEFT} {} Retry logout.", storage(error)));
+            .map(|error| format!("{LEFT} {} {LOGOUT}", storage(error)));
         self.piped = None;
         self.state = State::Out(rest.clone());
         rest.map_or(Ok(()), Err)
@@ -351,6 +366,14 @@ impl Auth {
         self.try_saved(now, |vault| vault.load_quietly()).await
     }
 
+    /// A refusal alone does not say what helps.
+    fn advise(&self, error: io::Error) -> io::Error {
+        match (&self.state, self.why()) {
+            (State::Refused(_), Some(why)) => io::Error::other(why),
+            _ => error,
+        }
+    }
+
     async fn try_saved(
         &mut self,
         now: Instant,
@@ -425,6 +448,10 @@ impl Auth {
     fn failure(&mut self, error: putio_sdk::Error) -> io::Error {
         if revoked(&error) {
             self.refuse(remote(error))
+        } else if error.kind == ErrorKind::RateLimited
+            && let Err(limited) = self.ready()
+        {
+            limited
         } else {
             remote(error)
         }

@@ -1,4 +1,3 @@
-use super::reads::Digest;
 use super::{Boundary, Profile};
 use crate::filenames::{Directory, Mapping, NameMap};
 use crate::folders::{Catalog, Poll, Seen, Staging, Stamp, Subfolder, WriteDenied, receipt};
@@ -13,6 +12,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+mod access;
 mod fetch;
 mod moves;
 mod previous;
@@ -252,7 +252,7 @@ impl Retry {
             ReadFailure::Timeout => "Source read timed out.",
             ReadFailure::Disconnected => "Source disconnected.",
             ReadFailure::Busy => "Source busy.",
-            ReadFailure::Damaged => "Source sent other bytes than put.io lists.",
+            ReadFailure::Damaged => "Its bytes differ from what put.io lists.",
             ReadFailure::Lost => "Its unfinished file disappeared or changed.",
         };
         text.into()
@@ -954,7 +954,7 @@ impl Profile {
     }
 
     fn can_reconcile_upload(&self, op: &Operation, target: u64) -> io::Result<bool> {
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let pair = settings.pairs.get(&op.directory.pair).ok_or_else(stale)?;
         let filters = crate::folders::Filters::new(&settings.exclude, &pair.exclude)?;
         Ok(!filters.excluded(op.mapping.local.as_ref())
@@ -1056,7 +1056,7 @@ impl Profile {
             retry: None,
         };
         let prepared = prepare(file)?;
-        let settings = Self::checked_settings(&self.root, &self.active, op.directory.account)?;
+        let settings = Self::saved_settings(&self.active, op.directory.account)?;
         let dir = op.destination(&self.root, &self.bindings, &settings)?;
         if receipt(&dir, &op.mapping.local)? != Some(file) {
             return Err(stale());
@@ -1525,6 +1525,7 @@ impl Profile {
                     }
                     op.original(&self.seen, &poll)?;
                     op.staged(&self.seen, &scratch, &poll)?;
+                    self.give_access(&op, &scratch, &poll.dir, file)?;
                     op.outcome = Outcome::Ambiguous(file);
                     op.unpublished = None;
                     self.journal.save(&op, &mut observe)?;
@@ -1607,13 +1608,7 @@ impl Profile {
                     Outcome::Committed(file)
                 };
                 (op.lost, op.retry) = (0, None);
-                let reading = self.seen.reading(&poll.dir, &op.mapping.local)?;
-                let digest = reading.map(|reading| Digest {
-                    scope: poll.scope,
-                    inode: file.identity,
-                    stamp: reading.stamp,
-                    content: reading.content,
-                });
+                let digest = self.digest(&op, &poll.dir, file)?;
                 self.journal
                     .commit(&op, poll.baseline, digest, &mut observe)?;
                 observe(Boundary::Committed)?;

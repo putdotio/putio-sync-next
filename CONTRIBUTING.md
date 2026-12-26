@@ -30,6 +30,7 @@ If Cargo fails before xtask starts, check the linker and repeat locked setup.
 [CI](.github/workflows/verify.yml) runs both commands with an [empty home and only loopback networking](testing/environments/ci.sh).
 It splits the lab tests from `verify` with `--without-lab` and runs them in parts with `cargo xtask lab test --shard 1/4`.
 A push to `main` builds the Linux job from nothing. Other jobs, and pull requests, start from saved dependency builds.
+The Mac jobs skip draft pull requests. Mark a pull request ready when its Linux jobs pass.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline
@@ -46,12 +47,16 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Build both programs, then run `putio-sync --profile PROFILE login` in a terminal. PROFILE is a private directory (mode `0700`).
   Enter the code at [put.io](https://app.put.io/link). Without `--profile`, Sync uses the
   [profile of your user](crates/putio-sync/src/service.rs).
-  Every command except `status` and `stop` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
+  Every command except `status`, `problems`, `stop`, `logout` and `autostart` starts the `sync-daemon` next to `putio-sync`, or joins the running one.
   Its output is in `sync.log` in the profile. `stop` ends the daemon and holds until `start`.
   To watch a daemon in a terminal, run `sync-daemon PROFILE`. It keeps answering while Sync is stopped.
+- The [start at login](crates/putio-sync/src/autostart.rs) registers with launchd or systemd.
+  Its [test](crates/sync-lab/tests/login.rs) registers a service of its own for your user, so it does nothing without `SYNC_LAB_LOGIN`.
+  Run it only in [CI](.github/workflows/login.yml) or on a disposable machine.
   After a restart, the daemon signs in with the saved credential from Keychain or Secret Service.
   It tries again by itself while the store is locked or put.io does not answer. `status` shows the reason.
-  These tries never open a password dialog. Run `restore` to try at once and to allow the dialog.
+  These tries never open a password dialog. Run `restore` to try at once. On Linux it allows the dialog.
+  macOS lets only the build that saved the credential read it. Another build says so. Run `login` to replace it.
   After a sign-out or a refused credential, run `login`. While Sync is stopped, it signs in after `start`.
   `start` also ends the stop without a sign-in. Then follow the reason in `status`.
   A sign-out holds after a restart, even when the store was closed. `login` or `restore` ends it.
@@ -89,6 +94,9 @@ It downloads only when a test sets a schedule. The shipped daemon always has one
 A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
 Run `cargo test --frozen -p sync-lab --test crash -- --ignored --nocapture` to kill the daemon 2,000 times during updates. It takes about four minutes.
+
+On Linux, run `cargo test --frozen -p sync-lab --test drives -- --ignored --test-threads 1` to change the drive below a stopped daemon.
+It mounts images of ext4, Btrfs and XFS. Install `btrfs-progs`, `e2fsprogs` and `xfsprogs`, and allow `sudo` without a password for `chgrp`, `chmod`, `mount`, `umount` and `losetup`.
 
 ## Check downloads with a real account
 
@@ -219,7 +227,7 @@ Each run has a private directory and a cleanup process that watches a pipe from 
 Only the fixture daemon watches the lease pipe. Closing a client leaves the daemon running.
 The save tests cover process death before and after file exchange. They cannot establish power-loss durability.
 If an editor replaces the file during the exchange, compare `config.pending` with `config.toml`.
-Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside and restart.
+Keep both copies until you choose which one to install as `config.toml`, then move `config.pending` aside. Until then the daemon uses the old settings.
 
 ### Replay a bundle in another checkout
 

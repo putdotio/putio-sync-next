@@ -47,6 +47,8 @@ pub(in crate::profile) struct Cleaning {
     queue: VecDeque<String>,
     worker: Option<Worker>,
     edited: BTreeMap<String, (Option<Stamp>, EditedVersion)>,
+    #[cfg(test)]
+    gate: Option<tests::Gate>,
 }
 
 impl Cleaning {
@@ -155,7 +157,11 @@ impl Profile {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let stop = Arc::clone(&cancel);
                     let reader = std::thread::Builder::new().name("previous".into());
-                    let read = move || Reading::of(&mut file, || stop.load(Ordering::Relaxed));
+                    let stopped = move || stop.load(Ordering::Relaxed);
+                    #[cfg(test)]
+                    let stopped =
+                        tests::held(self.cleaning.gate.take(), file.try_clone()?, stopped);
+                    let read = move || Reading::of(&mut file, stopped);
                     match reader.spawn(read) {
                         Ok(thread) => {
                             self.cleaning.worker = Some(Worker {

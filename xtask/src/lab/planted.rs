@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
+const FOLDER: &str = "crates/putio-sync/src/folder.rs";
 const ADDITION: &str = "crates/sync-core/src/folders/addition.rs";
 const FIND: &str = "crates/sync-daemon/src/service/auth/find.rs";
 const ADDING: &str = "crates/sync-daemon/src/service/auth/adding.rs";
@@ -13,6 +14,8 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const REACH: &str = "crates/putio-sync/src/service.rs";
+const HOLD: &str = "crates/putio-sync/src/hold.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
 const CLIENT: &str = "crates/putio-sdk/src/client.rs";
 const SIGN_IN: &str = "crates/sync-daemon/src/service/auth/state.rs";
@@ -24,8 +27,12 @@ const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
+const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
+const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
+const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
+const ACCESS_FILE: &str = "crates/sync-core/src/profile/operation/access.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -35,6 +42,8 @@ const TALLY: &str = "crates/sync-core/src/folders/tally.rs";
 const PROBLEMS: &str = "crates/sync-daemon/src/service/problems.rs";
 const PREVIOUS: &str = "crates/sync-core/src/profile/operation/previous.rs";
 const LISTING: &str = "crates/putio-sdk/src/files.rs";
+const SHORT: &str = "crates/putio-sync/src/short.rs";
+const SCREENS: &str = "crates/putio-sync/src/status.rs";
 
 /// The check that must fail, and no other.
 enum Catch {
@@ -61,6 +70,7 @@ struct Bug {
 
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
 const FILES: &str = "local files are never lost";
+const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
 const REMOTE: &str = "download-only never changes put.io";
 const DELETION: &str = "a failed listing never counts as a deletion";
@@ -69,15 +79,399 @@ const STOPS: &str = "Stop ends every transfer";
 const WAIT: &str = "downloads continue by themselves after a problem";
 const ENDLESS: &str = "a file that put.io refuses is not requested without end";
 const REVIEW: &str = "a preview shows what will happen";
+const LOGIN: &str = "Sync starts at login as the user was told";
 const SIGNS: &str = "downloads continue by themselves after a restart";
 const ENDS: &str = "only the user signs in after a sign-out or a refusal";
+const LEAVES: &str = "a sign-out removes the saved sign-in without starting Sync";
 const FIRST: &str = "a command never waits for an automatic sign-in";
 const ONCE: &str = "an existing file is read once";
 const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
+const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
+const APPLIED: &str = "apply does only what it showed";
+const ACCESS: &str =
+    "a downloaded file has the access of any new file there, and only once it is whole";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ACCESS,
+        name: "a downloaded file stays private",
+        file: OPERATION,
+        from: "                    self.give_access(&op, &scratch, &poll.dir, file)?;\n",
+        to: "",
+        catch: Catch::Test("access", "a_download_has_the_access_of_any_new_file_in_its_folder"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a part of a file has the access of a whole one",
+        file: OPERATION,
+        from: "            Mode::RUSR | Mode::WUSR,\n",
+        to: "            Mode::RUSR | Mode::WUSR | Mode::RGRP,\n",
+        catch: Catch::Test("access", "a_kill_around_the_change_of_access_changes_nothing"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a new version loses the access of the old one",
+        file: ACCESS_FILE,
+        from: "(old.mode() & 0o777, old.gid())",
+        to: "(0o600, old.gid())",
+        catch: Catch::Test("access", "a_new_version_keeps_the_access_of_the_old_file"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: ACCESS,
+        name: "an ACL that cannot be copied counts as none",
+        file: ACCESS_FILE,
+        from: "if copied == Ok(false) {",
+        to: "if copied != Ok(true) {",
+        catch: Catch::Test("access", "a_download_stays_private_when_its_acl_cannot_be_copied"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a file that arrives ends every preview",
+        file: PROFILE,
+        from: "self.forgive_arrivals(&proposal.preview, &mut current)?;",
+        to: "",
+        catch: Catch::Test("commands", "apply_works_while_files_arrive"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit of an arrived file keeps the preview",
+        file: REVIEW_FILE,
+        from: "found.is_ok_and(|found| found == Some(*file))",
+        to: "found.is_ok()",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an arrived file in the way keeps the preview",
+        file: REVIEW_FILE,
+        from: "other.is_none_or(|other| other == id)",
+        to: "true",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a copy of a pair on another drive is accepted",
+        file: REVIEW_FILE,
+        from: "let checked = self.check_copy(account, &preview.settings.pairs[name].local);",
+        to: "let checked = Ok::<(), io::Error>(());",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair on another drive counts as a copy",
+        file: STAGE,
+        from: "&& !self.bindings.owns(account, &dir, &File::open(&self.root)?)",
+        to: "",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a changed pair needs its old folder",
+        file: FOLDERS,
+        from: "if file && !next.is_some_and(|next| next.is_same(pair)) {",
+        to: "if false && !next.is_some_and(|next| next.is_same(pair)) {",
+        catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an edit right before the save is lost",
+        file: PROFILE,
+        from: "if self.config()? != text {",
+        to: "if false {",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::an_edit_right_before_the_save_ends_it"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "two new folders each count the whole drive",
+        file: REVIEW_FILE,
+        from: "added.fits = empty || needed[&added.drive] <= added.free;",
+        to: "let _ = (empty, &added.fits, &needed);",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::new_folders_on_one_drive_share_its_space"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a pair without downloads does not fit",
+        file: REVIEW_FILE,
+        from: "let empty = added.totals.download.bytes == 0;",
+        to: "let empty = false;",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_pair_without_downloads_fits_beside_a_folder_that_is_too_large"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: APPLIED,
+        name: "folders on two drives share one space",
+        file: PROFILE,
+        from: "drive: nearest.metadata()?.dev(),",
+        to: "drive: 0,",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::folders_on_two_drives_each_have_their_own_space"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot read for a moment is forgotten",
+        file: EDITS,
+        from: "Some((error.to_string(), Instant::now() + AGAIN))",
+        to: "None",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_read_for_a_moment_is_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a retry of the settings never ends",
+        file: EDITS,
+        from: "self.edits.failed = match &edit {",
+        to: "let _ = match &edit {",
+        catch: Catch::Core("profile::edits::tests::a_retry_ends_when_nothing_waits"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a failed save shows the error of the system",
+        file: PROFILE,
+        from: "saved.map_err(|error| unwritten(SAVE, &self.root, error))",
+        to: "saved",
+        catch: Catch::Test("commands", "a_change_that_sync_cannot_save_says_what_helps"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "an expired preview asks to start Sync",
+        file: DISPATCH,
+        from: "            profile.check_preview(token)?;\n",
+        to: "            let _ = token;\n",
+        catch: Catch::Test("edits", "an_expired_preview_says_so_while_sync_is_stopped"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a new name starts a paused folder pair",
+        file: FOLDERS,
+        from: ".map_or(name, |(key, _)| key)",
+        to: ".map_or(name, |_| name)",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::only_a_new_name_for_the_same_folders_keeps_the_pause"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a preview hides that deleted files download again",
+        file: JOURNAL,
+        from: "Some(Committed(_) | Recovered(_) | Removed(_))",
+        to: "Some(Committed(_) | Recovered(_))",
+        catch: Catch::Core("profile::operation::removals::tests::renamed::a_crash_leaves_the_old_settings_or_the_new_ones"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a settings file that came back is written over",
+        file: REVIEW_FILE,
+        from: "RenameFlags::NOREPLACE",
+        to: "RenameFlags::empty()",
+        catch: Catch::Test("commands", "apply_names_what_it_cannot_use_and_writes_a_missing_file_back"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an excluded file downloads to its end",
+        file: REMOVALS,
+        from: "(!current || excluded)",
+        to: "!current",
+        catch: Catch::Test("edits", "a_pattern_stops_its_running_download_until_it_is_gone"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is forgotten",
+        file: EDITS,
+        from: "self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that Sync cannot save is written every second",
+        file: EDITS,
+        from: "(text.clone(), Instant::now() + AGAIN)",
+        to: "(text.clone(), Instant::now())",
+        catch: Catch::Test("edits", "an_edit_that_sync_cannot_save_is_named_and_tried_again"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a restart deletes the only copy of an edit",
+        file: PROFILE,
+        from: "text == profile.active\n                    || profile.unchanged(&text)",
+        to: "profile.unchanged(&profile.active)\n                    || profile.unchanged(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_the_only_copy_of_an_edit"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a restart deletes an edit that only removed lines",
+        file: PROFILE,
+        from: "next.starts_with(&text) && !profile.config().is_ok_and(|config| config == *next)",
+        to: "next.starts_with(&text)",
+        catch: Catch::Core("profile::tests::a_restart_keeps_an_edit_that_only_removed_lines"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync looks at the settings only between two downloads",
+        file: SERVICE,
+        from: "let _ = profile.watch();",
+        to: "",
+        catch: Catch::Test("edits", "an_edit_applies_while_many_small_files_arrive"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a client that asks often takes a half-saved file",
+        file: SERVICE,
+        from: "            profile.unused()\n        }\n",
+        to: "            profile.refresh().err().map(|err| err.to_string())\n        }\n",
+        catch: Catch::Test("edits", "a_client_that_asks_often_takes_no_half_saved_file"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a list goes on after an edit of the settings",
+        file: DISPATCH,
+        from: "                | Command::More { .. }\n                | Command::Retry { .. }",
+        to: "                | Command::Retry { .. }",
+        catch: Catch::Test("browse", "a_list_expires_when_settings_change_or_the_next_scan_fails"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a scan uses an edit that waits",
+        file: PROFILE,
+        from: "let settings = parse(&self.active)?",
+        to: "let settings = parse(&self.config()?)?",
+        catch: Catch::Test("edits", "an_edit_never_stops_downloads_and_says_what_waits"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit that waits stops downloads",
+        file: PROFILE,
+        from: "let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        to: "if self.unused().is_some() { return Err(io::Error::other(STALE)); }\n        let settings = Self::saved_settings(&self.active, account)?;\n        let pairs",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a half-saved file can remove a folder",
+        file: EDITS,
+        from: "if places(&accounts) != places(&previous) {",
+        to: "if false && places(&accounts) != places(&previous) {",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "one look is enough to take an edit",
+        file: EDITS,
+        from: "self.failed = None;\n            return false;",
+        to: "self.failed = None;",
+        catch: Catch::Test("edits", "a_half_saved_file_changes_no_folder_and_the_next_look_repairs_the_rest"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "Sync never looks at the settings by itself",
+        file: EDITS,
+        from: "if self.edits.settled() {",
+        to: "if false && self.edits.settled() {",
+        catch: Catch::Test("edits", "a_harmless_edit_applies_without_a_command"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "an edit from the time without Sync comes too late",
+        file: SERVICE,
+        from: "let _ = profile.refresh();\n    loop {",
+        to: "loop {",
+        catch: Catch::Test("edits", "a_restart_goes_on_with_the_last_settings"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a kept edit beside the settings stops the start",
+        file: PROFILE,
+        from: "} else if profile.revision == 0 {",
+        to: "} else {",
+        catch: Catch::Test("edits", "a_kept_edit_beside_the_settings_never_stops_downloads"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a command writes over an edit of the same moment",
+        file: PROFILE,
+        from: "if read(&pending, MAX_CONFIG)? != self.active {",
+        to: "if false && read(&pending, MAX_CONFIG)? != self.active {",
+        catch: Catch::Core("profile::tests::editor_and_process_exit_at_each_save_boundary"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a new pattern hides the old file of an update",
+        file: EDITS,
+        from: "true => self.return_files(),",
+        to: "true => Ok(()),",
+        catch: Catch::Core("profile::operation::removals::tests::a_new_pattern_returns_the_old_file_of_an_interrupted_update"),
+    },
+    Bug {
+        breaks: EDITED,
+        name: "a look costs work without an edit",
+        file: EDITS,
+        from: "!std::mem::replace(&mut self.read, true)",
+        to: "true",
+        catch: Catch::Test("edits", "an_idle_sync_writes_nothing"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a deleted put.io folder is only a failed check",
+        file: DOWNLOADS,
+        from: "if is_gone(&error) {",
+        to: "if false && is_gone(&error) {",
+        catch: Catch::Test("short", "a_put_io_folder_that_is_gone_says_which_one_and_what_helps"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a folder that returned stays gone",
+        file: DISPATCH,
+        from: "known.follow(&catalog, remote);",
+        to: "",
+        catch: Catch::Test("short", "a_folder_that_returns_is_never_called_gone"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a deleted put.io folder is a failed request",
+        file: CLIENT,
+        from: "Some(\"FileNotFound\" | \"NotFound\") =>",
+        to: "Some(\"FileNotFound\") =>",
+        catch: Catch::Test("short", "a_deleted_folder_does_not_stop_the_others"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a web page can say that a put.io folder is gone",
+        file: CATALOG,
+        from: "== (Some(404), Some(ApiCode::FileNotFound)) =>",
+        to: "== (Some(404), error.code) =>",
+        catch: Catch::Test("short", "only_put_io_can_say_that_a_folder_is_gone"),
+    },
+    Bug {
+        breaks: "a problem says what helps",
+        name: "a failed command hides every folder",
+        file: DISPATCH,
+        from: "Listing::Verified(known) if Some(known.account()) == account => known,",
+        to: "Listing::Verified(known) if false && Some(known.account()) == account => known,",
+        catch: Catch::Test("short", "a_failed_command_keeps_the_folders"),
+    },
+    Bug {
+        breaks: "a folder command needs only the name of the folder",
+        name: "a short command sends an old revision",
+        file: SHORT,
+        from: "return Ok((account, seen.revision));",
+        to: "return Ok((account, 1));",
+        catch: Catch::Test("short", "a_folder_name_is_enough_for_every_folder_command"),
+    },
+    Bug {
+        breaks: "the list of problems is complete",
+        name: "a list that another client ended is not read again",
+        file: SHORT,
+        from: "Err(_) if tries < TRIES => continue 'list,",
+        to: "Err(_) if tries < TRIES => return Ok(items),",
+        catch: Catch::Test("screens", "a_list_that_another_client_ends_is_read_again_in_full"),
+    },
+    Bug {
+        breaks: "a name cannot change the terminal",
+        name: "JSON prints hidden characters as they are",
+        file: SCREENS,
+        from: "match hidden(c) && c != '\\n' {",
+        to: "match false && hidden(c) {",
+        catch: Catch::Test("screens", "a_name_cannot_forge_a_line_and_json_keeps_it_exactly"),
+    },
     Bug {
         breaks: ALONE,
         name: "an odd folder takes the name of a normal folder",
@@ -314,7 +708,7 @@ const BUGS: &[Bug] = &[
         breaks: WAIT,
         name: "a wait that is too long stays saved when the profile opens",
         file: JOURNAL,
-        from: "Deadlines::read(&tx, scope, SystemTime::now())?;",
+        from: "Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;",
         to: "let _ = scope;",
         catch: Catch::Core("profile::journal::tests::opening_a_profile_starts_the_last_hour_of_both_saved_waits"),
     },
@@ -383,6 +777,30 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("status", "one_cause_is_one_problem_with_the_number_of_its_files"),
     },
     Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version out of the folder",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Test("downloads", "a_file_in_its_place_never_leaves_it_after_a_kill"),
+    },
+    Bug {
+        breaks: ARRIVED,
+        name: "a restart takes a new version away at some moment of a kill",
+        file: REMOVALS,
+        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
+        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
+        catch: Catch::Downloads(&["arrived-files-stay", "only-new-files-transfer"]),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a restart takes a file of the user for the downloaded one",
+        file: REMOVALS,
+        from: "if self.seen.receipt(dir, &op.mapping.local)? != Some(file)\n",
+        to: "if self.seen.receipt(dir, &op.mapping.local)?.is_none()\n",
+        catch: Catch::Core("profile::operation::removals::tests::an_interrupted_update_never_hides_a_file_or_blocks_the_next_one"),
+    },
+    Bug {
         breaks: FILES,
         name: "an old file stays in private storage after an interrupted update",
         file: REMOVALS,
@@ -429,6 +847,48 @@ const BUGS: &[Bug] = &[
         from: "partition(|(id, _)| catalog.contains(**id))",
         to: "partition(|_| true)",
         catch: Catch::Test("downloads", "a_new_version_replaces_the_old_file_and_returns_a_deleted_one"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: SIGNS,
+        name: "a drive that got another device number counts as another drive",
+        file: LOCAL,
+        from: "volume: linux::volume_id(file)?,",
+        to: "volume: meta.dev(),",
+        catch: Catch::Core("folders::local::linux::a_volume_has_the_id_of_its_file_system_and_not_its_device_number"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: "a profile from an earlier test build is named as one",
+        name: "a profile that saved a device number looks damaged",
+        file: JOURNAL,
+        from: "saved.starts_with(br#\"{\"device\":\"#)",
+        to: "saved.is_empty()",
+        catch: Catch::Core("profile::journal::tests::a_profile_that_saved_a_device_number_is_called_an_earlier_one"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a new folder with a used inode counts as the deleted one",
+        file: LOCAL,
+        from: "born.is_some_and(|born| born > file.changed)",
+        to: "born.is_some_and(|born| born < 0)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_new_version_arrives_in_a_younger_folder_and_the_moved_copy_stays"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a moved file without a new version counts as deleted",
+        file: PLAN,
+        from: "&& version.is_some_and(|version| version != file.content.version)",
+        to: "&& version.is_some()",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_moved_file_without_a_new_version_never_counts_as_deleted"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a folder without a birth time counts as a new one",
+        file: LOCAL,
+        from: "born.is_some_and(|born| born > file.changed)",
+        to: "born.is_none_or(|born| born > file.changed)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_new_version_waits_unless_the_folder_is_surely_younger"),
     },
     Bug {
         breaks: SIGNS,
@@ -511,6 +971,30 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
     },
     Bug {
+        breaks: LEAVES,
+        name: "a sign-out without a profile does nothing",
+        file: REACH,
+        from: "            if self.ask(Command::Logout)?.is_some() {",
+        to: "            if matches!(self.saved(\"--is-stopped\")?, Saved::Unused) || self.ask(Command::Logout)?.is_some() {",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_profile_removes_the_saved_sign_in"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out outlives its client",
+        file: SERVICE,
+        from: "let _guard = matches!(command, Command::Logout).then(background::end_with_client);",
+        to: "let _guard = false.then(background::end_with_client);",
+        catch: Catch::Test("lifecycle", "a_sign_out_that_the_user_leaves_does_not_hold_the_profile"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a sign-out only reads the token",
+        file: VAULT,
+        from: "let removed = self.0.delete_credential().map_err(Failure::from);",
+        to: "let removed = self.0.get_password().map(drop).map_err(Failure::from);",
+        catch: Catch::Test("lifecycle", "a_sign_out_without_a_service_sends_nothing_and_resumes_nothing"),
+    },
+    Bug {
         breaks: ENDS,
         name: "a restart undoes a sign-out with a closed store",
         file: VAULT,
@@ -530,8 +1014,8 @@ const BUGS: &[Bug] = &[
         breaks: "a deleted file returns when the user asks for it",
         name: "a restart forgets which files to restore",
         file: JOURNAL,
-        from: "        load_restores(&tx, &mut downloads)?;\n",
-        to: "        load_restores(&tx, &mut BTreeMap::new())?;\n",
+        from: "        load_restores(&tx, &mut downloads).map_err(unreadable)?;\n",
+        to: "        load_restores(&tx, &mut BTreeMap::new()).map_err(unreadable)?;\n",
         catch: Catch::Test("restore", "restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards"),
     },
     Bug {
@@ -587,7 +1071,7 @@ const BUGS: &[Bug] = &[
         name: "publishing deletes a file that the user just saved there",
         file: OPERATION,
         from: "        let mut replaced = None;\n",
-        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::checked_settings(&self.root, &self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
+        to: "        if matches!(op.change, Change::Create) && matches!(goal, Goal::Verify | Goal::Commit) && let Ok(settings) = Self::saved_settings(&self.active, op.directory.account) && let Ok(dir) = op.destination(&self.root, &self.bindings, &settings) { let _ = unlinkat(&dir, &op.mapping.local, AtFlags::empty()); }\n        let mut replaced = None;\n",
         catch: Catch::Downloads(&["user-bytes-are-kept"]),
     },
     Bug {
@@ -626,8 +1110,8 @@ const BUGS: &[Bug] = &[
         breaks: ALONE,
         name: "a folder that is too large pauses the other pairs",
         file: ADDING,
-        from: "            Err(error) if is_too_large(&error) => {\n                return",
-        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                return",
+        from: "            Err(error) if is_too_large(&error) => Ok(false),",
+        to: "            Err(error) if is_too_large(&error) => {\n                let _ = self.install(profile, Err(error));\n                Ok(false)\n            }",
         catch: Catch::Test("add", "a_too_large_folder_is_refused_and_the_others_go_on"),
     },
     Bug {
@@ -645,6 +1129,294 @@ const BUGS: &[Bug] = &[
         from: "Command::Apply { token } if profile.removes(token) => command,\n",
         to: "",
         catch: Catch::Test("add", "a_folder_can_be_removed_without_put_io"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a file that put.io renamed meanwhile counts as skipped",
+        file: ADDITION,
+        from: "Action::Matched | Action::RenameLocal) => None",
+        to: "Action::Matched) => None",
+        catch: Catch::Test("add", "a_file_that_put_io_renamed_meanwhile_counts_as_here"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "files that wait for a name count as a download",
+        file: PROFILE,
+        from: "self.hold_shared(catalog, &mut poll)?;\n            totals =",
+        to: "totals =",
+        catch: Catch::Test("add", "files_that_wait_for_a_name_are_not_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a file with a hard link counts as skipped",
+        file: ADDITION,
+        from: "_ if is_listed(item) && (linked.contains(&item.id) || has_links(item.id)) => None,",
+        to: "",
+        catch: Catch::Test("add", "a_file_with_a_hard_link_counts_as_here"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "an item that waits for a name does not name the other one",
+        file: TALLY,
+        from: "*others = items.filter_map(",
+        to: "let _: Vec<_> = items.filter_map(",
+        catch: Catch::Test("status", "items_with_one_name_here_name_each_other"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a folder that can never have its name blames another item",
+        file: TALLY,
+        from: "local_name(name).as_deref() != Some(name)",
+        to: "local_name(name).is_none()",
+        catch: Catch::Test("status", "an_item_that_is_not_the_cause_is_not_named"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "two folders with one name both wait for the folder that Sync made",
+        file: PLANNER,
+        from: "Kind::Directory && !namesakes.contains(&item.id) {",
+        to: "Kind::Directory {",
+        catch: Catch::Test("status", "a_folder_that_is_here_stays_with_its_own_namesake"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a folder here goes to the first folder with its name on put.io",
+        file: PLAN,
+        from: "owner.unwrap_or(first)",
+        to: "owner.map_or(first, |_| first)",
+        catch: Catch::Test("status", "a_folder_that_gets_the_name_of_another_one_waits"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "files move into the folder of another one with its name",
+        file: "crates/sync-core/src/folders/moves.rs",
+        from: "if !self.namesakes.is_empty() && above",
+        to: "if self.namesakes.is_empty() && above",
+        catch: Catch::Test("status", "a_folder_that_gets_the_name_of_another_one_waits"),
+    },
+    Bug {
+        breaks: ALONE,
+        name: "a folder that waits itself is named as the cause",
+        file: PLAN,
+        from: "!matches!(change.action, Action::Conflict | Action::Blocked(_))",
+        to: "!matches!(change.action, Action::Blocked(_))",
+        catch: Catch::Test("status", "a_folder_that_waits_itself_is_not_named_as_the_cause"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a new version of a file with a hard link counts as here",
+        file: ADDITION,
+        from: "_ if is_listed(item) && (linked",
+        to: "_ if (linked",
+        catch: Catch::Test("add", "a_new_version_of_a_file_with_a_hard_link_does_not_count_as_here"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a deleted file counts as a deleted folder",
+        file: JOURNAL,
+        from: "path.parent().is_some_and(|path| path.starts_with(folder))",
+        to: "path.starts_with(folder)",
+        catch: Catch::Test("status", "a_new_folder_with_the_name_of_a_deleted_file_arrives"),
+    },
+    Bug {
+        breaks: DONE,
+        name: "a known file hides the new version of another one",
+        file: NAMES,
+        from: "(true, false) => *other = next,",
+        to: "(true, false) => other.1 = None,",
+        catch: Catch::Test("status", "a_new_version_beside_a_file_with_the_same_name_arrives"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "files in a folder that loses its name count as a download",
+        file: ADDITION,
+        from: "place.is_some_and(|place| places.contains(&place))",
+        to: "place.is_none()",
+        catch: Catch::Test("add", "a_folder_that_loses_its_name_to_a_renamed_file_is_not_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a new version of a deleted file counts as skipped",
+        file: ADDITION,
+        from: "Some(Action::ReviewMissing(Side::Local)) => {",
+        to: "Some(Action::ReviewMissing(Side::Local)) if item.id == 0 => {",
+        catch: Catch::Test("add", "a_new_version_of_a_deleted_file_counts_as_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "Enter alone starts a download",
+        file: FOLDER,
+        from: "\"y\" | \"yes\"",
+        to: "\"y\" | \"yes\" | \"\"",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add runs without a terminal and without a question",
+        file: FOLDER,
+        from: "if yes || (io::stdin()",
+        to: "if true || (io::stdin()",
+        catch: Catch::Test("commands", "only_a_typed_yes_starts_a_download"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a put.io name writes its own line in the terminal",
+        file: SHORT,
+        from: "text.replace('\\n', r\"\\n\")",
+        to: "text.to_owned()",
+        catch: Catch::Test("commands", "add_says_why_it_refuses_and_no_name_changes_the_terminal"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "an empty argument means the whole account",
+        file: FOLDER,
+        from: "if args.iter().all(|arg| !arg",
+        to: "if true || args.iter().all(|arg| !arg",
+        catch: Catch::Test("commands", "an_empty_argument_never_means_everything"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "keys from before the question answer it",
+        file: FOLDER,
+        from: "unsafe { libc::tcflush(0, libc::TCIFLUSH) };",
+        to: "",
+        catch: Catch::Test("commands", "only_an_answer_to_the_question_counts"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "an answer without Enter counts",
+        file: FOLDER,
+        from: "if whole && read.is_ok()",
+        to: "if read.is_ok()",
+        catch: Catch::Test("commands", "only_an_answer_to_the_question_counts"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "files in a folder that put.io renamed count as skipped",
+        file: ADDITION,
+        from: "_ if let Some(file) = moving.get(&item.id)",
+        to: "_ if let Some(file) = moving.get(&item.id).filter(|_| false)",
+        catch: Catch::Test("add", "files_in_a_folder_that_put_io_renamed_count_as_here"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a step obeys every command",
+        file: "crates/sync-daemon/src/service.rs",
+        from: "let reply = if allowed {",
+        to: "let reply = if allowed || true {",
+        catch: Catch::Test("commands", "a_step_accepts_only_what_a_stopped_sync_may_do"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a stop during the question loses the answer",
+        file: "crates/putio-sync/src/folder.rs",
+        from: "if step || link.is_step()",
+        to: "if step",
+        catch: Catch::Test("commands", "a_stop_during_the_question_does_not_lose_the_answer"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a removal while stopped takes a folder that the user did not see",
+        file: FOLDER,
+        from: "if shown(&again) != shown(&removed)",
+        to: "if false && shown(&again) != shown(&removed)",
+        catch: Catch::Test("commands", "remove_works_while_sync_is_stopped_and_starts_nothing"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "add says that a terminal can close whose logout ends Sync",
+        file: FOLDER,
+        from: "Some(false) => \" You can close",
+        to: "Some(_) => \" You can close",
+        catch: Catch::Test("autostart", "only_a_sync_that_outlives_the_logout_says_that_the_terminal_can_close"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "apply says that a terminal can close whose logout ends Sync",
+        file: FOLDER,
+        from: "return say(&closing(service, \"Applied.\", None));",
+        to: "return say(\"Applied. You can close this terminal.\");",
+        catch: Catch::Test("autostart", "apply_promises_only_what_the_system_does_at_a_logout"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a start at login that the user turned off comes back",
+        file: REACH,
+        from: "login.filter(|login| !login.exists())?",
+        to: "login?",
+        catch: Catch::Test("autostart", "a_start_at_login_that_the_user_ended_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a start at login that autostart off ended comes back",
+        file: REACH,
+        from: "self.profile.join(TURNED_OFF).exists()",
+        to: "false && self.profile.join(TURNED_OFF).exists()",
+        catch: Catch::Test("autostart", "a_start_at_login_that_was_turned_off_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart on starts a stopped Sync",
+        file: REACH,
+        from: "let running = self.ask(Command::Snapshot)?.is_some();",
+        to: "self.start()?;\n        let running = true;",
+        catch: Catch::Test("autostart", "turning_it_on_never_starts_a_sync_that_does_not_run"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart off ends the service before it saves the choice",
+        file: REACH,
+        from: "saved.map_err(|error| self.unusable(&reason(&error)))?;\n        self.forget_promise();",
+        to: "login.remove()?;\n        saved.map_err(|error| self.unusable(&reason(&error)))?;",
+        catch: Catch::Test("autostart", "a_choice_that_sync_cannot_save_changes_nothing"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart on keeps a service that systemd does not start",
+        file: REACH,
+        from: "let result = if running {\n            self.hand_over()",
+        to: "let result = if running {\n            self.install()",
+        catch: Catch::Test("autostart", "autostart_on_leaves_no_service_that_systemd_does_not_start"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a Sync with a piped token goes to systemd",
+        file: "crates/putio-sync/src/autostart.rs",
+        from: ".any(|arg| arg == b\"--token-stdin\")",
+        to: ".any(|arg| arg == b\"--never\")",
+        catch: Catch::Test("autostart", "a_sync_with_a_piped_token_is_never_handed_over"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a signal ends the handover halfway",
+        file: HOLD,
+        from: "libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), &mut earlier)",
+        to: "libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals(), &mut earlier)",
+        catch: Catch::Test("autostart", "a_signal_never_ends_the_handover_halfway"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "start leaves a killed handover as it is",
+        file: REACH,
+        from: "self.profile.join(PROMISE).exists()",
+        to: "false && self.profile.join(PROMISE).exists()",
+        catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a service that add starts ignores every polite kill",
+        file: REACH,
+        from: "libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());",
+        to: "",
+        catch: Catch::Test("autostart", "a_service_that_starts_while_signals_wait_still_obeys_them"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "add hands Sync over to a systemd that cannot reach the keyring",
+        file: "crates/putio-sync/src/autostart.rs",
+        from: "(!same).then_some(",
+        to: "(!same && false).then_some(",
+        catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
     },
 ];
 
@@ -850,7 +1622,11 @@ fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
 /// `only` picks the bugs with that text in their name, and `shard` one part of those.
 pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
     tear()?;
-    let bugs: Vec<_> = BUGS.iter().filter(|bug| bug.name.contains(only)).collect();
+    // These tests replace systemd.
+    let runs =
+        |bug: &&Bug| cfg!(target_os = "linux") || !matches!(bug.catch, Catch::Test("autostart", _));
+    let named = |bug: &&Bug| bug.name.contains(only);
+    let bugs: Vec<_> = BUGS.iter().filter(runs).filter(named).collect();
     if bugs.is_empty() {
         return Err(format!("No planted bug has {only:?} in its name."));
     }

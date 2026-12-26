@@ -161,7 +161,7 @@ fn a_download_whose_file_keeps_disappearing_waits_for_retry() -> io::Result<()> 
         }
         let warning = daemon.call(Command::Snapshot)?.warning;
         Ok(warning.is_some_and(|text| {
-            text.contains("film.mkv waits after three failed attempts")
+            text.contains("film.mkv did not arrive after three attempts")
                 && text.contains("disappeared")
                 && text.contains("folders retry")
         }))
@@ -216,9 +216,9 @@ fn the_status_names_an_edited_old_version_after_more_urgent_warnings() -> io::Re
     daemon.call(Command::Start)?;
     let warning = || Ok::<_, io::Error>(daemon.call(Command::Snapshot)?.warning);
     let names = |text: &str| Ok(warning()?.is_some_and(|warning| warning.contains(text)));
-    wait("never held", || names("bad.mkv waits after three"))?;
+    wait("never held", || names("bad.mkv did not arrive after three"))?;
     thread::sleep(Duration::from_secs(1));
-    assert!(names("bad.mkv waits after three")?);
+    assert!(names("bad.mkv did not arrive after three")?);
     lab.cloud.damage_file(None);
     daemon.call(Command::Retry {
         account: ACCOUNT,

@@ -3,8 +3,11 @@ use super::super::removals::Next;
 use super::super::removals::tests::{Pair, listing};
 use super::*;
 use crate::profile::Goal;
+use std::cell::Cell;
 use std::fs;
+use std::io::Seek;
 use std::os::unix::fs::MetadataExt;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 const OLD: &[u8] = b"old";
@@ -16,14 +19,7 @@ const DAYS_30: Duration = Duration::from_secs(2_592_000);
 /// An automatic update that finished, its request, the version that it replaced and when the
 /// first pass saw that version.
 fn updated(apart: bool) -> io::Result<(Pair, String, PathBuf, SystemTime)> {
-    updated_from(OLD, apart)
-}
-
-fn updated_from(
-    old: &'static [u8],
-    apart: bool,
-) -> io::Result<(Pair, String, PathBuf, SystemTime)> {
-    let (mut pair, request) = Pair::updated_in(apart, old, b"new")?;
+    let (mut pair, request) = Pair::updated_in(apart, OLD, b"new")?;
     let fetched = pair.fetch_apart(&request, b"new")?;
     pair.publish(fetched)?;
     let op = pair.profile.operation(7, &request)?;
@@ -33,13 +29,37 @@ fn updated_from(
     };
     assert_eq!(op.staging.is_some(), apart);
     let copy = folder.join(op.backup());
-    assert!(fs::read(&copy)? == old);
+    assert_eq!(fs::read(&copy)?, OLD);
     assert_eq!(op.replaced_at, None);
     let at = SystemTime::now();
     pass(&mut pair.profile, at)?;
     assert_eq!(pair.profile.operation(7, &request)?.replaced_at, Some(at));
     pair.profile.cleaning.last = None;
     Ok((pair, request, copy, at))
+}
+
+/// Holds a reader after its first bytes and before the end of the file.
+pub(super) struct Gate {
+    begun: Sender<()>,
+    go: Receiver<()>,
+}
+
+pub(super) fn held(
+    gate: Option<Gate>,
+    file: File,
+    stopped: impl Fn() -> bool,
+) -> impl Fn() -> bool {
+    let gate = Cell::new(gate);
+    move || {
+        // The copy of the file shares its position with the reader.
+        if (&file).stream_position().is_ok_and(|at| at > 0)
+            && let Some(gate) = gate.take()
+        {
+            let _ = gate.begun.send(());
+            let _ = gate.go.recv();
+        }
+        stopped()
+    }
 }
 
 fn edited(profile: &Profile) -> Vec<EditedVersion> {
@@ -334,7 +354,17 @@ fn an_interrupted_update_keeps_the_replaced_version() -> io::Result<()> {
         pass(&mut pair.profile, SystemTime::now() + 2 * DAYS_30)?;
         assert_eq!(fs::read(&copy)?, OLD, "{step:?}");
         pair.survey()?;
-        assert_eq!(fs::read(pair.local.join("a"))?, OLD, "{step:?}");
+        let arrived = step == Boundary::Installed;
+        let kept: &[u8] = if arrived { b"new" } else { OLD };
+        assert_eq!(fs::read(pair.local.join("a"))?, kept, "{step:?}");
+        if arrived {
+            let mut pair = pair.reopen()?;
+            let now = SystemTime::now();
+            pass(&mut pair.profile, now)?;
+            assert_eq!(fs::read(&copy)?, OLD);
+            pass(&mut pair.profile, now + DAYS_30)?;
+            assert!(!copy.try_exists()?);
+        }
     }
     Ok(())
 }
@@ -358,17 +388,21 @@ fn a_crash_during_the_cleanup_is_harmless() -> io::Result<()> {
 
 #[test]
 fn stop_ends_the_read_and_start_repeats_it() -> io::Result<()> {
-    let large = vec![7; 32 * 1024 * 1024].leak();
-    let (mut pair, _, copy, at) = updated_from(large, false)?;
+    let (mut pair, _, copy, at) = updated(false)?;
+    let (begun, reading) = channel();
+    let (go, hold) = channel();
+    pair.profile.cleaning.gate = Some(Gate { begun, go: hold });
     assert!(pair.profile.clean_previous(at + DAYS_30)?);
+    reading.recv_timeout(HANG).expect("a read under way");
     pair.profile.stop(true)?;
-    assert!(!pair.profile.clean_previous(at + DAYS_30)?);
+    go.send(()).expect("a held reader");
     let worker = pair.profile.cleaning.worker.take().expect("a worker");
     let read = worker.thread.join().expect("a reader");
     let kind = read.as_ref().err().map(io::Error::kind);
     assert_eq!(kind, Some(io::ErrorKind::Interrupted));
     pair.profile
         .finish_previous(worker.request, read, at + DAYS_30)?;
+    assert!(!pair.profile.clean_previous(at + DAYS_30)?);
     assert!(copy.try_exists()?);
     pair.profile.stop(false)?;
     pass(&mut pair.profile, at + DAYS_30)?;

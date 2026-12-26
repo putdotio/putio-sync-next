@@ -6,11 +6,19 @@ use std::path::PathBuf;
 const COMMANDS: &[(&str, &str)] = &[
     ("login", "Sign in to put.io"),
     ("logout", "Sign out and pause every folder"),
+    ("add REMOTE LOCAL [--yes]", "Download a put.io folder"),
+    (
+        "remove NAME [--yes]",
+        "Forget a folder and keep both copies",
+    ),
+    ("apply [--yes]", "Use the folder changes in config.toml"),
     ("restore", "Sign in again with the saved sign-in"),
     ("start", "Start Sync, also after \"stop\""),
     ("stop", "End Sync and keep it off until \"start\""),
-    ("status", "Show what Sync does now"),
-    ("plan ACCOUNT NAME", "Show what Sync would change"),
+    ("autostart [on|off]", "Start Sync at login, or not"),
+    ("status [--json]", "Show what Sync does now"),
+    ("problems [--json]", "Show what holds files back"),
+    ("plan NAME", "Show what Sync would change"),
     (
         "set-limit KIB REVISION",
         "Limit the speed, in KiB per second",
@@ -27,13 +35,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("folders more TOKEN AFTER", "Show the next page"),
     ("folders apply TOKEN", "Use the settings of a preview"),
-    ("folders pause ACCOUNT REVISION NAME", "Pause one folder"),
-    ("folders resume ACCOUNT REVISION NAME", "Resume one folder"),
-    ("folders retry ACCOUNT NAME", "Try failed downloads again"),
-    (
-        "folders restore ACCOUNT NAME REMOTE",
-        "Download a deleted file again",
-    ),
+    ("folders pause NAME", "Pause one folder"),
+    ("folders resume NAME", "Resume one folder"),
+    ("folders retry NAME", "Try failed downloads again"),
+    ("folders restore NAME ID", "Download a deleted file again"),
 ];
 
 const HINT: &str = "Run \"putio-sync --help\".";
@@ -54,7 +59,7 @@ pub fn help() -> String {
         text.push_str(&format!("  {usage:<40}{purpose}\n"));
     }
     text.push_str(
-        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run (status)",
+        "\nOptions:\n  --profile DIR    Another private folder for the settings and state\n  --yes            Confirm \"add\", \"remove\" or \"apply\", no question\n  --json           One JSON document. Accept new fields and values in it\n  -h, --help       Show this help\n  -V, --version    Show the version\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 Sync does not run\n            (status and problems)",
     );
     text
 }
@@ -67,6 +72,9 @@ pub fn wrong(args: &[String]) -> Failure {
     let known: Vec<_> = known.into_iter().filter(same).collect();
     Failure::Usage(match known.as_slice() {
         [] if name == "operation" => "Wrong arguments for \"operation\".".into(),
+        [] if name == "--json" => {
+            format!("\"--json\" works only with \"status\" and \"problems\". {HINT}")
+        }
         [] if name.starts_with('-') => format!("Unknown option \"{name}\". {HINT}"),
         [] => format!("Unknown command \"{name}\". {HINT}"),
         [usage] if *usage == name => format!("\"{name}\" takes no arguments. {HINT}"),

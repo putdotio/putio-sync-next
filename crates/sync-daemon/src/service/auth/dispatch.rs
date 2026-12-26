@@ -1,12 +1,13 @@
+use super::catalog::{Gone, lost};
 use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
-use crate::service::handle;
+use crate::service::{folders::path, handle};
 use putio_sdk::FileId;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use sync_client::{Command, DeviceLink, Snapshot};
-use sync_core::folders::{Catalog, Entry};
+use sync_core::folders::{Catalog, Entry, gone};
 use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
@@ -284,7 +285,7 @@ impl Owner {
         let Some(auth) = &self.auth else {
             return;
         };
-        if snapshot.stopped && auth.state.hopeful() {
+        if snapshot.stopped && auth.state.needs_only_start() {
             warn(snapshot, "Not signed in. Sync signs in after start.".into());
         } else if let Some(reason) = auth.why() {
             warn(snapshot, reason);
@@ -304,6 +305,13 @@ impl Owner {
         snapshot.account = self.account();
         snapshot.user = self.auth.as_ref().and_then(Auth::user);
         self.explain(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    /// The state now, also with what is wrong in the settings.
+    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
+        let mut snapshot = self.glance(profile)?;
+        snapshot.warning = snapshot.warning.or_else(|| profile.unused());
         Ok(snapshot)
     }
 
@@ -346,6 +354,27 @@ impl Owner {
         }
     }
 
+    /// A command could not list its folders. This says nothing about the others, so the last good
+    /// list stays, without a folder that put.io no longer has.
+    pub(super) fn failed(&mut self, profile: &mut Profile, error: io::Error) -> io::Error {
+        let account = self.account();
+        let known = match &mut self.listing {
+            Listing::Verified(known) if Some(known.account()) == account => known,
+            _ => {
+                return self
+                    .install(profile, Err(error))
+                    .err()
+                    .unwrap_or_else(signed_out);
+            }
+        };
+        if let Some(id) = lost(&error) {
+            known.forget(id.get());
+        }
+        self.fresh = None;
+        profile.discard_previews();
+        error
+    }
+
     /// List one put.io folder in full, and get a credential for its downloads.
     pub(in crate::service) async fn listing(
         &mut self,
@@ -369,7 +398,13 @@ impl Owner {
             .filter(|catalog| fresh && catalog.account() == account);
         let catalog = match known {
             Some(catalog) => catalog.clone(),
-            None => self.scan(account, &roots, scope).await?,
+            None => {
+                let catalog = self.scan(account, &roots, scope).await?;
+                if let Listing::Verified(known) = &mut self.listing {
+                    known.follow(&catalog, remote);
+                }
+                catalog
+            }
         };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
         let route = match auth.client.account().await {
@@ -432,22 +467,42 @@ impl Owner {
         root: &Path,
         command: Command,
     ) -> io::Result<Snapshot> {
+        if let Command::Apply { token } = &command {
+            profile.check_preview(token)?;
+        }
         if matches!(command, Command::Stop | Command::Start) {
             let stopped = matches!(command, Command::Stop);
             profile.discard_previews();
             // A failure must not keep Sync stopped, or neither the automatic tries nor `restore`
             // and `login` could repair it. The reply names the problem.
             if !stopped {
+                let _ = profile.refresh();
                 let _ = self.verify_folders(profile).await;
             }
             profile.stop(stopped)?;
         } else if profile.runtime()?.1
             && !matches!(
                 command,
-                Command::Snapshot | Command::Logout | Command::Operation { .. }
+                Command::Snapshot
+                    | Command::Logout
+                    | Command::Operation { .. }
+                    | Command::Remove { .. }
             )
+            && !matches!(&command, Command::Apply { token } if profile.removes(token))
         {
-            return Err(io::Error::other("Sync stopped. Run start to resume."));
+            return Err(io::Error::other(
+                "Sync is stopped. Run \"putio-sync start\".",
+            ));
+        }
+        if matches!(
+            command,
+            Command::Plan { .. }
+                | Command::More { .. }
+                | Command::Retry { .. }
+                | Command::RestoreDeleted { .. }
+        ) {
+            // These go on with the settings in use.
+            let _ = profile.refresh();
         }
         if self.auth.is_none() {
             return handle(profile, root, self.listing.catalog(), command);
@@ -481,6 +536,11 @@ impl Owner {
                 let answer = self.remove(profile, account, name)?;
                 (Command::Snapshot, Some(answer))
             }
+            Command::Review => (Command::Snapshot, Some(self.edits(profile).await?)),
+            Command::WriteBack => {
+                profile.write_back()?;
+                (Command::Snapshot, None)
+            }
             command => (command, None),
         };
         let auth = self.auth.as_mut().ok_or_else(signed_out)?;
@@ -510,7 +570,8 @@ impl Owner {
             }
             Command::Restore if auth.account().is_some() => Command::Snapshot,
             Command::Restore => {
-                auth.restore(now).await?;
+                let restored = auth.restore(now).await;
+                restored.map_err(|error| auth.advise(error))?;
                 self.finish_login(profile).await?;
                 Command::Snapshot
             }
@@ -530,6 +591,8 @@ impl Owner {
             | Command::RescanLocal { .. }
             | Command::Find { .. }
             | Command::Add { .. }
+            | Command::Review
+            | Command::WriteBack
             | Command::Remove { .. } => {
                 return Err(io::Error::other(
                     "This command works only in test builds of Sync.",
@@ -599,8 +662,22 @@ impl Owner {
             }
         };
         if let Some((account, roots, scope)) = refresh {
-            let result = self.scan(account, &roots, scope).await;
-            self.install(profile, result)?;
+            let catalog = match self.scan(account, &roots, scope).await {
+                Ok(catalog) => catalog,
+                Err(mut error) => {
+                    if let Command::Plan { name, .. } | Command::RestoreDeleted { name, .. } =
+                        &command
+                        && let Some(id) = lost(&error)
+                    {
+                        let known = self.listing.catalog();
+                        let path = known.and_then(|known| path(known, id.get()));
+                        let text = Some(gone(name, path.as_deref()));
+                        error = io::Error::other(Gone { id, text });
+                    }
+                    return Err(self.failed(profile, error));
+                }
+            };
+            self.install(profile, Ok(catalog))?;
             let applies = matches!(command, Command::Apply { .. });
             self.fresh = applies.then(|| (roots, Instant::now()));
         }

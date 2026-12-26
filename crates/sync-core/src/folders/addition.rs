@@ -1,9 +1,11 @@
 //! One new download-only folder pair: its settings, what it would do, and why it is refused.
 
-use super::plan::{PairHistory, Poll, Request};
-use super::{Catalog, FileId, Filters, Preview, Root, Settings, accounts};
-use crate::filenames::Directory;
-use crate::planner::{Action, Baseline};
+use super::catalog::Below;
+use super::plan::{PairHistory, PlanItem, Poll, Request};
+use super::tally::linked_here;
+use super::{Catalog, FileId, Filters, Preview, Reason, Root, Settings, accounts};
+use crate::filenames::{Directory, key};
+use crate::planner::{Action, Baseline, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
@@ -14,6 +16,9 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forbidden {
     Path,
+    WholeDrive,
+    /// The path has characters that the settings cannot store.
+    Characters,
     NotFolder(PathBuf),
     NotWritable(PathBuf),
     Profile,
@@ -22,6 +27,8 @@ pub enum Forbidden {
     RemoteOverlap(String),
     OtherAccount,
     Contents(String),
+    /// Downloads to a drive with this format fail.
+    Drive(&'static str),
     /// This link or special file is in the local folder.
     Link(PathBuf),
     /// This folder below the local folder was the root of a pair.
@@ -33,12 +40,13 @@ pub enum Forbidden {
     /// Sync knows the files of this folder under the name of another pair.
     NameTaken(String),
     SettingsChanged,
-    NoPair(String),
+    /// No pair has the first name. The others exist.
+    NoPair(String, Vec<String>),
 }
 
-/// Keeps the text and the kind of the error.
+/// Keeps the text and the kind of the error, and the folder pair that it is about.
 #[derive(Debug)]
-struct Reasoned(Forbidden, io::Error);
+struct Reasoned(Forbidden, io::Error, Option<String>);
 
 impl std::fmt::Display for Reasoned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,16 +65,28 @@ pub(crate) fn forbid(reason: Forbidden, error: io::Error) -> io::Error {
     if forbidden(&error).is_some() {
         return error;
     }
-    io::Error::new(error.kind(), Reasoned(reason, error))
+    io::Error::new(error.kind(), Reasoned(reason, error, None))
 }
 
 /// Put the name of a folder pair before an error.
-pub(super) fn named(name: &str, error: &io::Error) -> io::Error {
+pub fn named(name: &str, error: &io::Error) -> io::Error {
     let text = io::Error::new(error.kind(), format!("{name}: {error}"));
     match forbidden(error) {
-        Some(reason) => forbid(reason.clone(), text),
+        Some(reason) => about(name, reason.clone(), text),
         None => text,
     }
+}
+
+/// Give an error its reason and its folder pair.
+pub(crate) fn about(name: &str, reason: Forbidden, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    io::Error::new(kind, Reasoned(reason, error, Some(name.to_owned())))
+}
+
+/// The folder pair that this refusal is about, if it is known.
+pub fn refused_pair(error: &io::Error) -> Option<&str> {
+    let refused = error.get_ref()?.downcast_ref::<Reasoned>()?;
+    refused.2.as_deref()
 }
 
 pub fn forbidden(error: &io::Error) -> Option<&Forbidden> {
@@ -76,6 +96,9 @@ pub fn forbidden(error: &io::Error) -> Option<&Forbidden> {
 
 /// The reason in the error of a folder that cannot become the root of a new pair.
 pub(super) fn unusable(path: &Path, error: io::Error) -> io::Error {
+    if let Some(advice) = super::advice(&error, path) {
+        return forbid(Forbidden::Contents(advice), error);
+    }
     let path = path.to_owned();
     let reason = match error.kind() {
         io::ErrorKind::NotADirectory => Forbidden::NotFolder(path),
@@ -95,16 +118,16 @@ pub(crate) fn known(local: &Path, profile: &Path) -> Option<(String, Vec<u8>, Fi
 
 /// Follow the links in a path that the user typed. The end of the path can be missing.
 pub fn place(path: &Path) -> io::Result<PathBuf> {
-    let invalid = || {
-        forbid(
-            Forbidden::Path,
-            io::Error::other("Choose an absolute folder path without '..'."),
-        )
+    let invalid = |reason| forbid(reason, io::Error::other("Choose another folder path."));
+    let usable = |path: &Path| {
+        path.to_str()
+            .is_some_and(|text| !text.chars().any(char::is_control))
     };
-    let text = path.to_str().ok_or_else(invalid)?;
-    let up = path.components().any(|part| part == Component::ParentDir);
-    if !path.is_absolute() || up || text.chars().any(char::is_control) {
-        return Err(invalid());
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(Forbidden::Path));
+    }
+    if !usable(path) {
+        return Err(invalid(Forbidden::Characters));
     }
     let mut missing = Vec::new();
     for above in path.ancestors() {
@@ -122,12 +145,47 @@ pub fn place(path: &Path) -> io::Result<PathBuf> {
                     return Err(unusable(above, error));
                 }
                 found.extend(missing.iter().rev());
-                let whole = found.parent().is_some() && found.to_str().is_some();
-                return if whole { Ok(found) } else { Err(invalid()) };
+                return match found.parent() {
+                    None => Err(invalid(Forbidden::WholeDrive)),
+                    Some(_) if !usable(&found) => Err(invalid(Forbidden::Characters)),
+                    Some(_) => Ok(found),
+                };
             }
         }
     }
-    Err(invalid())
+    Err(invalid(Forbidden::Path))
+}
+
+/// The folder itself, or the closest one above it that exists.
+pub(crate) fn nearest(local: &Path) -> io::Result<File> {
+    let mut existing = local.ancestors().map(File::open);
+    let found = existing.find_map(Result::ok);
+    found.ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+/// Refuse a drive that cannot hold unfinished downloads: its file numbers change, or it has no
+/// rename that keeps an existing file.
+pub(crate) fn check_drive(dir: &File) -> io::Result<()> {
+    let found = rustix::fs::fstatfs(dir)?;
+    #[cfg(target_os = "macos")]
+    let format = {
+        let name = found.f_fstypename.map(|c| c.cast_unsigned());
+        match name.split(|c| *c == 0).next() {
+            Some(b"exfat") => "ExFAT",
+            Some(b"msdos") => "FAT",
+            _ => return Ok(()),
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let format = match found.f_type {
+        0x2011_bab0 => "ExFAT",
+        0x4d44 => "FAT",
+        _ => return Ok(()),
+    };
+    let error = io::Error::other(format!(
+        "Sync cannot download to this drive yet, because its format is {format}. Choose a folder on another drive."
+    ));
+    Err(forbid(Forbidden::Drive(format), error))
 }
 
 /// A readable name for the settings that is not in `taken`.
@@ -286,9 +344,41 @@ impl Preview {
             .filter_map(|item| Some((item.remote?, item.action)))
             .collect();
         let deleted: BTreeSet<_> = poll.deleted.iter().filter_map(|item| item.remote).collect();
+        let moving = poll.moves.ready.iter();
+        let moving: BTreeMap<_, _> = moving.map(|next| (next.id, next.file)).collect();
         let listed = self
             .catalog
             .below(pair.remote, pair.remote, true, &filters)?;
+        let linked = poll.moves.kept.iter();
+        let linked = linked.filter(|kept| kept.reason == Reason::Linked);
+        let linked: BTreeSet<_> = linked.filter_map(|kept| kept.remote).collect();
+        let own = poll
+            .items
+            .iter()
+            .filter_map(|item| Some((item.remote?, item)));
+        let own: BTreeMap<_, _> = own.collect();
+        let has_links = |id| {
+            own.get(&id)
+                .is_some_and(|item| linked_here(poll, &self.catalog, item, id))
+        };
+        // Whether the file here had the listed version when it arrived.
+        let is_listed = |item: &Below<'_>| {
+            let own = poll.tracked.get(&item.id).map(|own| own.file);
+            let own = own.or_else(|| Some(poll.away.get(&item.id)?.file));
+            own.is_some_and(|file| Some(file.content.version) == item.node.version)
+        };
+        let places = poll.moves.ready.iter();
+        let places = places.map(|next| (next.folder.as_path(), key(&next.mapping.local)));
+        let places: BTreeSet<_> = places.collect();
+        // A file that moves first takes the name of a new folder.
+        let loses_name = |item: &PlanItem| {
+            let mut above = item.path.ancestors().skip(1);
+            above.any(|path| {
+                let name = path.file_name().and_then(|name| name.to_str());
+                let place = path.parent().zip(name.map(key));
+                place.is_some_and(|place| places.contains(&place))
+            })
+        };
         let mut totals = Totals::default();
         for item in listed.iter().filter(|item| !item.node.directory) {
             let size = item.node.version.map_or(0, |version| version.size);
@@ -305,14 +395,37 @@ impl Preview {
                 _ if item.excluded => Some(Skipped::Excluded),
                 _ if deleted.contains(&item.id) => Some(Skipped::Deleted),
                 Some(Action::Unlisted) => Some(Skipped::NoChecksum),
+                Some(Action::Download)
+                    if !places.is_empty()
+                        && own.get(&item.id).is_some_and(|item| loses_name(item)) =>
+                {
+                    Some(Skipped::Name)
+                }
                 Some(Action::Download) => {
                     totals.download.add(size);
                     continue;
                 }
-                Some(Action::Checking | Action::Matched) => None,
-                Some(Action::FolderName | Action::Blocked(_) | Action::RenameLocal) => {
-                    Some(Skipped::Name)
+                // The user moved the file, so nothing arrives.
+                _ if poll.away.contains_key(&item.id) => {
+                    (!is_listed(item)).then_some(Skipped::Conflict)
                 }
+                // The user deleted the old version, and this one is new.
+                Some(Action::ReviewMissing(Side::Local)) => {
+                    totals.download.add(size);
+                    continue;
+                }
+                Some(Action::Checking | Action::Matched | Action::RenameLocal) => None,
+                // The folder of this file has a new name.
+                _ if let Some(file) = moving.get(&item.id) => {
+                    if Some(file.content.version) != item.node.version {
+                        totals.download.add(size);
+                        continue;
+                    }
+                    None
+                }
+                Some(Action::FolderName | Action::Blocked(_)) => Some(Skipped::Name),
+                // The file is here, perhaps under its old name.
+                _ if is_listed(item) && (linked.contains(&item.id) || has_links(item.id)) => None,
                 Some(_) => Some(Skipped::Conflict),
                 None => blocked(),
             };
@@ -415,8 +528,8 @@ mod tests {
         for (path, reason) in [
             (PathBuf::from("Movies"), Forbidden::Path),
             (base.join("../x"), Forbidden::Path),
-            (base.join("a\nb"), Forbidden::Path),
-            ("/".into(), Forbidden::Path),
+            (base.join("a\nb"), Forbidden::Characters),
+            ("/".into(), Forbidden::WholeDrive),
             (base.join("file"), Forbidden::NotFolder(base.join("file"))),
             (
                 base.join("file/a"),

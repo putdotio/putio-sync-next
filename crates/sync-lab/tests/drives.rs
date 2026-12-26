@@ -1,0 +1,482 @@
+//! Changes the drive below a paired folder or a profile while the daemon is down.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+use std::thread;
+use std::time::{Duration, Instant};
+use sync_client::Command;
+use sync_lab::{Daemon, Lab, Library};
+use tempfile::TempDir;
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+const EVERY: Duration = Duration::from_millis(100);
+const REPLACED: &str = "Restore the original drive";
+const MISSING: &str = "Sync cannot find the folder that it knows";
+/// How often to try for a number that the kernel gives out.
+const TRIES: usize = 32;
+
+fn run(program: &str, args: &[&str]) -> io::Result<String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let output = Process::new(program)
+        .args(args)
+        .env("PATH", format!("{path}:/usr/sbin:/sbin"))
+        .output()
+        .map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(format!("{program} {args:?}: {text}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn root(args: &[&str]) -> io::Result<String> {
+    run("sudo", &[&["-n"], args].concat())
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("a UTF-8 path")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Ext4,
+    Btrfs,
+    Xfs,
+}
+
+const KINDS: [Kind; 3] = [Kind::Ext4, Kind::Btrfs, Kind::Xfs];
+
+impl Kind {
+    /// An image with one folder, `home`, that belongs to this user.
+    fn format(self, dir: &Path) -> io::Result<PathBuf> {
+        let image = dir.join("image");
+        fs::File::create_new(&image)?.set_len(400 << 20)?;
+        let files = dir.join("files");
+        fs::create_dir_all(files.join("home"))?;
+        match self {
+            Self::Ext4 => run("mkfs.ext4", &["-q", "-d", text(&files), text(&image)]),
+            Self::Btrfs => run("mkfs.btrfs", &["-q", "-r", text(&files), text(&image)]),
+            Self::Xfs => {
+                let owner = fs::metadata(&files)?;
+                let (user, group) = (owner.uid(), owner.gid());
+                let home = format!("d--755 0 0\nhome d--755 {user} {group}\n$\n$\n");
+                let layout = dir.join("layout");
+                fs::write(&layout, format!("none\n0 0\n{home}"))?;
+                run("mkfs.xfs", &["-q", "-p", text(&layout), text(&image)])
+            }
+        }?;
+        Ok(image)
+    }
+
+    /// Give an image the ID of another drive. Every inode and byte in its files stays.
+    fn rename(self, image: &Path) -> io::Result<()> {
+        let image = text(image);
+        match self {
+            Self::Ext4 => {
+                run("e2fsck", &["-f", "-p", image])?;
+                run("tune2fs", &["-U", "random", image])
+            }
+            Self::Btrfs => run("btrfstune", &["-f", "-u", image]),
+            Self::Xfs => run("xfs_admin", &["-U", "generate", image]),
+        }
+        .map(drop)
+    }
+}
+
+/// A mount that ends with this value. `device` is its loop device.
+struct Mount {
+    at: PathBuf,
+    device: Option<String>,
+}
+
+impl Mount {
+    fn end(&mut self) -> io::Result<()> {
+        if !self.at.as_os_str().is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // Another program can look at a new mount for a moment.
+            while let Err(error) = root(&["umount", text(&self.at)]) {
+                if Instant::now() > deadline {
+                    return Err(error);
+                }
+                thread::sleep(EVERY);
+            }
+            self.at = PathBuf::new();
+        }
+        if let Some(device) = &self.device {
+            root(&["losetup", "-d", device])?;
+            self.device = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        if let Err(error) = self.end() {
+            eprintln!("Cannot clean up: {error}");
+        }
+    }
+}
+
+fn number(path: &Path) -> io::Result<u64> {
+    Ok(fs::metadata(path)?.dev())
+}
+
+/// One drive at a fixed path. Its files are below `top`, which is a subvolume on Btrfs.
+struct Drive {
+    kind: Kind,
+    /// Unmounts before `dir` goes.
+    mount: Option<Mount>,
+    /// Mounts and loop devices that keep a number busy.
+    busy: Vec<Mount>,
+    image: PathBuf,
+    at: PathBuf,
+    dir: TempDir,
+}
+
+impl Drive {
+    fn new(kind: Kind) -> io::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let at = dir.path().canonicalize()?.join("drive");
+        fs::create_dir(&at)?;
+        let image = kind.format(dir.path())?;
+        let mut drive = Self {
+            kind,
+            mount: None,
+            busy: Vec::new(),
+            image: image.clone(),
+            at,
+            dir,
+        };
+        drive.connect(&image, None)?;
+        match kind {
+            Kind::Btrfs => {
+                run("btrfs", &["-q", "subvolume", "create", text(&drive.top())])?;
+            }
+            _ => fs::create_dir(drive.top())?,
+        }
+        Ok(drive)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.at.join("home")
+    }
+
+    fn top(&self) -> PathBuf {
+        self.home().join("top")
+    }
+
+    fn device(&self) -> Option<String> {
+        self.mount.as_ref()?.device.clone()
+    }
+
+    fn connect(&mut self, image: &Path, device: Option<&str>) -> io::Result<()> {
+        let device = match device {
+            Some(device) => root(&["losetup", device, text(image)]).map(|_| device.to_owned()),
+            None => root(&["losetup", "--find", "--show", text(image)]),
+        }?;
+        let mut mount = Mount {
+            at: PathBuf::new(),
+            device: Some(device.clone()),
+        };
+        root(&["mount", &device, text(&self.at)])?;
+        mount.at.clone_from(&self.at);
+        self.mount = Some(mount);
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> io::Result<()> {
+        self.mount.take().map_or(Ok(()), |mut mount| mount.end())
+    }
+
+    /// Connect the same drive again under another device number.
+    fn renumber(&mut self) -> io::Result<()> {
+        let before = number(&self.top())?;
+        let device = self.device().expect("a connected drive");
+        self.disconnect()?;
+        let other = self.dir.path().join("other");
+        fs::File::create(&other)?.set_len(1 << 20)?;
+        root(&["losetup", &device, text(&other)])?;
+        self.busy.push(Mount {
+            at: PathBuf::new(),
+            device: Some(device),
+        });
+        // Btrfs has numbers of its own. A small mount takes the lowest free one.
+        for index in 0..TRIES {
+            if self.kind != Kind::Btrfs {
+                break;
+            }
+            let at = self.dir.path().join(format!("busy-{index}"));
+            fs::create_dir(&at)?;
+            root(&["mount", "-t", "tmpfs", "tmpfs", text(&at)])?;
+            let taken = number(&at)?;
+            self.busy.push(Mount { at, device: None });
+            if taken == before {
+                break;
+            }
+        }
+        self.connect(&self.image.clone(), None)?;
+        assert_ne!(number(&self.top())?, before, "the number did not change");
+        Ok(())
+    }
+
+    /// Connect another drive with the same files, inodes and device number. Only its ID differs.
+    fn replace(&mut self, target: &Path) -> io::Result<()> {
+        let seen = || -> io::Result<_> {
+            let meta = fs::metadata(target)?;
+            let marker = match fs::read(target.join(".putio-sync-root")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                marker => Some(marker?),
+            };
+            Ok((meta.dev(), meta.ino(), marker))
+        };
+        let before = seen()?;
+        let device = self.device().expect("a connected drive");
+        self.disconnect()?;
+        let other = self.dir.path().join("other");
+        run("cp", &["--sparse=always", text(&self.image), text(&other)])?;
+        self.kind.rename(&other)?;
+        for _ in 0..TRIES {
+            self.connect(&other, Some(&device))?;
+            if number(target)? == before.0 {
+                break;
+            }
+            self.disconnect()?;
+        }
+        assert_eq!(seen()?, before, "the other drive looks different");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Folder,
+    Profile,
+}
+
+const PLACES: [Place; 2] = [Place::Folder, Place::Profile];
+
+/// One downloaded file and a stopped daemon, with the folder or the profile on its own drive.
+/// The fields drop in this order, so the drive goes last.
+struct Case {
+    lab: Lab,
+    local: PathBuf,
+    remote: u64,
+    files: u32,
+    place: Place,
+    _elsewhere: TempDir,
+    drive: Drive,
+}
+
+impl Case {
+    fn new(kind: Kind, place: Place) -> io::Result<Self> {
+        eprintln!("{kind:?}, {place:?}");
+        let drive = Drive::new(kind)?;
+        let elsewhere = tempfile::tempdir()?;
+        let other = elsewhere.path().canonicalize()?;
+        let (home, local) = match place {
+            Place::Folder => (other, drive.top()),
+            Place::Profile => (drive.top(), other),
+        };
+        let mut library = Library::new(41);
+        let remote = library.folder(0, "Films");
+        let mut lab = Lab::new_in(home, DAEMON, library)?;
+        lab.downloads = Some((1, EVERY));
+        let local = local.join("films");
+        fs::create_dir(&local)?;
+        let mut case = Self {
+            lab,
+            local,
+            remote,
+            files: 0,
+            place,
+            _elsewhere: elsewhere,
+            drive,
+        };
+        let daemon = case.start()?;
+        daemon.pair("films", &case.local, remote)?;
+        case.goes_on(daemon)?;
+        Ok(case)
+    }
+
+    fn start(&self) -> io::Result<Daemon> {
+        self.lab.headless(&self.lab.cloud.token())
+    }
+
+    /// The folder that the daemon has to recognize.
+    fn target(&self) -> PathBuf {
+        match self.place {
+            Place::Folder => self.local.clone(),
+            Place::Profile => self.lab.profile(),
+        }
+    }
+
+    /// Add a file on put.io and wait until it is here. Then end the daemon.
+    fn goes_on(&mut self, daemon: Daemon) -> io::Result<()> {
+        self.files += 1;
+        let name = format!("{}.mkv", self.files);
+        let remote = self.remote;
+        self.lab
+            .cloud
+            .library(|library| library.file(remote, &name, 300));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.local.join(&name).exists() {
+            if Instant::now() > deadline {
+                let warning = daemon.call(Command::Snapshot)?.warning;
+                panic!("{name} did not arrive: {warning:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(EVERY * 3);
+        daemon.kill()
+    }
+
+    /// Sync writes nothing here, for this reason.
+    fn refused(&self, reason: &str) -> io::Result<()> {
+        let names = || -> io::Result<Vec<_>> {
+            let entries = match fs::read_dir(&self.local) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                entries => entries?,
+            };
+            let names = entries.map(|entry| entry.map(|entry| entry.file_name()));
+            let mut names = names.collect::<io::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let before = names()?;
+        let remote = self.remote;
+        self.lab
+            .cloud
+            .library(|library| library.file(remote, "refused.mkv", 300));
+        match (self.place, self.start()) {
+            (Place::Profile, Err(error)) => {
+                assert!(error.to_string().starts_with("Daemon exited"), "{error}");
+            }
+            (Place::Profile, Ok(_)) => panic!("the profile opened"),
+            (Place::Folder, daemon) => {
+                let daemon = daemon?;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let warning = daemon.call(Command::Snapshot)?.warning;
+                    if warning.as_ref().is_some_and(|text| text.contains(reason)) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "not refused: {warning:?}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                thread::sleep(EVERY * 5);
+                daemon.kill()?;
+            }
+        }
+        assert_eq!(names()?, before);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_drive_with_another_number_goes_on() -> io::Result<()> {
+    for kind in KINDS {
+        for place in PLACES {
+            let mut case = Case::new(kind, place)?;
+            case.drive.renumber()?;
+            let daemon = case.start()?;
+            case.goes_on(daemon)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn another_drive_with_the_same_number_inode_and_marker_is_refused() -> io::Result<()> {
+    for kind in KINDS {
+        for place in PLACES {
+            let mut case = Case::new(kind, place)?;
+            let target = case.target();
+            case.drive.replace(&target)?;
+            case.refused(REPLACED)?;
+            case.drive.disconnect()?;
+            let original = case.drive.image.clone();
+            case.drive.connect(&original, None)?;
+            let daemon = case.start()?;
+            case.goes_on(daemon)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn an_empty_mount_point_is_refused() -> io::Result<()> {
+    for kind in KINDS {
+        let mut case = Case::new(kind, Place::Folder)?;
+        case.drive.disconnect()?;
+        assert_eq!(fs::read_dir(&case.drive.at)?.count(), 0);
+        case.refused(MISSING)?;
+        fs::create_dir_all(&case.local)?;
+        case.refused(REPLACED)?;
+        let original = case.drive.image.clone();
+        case.drive.connect(&original, None)?;
+        let daemon = case.start()?;
+        case.goes_on(daemon)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_btrfs_snapshot_in_place_of_the_original_is_refused() -> io::Result<()> {
+    for place in PLACES {
+        let mut case = Case::new(Kind::Btrfs, place)?;
+        let (top, away) = (case.drive.top(), case.drive.home().join("away"));
+        let snapshot = case.drive.home().join("snapshot");
+        let inode = fs::metadata(case.target())?.ino();
+        let args = ["-q", "subvolume", "snapshot", text(&top), text(&snapshot)];
+        run("btrfs", &args)?;
+        fs::rename(&top, &away)?;
+        fs::rename(&snapshot, &top)?;
+        assert_eq!(fs::metadata(case.target())?.ino(), inode);
+        case.refused(REPLACED)?;
+        fs::rename(&top, &snapshot)?;
+        fs::rename(&away, &top)?;
+        let daemon = case.start()?;
+        case.goes_on(daemon)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes a group with sudo"]
+fn a_folder_with_a_group_of_other_users_still_gets_the_file() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let at = dir.path().canonicalize()?;
+    let own = fs::metadata(&at)?.gid();
+    root(&["chgrp", "65534", text(&at)])?;
+    root(&["chmod", "2777", text(&at)])?;
+    let mut library = Library::new(43);
+    let remote = library.folder(0, "Films");
+    library.file(remote, "film.mkv", 300);
+    let tools = tempfile::tempdir()?;
+    let program = tools.path().join("daemon");
+    let script = format!("#!/bin/sh\numask 002\nexec '{DAEMON}' \"$@\"\n");
+    fs::write(&program, script)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let mut lab = Lab::new(program, library)?;
+    lab.downloads = Some((1, EVERY));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &at, remote)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let film = at.join("film.mkv");
+    while !film.exists() {
+        assert!(Instant::now() < deadline, "the file did not arrive");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let found = fs::metadata(film)?;
+    assert_eq!((found.mode() & 0o777, found.gid()), (0o644, own));
+    Ok(())
+}
