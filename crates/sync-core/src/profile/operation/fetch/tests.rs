@@ -328,6 +328,25 @@ fn a_renamed_file_is_read_again_before_it_moves() -> io::Result<()> {
 }
 
 #[test]
+fn an_automatic_rename_leaves_an_edit_hidden_by_a_cached_digest_in_place() -> io::Result<()> {
+    let (_dir, base, mut profile, catalog, request) = prepared(b"abc")?;
+    publish(&mut profile, &catalog, &request, b"abc")?;
+    let renamed = Catalog::new(7, [listed(42, "renamed.bin", b"abc")])?;
+    let renamed = renamed.with_complete_trees(&[FileId::ROOT])?;
+    let read = || Source::new(renamed.clone(), Default::default());
+    let file = base.join("films/fixture.bin");
+    hide_edit(&profile, &file, b"abc", b"xyz")?;
+
+    let source = read()?;
+    let survey = profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    let target = base.join("films/renamed.bin");
+    assert!(!target.try_exists()?);
+    assert_eq!(std::fs::read(&file)?, b"xyz");
+    assert!(survey.next.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_downloaded_file_that_could_not_be_read_is_tried_again() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let (_dir, base, mut profile, catalog, request) = prepared(b"abc")?;
