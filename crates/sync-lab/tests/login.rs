@@ -486,14 +486,18 @@ impl Login {
             Ok(())
         };
         start("export DBUS_SESSION_BUS_ADDRESS=unix:path=/nowhere")?;
-        fails("Sync needs a keyring to save your sign-in, and none answers.")?;
+        let unreachable = "Sync cannot reach your keyring. Check that your session bus is running. If you have no keyring, install gnome-keyring. Then log in to this computer again with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.";
+        fails(unreachable)?;
+        says(unreachable)?;
         let leaves = |cause: &str| -> io::Result<()> {
             let left = self.cli(&["logout"])?;
             assert_eq!((left.code, &*left.out), (Some(1), ""), "{left:?}");
             assert!(left.err.contains(cause), "{left:?}");
             Ok(())
         };
-        leaves("Sync cannot look for a saved sign-in, because no keyring answers.")?;
+        leaves(
+            "Sync cannot reach your keyring. Check that your session bus is running. When the keyring is available, run \"putio-sync logout\" again.",
+        )?;
         self.ok(&["stop"])?;
 
         start("")?;

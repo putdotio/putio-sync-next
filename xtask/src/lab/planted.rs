@@ -804,6 +804,7 @@ const BUGS: &[Bug] = &[
         to: "Ok(())",
         catch: Catch::Test("crash", "killed_updates_keep_every_file_and_finish"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: SIGNS,
         name: "login shows a code whose sign-in it cannot save",

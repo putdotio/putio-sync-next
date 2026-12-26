@@ -122,8 +122,17 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let credential = SsCredential::new_with_target(None, "io.put.sync", "/p").unwrap();
             let entry = keyring::Entry::new_with_credential(Box::new(credential));
-            assert_eq!(require_unlocked(&entry), Err(Failure::Absent));
-            assert_eq!(open(&entry), Err(Failure::Absent));
+            let read = require_unlocked(&entry).unwrap_err();
+            assert_eq!(read, Failure::Absent);
+            assert_eq!(open(&entry), Err(read));
+            let advice = crate::service::auth::storage(read).to_string();
+            assert!(advice.contains("Check that your session bus is running."));
+            assert!(advice.contains("If you have no keyring, install gnome-keyring."));
+            let left = after_delete(Err(read), Failure::Locked);
+            assert_eq!(
+                crate::service::auth::logout_failure(left),
+                "Sync cannot reach your keyring. Check that your session bus is running. When the keyring is available, run \"putio-sync logout\" again."
+            );
             return;
         }
         let dir = tempfile::tempdir().unwrap();

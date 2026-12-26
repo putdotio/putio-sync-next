@@ -100,7 +100,7 @@ fn storage(error: Failure) -> io::Error {
         ),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
         Failure::Absent => io::Error::other(
-            "Sync needs a keyring to save your sign-in, and none answers. Install gnome-keyring, then log in to this computer again with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.",
+            "Sync cannot reach your keyring. Check that your session bus is running. If you have no keyring, install gnome-keyring. Then log in to this computer again with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.",
         ),
         Failure::Unreadable => io::Error::other(Unreadable),
         #[cfg(target_os = "linux")]
@@ -117,7 +117,7 @@ fn storage(error: Failure) -> io::Error {
 
 fn logout_failure(error: Failure) -> String {
     match error {
-        Failure::Absent => "Sync cannot look for a saved sign-in, because no keyring answers. When one answers, run \"putio-sync logout\" again.".into(),
+        Failure::Absent => "Sync cannot reach your keyring. Check that your session bus is running. When the keyring is available, run \"putio-sync logout\" again.".into(),
         Failure::Unseen => "Sync cannot look for a saved sign-in, because your keyring is closed. When it is open, run \"putio-sync logout\" again.".into(),
         #[cfg(target_os = "linux")]
         Failure::StillSaved | Failure::SearchFailed => format!("{} {LOGOUT}", storage(error)),

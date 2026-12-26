@@ -16,7 +16,7 @@ pub(super) enum Failure {
     /// The store is open, but another build of Sync saved this entry.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Unreadable,
-    /// No keyring answers.
+    /// Sync cannot reach the session bus or the keyring.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Absent,
     /// The keyring is closed and does not show whether it has the entry.
