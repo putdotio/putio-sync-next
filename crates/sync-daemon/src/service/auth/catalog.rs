@@ -283,9 +283,12 @@ impl Auth {
         let mut expand = HashMap::new();
         let mut needed = HashSet::new();
         let too_large = |tree: &Tree, at, excess| {
-            let mut above = tree.above(at).map(|file| file.id);
-            let id = above.find(|id| roots.contains(id));
-            let id = id.unwrap_or(FileId::ROOT);
+            let id = if let Scope::Browse(parent) = scope {
+                parent
+            } else {
+                let mut above = tree.above(at).map(|file| file.id);
+                above.find(|id| roots.contains(id)).unwrap_or(FileId::ROOT)
+            };
             io::Error::other(TooLarge::Folder {
                 id,
                 path: tree.path(id),

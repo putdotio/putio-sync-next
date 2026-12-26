@@ -448,6 +448,34 @@ fn own_files_can_fill_a_folder_and_leave_it_again() -> io::Result<()> {
 }
 
 #[test]
+fn browsing_names_the_folder_that_exceeds_the_limit() -> io::Result<()> {
+    let case = Case::new(LIMITS, |_, _| ())?;
+    let parent = case.lab.cloud.library(|library| {
+        let other = library.folder(0, "Other");
+        let parent = library.folder(other, "Shows");
+        for index in 0..11 {
+            library.folder(parent, format!("Season {index}"));
+        }
+        parent
+    });
+    let daemon = case.synced()?;
+    let browse = || {
+        daemon.call(Command::Browse {
+            account: ACCOUNT,
+            parent,
+            after: None,
+        })
+    };
+    let text = "The put.io folder /Other/Shows has more than 10 items.";
+    assert_eq!(browse().unwrap_err().to_string(), text);
+    case.lab
+        .cloud
+        .library(|library| library.grow(parent, 0, 1_000));
+    assert_eq!(browse().unwrap_err().to_string(), text);
+    Ok(())
+}
+
+#[test]
 fn a_small_folder_inside_a_very_large_one_can_be_added() -> io::Result<()> {
     let mut ids = [0; 3];
     let case = Case::new([10, 3, 3_000, 3], |library, _| {
