@@ -17,14 +17,14 @@ struct Case {
 }
 
 /// Two files, one at a time. The first is on its way.
-fn downloading() -> io::Result<Case> {
+fn downloading(interval: Duration) -> io::Result<Case> {
     let mut library = Library::new(22);
     let films = library.folder(0, "Films");
     for name in ["a.mkv", "b.mkv"] {
         library.file(films, name, 200_000);
     }
     let mut lab = Lab::new(DAEMON, library)?;
-    lab.downloads = Some((1, Duration::from_secs(3600)));
+    lab.downloads = Some((1, interval));
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     lab.cloud.hold();
@@ -61,6 +61,7 @@ impl Case {
         self.lab.cloud.release();
         thread::sleep(Duration::from_secs(2));
         run(during)?;
+        self.lab.cloud.take_requests();
         run("COMMIT")
     }
 
@@ -73,7 +74,7 @@ impl Case {
 
 #[test]
 fn downloads_continue_by_themselves_after_another_program_locked_the_database() -> io::Result<()> {
-    let case = downloading()?;
+    let case = downloading(Duration::from_secs(3600))?;
     case.lock("")?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while case.here() < 2 {
@@ -85,9 +86,8 @@ fn downloads_continue_by_themselves_after_another_program_locked_the_database() 
 
 #[test]
 fn a_stop_that_was_saved_while_the_database_was_locked_holds() -> io::Result<()> {
-    let case = downloading()?;
+    let case = downloading(Duration::from_millis(500))?;
     case.lock("UPDATE runtime SET stopped=1,cursor=cursor+1")?;
-    case.lab.cloud.take_requests();
     thread::sleep(Duration::from_secs(8));
     assert_eq!(case.here(), 0);
     assert_eq!(case.lab.cloud.take_requests(), [""; 0]);

@@ -1013,6 +1013,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("locked", "downloads_continue_by_themselves_after_another_program_locked_the_database"),
     },
     Bug {
+        breaks: STOP,
+        name: "downloads ignore a stop saved during a database lock",
+        file: DOWNLOADS,
+        from: "let stopped = profile.runtime()?.1;",
+        to: "let stopped = profile.runtime()?.1 && false;",
+        catch: Catch::Test("locked", "a_stop_that_was_saved_while_the_database_was_locked_holds"),
+    },
+    Bug {
         breaks: APART,
         name: "every 403 signs the user out",
         file: AUTH,
