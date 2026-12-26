@@ -341,14 +341,13 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
     let token = profile.preview(&catalog, 1, config)?.token.clone();
     profile.apply(&catalog, &token, |_| Ok(()))?;
     let read = || Source::new(catalog.clone(), Default::default());
-    let request = "0123456789abcdef0123456789abcdef";
-    profile.prepare_local(&read()?, profile.current()?.0, "films", 42, request, |_| {
-        Ok(())
-    })?;
+    let request = profile
+        .request_download(&read()?, "films", 42, |_| Ok(()))?
+        .expect("a request");
     let error = profile
         .stage_with(
             7,
-            request,
+            &request,
             SystemTime::now(),
             read,
             |_, offset, stage| {
@@ -366,12 +365,12 @@ fn stream_failure_survives_a_failed_sync_and_profile_reopen() -> io::Result<()> 
     drop(profile);
     let mut profile = Profile::open(&root)?;
     assert!(matches!(
-        profile.operation(7, request)?.outcome,
+        profile.operation(7, &request)?.outcome,
         Outcome::Allocated(_)
     ));
     let resumed = profile.stage_with(
         7,
-        request,
+        &request,
         SystemTime::now(),
         read,
         |_, offset, stage| {
@@ -457,12 +456,14 @@ pub(super) fn prepared(
     std::path::PathBuf,
     Profile,
     crate::folders::Catalog,
+    String,
 )> {
     let (dir, base, mut profile, catalog) = paired(listed)?;
     let source = super::Source::new(catalog.clone(), Default::default())?;
-    let revision = profile.current()?.0;
-    profile.prepare_local(&source, revision, "films", 42, REQUEST, |_| Ok(()))?;
-    Ok((dir, base, profile, catalog))
+    let request = profile
+        .request_download(&source, "films", 42, |_| Ok(()))?
+        .expect("a request");
+    Ok((dir, base, profile, catalog, request))
 }
 
 #[test]
@@ -470,12 +471,12 @@ fn a_stage_replaced_before_it_is_recorded_is_refused() -> io::Result<()> {
     use super::{Boundary, Outcome, Source};
     use std::fs;
 
-    let (_dir, base, mut profile, catalog) = prepared(b"abc")?;
-    let stage = base.join(format!("profile/{REQUEST}.stage"));
+    let (_dir, base, mut profile, catalog, request) = prepared(b"abc")?;
+    let stage = base.join(format!("profile/{request}.stage"));
     let original = base.join("original");
     let result = profile.stage_with(
         7,
-        REQUEST,
+        &request,
         std::time::SystemTime::now(),
         || Source::new(catalog.clone(), Default::default()),
         |_, _, stage| stage.write_all(b"abc"),
@@ -489,7 +490,7 @@ fn a_stage_replaced_before_it_is_recorded_is_refused() -> io::Result<()> {
     );
     assert!(result.is_err());
     assert_eq!(
-        profile.operation(7, REQUEST)?.outcome,
+        profile.operation(7, &request)?.outcome,
         Outcome::Allocated(original.metadata()?.ino())
     );
     assert_eq!(fs::read(&stage)?, b"abc");
@@ -505,11 +506,11 @@ fn cancel_keeps_unrecorded_bytes_that_only_share_the_listed_version() -> io::Res
 
     let (listed, other) = (b"plumless", b"buckeroo");
     assert_eq!(Version::of(listed), Version::of(other));
-    let (_dir, base, mut profile, catalog) = prepared(listed)?;
+    let (_dir, base, mut profile, catalog, request) = prepared(listed)?;
     let read = || Source::new(catalog.clone(), Default::default());
     let interrupted = profile.stage_with(
         7,
-        REQUEST,
+        &request,
         std::time::SystemTime::now(),
         read,
         |_, _, stage| stage.write_all(listed),
@@ -519,9 +520,9 @@ fn cancel_keeps_unrecorded_bytes_that_only_share_the_listed_version() -> io::Res
         },
     );
     assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
-    let stage = base.join(format!("profile/{REQUEST}.stage"));
+    let stage = base.join(format!("profile/{request}.stage"));
     fs::write(&stage, other)?;
-    let cancelled = profile.cancel(7, REQUEST, read, |_| Ok(()))?;
+    let cancelled = profile.cancel(7, &request, read, |_| Ok(()))?;
     assert_eq!(cancelled.outcome, Outcome::Cancelled);
     assert_eq!(fs::read(&stage)?, other);
     Ok(())
