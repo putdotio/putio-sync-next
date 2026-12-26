@@ -11,7 +11,7 @@ fn submit(case: &Case, id: u64, request: &str, receipt: Option<Completion>) -> i
     let tus = "Tus-Resumable: 1.0.0\r\n";
     let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
     assert_eq!(
-        Profile::open(&case.root)?.begin_upload(&source, 2, "films", id, request, |_| {
+        Profile::open(&case.root)?.begin_upload(&source, 3, "films", id, request, |_| {
             let reply = client.request(CREATE, &format!("{tus}Upload-Length: 3\r\n"), &[])?;
             assert_eq!(reply.status, 201);
             Ok(session())
@@ -49,12 +49,15 @@ fn submit(case: &Case, id: u64, request: &str, receipt: Option<Completion>) -> i
     Ok(())
 }
 
-fn pending(receipt: Option<Completion>) -> io::Result<Case> {
+fn edited() -> io::Result<Case> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let _owner = upload::baseline(&case)?;
     fs::write(case.local.join(MOVIE), b"new")?;
-    drop(owner);
+    Ok(case)
+}
+
+fn pending(receipt: Option<Completion>) -> io::Result<Case> {
+    let case = edited()?;
     submit(&case, 2, SECOND, receipt)?;
     Ok(case)
 }
@@ -68,16 +71,12 @@ fn retry(case: &Case, source: &Source) -> io::Result<RemoteDecision> {
 
 #[test]
 fn stop_during_upload_preflight_prevents_reservation_and_post() -> io::Result<()> {
-    let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
-    fs::write(case.local.join(MOVIE), b"new")?;
-    drop(owner);
+    let case = edited()?;
     let source = upload_listing(&case, true)?;
     let mut profile = Profile::open(&case.root)?;
     let before = profile.runtime()?.0;
     let error = profile
-        .begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
+        .begin_upload_with(&source, 3, "films", 2, SECOND, |_| {
             let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
             assert_eq!(
                 db.execute(
@@ -103,17 +102,13 @@ fn stop_during_upload_preflight_prevents_reservation_and_post() -> io::Result<()
 
 #[test]
 fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
-    let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
-    fs::write(case.local.join(MOVIE), b"new")?;
-    drop(owner);
+    let case = edited()?;
     let source = upload_listing(&case, true)?;
     let mut profile = Profile::open(&case.root)?;
     let before = profile.runtime()?;
     let deadline = SystemTime::now() + Duration::from_secs(600);
     let limits = profile.deadlines();
-    let result = profile.begin_upload_with(&source, 2, "films", 2, SECOND, |_| {
+    let result = profile.begin_upload_with(&source, 3, "films", 2, SECOND, |_| {
         limits.record_api(deadline, SystemTime::now())?;
         Ok(|_: sync_core::profile::upload::Creation<'_>| panic!("POST during a saved API limit"))
     });
@@ -129,15 +124,11 @@ fn upload_claim_checks_the_saved_deadline_after_preflight() -> io::Result<()> {
 
 #[test]
 fn deadline_recorded_during_head_blocks_patch_and_the_next_probe() -> io::Result<()> {
-    let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
-    fs::write(case.local.join(MOVIE), b"new")?;
-    drop(owner);
+    let case = edited()?;
     let source = upload_listing(&case, true)?;
     let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
     let mut profile = Profile::open(&case.root)?;
-    profile.begin_upload(&source, 2, "films", 2, SECOND, |_| Ok(session()))?;
+    profile.begin_upload(&source, 3, "films", 2, SECOND, |_| Ok(session()))?;
     let deadlines = profile.deadlines();
     let deadline = SystemTime::now() + Duration::from_secs(600);
     let send = |_: &Upload, _: u64, _: Vec<u8>| panic!("PATCH during rate limit");
@@ -230,7 +221,7 @@ fn original_confirmation_rechecks_stop_and_account_after_readback() -> io::Resul
     let source = upload_listing(&case, true)?;
     let mut profile = Profile::open(&case.root)?;
     let target = profile
-        .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| {
+        .upload_readback(&source.catalog, 3, "films", 2, SECOND, |_| {
             panic!("transfer lookup")
         })?
         .expect("original should qualify");
@@ -318,7 +309,7 @@ fn original_readback_requires_durable_bytes_before_private_retirement() -> io::R
         let source = upload_listing(&case, true)?;
         assert!(
             profile
-                .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| panic!(
+                .upload_readback(&source.catalog, 3, "films", 2, SECOND, |_| panic!(
                     "transfer lookup"
                 ))?
                 .is_none()
@@ -494,14 +485,21 @@ fn wrong_scope_and_missing_or_inconsistent_bytes_keep_the_original_claim() -> io
 fn replacement_cannot_take_another_files_binding_or_request() -> io::Result<()> {
     for committed in [false, true] {
         let case = Case::new()?;
-        case.files(&[(2, MOVIE, b"old"), (9, "other", b"other")])?;
-        let owner = case.pair_with("two-way")?;
-        case.commit(FIRST, 2)?;
+        let owner = upload::baseline(&case)?;
         fs::write(case.local.join(MOVIE), b"new")?;
+        case.files(&[(2, MOVIE, b"old"), (9, "other", b"other")])?;
+        let prepare = Command::PrepareLocal {
+            account: 7,
+            revision: 3,
+            name: "films".into(),
+            remote: 9,
+            request: THIRD.into(),
+        };
+        assert_eq!(case.status(prepare)?, Outcome::Intent);
+        assert_eq!(case.status(op(THIRD, Step::Stage))?, Outcome::Staged);
+        assert_eq!(case.status(op(THIRD, Step::Verify))?, Outcome::Verified);
         if committed {
-            case.commit(THIRD, 9)?;
-        } else {
-            case.verify(THIRD, 9)?;
+            assert_eq!(case.status(commit(THIRD))?, Outcome::Committed);
         }
         drop(owner);
         submit(&case, 2, SECOND, Some(Completion::File(9)))?;
@@ -536,7 +534,7 @@ fn stop_during_failed_transfer_lookup_preserves_the_claim() -> io::Result<()> {
     let source = upload_listing(&case, true)?;
     let profile = Profile::open(&case.root)?;
     let before = profile.runtime()?;
-    let result = profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+    let result = profile.upload_readback(&source.catalog, 3, "films", 2, SECOND, |id| {
         profile.stop(true)?;
         Ok(putio_sdk::Transfer {
             id,
@@ -571,7 +569,7 @@ fn stop_during_completed_transfer_lookup_blocks_media_until_start() -> io::Resul
     };
     let profile = Profile::open(&case.root)?;
     let before = profile.runtime()?;
-    let result = profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+    let result = profile.upload_readback(&source.catalog, 3, "films", 2, SECOND, |id| {
         profile.stop(true)?;
         completed(id)
     });
@@ -587,14 +585,14 @@ fn stop_during_completed_transfer_lookup_blocks_media_until_start() -> io::Resul
     assert!(!op.upload_cleanup_pending());
     assert!(
         profile
-            .upload_readback(&source.catalog, 2, "films", 2, SECOND, |_| {
+            .upload_readback(&source.catalog, 3, "films", 2, SECOND, |_| {
                 panic!("lookup while stopped")
             })
             .is_err()
     );
     profile.stop(false)?;
     let target = profile
-        .upload_readback(&source.catalog, 2, "films", 2, SECOND, completed)?
+        .upload_readback(&source.catalog, 3, "films", 2, SECOND, completed)?
         .unwrap();
     assert_eq!((target.transfer_id(), target.id.get()), (Some(55), 9));
     assert_eq!(profile.runtime()?, (before.0 + 2, false));
@@ -619,7 +617,7 @@ fn failed_transfer_survives_restart_until_fresh_confirmation() -> io::Result<()>
             status: TransferStatus::Failed,
         };
         let lookup = |profile: &Profile, result| {
-            profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+            profile.upload_readback(&source.catalog, 3, "films", 2, SECOND, |id| {
                 assert_eq!(id, 55);
                 Ok(result)
             })
@@ -694,7 +692,7 @@ fn transfer_confirmation_rechecks_ownership_after_readback() -> io::Result<()> {
     case.files(&[(9, MOVIE, b"new")])?;
     let source = upload_listing(&case, true)?;
     let readback = |profile: &Profile, source: &Source| {
-        profile.upload_readback(&source.catalog, 2, "films", 2, SECOND, |id| {
+        profile.upload_readback(&source.catalog, 3, "films", 2, SECOND, |id| {
             assert_eq!(id, 55);
             Ok(completed())
         })
@@ -705,7 +703,7 @@ fn transfer_confirmation_rechecks_ownership_after_readback() -> io::Result<()> {
     assert_eq!(target.id.get(), 9);
     case.files(&[(2, MOVIE, b"old"), (9, "other", b"other")])?;
     let other = upload_listing(&case, true)?;
-    profile.prepare_local(&other, 2, "films", 9, THIRD, |_| Ok(()))?;
+    profile.prepare_local(&other, 3, "films", 9, THIRD, |_| Ok(()))?;
     let before = profile.runtime()?;
     profile.confirm_transfer(SECOND, target, completed(), &source)?;
     assert_eq!(
@@ -748,26 +746,29 @@ fn transfer_confirmation_rechecks_ownership_after_readback() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn shared_transfer_receipt_blocks_both_lookups_after_restart() -> io::Result<()> {
+fn competing_uploads(receipt: Completion) -> io::Result<Case> {
     let case = Case::new()?;
     case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
-    case.commit(THIRD, 3)?;
+    let owner = upload::baseline(&case)?;
     for name in [MOVIE, "other"] {
         fs::write(case.local.join(name), b"new")?;
     }
     drop(owner);
     for (id, request) in [(2, SECOND), (3, FOURTH)] {
-        submit(&case, id, request, Some(Completion::Transfer(55)))?;
+        submit(&case, id, request, Some(receipt))?;
     }
+    Ok(case)
+}
+
+#[test]
+fn shared_transfer_receipt_blocks_both_lookups_after_restart() -> io::Result<()> {
+    let case = competing_uploads(Completion::Transfer(55))?;
     for (id, name, request) in [(2, MOVIE, SECOND), (3, "other", FOURTH)] {
         case.files(&[(9, name, b"new")])?;
         let source = upload_listing(&case, true)?;
         let profile = Profile::open(&case.root)?;
         let before = profile.runtime()?;
-        let target = profile.upload_readback(&source.catalog, 2, "films", id, request, |_| {
+        let target = profile.upload_readback(&source.catalog, 3, "films", id, request, |_| {
             panic!("lookup with conflicting transfer ownership")
         })?;
         assert!(target.is_none());
@@ -779,22 +780,12 @@ fn shared_transfer_receipt_blocks_both_lookups_after_restart() -> io::Result<()>
 
 #[test]
 fn conflicting_file_receipts_stay_pending_across_restart() -> io::Result<()> {
-    let case = Case::new()?;
-    case.files(&[(2, MOVIE, b"old"), (3, "other", b"old")])?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
-    case.commit(THIRD, 3)?;
-    for name in [MOVIE, "other"] {
-        fs::write(case.local.join(name), b"new")?;
-    }
-    drop(owner);
-    submit(&case, 2, SECOND, Some(Completion::File(9)))?;
-    submit(&case, 3, FOURTH, Some(Completion::File(9)))?;
+    let case = competing_uploads(Completion::File(9))?;
     for (id, name, request) in [(2, MOVIE, SECOND), (3, "other", FOURTH)] {
         case.files(&[(9, name, b"new")])?;
         let source = upload_listing(&case, true)?;
         assert_eq!(
-            Profile::open(&case.root)?.remote_update(&source, 2, "films", id, request)?,
+            Profile::open(&case.root)?.remote_update(&source, 3, "films", id, request)?,
             RemoteDecision::Inspect
         );
     }
@@ -828,7 +819,7 @@ fn replacement_requires_unique_verified_file_at_the_exact_destination() -> io::R
     let config = fs::read_to_string(case.root.join("config.toml"))?;
     let preview = case.call(Command::Preview {
         account: 7,
-        revision: 2,
+        revision: 3,
         config: format!("{config}\nexclude = ['{MOVIE}']\n"),
     })?;
     let token = preview.folders.unwrap().preview.unwrap().token;
@@ -914,7 +905,7 @@ fn restart_replays_only_the_acknowledged_mapping_and_preserves_edits() -> io::Re
             assert_eq!(recovered.receipt().unwrap().identity, inode);
             assert!(
                 profile
-                    .remote_update(&source, 2, "films", 9, SECOND)
+                    .remote_update(&source, 3, "films", 9, SECOND)
                     .is_err()
             );
         }
@@ -946,7 +937,7 @@ fn restart_replays_only_the_acknowledged_mapping_and_preserves_edits() -> io::Re
         if edit == "in-place" {
             let source = upload_listing(&case, true)?;
             assert!(matches!(
-                Profile::open(&case.root)?.remote_update(&source, 2, "films", 9, THIRD)?,
+                Profile::open(&case.root)?.remote_update(&source, 3, "films", 9, THIRD)?,
                 RemoteDecision::SubmitOnce(_)
             ));
         }
