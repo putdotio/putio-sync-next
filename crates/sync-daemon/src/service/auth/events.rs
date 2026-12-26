@@ -1,0 +1,460 @@
+//! put.io says over a WebSocket that files changed. A message only starts a check of folder pairs
+//! earlier. Nothing here decides what changed.
+
+use super::transport::Https;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use putio_sdk::AccessToken;
+use reqwest::{StatusCode, Upgraded, header};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant as Time};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Bytes, Error, Message};
+
+const ADDRESS: &str = "https://socket.put.io/socket/sockjs/websocket";
+/// RFC 6455 defines it for the answer to a handshake.
+const ACCEPT: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const REFUSED: u16 = 4001;
+const LARGEST: usize = 256 * 1024;
+/// The most messages to read, and the most items to remember, in one [`Events::settle`].
+const MANY: usize = 1000;
+const HANDSHAKE: Duration = Duration::from_secs(15);
+/// The longest wait before a connection when the last one failed to open.
+const LONGEST: Duration = Duration::from_secs(60);
+/// The same after one that opened, because each of those causes a check.
+const LONGEST_OPENED: Duration = Duration::from_secs(900);
+
+/// How to listen for changes on put.io.
+#[derive(Clone, Copy, Debug)]
+pub struct Events {
+    /// Collect messages for this long before a check.
+    pub settle: Duration,
+    /// The shortest time between two checks of a folder pair. It grows while messages keep coming.
+    pub gap: Duration,
+    /// Ask whether put.io is still there after this much silence.
+    pub beat: Duration,
+    /// The first wait before a new connection.
+    pub retry: Duration,
+}
+
+impl Events {
+    /// What the shipped program uses.
+    pub const SHIPPED: Self = Self {
+        settle: Duration::from_secs(3),
+        gap: Duration::from_secs(5),
+        beat: Duration::from_secs(30),
+        retry: Duration::from_secs(2),
+    };
+}
+
+/// What the messages named.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::service) struct Found {
+    /// Check every folder pair.
+    pub everything: bool,
+    /// Items and, if known, their folders.
+    pub items: BTreeSet<(u64, Option<u64>)>,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        !self.everything && self.items.is_empty()
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.everything |= other.everything;
+        self.items.extend(other.items);
+        if self.everything || self.items.len() > MANY {
+            self.everything = true;
+            self.items.clear();
+        }
+    }
+
+    /// `None` when the message is not about files. A file message without the usual fields can mean
+    /// any folder.
+    fn read(text: &str) -> Option<Self> {
+        let message: serde_json::Value = serde_json::from_str(text).ok()?;
+        let kind = message["type"].as_str()?;
+        if !kind.starts_with("file_") {
+            return None;
+        }
+        let field = |name: &str| message["value"][name].as_u64();
+        let (id, parent) = (field("id"), field("parent_id"));
+        // The ID finds an item that keeps its folder or leaves it. Others need the new folder.
+        let stays = matches!(kind, "file_update" | "file_delete");
+        let mut found = Self::default();
+        match id {
+            Some(id) if stays || parent.is_some() => {
+                found.items.insert((id, parent));
+            }
+            _ => found.everything = true,
+        }
+        Some(found)
+    }
+}
+
+/// Carries what was found to the main loop, which can be busy for minutes.
+#[derive(Clone, Default)]
+pub(in crate::service) struct Hints(Arc<Mutex<(Found, Option<Waker>)>>);
+
+impl Hints {
+    fn lock(&self) -> MutexGuard<'_, (Found, Option<Waker>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn post(&self, found: Found) {
+        let mut held = self.lock();
+        held.0.add(found);
+        if let Some(waker) = held.1.take() {
+            waker.wake();
+        }
+    }
+
+    pub fn poll(&self, cx: &mut Context<'_>) -> Poll<Found> {
+        let mut held = self.lock();
+        if held.0.is_empty() {
+            held.1 = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(std::mem::take(&mut held.0))
+    }
+}
+
+/// Whether messages ask for a check of one folder pair, and when it may start.
+pub(in crate::service) struct Hint {
+    wanted: bool,
+    calm: Time,
+    /// The gap starts small again after this much time without a check for messages.
+    forget: Time,
+    streak: u32,
+}
+
+impl Hint {
+    pub fn new(now: Time) -> Self {
+        Self {
+            wanted: false,
+            calm: now,
+            forget: now,
+            streak: 0,
+        }
+    }
+
+    pub fn note(&mut self, now: Time) {
+        if !self.wanted && now >= self.forget {
+            self.streak = 0;
+        }
+        self.wanted = true;
+    }
+
+    pub fn at(&self) -> Option<Time> {
+        self.wanted.then_some(self.calm)
+    }
+
+    /// A check that took this long has ended. Large folders wait longer for the next one, so that
+    /// messages without end leave time for downloads and requests for other apps.
+    pub fn checked(&mut self, now: Time, took: Duration, gap: Duration) {
+        if std::mem::take(&mut self.wanted) {
+            let longer = gap * (1 << self.streak.min(4)).min(12);
+            self.calm = now + longer.max(took * 10);
+            self.forget = self.calm + gap * 60;
+            self.streak += 1;
+        }
+    }
+}
+
+/// The running connection. It ends with this value.
+pub(super) struct Listener(tokio::task::JoinHandle<()>);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Listener {
+    pub(super) fn start(
+        transport: &Https,
+        token: AccessToken,
+        events: Events,
+        hints: Hints,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Self {
+        let client = transport.client();
+        Self(runtime.spawn(listen(client, token, events, hints)))
+    }
+}
+
+/// Why a connection ended.
+struct End {
+    why: &'static str,
+    /// The shortest wait that put.io asks for.
+    wait: Duration,
+}
+
+impl From<&'static str> for End {
+    fn from(why: &'static str) -> Self {
+        Self {
+            why,
+            wait: Duration::ZERO,
+        }
+    }
+}
+
+async fn listen(client: reqwest::Client, token: AccessToken, events: Events, hints: Hints) {
+    // Connections in a row that did not open, and that opened but ended early.
+    let (mut closed, mut dropped, mut told) = (0_u32, 0_u32, false);
+    loop {
+        let opened = timeout(HANDSHAKE, open(&client, &token)).await;
+        let opened = opened.unwrap_or_else(|_| Err("put.io does not answer.".into()));
+        let (end, failures, longest) = match opened {
+            Err(end) => {
+                closed += 1;
+                (end, closed, LONGEST)
+            }
+            Ok(mut socket) => {
+                let start = Instant::now();
+                let (end, heard) = follow(&mut socket, events, &hints).await;
+                if heard - start >= events.beat {
+                    (dropped, told) = (0, false);
+                }
+                closed = 0;
+                dropped += 1;
+                (end, dropped, LONGEST_OPENED)
+            }
+        };
+        if !std::mem::replace(&mut told, true) {
+            eprintln!(
+                "No messages about changes on put.io: {} Sync connects again and still checks on its schedule.",
+                end.why
+            );
+        }
+        let wait = events.retry * (1 << (failures - 1).min(16));
+        sleep(spread(wait.min(longest)).max(end.wait)).await;
+    }
+}
+
+/// Between half and all of this wait, so that not every Sync comes back at once.
+fn spread(wait: Duration) -> Duration {
+    let mut byte = [0];
+    let _ = getrandom::fill(&mut byte);
+    wait.mul_f64(0.5 + f64::from(byte[0]) / 510.0)
+}
+
+async fn open(
+    client: &reqwest::Client,
+    token: &AccessToken,
+) -> Result<WebSocketStream<Upgraded>, End> {
+    let failed = |_| End::from("No connection.");
+    let mut key = [0; 16];
+    getrandom::fill(&mut key).map_err(|_| End::from("No random numbers."))?;
+    let key = STANDARD.encode(key);
+    let request = client
+        .get(ADDRESS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, &key);
+    let reply = request.send().await.map_err(failed)?;
+    let text = |name| reply.headers().get(name)?.to_str().ok();
+    let accept = STANDARD.encode(Sha1::digest(key + ACCEPT));
+    if reply.status() != StatusCode::SWITCHING_PROTOCOLS
+        || text(header::SEC_WEBSOCKET_ACCEPT) != Some(&accept)
+    {
+        let wait = text(header::RETRY_AFTER).and_then(|wait| wait.parse().ok());
+        return Err(End {
+            why: "put.io refused the connection.",
+            wait: Duration::from_secs(wait.unwrap_or(0)).min(LONGEST_OPENED),
+        });
+    }
+    let stream = reply.upgrade().await.map_err(failed)?;
+    let config = WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(64 * 1024)
+        .max_message_size(Some(LARGEST))
+        .max_frame_size(Some(LARGEST));
+    let mut socket = WebSocketStream::from_raw_socket(stream, Role::Client, Some(config)).await;
+    let token = Message::text(token.expose());
+    let sent = socket.send(token).await;
+    sent.map_err(|_| End::from("The connection closed."))?;
+    Ok(socket)
+}
+
+/// Post what the messages name until the connection ends. Also return when put.io was last heard.
+async fn follow(
+    socket: &mut WebSocketStream<Upgraded>,
+    events: Events,
+    hints: &Hints,
+) -> (End, Instant) {
+    let mut heard = Instant::now();
+    // Messages from the time without a connection are lost.
+    let mut found = Found {
+        everything: true,
+        ..Found::default()
+    };
+    let (mut due, mut count, mut asked) = (heard + events.settle, 0, false);
+    let end = loop {
+        let now = Instant::now();
+        if due <= now {
+            if !found.is_empty() {
+                hints.post(std::mem::take(&mut found));
+            }
+            (due, count) = (now + events.settle, 0);
+        }
+        let silent = heard + events.beat * (1 + u32::from(asked));
+        if silent <= now {
+            let ping = socket.send(Message::Ping(Bytes::new()));
+            if asked || !matches!(timeout(events.beat, ping).await, Ok(Ok(()))) {
+                break "put.io does not answer.".into();
+            }
+            asked = true;
+            continue;
+        }
+        if count >= MANY {
+            sleep_until(due).await;
+            continue;
+        }
+        let until = if found.is_empty() {
+            silent
+        } else {
+            due.min(silent)
+        };
+        let Ok(message) = timeout_at(until, socket.next()).await else {
+            continue;
+        };
+        if matches!(message, Some(Ok(_))) {
+            (heard, asked) = (Instant::now(), false);
+        }
+        count += 1;
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                if let Some(named) = Found::read(&text) {
+                    if found.is_empty() {
+                        due = heard + events.settle;
+                    }
+                    found.add(named);
+                }
+            }
+            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == REFUSED => {
+                break End {
+                    why: "put.io refused the sign-in.",
+                    wait: LONGEST_OPENED,
+                };
+            }
+            Some(Ok(_)) => (),
+            Some(Err(Error::Capacity(_))) => break "A message is too large.".into(),
+            Some(Err(_)) | None => break "The connection closed.".into(),
+        }
+    };
+    if !found.is_empty() {
+        // A check also tells whether put.io still accepts the sign-in.
+        hints.post(found);
+    }
+    (end, heard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_names_an_item_or_everything_or_nothing() {
+        let everything = || Found {
+            everything: true,
+            ..Found::default()
+        };
+        let named = |id, parent| Found {
+            everything: false,
+            items: [(id, parent)].into(),
+        };
+        for (text, found) in [
+            (
+                r#"{"type":"file_create","value":{"id":5,"parent_id":3}}"#,
+                Some(named(5, Some(3))),
+            ),
+            (
+                r#"{"type":"file_move","value":{"id":5,"parent_id":3}}"#,
+                Some(named(5, Some(3))),
+            ),
+            (
+                r#"{"type":"file_update","value":{"id":5}}"#,
+                Some(named(5, None)),
+            ),
+            (
+                r#"{"type":"file_delete","value":{"id":5,"parent_id":3}}"#,
+                Some(named(5, Some(3))),
+            ),
+            (
+                r#"{"type":"file_create","value":{"id":5}}"#,
+                Some(everything()),
+            ),
+            (
+                r#"{"type":"file_move","value":{"id":5,"parent_id":null}}"#,
+                Some(everything()),
+            ),
+            (
+                r#"{"type":"file_other","value":{"id":5}}"#,
+                Some(everything()),
+            ),
+            (
+                r#"{"type":"file_delete","value":{"id":"5"}}"#,
+                Some(everything()),
+            ),
+            (r#"{"type":"file_update","value":[-5]}"#, Some(everything())),
+            (r#"{"type":"file_update"}"#, Some(everything())),
+            (r#"{"type":"transfer_update","value":{"id":5}}"#, None),
+            (r#"{"type":7}"#, None),
+            ("[]", None),
+            ("file_update", None),
+        ] {
+            assert_eq!(Found::read(text), found, "{text}");
+        }
+    }
+
+    #[test]
+    fn many_items_become_everything() {
+        let mut found = Found::default();
+        for id in 0..=MANY as u64 {
+            assert!(!found.everything);
+            found.add(Found {
+                everything: false,
+                items: [(id, None)].into(),
+            });
+        }
+        assert!(found.everything && found.items.is_empty());
+    }
+
+    #[test]
+    fn checks_get_rare_while_messages_keep_coming() {
+        let (start, second) = (Time::now(), Duration::from_secs(1));
+        let (mut hint, mut now, mut gaps) = (Hint::new(start), start, Vec::new());
+        assert_eq!(hint.at(), None);
+        for _ in 0..7 {
+            hint.note(now);
+            let at = hint.at().expect("a check");
+            now = now.max(at);
+            hint.checked(now, second / 10, 5 * second);
+            assert_eq!(hint.at(), None);
+            gaps.push((hint.calm - now).as_secs());
+        }
+        assert_eq!(gaps, [5, 10, 20, 40, 60, 60, 60]);
+        // Slow messages keep the gap, but the next check starts at once.
+        now += 90 * second;
+        hint.note(now);
+        assert!(hint.at().is_some_and(|at| at <= now));
+        hint.checked(now, second / 10, 5 * second);
+        assert_eq!(hint.calm - now, 60 * second);
+        now += 360 * second;
+        hint.note(now);
+        hint.checked(now, second / 10, 5 * second);
+        assert_eq!(hint.calm - now, 5 * second);
+        hint.note(now);
+        hint.checked(now, 240 * second, 5 * second);
+        assert_eq!(hint.calm - now, 2400 * second);
+    }
+}

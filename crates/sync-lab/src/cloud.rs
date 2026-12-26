@@ -1,3 +1,5 @@
+pub use crate::events::Frame;
+use crate::events::{self, SOCKET};
 use crate::library::{Content, Library, Node, ROOT};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Limited, channel::Channel};
@@ -14,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio_rustls::rustls::{ServerConfig, crypto::ring};
@@ -104,12 +106,16 @@ impl Drop for Chunk<'_> {
     }
 }
 
-struct State {
+pub(crate) struct State {
     library: Library,
-    token: String,
+    pub(crate) token: String,
+    pub(crate) frames: broadcast::Sender<Frame>,
+    /// Connections for messages that are open now, and all so far.
+    pub(crate) listeners: usize,
+    pub(crate) opened: usize,
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
-    unexpected: Vec<String>,
+    pub(crate) unexpected: Vec<String>,
     void: Vec<Fault>,
     armed: Option<(usize, Fault)>,
     uploads: Vec<Option<Session>>,
@@ -150,13 +156,15 @@ pub struct Cloud {
     server: Option<JoinHandle<()>>,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+pub(crate) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl Cloud {
     pub fn start(library: Library) -> io::Result<Self> {
-        let hosts = [API, UPLOAD, MEDIA, UPLOADED].map(String::from).to_vec();
+        let hosts = [API, UPLOAD, MEDIA, UPLOADED, SOCKET]
+            .map(String::from)
+            .to_vec();
         let signed = rcgen::generate_simple_self_signed(hosts).map_err(io::Error::other)?;
         let certificate = signed.cert.der().to_vec();
         let key = PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der());
@@ -178,6 +186,9 @@ impl Cloud {
         let state = Arc::new(Mutex::new(State {
             library,
             token: "lab-token".into(),
+            frames: broadcast::channel(16 * 1024).0,
+            listeners: 0,
+            opened: 0,
             codes: BTreeMap::new(),
             requests: Vec::new(),
             unexpected: Vec::new(),
@@ -341,6 +352,24 @@ impl Cloud {
     /// Drop every connection and refuse new ones, as when the machine has no network.
     pub fn set_offline(&self, offline: bool) {
         lock(&self.state).offline = offline;
+        if offline {
+            self.tell(Frame::Drop);
+        }
+    }
+
+    /// Do this on every open connection for messages.
+    pub fn tell(&self, frame: Frame) {
+        let _ = lock(&self.state).frames.send(frame);
+    }
+
+    /// How many connections for messages are open and signed in.
+    pub fn listeners(&self) -> usize {
+        lock(&self.state).listeners
+    }
+
+    /// Take the number of connections for messages that opened.
+    pub fn take_opened(&self) -> usize {
+        std::mem::take(&mut lock(&self.state).opened)
     }
 
     /// Close every request for file bytes without a reply.
@@ -446,6 +475,7 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, state: Arc<Mutex<State>>
             let _ = hyper::server::conn::http1::Builder::new()
                 .keep_alive(keeps)
                 .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
                 .await;
         });
     }
@@ -550,6 +580,13 @@ async fn answer(
 ) -> io::Result<Response<Channel<Bytes, io::Error>>> {
     if lock(&state).offline {
         return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    if request
+        .headers()
+        .get("Host")
+        .is_some_and(|host| host == SOCKET)
+    {
+        return events::accept(state, request);
     }
     let open = Open::new(&state);
     let (head, body) = request.into_parts();

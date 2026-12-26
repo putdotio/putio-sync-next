@@ -2,6 +2,7 @@ mod adding;
 mod catalog;
 mod clock;
 mod dispatch;
+mod events;
 mod find;
 mod state;
 mod transport;
@@ -14,6 +15,8 @@ mod tests;
 
 pub(super) use catalog::{Scope, is_gone};
 pub(super) use dispatch::Owner;
+pub use events::Events;
+pub(super) use events::{Found, Hint, Hints};
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, Session};
 use state::{LEFT, LOGOUT, State};
@@ -55,6 +58,9 @@ pub(super) struct Auth {
     next_login: Option<Instant>,
     /// The last known name of an account.
     named: Option<(u64, String)>,
+    /// The token of the current client.
+    token: Option<AccessToken>,
+    listener: Option<events::Listener>,
 }
 
 /// The credential cannot work again.
@@ -165,6 +171,8 @@ impl Auth {
             state: State::Trying(0),
             next_login: None,
             named: None,
+            token: None,
+            listener: None,
         }
     }
 
@@ -234,10 +242,13 @@ impl Auth {
         })
     }
 
-    /// Drop the credential of the current client and the name that came with it.
+    /// Drop the credential of the current client and its name. Also end its connection for changes
+    /// now, because the removal from the credential store can wait for the user.
     fn detach(&mut self) {
         self.client = Client::new(self.transport.clone(), None);
         self.named = None;
+        self.token = None;
+        self.listener = None;
     }
 
     /// End the session. Only the user can continue.
@@ -425,6 +436,7 @@ impl Auth {
             vault.save(&session, &token).map_err(storage)?;
         }
         self.client = client;
+        self.token = Some(token);
         self.state = State::Active(session);
         Ok(())
     }

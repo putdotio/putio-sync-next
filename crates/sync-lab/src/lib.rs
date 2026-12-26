@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod cloud;
+mod events;
 pub mod host;
 mod https;
 pub mod installed;
@@ -9,7 +10,7 @@ mod library;
 pub mod live;
 pub mod meter;
 
-pub use cloud::{ACCOUNT, Cloud, Fault, Link, WINDOW};
+pub use cloud::{ACCOUNT, Cloud, Fault, Frame, Link, WINDOW};
 pub use https::Https;
 pub use library::{Item, Library};
 
@@ -47,6 +48,8 @@ pub struct Lab {
     pub cloud: Cloud,
     /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
     pub downloads: Option<(usize, Duration)>,
+    /// Listen for messages about changes on put.io.
+    pub events: bool,
     program: PathBuf,
     root: TempDir,
 }
@@ -66,6 +69,7 @@ impl Lab {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
+            events: false,
             program: program.into(),
             root: TempDir::new_in(parent)?,
         };
@@ -114,6 +118,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
+            self.events,
             None,
             args,
         )
@@ -142,6 +147,7 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
+    events: bool,
     log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
@@ -162,6 +168,7 @@ fn launch(
         .env(host::SECRETS, home.join("secrets.json"))
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
+        .envs(events.then_some((host::EVENTS, "1")))
         .stdin(Stdio::piped());
     let lease = match log {
         Some(log) => {

@@ -56,6 +56,7 @@ impl Installed {
             .env(host::CERTIFICATE, home.join("ca.der"))
             .env(host::SECRETS, home.join("secrets.json"))
             .env(host::DOWNLOADS, "2 3600000")
+            .envs(self.lab.events.then_some((host::EVENTS, "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

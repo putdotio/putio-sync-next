@@ -146,6 +146,11 @@ impl Catalog {
         self.account
     }
 
+    /// Whether this item was listed, or is a folder above one that was.
+    pub fn holds(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
     /// Take the place of this folder from a newer listing.
     pub fn follow(&mut self, newer: &Self, folder: u64) {
         let node = newer.entries.get(&folder).map(|node| (folder, node));

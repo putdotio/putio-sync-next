@@ -169,6 +169,7 @@ fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result
     let mut downloads = Downloads::new(Some(Schedule {
         at_once: 1,
         every: HOUR,
+        events: None,
     }));
     for (date, kept) in [
         (None, true),

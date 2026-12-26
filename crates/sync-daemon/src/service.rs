@@ -21,7 +21,7 @@ const READERS: usize = 32;
 const BEAT: Duration = Duration::from_secs(5);
 
 mod auth;
-pub use auth::Network;
+pub use auth::{Events, Network};
 mod background;
 mod downloads;
 pub use downloads::Schedule;
