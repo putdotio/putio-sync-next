@@ -14,6 +14,7 @@ const CATALOG: &str = "crates/sync-daemon/src/service/auth/catalog.rs";
 const SERVICE: &str = "crates/sync-daemon/src/service.rs";
 const AUTH: &str = "crates/sync-daemon/src/service/auth/mod.rs";
 const DISPATCH: &str = "crates/sync-daemon/src/service/auth/dispatch.rs";
+const EVENTS: &str = "crates/sync-daemon/src/service/auth/events.rs";
 const REACH: &str = "crates/putio-sync/src/service.rs";
 const HOLD: &str = "crates/putio-sync/src/hold.rs";
 const VAULT: &str = "crates/sync-daemon/src/service/auth/vault.rs";
@@ -88,6 +89,8 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const NOTICED: &str = "a change on put.io arrives within seconds";
+const CALM: &str = "messages about changes never cause requests without end";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
@@ -1341,6 +1344,62 @@ const BUGS: &[Bug] = &[
         from: "(!same).then_some(",
         to: "(!same && false).then_some(",
         catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
+    },
+    Bug {
+        breaks: NOTICED,
+        name: "a new connection checks nothing",
+        file: EVENTS,
+        from: "        everything: true,\n        ..Found::default()\n    };\n    let (mut due",
+        to: "        everything: false,\n        ..Found::default()\n    };\n    let (mut due",
+        catch: Catch::Test("events", "a_lost_connection_returns_and_checks_what_it_missed"),
+    },
+    Bug {
+        breaks: NOTICED,
+        name: "a silent put.io is never noticed",
+        file: EVENTS,
+        from: "events.beat * (1 + u32::from(asked))",
+        to: "events.beat * 10_000",
+        catch: Catch::Test("events", "a_lost_connection_returns_and_checks_what_it_missed"),
+    },
+    Bug {
+        breaks: NOTICED,
+        name: "a change in an unknown folder is ignored",
+        file: DOWNLOADS,
+        from: " || !found.items.iter().all(placed)",
+        to: "",
+        catch: Catch::Test("events", "a_message_that_sync_cannot_place_checks_every_folder_and_changes_nothing"),
+    },
+    Bug {
+        breaks: CALM,
+        name: "messages without end check without a pause",
+        file: EVENTS,
+        from: "self.calm = now + gap.max(took * 10);",
+        to: "self.calm = now;",
+        catch: Catch::Test("events", "a_storm_of_messages_causes_few_checks_and_status_answers"),
+    },
+    Bug {
+        breaks: CALM,
+        name: "a message ends the wait of a refused file",
+        file: DOWNLOADS,
+        from: "if pair.check <= start {",
+        to: "if true {",
+        catch: Catch::Test("events", "messages_never_end_the_wait_of_a_refused_file"),
+    },
+    Bug {
+        breaks: CALM,
+        name: "new connections never wait longer",
+        file: EVENTS,
+        from: "(1 << (failures - 1).min(16))",
+        to: "(1 << (failures - 1).min(0))",
+        catch: Catch::Test("events", "a_server_that_drops_every_connection_is_asked_less_and_less"),
+    },
+    Bug {
+        breaks: ENDS,
+        name: "a sign-out keeps the connection for changes",
+        file: DISPATCH,
+        from: "_ => auth.listener = None,",
+        to: "_ => (),",
+        catch: Catch::Test("events", "stop_and_sign_out_end_the_connection"),
     },
 ];
 

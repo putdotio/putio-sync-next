@@ -98,6 +98,11 @@ impl Https {
         super::media::Media::new(self.client.clone(), deadlines, || self.now())
     }
 
+    /// The client itself, with its trust, timeouts and rule against redirects.
+    pub(super) fn client(&self) -> Client {
+        self.client.clone()
+    }
+
     pub(super) fn uploads_allowed(&self) -> bool {
         self.isolated
     }

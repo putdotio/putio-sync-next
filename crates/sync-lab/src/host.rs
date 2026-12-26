@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
-use sync_daemon::{Network, Schedule};
+use sync_daemon::{Events, Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 /// The [`ROUTE`] of a live check: public DNS and certificates, as in the shipped program.
@@ -23,6 +23,15 @@ pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
+/// Set to listen for messages about changes. A live check always listens, as the shipped program.
+pub const EVENTS: &str = "SYNC_LAB_EVENTS";
+/// Short times, so that a test sees every wait.
+const QUICK: Events = Events {
+    settle: Duration::from_millis(200),
+    gap: Duration::from_millis(300),
+    beat: Duration::from_millis(500),
+    retry: Duration::from_millis(100),
+};
 
 /// Set when standard output is a socket that the parent holds.
 pub const LEASE: &str = "SYNC_LAB_LEASE";
@@ -71,12 +80,17 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
-    let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
+    let mut downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
     let secrets = setting(SECRETS)?;
     if secrets != SYSTEM {
         keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
     }
-    if setting(ROUTE)? == LIVE {
+    let live = setting(ROUTE)? == LIVE;
+    if let Some(schedule) = &mut downloads {
+        let quick = env::var_os(EVENTS).map(|_| QUICK);
+        schedule.events = if live { Some(Events::SHIPPED) } else { quick };
+    }
+    if live {
         return Ok(Network {
             downloads,
             ..Client::builder().into()
@@ -118,6 +132,7 @@ fn schedule(text: &str) -> io::Result<Option<Schedule>> {
     Ok(Some(Schedule {
         at_once: at_once.parse().map_err(io::Error::other)?,
         every: Duration::from_millis(every.parse().map_err(io::Error::other)?),
+        events: None,
     }))
 }
 

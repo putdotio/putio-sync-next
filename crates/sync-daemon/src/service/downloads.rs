@@ -1,7 +1,7 @@
 //! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
 //! time. Workers fetch and check bytes, and write only private staged files.
 
-use super::auth::{Owner, Route, is_gone};
+use super::auth::{Events, Found, Hint, Hints, Owner, Route, is_gone};
 use super::folders::path;
 use super::pace::Pace;
 use super::problems::{denied, explain, missing_folder, problem, read_only, trouble};
@@ -34,6 +34,8 @@ pub struct Schedule {
     pub at_once: usize,
     /// How often to look for changes on put.io.
     pub every: Duration,
+    /// How to hear of changes before that. `None` only looks on schedule.
+    pub events: Option<Events>,
 }
 
 impl Schedule {
@@ -41,6 +43,7 @@ impl Schedule {
     pub const SHIPPED: Self = Self {
         at_once: 4,
         every: Duration::from_secs(900),
+        events: Some(Events::SHIPPED),
     };
 }
 
@@ -81,6 +84,7 @@ pub(super) struct Pair {
     /// Where the put.io folder was at the last check.
     place: Option<PathBuf>,
     check: Instant,
+    hint: Hint,
     pub checks: Backoff,
     /// Compare the folders again at this time.
     survey: Option<Instant>,
@@ -112,6 +116,7 @@ impl Pair {
             source: None,
             place: None,
             check: Instant::now(),
+            hint: Hint::new(Instant::now()),
             checks: Backoff::default(),
             survey: None,
             surveys: Backoff::default(),
@@ -134,9 +139,8 @@ impl Pair {
     }
 
     fn wanted_check(&self) -> Instant {
-        self.checks
-            .until
-            .map_or(self.check, |at| at.max(self.check))
+        let at = self.hint.at().map_or(self.check, |at| at.min(self.check));
+        self.checks.until.map_or(at, |until| until.max(at))
     }
 
     pub fn next_check(&self, quiet: Instant) -> Instant {
@@ -372,6 +376,8 @@ pub(super) struct Downloads {
     running: HashMap<Id, Worker>,
     ended: VecDeque<Result<(Id, Fetched), JoinError>>,
     pub(super) offline: Backoff,
+    hints: Hints,
+    found: Found,
     /// Checks wait until downloads had as much time as the last check.
     pub(super) quiet: Instant,
     /// The pair whose file started last. Others go first.
@@ -397,6 +403,8 @@ impl Downloads {
             running: HashMap::new(),
             ended: VecDeque::new(),
             offline: Backoff::default(),
+            hints: Hints::default(),
+            found: Found::default(),
             quiet: Instant::now(),
             last: String::new(),
             surveyed: false,
@@ -468,14 +476,31 @@ impl Downloads {
         self.check_now(name);
     }
 
-    /// Ready once a worker ended.
+    /// Check the folder pairs that hold what the messages named. Something that is in no known
+    /// folder can be anywhere.
+    fn hear(&mut self) {
+        let found = std::mem::take(&mut self.found);
+        let holds = |pair: &Pair, (id, parent): &(u64, Option<u64>)| {
+            let known = pair.source.as_ref().map(|source| &source.catalog);
+            known.is_some_and(|known| known.holds(*id) || parent.is_some_and(|id| known.holds(id)))
+        };
+        let placed = |item| self.pairs.values().any(|pair| holds(pair, item));
+        let everything = found.everything || !found.items.iter().all(placed);
+        for pair in self.pairs.values_mut() {
+            if everything || found.items.iter().any(|item| holds(pair, item)) {
+                pair.hint.note(Instant::now());
+            }
+        }
+    }
+
+    /// Ready once a worker ended or put.io told of changes.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self.workers.poll_join_next_with_id(cx) {
             Poll::Ready(Some(ended)) => {
                 self.ended.push_back(ended);
                 Poll::Ready(())
             }
-            _ => Poll::Pending,
+            _ => self.hints.poll(cx).map(|found| self.found.add(found)),
         }
     }
 
@@ -495,6 +520,7 @@ impl Downloads {
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
+        owner.listen(account.and(schedule.events), &self.hints, runtime);
         let ended = self.ended.pop_front();
         if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
             self.settle(profile, ended)?;
@@ -504,6 +530,7 @@ impl Downloads {
             return Ok(None);
         };
         self.reload(profile, account)?;
+        self.hear();
         let waiting = |pair: &Pair| pair.next_check(self.quiet);
         let due = self
             .pairs
@@ -644,11 +671,16 @@ impl Downloads {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
-                pair.check = Instant::now() + schedule.every;
                 pair.checks = Backoff::default();
+                let gap = schedule.events.map_or(LONGEST, |events| events.gap);
+                pair.hint.checked(Instant::now(), start.elapsed(), gap);
+                // A message neither delays the check on schedule nor ends the wait of a file.
+                if pair.check <= start {
+                    pair.check = Instant::now() + schedule.every;
+                    pair.later.values_mut().for_each(Backoff::end);
+                }
                 pair.survey = Some(Instant::now());
                 pair.surveys = Backoff::default();
-                pair.later.values_mut().for_each(Backoff::end);
                 self.route = Some(route);
                 self.offline = Backoff::default();
             }

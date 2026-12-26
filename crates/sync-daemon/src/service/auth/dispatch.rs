@@ -1,8 +1,9 @@
 use super::catalog::{Gone, lost};
+use super::events::Listener;
 use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
 use crate::service::{folders::path, handle};
-use putio_sdk::FileId;
+use putio_sdk::{AccessToken, FileId};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -289,6 +290,30 @@ impl Owner {
             warn(snapshot, "Not signed in. Sync signs in after start.".into());
         } else if let Some(reason) = auth.why() {
             warn(snapshot, reason);
+        }
+    }
+
+    /// Listen for changes on put.io while someone is signed in. `None` ends the connection.
+    pub(in crate::service) fn listen(
+        &mut self,
+        events: Option<super::Events>,
+        hints: &super::Hints,
+        runtime: &tokio::runtime::Runtime,
+    ) {
+        let Some(auth) = &mut self.auth else {
+            return;
+        };
+        match (events, &auth.token) {
+            (Some(events), Some(token)) if auth.listener.is_none() => {
+                let Ok(token) = AccessToken::new(token.expose().to_owned()) else {
+                    return;
+                };
+                let (transport, hints) = (&auth.transport, hints.clone());
+                let listener = Listener::start(transport, token, events, hints, runtime);
+                auth.listener = Some(listener);
+            }
+            (Some(_), Some(_)) => (),
+            _ => auth.listener = None,
         }
     }
 
