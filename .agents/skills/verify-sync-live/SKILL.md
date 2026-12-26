@@ -1,6 +1,6 @@
 ---
 name: verify-sync-live
-description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, and updates a file that put.io replaced. Use before a release, and after changes to media requests, redirects, resume, staging or new file IDs that already pass in the offline lab.
+description: Verify with a real put.io test account that the daemon downloads, survives a kill and a Stop, resumes, updates a file that put.io replaced, and notices a new file without a command. Use before a release, and after changes to media requests, redirects, resume, staging, new file IDs or the connection for changes that already pass in the offline lab.
 ---
 
 # Verify downloads with a real account
@@ -22,6 +22,8 @@ Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, righ
 | Files | 3 of 3 match by SHA-256, no second copy |
 | put.io folder | unchanged by Sync, then deleted |
 
+The steps for the connection for changes and for the answers about old IDs have not run yet. They add at least three minutes.
+
 ## Run
 
 1. Use a test account, never a personal one.
@@ -34,6 +36,7 @@ Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, righ
 
 - Run one check at a time.
 - The run changes only the folder that it created. Never widen that.
+- Change nothing else on the account during the run. Other messages hide whether put.io answers pings.
 - Never empty the Trash, change account settings or delete by name.
 - Never send a create, upload, overwrite, rename, move or delete again after an unclear answer. Look for the unique name.
 
@@ -44,6 +47,12 @@ Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, righ
 - A new version of a synced file replaces the local one, without a second copy or a new download of the other files.
 - Every SHA-256 matches, and the put.io folder is unchanged after each download.
 - A file that is renamed or moved on put.io keeps its ID, and Sync moves the same local file without a download.
+- A new file arrives without a command, long before the next check on schedule.
+
+It only reports, and does not judge:
+
+- If the connection for changes stays open for three quiet minutes. Sync ends it after a minute without a word from put.io.
+- What kind of answer put.io gives about the ID of an overwritten file and of a deleted one.
 
 ## Does not prove
 
@@ -53,6 +62,8 @@ Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, righ
 | A new version of a file that was edited here or is still downloading | use `verify-sync-lab` |
 | A folder that was created again with a new ID | use `verify-sync-lab` |
 | Sign-in and the system credential store | use `verify-native-vault` |
+| That put.io answered a ping, and did not send something else | not told apart |
+| What a deletion on put.io does here | Sync has ended before it |
 | Uploads by Sync, two-way folders, a second drive | not run |
 | Other files on the account | not compared |
 | Outages, damaged bytes, full drives | use `verify-sync-lab` |
@@ -69,6 +80,9 @@ Last green run, 24 December 2026, 99 seconds. It ran on the branch of #277, righ
 | `put.io kept ID` | Not a failure. The run did not show that Sync follows a new ID. Report it |
 | `was not replaced` | The check before the overwrite found something unexpected. Nothing was overwritten. Look at the folder by hand |
 | `did not finish the new version` | The old bytes stayed, or the download was slow. Read `daemon.log` |
+| `did not notice the new file` | No message came, Sync did not understand it, or the check after it failed. Read `daemon.log` |
+| `The connection for changes ended` | Not a failure. Sync connects again, but later each time. A reconnection can also explain the new file. Report the reason |
+| `was not deleted` | The check before the delete found something unexpected. Nothing was deleted. Look at the folder by hand |
 | `can be a second copy` | The new version can be a second copy, as before Sync followed new IDs |
 | `another file again` | The new version caused a download that is not needed |
 | `No clear answer` | A reply was lost. The run looks for the result and does not repeat the change |

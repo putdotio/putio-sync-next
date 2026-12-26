@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_lab::live::{End, Live, Step};
-use sync_lab::{Cloud, Fault, Library, Link, host};
+use sync_lab::{Cloud, Fault, Frame, Library, Link, host};
 use tempfile::TempDir;
 
 /// Requests that change something: folders created, uploads started, uploads sent, items deleted.
@@ -28,6 +28,8 @@ struct Case {
     cloud: Cloud,
     live: Live,
     base: TempDir,
+    /// Whether put.io tells Sync about the file that nobody asks it to look for.
+    tells: Cell<bool>,
     before: Vec<(u64, u64, String)>,
     lines: RefCell<Vec<String>>,
     requests: RefCell<Vec<String>>,
@@ -71,11 +73,13 @@ impl Case {
         (live.killed, live.stopped, live.kib) = (4 << 20, 4 << 20, 384);
         live.limit = Duration::from_secs(120);
         live.update = Duration::from_secs(10);
+        live.quiet = Duration::from_secs(3);
         Ok(Self {
             before: items(&cloud),
             cloud,
             live,
             base: TempDir::new()?,
+            tells: Cell::new(true),
             lines: RefCell::default(),
             requests: RefCell::default(),
         })
@@ -91,6 +95,10 @@ impl Case {
             .live
             .run(self.base.path(), &self.cloud.token(), &mut |step, line| {
                 self.say(line);
+                if step == Step::Unasked && self.tells.get() {
+                    let text = r#"{"type":"file_create","value":{}}"#;
+                    self.cloud.tell(Frame::Text(text.into()));
+                }
                 on(step);
             });
         self.check_secrets()?;
@@ -223,8 +231,13 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     })?;
     assert_eq!(end, End::Passed);
     assert_eq!(*sizes.borrow(), [64 * 1024, 96 * 1024]);
-    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 5, 5, 2]);
     assert!(case.untouched());
+    assert!(case.said("stayed open for 3 quiet seconds"));
+    assert!(case.said("noticed a new file without a command"));
+    for what in ["overwritten", "deleted"] {
+        assert!(case.said(&format!("ID of the {what} file, put.io answers: an error.")));
+    }
     assert!(case.said("Revision c0ffee"));
     assert_eq!(case.places(), [1, 1]);
     let renamed = renamed.borrow();
@@ -239,7 +252,7 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let requests = case.requests();
     let media = requests.iter().filter(|r| r.contains("s1.put.io"));
     let (whole, rest): (Vec<_>, Vec<_>) = media.partition(|r| r.ends_with(" bytes=0-"));
-    assert_eq!((whole.len(), rest.len()), (4, 2), "{requests:?}");
+    assert_eq!((whole.len(), rest.len()), (5, 2), "{requests:?}");
     Ok(())
 }
 
@@ -346,15 +359,16 @@ fn lost_replies_cause_no_second_submission() -> io::Result<()> {
         Step::Upload => case.cloud.fail(1, Fault::LostReply),
         Step::Replace => case.cloud.fail(3, Fault::LostReply),
         Step::Rename | Step::Move => case.cloud.fail(CHECKS, Fault::LostReply),
+        Step::Trash => case.cloud.fail(2, Fault::LostReply),
         _ => (),
     })?;
     assert_eq!(end, End::Passed);
-    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 5, 5, 2]);
     assert_eq!(case.places(), [1, 1]);
     assert!(case.untouched());
     let lines = case.lines.borrow();
     let unclear = lines.iter().filter(|line| line.contains("No clear answer"));
-    assert_eq!(unclear.count(), 9);
+    assert_eq!(unclear.count(), 11);
     Ok(())
 }
 
@@ -556,6 +570,48 @@ fn a_daemon_that_writes_a_moved_file_again_fails() -> io::Result<()> {
     assert_eq!(end, End::Failed);
     assert!(case.said("wrote a file again after the move"));
     assert_eq!(case.places(), [1, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_hears_nothing_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    case.tells.set(false);
+    assert_eq!(case.run(|_| ())?, End::Failed);
+    assert!(case.said("did not notice the new file within 10 s"));
+    assert_eq!(case.changes(), [2, 5, 5, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_connection_that_put_io_leaves_silent_is_reported() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Quiet {
+            case.cloud.tell(Frame::Silence);
+        }
+    })?;
+    assert_eq!(end, End::Passed);
+    assert!(case.said("ended in 3 quiet seconds: put.io does not answer."));
+    assert!(!case.said("stayed open"));
+    Ok(())
+}
+
+#[test]
+fn no_delete_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Trash {
+            let (id, ..) = case.remote("noticed.bin").unwrap();
+            let other = case.cloud.library(|library| library.overwrite(id, 10));
+            other.unwrap();
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("does not hold exactly this file") && case.said("was not deleted"));
+    assert_eq!(case.changes(), [2, 5, 5, 1]);
     assert!(case.untouched());
     Ok(())
 }
@@ -767,7 +823,9 @@ fn a_refused_token_changes_nothing() -> io::Result<()> {
 
 #[test]
 fn a_slow_sign_in_does_not_hide_a_resume() -> io::Result<()> {
-    let case = Case::new()?;
+    let mut case = Case::new()?;
+    // After a slow check, Sync waits longer before a message starts the next one.
+    case.live.update = Duration::from_secs(60);
     let slow = |delay| {
         case.cloud.set_link(Link {
             delay: Duration::from_millis(delay),

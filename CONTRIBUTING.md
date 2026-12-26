@@ -107,12 +107,14 @@ Pipe one API token from a secret manager. Never put it in an argument.
 YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account
 ```
 
-The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads three files (28 MiB) into it.
+The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads four files (28 MiB) into it.
 It kills the daemon in one download, stops Sync in another, and requires that both resume and that every SHA-256 matches.
 Then it uploads a new version over the smallest file. It requires that the local file gets the new bytes, without a second copy or a second download of the other files.
 It says if put.io gave the new version another ID. Right before the overwrite, the rename and the move, it checks that the root folder and the run's folder hold exactly the expected items.
 Then it renames the first file on put.io, and moves it into a new folder inside the run's folder. Each time it requires that Sync moves the same local file and downloads nothing.
-At the end it deletes that folder, which can stay in the Trash, like the replaced file. It sends each change once. After a lost reply it looks for the unique name.
+Then it changes nothing for three minutes, and says if the connection for changes stayed open. It uploads the fourth file and requires that Sync gets it without a command, within two minutes.
+It deletes that file by its ID. It says what put.io answers about the ID of the overwritten file and of the deleted one.
+At the end it deletes that folder, which can stay in the Trash, like the replaced file and the deleted one. It sends each change once. After a lost reply it looks for the unique name.
 Everything on this computer is in a private temporary directory. The run does not use your Sync profile or credential store.
 
 Exit `0` means that it passed and cleaned up. Exit `1` means that a check or the cleanup failed, and keeps the run directory.

@@ -30,6 +30,8 @@ pub const SCHEDULE: (usize, Duration) = (Schedule::SHIPPED.at_once, Schedule::SH
 const PAIR: &str = "live";
 const RECORD: &str = "folder.json";
 const LOG: &str = "daemon.log";
+/// The daemon logs this before the reason when its connection for changes ends.
+const UNHEARD: &str = "No messages about changes on put.io: ";
 const SMALL: u64 = 64 * 1024;
 /// The new version of the small file has another size.
 const REPLACED: u64 = 96 * 1024;
@@ -74,6 +76,12 @@ pub enum Step {
     /// A file is in the folder, and its bytes are not compared yet.
     Arrived,
     Checked,
+    /// Nothing happens on put.io from now on.
+    Quiet,
+    /// A new file is on put.io, and nobody tells the daemon to look.
+    Unasked,
+    /// One file of the run goes to the Trash.
+    Trash,
     Delete,
     Deleted,
     Problem,
@@ -100,6 +108,8 @@ pub struct Live {
     pub kib: u32,
     /// Time for the daemon to download the new version of the small file, and to follow each other change.
     pub update: Duration,
+    /// How long nothing happens on put.io, to see if the connection for changes stays open.
+    pub quiet: Duration,
     /// Time for everything except the cleanup.
     pub limit: Duration,
     /// Set this to end the run early. It still cleans up.
@@ -266,7 +276,8 @@ impl Live {
             stopped: 12 << 20,
             kib: 512,
             update: Duration::from_secs(120),
-            limit: Duration::from_secs(600),
+            quiet: Duration::from_secs(180),
+            limit: Duration::from_secs(900),
             stop: Arc::default(),
         }
     }
@@ -574,7 +585,6 @@ impl Run<'_, '_> {
         self.unchanged(folder, &listed)?;
 
         self.upload(folder, "stopped.bin", self.live.stopped)?;
-        let listed = self.listed(folder)?;
         let start = Instant::now();
         self.call(
             &daemon,
@@ -589,6 +599,8 @@ impl Run<'_, '_> {
         let size = self.live.stopped;
         let text = format!("Stopped Sync at {} of {}.", mib(part.size), mib(size));
         (self.say)(Step::Stopped, &text);
+        // put.io can take longer to list the checksum than the daemon needs for the file.
+        let listed = self.listed(folder)?;
         let proof = Proof::new(part, self.live.kib);
         self.call(&daemon, Command::Start)?;
         self.resumed(&daemon, 2, proof)?;
@@ -619,6 +631,118 @@ impl Run<'_, '_> {
         let listed = self.changed(&daemon, folder, Change::Rename, &listed)?;
         self.create_inner(folder)?;
         self.changed(&daemon, folder, Change::Move, &listed)?;
+
+        self.stay_quiet()?;
+        self.notice(folder)?;
+        let listed = self.listed(folder)?;
+        daemon.kill()?;
+        self.trash(3, &listed)
+    }
+
+    /// Why the daemon lost its connection for changes, in its own fixed words.
+    fn unheard(&self) -> io::Result<Vec<String>> {
+        let log = fs::read(self.home.join(LOG))?;
+        let log = String::from_utf8_lossy(&log);
+        let reasons = log.lines().filter_map(|line| {
+            let (reason, _) = line.strip_prefix(UNHEARD)?.split_once(" Sync connects")?;
+            Some(reason.to_owned())
+        });
+        Ok(reasons.collect())
+    }
+
+    /// Say if the connection for changes survives a time without messages. The daemon ends it when
+    /// put.io is silent and does not answer a ping.
+    fn stay_quiet(&mut self) -> io::Result<()> {
+        let time = self.live.quiet.as_secs();
+        let text = format!("Changing nothing on put.io for {time} s.");
+        (self.say)(Step::Quiet, &text);
+        let before = self.unheard()?;
+        self.remote.sleep(self.live.quiet)?;
+        let after = self.unheard()?;
+        let text = match (before.last(), after.get(before.len())) {
+            (_, Some(reason)) => {
+                format!("The connection for changes ended in {time} quiet seconds: {reason}")
+            }
+            (Some(reason), None) => format!(
+                "The connection for changes had ended before the quiet time, so this run cannot tell if put.io answers pings: {reason}"
+            ),
+            (None, None) => format!(
+                "The connection for changes stayed open for {time} quiet seconds. put.io answers pings, or sent something else."
+            ),
+        };
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
+        Ok(())
+    }
+
+    /// Upload one file, and require that it arrives although nobody asks the daemon to look. The
+    /// next check on schedule is later than `update`.
+    fn notice(&mut self, folder: FileId) -> io::Result<()> {
+        let sample = self.samples.len();
+        self.upload(folder, "noticed.bin", SMALL)?;
+        let start = Instant::now();
+        (self.say)(Step::Unasked, "Waiting for Sync, without a command.");
+        while !self.arrived(sample)? {
+            if start.elapsed() >= self.live.update {
+                return Err(fault(format!(
+                    "Sync did not notice the new file within {} s.",
+                    self.live.update.as_secs()
+                )));
+            }
+            self.late()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        let text = format!(
+            "Sync noticed a new file without a command and had it after {:.1} s. It checks on schedule every {} s.",
+            start.elapsed().as_secs_f64(),
+            SCHEDULE.1.as_secs()
+        );
+        self.compare(start)?;
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
+        Ok(())
+    }
+
+    /// Delete one file of this run by its ID, as a user does, and say what put.io answers about it
+    /// then.
+    fn trash(&mut self, sample: usize, before: &[File]) -> io::Result<()> {
+        let name = self.samples[sample].name.clone();
+        let refuse = |why: &str| fault(format!("{why} {name} was not deleted."));
+        let folder = self
+            .record
+            .owns(&name)
+            .ok_or_else(|| refuse("The name or the folder is not of this run."))?;
+        let file = before.iter().find(|file| file.name == name);
+        let id = file.ok_or_else(|| refuse("The file is not listed."))?.id;
+        (self.say)(Step::Trash, &format!("Deleting {name}."));
+        holds(
+            self.remote,
+            &self.record.name,
+            folder,
+            &[(id, &name, false)],
+        )
+        .map_err(|error| refuse(&error.to_string()))?;
+        match self.remote.delete(id.get()) {
+            Ok(()) => (),
+            Err(Trouble::Refused(why)) => return Err(fault(why)),
+            Err(Trouble::Unclear(why)) => {
+                let text = format!("No clear answer: {why} Looking, without sending it again.");
+                (self.say)(Step::Problem, &text);
+            }
+        }
+        let gone = self.remote.look(LOOKS, |remote| {
+            Ok(remote.named(folder, &name)?.is_empty().then_some(()))
+        })?;
+        gone.ok_or_else(|| fault("put.io still lists the deleted file."))?;
+        self.ask(id, folder, "deleted")
+    }
+
+    /// Say what put.io answers about the ID of a file that is no longer listed.
+    fn ask(&mut self, id: FileId, folder: FileId, what: &str) -> io::Result<()> {
+        let answer = self.remote.answer(id, folder)?;
+        let text = format!("Asked for the ID of the {what} file, put.io answers: {answer}.");
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
         Ok(())
     }
 
@@ -678,7 +802,7 @@ impl Run<'_, '_> {
             self.home,
             &route,
             Some(SCHEDULE),
-            false,
+            true,
             Some(log),
             &["--token-stdin"],
         )?
@@ -890,6 +1014,9 @@ impl Run<'_, '_> {
         };
         (self.say)(Step::Replaced, &text);
         self.summary.push(text);
+        if old != new {
+            self.ask(FileId::new(old), folder, "overwritten")?;
+        }
         Ok(listed)
     }
 
