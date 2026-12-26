@@ -16,7 +16,7 @@ unicode-normalization = "0.1"
 getrandom = "0.4"
 globset = "0.4"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "fallible_uint"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]

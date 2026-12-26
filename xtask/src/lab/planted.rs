@@ -32,6 +32,7 @@ const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
 const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
+const ACCESS_FILE: &str = "crates/sync-core/src/profile/operation/access.rs";
 const REMOVALS: &str = "crates/sync-core/src/profile/operation/removals.rs";
 const SUCCESSORS: &str = "crates/sync-core/src/profile/journal/successors.rs";
 const MEDIA: &str = "crates/sync-daemon/src/service/auth/media.rs";
@@ -88,9 +89,44 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const ACCESS: &str =
+    "a downloaded file has the access of any new file there, and only once it is whole";
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: ACCESS,
+        name: "a downloaded file stays private",
+        file: OPERATION,
+        from: "                    self.give_access(&op, &scratch, &poll.dir, file)?;\n",
+        to: "",
+        catch: Catch::Test("access", "a_download_has_the_access_of_any_new_file_in_its_folder"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a part of a file has the access of a whole one",
+        file: OPERATION,
+        from: "            Mode::RUSR | Mode::WUSR,\n",
+        to: "            Mode::RUSR | Mode::WUSR | Mode::RGRP,\n",
+        catch: Catch::Test("access", "a_kill_around_the_change_of_access_changes_nothing"),
+    },
+    Bug {
+        breaks: ACCESS,
+        name: "a new version loses the access of the old one",
+        file: ACCESS_FILE,
+        from: "(old.mode() & 0o777, old.gid())",
+        to: "(0o600, old.gid())",
+        catch: Catch::Test("access", "a_new_version_keeps_the_access_of_the_old_file"),
+    },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: ACCESS,
+        name: "an ACL that cannot be copied counts as none",
+        file: ACCESS_FILE,
+        from: "if copied == Ok(false) {",
+        to: "if copied != Ok(true) {",
+        catch: Catch::Test("access", "a_download_stays_private_when_its_acl_cannot_be_copied"),
+    },
     Bug {
         breaks: APPLIED,
         name: "a file that arrives ends every preview",
@@ -1320,6 +1356,46 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: LOGIN,
+        name: "a start at login that autostart off ended comes back",
+        file: REACH,
+        from: "self.profile.join(TURNED_OFF).exists()",
+        to: "false && self.profile.join(TURNED_OFF).exists()",
+        catch: Catch::Test("autostart", "a_start_at_login_that_was_turned_off_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart on starts a stopped Sync",
+        file: REACH,
+        from: "let running = self.ask(Command::Snapshot)?.is_some();",
+        to: "self.start()?;\n        let running = true;",
+        catch: Catch::Test("autostart", "turning_it_on_never_starts_a_sync_that_does_not_run"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart off ends the service before it saves the choice",
+        file: REACH,
+        from: "saved.map_err(|error| self.unusable(&reason(&error)))?;\n        self.forget_promise();",
+        to: "login.remove()?;\n        saved.map_err(|error| self.unusable(&reason(&error)))?;",
+        catch: Catch::Test("autostart", "a_choice_that_sync_cannot_save_changes_nothing"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart on keeps a service that systemd does not start",
+        file: REACH,
+        from: "let result = if running {\n            self.hand_over()",
+        to: "let result = if running {\n            self.install()",
+        catch: Catch::Test("autostart", "autostart_on_leaves_no_service_that_systemd_does_not_start"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "a Sync with a piped token goes to systemd",
+        file: "crates/putio-sync/src/autostart.rs",
+        from: ".any(|arg| arg == b\"--token-stdin\")",
+        to: ".any(|arg| arg == b\"--never\")",
+        catch: Catch::Test("autostart", "a_sync_with_a_piped_token_is_never_handed_over"),
+    },
+    Bug {
+        breaks: LOGIN,
         name: "a signal ends the handover halfway",
         file: HOLD,
         from: "libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), &mut earlier)",
@@ -1330,8 +1406,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "start leaves a killed handover as it is",
         file: REACH,
-        from: "self.own && self.profile.join(PROMISE).exists()",
-        to: "false && self.own && self.profile.join(PROMISE).exists()",
+        from: "self.profile.join(PROMISE).exists()",
+        to: "false && self.profile.join(PROMISE).exists()",
         catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
     },
     Bug {
