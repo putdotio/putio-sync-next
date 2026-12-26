@@ -32,12 +32,16 @@ const FOURTH: &str = "00000000000000000000000000000004";
 const MOVIE: &str = "movie.mp4";
 const INITIAL: &str = "download_limit_kib = 100\n";
 
-fn first_download(case: &Case) -> io::Result<String> {
-    let snapshot = case.call(Command::RescanLocal {
+fn rescan_films() -> Command {
+    Command::RescanLocal {
         account: 7,
         revision: 2,
         name: "films".into(),
-    })?;
+    }
+}
+
+fn first_download(case: &Case) -> io::Result<String> {
+    let snapshot = case.call(rescan_films())?;
     let op = snapshot.operation.expect("first download");
     assert_eq!(op.remote, 2);
     assert_eq!(op.outcome, Outcome::Committed);
@@ -450,8 +454,19 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Replacement {
+    Manual,
+    Automatic,
+}
+
 #[test]
 fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()> {
+    check_replacements(Replacement::Manual)?;
+    check_replacements(Replacement::Automatic)
+}
+
+fn check_replacements(mode: Replacement) -> io::Result<()> {
     for (phase, before, expected) in [
         ("Intent", 0, Outcome::Intent),
         ("Allocated", 1, Outcome::Allocated),
@@ -467,52 +482,100 @@ fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()>
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = match mode {
+            Replacement::Manual => {
+                case.commit(FIRST, 2)?;
+                FIRST.to_owned()
+            }
+            Replacement::Automatic => first_download(&case)?,
+        };
         case.files(&[(2, MOVIE, b"new")])?;
         let remote = fs::read(case.root.join("replica.json"))?;
-        let mut commands = [
-            prepare(SECOND, 2),
-            op(SECOND, Step::Stage),
-            op(SECOND, Step::Verify),
-            commit(SECOND),
-        ]
-        .into_iter();
-        for _ in 0..before {
-            case.call(commands.next().unwrap())?;
-        }
-        case.crash(owner, phase, commands.next().unwrap())?;
+        let request = match mode {
+            Replacement::Manual => {
+                let mut commands = [
+                    prepare(SECOND, 2),
+                    op(SECOND, Step::Stage),
+                    op(SECOND, Step::Verify),
+                    commit(SECOND),
+                ]
+                .into_iter();
+                for _ in 0..before {
+                    case.call(commands.next().unwrap())?;
+                }
+                case.crash(owner, phase, commands.next().unwrap())?;
+                SECOND.to_owned()
+            }
+            Replacement::Automatic => {
+                case.crash(owner, phase, rescan_films())?;
+                sync_core::profile::Profile::open(&case.root)?
+                    .latest(7)?
+                    .expect(phase)
+                    .id
+            }
+        };
+        assert_ne!(request, first, "{mode:?} {phase}");
         let target = case.local.join(MOVIE);
-        let backup = case.root.join(format!("{SECOND}.previous"));
+        let backup = case.root.join(format!("{request}.previous"));
+        let stage = case.root.join(format!("{request}.stage"));
         if matches!(phase, "Installed" | "Recording" | "Committed") {
             assert_eq!(fs::read(&target)?, b"new");
             assert_eq!(fs::read(&backup)?, b"old");
+            assert!(!stage.try_exists()?);
         } else if matches!(phase, "Backup" | "BeforeInstall") {
             assert!(!target.try_exists()?);
             assert_eq!(fs::read(&backup)?, b"old");
-            assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+            assert_eq!(fs::read(&stage)?, b"new");
         } else {
             assert_eq!(fs::read(&target)?, b"old");
+            assert!(!backup.try_exists()?);
+            match phase {
+                "Intent" => assert!(!stage.try_exists()?),
+                "Allocated" => assert!(fs::read(&stage)?.is_empty()),
+                _ => assert_eq!(fs::read(&stage)?, b"new"),
+            }
         }
         let restarted = case.start()?;
-        let snapshot = case.call(op(SECOND, Step::Inspect))?;
-        assert_eq!(snapshot.operation.unwrap().outcome, expected, "{phase}");
+        let snapshot = case.call(op(&request, Step::Inspect))?;
+        assert_eq!(
+            snapshot.operation.unwrap().outcome,
+            expected,
+            "{mode:?} {phase}"
+        );
         if expected == Outcome::Ambiguous {
             assert!(snapshot.warning.is_none(), "{phase}");
-            assert!(case.call(op(SECOND, Step::Cancel)).is_err());
+            assert!(case.call(op(&request, Step::Cancel)).is_err());
         }
-        assert_eq!(case.status(prepare(SECOND, 2))?, expected);
-        case.call(op(SECOND, Step::Stage))?;
-        case.call(op(SECOND, Step::Verify))?;
-        let state = case.status(commit(SECOND))?;
+        let (state, recovered) = match mode {
+            Replacement::Manual => {
+                assert_eq!(case.status(prepare(SECOND, 2))?, expected);
+                case.call(op(SECOND, Step::Stage))?;
+                case.call(op(SECOND, Step::Verify))?;
+                (case.status(commit(SECOND))?, expected == Outcome::Ambiguous)
+            }
+            Replacement::Automatic => {
+                let result = case.call(rescan_films())?;
+                let installed = matches!(phase, "Installed" | "Recording");
+                if installed || phase == "Committed" {
+                    assert_eq!(result.operation, None, "{phase}");
+                } else {
+                    let resumed = result.operation.expect(phase);
+                    assert_eq!(resumed.request, request, "{phase}");
+                    assert_eq!(resumed.outcome, Outcome::Committed, "{phase}");
+                }
+                (case.status(op(&request, Step::Inspect))?, installed)
+            }
+        };
         assert_eq!(
             state,
-            if expected == Outcome::Ambiguous {
+            if recovered {
                 Outcome::Recovered
             } else {
                 Outcome::Committed
             },
-            "{phase}"
+            "{mode:?} {phase}"
         );
+        assert!(!stage.try_exists()?);
         assert_eq!(fs::read(target)?, b"new");
         assert_eq!(fs::read(backup)?, b"old");
         assert_eq!(fs::read(case.root.join("replica.json"))?, remote);
