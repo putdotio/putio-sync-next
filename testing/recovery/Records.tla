@@ -453,11 +453,13 @@ Plug == drive # "ok" /\ drive' = "ok"
         /\ Quiet(<<cloud, list, miss, was, disk, mem, left, mine, count, once>>)
 Crash == mem # 0 /\ mem' = 0
          /\ Quiet(<<cloud, list, miss, was, disk, drive, left, mine, count, once>>)
+(* A new database does not know where an ID came from. *)
 Lose == /\ Tick /\ Once("lose") /\ gone' = {} /\ mem' = 0
         /\ recs' = [r \in Nums |-> NoRec] /\ req' = [r \in Nums |-> NoReq]
         /\ kept' = [x \in Inodes |-> IF disk[x].d = Private THEN 1 ELSE 0]
         /\ disk' = [x \in Inodes |-> [disk[x] EXCEPT !.own = 0]]
-        /\ UNCHANGED <<cloud, list, miss, was, drive, left, mine>>
+        /\ was' = [i \in Files |-> i]
+        /\ UNCHANGED <<cloud, list, miss, drive, left, mine>>
 
 World ==
     \/ \E i \in Ids, p \in Dirs \cup {0}, n \in Names, h \in BOOLEAN : Put(i, p, n, h)
