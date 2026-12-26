@@ -3,14 +3,13 @@ use rusqlite::{Connection, params};
 
 #[test]
 fn enospc_during_append_keeps_the_prefix_and_original_until_verified_commit() -> io::Result<()> {
-    let mut pair = Pair::prepare()?;
-    let staged = pair.download(REQUEST, DATA, full(DATA))?;
-    let original = pair.commit_download(REQUEST, DATA, staged, None)?;
+    let (mut pair, id) = Pair::prepare()?;
+    let staged = pair.download(&id, DATA, full(DATA))?;
+    let original = pair.commit_download(&id, DATA, staged, None)?;
     let previous = Some((original, DATA));
-    let request = "1123456789abcdef0123456789abcdef";
     let bytes: Vec<_> = (0..=u8::MAX).cycle().take(BLOCK + 64).collect();
     pair.catalog.verify_bytes(FILE.get(), &bytes)?;
-    pair.begin("films", FILE, request)?;
+    let request = &pair.begin("films", FILE)?;
     let start = 3;
     let allocated = pair.interrupt_at(request, &bytes, start)?;
     let path = pair.entry(allocated.identity)?.path();
@@ -48,13 +47,26 @@ fn enospc_during_append_keeps_the_prefix_and_original_until_verified_commit() ->
 
 #[test]
 fn a_waiting_request_never_blocks_new_or_resumed_streams() -> io::Result<()> {
-    let other = "1123456789abcdef0123456789abcdef";
+    let waiting = FileId::new(43);
     for start in [0, 3] {
-        let pair = Pair::prepare()?;
+        let mut pair = Pair::unprepared(DATA)?;
+        let single = pair.catalog.clone();
+        pair.catalog = Catalog::new(
+            7,
+            [(FILE, NAME), (waiting, "waiting.bin")].map(|(id, name)| Entry {
+                id,
+                parent: FileId::ROOT,
+                name: name.into(),
+                directory: false,
+                version: Some(Version::of(DATA)),
+            }),
+        )?
+        .with_complete_trees(&[FileId::ROOT])?;
+        let id = pair.begin("films", FILE)?;
         if start > 0 {
-            pair.interrupt_at(REQUEST, DATA, start)?;
+            pair.interrupt_at(&id, DATA, start)?;
         }
-        pair.begin("films", FILE, other)?;
+        let other = &pair.begin("films", waiting)?;
         let db = Connection::open(pair.root.join("runtime.sqlite")).unwrap();
         assert_eq!(
             db.execute(
@@ -65,10 +77,11 @@ fn a_waiting_request_never_blocks_new_or_resumed_streams() -> io::Result<()> {
             1
         );
         drop(db);
-        let staged = pair.download(REQUEST, DATA, range(DATA.len(), start, &DATA[start..]))?;
+        let staged = pair.download(&id, DATA, range(DATA.len(), start, &DATA[start..]))?;
         let cancelled = pair.open()?.cancel(7, other, || pair.read(), |_| Ok(()))?;
         assert_eq!(cancelled.outcome, Outcome::Cancelled);
-        pair.commit_download(REQUEST, DATA, staged, None)?;
+        pair.catalog = single;
+        pair.commit_download(&id, DATA, staged, None)?;
     }
     Ok(())
 }
