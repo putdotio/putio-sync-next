@@ -198,6 +198,7 @@ fn serve(
     let mut downloads = recovery::DownloadWakeups::default();
     let mut wakeups = auth::Wakeups::new(&inbox);
     let mut fetches = downloads::Downloads::new(schedule);
+    let mut failed = downloads::Backoff::default();
     let mut told = String::new();
     // An edit from the time without Sync comes before the first download.
     let _ = profile.refresh();
@@ -245,12 +246,7 @@ fn serve(
             #[cfg(feature = "fixture")]
             let delay = delay.into_iter().chain(download).min();
             let fetch = if inbox.is_idle() {
-                fetches
-                    .step(&mut owner, &mut profile, &runtime, &inbox)
-                    .unwrap_or_else(|error| {
-                        eprintln!("Cannot schedule downloads: {error}");
-                        Some(Duration::from_secs(30))
-                    })
+                failed.after(fetches.step(&mut owner, &mut profile, &runtime, &inbox))
             } else {
                 None
             };

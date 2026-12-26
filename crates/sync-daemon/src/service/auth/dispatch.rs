@@ -251,10 +251,15 @@ impl Owner {
         now: Instant,
     ) -> Option<Duration> {
         let auth = self.auth.as_ref()?;
-        let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);
-        auth.state
-            .wait(now)
-            .filter(|_| !stopped || auth.state.runs_while_stopped())
+        let wait = auth.state.wait(now)?;
+        if auth.state.runs_while_stopped() {
+            return Some(wait);
+        }
+        match profile.runtime() {
+            Ok((_, stopped)) => (!stopped).then_some(wait),
+            // Nobody knows whether the user stopped Sync, so look again before a try.
+            Err(_) => Some(wait.max(Duration::from_secs(30))),
+        }
     }
 
     /// End an unused link code, and start the automatic sign-in if its time has come.

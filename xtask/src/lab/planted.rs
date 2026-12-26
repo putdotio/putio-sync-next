@@ -960,8 +960,8 @@ const BUGS: &[Bug] = &[
         breaks: STOP,
         name: "a stopped service signs in",
         file: DISPATCH,
-        from: "!stopped || auth.state.runs_while_stopped()",
-        to: "true",
+        from: "Ok((_, stopped)) => (!stopped).then_some(wait),",
+        to: "Ok(_) => Some(wait),",
         catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
     },
     Bug {
@@ -1003,6 +1003,22 @@ const BUGS: &[Bug] = &[
         from: "let marked = mark::set(&self.profile, false);\n        self.entry()?.remove()?;\n        marked?;",
         to: "self.entry()?.remove()?;\n        mark::set(&self.profile, false)?;",
         catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a failed read of the database counts as a stop",
+        file: DOWNLOADS,
+        from: "let stopped = profile.runtime()?.1;",
+        to: "let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);",
+        catch: Catch::Test("locked", "downloads_continue_by_themselves_after_another_program_locked_the_database"),
+    },
+    Bug {
+        breaks: STOP,
+        name: "downloads ignore a stop saved during a database lock",
+        file: DOWNLOADS,
+        from: "let stopped = profile.runtime()?.1;",
+        to: "let stopped = profile.runtime()?.1 && false;",
+        catch: Catch::Test("locked", "a_stop_that_was_saved_while_the_database_was_locked_holds"),
     },
     Bug {
         breaks: APART,
