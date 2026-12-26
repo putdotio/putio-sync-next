@@ -91,7 +91,7 @@ impl Profile {
     /// Check that downloads of a new pair can have a private folder on another drive. A copied
     /// folder brings the one of its original, and Sync never uses or deletes that.
     pub(in crate::profile) fn check_copy(&self, account: u64, local: &Path) -> io::Result<()> {
-        let Some((marker, _, dir)) = known(local, &self.root) else {
+        let Some((marker, _, dir)) = known(local, &self.root)? else {
             return Ok(());
         };
         let apart = dir.metadata()?.dev() != profile_device(&self.journal.scratch(&self.root)?)?;

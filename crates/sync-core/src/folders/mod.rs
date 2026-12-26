@@ -1,6 +1,7 @@
 mod addition;
 mod catalog;
 mod config;
+mod door;
 mod left;
 mod local;
 mod moves;
@@ -17,6 +18,7 @@ pub(crate) use catalog::{Age, Shared};
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
+pub use door::{before_open, is_waiting, poll_returned, returned};
 pub(crate) use left::Left;
 #[cfg(test)]
 pub(crate) use local::{BORN, READS, REUSED};
@@ -602,7 +604,7 @@ impl Preview {
                     if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
-                        || (existing.is_none() && root.overlaps_location(&spec.local))
+                        || (existing.is_none() && root.overlaps_location(&spec.local)?)
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
                         return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
@@ -611,7 +613,7 @@ impl Preview {
             }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    if root.overlaps_location(&spec.local) {
+                    if root.overlaps_location(&spec.local)? {
                         if let Some(retained) = settings.pairs.get(key)
                             && retained.local == spec.local
                         {

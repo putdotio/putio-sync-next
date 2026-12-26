@@ -100,6 +100,16 @@ impl Lab {
         host::pass(&self.root.path().join("secrets.json"), time)
     }
 
+    /// Let no open of `folder`, or of a folder below it, come back before `release`. The first
+    /// `after` of them still do.
+    pub fn hold(&self, folder: &Path, after: usize) -> io::Result<()> {
+        host::hold(&self.root.path().join("secrets.json"), folder, after)
+    }
+
+    pub fn release(&self) -> io::Result<()> {
+        host::release(&self.root.path().join("secrets.json"))
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);

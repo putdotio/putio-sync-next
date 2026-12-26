@@ -992,7 +992,7 @@ impl Profile {
     ) -> io::Result<(String, Option<String>)> {
         let histories = self.journal.histories(catalog.account())?;
         let mut last = None;
-        if let Some((marker, identity, _)) = folders::known(local, &self.root) {
+        if let Some((marker, identity, _)) = folders::known(local, &self.root)? {
             let same = histories.iter().filter(|(directory, id, _)| {
                 directory.root_marker == marker && directory.parent == remote && *id == identity
             });
