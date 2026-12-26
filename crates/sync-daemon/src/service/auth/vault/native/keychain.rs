@@ -1,6 +1,6 @@
-use super::driver::{Check, UNLOCK, command, finish, phase, reload_and_logout, run};
-use super::{Failure, OsVault, SignIn, Vault, macos, sign_in};
-use keyring::credential::CredentialApi;
+use super::driver::{Check, UNLOCK, command, finish, phase, reload_and_logout, run, test_with};
+use super::{ALICE, BOB, Failure, ONE, OsVault, SignIn, TWO, Vault, absent, logout, macos, open};
+use super::{sign_in, verify};
 use security_framework::os::macos::keychain::SecKeychain;
 use std::ffi::c_void;
 use std::path::Path;
@@ -64,6 +64,32 @@ fn restricted_item(root: &Path, path: &str) -> Check {
     Ok(())
 }
 
+/// Two ad hoc builds are two programs for the Keychain, as before and after an update.
+fn updated_build(root: &Path) -> Check {
+    for name in ["replaced", "forgotten"] {
+        std::fs::create_dir(root.join(name)).map_err(|_| "create profile of two builds")?;
+    }
+    let earlier = std::env::current_exe().map_err(|_| "find daemon test")?;
+    let later = root.join("later-build");
+    std::fs::copy(&earlier, &later).map_err(|_| "copy daemon test")?;
+    let sign = ["--force", "--sign", "-", "--identifier", "later-build"];
+    let mut codesign = command(root, "/usr/bin/codesign");
+    let (status, _) = run(root, "codesign", codesign.args(sign).arg(&later))?;
+    if !status.success() {
+        return Err(format!("codesign: {status}"));
+    }
+    for (program, name) in [
+        (&earlier, "build-saves"),
+        (&later, "build-cannot-read"),
+        (&earlier, "build-still-reads"),
+        (&later, "build-acts"),
+        (&later, "build-restores"),
+    ] {
+        test_with(root, program, name, None)?;
+    }
+    std::fs::remove_file(later).map_err(|_| "remove later build".into())
+}
+
 fn roundtrip(root: &Path, path: &str) -> Check<String> {
     security(root, "create-keychain", &["-p", UNLOCK, path])?;
     for name in ["list-keychains", "default-keychain"] {
@@ -72,15 +98,17 @@ fn roundtrip(root: &Path, path: &str) -> Check<String> {
     security(root, "unlock-keychain", &["-p", UNLOCK, path])?;
     preferences(root, &format!("\"{path}\""))?;
     phase(root, "save")?;
-    phase(root, "quiet")?;
     restricted_item(root, path)?;
+    updated_build(root)?;
     security(root, "lock-keychain", &[path])?;
     let locked = phase(root, "locked");
     let unlock = security(root, "unlock-keychain", &["-p", UNLOCK, path]).map(drop);
     finish(locked, unlock)?;
     reload_and_logout(root)?;
     Ok(
-        "scratch keychain: unlocked item denial (Unavailable) and locked restore (Locked) \
+        "scratch keychain: a later ad hoc build could not read the entry (Unreadable), \
+        replaced it at login and removed it at logout without a dialog; \
+        unlocked item denial (Unreadable) and locked restore (Locked) \
         without UI or validation requests; restored both after unlock, removed both; \
         scratch preferences restored"
             .into(),
@@ -137,53 +165,6 @@ unsafe extern "C" {
     fn CFRelease(value: *const c_void);
 }
 
-/// Notes for each read whether the Keychain could open a dialog.
-#[derive(Default)]
-struct Probe(std::sync::Mutex<Vec<bool>>);
-
-impl CredentialApi for Probe {
-    fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
-        Err(keyring::Error::NoEntry)
-    }
-
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        let allowed = SecKeychain::user_interaction_allowed().unwrap();
-        self.0.lock().unwrap().push(allowed);
-        Err(keyring::Error::NoEntry)
-    }
-
-    fn delete_credential(&self) -> keyring::Result<()> {
-        Err(keyring::Error::NoEntry)
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// Dialogs are off in every other part of this test. The probe never reads a Keychain.
-pub(super) fn expect_quiet_reads() {
-    let allow = |allowed| {
-        // SAFETY: The call takes a flag and changes only this process.
-        assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(allowed) }, 0);
-    };
-    let allowed = || SecKeychain::user_interaction_allowed().unwrap();
-    allow(1);
-    let guard = macos::quiet().unwrap();
-    assert!(!allowed());
-    drop(guard);
-    assert!(allowed());
-    let vault = OsVault(keyring::Entry::new_with_credential(Box::new(
-        Probe::default(),
-    )));
-    assert_eq!(vault.load_quietly().err(), Some(Failure::Missing));
-    assert!(allowed());
-    assert_eq!(vault.load().err(), Some(Failure::Missing));
-    let probe = vault.0.get_credential().downcast_ref::<Probe>().unwrap();
-    assert_eq!(*probe.0.lock().unwrap(), [false, true]);
-    allow(0);
-}
-
 pub(super) struct Scratch(Keychain);
 
 impl Scratch {
@@ -228,6 +209,49 @@ impl Scratch {
         sign_in(vault, SignIn::FailedRestore(failure));
         assert!(!SecKeychain::user_interaction_allowed().unwrap());
         self.expect_locked(failure == Failure::Locked);
+    }
+
+    /// Dialogs are allowed here, so a call that opens one hangs until the deadline of the phase.
+    pub(super) fn other_build(&self, root: &Path, phase: &str) {
+        // SAFETY: The call takes a flag and changes only this process.
+        assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(1) }, 0);
+        let replaced = root.join("replaced");
+        let forgotten = root.join("forgotten");
+        let (a, b) = (open(&replaced), open(&forgotten));
+        match phase {
+            "build-saves" => {
+                sign_in(a, SignIn::Save(ONE, &ALICE));
+                sign_in(b, SignIn::Save(TWO, &BOB));
+            }
+            "build-cannot-read" => {
+                assert_eq!(a.load_quietly().err(), Some(Failure::Unreadable));
+                let quiet = macos::quiet().unwrap();
+                assert!(a.0.set_password("other").is_err(), "a plain save works");
+                assert!(a.0.delete_credential().is_err(), "a plain removal works");
+                drop(quiet);
+                sign_in(a, SignIn::FailedRestore(Failure::Unreadable));
+                self.expect_item(&replaced, true);
+            }
+            "build-still-reads" => {
+                verify(&a, &ALICE, ONE);
+                verify(&b, &BOB, TWO);
+            }
+            "build-acts" => {
+                sign_in(a, SignIn::Save(TWO, &BOB));
+                self.expect_item(&forgotten, true);
+                assert_eq!(b.load().err(), Some(Failure::Unreadable));
+                b.remove().unwrap();
+                self.expect_item(&forgotten, false);
+                b.remove().unwrap();
+            }
+            "build-restores" => {
+                absent(&b);
+                logout(sign_in(a, SignIn::Restore(TWO, &BOB)));
+                self.expect_item(&replaced, false);
+            }
+            _ => panic!("unknown native vault phase"),
+        }
+        assert!(SecKeychain::user_interaction_allowed().unwrap());
     }
 
     pub(super) fn expect_item(&self, profile: &Path, present: bool) {
