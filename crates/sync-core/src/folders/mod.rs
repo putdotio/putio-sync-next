@@ -347,15 +347,11 @@ impl Bindings {
         for (name, pair) in &settings.pairs {
             let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
             let remote = catalog.directory(pair.remote);
-            let remote = remote.map_err(|_| io::Error::other(gone(name, None)));
+            let remote = remote.map_err(|_| absent(catalog, name, pair.remote));
             let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
             let valid = (|| -> io::Result<()> {
-                if let Err(gone) = remote {
-                    match catalog.unknown.get(&pair.remote) {
-                        None => return Err(gone),
-                        Some(Some(why)) => return Err(io::Error::other(why.clone())),
-                        Some(None) => (),
-                    }
+                if catalog.unknown.get(&pair.remote) != Some(&None) {
+                    remote?;
                 }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
@@ -398,6 +394,12 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
         None => format!("put.io folder of {pair}"),
     };
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
+}
+
+/// Why a listing does not have the put.io folder of a pair.
+fn absent(catalog: &Catalog, name: &str, folder: u64) -> io::Error {
+    let refused = catalog.unknown.get(&folder).cloned().flatten();
+    io::Error::other(refused.unwrap_or_else(|| gone(name, None)))
 }
 
 fn nested(a: &Path, b: &Path) -> bool {
@@ -494,7 +496,7 @@ impl Preview {
                     continue;
                 }
                 let remote = catalog.directory(pair.remote);
-                remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
+                remote.map_err(|_| other(absent(catalog, name, pair.remote)))?;
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
                     .map_err(other)?;
                 roots.insert(name.clone(), root);

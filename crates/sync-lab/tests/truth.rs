@@ -26,6 +26,7 @@ impl Two {
     fn new() -> io::Result<(Self, Daemon)> {
         let mut library = Library::new(227);
         let (films, music) = (library.folder(0, "Films"), library.folder(0, "Music"));
+        library.folder(0, "Extra");
         library.file(films, "a.mkv", 1_000);
         library.file(music, "a.flac", 1_000);
         let mut lab = Lab::new(DAEMON, library)?;
@@ -101,6 +102,10 @@ fn a_folder_that_put_io_refuses_stops_only_itself() -> io::Result<()> {
     two.says("problems", &[REFUSED])?;
     two.music_arrives("c.flac");
     two.says("status", &["Films   Not available.", "Signed in"])?;
+    let extra = two.local.join("Extra");
+    fs::create_dir(&extra)?;
+    let added = two.cli(&["add", "/Extra", &extra.to_string_lossy(), "--yes"])?;
+    assert!(added.contains("(HTTP 403)"), "{added}");
     assert_eq!(
         two.cli(&["folders", "pause", "Music"])?,
         "Music is paused.\n"
