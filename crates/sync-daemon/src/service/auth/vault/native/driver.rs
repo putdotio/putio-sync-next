@@ -123,7 +123,17 @@ fn check_phase(name: &str, control: Option<&str>, code: Option<i32>, text: &str)
 }
 
 fn test(root: &Path, name: &str, control: Option<&str>) -> Check<String> {
-    let mut cmd = command(root, env::current_exe().map_err(|_| "find daemon test")?);
+    let program = env::current_exe().map_err(|_| "find daemon test")?;
+    test_with(root, &program, name, control)
+}
+
+pub(super) fn test_with(
+    root: &Path,
+    program: &Path,
+    name: &str,
+    control: Option<&str>,
+) -> Check<String> {
+    let mut cmd = command(root, program);
     for key in [
         "GITHUB_ACTIONS",
         "GITHUB_REPOSITORY",

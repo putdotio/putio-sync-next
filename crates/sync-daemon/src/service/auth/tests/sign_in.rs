@@ -587,3 +587,46 @@ fn a_mark_that_is_no_regular_file_never_changes_another_file_or_blocks() {
     }
     result.expect("a pipe blocked the mark");
 }
+
+#[test]
+fn a_sign_in_of_another_build_stays_until_the_user_acts() {
+    const REASON: &str = "macOS does not let this version of Sync read your saved sign-in. Run \"putio-sync login\".";
+    run(async {
+        for logout in [false, true] {
+            let (dir, mut profile) = profile();
+            let vault = saved();
+            vault.unreadable.set(true);
+            let api = Server::new(
+                [ok(START, CODE), ok(CHECK, GRANT), ok(VALIDATE, USER)]
+                    .into_iter()
+                    .filter(|_| !logout),
+            );
+            let mut owner = Owner::new(api.auth(&vault));
+            assert_eq!(owner.sign_in().await.unwrap_err().to_string(), REASON);
+            for name in ["restore", "folders"] {
+                let error = owner.dispatch(&mut profile, dir.path(), command(name));
+                assert_eq!(error.await.unwrap_err().to_string(), REASON, "{name}");
+            }
+            for stopped in [false, true] {
+                profile.stop(stopped).unwrap();
+                let shown = owner.glance(&profile).unwrap();
+                assert_eq!(shown.warning.as_deref(), Some(REASON));
+                assert_eq!(shown.account, None);
+            }
+            assert_eq!(vault.saved.borrow().as_deref(), Some(SAVED));
+
+            let auth = owner.auth.as_mut().unwrap();
+            if logout {
+                auth.logout().unwrap();
+                assert!(vault.saved.borrow().is_none());
+            } else {
+                let now = Instant::now() + POLL;
+                let link = auth.begin(now).await.unwrap();
+                auth.poll(&link.ticket, now + POLL).await.unwrap();
+                assert_eq!(auth.account(), Some(7));
+                assert!(vault.load_quietly().is_ok());
+            }
+            api.done();
+        }
+    });
+}

@@ -285,7 +285,7 @@ impl Owner {
         let Some(auth) = &self.auth else {
             return;
         };
-        if snapshot.stopped && auth.state.hopeful() {
+        if snapshot.stopped && auth.state.needs_only_start() {
             warn(snapshot, "Not signed in. Sync signs in after start.".into());
         } else if let Some(reason) = auth.why() {
             warn(snapshot, reason);
