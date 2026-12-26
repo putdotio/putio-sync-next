@@ -118,6 +118,15 @@ const BUGS: &[Bug] = &[
         to: "(0o600, old.gid())",
         catch: Catch::Test("access", "a_new_version_keeps_the_access_of_the_old_file"),
     },
+    #[cfg(target_os = "linux")]
+    Bug {
+        breaks: ACCESS,
+        name: "an ACL that cannot be copied counts as none",
+        file: ACCESS_FILE,
+        from: "if copied == Ok(false) {",
+        to: "if copied != Ok(true) {",
+        catch: Catch::Test("access", "a_download_stays_private_when_its_acl_cannot_be_copied"),
+    },
     Bug {
         breaks: APPLIED,
         name: "a file that arrives ends every preview",

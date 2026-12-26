@@ -3,7 +3,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs::{self, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -23,8 +23,12 @@ fn shell(umask: u32, script: &str, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A group of this user that new files do not get by themselves. CI takes it away in some jobs. The
-/// tests then check only the permissions.
+/// Show this also when the test passes.
+fn skipped(what: &str) -> io::Result<()> {
+    writeln!(io::stderr(), "SKIPPED: {what}")
+}
+
+/// A group of this user that new files do not get by themselves. CI takes it away in some jobs.
 fn second_group() -> io::Result<u32> {
     let ids = |flag| -> io::Result<Vec<u32>> {
         let output = Process::new("id").arg(flag).output()?.stdout;
@@ -33,6 +37,9 @@ fn second_group() -> io::Result<u32> {
     };
     let own = ids("-g")?;
     let other = ids("-G")?.into_iter().find(|group| !own.contains(group));
+    if other.is_none() {
+        skipped("the group checks, because this user has only one group")?;
+    }
     Ok(other.unwrap_or(own[0]))
 }
 
@@ -80,12 +87,22 @@ struct Case {
 
 impl Case {
     fn new(umask: u32, fill: impl FnOnce(&mut Library, u64)) -> io::Result<Self> {
+        Self::through("", umask, fill)
+    }
+
+    /// Start the daemon through another program.
+    fn through(
+        program: &str,
+        umask: u32,
+        fill: impl FnOnce(&mut Library, u64),
+    ) -> io::Result<Self> {
+        let through = program;
         let mut library = Library::new(22);
         let remote = library.folder(0, "Films");
         fill(&mut library, remote);
         let tools = tempfile::tempdir()?;
         let program = tools.path().join("daemon");
-        let script = format!("#!/bin/sh\numask {umask:03o}\nexec '{DAEMON}' \"$@\"\n");
+        let script = format!("#!/bin/sh\numask {umask:03o}\nexec {through} '{DAEMON}' \"$@\"\n");
         fs::write(&program, script)?;
         fs::set_permissions(&program, Permissions::from_mode(0o700))?;
         let mut lab = Lab::new(program, library)?;
@@ -196,32 +213,85 @@ fn a_download_has_the_access_of_any_new_file_in_its_folder() -> io::Result<()> {
     Ok(())
 }
 
-/// The folder gives one more user access to new files, also below it.
+/// The owner, more users, the group, the mask and everybody else.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_download_inherits_the_default_acl_of_its_folder() -> io::Result<()> {
+fn set_acl(path: &Path, name: &std::ffi::CStr, users: u32, allows: [u8; 5]) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let entry = |tag: u8, allows: u8, id: u32| {
         let id = id.to_le_bytes();
         [tag, 0, allows, 0, id[0], id[1], id[2], id[3]]
     };
-    let none = u32::MAX;
-    let entries = [
-        entry(0x01, 7, none),
-        entry(0x02, 7, 12_345),
-        entry(0x04, 5, none),
-        entry(0x10, 7, none),
-        entry(0x20, 0, none),
-    ];
-    let acl = [&[2, 0, 0, 0][..], &entries.concat()].concat();
+    let [owner, user, group, mask, other] = allows;
+    let mut acl = vec![2, 0, 0, 0];
+    acl.extend(entry(0x01, owner, u32::MAX));
+    acl.extend((0..users).flat_map(|index| entry(0x02, user, 12_345 + index)));
+    for (tag, allows) in [(0x04, group), (0x10, mask), (0x20, other)] {
+        acl.extend(entry(tag, allows, u32::MAX));
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let (path, name) = (path.as_ptr(), name.as_ptr());
+    // SAFETY: Both strings end with a zero byte, and the value has the given size.
+    match unsafe { libc::setxattr(path, name, acl.as_ptr().cast(), acl.len(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const DEFAULT: &std::ffi::CStr = c"system.posix_acl_default";
+
+/// Sync cannot read an ACL of this size. In a user namespace, it cannot set one for a user that the
+/// namespace does not know.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_download_stays_private_when_its_acl_cannot_be_copied() -> io::Result<()> {
+    let namespace = "unshare -U --map-current-user";
+    for (through, users) in [("", 600), (namespace, 1)] {
+        let probe = Process::new("sh")
+            .arg("-c")
+            .arg(format!("{through} true"))
+            .output()?;
+        if !probe.status.success() {
+            skipped("an ACL that cannot be set, because user namespaces are not allowed")?;
+            continue;
+        }
+        let mut film = 0;
+        let mut case = Case::through(through, 0o022, |library, remote| {
+            film = library.file(remote, "film.mkv", 70_000);
+        })?;
+        // Other drives have no room for the large one.
+        let memory = tempfile::tempdir_in("/dev/shm")?;
+        if users > 1 {
+            case.local = memory.path().join("films");
+            fs::create_dir(&case.local)?;
+        }
+        let path = case.local.join("film.mkv");
+        set_acl(&case.local, DEFAULT, users, [7, 7, 5, 7, 0])?;
+        let daemon = case.pair()?;
+        case.synced()?;
+        assert_eq!(access(&path)?.0, 0o600, "new, {users} users");
+        case.recorded(&daemon)?;
+        set_acl(&path, c"system.posix_acl_access", users, [6, 6, 0, 6, 0])?;
+        assert_eq!(access(&path)?.0, 0o660);
+        let size = 80_000;
+        case.lab
+            .cloud
+            .library(|library| library.overwrite(film, size))?;
+        case.check(&daemon)?;
+        case.synced()?;
+        assert_eq!(access(&path)?.0, 0o600, "update, {users} users");
+        case.recorded(&daemon)?;
+    }
+    Ok(())
+}
+
+/// The folder gives one more user access to new files, also below it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_download_inherits_the_default_acl_of_its_folder() -> io::Result<()> {
     for umask in [0o022, 0o077] {
         let case = Case::new(umask, nested)?;
-        let folder = std::ffi::CString::new(case.local.as_os_str().as_bytes())?;
-        let name = c"system.posix_acl_default".as_ptr();
-        // SAFETY: Both strings end with a zero byte, and the value has the given size.
-        let set =
-            unsafe { libc::setxattr(folder.as_ptr(), name, acl.as_ptr().cast(), acl.len(), 0) };
-        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        set_acl(&case.local, DEFAULT, 1, [7, 7, 5, 7, 0])?;
         let _daemon = case.pair()?;
         case.synced()?;
         assert_ne!(access(&case.local.join("film.mkv"))?.2, Vec::<u8>::new());

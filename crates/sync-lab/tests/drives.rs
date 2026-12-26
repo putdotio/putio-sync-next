@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::thread;
@@ -461,7 +461,12 @@ fn a_folder_with_a_group_of_other_users_still_gets_the_file() -> io::Result<()> 
     let mut library = Library::new(43);
     let remote = library.folder(0, "Films");
     library.file(remote, "film.mkv", 300);
-    let mut lab = Lab::new(DAEMON, library)?;
+    let tools = tempfile::tempdir()?;
+    let program = tools.path().join("daemon");
+    let script = format!("#!/bin/sh\numask 002\nexec '{DAEMON}' \"$@\"\n");
+    fs::write(&program, script)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let mut lab = Lab::new(program, library)?;
     lab.downloads = Some((1, EVERY));
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &at, remote)?;
