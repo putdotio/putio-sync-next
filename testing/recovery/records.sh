@@ -34,6 +34,11 @@ fi
 check TwoWay None 0 0
 for fault in OldDeletion KeepSeen; do check TwoWay "$fault" 0 "12 13"; done
 check Records None 2 0
+check Records Recreate 2 13 All "PROPERTY Stay"
+for scope in Identity Blind Pending Volatile Independent Return; do check Records None 3 0 "$scope"; done
+check Records NoGeneration 3 12 Identity "INVARIANT NoStranger"
+for fault in WrongSource WrongTarget; do check Records "$fault" 3 13 Pending "PROPERTY MoveEvidence"; done
+check Records KeepHandle 3 13 Volatile "PROPERTY MoveEvidence"
 check Records None 3 0 Moves
 check Records TwoMoves 3 12 Moves
 check Records None 3 0 Nested

@@ -151,16 +151,32 @@ the user, of put.io or of the drive. `long` checks each fault against its intend
 `FolderEdited` and `NewOnly` against `MarkRight`, `OldRecord` against `Explained`, and `AnyFile`
 against `Arrived`. An unrelated failure cannot count as detection of those faults.
 
-| Checked | Extent |
+| Scope | What the short command checks to completion |
 | --- | --- |
-| Every order of two outside events from the six standard starts | Complete |
-| Three moves on put.io, with crashes, from the same starts | Complete |
-| Three moves or local removals in any order, starting with `b` inside `a`, with crashes | Complete |
-| Three outside events of any kind | **Known counterexample to `NoStranger`.** Neither command runs this full search |
+| `All` | Every order of up to two outside events from the six standard starts |
+| `Moves` | Up to three moves on put.io from the same starts |
+| `Nested` | Up to three moves on put.io or local removals, starting with `b` inside `a` |
+| `Identity`, `Blind` | A local folder move or reuse of both folder and child inodes before a scan, with and without reliable generations |
+| `Pending`, `Volatile` | A request to move `a` into `b`, including replacement at either end, removal, a move elsewhere and an empty folder, with persistent identity or only a live handle |
+| `Independent` | Crash after renaming `a` to `c` without persistent identity, move `b` to `d`, then return `c` to `a` |
+| `Return` | A deleted folder returns at its old name with another folder's reused inode |
 
-Delete local `a` with its file `a/a`. Create `b/a` with the old folder inode, then `b/a/a`
-with the old file inode and bytes. Without birth times Sync can treat the unrelated folder as
-moved. This breaks `NoStranger` even with no planted fault.
+**Three outside events of any kind remain unproven.** Neither command runs that full search.
+The last four rows use specific sequences from the two-folder start. The first three use reliable
+generations and allow crashes wherever the process has memory to lose.
+
+`gen` represents a stable generation for one inode. It changes on reuse independently of `own`,
+which tracks the original owner for checks. A missing or ambiguous birth time gives no evidence.
+Away from the old path, a user move needs the inode, a reliable matching generation and a known
+child. A mismatch cannot identify a folder. An unclear parent also makes its children unclear.
+
+For Sync's own move, the request captures the source identity. An open handle can verify it
+at the observed path even for an empty folder. A crash loses the handle. Retrying at the source
+or recording the destination then requires persistent evidence. Otherwise Sync ends the request
+without changing the disk or record and scans again. An occupied, unverifiable destination leaves
+a local conflict. Other folders can move. Returning the original to its old path lets Sync
+recognize it there. `Stay` forbids recreating a deleted folder merely because put.io renamed it
+and added a file. `Returned` checks the separate case where the user recreated it locally.
 
 The following counts apply only to [9c1ec0f6](https://github.com/putdotio/putio-sync-next/commit/9c1ec0f6).
 Its unrestricted three-event search was clean through 12 steps. It stopped at step 13 after
@@ -176,8 +192,8 @@ This checks the final state, not fairness.
 
 Limits of the search:
 
-- The model reuses free record numbers. A short list can miss a moved folder and its contents,
-  or a file that changes folders in the two-event search.
+- The model checks one pair. It reuses free record numbers. A short list can miss a moved folder
+  and its contents, or a file that changes folders in `All`.
 - `Crash` clears the current operation's memory in one step. It can recur when there is new work
   in memory. The model allows only one database loss and one `Wipe`. It skips partial private files.
   `Wipe` can lose a private update. It excludes first downloads because Sync flushes the private
@@ -187,7 +203,8 @@ Limits of the search:
 - The model skips user-requested restores and restores from the put.io Trash.
 
 It also leaves out names that differ only in capitals, two-way states and uploads,
-retry waits, the 30-day end of a kept version, birth times, equal checksums of different bytes,
+retry waits, the 30-day end of a kept version, how a filesystem establishes reliable identity,
+equal checksums of different bytes,
 deeper folder trees, a change between the last check and a rename, and old profile versions.
 
 ## Replay a download-only removal
