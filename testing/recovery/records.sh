@@ -2,6 +2,11 @@
 # usage: EVERYSTATE=ABSOLUTE_PATH records.sh [short|long]
 # long: only the faults that need three events. The correct design is not checked to that length.
 set -eu
+mode=${1-short}
+if [ "$#" -gt 1 ] || { [ "$mode" != short ] && [ "$mode" != long ]; }; then
+  echo "usage: records.sh [short|long]" >&2
+  exit 2
+fi
 cd "$(dirname "$0")"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -22,7 +27,7 @@ check() {
   esac
 }
 
-if [ "${1:-short}" = long ]; then
+if [ "$mode" = long ]; then
   check Records FolderEdited 3 13 All "PROPERTY MarkRight"
   check Records OldRecord 3 12 All "INVARIANT Explained"
   check Records NewOnly 3 13 All "PROPERTY MarkRight"
