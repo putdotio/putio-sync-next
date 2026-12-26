@@ -289,7 +289,7 @@ fn profiles() {
         "denied" => {
             let profile = root.join("denied");
             store.expect_item(&profile, true);
-            store.expect_denial(open(&profile), Failure::Unavailable);
+            store.expect_denial(open(&profile), Failure::Unreadable);
         }
         "quiet" => {
             #[cfg(target_os = "macos")]
@@ -302,7 +302,13 @@ fn profiles() {
             assert!(matches!(upload_slot().load(), Err(Failure::Locked)));
             assert!(matches!(a.load_quietly(), Err(Failure::Locked)));
             #[cfg(target_os = "macos")]
-            store.expect_denial(a, Failure::Locked);
+            {
+                let token = AccessToken::new(TWO.into()).unwrap();
+                assert_eq!(a.save(&BOB, &token), Err(Failure::Locked));
+                assert_eq!(a.remove(), Err(Failure::Locked));
+                store.expect_item(&first, true);
+                store.expect_denial(a, Failure::Locked);
+            }
             #[cfg(target_os = "linux")]
             sign_in(a, SignIn::FailedRestore(Failure::Locked));
         }
@@ -356,6 +362,8 @@ fn profiles() {
                 store.expect_item(&second, false);
             }
         }
+        #[cfg(target_os = "macos")]
+        name if name.starts_with("build-") => store.other_build(&root, name),
         _ => panic!("unknown native vault phase"),
     }
     println!("\nvault phase complete: {phase}");

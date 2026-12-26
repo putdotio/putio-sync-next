@@ -276,6 +276,7 @@ fn storage(error: Failure) -> io::Error {
     match error {
         Failure::Missing => io::Error::other("Missing saved upload location."),
         Failure::Invalid => io::Error::other("Upload location does not match the saved session."),
+        Failure::Unreadable => super::storage(Failure::Unavailable),
         _ => super::storage(error),
     }
 }
