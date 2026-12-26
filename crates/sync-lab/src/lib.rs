@@ -47,6 +47,8 @@ pub struct Lab {
     pub cloud: Cloud,
     /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
     pub downloads: Option<(usize, Duration)>,
+    /// Each open of this folder or a descendant takes an extra 150 ms.
+    pub slow: Option<PathBuf>,
     program: PathBuf,
     root: TempDir,
 }
@@ -66,6 +68,7 @@ impl Lab {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
+            slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
         };
@@ -106,12 +109,6 @@ impl Lab {
         host::hold(&self.root.path().join("secrets.json"), folder, after)
     }
 
-    /// Let each open of `folder`, or of a folder below it, need 150 ms.
-    pub fn slow(&self, folder: &Path) -> io::Result<()> {
-        let file = self.root.path().join("secrets.slow");
-        fs::write(file, folder.display().to_string())
-    }
-
     pub fn release(&self) -> io::Result<()> {
         host::release(&self.root.path().join("secrets.json"))
     }
@@ -130,6 +127,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
+            self.slow.as_deref(),
             None,
             args,
         )
@@ -158,6 +156,7 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
+    slow: Option<&Path>,
     log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
@@ -179,6 +178,9 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
+    if let Some(folder) = slow {
+        command.env(host::SLOW, folder);
+    }
     let lease = match log {
         Some(log) => {
             let (ours, theirs) = UnixStream::pair()?;

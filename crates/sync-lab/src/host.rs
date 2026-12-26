@@ -24,6 +24,7 @@ pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
+pub(crate) const SLOW: &str = "SYNC_LAB_SLOW";
 
 /// Set when standard output is a socket that the parent holds.
 pub const LEASE: &str = "SYNC_LAB_LEASE";
@@ -127,8 +128,7 @@ pub(crate) fn release(secrets: &Path) -> io::Result<()> {
 fn wait_held(path: &Path) {
     static OPENED: AtomicUsize = AtomicUsize::new(0);
     let secrets = PathBuf::from(env::var_os(SECRETS).unwrap_or_default());
-    let slow = fs::read_to_string(secrets.with_extension("slow"));
-    if slow.is_ok_and(|folder| path.starts_with(folder)) {
+    if env::var_os(SLOW).is_some_and(|folder| path.starts_with(folder)) {
         thread::sleep(Duration::from_millis(150));
     }
     let held = held(&secrets);

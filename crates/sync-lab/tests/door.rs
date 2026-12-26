@@ -339,7 +339,7 @@ fn a_slow_folder_goes_on_while_another_one_waits() -> io::Result<()> {
     let mut lab = Lab::new(DAEMON, library)?;
     lab.downloads = Some((2, Duration::from_secs(3600)));
     let locals = [lab.local("Slow")?, lab.local("Asked")?];
-    lab.slow(&locals[0])?;
+    lab.slow = Some(locals[0].clone());
     let mut daemon = lab.headless(&lab.cloud.token())?;
     for (remote, local) in remotes.iter().zip(&locals) {
         let added = add(&daemon, *remote, local)?.expect("an open folder");
