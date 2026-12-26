@@ -126,7 +126,12 @@ pub(crate) fn release(secrets: &Path) -> io::Result<()> {
 /// A held folder opens as on macOS while it asks the user: not before the answer.
 fn wait_held(path: &Path) {
     static OPENED: AtomicUsize = AtomicUsize::new(0);
-    let held = held(Path::new(&env::var_os(SECRETS).unwrap_or_default()));
+    let secrets = PathBuf::from(env::var_os(SECRETS).unwrap_or_default());
+    let slow = fs::read_to_string(secrets.with_extension("slow"));
+    if slow.is_ok_and(|folder| path.starts_with(folder)) {
+        thread::sleep(Duration::from_millis(150));
+    }
+    let held = held(&secrets);
     let after = || {
         let text = fs::read_to_string(&held).ok()?;
         let (after, folder) = text.split_once(' ')?;

@@ -333,6 +333,41 @@ fn a_file_that_finishes_during_the_wait_arrives_after_it() -> io::Result<()> {
 }
 
 #[test]
+fn a_slow_folder_goes_on_while_another_one_waits() -> io::Result<()> {
+    let mut library = Library::new(56);
+    let remotes = ["Slow", "Asked"].map(|name| library.folder(0, name));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let locals = [lab.local("Slow")?, lab.local("Asked")?];
+    lab.slow(&locals[0])?;
+    let mut daemon = lab.headless(&lab.cloud.token())?;
+    for (remote, local) in remotes.iter().zip(&locals) {
+        let added = add(&daemon, *remote, local)?.expect("an open folder");
+        apply(&daemon, added.token)?;
+    }
+    lab.hold(&locals[1], 0)?;
+    for restart in [false, true] {
+        if restart {
+            daemon.kill()?;
+            daemon = lab.headless(&lab.cloud.token())?;
+        }
+        let new = format!("{restart}.mkv");
+        let add = |library: &mut Library| remotes.map(|remote| library.file(remote, &new, 1_000));
+        lab.cloud.library(add);
+        retry(&daemon, "Asked")?;
+        wait("the folder does not wait", || {
+            Ok(waiting(&daemon)?.contains(&"Asked".into()))
+        })?;
+        retry(&daemon, "Slow")?;
+        here(&locals[0].join(&new))?;
+        wait("the slow folder waits too", || {
+            Ok(waiting(&daemon)? == ["Asked"])
+        })?;
+    }
+    lab.release()
+}
+
+#[test]
 fn add_and_apply_wait_and_go_on_by_themselves() -> io::Result<()> {
     let mut library = Library::new(53);
     for name in ["Films", "Music"] {

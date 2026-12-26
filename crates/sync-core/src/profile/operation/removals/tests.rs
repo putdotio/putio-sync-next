@@ -895,21 +895,27 @@ impl Pair {
             let request = pair.request(2)?;
             (pair, request)
         };
-        let fetched = pair.fetch_apart(&request, b"new")?;
+        pair = pair.interrupt(&request, step)?;
+        Ok((pair, request))
+    }
+
+    fn interrupt(mut self, request: &str, step: Boundary) -> io::Result<Self> {
+        let pair = &mut self;
+        let fetched = pair.fetch_apart(request, b"new")?;
         let now = SystemTime::now();
         pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
         let read = || Source::new(pair.catalog.clone(), Default::default());
         let profile = &mut pair.profile;
-        profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
+        profile.advance(7, request, Goal::Verify, now, read, |_| Ok(()))?;
         let stop = |at| match at == step {
             true => Err(io::Error::other("interrupted")),
             false => Ok(()),
         };
-        let result = profile.advance(7, &request, Goal::Commit, now, read, stop);
+        let result = profile.advance(7, request, Goal::Commit, now, read, stop);
         assert!(result.is_err());
-        let pair = pair.reopen()?;
-        assert!(pair.profile.operation(7, &request)?.claimed());
-        Ok((pair, request))
+        let pair = self.reopen()?;
+        assert!(pair.profile.operation(7, request)?.claimed());
+        Ok(pair)
     }
 
     pub fn private(&self, name: &str) -> PathBuf {

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(1);
-/// While another folder waits, so that many of them do not add up.
+/// While another folder waits, so that many of them do not add up. A slow folder keeps [`LIMIT`].
 const SHORT: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 100 });
 
 struct State {
@@ -19,12 +19,15 @@ struct State {
     running: BTreeMap<PathBuf, bool>,
     /// The folders whose open came back after that.
     returned: BTreeSet<PathBuf>,
+    /// The folders that need more than a moment to open, but less than [`LIMIT`].
+    slow: BTreeSet<PathBuf>,
     waker: Option<Waker>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     running: BTreeMap::new(),
     returned: BTreeSet::new(),
+    slow: BTreeSet::new(),
     waker: None,
 });
 static ENDED: Condvar = Condvar::new();
@@ -90,7 +93,8 @@ pub(super) fn open<T: Send + 'static>(
     if state.running.contains_key(path) {
         return Err(waits(path));
     }
-    let limit = if state.running.values().any(|late| *late) {
+    let others_wait = state.running.values().any(|late| *late);
+    let limit = if others_wait && !state.slow.contains(path) {
         SHORT
     } else {
         LIMIT
@@ -99,11 +103,16 @@ pub(super) fn open<T: Send + 'static>(
     let place = path.to_owned();
     let thread = std::thread::Builder::new().name("open".into());
     thread.spawn(move || {
+        let start = Instant::now();
         if let Some(before) = BEFORE.get() {
             before(&place);
         }
         let result = open(&place);
+        let slow = (SHORT / 2..LIMIT).contains(&start.elapsed());
         let mut state = self::state();
+        if slow && result.is_ok() {
+            state.slow.insert(place.clone());
+        }
         if state.running.remove(&place) == Some(true) {
             state.returned.insert(place);
             if let Some(waker) = state.waker.take() {
@@ -125,6 +134,7 @@ pub(super) fn open<T: Send + 'static>(
             // It can have ended just now.
             receive.try_recv().unwrap_or_else(|_| {
                 state.running.insert(path.to_owned(), true);
+                state.slow.remove(path);
                 Err(waits(path))
             })
         }

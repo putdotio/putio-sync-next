@@ -70,9 +70,11 @@ impl Bindings {
         left
     }
 
-    /// Let new pairs use the private folders that are still in their local folders.
+    /// Let new pairs use the private folders that are still in their local folders. A pair that is
+    /// the same in `previous` can wait to open, and needs nothing.
     pub(crate) fn claim(
         &mut self,
+        previous: &Self,
         left: &[Left],
         accounts: &Accounts,
         profile: &Path,
@@ -80,7 +82,9 @@ impl Bindings {
         for (account, pairs) in &mut self.0 {
             for (name, binding) in pairs {
                 let pair = accounts.get(account).and_then(|all| all.pairs.get(name));
-                let Some(pair) = pair.filter(|_| binding.staging.is_none()) else {
+                let before = previous.0.get(account).and_then(|all| all.get(name));
+                let new = binding.staging.is_none() && before != Some(&*binding);
+                let Some(pair) = pair.filter(|_| new) else {
                     continue;
                 };
                 for left in left {

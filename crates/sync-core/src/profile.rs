@@ -854,7 +854,8 @@ impl Profile {
             return Ok(());
         }
         if paused {
-            self.return_files()?;
+            let account = catalog.account();
+            self.return_files(|of| of.account == account && of.pair == name)?;
         }
         let mut bindings = self.bindings.clone();
         bindings.pause(catalog.account(), name, paused)?;
@@ -1102,10 +1103,19 @@ impl Profile {
         if proposal.text == self.active {
             return Ok(());
         }
-        self.return_files()?;
+        self.return_changed(&proposal.text)?;
         let bindings = proposal.preview.bind(&self.root)?;
         let saved = self.save(proposal.observed, proposal.text, bindings, observe);
         saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    /// Return the user's files before these settings change their pairs.
+    fn return_changed(&mut self, text: &str) -> io::Result<()> {
+        let (now, next) = (parse(&self.active)?.2, parse(text)?.2);
+        self.return_files(|of| {
+            let [now, next] = [&now, &next].map(|all| all.get(&of.account)?.pairs.get(&of.pair));
+            now != next
+        })
     }
 
     fn save(
@@ -1118,7 +1128,7 @@ impl Profile {
         self.clear_left()?;
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         let left = [&self.left[..], &leaving].concat();
-        bindings.claim(&left, &parse(&text)?.2, &self.root)?;
+        bindings.claim(&self.bindings, &left, &parse(&text)?.2, &self.root)?;
         self.left = left;
         if observed == text {
             if self.config()? != text {

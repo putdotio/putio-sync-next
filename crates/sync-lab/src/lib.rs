@@ -106,6 +106,12 @@ impl Lab {
         host::hold(&self.root.path().join("secrets.json"), folder, after)
     }
 
+    /// Let each open of `folder`, or of a folder below it, need 150 ms.
+    pub fn slow(&self, folder: &Path) -> io::Result<()> {
+        let file = self.root.path().join("secrets.slow");
+        fs::write(file, folder.display().to_string())
+    }
+
     pub fn release(&self) -> io::Result<()> {
         host::release(&self.root.path().join("secrets.json"))
     }

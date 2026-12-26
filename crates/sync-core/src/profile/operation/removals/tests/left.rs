@@ -257,6 +257,65 @@ fn no_check_takes_a_waiting_folder_for_another_one() -> io::Result<()> {
     fs::remove_file(held)
 }
 
+/// The file 2 in the folder of the pair `films`, next to an empty one of the pair `other`.
+fn two_folders(bytes: &[u8]) -> io::Result<Catalog> {
+    let entry = |id, parent, name: &str, version: Option<Version>| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory: version.is_none(),
+        version,
+    };
+    let file = entry(2, 1, "a", Some(Version::of(bytes)));
+    let entries = [entry(1, 0, "Films", None), entry(9, 0, "Other", None), file];
+    Catalog::new(7, entries)?.with_complete_trees(&[FileId::new(1), FileId::new(9)])
+}
+
+fn two_pairs() -> io::Result<(Pair, std::path::PathBuf)> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = two_folders(b"old")?;
+    pair.configure("")?;
+    let other = pair.local.with_file_name("other");
+    fs::create_dir(&other)?;
+    let films = pair.films().replace("remote = 0", "remote = 1");
+    let table = films.replace("films]", "other]").replace("= 1", "= 9");
+    let table = table.replace(pair.local.to_str().unwrap(), other.to_str().unwrap());
+    pair.configure(&format!("{films}{table}"))?;
+    Ok((pair, other))
+}
+
+#[test]
+fn a_pair_leaves_while_the_folder_of_another_one_waits() -> io::Result<()> {
+    let (mut pair, other) = two_pairs()?;
+    pair.stop_at(State::Allocated, true)?;
+    let held = hold(&other)?;
+    pair.remove(None)?;
+    assert_eq!(pair.profile.left.len(), 1);
+    fs::remove_file(held)?;
+
+    // The user's own file of the waiting pair stays, and returns later.
+    let (mut pair, _) = two_pairs()?;
+    let request = pair.request(2)?;
+    pair.complete(&request, b"old")?;
+    pair.catalog = two_folders(b"new")?;
+    let mut pair = pair.reopen()?;
+    pair.survey()?;
+    let request = pair.request(2)?;
+    let mut pair = pair.interrupt(&request, Boundary::Installed)?;
+    let backup = pair.private(&format!("{request}.previous"));
+    fs::write(&backup, b"mine")?;
+    let held = hold(&pair.local)?;
+    let token = pair.profile.remove(None, "other")?.0.token.clone();
+    pair.profile.apply_removal(&token, |_| Ok(()))?;
+    assert_eq!(fs::read(&backup)?, b"mine");
+    fs::remove_file(held)?;
+    while let Err(error) = pair.remove(None) {
+        assert!(crate::folders::is_waiting(&error), "{error}");
+    }
+    assert_eq!(fs::read(pair.local.join("a"))?, b"mine");
+    Ok(())
+}
+
 #[test]
 fn a_private_folder_stays_while_a_request_can_still_use_it() -> io::Result<()> {
     let mut pair = Pair::new(&[(2, "a", b"new bytes")])?;

@@ -52,7 +52,7 @@ impl Pair {
         Ok((pair, request, stage))
     }
 
-    fn stop_at(&mut self, state: State, apart: bool) -> io::Result<(String, PathBuf)> {
+    pub(super) fn stop_at(&mut self, state: State, apart: bool) -> io::Result<(String, PathBuf)> {
         let request = self.request_in(apart)?;
         let stage = self.stop_request(&request, state, SystemTime::now())?;
         Ok((request, stage))
