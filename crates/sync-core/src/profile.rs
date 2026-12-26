@@ -758,7 +758,7 @@ impl Profile {
                 files,
                 moves: Default::default(),
             };
-            if self.reads.want(account, name, folder, &poll.moves.ready)? {
+            if self.reads.want(account, name, folder, &mut poll)? {
                 // A partial chain could release a name for a competing download.
                 poll.moves.ready.clear();
                 poll.checking = true;

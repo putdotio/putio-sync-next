@@ -158,7 +158,11 @@ impl Moves {
     }
 
     pub fn keep(&mut self, next: &Move, reason: Reason) {
-        if matches!(reason, Reason::FolderRemoved | Reason::NameTaken) {
+        let waits = reason == Reason::NameTaken
+            && self
+                .leaving
+                .contains(&(next.folder.clone(), key(&next.mapping.local)));
+        if !waits && matches!(reason, Reason::FolderRemoved | Reason::NameTaken) {
             // It never leaves, so a new file does not wait for its name.
             let name = next.path.file_name().and_then(|name| name.to_str());
             if let Some((folder, name)) = next.path.parent().zip(name) {

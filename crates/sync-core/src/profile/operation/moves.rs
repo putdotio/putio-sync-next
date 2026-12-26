@@ -88,6 +88,15 @@ impl Profile {
         let mut changed = BTreeMap::<u64, File>::new();
         let mut refused = BTreeSet::new();
         let mut ready = ready.into_iter().peekable();
+        let mut keep = |next: &Move, reason: Reason| {
+            self.reads.defer_move(
+                root.account,
+                &root.pair,
+                next.file.identity,
+                Some(reason.clone()),
+            );
+            scan.moves.keep(next, reason);
+        };
         // A step creates folders only for its own files.
         while moved.is_empty() && ready.peek().is_some() {
             let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
@@ -95,7 +104,7 @@ impl Profile {
                 && let Some(next) = ready.next()
             {
                 if refused.contains(&next.folder) && !self.journal.is_restoring(key, next.id) {
-                    scan.moves.keep(&next, Reason::FolderRemoved);
+                    keep(&next, Reason::FolderRemoved);
                     continue;
                 }
                 if !folders.contains_key(&next.folder) {
@@ -111,14 +120,12 @@ impl Profile {
                             folders.insert(next.folder.clone(), (to, at));
                         }
                         Ok(None) => {
-                            scan.moves.keep(&next, Reason::FolderRemoved);
+                            keep(&next, Reason::FolderRemoved);
                             refused.insert(next.folder);
                             continue;
                         }
                         Err(error) => {
-                            self.reads
-                                .attempted(root.account, &root.pair, next.file.identity);
-                            scan.moves.keep(&next, failed(error));
+                            keep(&next, failed(error));
                             continue;
                         }
                     }
@@ -153,13 +160,13 @@ impl Profile {
             self.keep_free_names(key, &mut batch)?;
             let free: BTreeSet<_> = batch.iter().map(|next| next.from).collect();
             for (_, next) in files.iter().filter(|(id, _)| !free.contains(id)) {
-                scan.moves.keep(next, Reason::NameTaken);
+                keep(next, Reason::NameTaken);
             }
             for next in batch {
                 self.running()?;
                 let file = &files[&next.from];
                 self.reads
-                    .attempted(root.account, &root.pair, file.file.identity);
+                    .defer_move(root.account, &root.pair, file.file.identity, None);
                 let old = file.path.parent().unwrap_or(Path::new(""));
                 let name = file.path.file_name().and_then(|name| name.to_str());
                 let name = name.ok_or_else(stale)?;
@@ -193,7 +200,7 @@ impl Profile {
                         moved.push(next);
                     }
                     Ok(None) => (),
-                    Err(error) => scan.moves.keep(file, failed(error)),
+                    Err(error) => keep(file, failed(error)),
                 }
             }
         }

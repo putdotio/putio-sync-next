@@ -1,7 +1,7 @@
 //! Reads existing files on one thread, so that a plan can compare them with put.io.
 
 use super::journal::Digests;
-use crate::folders::{Move, Outcome, Root, Stamp, read_existing};
+use crate::folders::{Move, Outcome, Poll, Reason, Root, Stamp, read_existing};
 use crate::planner::Verified;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -49,7 +49,14 @@ pub(crate) struct Folder {
     pub root: Root,
     pub files: VecDeque<Unread>,
     /// Only a read for this move can confirm it. A saved digest can be stale.
-    pub moves: BTreeMap<u64, (Move, bool)>,
+    pub moves: BTreeMap<u64, (Move, Check)>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum Check {
+    Reading,
+    Confirmed,
+    Deferred(Option<Reason>),
 }
 
 type Key = (u64, String);
@@ -169,10 +176,10 @@ impl Shared {
             match (outcome, scope) {
                 (Outcome::Read(content), Some(scope)) if !dropped => {
                     if let Some(folder) = state.folders.get_mut(&key)
-                        && let Some((next, confirmed)) = folder.moves.get_mut(&file.inode)
+                        && let Some((next, check)) = folder.moves.get_mut(&file.inode)
                         && content == next.file.content
                     {
-                        *confirmed = true;
+                        *check = Check::Confirmed;
                         continue;
                     }
                     if state.done.is_empty() {
@@ -242,7 +249,7 @@ impl Reads {
         account: u64,
         name: &str,
         mut folder: Folder,
-        moves: &[Move],
+        poll: &mut Poll,
     ) -> io::Result<bool> {
         let key = (account, name.to_owned());
         let mut state = self.shared.lock();
@@ -255,19 +262,26 @@ impl Reads {
             .get(&key)
             .filter(|old| old.scope == folder.scope);
         let mut checking = false;
-        for next in moves {
+        for next in std::mem::take(&mut poll.moves.ready) {
             let inode = next.file.identity;
             let checked = previous.and_then(|old| old.moves.get(&inode));
-            let confirmed = checked.is_some_and(|(old, ok)| *ok && old == next);
-            folder.moves.insert(inode, (next.clone(), confirmed));
-            if !confirmed {
-                checking = true;
-                folder.files.push_back(Unread {
-                    path: next.path.clone(),
-                    inode,
-                    stamp: next.stamp,
-                });
+            let check = checked
+                .filter(|(old, _)| *old == next)
+                .map_or(Check::Reading, |(_, check)| check.clone());
+            match &check {
+                Check::Reading => {
+                    checking = true;
+                    folder.files.push_back(Unread {
+                        path: next.path.clone(),
+                        inode,
+                        stamp: next.stamp,
+                    });
+                }
+                Check::Confirmed => poll.moves.ready.push(next.clone()),
+                Check::Deferred(Some(reason)) => poll.moves.keep(&next, reason.clone()),
+                Check::Deferred(None) => (),
             }
+            folder.moves.insert(inode, (next, check));
         }
         folder.files.retain(|file| {
             let failed = state.failed.get(&(folder.scope.clone(), file.inode));
@@ -299,10 +313,22 @@ impl Reads {
         Ok(checking)
     }
 
-    pub(super) fn attempted(&self, account: u64, name: &str, inode: u64) {
+    pub(super) fn defer_move(&self, account: u64, name: &str, inode: u64, reason: Option<Reason>) {
+        let mut state = self.shared.lock();
+        if let Some(folder) = state.folders.get_mut(&(account, name.to_owned()))
+            && let Some((_, check)) = folder.moves.get_mut(&inode)
+        {
+            *check = Check::Deferred(reason);
+        }
+    }
+
+    /// The next survey starts a new sweep. Blocked moves need fresh checks.
+    pub(super) fn retry_moves(&self, account: u64, name: &str) {
         let mut state = self.shared.lock();
         if let Some(folder) = state.folders.get_mut(&(account, name.to_owned())) {
-            folder.moves.remove(&inode);
+            folder
+                .moves
+                .retain(|_, (_, check)| !matches!(check, Check::Deferred(_)));
         }
     }
 

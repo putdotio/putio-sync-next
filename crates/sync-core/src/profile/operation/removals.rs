@@ -441,6 +441,9 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
         let mut survey = self.compare(account, pair, source, read, observe);
+        if !survey.as_ref().is_ok_and(|s| s.again || s.checking) {
+            self.reads.retry_moves(account, pair);
+        }
         if let Ok(survey) = &mut survey {
             let stuck = std::mem::take(&mut survey.stuck).into_iter();
             survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
@@ -858,6 +861,7 @@ impl Profile {
             return Err(io::Error::other("Choose a configured folder pair."));
         }
         self.running.forget_all_attempts();
+        self.reads.retry_moves(account, pair);
         let requests: Vec<_> = self.journal.pending_requests().cloned().collect();
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;

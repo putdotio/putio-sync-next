@@ -380,11 +380,13 @@ fn new_places_are_recorded_in_steps_and_never_in_part() -> io::Result<()> {
     Ok(())
 }
 
-/// The files that one more survey leaves at their old places. What only blocks a download is left out.
+/// The files that stay after the reader finishes. What only blocks a download is left out.
 pub(super) fn kept(pair: &mut Pair) -> io::Result<Vec<(String, Reason)>> {
-    let source = pair.source()?;
-    let read = || Ok(source.clone());
-    let survey = pair.profile.survey(7, "films", &source, read, |_| Ok(()))?;
+    let mut survey = pair.survey_once()?;
+    if survey.checking {
+        pair.profile.reads.wait_idle();
+        survey = pair.survey_once()?;
+    }
     let text = |path: PathBuf| path.to_str().expect("a path").to_owned();
     let blocks = |reason: &Reason| matches!(reason, Reason::Conflict | Reason::FolderName(_));
     let kept = survey.kept.into_iter().filter(|kept| !blocks(&kept.reason));
@@ -419,6 +421,182 @@ fn a_file_follows_its_place_on_putio() -> io::Result<()> {
             assert_eq!(fs::read(pair.local.join(to))?, b"second");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_removed_folder_and_the_names_behind_it_need_fresh_checks() -> io::Result<()> {
+    let c = (4, OLD, "c", &b"one"[..]);
+    let saved = (5, NEW, "saved", &b"saved"[..]);
+    let mut pair = Pair::with(&[A, B, c, saved])?;
+    let new = pair.local.join("New");
+    fs::remove_dir_all(&new)?;
+    pair.catalog = library(&[
+        (2, NEW, "a", b"one"),
+        (3, NEW, "b", b"other"),
+        (4, OLD, "a", b"one"),
+        saved,
+    ])?;
+    pair.check_moves()?;
+    let blocked = pair.survey_once()?;
+    for (id, reason) in [
+        (2, Reason::FolderRemoved),
+        (3, Reason::FolderRemoved),
+        (4, Reason::NameTaken),
+    ] {
+        assert!(
+            blocked
+                .kept
+                .iter()
+                .any(|item| item.remote == Some(id) && item.reason == reason),
+            "{blocked:?}"
+        );
+    }
+    for (name, old, edit) in [
+        ("a", &b"one"[..], &b"two"[..]),
+        ("b", b"other", b"third"),
+        ("c", b"one", b"own"),
+    ] {
+        let file = pair.local.join("Old").join(name);
+        fs::write(&file, edit)?;
+        let stat = rustix::fs::stat(&file)?;
+        let stamp = crate::folders::Stamp::of(&stat).expect("a file");
+        pair.profile.reads.hide_stamp_change(
+            stat.st_ino,
+            stamp,
+            crate::planner::Verified::of(old),
+        )?;
+    }
+    fs::create_dir(&new)?;
+    let attempts = pair.profile.reads.attempts();
+    let first = pair.survey_once()?;
+    pair.profile.reads.wait_idle();
+    let last = pair.survey_once()?;
+    let reads = pair.profile.reads.attempts() - attempts;
+    assert_eq!(
+        pair.tree()?,
+        tree(&[("Old/a", "two"), ("Old/b", "third"), ("Old/c", "own")]),
+        "{reads} reads"
+    );
+    assert_eq!(reads, 3);
+    assert!(first.checking && !last.checking && !last.again);
+    assert_eq!(
+        last.kept
+            .iter()
+            .filter(|item| item.reason == Reason::Edited)
+            .count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_moves_wait_while_the_other_batches_finish() -> io::Result<()> {
+    const FAILED: usize = 15;
+    const TOTAL: usize = FAILED + 100;
+    let names: Vec<_> = (0..TOTAL).map(|at| format!("f{at}")).collect();
+    let targets: Vec<_> = (0..TOTAL).map(|at| format!("t{at}")).collect();
+    let old: Vec<_> = (100..)
+        .zip(&names)
+        .map(|(id, name)| (id, OLD, name.as_str(), &b"one"[..]))
+        .collect();
+    let mut pair = Pair::with(&old)?;
+    let new = pair.local.join("New");
+    let permissions = new.metadata()?.permissions();
+    fs::set_permissions(&new, PermissionsExt::from_mode(0o555))?;
+    if fs::File::create(new.join("probe")).is_ok() {
+        return Ok(());
+    }
+    let mut listed: Vec<_> = (100..)
+        .zip(&targets)
+        .enumerate()
+        .map(|(at, (id, name))| {
+            (
+                id,
+                if at < FAILED { NEW } else { OLD },
+                name.as_str(),
+                &b"one"[..],
+            )
+        })
+        .collect();
+    listed.push((9, OLD, "f0", b"another"));
+    pair.catalog = library(&listed)?;
+    let attempts = pair.profile.reads.attempts();
+    let mut batches = 0;
+    for _ in 0..=TOTAL * 2 {
+        let survey = pair.survey_once()?;
+        pair.profile.reads.wait_idle();
+        assert!(survey.next.is_empty(), "{survey:?}");
+        if survey.checking {
+            continue;
+        }
+        assert_eq!(
+            survey
+                .kept
+                .iter()
+                .filter(|item| matches!(item.reason, Reason::Failed(_)))
+                .count(),
+            FAILED
+        );
+        if !survey.again {
+            break;
+        }
+        batches += 1;
+    }
+    let reads = pair.profile.reads.attempts() - attempts;
+    assert_eq!(reads, TOTAL, "{batches} batches");
+    assert_eq!(batches, 8);
+    for name in &targets[FAILED..] {
+        assert_eq!(fs::read(pair.local.join("Old").join(name))?, b"one");
+    }
+    fs::set_permissions(&new, permissions)?;
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.profile.reads.attempts() - attempts, TOTAL + FAILED);
+    assert!(pair.survey_once()?.again);
+    assert_eq!(fs::read_dir(&new)?.count(), FAILED);
+    assert_eq!(pair.survey()?, [Next::Download(9)]);
+    Ok(())
+}
+
+#[test]
+fn a_later_batch_waits_for_the_name_of_a_failed_move() -> io::Result<()> {
+    let names: Vec<_> = (0..15).map(|at| format!("f{at}")).collect();
+    let mut old = vec![A];
+    let mut listed = vec![
+        (2, NEW, "a", &b"one"[..]),
+        (100, OLD, "a", b"last"),
+        (101, OLD, "last", b"new"),
+    ];
+    for (id, name) in (10..).zip(&names) {
+        old.push((id, OLD, name, b"one"));
+        listed.push((id, 0, name, b"one"));
+    }
+    old.push((100, OLD, "last", b"last"));
+    let mut pair = Pair::with(&old)?;
+    pair.catalog = library(&listed)?;
+    let new = pair.local.join("New");
+    let permissions = new.metadata()?.permissions();
+    fs::set_permissions(&new, PermissionsExt::from_mode(0o555))?;
+    if fs::File::create(new.join("probe")).is_ok() {
+        return Ok(());
+    }
+    pair.check_moves()?;
+    let first = pair.survey_once()?;
+    assert!(first.again && first.next.is_empty());
+    let last = pair.survey_once()?;
+    assert!(
+        !last.again && !last.checking && last.next.is_empty(),
+        "{last:?}"
+    );
+    fs::set_permissions(&new, permissions)?;
+    pair.profile.retry_downloads(7, "films")?;
+    let attempts = pair.profile.reads.attempts();
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    assert_eq!(pair.profile.reads.attempts() - attempts, 2);
+    assert!(pair.survey_once()?.again);
+    assert_eq!(pair.survey()?, [Next::Download(101)]);
     Ok(())
 }
 
