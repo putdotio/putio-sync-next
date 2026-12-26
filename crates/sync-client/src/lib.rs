@@ -547,7 +547,11 @@ mod unix {
 
     /// The process of the running service.
     pub fn process(profile: &Path) -> io::Result<i32> {
-        peer(&connect(profile)?)
+        let stream = connect(profile)?;
+        let id = peer(&stream)?;
+        // The service logs a connection that asks nothing as a failure.
+        let _ = exchange(stream, Command::Snapshot);
+        Ok(id)
     }
 
     /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.
