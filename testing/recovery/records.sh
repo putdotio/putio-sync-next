@@ -17,8 +17,8 @@ check() {
   code=0
   "$EVERYSTATE" -workers auto -config "$scratch/$1.cfg" "$1.tla" > "$scratch/log" 2>&1 || code=$?
   case " $4 " in
-    *" $code "*) echo "ok $1 $2, $3 events: exit $code, $(grep '^[0-9].*distinct states' "$scratch/log")" ;;
-    *) cat "$scratch/log"; echo "FAILED $1 $2, $3 events: exit $code, expected $4"; exit 1 ;;
+    *" $code "*) echo "ok $1 $2 ${5:-All}, $3 events: exit $code, $(grep '^[0-9].*distinct states' "$scratch/log")" ;;
+    *) cat "$scratch/log"; echo "FAILED $1 $2 ${5:-All}, $3 events: exit $code, expected $4"; exit 1 ;;
   esac
 }
 
@@ -31,6 +31,16 @@ if [ "${1:-short}" = long ]; then
   exit
 fi
 
+for scope in Occupied OccupiedBlind Trade TradeBlind Local LocalBlind Orders OrdersBlind; do
+  check Records None 3 0 "$scope"
+done
+check Records NeedEmpty 3 13 Occupied "PROPERTY Recorded"
+check Records PreferName 3 12 OccupiedBlind "INVARIANT Refilled"
+check Records PreferName 3 12 OrdersBlind "INVARIANT Originals"
+for scope in Trade TradeBlind; do check Records BlockTrade 3 12 "$scope" "INVARIANT Traded"; done
+check Records TakeFolder 3 12 Local "INVARIANT LocalOwner"
+check Records TakeBlind 3 12 LocalBlind "INVARIANT LocalOwner"
+check Records StuckReturn 3 12 Independent "INVARIANT BackHome"
 check TwoWay None 0 0
 for fault in OldDeletion KeepSeen; do check TwoWay "$fault" 0 "12 13"; done
 check Records None 2 0

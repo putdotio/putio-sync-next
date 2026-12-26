@@ -62,7 +62,7 @@ RECURSIVE Under(_, _)
 Under(p, r) == IF p = 0 THEN FALSE ELSE p = r \/ Under(recs[p].p, r)
 RECURSIVE BelowMove(_)
 BelowMove(p) == IF p = 0 THEN FALSE ELSE FolderMove(p) \/ BelowMove(recs[p].p)
-Persistent == Scope \notin {"Blind", "Volatile", "Independent"}
+Persistent == Scope \notin {"Blind", "Volatile", "Independent", "OccupiedBlind", "TradeBlind", "LocalBlind", "OrdersBlind"}
 RECURSIVE Open(_)
 Open(r) == IF r = 0 THEN TRUE
            ELSE /\ Here(r) /\ (~FolderMove(r) \/ Fault = "TwoMoves") /\ recs[r].k = "d" /\ Open(recs[r].p)
@@ -84,13 +84,26 @@ Seat(p) == IF Fault = "OldPath" THEN Open(p)
            ELSE IF p = 0 THEN TRUE ELSE Here(p) /\ recs[p].k = "d" /\ Find(p) \in {"home", "moved"}
 Near(p, n) == IF Seat(p) THEN At(Ino(p), n) ELSE {}
 Place(r) == Near(recs[r].p, recs[r].n)
-(* A folder that another record knows is that folder, also at a new place. *)
-Other(x, r) == Fault # "TakeFolder" /\ \E q \in Nums \ {r} :
-    /\ Here(q) /\ recs[q].k = "d" /\ recs[q].x = x
-    /\ (Persistent /\ recs[q].gen = D[x].gen) \/ x \in Spot(recs[q].p, recs[q].n)
+(* An inode without a generation can reserve a folder without identifying it. *)
+Owners(x, r) == {q \in Nums \ {r} : Here(q) /\ recs[q].k = "d" /\ recs[q].x = x}
+KnownOther(x, r) == D[x].k = "d" /\ \E q \in Owners(x, r) :
+    (Persistent /\ recs[q].gen = D[x].gen) \/ x \in Spot(recs[q].p, recs[q].n)
+Other(x, r) == Fault # "TakeFolder" /\
+    (KnownOther(x, r) \/ (~Persistent /\ Fault # "TakeBlind" /\ Owners(x, r) # {}))
+UncertainTarget(r) == LET i == recs[r].id IN Listed(i) /\ \E p \in ParentOf(i) :
+    \E y \in Spot(p, C[i].n) : Fault = "BlockTrade" \/ ~KnownOther(y, r)
 Twin(r) == {x \in Place(r) :
               D[x].k = recs[r].k /\ (IF recs[r].k = "d" THEN ~Other(x, r) ELSE D[x].b \in Match(r))}
 Held(x, r) == \E q \in Nums \ {r} : req[q].x = x
+Away(r, x) == IF Proven(r, x) THEN "moved" ELSE IF Fault = "UnclearGone" THEN "missing" ELSE "unclear"
+FindFolder(r, spot, away) ==
+    IF away /\ Fault = "FolderEdited" /\ spot # {} THEN "edited"
+    ELSE IF away /\ Fault # "PreferName" THEN Away(r, recs[r].x)
+    ELSE IF Twin(r) # {} THEN "again"
+    ELSE IF \E y \in spot : D[y].k = "d" /\ ~KnownOther(y, r) THEN "unclear"
+    ELSE IF Fault # "EditGone" /\ \E y \in spot : D[y].k # "d" THEN "edited"
+    ELSE IF UncertainTarget(r) THEN "unclear"
+    ELSE "missing"
 Find(r) ==
     LET spot == Place(r)
         x == recs[r].x
@@ -98,14 +111,12 @@ Find(r) ==
                 /\ ~Held(x, r)
     IN IF FolderMove(r) THEN "unclear"
        ELSE IF (IF recs[r].p = 0 THEN FALSE ELSE Here(recs[r].p) /\ Find(recs[r].p) = "unclear") THEN "unclear"
-       ELSE IF x \in spot /\ D[x].k = recs[r].k THEN "home"
+       ELSE IF x \in spot /\ D[x].k = recs[r].k THEN
+           IF Fault = "StuckReturn" /\ count = 3 /\ r = 1 THEN "unclear" ELSE "home"
+       ELSE IF recs[r].k = "d" THEN FindFolder(r, spot, away)
        ELSE IF Twin(r) # {} THEN "again"
-       ELSE IF spot # {} /\ Fault # "EditGone" /\ (recs[r].k = "f" \/ ~away \/ Fault = "FolderEdited") THEN "edited"
-       ELSE IF away /\ Proven(r, x) THEN "moved"
-       ELSE IF away /\ Fault # "UnclearGone" THEN "unclear"
-       ELSE IF recs[r].k = "d" /\ Listed(recs[r].id) /\ spot = {} /\
-               (LET i == recs[r].id IN \E p \in ParentOf(i) :
-                   Spot(p, C[i].n) # {}) THEN "unclear"
+       ELSE IF spot # {} /\ Fault # "EditGone" THEN "edited"
+       ELSE IF away THEN Away(r, x)
        ELSE "missing"
 Clean(r) == Find(r) = "home" /\ (recs[r].k = "d" \/ D[recs[r].x].b = recs[r].v)
 Movable(r) == Clean(r) \/ (Fault = "MoveEdit" /\ Find(r) = "home")
@@ -201,7 +212,8 @@ Again(r) ==
                                    /\ ~\E q \in Nums : Here(q) /\ recs[q].x = y} IN
             /\ disk' = [y \in Inodes |-> IF y = x THEN [disk[y] EXCEPT !.own = Root(recs[r].id)]
                                          ELSE IF y \in lost THEN [disk[y] EXCEPT !.own = 0] ELSE disk[y]]
-            /\ left' = left \cup Trace(lost) \cup {<<0, y>> : y \in UNION {Below(z) : z \in old}}
+            /\ left' = left \cup Trace(lost) \cup
+                 {<<0, y>> : y \in {y \in UNION {Below(z) : z \in old} : disk[y].k = "f"}}
     /\ UNCHANGED <<cloud, list, miss, was, drive, gone, mine, count, once, req, kept, mem>>
 
 Follow(r) ==
@@ -383,7 +395,7 @@ Recovery(r) ==
         same == D[x].k = "d" /\ D[x].gen = q.gen /\ (Persistent \/ q.handle \/ Fault = "KeepHandle")
     IN IF ~Sure(recs[r].p) \/ ~Sure(q.p) THEN "parent unclear"
        ELSE IF src = {} /\ dst = {} THEN "absent"
-       ELSE IF dst = {x} /\ src = {} /\ (same \/ Fault = "WrongTarget") THEN "record"
+       ELSE IF dst = {x} /\ (src = {} \/ Fault # "NeedEmpty") /\ (same \/ Fault = "WrongTarget") THEN "record"
        ELSE IF src = {x} /\ dst = {} /\ (same \/ Fault = "WrongSource") /\ Seat(q.p)
                /\ Ino(q.p) \notin Below(x) THEN "retry"
        ELSE "rescan"
@@ -531,7 +543,11 @@ World ==
    another new file at its place; a new folder at the place of a deleted one. *)
 Identity == Scope \in {"Identity", "Blind"}
 Pending == Scope \in {"Pending", "Volatile"}
-Focused == Identity \/ Pending \/ Scope \in {"Independent", "Return"}
+Occupied == Scope \in {"Occupied", "OccupiedBlind"}
+Trade == Scope \in {"Trade", "TradeBlind"}
+Local == Scope \in {"Local", "LocalBlind"}
+Orders == Scope \in {"Orders", "OrdersBlind"}
+Focused == Identity \/ Pending \/ Occupied \/ Trade \/ Local \/ Orders \/ Scope \in {"Independent", "Return"}
 Starts == IF Focused THEN {"two"} ELSE IF Scope = "Nested" THEN {"nested"} ELSE {"one", "two", "deleted", "claims", "heirs", "reborn"}
 File(p, n) == Item("f", p, n, 1)
 CloudAt(s) == [i \in Ids |->
@@ -595,8 +611,29 @@ Return == CASE count = 0 -> Remove(1)
             [] count = 2 /\ Here(2) -> Mark(2)
             [] count = 2 -> Create("d", 0, "b", 0)
             [] OTHER -> Sync
+(* A new a appears after the rename and before the record. *)
+Refill == CASE count = 0 -> Put(4, 0, "c", FALSE)
+            [] list # cloud -> List
+            [] count = 1 /\ disk[1].n = "a" -> Move(1) \/ Carry(1)
+            [] count = 1 /\ req[1].handle -> Crash
+            [] count = 1 -> Create("d", 0, "a", 0)
+            [] count = 2 /\ Free(1) -> Put(5, 0, "d", FALSE)
+            [] OTHER -> Sync
+Swap == CASE count = 0 -> Remove(1)
+          [] count = 1 -> Put(4, 0, "b", FALSE)
+          [] count = 2 -> Put(5, 0, "a", FALSE)
+          [] OTHER -> Sync
+Substitute == CASE count = 0 -> Remove(1)
+                [] count = 1 -> Rename(2, 0, "a")
+                [] OTHER -> Sync
+FolderEvents ==
+    \/ Sync \/ Crash
+    \/ \E n \in {"a", "b", "c"} :
+        \/ Create("d", 0, n, 0)
+        \/ \E x \in {1, 2} : Remove(x) \/ Rename(x, 0, n) \/ Put(x + 3, 0, n, FALSE)
 Next == (Identity /\ Scan) \/ (Pending /\ Replay)
         \/ (Scope = "Independent" /\ Independent) \/ (Scope = "Return" /\ Return)
+        \/ (Occupied /\ Refill) \/ (Trade /\ Swap) \/ (Local /\ Substitute) \/ (Orders /\ FolderEvents)
         \/ (~Focused /\ (Sync \/ Moves)) \/ (Scope = "All" /\ World)
         \/ (Scope = "Nested" /\ \E x \in Inodes : Remove(x))
 Spec == Init /\ [][Next]_vars
@@ -653,6 +690,29 @@ LocalWait == Scope = "Independent" /\ count = 2 =>
     /\ Free(1) /\ recs[1].n = "a" /\ Find(1) = "unclear" /\ Here(3)
     /\ Settled => recs[2].n = "d" /\ disk[2].n = "d"
 ReturnHere == Scope = "Return" /\ count = 3 /\ Settled => Here(2) /\ recs[2].x = 1
+BackHome == Scope = "Independent" /\ count = 3 /\ Settled =>
+    /\ Free(1) /\ Here(1) /\ Find(1) = "home" /\ recs[1].n = "c" /\ disk[1].n = "c"
+    /\ Here(3) /\ Find(3) = "home" /\ recs[3].p = 1 /\ recs[3].x = 3
+Recorded == [][Occupied /\ Persistent /\ count = 2 /\ FolderMove(1) /\ ~FolderMove(1)' =>
+    /\ recs'[1] = [recs[1] EXCEPT !.n = "c"] /\ recs'[3] = recs[3] /\ disk' = disk]_vars
+Refilled == Occupied /\ count >= 2 =>
+    /\ Here(1) /\ recs[1].x = 1 /\ Here(3) /\ recs[3].p = 1 /\ recs[3].x = 3
+    /\ disk[1].n = "c" /\ disk[3].d = 1 /\ disk[5].n = "a"
+    /\ ~Persistent => recs[1].n = "a" /\ Find(1) = "unclear" /\ ~Sure(1)
+    /\ count = 3 /\ Settled => Free(1) /\ recs[2].n = "d" /\ disk[2].n = "d"
+                  /\ (Persistent => recs[1].n = "c" /\ Find(3) = "home")
+Traded == Trade /\ count = 3 /\ Settled =>
+    /\ Deleted(1) /\ Deleted(3) /\ recs[1].n = "b"
+    /\ Free(2) /\ Here(2) /\ recs[2].n = "a" /\ recs[2].x = 2 /\ disk[2].n = "a"
+    /\ Here(4) /\ Find(4) = "home"
+LocalOwner == Local /\ count = 2 =>
+    /\ Here(2) /\ recs[2].x = 2 /\ Here(4) /\ recs[4].x = 4
+    /\ IF Persistent THEN Find(2) = "moved" /\ (Settled => Deleted(1))
+       ELSE Here(1) /\ Here(3) /\ Find(1) = "unclear" /\ Find(2) = "unclear"
+(* In these histories the user can move or remove a whole folder, never just its child. *)
+Originals == Orders => \A r \in {1, 2} : disk[r].k = "d" /\ disk[r].gen = 1 =>
+    /\ Here(r) /\ recs[r].x = r /\ Here(r + 2) /\ recs[r + 2].x = r + 2
+    /\ recs[r + 2].p = r /\ disk[r + 2].d = r
 OnlyUserMoves == Settled => \A r \in Nums : Here(r) /\ Free(r) /\ Find(r) = "moved" =>
     <<0, recs[r].x>> \in left \/ disk[recs[r].x].own = 0
 Remembered == \A r \in Nums : req[r].k = "get" /\ ~req[r].pub => <<Root(req[r].id), req[r].v>> \notin gone
@@ -660,7 +720,8 @@ Remembered == \A r \in Nums : req[r].k = "get" /\ ~req[r].pub => <<Root(req[r].i
 (* A record becomes `deleted` only when nothing of it is left on the drive. *)
 Nothing(r, new) == \A x \in Inodes \ Shut : Visible(x) =>
     /\ ~(x \in {recs[r].x, new.x} /\ disk[x].own = Root(new.id) /\ disk[x].k = new.k)
-    /\ ~(disk[x].n = new.n /\ disk[x].d \in FolderOf(new.p))
+    /\ (disk[x].n = new.n /\ disk[x].d \in FolderOf(new.p) =>
+         new.k = "d" /\ disk[x].k = "d" /\ disk[x].own \notin {0, new.id})
 (* Its old version is in private storage, and a newer one still has to come. *)
 Aside(r) == IF recs[r].x = 0 THEN FALSE ELSE disk[recs[r].x].d = Private /\ kept[recs[r].x] # 0
 MarkRight == [][\A r \in Nums : recs'[r].s = "deleted" /\ recs[r].s # "deleted" =>
