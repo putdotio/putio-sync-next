@@ -1,5 +1,6 @@
 #!/bin/sh
 # usage: EVERYSTATE=ABSOLUTE_PATH records.sh [short|long]
+# long: only the faults that need three events. The correct design is not checked to that length.
 set -eu
 cd "$(dirname "$0")"
 scratch=$(mktemp -d)
@@ -18,7 +19,7 @@ check() {
 
 if [ "${1:-short}" = long ]; then
   for fault in FolderEdited OldRecord NewOnly AnyFile; do check Records "$fault" 3 "12 13"; done
-  check Records None 3 0
+  echo "The correct design with three events of any kind is not checked here. See README.md."
   exit
 fi
 

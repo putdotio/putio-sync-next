@@ -146,14 +146,20 @@ EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh
 EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
 ```
 
-The first command also runs in [CI](../../.github/workflows/models.yml). It checks every order of two
-outside events, then plants each fault and expects a violation. An outside event is a step of the
-user, of put.io or of the drive. It also checks three moves on put.io. `long` takes three events of
-any kind.
+The first command also runs in [CI](../../.github/workflows/models.yml). An outside event is a step of
+the user, of put.io or of the drive. `long` runs only the four faults that need three events.
+
+| Checked | Extent |
+| --- | --- |
+| Every order of two outside events | Complete |
+| Three moves on put.io, with crashes | Complete |
+| Each planted fault | Found |
+| Three outside events of any kind | **Not proven.** One run was clean within 12 steps. It stopped at step 13, after 5,302,237 states, because the model's drive has only seven places. No command here repeats it |
+
 [TwoWay](TwoWay.tla) checks when a deletion here may reach put.io.
 
-The model leaves out: names that differ only in capitals, two-way states and uploads, retry waits,
-the 30-day end of a kept version, birth times, equal checksums of different bytes,
+The model leaves out: a full drive, names that differ only in capitals, two-way states and uploads,
+retry waits, the 30-day end of a kept version, birth times, equal checksums of different bytes,
 deeper folder trees, a file restored from the put.io Trash, a change between the last
 check and a rename, and old profile versions.
 
