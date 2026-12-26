@@ -18,7 +18,7 @@ mod linux;
 mod macos;
 
 pub(super) const MARKER: &str = ".putio-sync-root";
-/// How many new folders may get the identity of a known one before Sync takes what it gets.
+/// How many times to retry a reused folder identity.
 const FOLDERS: usize = 16;
 const STAGING: &str = ".putio-sync-stage-";
 const SAFE: OFlags = OFlags::NOFOLLOW
@@ -629,6 +629,8 @@ pub(crate) fn first_missing(root: &File, path: &Path) -> io::Result<Option<std::
 
 #[cfg(test)]
 thread_local! {
+    static RETURNED: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
     /// The next new folder is this one, as if the file system used its inode again.
     pub(crate) static REUSED: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -640,6 +642,19 @@ thread_local! {
 pub(crate) fn create_folders(
     root: &File,
     path: &Path,
+    taken: impl FnMut(&Path, &File) -> io::Result<bool>,
+) -> io::Result<()> {
+    create_path(root, path, &[], taken)
+}
+
+fn changed() -> io::Error {
+    io::Error::other("Folder changed. Preview again.")
+}
+
+fn create_path(
+    root: &File,
+    path: &Path,
+    known: &[Root],
     mut taken: impl FnMut(&Path, &File) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut dir = root.try_clone()?;
@@ -662,6 +677,10 @@ pub(crate) fn create_folders(
                 .map_err(Into::into),
             None => create(),
         };
+        #[cfg(test)]
+        if let Some(old) = RETURNED.take() {
+            rustix::fs::renameat(rustix::fs::CWD, old, &dir, name)?;
+        }
         let mut held = Vec::new();
         while create()? && held.len() < FOLDERS {
             let new = child(&dir, name)?;
@@ -670,11 +689,24 @@ pub(crate) fn create_folders(
             }
             // An open folder keeps its inode, so the next one gets another.
             held.push(new);
-            if rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_err() {
+            if let Err(error) = rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR) {
+                if !known.is_empty() {
+                    return Err(error.into());
+                }
                 break;
+            }
+            if !known.is_empty() && held.len() == FOLDERS {
+                return Err(changed());
             }
         }
         dir = child(&dir, name)?;
+        // Check the handle we descend through, including after EEXIST. Siblings can share a parent.
+        if !known.is_empty() {
+            let id = identity(&dir)?;
+            if known.iter().any(|root| root.id == id) {
+                return Err(changed());
+            }
+        }
     }
     Ok(())
 }
@@ -930,20 +962,21 @@ impl Root {
     /// Create the folder that [`Self::expect`] did not find. It never gets the identity of a folder
     /// in `known`, which can be deleted or on a drive that is away.
     pub(super) fn create(&self, path: &Path, profile: &Path, known: &[Self]) -> io::Result<Self> {
-        let changed = || io::Error::other("Folder changed. Preview again.");
         let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
         parents.push(identity(&dir)?);
-        if !parents.starts_with(&self.parents) {
+        if !parents.starts_with(&self.parents)
+            || known.iter().any(|root| parents.contains(&root.id))
+        {
             return Err(changed());
         }
         let missing = path.strip_prefix(found).map_err(io::Error::other)?;
-        create_folders(&dir, missing, |_, new| {
+        create_path(&dir, missing, known, |_, new| {
             let id = identity(new)?;
             let mut known = known.iter();
             Ok(known.any(|root| root.id == id || root.parents.contains(&id)))
         })?;
         let (root, _) = Self::inspect(path, profile, None)?;
-        if root.marker.is_some() {
+        if root.marker.is_some() || known.iter().any(|other| root.overlaps(other)) {
             return Err(changed());
         }
         Ok(root)
@@ -1307,5 +1340,91 @@ fn refuse_a_directory_swapped_between_stat_and_open() -> io::Result<()> {
         "Folder changed. Preview again."
     );
     assert_eq!(fs::read(child.join("unrelated"))?, b"preserve");
+    Ok(())
+}
+
+#[test]
+fn a_pair_returns_before_the_parent_search() -> io::Result<()> {
+    returned_pair(true)
+}
+
+#[test]
+fn a_pair_returns_when_mkdir_finds_an_existing_folder() -> io::Result<()> {
+    returned_pair(false)
+}
+
+#[cfg(test)]
+fn returned_pair(early: bool) -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let gone = base.join("gone");
+    fs::create_dir(&profile)?;
+    fs::create_dir_all(gone.join("existing"))?;
+    let (mut known, dir) = Root::inspect(&gone, &profile, None)?;
+    known.mark(dir)?;
+    let parent = base.join("returned");
+    let local = parent.join("existing/new");
+    let (planned, _) = Root::expect(&local, &profile)?;
+    if early {
+        fs::rename(gone, &parent)?;
+    } else {
+        RETURNED.set(Some(gone));
+    }
+    let result = planned.create(&local, &profile, &[known]);
+    assert!(!local.exists(), "created a folder inside the returned pair");
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_rejected_parent_never_gets_a_child() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let gone = base.join("gone");
+    fs::create_dir(&profile)?;
+    fs::create_dir(&gone)?;
+    let (known, _) = Root::inspect(&gone, &profile, None)?;
+    let known = &[known];
+    let dir = File::open(&base)?;
+    let path = Path::new("new/child");
+    let mut attempts = 0;
+    let result = create_path(&dir, path, known, |_, _| {
+        attempts += 1;
+        Ok(true)
+    });
+    assert!(result.is_err() && !base.join(path).exists());
+    assert_eq!(attempts, FOLDERS);
+    let occupied = base.join("occupied");
+    fs::create_dir(&occupied)?;
+    fs::write(occupied.join("mine"), "mine")?;
+    REUSED.set(Some(occupied));
+    let result = create_path(&dir, path, known, |at, _| Ok(at == Path::new("new")));
+    assert!(result.is_err() && !base.join(path).exists());
+    assert_eq!(fs::read(base.join("new/mine"))?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn a_returned_common_parent_can_have_a_new_pair_beside_the_old_one() -> io::Result<()> {
+    use std::fs;
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let parent = base.join("parent");
+    let old = parent.join("old");
+    fs::create_dir(&profile)?;
+    fs::create_dir_all(&old)?;
+    let (known, _) = Root::inspect(&old, &profile, None)?;
+    let away = base.join("away");
+    fs::rename(&parent, &away)?;
+    let local = parent.join("new");
+    let (planned, _) = Root::expect(&local, &profile)?;
+    RETURNED.set(Some(away));
+    planned.create(&local, &profile, &[known])?;
+    assert!(old.is_dir() && local.is_dir());
     Ok(())
 }

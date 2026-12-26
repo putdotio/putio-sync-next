@@ -232,6 +232,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: SEPARATE,
+        name: "an existing parent can be a returned pair",
+        file: LOCAL,
+        from: "if known.iter().any(|root| root.id == id) {",
+        to: "if false && known.iter().any(|root| root.id == id) {",
+        catch: Catch::Core("folders::local::a_pair_returns_when_mkdir_finds_an_existing_folder"),
+    },
+    Bug {
+        breaks: SEPARATE,
+        name: "the nearest existing parent hides a returned pair",
+        file: LOCAL,
+        from: "|| known.iter().any(|root| parents.contains(&root.id))",
+        to: "",
+        catch: Catch::Core("folders::local::a_pair_returns_before_the_parent_search"),
+    },
+    Bug {
+        breaks: SEPARATE,
         name: "a new folder keeps the identity of a missing one",
         file: LOCAL,
         from: "Ok(known.any(|root| root.id == id || root.parents.contains(&id)))",
