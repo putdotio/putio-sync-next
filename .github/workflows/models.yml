@@ -1,0 +1,28 @@
+name: Models
+
+on:
+  pull_request:
+    paths: [".github/workflows/models.yml", "testing/recovery/Records.*", "testing/recovery/TwoWay.*", "testing/recovery/records.sh"]
+  push:
+    branches: [main]
+    paths: [".github/workflows/models.yml", "testing/recovery/Records.*", "testing/recovery/TwoWay.*", "testing/recovery/records.sh"]
+
+permissions:
+  contents: read
+
+jobs:
+  records:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install everystate 0.4.13
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/mattzcarey/everystate/releases/download/v0.4.13/everystate-linux-x64.tar.gz
+          echo "5eed54097e679e41b8e669b2b701eaf6c9b56167fd51589d611f8330968f9691  everystate-linux-x64.tar.gz" | sha256sum -c
+          tar xzf everystate-linux-x64.tar.gz
+      - name: Check the saved-record design
+        run: EVERYSTATE="$RUNNER_TEMP/everystate" testing/recovery/records.sh

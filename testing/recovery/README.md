@@ -136,6 +136,99 @@ request and repeat `commit` with the same ID. If the plan is stale, run
 interrupted local commit. Keep both copies if verification fails.
 An unclaimed `REQUEST.stage` stays in place after cancellation. Use a fresh ID.
 
+## Check the design of one saved record per file
+
+[Records](Records.tla) is the design in [#293](https://github.com/putdotio/putio-sync-next/issues/293):
+one saved record per file and folder. Update both together. No trace connects it to code yet.
+
+```sh
+EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh
+EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
+```
+
+The first command also runs in [CI](../../.github/workflows/models.yml). An outside event is a step of
+the user, of put.io or of the drive. `long` checks each fault against its intended rule:
+`FolderEdited` and `NewOnly` against `MarkRight`, `OldRecord` against `Explained`, and `AnyFile`
+against `Arrived`. An unrelated failure cannot count as detection of those faults.
+
+| Scope | What the short command checks to completion |
+| --- | --- |
+| `All` | Every order of up to two outside events from the six standard starts |
+| `Moves` | Up to three moves on put.io from the same starts |
+| `Nested` | Up to three moves on put.io or local removals, starting with `b` inside `a` |
+| `Identity`, `Blind` | A local folder move or reuse of both folder and child inodes before a scan, with and without reliable generations |
+| `Pending`, `Volatile` | A request to move `a` into `b`, including replacement at either end, removal, a move elsewhere and an empty folder, with persistent identity or only a live handle |
+| `Independent` | Crash after renaming `a` to `c` without persistent identity, move `b` to `d`, then return `c` to `a` |
+| `Return` | A deleted folder returns at its old name with another folder's reused inode |
+| `Occupied`, `OccupiedBlind` | Sync renames `a` to `c`. Before the record, the user makes another `a`. Then put.io renames `b` to `d`. The blind run crashes before the user creates `a` |
+| `Trade`, `TradeBlind` | Delete local `a`, then trade `a` and `b` on put.io before Sync runs |
+| `Local`, `LocalBlind` | Delete local `a`, then rename local `b` to `a` before Sync runs |
+| `Orders`, `OrdersBlind` | Up to three root events in any order, interleaved with Sync and crashes: rename either folder on put.io, rename or remove local inode 1 or 2, or create a local folder. Names: `a`, `b`, `c` |
+
+**Three outside events of any kind remain unproven.** Neither command runs that full search.
+The first three rows use reliable generations and allow crashes wherever the process has memory
+to lose. All other rows start with two folders, each with one file. In each of the last four
+rows the first run has reliable generations and the second has none. The two-event `Local`
+sequence uses the same upper bound of three as the other focused checks.
+
+`gen` represents a stable generation for one inode. It changes on reuse independently of `own`,
+which tracks the original owner for checks. A missing or ambiguous birth time gives no evidence.
+The scan checks for the recorded inode elsewhere before accepting a replacement at the old name.
+A user move needs the inode, a reliable matching generation and a known direct child file.
+If the inode is elsewhere but the evidence is insufficient, the folder and its children wait.
+An inode that might belong to another live folder also blocks adoption, even at the old name.
+With no competing evidence, a folder recreated at the old name counts as the original.
+
+A different live folder with its recorded inode and either its old path or a matching generation
+cannot stand in for a missing folder. It also cannot block the missing folder's deletion mark.
+`Traded` checks that the mark frees the old name and the surviving folder moves there.
+An unverified occupant at the current put.io target can still block a mark. The model recomputes
+conflicts from the records, drive and last listing. It saves no conflict or former target after
+dropping a move request. It does not check the text of a conflict or which paths the UI displays.
+
+For Sync's own move, the request captures the source identity. An open handle can verify it
+at the observed path even for an empty folder. A crash loses the handle. Retrying at the source
+or recording the destination then requires persistent evidence. A verified destination wins even
+when the old name is occupied. When neither path can be verified, Sync ends the request without
+changing the disk or record and scans again. A possible match at the destination leaves a local
+conflict. Other folders can move. Returning the original to its old path lets Sync recognize it there.
+
+`Recorded` checks the transaction before another scan can change the record.
+`Originals` checks the surviving folders and their children throughout both `Orders` searches,
+independently of the history used by `OnlyUserMoves`.
+`BackHome` checks that Sync finishes the rename after the user returns the folder with its child.
+`Stay` forbids recreating a deleted folder merely because put.io renamed it
+and added a file. `Returned` checks the separate case where the user recreated it locally.
+
+The following counts apply only to [9c1ec0f6](https://github.com/putdotio/putio-sync-next/commit/9c1ec0f6).
+Its unrestricted three-event search was clean through 12 steps. It stopped at step 13 after
+5,302,237 distinct states. All seven places on the model's drive were in use. A full drive is outside the model.
+
+In the nested start, a record waits if its proposed parent is itself or one of its descendants.
+`ParentReady` checks that after the user removes `a` and put.io reverses the nesting,
+both deletion records follow their IDs and no request remains when Sync runs out of work.
+This checks the final state, not fairness.
+
+`Records` has no action for Sync to delete anything on put.io.
+[TwoWay](TwoWay.tla) checks separately when a deletion here may reach put.io.
+
+Limits of the search:
+
+- The model checks one pair. It reuses free record numbers. A short list can miss a moved folder
+  and its contents, or a file that changes folders in `All`.
+- `Crash` clears the current operation's memory in one step. It can recur when there is new work
+  in memory. The model allows only one database loss and one `Wipe`. It skips partial private files.
+  `Wipe` can lose a private update. It excludes first downloads because Sync flushes the private
+  file and its containing folder before saving the publishing step.
+- After database loss, unknown private files get `kept` rows immediately. The daily scan,
+  restoring an old database and the proposal to treat matching files as Sync downloads are outside the model.
+- The model skips user-requested restores and restores from the put.io Trash.
+
+It also leaves out names that differ only in capitals, two-way states and uploads,
+retry waits, the 30-day end of a kept version, how a filesystem establishes reliable identity,
+equal checksums of different bytes,
+deeper folder trees, a change between the last check and a rename, and old profile versions.
+
 ## Replay a download-only removal
 
 [Removal](Removal.tla) follows one file ID through a move and a same-size content change.
