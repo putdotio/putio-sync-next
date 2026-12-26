@@ -226,6 +226,41 @@ fn contents(folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
 }
 
 #[test]
+fn add_warns_at_four_fifths_of_the_limits_it_enforces() -> io::Result<()> {
+    let case = Case::new(LIMITS, |library, films| {
+        library.folder(films, "One");
+        library.folder(films, "Two");
+    })?;
+    case.put(case.films, names(0..5));
+    let here = case.home.join("Films");
+    fs::create_dir(&here)?;
+    for name in names(0..7) {
+        fs::write(here.join(name), b"local")?;
+    }
+    let daemon = case.start()?;
+    let preview = || {
+        let Answer::Add(added) = ask(&daemon, case.films, &here)? else {
+            return Err(io::Error::other("The folder was refused."));
+        };
+        Ok(added.warnings)
+    };
+    assert!(preview()?.is_empty());
+    case.lab
+        .cloud
+        .library(|library| library.folder(case.films, "Three"));
+    fs::create_dir(here.join("Eight"))?;
+    assert_eq!(
+        preview()?,
+        [
+            "On put.io: 8 items. The limit for add is 10.",
+            "Here: 8 items. The limit for add is 10.",
+            "On put.io: 3 folders. The limit for add is 3.",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> io::Result<()> {
     let mut inside = 0;
     let case = Case::new(LIMITS, |library, films| {

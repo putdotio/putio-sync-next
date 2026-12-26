@@ -7,7 +7,9 @@ use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
 use sync_client::{Answer, Changed, Refusal, Removal, Review};
-use sync_core::folders::{Mode, Pair, access, is_waiting, named, place, refused_pair};
+use sync_core::folders::{
+    Limit, Mode, Pair, access, grouped, is_waiting, named, place, refused_pair,
+};
 use sync_core::profile::{Profile, Waiting};
 
 /// Say which folder pair a refusal is about, if it is known.
@@ -21,9 +23,7 @@ fn of_pair(name: Option<String>, reason: Refusal) -> Refusal {
     }
 }
 
-fn warnings(items: usize, folders: usize, here: usize) -> Vec<String> {
-    use sync_core::folders::{Limits, grouped};
-    let limit = Limits::SHIPPED.new;
+fn warnings(limit: Limit, items: usize, folders: usize, here: usize) -> Vec<String> {
     let mut warnings = Vec::new();
     for (place, count, most, unit) in [
         ("On put.io", items, limit.items, "items"),
@@ -75,7 +75,8 @@ impl Owner {
                         .iter()
                         .filter(|item| item.remote_id.is_none())
                         .count();
-                    added.warnings = warnings(items, folders, here);
+                    let auth = self.auth.as_ref().ok_or_else(signed_out)?;
+                    added.warnings = warnings(auth.transport.limits.new, items, folders, here);
                 }
                 Ok(Answer::Add(added))
             }
