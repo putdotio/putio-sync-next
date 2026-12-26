@@ -18,10 +18,8 @@ fn late_transfer_reports_cannot_rebind_a_stopped_or_changed_upload() -> io::Resu
 fn transfer_readback(id: u64) -> io::Result<()> {
     use super::super::Change;
     use crate::folders::{Catalog, Entry, FileId};
-    use crate::profile::Goal;
     use std::fs;
 
-    const FIRST: &str = "0123456789abcdef0123456789abcdef";
     const SECOND: &str = "1123456789abcdef0123456789abcdef";
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;
@@ -45,19 +43,31 @@ fn transfer_readback(id: u64) -> io::Result<()> {
     };
     let original = catalog(2)?;
     let mut profile = Profile::open(&root)?;
-    let config = format!(
-        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'two-way'\n"
-    );
-    let token = profile.preview(&original, 1, config)?.token.clone();
+    let config = |mode: &str| {
+        format!(
+            "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = '{mode}'\n"
+        )
+    };
+    let token = profile
+        .preview(&original, 1, config("download"))?
+        .token
+        .clone();
     profile.apply(&original, &token, |_| Ok(()))?;
     let old = || Source::new(original.clone(), [(2, b"old".to_vec())].into());
-    profile.prepare_local(&old()?, 2, "films", 2, FIRST, |_| Ok(()))?;
-    for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        profile.advance(7, FIRST, goal, SystemTime::now(), old, |_| Ok(()))?;
-    }
+    let download = profile
+        .rescan_local(7, 2, "films", SystemTime::now(), old, |_| Ok(()))?
+        .unwrap();
+    let Outcome::Committed(previous) = download.outcome else {
+        panic!("expected a committed download");
+    };
+    let token = profile
+        .preview(&original, 2, config("two-way"))?
+        .token
+        .clone();
+    profile.apply(&original, &token, |_| Ok(()))?;
     fs::write(local.join("film.bin"), b"new")?;
     let session = || Upload::restore("https://upload.put.io/files/fixture", 3).unwrap();
-    profile.begin_upload(&old()?, 2, "films", 2, SECOND, |_| Ok(session()))?;
+    profile.begin_upload(&old()?, 3, "films", 2, SECOND, |_| Ok(session()))?;
     profile.resume_upload(
         &old()?,
         SECOND,
@@ -72,6 +82,7 @@ fn transfer_readback(id: u64) -> io::Result<()> {
         },
     )?;
     let prior = profile.operation(7, SECOND)?;
+    assert_eq!(prior.change, Change::RemoteUpdate(previous));
     let new = Source::new(catalog(id)?, [(id, b"new".to_vec())].into())?;
     let poll = profile.poll(&new.catalog, "films")?;
     profile.stop(true)?;
@@ -90,7 +101,7 @@ fn transfer_readback(id: u64) -> io::Result<()> {
         status: TransferStatus::Completed,
     };
     let target = profile
-        .upload_readback(&new.catalog, 2, "films", 2, SECOND, |_| Ok(completed()))?
+        .upload_readback(&new.catalog, 3, "films", 2, SECOND, |_| Ok(completed()))?
         .unwrap();
     profile.confirm_transfer(SECOND, target, completed(), &new)?;
     let saved = profile.runtime()?;
@@ -162,7 +173,7 @@ fn transfer_readback(id: u64) -> io::Result<()> {
     }
     profile.stop(false)?;
     assert!(matches!(
-        profile.remote_update(&new, 2, "films", 2, SECOND)?,
+        profile.remote_update(&new, 3, "films", 2, SECOND)?,
         RemoteDecision::Recovered
     ));
     drop(profile);

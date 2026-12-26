@@ -1137,15 +1137,14 @@ fn upload_creation_without_a_durable_binding_stays_reserved() -> io::Result<()> 
     use sync_core::profile::{Profile, RemoteDecision};
     for saved in [false, true] {
         let case = Case::new()?;
-        let owner = case.pair_with("two-way")?;
-        case.commit(FIRST, 2)?;
+        let owner = upload::baseline(&case)?;
         fs::write(case.local.join(MOVIE), b"new")?;
         drop(owner);
         let source = upload_listing(&case, true)?;
         let mut stored = None;
         let session = || Upload::restore("https://upload.put.io/files/unbound", 3).unwrap();
         let error = Profile::open(&case.root)?
-            .begin_upload(&source, 2, "films", 2, SECOND, |_| {
+            .begin_upload(&source, 3, "films", 2, SECOND, |_| {
                 if saved {
                     stored = Some(session());
                 }
@@ -1156,7 +1155,7 @@ fn upload_creation_without_a_durable_binding_stays_reserved() -> io::Result<()> 
         assert_eq!(stored.is_some(), saved);
         let mut profile = Profile::open(&case.root)?;
         assert_eq!(
-            profile.begin_upload(&source, 2, "films", 2, SECOND, |_| panic!("duplicate POST"))?,
+            profile.begin_upload(&source, 3, "films", 2, SECOND, |_| panic!("duplicate POST"))?,
             RemoteDecision::Inspect
         );
         assert!(
@@ -1173,7 +1172,7 @@ fn upload_creation_without_a_durable_binding_stays_reserved() -> io::Result<()> 
         );
         assert!(
             profile
-                .remote_update(&source, 2, "films", 2, THIRD)
+                .remote_update(&source, 3, "films", 2, THIRD)
                 .unwrap_err()
                 .to_string()
                 .contains(SECOND)
@@ -1188,8 +1187,7 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     use sync_core::profile::{Profile, RemoteDecision, upload::Phase};
     use sync_testkit::api::{APPEND, CREATE, Client, OFFSET};
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = upload::baseline(&case)?;
     let local = case.local.join(MOVIE);
     fs::write(&local, b"new")?;
     drop(owner);
@@ -1200,7 +1198,7 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     let open = || Profile::open(&case.root);
     let tus = "Tus-Resumable: 1.0.0\r\n";
     assert_eq!(
-        open()?.begin_upload(&source, 2, "films", 2, SECOND, |_| {
+        open()?.begin_upload(&source, 3, "films", 2, SECOND, |_| {
             assert_eq!(
                 client
                     .request(CREATE, &format!("{tus}Upload-Length: 3\r\n"), &[])?
@@ -1273,7 +1271,7 @@ fn upload_resume_after_a_lost_patch_uses_the_persisted_interval() -> io::Result<
     assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
     drop(owner);
     assert_eq!(
-        open()?.begin_upload(&source, 2, "films", 2, SECOND, |_| panic!(
+        open()?.begin_upload(&source, 3, "films", 2, SECOND, |_| panic!(
             "duplicate creation"
         ))?,
         RemoteDecision::Inspect
@@ -1324,8 +1322,7 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     use sync_core::profile::{Profile, RemoteDecision};
     use sync_testkit::api::{APPEND, CREATE, Client};
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = upload::baseline(&case)?;
     let local = case.local.join(MOVIE);
     let original = fs::read(&local)?;
     let inode = local.metadata()?.ino();
@@ -1389,7 +1386,7 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     );
     let restart = case.start()?;
     case.call(Command::SetLimit {
-        revision: 2,
+        revision: 3,
         kib: 200,
     })?;
     reconcile::other(&case)?;
@@ -1515,7 +1512,7 @@ fn remote_receipt(edit: Option<&str>) -> io::Result<()> {
     let mut limited = Profile::open(&case.root)?;
     assert!(
         limited
-            .remote_update(&source()?, 3, "films", 2, FOURTH)
+            .remote_update(&source()?, 4, "films", 2, FOURTH)
             .unwrap_err()
             .to_string()
             .contains("Rate limited")
