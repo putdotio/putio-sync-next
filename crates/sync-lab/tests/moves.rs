@@ -55,6 +55,13 @@ fn until(goal: usize, mut count: impl FnMut() -> io::Result<usize>) -> io::Resul
     }
 }
 
+/// Whether Sync has recorded every file. A file is here a moment before that.
+fn recorded(daemon: &Daemon) -> io::Result<bool> {
+    let folders = daemon.call(Command::Snapshot)?.folders;
+    let mut pairs = folders.into_iter().flat_map(|folders| folders.pairs);
+    Ok(pairs.any(|pair| pair.state == Some(State::UpToDate)))
+}
+
 fn look_again(daemon: &Daemon) -> io::Result<()> {
     let name = "films".into();
     let account = ACCOUNT;
@@ -175,12 +182,8 @@ fn files_that_traded_names_everywhere_update_without_another_check() -> io::Resu
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &local, films)?;
-    let journal = lab.profile().join("runtime.sqlite");
-    let journal = rusqlite::Connection::open(journal).map_err(io::Error::other)?;
-    until(2, || {
-        let saved = "SELECT count(*) FROM operations WHERE data->'$.outcome.Committed' IS NOT NULL";
-        let count = journal.query_row(saved, [], |row| row.get(0));
-        count.map_err(io::Error::other)
+    until(1, || {
+        Ok(usize::from(recorded(&daemon)? && files(&local)?.len() == 2))
     })?;
     for (from, to) in [("a", "spare"), ("b", "a"), ("spare", "b")] {
         fs::rename(local.join(from), local.join(to))?;
@@ -221,11 +224,7 @@ fn a_folder_that_moved_during_a_sign_out_follows_after_the_next_sign_in() -> io:
     daemon.sign_in(&lab.cloud)?;
     daemon.pair("films", &local, films)?;
     until(1, || {
-        // A file is here a moment before Sync has recorded it.
-        let folders = daemon.call(Command::Snapshot)?.folders;
-        let mut pairs = folders.into_iter().flat_map(|folders| folders.pairs);
-        let recorded = pairs.any(|pair| pair.state == Some(State::UpToDate));
-        Ok(usize::from(recorded && files(&local)?.len() == 2))
+        Ok(usize::from(recorded(&daemon)? && files(&local)?.len() == 2))
     })?;
     let before = files(&local)?;
     fs::write(local.join("Show/edited.mkv"), b"mine")?;

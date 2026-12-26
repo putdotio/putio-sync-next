@@ -1,6 +1,7 @@
 mod addition;
 mod catalog;
 mod config;
+mod door;
 mod left;
 mod local;
 mod moves;
@@ -17,6 +18,7 @@ pub(crate) use catalog::{Age, Shared};
 pub use catalog::{Catalog, Entry, FileId, listed_name};
 pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
+pub use door::{before_open, is_waiting, poll_returned, returned};
 pub(crate) use left::Left;
 #[cfg(test)]
 pub(crate) use local::{BORN, READS, REUSED};
@@ -407,10 +409,12 @@ impl Bindings {
         for (name, pair) in &settings.pairs {
             let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
             let remote = catalog.directory(pair.remote);
-            let remote = remote.map_err(|_| io::Error::other(gone(name, None)));
+            let remote = remote.map_err(|_| absent(catalog, name, pair.remote));
             let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
             let valid = (|| -> io::Result<()> {
-                remote?;
+                if catalog.unknown.get(&pair.remote) != Some(&None) {
+                    remote?;
+                }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
                 let (root, _) = expected.inspect(&pair.local, profile)?;
@@ -452,6 +456,12 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
         None => format!("put.io folder of {pair}"),
     };
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
+}
+
+/// Why a listing does not have the put.io folder of a pair.
+fn absent(catalog: &Catalog, name: &str, folder: u64) -> io::Error {
+    let refused = catalog.unknown.get(&folder).cloned().flatten();
+    io::Error::other(refused.unwrap_or_else(|| gone(name, None)))
 }
 
 fn nested(a: &Path, b: &Path) -> bool {
@@ -551,8 +561,12 @@ impl Preview {
                 if file && !next.is_some_and(|next| next.is_same(pair)) {
                     continue;
                 }
-                let remote = catalog.directory(pair.remote);
-                remote.map_err(|_| other(io::Error::other(gone(name, None))))?;
+                // The last known place is not enough for a change.
+                if catalog.unknown.contains_key(&pair.remote)
+                    || catalog.directory(pair.remote).is_err()
+                {
+                    return Err(other(absent(catalog, name, pair.remote)));
+                }
                 let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
                     .map_err(other)?;
                 roots.insert(name.clone(), root);
@@ -602,7 +616,7 @@ impl Preview {
                     if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
-                        || (existing.is_none() && root.overlaps_location(&spec.local))
+                        || (existing.is_none() && root.overlaps_location(&spec.local)?)
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
                         return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
@@ -611,7 +625,7 @@ impl Preview {
             }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    if root.overlaps_location(&spec.local) {
+                    if root.overlaps_location(&spec.local)? {
                         if let Some(retained) = settings.pairs.get(key)
                             && retained.local == spec.local
                         {

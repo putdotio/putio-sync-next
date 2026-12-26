@@ -25,6 +25,8 @@ const PLAN: &str = "crates/sync-core/src/folders/plan.rs";
 const FILENAMES: &str = "crates/sync-core/src/filenames.rs";
 const NAMES: &str = "crates/sync-core/src/folders/catalog.rs";
 const LOCAL: &str = "crates/sync-core/src/folders/local.rs";
+const DOOR: &str = "crates/sync-core/src/folders/door.rs";
+const LEFT: &str = "crates/sync-core/src/folders/left.rs";
 const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
@@ -89,6 +91,8 @@ const DONE: &str = "a skipped or missing file never counts as done";
 const ALONE: &str = "an unusable item holds back only itself";
 const EDITED: &str = "an edit of the settings never stops downloads or changes a folder";
 const APPLIED: &str = "apply does only what it showed";
+const APART: &str = "one folder with a problem never stops the others";
+const TRUTH: &str = "status says what is wrong and what Sync waits for";
 const ACCESS: &str =
     "a downloaded file has the access of any new file there, and only once it is whole";
 
@@ -396,7 +400,7 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "a new pattern hides the old file of an update",
         file: EDITS,
-        from: "true => self.return_files(),",
+        from: "true => self.return_changed(&text),",
         to: "true => Ok(()),",
         catch: Catch::Core("profile::operation::removals::tests::a_new_pattern_returns_the_old_file_of_an_interrupted_update"),
     },
@@ -572,7 +576,7 @@ const BUGS: &[Bug] = &[
         breaks: PLACE,
         name: "a Sync folder inside another one is accepted",
         file: LOCAL,
-        from: "if marker(&sub)?.is_some() {",
+        from: "if nested(&sub, &path)? {",
         to: "if marker(&sub)?.is_none() && false {",
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
@@ -785,14 +789,6 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("downloads", "a_file_in_its_place_never_leaves_it_after_a_kill"),
     },
     Bug {
-        breaks: ARRIVED,
-        name: "a restart takes a new version away at some moment of a kill",
-        file: REMOVALS,
-        from: "            Ok(dir) if self.record_arrived(&op, &dir)? => return Ok(()),\n            Ok(dir) => self.put_back(&op, &dir, leaving)?,\n",
-        to: "            Ok(dir) => self.put_back(&op, &dir, true)?,\n",
-        catch: Catch::Downloads(&["arrived-files-stay", "only-new-files-transfer"]),
-    },
-    Bug {
         breaks: FILES,
         name: "a restart takes a file of the user for the downloaded one",
         file: REMOVALS,
@@ -966,8 +962,8 @@ const BUGS: &[Bug] = &[
         breaks: STOP,
         name: "a stopped service signs in",
         file: DISPATCH,
-        from: "!stopped || auth.state.runs_while_stopped()",
-        to: "true",
+        from: "Ok((_, stopped)) => (!stopped).then_some(wait),",
+        to: "Ok(_) => Some(wait),",
         catch: Catch::Test("sign_in", "a_stop_before_the_restart_still_holds"),
     },
     Bug {
@@ -1011,11 +1007,83 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("sign_in", "a_sign_out_with_a_closed_store_holds_and_ends_at_a_later_start"),
     },
     Bug {
+        breaks: WAIT,
+        name: "a failed read of the database counts as a stop",
+        file: DOWNLOADS,
+        from: "let stopped = profile.runtime()?.1;",
+        to: "let stopped = profile.runtime().map_or(true, |(_, stopped)| stopped);",
+        catch: Catch::Test("locked", "downloads_continue_by_themselves_after_another_program_locked_the_database"),
+    },
+    Bug {
+        breaks: STOP,
+        name: "downloads ignore a stop saved during a database lock",
+        file: DOWNLOADS,
+        from: "let stopped = profile.runtime()?.1;",
+        to: "let stopped = profile.runtime()?.1 && false;",
+        catch: Catch::Test("locked", "a_stop_that_was_saved_while_the_database_was_locked_holds"),
+    },
+    Bug {
+        breaks: APART,
+        name: "every 403 signs the user out",
+        file: AUTH,
+        from: "(error.kind == ErrorKind::Auth && error.status != Some(403))",
+        to: "error.kind == ErrorKind::Auth",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: APART,
+        name: "one refused folder fails the whole list",
+        file: CATALOG,
+        from: "&& !matches!(error.status, None | Some(404))",
+        to: "&& false",
+        catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "one failed question loses the known place of a folder",
+        file: DISPATCH,
+        from: "catalog.keep(known);",
+        to: "let _ = known;",
+        catch: Catch::Test("truth", "a_failed_lookup_during_a_command_changes_no_other_folder"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a status without a list has no folders",
+        file: DISPATCH,
+        from: "let Some(account) = self.account() else {\n            return Ok(None);",
+        to: "let Some(account) = self.account().filter(|_| false) else {\n            return Ok(None);",
+        catch: Catch::Test("truth", "a_sign_in_that_the_client_leaves_still_shows_the_folders"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides a broken config.toml",
+        file: SERVICE,
+        from: "let before = text.take()",
+        to: "let before = text.take().filter(|_| false)",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a busy status hides the wait for put.io",
+        file: SERVICE,
+        from: "if let Ok(snapshot) = &mut reply {",
+        to: "if let (Ok(snapshot), false) = (&mut reply, true) {",
+        catch: Catch::Test("truth", "a_status_during_a_command_says_what_is_wrong_and_what_it_waits_for"),
+    },
+    Bug {
+        breaks: TRUTH,
+        name: "a damaged marker does not name its folder",
+        file: LOCAL,
+        from: "Err(error) if error.kind() == io::ErrorKind::Other =>",
+        to: "Err(error) if false && error.kind() == io::ErrorKind::Other =>",
+        catch: Catch::Test("truth", "a_damaged_marker_in_a_subfolder_names_that_folder"),
+    },
+    Bug {
         breaks: SIGNS,
         name: "a 403 from a server in between ends the tries",
-        file: CLIENT,
-        from: ".is_ok_and(|json| json[\"error_type\"].is_string()) =>",
-        to: ".is_ok_and(|json| json[\"error_type\"].is_string()) || true =>",
+        file: AUTH,
+        from: "error.code == Some(ApiCode::InvalidToken)",
+        to: "error.status == Some(403) || error.code == Some(ApiCode::InvalidToken)",
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
     Bug {
@@ -1425,6 +1493,41 @@ const BUGS: &[Bug] = &[
         from: "(!same).then_some(",
         to: "(!same && false).then_some(",
         catch: Catch::Test("autostart", "only_a_sync_on_the_bus_of_systemd_is_handed_over"),
+    },
+    Bug {
+        breaks: "a folder that does not open yet keeps everything as it is",
+        name: "a folder that does not open yet counts as missing",
+        file: DOOR,
+        from: "            return true;",
+        to: "            return false;",
+        catch: Catch::Test(
+            "door",
+            "a_wait_at_any_open_never_looks_like_another_folder",
+        ),
+    },
+    Bug {
+        breaks: "one folder that does not open never stops the others",
+        name: "an open has no limit",
+        file: DOOR,
+        from: "const LIMIT: Duration = Duration::from_secs(1);",
+        to: "const LIMIT: Duration = Duration::from_secs(60);",
+        catch: Catch::Test("door", "many_waiting_folders_pause_only_their_own_pairs"),
+    },
+    Bug {
+        breaks: "one folder that does not open never stops the others",
+        name: "a slow folder has no time while another one waits",
+        file: DOOR,
+        from: "others_wait && !state.slow.contains(path)",
+        to: "others_wait",
+        catch: Catch::Test("door", "a_slow_folder_goes_on_while_another_one_waits"),
+    },
+    Bug {
+        breaks: "one folder that does not open never stops the others",
+        name: "a removal needs the folder of every pair",
+        file: LEFT,
+        from: "binding.staging.is_none() && before != Some(&*binding)",
+        to: "binding.staging.is_none()",
+        catch: Catch::Core("profile::operation::removals::tests::left::a_pair_leaves_while_the_folder_of_another_one_waits"),
     },
 ];
 

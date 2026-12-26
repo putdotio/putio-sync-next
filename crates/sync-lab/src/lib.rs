@@ -47,6 +47,8 @@ pub struct Lab {
     pub cloud: Cloud,
     /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
     pub downloads: Option<(usize, Duration)>,
+    /// Each open of this folder or a descendant takes an extra 150 ms.
+    pub slow: Option<PathBuf>,
     program: PathBuf,
     root: TempDir,
 }
@@ -66,6 +68,7 @@ impl Lab {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
+            slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
         };
@@ -100,6 +103,16 @@ impl Lab {
         host::pass(&self.root.path().join("secrets.json"), time)
     }
 
+    /// Let no open of `folder`, or of a folder below it, come back before `release`. The first
+    /// `after` of them still do.
+    pub fn hold(&self, folder: &Path, after: usize) -> io::Result<()> {
+        host::hold(&self.root.path().join("secrets.json"), folder, after)
+    }
+
+    pub fn release(&self) -> io::Result<()> {
+        host::release(&self.root.path().join("secrets.json"))
+    }
+
     /// Create a local folder outside the profile.
     pub fn local(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.root.path().canonicalize()?.join(name);
@@ -114,6 +127,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
+            self.slow.as_deref(),
             None,
             args,
         )
@@ -142,6 +156,7 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
+    slow: Option<&Path>,
     log: Option<fs::File>,
     args: &[&str],
 ) -> io::Result<Daemon> {
@@ -163,6 +178,9 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
+    if let Some(folder) = slow {
+        command.env(host::SLOW, folder);
+    }
     let lease = match log {
         Some(log) => {
             let (ours, theirs) = UnixStream::pair()?;
@@ -231,7 +249,11 @@ impl Daemon {
             }
             thread::sleep(POLL);
         }
-        while self.call(Command::Snapshot)?.warning.as_deref() == Some(SIGNING_IN) {
+        while self
+            .call(Command::Snapshot)?
+            .warning
+            .is_some_and(|text| text.lines().any(|line| line == SIGNING_IN))
+        {
             if late() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, SIGNING_IN));
             }

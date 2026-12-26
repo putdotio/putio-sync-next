@@ -19,6 +19,12 @@ fn cargo(args: &[&str]) -> Command {
     cmd
 }
 
+fn pinned_rust() -> Option<&'static str> {
+    include_str!("../../rust-toolchain.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("channel = \"")?.strip_suffix('"'))
+}
+
 fn cli_policy() -> bool {
     let result = cargo(&[
         "tree",
@@ -178,7 +184,12 @@ fn main() -> ExitCode {
     let version = Command::new("rustc").arg("--version").output();
     let mut passed = check(
         "rustc",
-        version.is_ok_and(|v| v.status.success() && v.stdout.starts_with(b"rustc 1.100.1 ")),
+        version.is_ok_and(|v| {
+            v.status.success()
+                && pinned_rust().is_some_and(|pin| {
+                    String::from_utf8_lossy(&v.stdout).starts_with(&format!("rustc {pin} "))
+                })
+        }),
         "Unset RUSTUP_TOOLCHAIN and run rustup toolchain install --no-self-update in the checkout.",
     );
     passed &= check(

@@ -86,7 +86,7 @@ impl Profile {
         let mut all = std::mem::take(&mut now.observations);
         for name in &now.reviewed {
             let pair = &now.settings.pairs[name];
-            let Some((marker, identity, dir)) = folders::known(&pair.local, &self.root) else {
+            let Some((marker, identity, dir)) = folders::known(&pair.local, &self.root)? else {
                 continue;
             };
             let (files, folders) = self.journal.arrived(now.account(), &marker, &identity)?;

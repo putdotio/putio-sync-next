@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use sync_client::{Problem, Reason};
-use sync_core::folders::{self, Tally, closed_folder, destination_was_missing, root_was_missing};
+use sync_core::folders::{
+    self, Tally, closed_folder, destination_was_missing, is_waiting, root_was_missing,
+};
 use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -71,6 +73,22 @@ impl Backoff {
 
     fn waits(&self) -> bool {
         self.until.is_some_and(|at| at > Instant::now())
+    }
+
+    /// When to take the next step. A failed one, for example without the database, comes again.
+    pub fn after(&mut self, step: io::Result<Option<Duration>>) -> Option<Duration> {
+        let error = match step {
+            Ok(wait) => {
+                *self = Self::default();
+                return wait;
+            }
+            Err(error) => error,
+        };
+        if !self.waits() {
+            eprintln!("Cannot schedule downloads: {error}");
+            self.fail(SHORT);
+        }
+        self.until.map(remaining)
     }
 }
 
@@ -311,6 +329,8 @@ impl Pair {
                         format!("Sync cannot open {shown}. Restore access to it.")
                     })),
                 )
+            } else if is_waiting(error) {
+                (Reason::Unreadable, Some(error.to_string()))
             } else if root_was_missing(error) {
                 (Reason::FolderMissing, Some(missing_folder(local)))
             } else if destination_was_missing(error) {
@@ -468,8 +488,24 @@ impl Downloads {
         self.check_now(name);
     }
 
-    /// Ready once a worker ended.
+    /// Look again at the pairs whose folders opened late. One that always opens late waits longer
+    /// each time.
+    fn wake(&mut self) {
+        let returned = folders::returned();
+        let paused = |pair: &&mut Pair| {
+            pair.surveys.reason.is_some() && returned.contains(&pair.settings.local)
+        };
+        for pair in self.pairs.values_mut().filter(paused) {
+            let wait = Duration::from_secs(pair.surveys.failures.into());
+            pair.survey = pair.survey.min(Some(Instant::now() + wait));
+        }
+    }
+
+    /// Ready once a worker ended, or a folder opened late.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if folders::poll_returned(cx).is_ready() {
+            return Poll::Ready(());
+        }
         match self.workers.poll_join_next_with_id(cx) {
             Poll::Ready(Some(ended)) => {
                 self.ended.push_back(ended);
@@ -488,10 +524,12 @@ impl Downloads {
         runtime: &Runtime,
         inbox: &Inbox,
     ) -> io::Result<Option<Duration>> {
+        self.wake();
         let Some(schedule) = self.schedule else {
             return Ok(None);
         };
-        let account = owner.account().filter(|_| !stopped(profile));
+        let stopped = profile.runtime()?.1;
+        let account = owner.account().filter(|_| !stopped);
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
@@ -638,9 +676,9 @@ impl Downloads {
         let Some(pair) = self.pairs.get_mut(name) else {
             return Ok(());
         };
-        let start = Instant::now();
+        let (start, limits) = (Instant::now(), profile.deadlines());
         let listing = owner.listing(profile, pair.settings.remote);
-        match runtime.block_on(attend(inbox, None, &Ok(pending), listing)) {
+        match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, listing)) {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
@@ -767,7 +805,7 @@ impl Downloads {
                     pair.next.push_back(key);
                 } else if error.kind() == io::ErrorKind::StorageFull {
                     pair.no_space(profile, (account, &name), key, &error);
-                } else if destination_was_missing(&error) {
+                } else if destination_was_missing(&error) || is_waiting(&error) {
                     pair.next.push_front(key);
                     pair.pause(&name, "download", &error);
                 } else {
@@ -819,9 +857,9 @@ impl Downloads {
                 pair.arrived(worker.file);
             }
             Err(_) if cancelled => {
-                profile.drop_orphans(account)?;
                 pair.aside.insert(next);
                 pair.survey = Some(Instant::now());
+                profile.drop_orphans(account)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
                 self.offline.fail(SHORT);
@@ -831,6 +869,10 @@ impl Downloads {
             Err(error) if limited(profile, &error) => pair.next.push_back(next),
             Err(error) if error.kind() == io::ErrorKind::StorageFull => {
                 pair.no_space(profile, (account, &worker.pair), next, &error);
+            }
+            Err(error) if is_waiting(&error) => {
+                pair.aside.insert(next);
+                pair.pause(&worker.pair, "download", &error);
             }
             Err(error) => pair.fail(profile, (account, &worker.pair), next, &error),
         }
@@ -856,10 +898,6 @@ fn limited_api(profile: &Profile) -> bool {
 
 fn active(deadline: io::Result<Option<SystemTime>>, now: SystemTime) -> bool {
     deadline.is_ok_and(|at| at.is_some_and(|at| at > now))
-}
-
-fn stopped(profile: &Profile) -> bool {
-    profile.runtime().map_or(true, |(_, stopped)| stopped)
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
@@ -975,6 +1013,21 @@ fn downloads_that_fail_together_wait_once() {
     offline.fail(SHORT);
     let wait = remaining(offline.until.expect("a wait"));
     assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
+}
+
+#[test]
+fn steps_that_fail_wait_longer_up_to_a_limit() {
+    let mut failed = Backoff::default();
+    let error = || Err(io::Error::other("database is locked"));
+    for wanted in [1, 2, 4, 8, 16, 32, 60, 60] {
+        for _ in 0..2 {
+            let wait = failed.after(error()).expect("another step");
+            assert_eq!(wait.as_secs_f64().ceil() as u64, wanted);
+        }
+        failed.until = Some(Instant::now());
+    }
+    assert_eq!(failed.after(Ok(None)), None);
+    assert_eq!(failed.failures, 0);
 }
 
 #[cfg(test)]
