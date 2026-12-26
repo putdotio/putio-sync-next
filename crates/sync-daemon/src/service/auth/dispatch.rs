@@ -298,9 +298,17 @@ impl Owner {
     }
 
     pub(in crate::service) fn glance(&self, profile: &Profile) -> io::Result<Snapshot> {
+        self.view(profile, None)
+    }
+
+    /// The state now, also with what is wrong in the settings file. This reads that file.
+    pub(in crate::service) fn peek(&self, profile: &Profile) -> io::Result<Snapshot> {
+        self.view(profile, profile.unused())
+    }
+
+    fn view(&self, profile: &Profile, warning: Option<String>) -> io::Result<Snapshot> {
         let known = self.known(profile)?;
-        let mut snapshot =
-            crate::service::glance(profile, known.as_deref(), None, profile.unused())?;
+        let mut snapshot = crate::service::glance(profile, known.as_deref(), None, warning)?;
         if let Listing::Paused(reason) = &self.listing {
             warn(&mut snapshot, reason.clone());
         }

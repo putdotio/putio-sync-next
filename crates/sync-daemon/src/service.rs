@@ -332,8 +332,12 @@ fn serve(
                 }
                 _ => None,
             };
-            let pending = owner
-                .glance(&profile)
+            let pending = match &command {
+                // These end at once.
+                Command::Snapshot | Command::More { .. } => owner.glance(&profile),
+                _ => owner.peek(&profile),
+            };
+            let pending = pending
                 .map(|mut snapshot| {
                     fetches.show(&profile, &mut snapshot);
                     let known = "Another command is running. This is the last known state.";
@@ -410,7 +414,7 @@ fn sign_in(
     runtime: &tokio::runtime::Runtime,
     inbox: &Inbox,
 ) -> io::Result<()> {
-    let pending = Ok(owner.glance(profile)?);
+    let pending = Ok(owner.peek(profile)?);
     let limits = profile.deadlines();
     match runtime.block_on(attend_or_yield(
         inbox,
@@ -423,7 +427,7 @@ fn sign_in(
         Ok(result) => result?,
         Err(_) => return Ok(()),
     }
-    let mut pending = owner.glance(profile)?;
+    let mut pending = owner.peek(profile)?;
     pending.notice.clone_from(&pending.warning);
     tell(&mut pending, "Looking for your folders on put.io...");
     let scan = owner.resume(profile);
