@@ -38,23 +38,34 @@ pub(super) fn open(entry: &keyring::Entry) -> Result<(), Failure> {
 
 /// To read a locked item opens a password dialog, so look for one first.
 pub(super) fn require_unlocked(entry: &keyring::Entry) -> Result<(), Failure> {
-    match locked(entry)? {
-        Some(true) => Err(Failure::Locked),
+    match search(entry)? {
+        Some(Matches { locked: true, .. }) => Err(Failure::Locked),
         _ => Ok(()),
     }
 }
 
 /// What a failed removal leaves. A closed keyring does not have to show its items.
 pub(super) fn left(entry: &keyring::Entry, failure: Failure) -> Failure {
-    match locked(entry) {
-        Ok(Some(false)) => Failure::Unseen,
-        Err(Failure::Absent) => Failure::Absent,
-        _ => failure,
+    after_delete(search(entry), failure)
+}
+
+struct Matches {
+    locked: bool,
+    unlocked: bool,
+}
+
+fn after_delete(found: Result<Option<Matches>, Failure>, failure: Failure) -> Failure {
+    match found {
+        Ok(Some(Matches { unlocked: true, .. })) => Failure::StillSaved,
+        Ok(Some(Matches { locked: true, .. })) => Failure::Locked,
+        Ok(Some(_)) => Failure::Unseen,
+        Ok(None) => failure,
+        Err(error) => error,
     }
 }
 
-/// Whether the keyring shows a locked item. `None` in the lab, which has another store.
-fn locked(entry: &keyring::Entry) -> Result<Option<bool>, Failure> {
+/// `None` in the lab, which has another store.
+fn search(entry: &keyring::Entry) -> Result<Option<Matches>, Failure> {
     let Some(credential) = entry.get_credential().downcast_ref::<SsCredential>() else {
         return Ok(None);
     };
@@ -65,8 +76,11 @@ fn locked(entry: &keyring::Entry) -> Result<Option<bool>, Failure> {
     let service = connect()?;
     let found = service
         .search_items(attributes)
-        .map_err(|_| Failure::Unavailable)?;
-    Ok(Some(!found.locked.is_empty()))
+        .map_err(|_| Failure::SearchFailed)?;
+    Ok(Some(Matches {
+        locked: !found.locked.is_empty(),
+        unlocked: !found.unlocked.is_empty(),
+    }))
 }
 
 #[cfg(test)]
@@ -77,6 +91,30 @@ mod tests {
     use std::time::Instant;
 
     const CHILD: &str = "SYNC_TEST_SILENT_BUS";
+
+    #[test]
+    fn failed_delete_reports_an_unlocked_sign_in_that_remains() {
+        for failure in [Failure::Locked, Failure::Unavailable] {
+            let found = Matches {
+                locked: false,
+                unlocked: true,
+            };
+            let left = after_delete(Ok(Some(found)), failure);
+            assert_eq!(
+                crate::service::auth::logout_failure(left),
+                "The saved credential is still in secure storage. Run \"putio-sync logout\" again."
+            );
+        }
+    }
+
+    #[test]
+    fn failed_search_cannot_confirm_a_saved_sign_in() {
+        let left = after_delete(Err(Failure::SearchFailed), Failure::Locked);
+        assert_eq!(
+            crate::service::auth::logout_failure(left),
+            "Sync could not check whether your sign-in is still saved. Run \"putio-sync logout\" again."
+        );
+    }
 
     /// The bus address is process-wide, so the read runs in a child process.
     #[test]

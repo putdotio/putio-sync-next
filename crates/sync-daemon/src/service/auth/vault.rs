@@ -22,6 +22,10 @@ pub(super) enum Failure {
     /// The keyring is closed and does not show whether it has the entry.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Unseen,
+    #[cfg(target_os = "linux")]
+    StillSaved,
+    #[cfg(target_os = "linux")]
+    SearchFailed,
     Unavailable,
 }
 

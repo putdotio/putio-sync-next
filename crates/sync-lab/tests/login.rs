@@ -509,7 +509,7 @@ impl Login {
         drop(open);
         let service = self.running("no service with a locked keyring")?;
         says(
-            "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d. Sync tries again by itself.",
+            "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d. If it stays closed, restart this computer. Sync tries again by itself.",
         )?;
         let begun = Instant::now();
         fails("Your keyring is closed.")?;
