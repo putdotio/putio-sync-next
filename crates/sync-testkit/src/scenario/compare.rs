@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 use sync_testkit::api::{Fixture, NAME, VALIDATE};
 
+const TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) struct Run {
     pub observations: Vec<String>,
     pub local_after: Vec<Vec<u8>>,
@@ -17,7 +19,7 @@ pub(super) fn measured(
     start: Instant,
 ) -> io::Result<(std::process::Output, Duration)> {
     while child.0.try_wait()?.is_none() {
-        if start.elapsed() >= Duration::from_secs(5) {
+        if start.elapsed() >= TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Comparison child timed out.",
@@ -103,12 +105,24 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
             expected = pair(root, &library, "two-way")?;
         }
         let started = Instant::now();
-        let (result, elapsed) = measured(cli(root, &["plan", "7", "films"])?, started)?;
-        durations.push(elapsed);
-        require(result.status.success(), "Rust plan failed.")?;
-        let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
+        loop {
+            if started.elapsed() >= TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Rust plan is still checking the existing file.",
+                ));
+            }
+            let (result, elapsed) = measured(cli(root, &["plan", "7", "films"])?, started)?;
+            require(result.status.success(), "Rust plan failed.")?;
+            let plan = String::from_utf8(result.stdout).map_err(io::Error::other)?;
+            if let Some(item) = decision(&plan, local == seed.to_be_bytes())? {
+                observations.push(item.to_owned());
+                durations.push(elapsed);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(daemon);
-        let item = decision(&plan, local == seed.to_be_bytes())?;
         check_library(&library, &[NAME, ".putio-sync-root"], None)?;
         let bytes = fs::read(library.join(NAME))?;
         require(
@@ -116,7 +130,6 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
             "Plan changed the fixture.",
         )?;
         local_after.push(bytes);
-        observations.push(item.to_owned());
     }
     let record = fixture.finish()?;
     require(
@@ -133,20 +146,25 @@ fn candidate(seed: u64, local: [u8; 8]) -> io::Result<Run> {
     })
 }
 
-fn decision(plan: &str, equal: bool) -> io::Result<&str> {
+fn decision(plan: &str, equal: bool) -> io::Result<Option<&str>> {
     let (_, items) = plan
         .split_once("Read-only plan for films. No files changed.\n")
         .ok_or_else(|| io::Error::other("Missing read-only plan."))?;
-    let item = items.trim();
+    let items = items.trim();
+    if equal && items == "No changes proposed." {
+        return Ok(Some(items));
+    }
+    let item = items
+        .strip_prefix("Changes proposed: 1.\n")
+        .ok_or_else(|| io::Error::other("Expected one proposed change."))?;
+    if item == format!("Checking existing file | {NAME:?} | remote 2") {
+        return Ok(None);
+    }
     require(
-        if equal {
-            item == "No changes proposed."
-        } else {
-            item == format!("Conflict: keep both copies | {NAME:?} | remote 2")
-        },
+        !equal && item == format!("Conflict: keep both copies | {NAME:?} | remote 2"),
         "Unexpected plan for a file without a baseline.",
     )?;
-    Ok(item)
+    Ok(Some(item))
 }
 
 pub(super) fn summary(values: &[u128]) -> Value {
@@ -289,15 +307,29 @@ mod tests {
     #[test]
     fn plan_requires_the_exact_file_and_decision() {
         let header = "Read-only plan for films. No files changed.\n";
-        let item = format!("Conflict: keep both copies | {NAME:?} | remote 2");
-        assert_eq!(decision(&format!("{header}{item}\n"), false).unwrap(), item);
-        assert!(decision(&format!("{header}{item}\n"), true).is_err());
-        assert!(decision(&format!("{header}No changes proposed.\n"), true).is_ok());
-        for invalid in ["No changes proposed.", "Upload", "Download", ""] {
-            assert!(decision(&format!("{header}{invalid}"), false).is_err());
+        let one = format!("{header}Changes proposed: 1.\n");
+        let checking = format!("{one}Checking existing file | {NAME:?} | remote 2");
+        for equal in [true, false] {
+            assert_eq!(decision(&checking, equal).unwrap(), None);
+            assert!(decision(&format!("{checking}0"), equal).is_err());
         }
-        assert!(decision(&format!("{header}{item}\n{item}"), false).is_err());
-        assert!(decision(&format!("{header}{item}0"), false).is_err());
+        let item = format!("Conflict: keep both copies | {NAME:?} | remote 2");
+        assert_eq!(
+            decision(&format!("{one}{item}\n"), false).unwrap(),
+            Some(item.as_str())
+        );
+        assert!(decision(&format!("{one}{item}\n"), true).is_err());
+        let unchanged = format!("{header}No changes proposed.\n");
+        assert_eq!(
+            decision(&unchanged, true).unwrap(),
+            Some("No changes proposed.")
+        );
+        assert!(decision(&unchanged, false).is_err());
+        for invalid in ["No changes proposed.", "Upload", "Download", ""] {
+            assert!(decision(&format!("{one}{invalid}"), false).is_err());
+        }
+        assert!(decision(&format!("{one}{item}\n{item}"), false).is_err());
+        assert!(decision(&format!("{one}{item}0"), false).is_err());
     }
 
     #[test]
