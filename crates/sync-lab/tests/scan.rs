@@ -294,7 +294,7 @@ fn stopping_a_token_check_keeps_the_token() -> io::Result<()> {
 
 #[test]
 fn the_folder_limit_plans_and_one_more_is_refused() -> io::Result<()> {
-    let shows = Shows::new(4_094, 20_000)?;
+    let shows = Shows::new(4_096, 20_000)?;
     let start = Instant::now();
     shows.assert_plans()?;
     println!("4096 folders: {:?}", start.elapsed());
@@ -303,7 +303,10 @@ fn the_folder_limit_plans_and_one_more_is_refused() -> io::Result<()> {
         .cloud
         .library(|library| library.folder(shows.remote, "One more"));
     let error = shows.daemon.plan("shows").unwrap_err().to_string();
-    assert!(error.contains("Select a smaller folder"), "{error}");
+    assert_eq!(
+        error,
+        "The put.io folder /Shows has more than 4,096 folders."
+    );
     Ok(())
 }
 

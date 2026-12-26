@@ -12,7 +12,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 218542,
+      "allocations": 218535,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -23,7 +23,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 173613,
+      "allocations": 163899,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -34,7 +34,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1537,
+      "allocations": 1549,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -45,7 +45,7 @@
       "truncations": 0
     },
     "5 status": {
-      "allocations": 224,
+      "allocations": 251,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -56,7 +56,7 @@
       "truncations": 0
     },
     "6 scan local files": {
-      "allocations": 186968,
+      "allocations": 177243,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -67,7 +67,7 @@
       "truncations": 0
     },
     "7 read existing files": {
-      "allocations": 187033,
+      "allocations": 177321,
       "database writes": 10,
       "deletes": 1,
       "disk syncs": 5,
@@ -78,7 +78,7 @@
       "truncations": 0
     },
     "8 scan read files": {
-      "allocations": 186985,
+      "allocations": 177252,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -114,7 +114,7 @@
       "truncations": 0
     },
     "2 pair, two scans": {
-      "allocations": 1596951,
+      "allocations": 1596648,
       "database writes": 0,
       "deletes": 1,
       "disk syncs": 8,
@@ -125,7 +125,7 @@
       "truncations": 0
     },
     "3 scan": {
-      "allocations": 1242805,
+      "allocations": 1179983,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,
@@ -136,7 +136,7 @@
       "truncations": 0
     },
     "4 restart": {
-      "allocations": 1537,
+      "allocations": 1551,
       "database writes": 0,
       "deletes": 2,
       "disk syncs": 0,
@@ -147,7 +147,7 @@
       "truncations": 0
     },
     "5 status": {
-      "allocations": 224,
+      "allocations": 251,
       "database writes": 0,
       "deletes": 0,
       "disk syncs": 0,

@@ -1,6 +1,6 @@
 //! Answers `Add`, `Remove` and `Review`. The preview that they make is applied like every other one.
 
-use super::catalog::{is_too_large, lost};
+use super::catalog::{lost, oversized};
 use super::{Auth, Owner, Scope, changed, signed_out};
 use crate::service::folders::{addition, path, refusal};
 use putio_sdk::FileId;
@@ -9,6 +9,17 @@ use std::path::Path;
 use sync_client::{Answer, Changed, Refusal, Removal, Review};
 use sync_core::folders::{Mode, Pair, access, is_waiting, named, place, refused_pair};
 use sync_core::profile::{Profile, Waiting};
+
+/// Say which folder pair a refusal is about, if it is known.
+fn of_pair(name: Option<String>, reason: Refusal) -> Refusal {
+    match name {
+        Some(name) => Refusal::Pair {
+            name,
+            reason: Box::new(reason),
+        },
+        None => reason,
+    }
+}
 
 impl Owner {
     pub(super) async fn add(
@@ -27,8 +38,8 @@ impl Owner {
             return refusal(error).map(Answer::Refused);
         }
         let roots = [FileId::new(remote)];
-        if !self.lists(profile, account, &roots).await? {
-            return Ok(Answer::Refused(Refusal::TooLarge));
+        if let Some((_, refusal)) = self.lists(profile, account, &roots).await? {
+            return Ok(Answer::Refused(refusal));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
         match profile.add(catalog, remote, local) {
@@ -91,8 +102,9 @@ impl Owner {
                 None => error,
             }
         });
-        if !listed? {
-            return Ok(Answer::Refused(Refusal::TooLarge));
+        if let Some((id, reason)) = listed? {
+            let name = profile.pair_of(account, &text, id)?;
+            return Ok(Answer::Refused(of_pair(name, reason)));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
         match profile.review(catalog, text) {
@@ -117,28 +129,24 @@ impl Owner {
             Err(error) => {
                 let name = refused_pair(&error).map(str::to_owned);
                 let reason = refusal(error)?;
-                Ok(Answer::Refused(match name {
-                    Some(name) => Refusal::Pair {
-                        name,
-                        reason: Box::new(reason),
-                    },
-                    None => reason,
-                }))
+                Ok(Answer::Refused(of_pair(name, reason)))
             }
         }
     }
 
-    /// Get the listing for a preview of these folders. `false` when it is too large.
+    /// Get the listing for a preview of these folders, or the one that is too large.
     async fn lists(
         &mut self,
         profile: &mut Profile,
         account: u64,
         roots: &[FileId],
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<(FileId, Refusal)>> {
         match self.review(profile, account, roots).await {
-            Err(error) if is_too_large(&error) => Ok(false),
-            Ok(catalog) => self.install(profile, Ok(catalog)).map(|()| true),
-            Err(error) => Err(self.failed(profile, error)),
+            Ok(catalog) => self.install(profile, Ok(catalog)).map(|()| None),
+            Err(error) => match oversized(&error) {
+                None => Err(self.failed(profile, error)),
+                found => Ok(found),
+            },
         }
     }
 

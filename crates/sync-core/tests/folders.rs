@@ -735,11 +735,11 @@ fn only_edited_pairs_are_reviewed_again() -> io::Result<()> {
 }
 
 #[test]
-fn pairs_share_the_local_limit_and_old_previews_make_room() -> io::Result<()> {
+fn each_new_pair_has_its_own_local_limit_and_old_previews_make_room() -> io::Result<()> {
     let disk = Disk::new()?;
     let catalog = catalog(7)?;
     let mut p = disk.open()?;
-    for i in 0..16_000 {
+    for i in 0..16_600 {
         fs::write(disk.films.join(format!("a{i}")), [])?;
         fs::write(disk.music.join(format!("a{i}")), [])?;
     }
@@ -747,16 +747,16 @@ fn pairs_share_the_local_limit_and_old_previews_make_room() -> io::Result<()> {
         let proposal = p.preview(&catalog, 1, disk.config())?;
         Ok::<_, io::Error>(proposal.token.clone())
     };
-    let tokens = [preview()?, preview()?, preview()?];
-    for i in 0..400 {
+    let tokens = [preview()?, preview()?];
+    for i in 0..16_600 {
         fs::write(disk.films.join(format!("b{i}")), [])?;
-        fs::write(disk.music.join(format!("b{i}")), [])?;
     }
     let refused = preview().unwrap_err().to_string();
-    assert!(refused.contains("Local folders exceed 32768 items"));
+    assert!(refused.starts_with("films: "), "{refused}");
+    assert!(refused.contains("There are more than 32,768 items here."));
     assert_eq!(
         tokens.map(|token| p.proposal(&token).is_some()),
-        [false, true, true]
+        [false, true]
     );
     Ok(())
 }

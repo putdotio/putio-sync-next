@@ -12,7 +12,7 @@ mod media;
 #[cfg(test)]
 mod tests;
 
-pub(super) use catalog::{Scope, is_gone};
+pub(super) use catalog::{Scope, TooLarge, is_gone, too_large};
 pub(super) use dispatch::Owner;
 pub(super) use media::Route;
 use putio_sdk::{AccessToken, ApiCode, Client, DeviceCode, ErrorKind, FileId, Session};
@@ -94,11 +94,34 @@ fn storage(error: Failure) -> io::Error {
             "No saved sign-in. Run \"putio-sync login\".",
         ),
         Failure::Invalid => io::Error::other(Refused("Invalid saved credential.")),
+        Failure::Unseen => storage(Failure::Locked),
+        Failure::Locked if cfg!(target_os = "linux") => io::Error::other(
+            "Your keyring is closed. To open it, log in to this computer with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d. If it stays closed, restart this computer.",
+        ),
         Failure::Locked => io::Error::other("Unlock secure storage and try again."),
+        Failure::Absent => io::Error::other(
+            "Sync cannot reach your keyring. Check that your session bus is running. If you have no keyring, install gnome-keyring. Then log in to this computer again with your password. On a server, this also needs pam_gnome_keyring in /etc/pam.d.",
+        ),
         Failure::Unreadable => io::Error::other(Unreadable),
+        #[cfg(target_os = "linux")]
+        Failure::StillSaved => io::Error::other(LEFT),
+        #[cfg(target_os = "linux")]
+        Failure::SearchFailed => {
+            io::Error::other("Sync could not check whether your sign-in is still saved.")
+        }
         Failure::Unavailable => {
             io::Error::other("Secure storage unavailable. Check the OS credential service.")
         }
+    }
+}
+
+fn logout_failure(error: Failure) -> String {
+    match error {
+        Failure::Absent => "Sync cannot reach your keyring. Check that your session bus is running. When the keyring is available, run \"putio-sync logout\" again.".into(),
+        Failure::Unseen => "Sync cannot look for a saved sign-in, because your keyring is closed. When it is open, run \"putio-sync logout\" again.".into(),
+        #[cfg(target_os = "linux")]
+        Failure::StillSaved | Failure::SearchFailed => format!("{} {LOGOUT}", storage(error)),
+        error => format!("{LEFT} {} {LOGOUT}", storage(error)),
     }
 }
 
@@ -265,9 +288,7 @@ impl Auth {
         remove: impl FnOnce(&dyn Vault) -> Result<(), Failure>,
     ) -> Result<(), String> {
         let removed = self.vault.as_deref().map_or(Ok(()), remove);
-        let rest = removed
-            .err()
-            .map(|error| format!("{LEFT} {} {LOGOUT}", storage(error)));
+        let rest = removed.err().map(logout_failure);
         self.piped = None;
         self.state = State::Out(rest.clone());
         rest.map_or(Ok(()), Err)
@@ -289,6 +310,14 @@ impl Auth {
         self.ready()?;
         self.next_login = Some(now + POLL);
         Ok(())
+    }
+
+    /// Make sure that a new sign-in can be saved, before the user approves it.
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        match self.account() {
+            Some(_) => Ok(()),
+            None => self.vault()?.prepare().map_err(storage),
+        }
     }
 
     pub(super) async fn begin(&mut self, now: Instant) -> io::Result<Link> {

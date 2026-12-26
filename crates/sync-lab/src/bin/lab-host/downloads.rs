@@ -293,6 +293,61 @@ fn place(path: &Path) -> Option<Place> {
     Some((found.ino(), found.ctime(), found.ctime_nsec()))
 }
 
+fn stayed(local: &Path, path: &Path, before: Option<Place>) -> Result<(), Failure> {
+    if place(&local.join(path)) != before {
+        let text = format!("{} was in its place and left it", path.display());
+        return Err(Failure::assert("arrived-files-stay", text));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replacement_with_identical_bytes_did_not_stay() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = Path::new("film.mkv");
+    let file = dir.path().join(name);
+    fs::write(&file, b"film")?;
+    let original = fs::File::open(&file)?;
+    let before = place(&file).expect("the original file");
+    let check = || stayed(dir.path(), name, Some(before));
+    assert_eq!(check(), Ok(()));
+    fs::remove_file(&file)?;
+    fs::write(&file, b"film")?;
+    assert_ne!(original.metadata()?.ino(), file.metadata()?.ino());
+    assert_eq!(
+        check().unwrap_err().name.as_deref(),
+        Some("arrived-files-stay")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_file_moved_away_and_back_did_not_stay() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = Path::new("film.mkv");
+    let file = dir.path().join(name);
+    let away = dir.path().join("away");
+    fs::write(&file, b"film")?;
+    let original = fs::File::open(&file)?;
+    let before = place(&file).expect("the original file");
+    let ctime = |meta: &fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+    let initial = ctime(&original.metadata()?);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fs::rename(&file, &away)?;
+        fs::rename(&away, &file)?;
+        if ctime(&original.metadata()?) != initial {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rename did not change ctime");
+        thread::sleep(POLL);
+    }
+    assert_eq!(original.metadata()?.ino(), file.metadata()?.ino());
+    let failure = stayed(dir.path(), name, Some(before)).unwrap_err();
+    assert_eq!(failure.name.as_deref(), Some("arrived-files-stay"));
+    Ok(())
+}
+
 /// The file whose bytes this request asks for.
 fn asked(line: &str) -> Option<u64> {
     let media = line.strip_prefix("GET https://s1.put.io/download/");
@@ -1094,10 +1149,7 @@ impl App {
         let found = self.watch(&mut progress)?;
         if let Some((path, before)) = &progress.landed {
             seen.landed = true;
-            if place(&self.local.join(path)) != *before {
-                let text = format!("{} was in its place and left it", path.display());
-                return Err(Failure::assert("arrived-files-stay", text));
-            }
+            stayed(&self.local, path, *before)?;
         }
         progress.sent.sort_unstable();
         let total = progress.sent.len();

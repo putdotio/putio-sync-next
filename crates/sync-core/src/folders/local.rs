@@ -17,35 +17,6 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub(super) struct Budget {
-    entries: usize,
-    bytes: usize,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            entries: 32_768,
-            bytes: 32 * 1024 * 1024,
-        }
-    }
-}
-
-impl Budget {
-    pub(super) fn charge(&mut self, path: &Path) -> io::Result<()> {
-        let left = |budget: usize, cost| {
-            budget.checked_sub(cost).ok_or_else(|| {
-                io::Error::other(
-                    "Local folders exceed 32768 items or 32 MiB of names. Select fewer or smaller folders.",
-                )
-            })
-        };
-        self.entries = left(self.entries, 1)?;
-        self.bytes = left(self.bytes, path.as_os_str().len())?;
-        Ok(())
-    }
-}
-
 pub(super) const MARKER: &str = ".putio-sync-root";
 /// How many new folders may get the identity of a known one before Sync takes what it gets.
 const FOLDERS: usize = 16;
@@ -875,6 +846,17 @@ fn create_marker(dir: &File) -> io::Result<String> {
     written.map(|()| value)
 }
 
+#[derive(Debug)]
+struct Replaced;
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.")
+    }
+}
+
+impl std::error::Error for Replaced {}
+
 impl Root {
     pub(crate) fn key(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.id)?)
@@ -967,12 +949,29 @@ impl Root {
         Ok(root)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn verified_serial(&self, dir: &File) -> bool {
+        (1..=u64::from(u32::MAX)).contains(&self.id.volume)
+            && linux::serial(dir) == Some(self.id.volume)
+    }
+
     /// Whether this known folder is surely not at its path after [`Self::inspect`] failed there:
     /// nothing has the path, or a folder on another drive, such as an empty mount point.
-    pub(super) fn is_away(&self, path: &Path, error: &io::Error) -> bool {
+    pub(super) fn is_away(&self, path: &Path, error: &io::Error, serial: bool) -> bool {
         let other = || {
-            let now = identity(&open(path).ok()?.0).ok()?.drive()?;
-            Some(self.id.drive()? != now)
+            if !error.get_ref().is_some_and(|cause| cause.is::<Replaced>()) {
+                return None;
+            }
+            let dir = open(path).ok()?.0;
+            let now = identity(&dir).ok()?.drive();
+            #[cfg(target_os = "linux")]
+            let now = now.or_else(|| linux::serial(&dir));
+            let saved = if serial {
+                self.id.volume()
+            } else {
+                self.id.drive()
+            };
+            Some(saved? != now?)
         };
         root_was_missing(error) || other() == Some(true)
     }
@@ -1033,9 +1032,7 @@ impl Root {
     }
 
     fn replaced() -> io::Error {
-        io::Error::other(
-            "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
-        )
+        io::Error::other(Replaced)
     }
 
     pub fn mark(&mut self, dir: File) -> io::Result<()> {
@@ -1218,7 +1215,8 @@ fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
             parents,
             marker,
         };
-        assert_eq!(root.is_away(&base, &error), expected, "{volume:x}");
+        assert!(!root.is_away(&base, &io::Error::other("inaccessible"), true));
+        assert_eq!(root.is_away(&base, &error, false), expected, "{volume:x}");
     }
     Ok(())
 }

@@ -35,6 +35,7 @@ fn folder(folder: &Folder) -> String {
     match (folder.state, files) {
         (State::Paused, _) => format!("Paused. Run \"putio-sync folders resume {name}\"."),
         (State::Unavailable, _) => "Not available. Run \"putio-sync problems\".".into(),
+        (State::TooLarge, _) => "Stopped, too large. Run \"putio-sync problems\".".into(),
         (State::PlanOnly, _) => {
             format!("Two-way, shows only a plan for now. Run \"putio-sync plan {name}\".")
         }

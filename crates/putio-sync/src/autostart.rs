@@ -53,9 +53,11 @@ impl Runs {
     /// What will happen, before the user agrees to it.
     pub fn plan(&self) -> &str {
         match self {
-            Self::Always => "Sync will start when this computer starts.",
+            Self::Always => {
+                "Sync will start when this computer starts. After a restart, downloads may wait until you log in with your password."
+            }
             Self::WhileLoggedIn => {
-                "Sync will start when you log in and end when you log out, even during a download. To keep it on, run: loginctl enable-linger"
+                "Sync will start when you log in and end when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger"
             }
             Self::Refused(why) => why,
         }
@@ -66,7 +68,7 @@ impl Runs {
         match self {
             Self::Always => None,
             Self::WhileLoggedIn => Some(
-                "Sync ends when you log out, even during a download. To keep it on, run: loginctl enable-linger",
+                "Sync ends when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger",
             ),
             Self::Refused(why) => Some(why),
         }

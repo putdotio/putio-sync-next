@@ -322,6 +322,7 @@ pub struct Profile {
     proposals: std::collections::VecDeque<Proposal>,
     planned: Option<Planned>,
     clock: fn() -> SystemTime,
+    limits: folders::Limits,
     edits: edits::Edits,
 }
 
@@ -383,6 +384,12 @@ impl Profile {
     #[must_use]
     pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
         Self { clock, ..self }
+    }
+
+    /// Stop at other folder sizes.
+    #[must_use]
+    pub fn with_limits(self, limits: folders::Limits) -> Self {
+        Self { limits, ..self }
     }
 
     pub fn now(&self) -> SystemTime {
@@ -447,6 +454,7 @@ impl Profile {
             proposals: Default::default(),
             planned: None,
             clock: SystemTime::now,
+            limits: folders::Limits::SHIPPED,
             edits: edits::Edits::new(root),
         };
         let pending = root.join("config.pending");
@@ -696,7 +704,19 @@ impl Profile {
             .2
             .remove(&catalog.account())
             .unwrap_or_default();
-        let statuses = self.bindings.status(&self.root, catalog, &settings);
+        let statuses = self.bindings.status(
+            &self.root,
+            catalog,
+            &settings,
+            #[cfg(target_os = "linux")]
+            || {
+                if !self.unchanged(&self.active) || self.root.join("config.pending").try_exists()? {
+                    return Ok(false);
+                }
+                self.persist(self.revision, &self.active, &self.bindings, None)?;
+                Ok(true)
+            },
+        )?;
         Ok((settings, statuses))
     }
 
@@ -779,6 +799,7 @@ impl Profile {
                 file,
                 alone,
                 read,
+                limit: self.limits.synced,
                 seen: &self.seen,
                 saved: &|scope, inode| self.reads.saved(scope, inode),
             },
@@ -870,8 +891,16 @@ impl Profile {
                 "Edit the global download limit separately.",
             ));
         }
-        let bindings = &self.bindings;
-        Preview::inspect(&self.root, catalog, accounts, proposed, bindings, change)
+        let (root, bindings) = (&self.root, &self.bindings);
+        Preview::inspect(
+            root,
+            catalog,
+            accounts,
+            proposed,
+            bindings,
+            change,
+            self.limits,
+        )
     }
 
     pub fn preview(
@@ -956,6 +985,7 @@ impl Profile {
                     file: None,
                     alone: false,
                     read: false,
+                    limit: self.limits.synced,
                     seen: &self.seen,
                     saved: &|scope, inode| self.reads.saved(scope, inode),
                 },

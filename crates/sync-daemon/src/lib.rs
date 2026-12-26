@@ -5,7 +5,7 @@ mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use service::{Network, Schedule, run};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use sync_core::folders::before_open;
+pub use sync_core::folders::{Limit, Limits, before_open};
 
 #[cfg(any(
     all(windows, feature = "fixture"),

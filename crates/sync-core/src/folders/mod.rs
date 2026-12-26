@@ -7,6 +7,7 @@ mod local;
 mod moves;
 mod plan;
 mod seen;
+mod size;
 mod tally;
 
 pub use addition::{Amount, Forbidden, Skipped, Totals, forbidden, named, place, refused_pair};
@@ -33,6 +34,7 @@ pub use plan::PlanItem;
 pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
+pub use size::{Budget, Excess, Limit, Limits, grouped, local_excess};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
@@ -155,12 +157,27 @@ pub(crate) fn nonce() -> io::Result<String> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Bindings(BTreeMap<u64, BTreeMap<String, Binding>>);
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq)]
 struct Binding {
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "unverified")]
+    stable_serial: std::cell::Cell<bool>,
     root: Root,
     paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<Staging>,
+}
+
+#[cfg(target_os = "linux")]
+fn unverified(serial: &std::cell::Cell<bool>) -> bool {
+    !serial.get()
+}
+
+// Learning where the volume ID came from does not change a preview or a staging claim.
+impl PartialEq for Binding {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.paused == other.paused && self.staging == other.staging
+    }
 }
 
 impl Bindings {
@@ -199,6 +216,14 @@ impl Bindings {
 }
 
 impl Binding {
+    fn is_away(&self, path: &Path, error: &io::Error) -> bool {
+        #[cfg(target_os = "linux")]
+        let serial = self.stable_serial.get();
+        #[cfg(target_os = "macos")]
+        let serial = false;
+        self.root.is_away(path, error, serial)
+    }
+
     fn inspect(&self, local: &Path, profile: &Path) -> io::Result<(Root, File)> {
         let (root, dir) = Root::inspect(local, profile, Some(&self.root))?;
         if let Some(staging) = &self.staging {
@@ -403,7 +428,10 @@ impl Bindings {
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
-    ) -> Vec<Status<io::Error>> {
+        #[cfg(target_os = "linux")] persist: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Vec<Status<io::Error>>> {
+        #[cfg(target_os = "linux")]
+        let mut learned = Vec::new();
         let mut roots = BTreeMap::new();
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
@@ -417,7 +445,11 @@ impl Bindings {
                 }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
-                let (root, _) = expected.inspect(&pair.local, profile)?;
+                let (root, _dir) = expected.inspect(&pair.local, profile)?;
+                #[cfg(target_os = "linux")]
+                if !expected.stable_serial.get() && root.verified_serial(&_dir) {
+                    learned.push(&expected.stable_serial);
+                }
                 roots.insert(name.clone(), root);
                 Ok(())
             })();
@@ -434,7 +466,20 @@ impl Bindings {
                 status.unavailable = Some(error);
             }
         }
-        statuses
+        #[cfg(target_os = "linux")]
+        if !learned.is_empty() {
+            for serial in &learned {
+                serial.set(true);
+            }
+            let saved = persist();
+            if !matches!(saved, Ok(true)) {
+                for serial in learned {
+                    serial.set(false);
+                }
+            }
+            saved?;
+        }
+        Ok(statuses)
     }
 
     pub(crate) fn pause(&mut self, account: u64, name: &str, paused: bool) -> io::Result<()> {
@@ -456,6 +501,12 @@ pub fn gone(pair: &str, path: Option<&Path>) -> String {
         None => format!("put.io folder of {pair}"),
     };
     format!("The {folder} is gone. Restore it there, or run \"putio-sync remove {pair}\".")
+}
+
+/// Count one item here. A folder is an item like every other one.
+fn charge(budget: &mut Budget, path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().len();
+    budget.charge(bytes, false).map_err(size::too_large)
 }
 
 /// Why a listing does not have the put.io folder of a pair.
@@ -528,6 +579,7 @@ impl Preview {
         mut next: Accounts,
         bindings: &Bindings,
         change: Change,
+        limits: Limits,
     ) -> io::Result<Self> {
         let account = catalog.account;
         let previous = current.remove(&account).unwrap_or_default();
@@ -568,8 +620,8 @@ impl Preview {
                     return Err(other(absent(catalog, name, pair.remote)));
                 }
                 let unreviewed = next == Some(pair) && !plan.reviewed.contains(name);
-                let known = &saved_pair(name)?.root;
-                let root = match Root::inspect(&pair.local, profile, Some(known)) {
+                let known = saved_pair(name)?;
+                let root = match Root::inspect(&pair.local, profile, Some(&known.root)) {
                     // Nothing of this pair changes, so its saved identity is compared below.
                     Err(error) if (file || unreviewed) && known.is_away(&pair.local, &error) => {
                         continue;
@@ -660,6 +712,8 @@ impl Preview {
             saved.insert(
                 name.clone(),
                 Binding {
+                    #[cfg(target_os = "linux")]
+                    stable_serial: Default::default(),
                     paused: old.and_then(|m| m.get(known)).is_some_and(|b| b.paused),
                     staging: existing.and_then(|b| b.staging.clone()),
                     root: root.clone(),
@@ -674,7 +728,6 @@ impl Preview {
             check_overlap(name, &settings, &roots, catalog)?;
         }
         let mut observations = Vec::new();
-        let mut budget = local::Budget::default();
         for (name, dir) in &handles {
             let pair = &settings.pairs[name];
             let filters = Filters::new(&settings.exclude, &pair.exclude)?;
@@ -687,6 +740,10 @@ impl Preview {
                     excluded,
                 });
             };
+            // A pair is as large as a synced one only while it keeps its put.io folder. The files
+            // of another one arrive beside those that are here.
+            let known = previous.pairs.values().any(|old| old.remote == pair.remote);
+            let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =
                 |path: &Path, kind: rustix::fs::FileType, _: &rustix::fs::Stat| -> io::Result<()> {
@@ -699,7 +756,7 @@ impl Preview {
                         let reason = Forbidden::Link(path.to_owned());
                         return Err(about(name, reason, io::Error::other(text)));
                     }
-                    budget.charge(path)?;
+                    charge(budget, path)?;
                     let directory = kind == FileType::Directory;
                     let excluded = if directory {
                         filters.excluded_directory(path)
@@ -781,6 +838,8 @@ impl Preview {
                     if current != binding.root {
                         return Err(io::Error::other("Folder changed. Preview again."));
                     }
+                    #[cfg(target_os = "linux")]
+                    binding.stable_serial.set(current.verified_serial(&dir));
                     binding.root.mark(dir)
                 };
                 claim().map_err(|error| {

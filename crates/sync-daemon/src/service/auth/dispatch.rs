@@ -409,10 +409,10 @@ impl Owner {
             self.verify_folders(profile).await?;
         }
         let account = self.account().ok_or_else(signed_out)?;
-        let scope = Scope::Review {
-            existing: Vec::new(),
-        };
         let roots = [FileId::new(remote)];
+        let scope = Scope::Review {
+            existing: roots.to_vec(),
+        };
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
         let fresh = self.fresh.take_if(|found| fresh(found)).is_some();
@@ -575,7 +575,8 @@ impl Owner {
         let mut ready = None;
         let command = match &command {
             Command::Login => {
-                let attempt = auth.begin(now).await?;
+                auth.prepare()?;
+                let attempt = auth.begin(Instant::now()).await?;
                 link = Some(DeviceLink {
                     ticket: attempt.ticket,
                     code: attempt.code,

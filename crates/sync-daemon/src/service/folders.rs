@@ -129,6 +129,7 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
         exclude: spec.exclude.clone(),
         paused: false,
         unavailable: None,
+        too_large: false,
         state: None,
         files: None,
         problems: 0,
