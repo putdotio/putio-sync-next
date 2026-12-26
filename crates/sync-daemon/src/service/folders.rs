@@ -200,6 +200,7 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
     };
     let skipped = added.totals.skipped.into_iter();
     sync_client::Addition {
+        warnings: Vec::new(),
         fits: added.fits,
         token: added.token,
         name: added.name,

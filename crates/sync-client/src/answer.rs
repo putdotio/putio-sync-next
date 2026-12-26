@@ -41,6 +41,7 @@ pub enum Found {
 /// Apply the token to start. The numbers are from the time of the preview.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Addition {
+    pub warnings: Vec<String>,
     pub token: String,
     pub name: String,
     /// Without links, so it can differ from the path in the command.

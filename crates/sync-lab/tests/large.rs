@@ -15,7 +15,7 @@ const EVERY: Duration = Duration::from_millis(300);
 /// Items and folders of a new folder pair, then of a synced one.
 const LIMITS: [usize; 4] = [10, 3, 20, 3];
 const STOPPED: &str = "Stopped, too large. Run \"putio-sync problems\".";
-const ADD: &str = "Then Sync continues by itself. To sync what you moved, add its new folder.";
+const ADD: &str = "Then Sync continues by itself. To sync what you moved, add the new folder. It must fit the limits of \"putio-sync add\".";
 const STAYS: &str = "Files that are here stay, but no new files arrive.";
 
 struct Case {
@@ -226,6 +226,41 @@ fn contents(folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
 }
 
 #[test]
+fn add_warns_at_four_fifths_of_the_limits_it_enforces() -> io::Result<()> {
+    let case = Case::new(LIMITS, |library, films| {
+        library.folder(films, "One");
+        library.folder(films, "Two");
+    })?;
+    case.put(case.films, names(0..5));
+    let here = case.home.join("Films");
+    fs::create_dir(&here)?;
+    for name in names(0..7) {
+        fs::write(here.join(name), b"local")?;
+    }
+    let daemon = case.start()?;
+    let preview = || {
+        let Answer::Add(added) = ask(&daemon, case.films, &here)? else {
+            return Err(io::Error::other("The folder was refused."));
+        };
+        Ok(added.warnings)
+    };
+    assert!(preview()?.is_empty());
+    case.lab
+        .cloud
+        .library(|library| library.folder(case.films, "Three"));
+    fs::create_dir(here.join("Eight"))?;
+    assert_eq!(
+        preview()?,
+        [
+            "On put.io: 8 items. The limit for add is 10.",
+            "Here: 8 items. The limit for add is 10.",
+            "On put.io: 3 folders. The limit for add is 3.",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> io::Result<()> {
     let mut inside = 0;
     let case = Case::new(LIMITS, |library, films| {
@@ -371,7 +406,7 @@ fn a_whole_account_that_is_too_large_can_be_split() -> io::Result<()> {
     case.put(case.music, names(10..20));
     pair(&daemon, "putio", |pair| pair.too_large)?;
     let text = format!(
-        "The put.io folder / has more than 20 items, so Sync stopped it. {STAYS} You can sync its folders one by one, but files directly in / then stop syncing. Each folder must have at most 10 items, here too, and 3 folders. If this is true, run \"putio-sync remove putio\" and add each folder at the place that it has here. Files that you deleted here can come back."
+        "The put.io folder / has more than 20 items, so Sync stopped it. {STAYS} You can sync its folders one by one, but files directly in / then stop syncing. First divide any folder with more than 10 items on either side or 3 folders on put.io. Divide it the same way on put.io and here to avoid downloading files again. Then run \"putio-sync remove putio\" and add each folder at the place that it has here. Files that you deleted here can come back."
     );
     assert_eq!(problems(&daemon)?[0].text, text);
 

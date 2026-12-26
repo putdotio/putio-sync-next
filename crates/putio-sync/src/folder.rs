@@ -359,16 +359,28 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     let account = found.account.ok_or_else(unexpected)?;
     let added = once_open(OPENS, || {
         let local = local.clone();
-        answer(&mut service.send(Command::Add {
+        let command = Command::Add {
             account,
             remote,
             local,
-        })?)
+        };
+        let show = |items: usize| {
+            if !yes && io::stderr().is_terminal() {
+                let items = count(items as u64, "item");
+                let _ = writeln!(io::stderr(), "Listing on put.io: {items} so far.");
+            }
+        };
+        answer(&mut service.send_with_progress(command, show)?)
     })?;
     let Answer::Add(added) = added else {
         return Err(unexpected());
     };
     say(&summary(&added))?;
+    if !yes {
+        for warning in &added.warnings {
+            say(&one_line(warning))?;
+        }
+    }
     // Only the first folder pair, so a service that the user removed never comes back by itself.
     let first = found
         .folders
@@ -552,6 +564,7 @@ fn amounts_are_short_and_never_round_to_a_thousand() {
 fn the_summary_says_everything_that_differs_from_a_plain_download() {
     let count = |files, bytes| Amount { files, bytes };
     let mut added = Addition {
+        warnings: Vec::new(),
         token: "token".into(),
         name: "Movies".into(),
         local: "/drive/Movies".into(),

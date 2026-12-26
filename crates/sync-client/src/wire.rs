@@ -1,4 +1,4 @@
-//! One versioned message per direction. The transport owns peer checks and deadlines.
+//! One versioned request and reply, with optional listing counts before an Add reply. The transport owns peer checks and deadlines.
 
 #[cfg(any(unix, feature = "fixture-pipe"))]
 use crate::{Command, Reply};
@@ -8,7 +8,7 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 20;
+pub const VERSION: u16 = 21;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -63,14 +63,18 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
         }
         bytes.extend_from_slice(&buf[..n]);
     }
-    let (version, _): (u16, IgnoredAny) = serde_json::from_slice(&bytes)?;
+    decode(&bytes)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    let (version, _): (u16, IgnoredAny) = serde_json::from_slice(bytes)?;
     if version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             OtherVersion(version),
         ));
     }
-    let (_, message): (u16, T) = serde_json::from_slice(&bytes)?;
+    let (_, message): (u16, T) = serde_json::from_slice(bytes)?;
     Ok(message)
 }
 
@@ -83,10 +87,77 @@ pub(crate) fn command(stream: impl Read) -> io::Result<Result<Command, Reply>> {
     }
 }
 
+#[cfg(unix)]
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) enum Frame {
+    Listing(usize),
+    Ok(Box<crate::Snapshot>),
+    Err(String),
+}
+
+#[cfg(unix)]
+pub(crate) fn addition(stream: impl Read, mut show: impl FnMut(usize)) -> io::Result<Reply> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    let mut last = None;
+    loop {
+        bytes.clear();
+        reader
+            .by_ref()
+            .take(MAX_FRAME as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if !bytes.ends_with(b"\n") {
+            if bytes.len() == MAX_FRAME {
+                return Err(oversize());
+            }
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        match decode(&bytes)? {
+            Frame::Ok(snapshot) => return Ok(Ok(*snapshot)),
+            Frame::Err(reason) => return Ok(Err(reason)),
+            Frame::Listing(count) => {
+                if count > 100_000 || last.is_some_and(|old| count <= old) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                last = Some(count);
+                show(count);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Command, Reply, Snapshot};
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_counts_share_a_read_with_beats_and_the_reply() -> io::Result<()> {
+        let mut bytes = vec![b' '];
+        for count in [0, 17, 300] {
+            send(&mut bytes, Frame::Listing(count))?;
+            bytes.push(b' ');
+        }
+        send(&mut bytes, Reply::Err("stop".into()))?;
+        let mut counts = Vec::new();
+        let reply = addition(bytes.as_slice(), |n| counts.push(n))?;
+        assert_eq!(reply.unwrap_err(), "stop");
+        assert_eq!(counts, [0, 17, 300]);
+        for bad in ["17", "16", "-1", "100001", "null", "17,1", "1.5"] {
+            let mut bytes = Vec::new();
+            send(&mut bytes, Frame::Listing(17))?;
+            writeln!(bytes, "[{VERSION},{{\"Listing\":{bad}}}]")?;
+            send(&mut bytes, Reply::Err("end".into()))?;
+            assert!(addition(bytes.as_slice(), |_| {}).is_err(), "{bad}");
+        }
+        let older = b"[20,{\"Err\":\"old service\"}]\n";
+        let error = addition(older.as_slice(), |_| panic!("older frame")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(addition(&vec![b' '; MAX_FRAME][..], |_| {}).is_err());
+        Ok(())
+    }
 
     #[test]
     fn native_pipes_carry_large_commands_and_replies() -> io::Result<()> {
