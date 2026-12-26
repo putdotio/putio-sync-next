@@ -32,6 +32,18 @@ const FOURTH: &str = "00000000000000000000000000000004";
 const MOVIE: &str = "movie.mp4";
 const INITIAL: &str = "download_limit_kib = 100\n";
 
+fn first_download(case: &Case) -> io::Result<String> {
+    let snapshot = case.call(Command::RescanLocal {
+        account: 7,
+        revision: 2,
+        name: "films".into(),
+    })?;
+    let op = snapshot.operation.expect("first download");
+    assert_eq!(op.remote, 2);
+    assert_eq!(op.outcome, Outcome::Committed);
+    Ok(op.request)
+}
+
 fn prepare(request: &str, remote: u64) -> Command {
     Command::PrepareLocal {
         account: 7,
@@ -840,7 +852,8 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         fs::remove_file(&fault)?;
         fs::write(&clock, (deadline - 1).to_string())?;
         for step in [Step::Stage, Step::Retry] {
-            assert!(case.call(op(FIRST, step)).is_err());
+            let error = case.call(op(FIRST, step)).unwrap_err();
+            assert_eq!(error.to_string(), saved.message);
             assert_eq!(inspect()?, saved);
         }
         assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
