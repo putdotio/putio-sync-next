@@ -21,7 +21,7 @@ sync-core = { path = "../sync-core" }
 crc32fast = "1"
 getrandom = "0.4"
 hyper = { version = "1", features = ["client", "http1"] }
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+keyring = { version = "4.0.0", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 putio-sdk = { path = "../putio-sdk" }
 rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
