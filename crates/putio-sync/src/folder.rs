@@ -352,7 +352,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     };
     // The folder pair is saved, so nothing after this is a failure of `add`.
     let Some(offer) = login else {
-        return say(&closing(service, started, None));
+        return say(&closing(service, started, service.complete()));
     };
     let login = offer.and_then(|_| service.hand_over());
     let off = match service.status() {

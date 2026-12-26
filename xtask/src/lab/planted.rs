@@ -1312,6 +1312,22 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: LOGIN,
+        name: "a start at login that autostart off ended comes back",
+        file: REACH,
+        from: "self.profile.join(TURNED_OFF).exists()",
+        to: "false && self.profile.join(TURNED_OFF).exists()",
+        catch: Catch::Test("autostart", "a_start_at_login_that_was_turned_off_stays_off"),
+    },
+    Bug {
+        breaks: LOGIN,
+        name: "autostart on starts a stopped Sync",
+        file: REACH,
+        from: "let running = self.ask(Command::Snapshot)?.is_some();",
+        to: "self.start()?;\n        let running = true;",
+        catch: Catch::Test("autostart", "turning_it_on_never_starts_a_sync_that_does_not_run"),
+    },
+    Bug {
+        breaks: LOGIN,
         name: "a signal ends the handover halfway",
         file: HOLD,
         from: "libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), &mut earlier)",
@@ -1322,8 +1338,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "start leaves a killed handover as it is",
         file: REACH,
-        from: "self.own && self.profile.join(PROMISE).exists()",
-        to: "false && self.own && self.profile.join(PROMISE).exists()",
+        from: "self.profile.join(PROMISE).exists()",
+        to: "false && self.profile.join(PROMISE).exists()",
         catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
     },
     Bug {
