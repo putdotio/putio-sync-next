@@ -18,7 +18,7 @@
       "disk syncs": 8,
       "file opens": 57,
       "new folders": 0,
-      "renames": 3,
+      "renames": 4,
       "requests": 90,
       "truncations": 0
     },
@@ -120,7 +120,7 @@
       "disk syncs": 8,
       "file opens": 57,
       "new folders": 0,
-      "renames": 3,
+      "renames": 4,
       "requests": 1410,
       "truncations": 0
     },
