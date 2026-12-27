@@ -170,6 +170,7 @@ impl Hints {
 pub(in crate::service) struct Hint {
     /// An empty set is idle. `None` requires a complete check.
     pub parents: Option<BTreeSet<u64>>,
+    files: BTreeSet<u64>,
     calm: Time,
     /// The gap starts small again after this much time without a check for messages.
     forget: Time,
@@ -180,10 +181,20 @@ impl Hint {
     pub fn new(now: Time) -> Self {
         Self {
             parents: Some(BTreeSet::new()),
+            files: BTreeSet::new(),
             calm: now,
             forget: now,
             streak: 0,
         }
+    }
+
+    pub fn affects(&self, file: u64) -> bool {
+        self.parents.is_none() || self.files.contains(&file)
+    }
+
+    pub fn note_files(&mut self, now: Time, parents: BTreeSet<u64>, files: BTreeSet<u64>) {
+        self.files.extend(files);
+        self.note(now, Some(parents));
     }
 
     pub fn note(&mut self, now: Time, parents: Option<BTreeSet<u64>>) {
@@ -192,11 +203,12 @@ impl Hint {
         }
         if let (Some(pending), Some(parents)) = (&mut self.parents, parents) {
             pending.extend(parents);
-            if pending.len() <= MANY {
+            if pending.len() <= MANY && self.files.len() <= MANY {
                 return;
             }
         }
         self.parents = None;
+        self.files.clear();
     }
 
     pub fn at(&self) -> Option<Time> {
@@ -208,6 +220,7 @@ impl Hint {
     pub fn checked(&mut self, now: Time, took: Duration, gap: Duration) {
         if self.at().is_some() {
             self.parents = Some(BTreeSet::new());
+            self.files.clear();
             let longer = gap * (1 << self.streak.min(4)).min(12);
             self.calm = now + longer.max(took * 10);
             self.forget = self.calm + gap * 60;
@@ -503,6 +516,24 @@ mod tests {
         assert!(poll().is_ready());
         assert!(hints.take().is_empty());
         assert!(poll().is_pending());
+    }
+
+    #[test]
+    fn only_named_files_wait_unless_the_set_overflows_or_a_full_check_is_needed() {
+        let now = Time::now();
+        let mut hint = Hint::new(now);
+        hint.note_files(now, [1].into(), [2].into());
+        hint.note_files(now, [1].into(), [3].into());
+        assert!(hint.affects(2) && hint.affects(3) && !hint.affects(4));
+        hint.checked(now, Duration::ZERO, Duration::from_secs(1));
+        assert!(!hint.affects(2));
+        hint.note_files(now, [1].into(), (0..MANY as u64).collect());
+        assert!(!hint.affects(u64::MAX));
+        hint.note_files(now, [1].into(), [MANY as u64].into());
+        assert!(hint.affects(u64::MAX));
+        hint.checked(now, Duration::ZERO, Duration::from_secs(1));
+        hint.note(now, None);
+        assert!(hint.affects(4));
     }
 
     #[test]

@@ -28,9 +28,15 @@ fn a_message_during_comparison_leaves_a_start_before_the_next_check() -> io::Res
     exercise_queue(Queue::Hint { during: true })
 }
 
+#[test]
+fn unrelated_messages_leave_both_pairs_a_turn_to_publish() -> io::Result<()> {
+    exercise_queue(Queue::Pairs)
+}
+
 enum Queue {
     Failure { late: bool },
     Hint { during: bool },
+    Pairs,
 }
 
 fn exercise_queue(order: Queue) -> io::Result<()> {
@@ -69,14 +75,14 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
     let listings = if let Queue::Failure { late } = order {
         replies.extend([ok(VALIDATE, USER), reply(ROOT, 400, "cannot list")]);
         3 + usize::from(late)
+    } else if let Queue::Hint { during } = order {
+        1 + usize::from(during)
     } else {
-        1
+        0
     };
-    let first = match order {
-        Queue::Hint { during: false } => "moved",
-        _ => "first",
-    };
-    for _ in 0..listings {
+    for index in 0..listings {
+        let moved = matches!(order, Queue::Hint { .. }) && index + 1 == listings;
+        let first = if moved { "moved" } else { "first" };
         replies.extend([
             ok(VALIDATE, USER),
             listing(first),
@@ -117,15 +123,21 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
     user.listen(Some(Events::SHIPPED), &listener);
     if let Queue::Failure { late } = order {
         downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
-    } else if let Queue::Hint { during } = order {
+    } else {
         let hints = user.hints().unwrap().clone();
-        let post = || {
+        let post = |id, parent| {
             hints.post(events::Found {
-                items: [(2, Some(0))].into(),
+                items: [(id, Some(parent))].into(),
                 ..Default::default()
             })
         };
-        downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, post)?;
+        if let Queue::Hint { during } = order {
+            downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, || {
+                post(2, 0)
+            })?;
+        } else {
+            downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, post)?;
+        }
     }
     api.done();
     Ok(())

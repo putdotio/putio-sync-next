@@ -116,9 +116,6 @@ pub(super) struct Pair {
     on_long_interval: bool,
     local: Instant,
     hint: Hint,
-    /// Stages waiting for a listing, then for its comparison.
-    withheld: BTreeSet<Next>,
-    rechecking: BTreeSet<Next>,
     pub checks: Backoff,
     /// Compare the folders again at this time.
     survey: Option<Instant>,
@@ -155,8 +152,6 @@ impl Pair {
             on_long_interval: false,
             local: now,
             hint: Hint::new(now),
-            withheld: BTreeSet::new(),
-            rechecking: BTreeSet::new(),
             checks: Backoff::default(),
             survey: None,
             surveys: Backoff::default(),
@@ -225,7 +220,6 @@ impl Pair {
         let scheduled = self.check <= start;
         let opening = !self.on_long_interval && self.hint.parents.is_none();
         let gap = schedule.events.map_or(LONGEST, |events| events.gap);
-        self.rechecking.append(&mut self.withheld);
         self.hint.checked(now, now - start, gap);
         if scheduled {
             self.compare(now, schedule.every);
@@ -609,10 +603,10 @@ impl Downloads {
         if found.is_empty() {
             return;
         }
-        let mut parents = vec![BTreeSet::new(); self.pairs.len()];
+        let mut parents = vec![(BTreeSet::new(), BTreeSet::new()); self.pairs.len()];
         let placed = |&(id, parent): &(u64, Option<u64>)| {
             let mut placed = false;
-            for (folders, pair) in parents.iter_mut().zip(self.pairs.values()) {
+            for ((folders, files), pair) in parents.iter_mut().zip(self.pairs.values()) {
                 let Some(source) = &pair.source else { continue };
                 let known = &source.catalog;
                 let inside = |&folder: &u64| known.can_list(pair.settings.remote, folder);
@@ -621,10 +615,12 @@ impl Downloads {
                         return false;
                     };
                     folders.insert(current);
+                    files.insert(id);
                     placed |= parent.is_none();
                 }
                 if let Some(folder) = parent.filter(inside) {
                     folders.insert(folder);
+                    files.insert(id);
                     placed = true;
                 }
             }
@@ -632,11 +628,11 @@ impl Downloads {
         };
         let everything = found.everything || !found.items.iter().all(placed);
         let now = Instant::now();
-        for (folders, pair) in parents.into_iter().zip(self.pairs.values_mut()) {
+        for ((folders, files), pair) in parents.into_iter().zip(self.pairs.values_mut()) {
             if everything {
                 pair.hint.note(now, None);
             } else if !folders.is_empty() {
-                pair.hint.note(now, Some(folders));
+                pair.hint.note_files(now, folders, files);
             }
         }
     }
@@ -750,7 +746,7 @@ impl Downloads {
                 pair.survey = Some(Instant::now());
             }
         }
-        if self.compare_next(Instant::now(), profile, account, runtime)? {
+        if self.compare_next(owner, Instant::now(), profile, account, runtime)? {
             return Ok(NOW);
         }
         if profile.clean_stages(account, |_| Ok(()))? {
@@ -776,6 +772,7 @@ impl Downloads {
 
     fn compare_next(
         &mut self,
+        owner: &mut Owner,
         now: Instant,
         profile: &mut Profile,
         account: u64,
@@ -785,25 +782,16 @@ impl Downloads {
             return Ok(false);
         };
         let outdated = survey(name, pair, profile, account);
-        let resume = pair
-            .next
-            .front()
-            .is_some_and(|next| pair.rechecking.contains(next));
-        let checked = (!pair.rechecking.is_empty()).then(|| name.clone());
-        let crossed = pair.current_plan() && (pair.check <= Instant::now() || resume);
+        let crossed = pair.current_plan() && pair.check <= Instant::now();
         self.cancel(|worker| outdated.contains(&worker.request));
-        // Give a long comparison or a stage rechecked under continuous messages
-        // one start before another listing replaces this plan.
-        let start = if crossed {
-            self.start_next(profile, account, runtime)
+        // A long comparison can consume the entire interval. Give this turn its one
+        // start before the next listing replaces the plan. No command intervenes.
+        if crossed {
+            self.hear(owner);
+            self.start_next(profile, account, runtime)?;
         } else {
             self.surveyed = true;
-            Ok(None)
-        };
-        if let Some(pair) = checked.and_then(|name| self.pairs.get_mut(&name)) {
-            pair.rechecking.clear();
         }
-        start?;
         Ok(true)
     }
 
@@ -980,10 +968,8 @@ impl Downloads {
         let mut key = next.clone();
         let begun = begin(profile, account, &name, &mut key, &source);
         pair.requested(&next, &key);
-        let rechecked = pair.rechecking.contains(&key);
         let begun = match begun {
-            Ok(Some(Started::Settled(_))) if pair.hint.at().is_some() && !rechecked => {
-                pair.withheld.insert(key.clone());
+            Ok(Some(Started::Settled(op))) if pair.hint.affects(op.mapping.id) => {
                 pair.aside.insert(key);
                 return true;
             }
@@ -1109,11 +1095,8 @@ impl Downloads {
             pair.survey = Some(Instant::now());
             return profile.drop_orphans(account);
         }
-        if finished.is_ok() && (!pair.current_plan() || pair.hint.at().is_some()) {
+        if finished.is_ok() && (!pair.current_plan() || pair.hint.affects(worker.file)) {
             // The journal keeps the stage. The next survey can resume it or drop it.
-            if pair.hint.at().is_some() {
-                pair.withheld.insert(next.clone());
-            }
             pair.aside.insert(next);
             return Ok(());
         }
@@ -1591,7 +1574,7 @@ pub(super) fn exercise_hint(
         pair.hint.note(Instant::now(), None);
         pair.hint.checked(Instant::now(), Duration::ZERO, SHORT);
     }
-    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     let worker = downloads.running.values().next().expect("a start");
     let request = worker.request.clone();
@@ -1611,7 +1594,7 @@ pub(super) fn exercise_hint(
     if !during {
         assert!(pair.hint.at().unwrap() > Instant::now());
         pair.survey = Some(Instant::now());
-        assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
         let pair = downloads.pairs.get_mut("films").unwrap();
         pair.next.retain(|next| matches!(next, Next::Resume(_)));
         assert_eq!(downloads.start_next(profile, 7, runtime)?, NOW);
@@ -1621,9 +1604,119 @@ pub(super) fn exercise_hint(
     assert!(!first.exists());
     post();
     downloads.hear(owner);
-    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
-    assert_eq!(first.exists(), during);
+    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+    assert!(!first.exists(), "a second move invalidated the listing");
+    if during {
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        assert!(!first.exists(), "a resume ignored the second move");
+        assert_eq!(downloads.start_next(profile, 7, runtime)?, NOW);
+        let ended = runtime.block_on(async {
+            tokio::time::timeout(SHORT, downloads.workers.join_next_with_id()).await
+        })?;
+        downloads.ended.push_back(ended.unwrap());
+        post();
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        assert!(first.with_file_name("second").exists());
+        downloads.check("films", Schedule::SHIPPED, owner, profile, runtime, inbox)?;
+        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+        assert!(!first.exists());
+    }
     assert_eq!(downloads.pairs["films"].check, full);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_pairs(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    post: impl Fn(u64, u64),
+) -> io::Result<()> {
+    use putio_sdk::FileId;
+    use sync_core::folders::{Catalog, Entry};
+
+    let schedule = Schedule::SHIPPED;
+    let mut initial = Downloads::new(Some(schedule));
+    assert_eq!(initial.step(owner, profile, runtime, inbox)?, NOW);
+    let mut downloads = Downloads::new(Some(schedule));
+    downloads.route = initial.route;
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    std::fs::create_dir(&root)?;
+    let mut profile = Profile::open(&root)?;
+    let (revision, limit) = profile.current()?;
+    let mut config = format!("download_limit_kib = {limit}\n");
+    let mut entries = Vec::new();
+    let pairs = [("films", 10), ("shows", 20)];
+    for (name, remote) in pairs {
+        let local = base.join(name);
+        std::fs::create_dir(&local)?;
+        config.push_str(&format!(
+            "[folders.7.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
+        ));
+        entries.push(Entry {
+            id: FileId::new(remote),
+            parent: FileId::ROOT,
+            name: name.into(),
+            directory: true,
+            version: None,
+        });
+        entries.push(Entry {
+            id: FileId::new(remote + 1),
+            parent: FileId::new(remote),
+            name: "first".into(),
+            directory: false,
+            version: None,
+        });
+    }
+    let roots = pairs.map(|(_, id)| FileId::new(id));
+    let catalog = Catalog::new(7, entries)?.with_complete_trees(&roots)?;
+    let source = Source::new(catalog, [(11, vec![]), (21, vec![])].into())?;
+    let token = profile
+        .preview(&source.catalog, revision, config)?
+        .token
+        .clone();
+    profile.apply(&source.catalog, &token, |_| Ok(()))?;
+    downloads.reload(&mut profile, 7)?;
+    for (name, _) in pairs {
+        let pair = downloads.pairs.get_mut(name).unwrap();
+        pair.source = Some(source.clone());
+        let now = Instant::now();
+        pair.checked(now, now, schedule, false);
+        survey(name, pair, &mut profile, 7);
+        assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
+    }
+    post(10, 0);
+    downloads.hear(owner);
+    for _ in pairs {
+        let ended = runtime.block_on(async {
+            tokio::time::timeout(SHORT, downloads.workers.join_next_with_id()).await
+        })?;
+        downloads.settle(&mut profile, ended.unwrap())?;
+    }
+    for (name, pair) in &mut downloads.pairs {
+        assert!(!base.join(name).join("first").exists());
+        survey(name, pair, &mut profile, 7);
+        assert!(matches!(pair.next.front(), Some(Next::Resume(_))));
+    }
+    downloads.last = "films".into();
+    downloads.quiet = Instant::now() + SHORT;
+    for (name, remote) in pairs.into_iter().cycle().take(3) {
+        let pair = downloads.pairs.get_mut(name).unwrap();
+        let now = Instant::now();
+        pair.checked(now, now, schedule, false);
+        post(remote + 2, remote);
+        downloads.hear(owner);
+        assert!(downloads.compare_next(owner, now, &mut profile, 7, runtime)?);
+        if downloads.surveyed {
+            assert_eq!(downloads.step(owner, &mut profile, runtime, inbox)?, NOW);
+        }
+    }
+    for (name, _) in pairs {
+        assert!(base.join(name).join("first").exists(), "{name} starved");
+    }
     Ok(())
 }
 
@@ -1646,7 +1739,7 @@ pub(super) fn exercise_queued_download(
     let before = deadline - Duration::from_nanos(1);
     pair.survey = Some(before);
     pair.check = deadline;
-    assert!(downloads.compare_next(before, profile, 7, runtime)?);
+    assert!(downloads.compare_next(owner, before, profile, 7, runtime)?);
     assert_eq!(downloads.pairs["films"].check, deadline);
     assert!(!downloads.has_slot());
     let request = downloads.running.values().next().unwrap().request.clone();
@@ -1728,7 +1821,7 @@ pub(super) fn exercise_queued_download(
         downloads.wake([local].into(), returned);
         let resume = returned + Duration::from_secs(6);
         assert_eq!(downloads.next_wake(), Some(resume));
-        assert!(downloads.compare_next(resume, profile, 7, runtime)?);
+        assert!(downloads.compare_next(owner, resume, profile, 7, runtime)?);
     }
     assert_eq!(downloads.pairs["films"].surveys.failures, 0);
     let next = &downloads.pairs["films"].next;
@@ -1776,7 +1869,7 @@ pub(super) fn exercise_move(
         }
     };
     downloads.check("films", schedule, owner, profile, runtime, inbox)?;
-    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
     assert!(downloads.pairs["films"].reading);
     idle(profile);
     downloads.pairs.get_mut("films").unwrap().check = Instant::now();
