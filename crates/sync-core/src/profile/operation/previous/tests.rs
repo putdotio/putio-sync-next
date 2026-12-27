@@ -550,7 +550,7 @@ fn stop_ends_the_read_and_start_repeats_it() -> io::Result<()> {
     let kind = read.as_ref().err().map(io::Error::kind);
     assert_eq!(kind, Some(io::ErrorKind::Interrupted));
     pair.profile
-        .finish_previous(worker.request, read, at + DAYS_30)?;
+        .finish_previous(worker.request, worker.purpose, read, at + DAYS_30)?;
     assert!(!pair.profile.clean_previous(at + DAYS_30)?);
     assert!(copy.try_exists()?);
     pair.profile.stop(false)?;

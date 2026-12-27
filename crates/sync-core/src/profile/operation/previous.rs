@@ -58,6 +58,7 @@ impl Check {
 
 struct Worker {
     request: Check,
+    purpose: Purpose,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<io::Result<Option<Reading>>>,
 }
@@ -129,6 +130,11 @@ impl Operation {
     }
 }
 
+enum Purpose {
+    Inspect,
+    Expired,
+}
+
 enum Found {
     Missing,
     Skip,
@@ -137,7 +143,13 @@ enum Found {
     /// Seen for the first time.
     New,
     Edited(Option<Stamp>, u64),
-    Read(File),
+    Read(File, Purpose),
+}
+
+fn read_copy(folder: &File, name: &str, purpose: Purpose) -> io::Result<Found> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = openat(folder, name, flags, Mode::empty())?;
+    Ok(Found::Read(file.into(), purpose))
 }
 
 impl Profile {
@@ -158,7 +170,7 @@ impl Profile {
             }
             let read = worker.thread.join();
             let read = read.unwrap_or_else(|_| Err(io::Error::other("The reader failed.")));
-            self.finish_previous(worker.request, read, now)?;
+            self.finish_previous(worker.request, worker.purpose, read, now)?;
         }
         if self.cleaning.begin(now) {
             let previous = self.journal.previous().into_iter();
@@ -194,9 +206,9 @@ impl Profile {
                     self.journal.forget_previous(&request.id);
                 }
                 Ok(Found::Edited(stamp, inode)) => self.keep_edited(&op, stamp, inode, false)?,
-                // At most one read per possible private name, even under continuous writes.
-                Ok(Found::Read(_)) if request.reads >= 2 => (),
-                Ok(Found::Read(mut file)) => {
+                // Two possible private names. A concurrent writer must not hold up the queue.
+                Ok(Found::Read(..)) if request.reads >= 2 => (),
+                Ok(Found::Read(mut file, purpose)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let stop = Arc::clone(&cancel);
                     let reader = std::thread::Builder::new().name("previous".into());
@@ -209,6 +221,7 @@ impl Profile {
                         Ok(thread) => {
                             self.cleaning.worker = Some(Worker {
                                 request,
+                                purpose,
                                 cancel,
                                 thread,
                             });
@@ -286,11 +299,7 @@ impl Profile {
             };
             if stamp.is_some_and(|stamp| stamp.size == expected.size) {
                 let Some(reading) = self.seen.reading(&folder, &name)? else {
-                    let flags =
-                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-                    return Ok(Found::Read(
-                        openat(&folder, name, flags, Mode::empty())?.into(),
-                    ));
+                    return read_copy(&folder, &name, Purpose::Inspect);
                 };
                 // A dropped request retains only the listed size and CRC of the download.
                 let unchanged = if staged {
@@ -335,8 +344,7 @@ impl Profile {
         }
         if matches!(op.outcome, Outcome::Recovered(_)) && !at.is_some_and(|at| expired(at, now)) {
             let Some(reading) = self.seen.reading(&folder, &name)? else {
-                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-                return Ok(Found::Read(openat(&folder, name, flags, Mode::empty())?.into()));
+                return read_copy(&folder, &name, Purpose::Inspect);
             };
             if reading.receipt() != old {
                 return Ok(Found::Edited(Some(reading.stamp), reading.receipt().identity));
@@ -348,15 +356,14 @@ impl Profile {
         if !expired(at, now) {
             return Ok(Found::Kept);
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let file = openat(&folder, name, flags, Mode::empty())?;
-        Ok(Found::Read(file.into()))
+        read_copy(&folder, &name, Purpose::Expired)
     }
 
-    /// Delete a version that was read in full, if it is still that file in the recorded folder.
+    /// Inspection only updates the cache. Expiry also requires the original file and folder.
     fn finish_previous(
         &mut self,
         mut request: Check,
+        purpose: Purpose,
         read: io::Result<Option<Reading>>,
         now: SystemTime,
     ) -> io::Result<()> {
@@ -373,8 +380,7 @@ impl Profile {
                 return Ok(());
             }
         };
-        if op.retained() || (matches!(op.outcome, Outcome::Recovered(_))
-            && !op.replaced_at.is_some_and(|at| expired(at, now))) {
+        if matches!(purpose, Purpose::Inspect) {
             self.seen.learn(reading);
             request.reads += 1;
             self.cleaning.queue.push_front(request);
