@@ -404,8 +404,7 @@ fn wait(mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
 
 #[test]
 fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()> {
-    let case = Case::new()?;
-    let build = case.root.join("build");
+    let build = tempfile::tempdir()?;
     assert!(
         Process::new(env!("CARGO"))
             .args([
@@ -416,25 +415,46 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
                 "putio-sync",
                 "--target-dir"
             ])
-            .arg(&build)
+            .arg(build.path())
             .status()?
             .success()
     );
-    let cli = || {
-        let mut cmd = isolated(&build.join("debug/putio-sync"), &case.root);
-        cmd.args(["--profile", ".", "operation", "commit", "7", FIRST])
+    let binary = build.path().join("debug/putio-sync");
+    check_cli_replay(&binary, Replacement::Manual)?;
+    check_cli_replay(&binary, Replacement::Automatic)
+}
+
+fn check_cli_replay(binary: &Path, mode: Replacement) -> io::Result<()> {
+    let case = Case::new()?;
+    let cli = |args: &[&str]| {
+        let mut cmd = isolated(binary, &case.root);
+        cmd.args(["--profile", "."])
+            .args(args)
             .stdout(Stdio::piped());
         cmd
     };
     let owner = case.pair()?;
     let initial = case.call(Command::Snapshot)?;
-    case.verify(FIRST, 2)?;
+    let rescan = ["operation", "rescan", "7", "2", "films"];
+    let mut start = match mode {
+        Replacement::Manual => {
+            case.verify(FIRST, 2)?;
+            cli(&["operation", "commit", "7", FIRST])
+        }
+        Replacement::Automatic => cli(&rescan),
+    };
     case.hold("Committed")?;
-    let mut lost = cli().stderr(Stdio::piped()).spawn()?;
+    let mut lost = start.stderr(Stdio::piped()).spawn()?;
     case.paused("Committed")?;
     drop(owner);
     assert!(!lost.wait()?.success());
     case.release()?;
+    let saved = case.latest_download()?;
+    match mode {
+        Replacement::Manual => assert_eq!(saved.id, FIRST),
+        Replacement::Automatic => assert_eq!(serde_json::to_value(&saved)?["download"], "Rescan"),
+    }
+    let request = saved.id.as_str();
     let target = case.local.join(MOVIE);
     let installed = target.metadata()?.ino();
     let restarted = case.start()?;
@@ -443,42 +463,47 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
     let last = fresh.operation.unwrap();
     assert_eq!(
         (last.request.as_str(), last.outcome),
-        (FIRST, Outcome::Committed)
+        (request, Outcome::Committed)
     );
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
-    let clients = [cli().spawn()?, cli().spawn()?];
+    let retry = ["operation", "commit", "7", request];
+    let clients = [cli(&retry).spawn()?, cli(&retry).spawn()?];
     for client in clients {
         let result = client.wait_with_output()?;
         assert!(result.status.success());
         assert!(
             String::from_utf8(result.stdout)
                 .unwrap()
-                .contains(&format!("Request {FIRST} | Committed"))
+                .contains(&format!("Request {request} | Committed"))
         );
     }
-    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Committed);
-    assert!(case.call(prepare(FIRST, 3)).is_err());
+    if matches!(mode, Replacement::Manual) {
+        assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Committed);
+        assert_refusal(
+            case.call(prepare(FIRST, 3)),
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
+        );
+    }
     assert_eq!(case.call(Command::Snapshot)?.cursor, fresh.cursor);
     assert_eq!(target.metadata()?.ino(), installed);
     assert_eq!(fs::read(target)?, b"old");
     assert!(case.plan()?.is_empty());
     let other = Case::new()?;
     let _other_owner = other.pair()?;
-    assert!(other.call(op(FIRST, Step::Inspect)).is_err());
+    assert_refusal(
+        other.call(op(request, Step::Inspect)),
+        "Unknown operation. Check the profile and request ID.",
+    );
     drop(restarted);
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
     let _owner = case.start()?;
     fs::remove_file(case.local.join(MOVIE))?;
     let cli = |args: &[&str]| -> io::Result<String> {
-        let output = isolated(&build.join("debug/putio-sync"), &case.root)
-            .args(["--profile", "."])
-            .args(args)
-            .output()?;
+        let output = cli(args).output()?;
         assert!(output.status.success(), "{:?}", output.stderr);
         Ok(String::from_utf8(output.stdout).unwrap())
     };
     assert!(cli(&["plan", "7", "films"])?.contains("\nDeleted here, kept on put.io | "));
-    let rescan = ["operation", "rescan", "7", "2", "films"];
     assert!(cli(&rescan)?.contains("RemovedLocally"));
     assert!(cli(&["plan", "7", "films"])?.contains("No changes proposed."));
     case.files(&[(2, MOVIE, b"new")])?;
