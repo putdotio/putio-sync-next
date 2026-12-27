@@ -274,7 +274,7 @@ impl Live {
     fn connect(&self, token: &str) -> io::Result<Remote> {
         let client = match &self.stand_in {
             Some((address, certificate)) => host::client(*address, certificate)?,
-            None => reqwest::Client::builder(),
+            None => sync_daemon::client(),
         };
         let until = Instant::now() + self.limit;
         Remote::new(client, token, until, self.stop.clone())

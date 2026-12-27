@@ -1,7 +1,7 @@
 //! Reads existing files on one thread, so that a plan can compare them with put.io.
 
 use super::journal::Digests;
-use crate::folders::{Outcome, Root, Stamp, read_existing};
+use crate::folders::{Move, Outcome, Poll, Reason, Root, Stamp, read_existing};
 use crate::planner::Verified;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -48,9 +48,24 @@ pub(crate) struct Folder {
     pub local: PathBuf,
     pub root: Root,
     pub files: VecDeque<Unread>,
+    /// Only a read for this move can confirm it. A saved digest can be stale.
+    pub moves: BTreeMap<u64, (Move, Check)>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum Check {
+    Reading,
+    Confirmed,
+    Deferred(Option<Reason>),
 }
 
 type Key = (u64, String);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Poll,
+    Sweep,
+}
 
 #[derive(Default)]
 struct State {
@@ -77,6 +92,24 @@ struct Shared {
     digests: Digests,
     #[cfg(test)]
     attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl State {
+    fn end_sweep(&mut self, key: &Key) -> bool {
+        let Some(folder) = self.folders.get_mut(key) else {
+            return false;
+        };
+        let current = self
+            .current
+            .as_ref()
+            .is_some_and(|(pair, file)| pair == key && folder.moves.contains_key(&file.inode));
+        self.dropped |= current;
+        folder
+            .files
+            .retain(|file| !folder.moves.contains_key(&file.inode));
+        folder.moves.clear();
+        current
+    }
 }
 
 impl Shared {
@@ -166,6 +199,13 @@ impl Shared {
             }
             match (outcome, scope) {
                 (Outcome::Read(content), Some(scope)) if !dropped => {
+                    if let Some(folder) = state.folders.get_mut(&key)
+                        && let Some((next, check)) = folder.moves.get_mut(&file.inode)
+                        && content == next.file.content
+                    {
+                        *check = Check::Confirmed;
+                        continue;
+                    }
                     if state.done.is_empty() {
                         last_save = Instant::now();
                     }
@@ -226,13 +266,50 @@ impl Reads {
         }
     }
 
-    /// Replace the unread files of one folder pair. A read that is still wanted continues.
-    pub(super) fn want(&self, account: u64, name: &str, mut folder: Folder) -> io::Result<()> {
+    /// Return whether any move waits for the reader.
+    /// A read that is still wanted continues.
+    pub(super) fn want(
+        &self,
+        account: u64,
+        name: &str,
+        mut folder: Folder,
+        poll: &mut Poll,
+        purpose: Purpose,
+    ) -> io::Result<bool> {
         let key = (account, name.to_owned());
         let mut state = self.shared.lock();
         if let Some(finished) = state.finished.remove(&key) {
             let unread = |file: &Unread| !finished.contains(&(file.inode, file.stamp));
             folder.files.retain(unread);
+        }
+        let previous = state
+            .folders
+            .get(&key)
+            .filter(|old| old.scope == folder.scope);
+        let mut checking = false;
+        for next in std::mem::take(&mut poll.moves.ready) {
+            let inode = next.file.identity;
+            let checked = previous
+                .and_then(|old| old.moves.get(&inode))
+                .filter(|(old, _)| *old == next);
+            if purpose == Purpose::Poll && checked.is_none() {
+                continue;
+            }
+            let check = checked.map_or(Check::Reading, |(_, check)| check.clone());
+            match &check {
+                Check::Reading => {
+                    checking = true;
+                    folder.files.push_back(Unread {
+                        path: next.path.clone(),
+                        inode,
+                        stamp: next.stamp,
+                    });
+                }
+                Check::Confirmed => poll.moves.ready.push(next.clone()),
+                Check::Deferred(Some(reason)) => poll.moves.keep(&next, reason.clone()),
+                Check::Deferred(None) => (),
+            }
+            folder.moves.insert(inode, (next, check));
         }
         folder.files.retain(|file| {
             let failed = state.failed.get(&(folder.scope.clone(), file.inode));
@@ -242,7 +319,9 @@ impl Reads {
         if let Some((current, file)) = &state.current
             && *current == key
         {
-            let wanted = folder.files.iter().position(|other| other == file);
+            let same = previous
+                .is_some_and(|old| old.moves.get(&file.inode) == folder.moves.get(&file.inode));
+            let wanted = folder.files.iter().position(|other| same && other == file);
             if let Some(at) = wanted.filter(|_| !state.dropped) {
                 folder.files.remove(at);
             } else {
@@ -259,7 +338,23 @@ impl Reads {
             let reader = std::thread::Builder::new().name("reader".into());
             *thread = Some(reader.spawn(move || shared.run())?);
         }
-        Ok(())
+        Ok(checking)
+    }
+
+    pub(super) fn defer_move(&self, account: u64, name: &str, inode: u64, reason: Option<Reason>) {
+        let mut state = self.shared.lock();
+        if let Some(folder) = state.folders.get_mut(&(account, name.to_owned()))
+            && let Some((_, check)) = folder.moves.get_mut(&inode)
+        {
+            *check = Check::Deferred(reason);
+        }
+    }
+
+    pub(super) fn end_sweep(&self, account: u64, name: &str) {
+        let mut state = self.shared.lock();
+        if state.end_sweep(&(account, name.to_owned())) {
+            self.shared.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Stop reading until released. The file being read starts again from its first byte.
@@ -267,12 +362,38 @@ impl Reads {
         let mut state = self.shared.lock();
         state.held = held;
         if held {
+            for key in state.folders.keys().cloned().collect::<Vec<_>>() {
+                state.end_sweep(&key);
+            }
             self.shared.cancel.store(true, Ordering::Relaxed);
         } else {
             state.failed.clear();
         }
         drop(state);
         self.shared.wake.notify_one();
+    }
+
+    /// Simulate a mapped edit: both the saved digest and any outstanding check still fit.
+    #[cfg(test)]
+    pub(super) fn hide_stamp_change(
+        &self,
+        inode: u64,
+        stamp: Stamp,
+        old: Verified,
+    ) -> io::Result<()> {
+        let mut state = self.shared.lock();
+        let folder = state.folders.get_mut(&(7, "films".into())).expect("a pair");
+        if let Some((next, _)) = folder.moves.get_mut(&inode) {
+            next.stamp = stamp;
+        }
+        let scope = folder.scope.clone();
+        drop(state);
+        self.shared.digests.save(&[Digest {
+            scope,
+            inode,
+            stamp,
+            content: old,
+        }])
     }
 
     #[cfg(test)]

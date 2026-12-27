@@ -41,6 +41,7 @@ pub enum Found {
 /// Apply the token to start. The numbers are from the time of the preview.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Addition {
+    pub warnings: Vec<String>,
     pub token: String,
     pub name: String,
     /// Without links, so it can differ from the path in the command.
@@ -149,6 +150,10 @@ pub enum Refusal {
         path: PathBuf,
         excess: String,
     },
+    Waiting {
+        path: PathBuf,
+        advice: String,
+    },
     Contents {
         reason: String,
     },
@@ -232,7 +237,9 @@ impl fmt::Display for Refusal {
                 "The put.io folder {} has {excess}. Choose a smaller one, or move items out of it on put.io.",
                 path.display()
             ),
-            Self::Contents { reason } if reason.contains(crate::NOT_OPEN) => f.write_str(reason),
+            Self::Waiting { path, advice } => {
+                write!(f, "{} {} {advice}", path.display(), crate::NOT_OPEN)
+            }
             Self::Contents { reason } => write!(f, "Sync cannot use this local folder. {reason}"),
             Self::Drive { format } => write!(
                 f,
