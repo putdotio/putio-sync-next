@@ -57,9 +57,7 @@ fn add(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<Option<Addition
     };
     match call(daemon, command)?.answer {
         Some(Answer::Add(added)) => Ok(Some(added)),
-        Some(Answer::Refused(Refusal::Contents { reason })) if reason.contains(NOT_OPEN) => {
-            Ok(None)
-        }
+        Some(Answer::Refused(Refusal::Waiting { .. })) => Ok(None),
         other => panic!("{other:?}"),
     }
 }
@@ -365,6 +363,31 @@ fn a_slow_folder_goes_on_while_another_one_waits() -> io::Result<()> {
         })?;
     }
     lab.release()
+}
+
+#[test]
+fn a_file_name_cannot_make_add_wait_for_a_drive() -> io::Result<()> {
+    let mut library = Library::new(54);
+    library.folder(0, "Films");
+    let lab = Lab::new(DAEMON, library)?;
+    let file = lab.local("here")?.join("does not open yet.");
+    fs::write(&file, "mine")?;
+    let _daemon = lab.headless(&lab.cloud.token())?;
+    let mut add = client(&lab, &["add", "/Films", file.to_str().unwrap(), "--yes"])?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while add.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            add.kill()?;
+            panic!("add waited for a regular file: {:?}", answer(add)?);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let refused = answer(add)?;
+    assert_eq!(refused.code, Some(1), "{refused:?}");
+    assert!(refused.err.contains("is not a folder"), "{refused:?}");
+    assert!(!refused.out.contains("Waiting for"), "{refused:?}");
+    assert_eq!(fs::read_to_string(file)?, "mine");
+    Ok(())
 }
 
 #[test]

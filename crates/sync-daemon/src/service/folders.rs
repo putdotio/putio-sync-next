@@ -233,6 +233,10 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::LocalOverlap(pair) => Refusal::LocalOverlap { pair },
         Core::RemoteOverlap(pair) => Refusal::RemoteOverlap { pair },
         Core::OtherAccount => Refusal::OtherAccount,
+        Core::Waiting(path, advice) => Refusal::Waiting {
+            path,
+            advice: advice.into(),
+        },
         Core::Contents(reason) => Refusal::Contents { reason },
         Core::Drive(format) => Refusal::Drive {
             format: format.into(),
