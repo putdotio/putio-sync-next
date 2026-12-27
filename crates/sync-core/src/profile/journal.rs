@@ -1735,10 +1735,10 @@ impl Digests {
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(sql)?;
         // Private copies use their unique journal filename and can outlive their pair.
-        for scope in saved
-            .iter()
-            .filter(|scope| !scope.ends_with(b".previous") && !scopes.contains(*scope))
-        {
+        for scope in saved.iter().filter(|scope| !scopes.contains(*scope)) {
+            if scope.ends_with(b".previous") {
+                continue;
+            }
             db.execute("DELETE FROM digests WHERE scope=?1", [scope])
                 .map_err(sql)?;
         }
