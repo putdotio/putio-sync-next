@@ -22,7 +22,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use transport::Https;
-pub use transport::Network;
+pub use transport::{Network, client, client_for};
 pub(super) use upload::Wakeups;
 use vault::{Failure, ProfileVault, Vault};
 
