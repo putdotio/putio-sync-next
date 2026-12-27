@@ -218,12 +218,18 @@ impl Login {
             "#!/bin/sh\n[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
             real.display()
         );
-        fs::write(root.join("sync-daemon"), script)?;
+        let daemon = root.join("sync-daemon");
+        let original = fs::read(&daemon)?;
+        fs::write(&daemon, script)?;
         end(&[service]);
         wait("no earlier version", || {
             Ok(self.cli(&["status"])?.err.contains("Another version"))
         })?;
         assert!(self.supervised()? && alive(&client)?);
+        // The running peer speaks the old protocol. A later login must read the saved Stop.
+        if word == "stop" {
+            fs::write(daemon, original)?;
+        }
         self.sync.root = root.with_file_name(format!("updated-{word}"));
         fs::create_dir(&self.sync.root)?;
         for (from, to) in [
@@ -711,13 +717,16 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
 
     for word in ["start", "stop"] {
         let earlier = login.earlier_version(word)?;
+        assert_eq!(login.state()?, "Outdated");
         login.ok(&[word])?;
-        assert_eq!(login.state()?, "Installed");
         if word == "stop" {
+            assert_eq!(login.state()?, "Outdated");
             login.stays_off(false)?;
             login.stays_off(true)?;
+            assert_eq!(login.state()?, "Outdated");
             login.ok(&["start"])?;
         }
+        assert_eq!(login.state()?, "Installed");
         let service = login.running("the earlier version stays")?;
         thread::sleep(Duration::from_secs(12));
         assert_eq!(login.running("the earlier version is back")?, service);
