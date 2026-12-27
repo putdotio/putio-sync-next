@@ -727,7 +727,10 @@ impl Profile {
         ))
     }
 
-    fn folder_status(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status<io::Error>>)> {
+    pub fn folder_status(
+        &self,
+        catalog: &Catalog,
+    ) -> io::Result<(Settings, Vec<Status<io::Error>>)> {
         let settings = parse(&self.active)?
             .2
             .remove(&catalog.account())

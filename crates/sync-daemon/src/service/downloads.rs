@@ -1182,6 +1182,58 @@ fn a_new_request_keeps_the_wait_after_earlier_failures() {
 }
 
 #[test]
+fn a_folder_returning_before_the_problem_list_keeps_the_open_reason() -> io::Result<()> {
+    use std::fs;
+
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("late-open");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    let initial = "download_limit_kib = 100\n";
+    fs::write(root.join("config.toml"), initial)?;
+    let mut profile = Profile::open(&root)?;
+    let catalog = super::folders::fixture()?;
+    let config = format!(
+        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 1\nmode = 'download'\n"
+    );
+    let token = profile.preview(&catalog, 1, config)?.token.clone();
+    profile.apply(&catalog, &token, |_| Ok(()))?;
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    downloads.reload(&mut profile, 7)?;
+    folders::before_open(|path| {
+        if path.ends_with("late-open") {
+            while path.with_extension("held").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let held = local.with_extension("held");
+    fs::write(&held, "")?;
+    let snapshot = super::glance(&profile, Some(&catalog), None, None)?;
+    fs::remove_file(held)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = folders::access(&local) {
+        assert!(is_waiting(&error) && Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let problems = downloads.urgent(&profile, &snapshot);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].reason, Reason::Unreadable, "{problems:?}");
+    assert!(problems[0].text.contains(sync_client::NOT_OPEN));
+    let fresh = super::glance(&profile, Some(&catalog), None, None)?;
+    assert!(downloads.urgent(&profile, &fresh).is_empty());
+    fs::rename(&local, base.join("away"))?;
+    let missing = super::glance(&profile, Some(&catalog), None, None)?;
+    assert_eq!(
+        downloads.urgent(&profile, &missing)[0].reason,
+        Reason::FolderMissing
+    );
+    Ok(())
+}
+
+#[test]
 fn a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup() {
     let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
     let now = Instant::now();

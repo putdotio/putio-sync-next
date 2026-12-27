@@ -1945,6 +1945,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: "a folder that does not open yet keeps everything as it is",
+        name: "a folder that opened late counts as missing in the same reply",
+        file: PROBLEMS,
+        from: "if shown.waiting_for_open {",
+        to: "if false {",
+        catch: Catch::Daemon("service::downloads::a_folder_returning_before_the_problem_list_keeps_the_open_reason"),
+    },
+    Bug {
+        breaks: "a folder that does not open yet keeps everything as it is",
         name: "a folder that does not open yet counts as missing",
         file: DOOR,
         from: "            return true;",
