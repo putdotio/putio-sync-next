@@ -496,8 +496,12 @@ impl Profile {
                 text == profile.active
                     || profile.unchanged(&text)
                     || (prepared.as_ref().is_some_and(|(next, _)| text == *next)
-                        && fs::symlink_metadata(&pending)
-                            .is_ok_and(|meta| Some(meta.ino()) == staged_inode))
+                        && match staged_inode {
+                            Some(inode) => {
+                                fs::symlink_metadata(&pending).is_ok_and(|meta| meta.ino() == inode)
+                            }
+                            None => profile.unchanged(&profile.active),
+                        })
             };
             if kept.is_ok_and(known) {
                 fs::remove_file(pending)?;
@@ -1516,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_checkpoint_cannot_identify_the_staged_file() -> io::Result<()> {
+    fn a_legacy_checkpoint_keeps_an_identical_edit_after_a_third_edit() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("config.toml"), ORIGINAL)?;
@@ -1529,7 +1533,7 @@ mod tests {
         });
         fs::write(root.join("sync.db"), format!("1\n\0{legacy}"))?;
         fs::write(root.join("config.pending"), PROPOSED)?;
-        check_restarts(root, PROPOSED, ORIGINAL)
+        check_restarts(root, PROPOSED, "download_limit_kib = 4\n")
     }
 
     #[test]
