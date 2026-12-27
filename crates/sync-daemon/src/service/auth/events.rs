@@ -1,5 +1,4 @@
-//! put.io says over a WebSocket that files changed. A message only starts a check of folder pairs
-//! earlier. Nothing here decides what changed.
+//! Messages hold affected downloads until a listing confirms what changed.
 
 use super::transport::Https;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -113,6 +112,7 @@ pub(in crate::service) struct Hints(Arc<Mutex<Pending>>);
 
 #[derive(Default)]
 struct Pending {
+    collecting: Found,
     found: Found,
     waker: Option<Waker>,
     connected: Option<bool>,
@@ -142,12 +142,26 @@ impl Hints {
         }
     }
 
-    pub(super) fn post(&self, found: Found) {
+    pub fn affects(&self, affected: impl Fn(u64) -> bool) -> bool {
+        let held = self.lock();
+        [&held.collecting, &held.found].into_iter().any(|batch| {
+            batch.everything || batch.items.iter().any(|&(id, _)| affected(id))
+        })
+    }
+
+    fn flush(&self) {
         let mut held = self.lock();
+        let found = std::mem::take(&mut held.collecting);
         held.found.add(found);
         if let Some(waker) = held.waker.take() {
             waker.wake();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn post(&self, found: Found) {
+        self.lock().collecting.add(found);
+        self.flush();
     }
 
     pub fn take(&self) -> Found {
@@ -171,6 +185,7 @@ pub(in crate::service) struct Hint {
     /// An empty set is idle. `None` requires a complete check.
     pub parents: Option<BTreeSet<u64>>,
     files: BTreeSet<u64>,
+    all: bool,
     calm: Time,
     /// The gap starts small again after this much time without a check for messages.
     forget: Time,
@@ -182,33 +197,45 @@ impl Hint {
         Self {
             parents: Some(BTreeSet::new()),
             files: BTreeSet::new(),
+            all: false,
             calm: now,
             forget: now,
             streak: 0,
         }
     }
 
-    pub fn affects(&self, file: u64) -> bool {
-        self.parents.is_none() || self.files.contains(&file)
+    pub fn affects(&self, affected: impl Fn(u64) -> bool) -> bool {
+        self.all || self.files.iter().copied().any(affected)
     }
 
-    pub fn note_files(&mut self, now: Time, parents: BTreeSet<u64>, files: BTreeSet<u64>) {
+    pub fn note_files(&mut self, now: Time, parents: Option<BTreeSet<u64>>, files: BTreeSet<u64>) {
         self.files.extend(files);
-        self.note(now, Some(parents));
+        if self.files.len() > MANY {
+            self.all = true;
+        }
+        self.schedule(now, parents);
     }
 
     pub fn note(&mut self, now: Time, parents: Option<BTreeSet<u64>>) {
+        self.all |= parents.is_none();
+        self.schedule(now, parents);
+    }
+
+    fn schedule(&mut self, now: Time, parents: Option<BTreeSet<u64>>) {
         if self.at().is_none() && now >= self.forget {
             self.streak = 0;
         }
         if let (Some(pending), Some(parents)) = (&mut self.parents, parents) {
             pending.extend(parents);
-            if pending.len() <= MANY && self.files.len() <= MANY {
+            if pending.len() <= MANY && !self.all {
                 return;
             }
+            self.all = true;
         }
         self.parents = None;
-        self.files.clear();
+        if self.all {
+            self.files.clear();
+        }
     }
 
     pub fn at(&self) -> Option<Time> {
@@ -221,6 +248,7 @@ impl Hint {
         if self.at().is_some() {
             self.parents = Some(BTreeSet::new());
             self.files.clear();
+            self.all = false;
             let longer = gap * (1 << self.streak.min(4)).min(12);
             self.calm = now + longer.max(took * 10);
             self.forget = self.calm + gap * 60;
@@ -362,16 +390,18 @@ async fn follow(
 ) -> (End, Instant) {
     let mut heard = Instant::now();
     // Messages from the time without a connection are lost.
-    let mut found = Found {
+    hints.lock().collecting = Found {
         everything: true,
         ..Found::default()
     };
     let (mut due, mut count, mut asked) = (heard + events.settle, 0, false);
+    let mut batching = true;
     let end = loop {
         let now = Instant::now();
         if due <= now {
-            if !found.is_empty() {
-                hints.post(std::mem::take(&mut found));
+            if batching {
+                hints.flush();
+                batching = false;
             }
             (due, count) = (now + events.settle, 0);
         }
@@ -388,7 +418,7 @@ async fn follow(
             sleep_until(due).await;
             continue;
         }
-        let until = if found.is_empty() {
+        let until = if !batching {
             silent
         } else {
             due.min(silent)
@@ -403,10 +433,11 @@ async fn follow(
         match message {
             Some(Ok(Message::Text(text))) => {
                 if let Some(named) = Found::read(&text) {
-                    if found.is_empty() {
+                    hints.lock().collecting.add(named);
+                    if !batching {
                         due = heard + events.settle;
+                        batching = true;
                     }
-                    found.add(named);
                 }
             }
             Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == REFUSED => {
@@ -420,9 +451,9 @@ async fn follow(
             Some(Err(_)) | None => break "The connection closed.".into(),
         }
     };
-    if !found.is_empty() {
+    if batching {
         // A check also tells whether put.io still accepts the sign-in.
-        hints.post(found);
+        hints.flush();
     }
     (end, heard)
 }
@@ -548,18 +579,19 @@ mod tests {
     fn only_named_files_wait_unless_the_set_overflows_or_a_full_check_is_needed() {
         let now = Time::now();
         let mut hint = Hint::new(now);
-        hint.note_files(now, [1].into(), [2].into());
-        hint.note_files(now, [1].into(), [3].into());
-        assert!(hint.affects(2) && hint.affects(3) && !hint.affects(4));
+        let named = |id| move |item| item == id;
+        hint.note_files(now, Some([1].into()), [2].into());
+        hint.note_files(now, None, [3].into());
+        assert!(hint.affects(named(2)) && hint.affects(named(3)) && !hint.affects(named(4)));
         hint.checked(now, Duration::ZERO, Duration::from_secs(1));
-        assert!(!hint.affects(2));
-        hint.note_files(now, [1].into(), (0..MANY as u64).collect());
-        assert!(!hint.affects(u64::MAX));
-        hint.note_files(now, [1].into(), [MANY as u64].into());
-        assert!(hint.affects(u64::MAX));
+        assert!(!hint.affects(named(2)));
+        hint.note_files(now, Some([1].into()), (0..MANY as u64).collect());
+        assert!(!hint.affects(named(u64::MAX)));
+        hint.note_files(now, Some([1].into()), [MANY as u64].into());
+        assert!(hint.affects(named(u64::MAX)));
         hint.checked(now, Duration::ZERO, Duration::from_secs(1));
         hint.note(now, None);
-        assert!(hint.affects(4));
+        assert!(hint.affects(named(4)));
     }
 
     #[test]

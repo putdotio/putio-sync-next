@@ -1,7 +1,7 @@
 //! Downloads of the normal daemon. The main loop owns the profile and takes one short step at a
 //! time. Workers fetch and check bytes, and write only private staged files.
 
-use super::auth::{Events, Hint, Owner, Route, is_gone, too_large};
+use super::auth::{Events, Hint, Hints, Owner, Route, is_gone, too_large};
 use super::folders::path;
 use super::pace::Pace;
 use super::problems::{
@@ -247,6 +247,20 @@ impl Pair {
         self.plan == Plan::Ready
     }
 
+    fn affected(&self, file: u64, hints: Option<&Hints>) -> bool {
+        let Some(source) = &self.source else {
+            return true;
+        };
+        let catalog = &source.catalog;
+        let parent = catalog.file_parent(file).and_then(|id| catalog.display_path(id));
+        let relevant = |id| {
+            id == file || catalog.display_path(id).is_some_and(|folder| {
+                parent.is_none_or(|path| path.starts_with(folder))
+            })
+        };
+        self.hint.affects(relevant) || hints.is_some_and(|queue| queue.affects(relevant))
+    }
+
     pub(super) fn can_start(&self) -> bool {
         !self.next.is_empty() && self.current_plan()
     }
@@ -487,6 +501,7 @@ struct Worker {
 
 pub(super) struct Downloads {
     schedule: Option<Schedule>,
+    hints: Option<Hints>,
     /// The account and settings revision that `pairs` belongs to.
     pub(super) current: Option<(u64, u64)>,
     route: Option<Route>,
@@ -513,6 +528,7 @@ impl Downloads {
     pub(super) fn new(schedule: Option<Schedule>) -> Self {
         Self {
             schedule: schedule.filter(|schedule| schedule.at_once > 0),
+            hints: None,
             current: None,
             route: None,
             pace: Pace::new(FULL),
@@ -596,6 +612,7 @@ impl Downloads {
     /// Check the folder pairs that hold what the messages named. Something that is in no known
     /// folder can be anywhere.
     fn hear(&mut self, owner: &mut Owner) {
+        self.hints = owner.hints().cloned();
         let Some(hints) = owner.hints() else {
             return;
         };
@@ -629,10 +646,13 @@ impl Downloads {
         let everything = found.everything || !found.items.iter().all(placed);
         let now = Instant::now();
         for ((folders, files), pair) in parents.into_iter().zip(self.pairs.values_mut()) {
-            if everything {
+            if found.everything {
                 pair.hint.note(now, None);
+            } else if everything {
+                let named = found.items.iter().map(|&(id, _)| id).collect();
+                pair.hint.note_files(now, None, named);
             } else if !folders.is_empty() {
-                pair.hint.note_files(now, folders, files);
+                pair.hint.note_files(now, Some(folders), files);
             }
         }
     }
@@ -821,6 +841,7 @@ impl Downloads {
         self.pairs.clear();
         self.current = None;
         self.route = None;
+        self.hints = None;
         self.offline = Backoff::default();
     }
 
@@ -969,12 +990,15 @@ impl Downloads {
         let begun = begin(profile, account, &name, &mut key, &source);
         pair.requested(&next, &key);
         let begun = match begun {
-            Ok(Some(Started::Settled(op))) if pair.hint.affects(op.mapping.id) => {
-                pair.aside.insert(key);
-                return true;
-            }
             Ok(Some(Started::Settled(op))) => {
-                publish(profile, account, &op.id, &source).map(|()| None)
+                let stale = || pair.affected(op.mapping.id, self.hints.as_ref());
+                match publish(profile, account, &op.id, &source, stale) {
+                    Ok(false) => {
+                        pair.aside.insert(key);
+                        return true;
+                    }
+                    result => result.map(|_| None),
+                }
             }
             Ok(Some(Started::Fetch(fetch))) => Ok(Some(fetch)),
             Ok(None) => Ok(None),
@@ -1095,17 +1119,18 @@ impl Downloads {
             pair.survey = Some(Instant::now());
             return profile.drop_orphans(account);
         }
-        if finished.is_ok() && (!pair.current_plan() || pair.hint.affects(worker.file)) {
-            // The journal keeps the stage. The next survey can resume it or drop it.
-            pair.aside.insert(next);
-            return Ok(());
-        }
         let result = match (&finished, &pair.source) {
-            (Ok(_), Some(source)) => publish(profile, account, &worker.request, source),
-            _ => finished.map(drop),
+            (Ok(_), Some(source)) => {
+                let stale = || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
+                publish(profile, account, &worker.request, source, stale)
+            }
+            _ => finished.map(|_| false),
         };
         match result {
-            Ok(()) => {
+            Ok(false) => {
+                pair.aside.insert(next);
+            }
+            Ok(true) => {
                 self.offline = Backoff::default();
                 pair.undone();
                 pair.later.remove(&next);
@@ -1242,13 +1267,22 @@ fn begin(
         .map(Some)
 }
 
-fn publish(profile: &mut Profile, account: u64, request: &str, source: &Source) -> io::Result<()> {
+fn publish(
+    profile: &mut Profile,
+    account: u64,
+    request: &str,
+    source: &Source,
+    stale: impl Fn() -> bool,
+) -> io::Result<bool> {
     for goal in [Goal::Verify, Goal::Commit] {
+        if stale() {
+            return Ok(false);
+        }
         let read = || Ok(source.clone());
         let now = profile.now();
         profile.advance(account, request, goal, now, read, |_| Ok(()))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[test]
