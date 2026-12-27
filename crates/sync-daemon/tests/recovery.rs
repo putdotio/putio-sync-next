@@ -866,6 +866,8 @@ fn check_stopped_download(case: &Case, request: &str, inode: u64) -> io::Result<
 
 #[test]
 fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
+    use rusqlite::OptionalExtension;
+
     let case = Case::new()?;
     drop(case.pair()?);
     let path = case.root.join("runtime.sqlite");
@@ -877,6 +879,26 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     drop(db);
     let request = crash_download(&case, case.start()?, "Verified")?;
     assert!(case.root.join("runtime.sqlite-wal").metadata()?.len() > 0);
+    let copies = tempfile::tempdir()?;
+    let before_restart = copies.path().join("before-restart.sqlite");
+    fs::copy(&path, &before_restart)?;
+    let data: Option<Vec<u8>> =
+        Connection::open_with_flags(before_restart, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT data FROM operations WHERE id=?1",
+                [&request],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+    if let Some(data) = data {
+        let operation: sync_core::profile::Operation = serde_json::from_slice(&data)?;
+        assert!(
+            !matches!(operation.outcome, sync_core::profile::Outcome::Verified(_)),
+            "Verified was already checkpointed before restart"
+        );
+    }
     let owner = case.start()?;
     assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     let inode = case.root.join(format!("{request}.stage")).metadata()?.ino();
@@ -888,7 +910,6 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
         assert_eq!(meta.mode() & 0o077, 0);
         assert!(meta.len() > 0);
     }
-    let copies = tempfile::tempdir()?;
     let copy = copies.path().join("without-sidecars.sqlite");
     fs::copy(&path, &copy)?;
     let stopped = |path: &Path| -> bool {
