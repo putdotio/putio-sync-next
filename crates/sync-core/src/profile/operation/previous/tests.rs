@@ -90,6 +90,83 @@ fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 }
 
 #[test]
+fn retained_after_both_versions_changed_and_the_pair_left() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let copy = pair.private(&format!("{request}.previous"));
+    fs::write(&copy, b"own")?;
+    fs::write(pair.local.join("a"), b"mine")?;
+    pair.configure("")?;
+    pair.profile.drop_orphans(7)?;
+    for _ in 0..2 {
+        pass(&mut pair.profile, SystemTime::now())?;
+        assert_eq!(edited(&pair.profile)[0].copy, copy);
+        assert_eq!(fs::read(&copy)?, b"own");
+        assert_eq!(fs::read(pair.local.join("a"))?, b"mine");
+        pair = pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_after_a_late_edit_of_either_private_file() -> io::Result<()> {
+    for stage in [false, true] {
+        let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+        let file = pair.local.join("a");
+        let previous = pair.private(&format!("{request}.previous"));
+        let copy = if stage {
+            fs::write(&previous, b"mine")?;
+            pair.configure(&format!("{}exclude = ['a']\n", pair.films()))?;
+            previous.with_extension("stage")
+        } else {
+            fs::write(&file, b"mine")?;
+            previous
+        };
+        pair.survey()?;
+        assert_eq!(pair.profile.operation(7, &request)?.outcome, Outcome::Dropped);
+        let original = fs::read(&copy)?;
+        let now = SystemTime::now();
+        pass(&mut pair.profile, now)?;
+        assert_eq!(edited(&pair.profile), []);
+        assert_eq!(original.len(), 3);
+        fs::write(&copy, b"own")?;
+        pair.survey()?;
+        for _ in 0..2 {
+            let reads = crate::folders::READS.get();
+            pass(&mut pair.profile, now)?;
+            assert_eq!(crate::folders::READS.get(), reads);
+            assert_eq!(edited(&pair.profile)[0].copy, copy);
+            assert_eq!(fs::read(&file)?, b"mine");
+            fs::write(&copy, &original)?;
+            pass(&mut pair.profile, now + 2 * DAYS_30)?;
+            assert_eq!(edited(&pair.profile), []);
+            assert_eq!(fs::read(&copy)?, original);
+            fs::write(&copy, b"own")?;
+            pair = pair.reopen()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_on_the_original_drive_after_name_reuse() -> io::Result<()> {
+    let (mut pair, _, copy, at) = updated(true)?;
+    fs::write(&copy, b"longer")?;
+    pair.configure("")?;
+    let other = pair.local.with_file_name("other");
+    fs::create_dir(&other)?;
+    pair.configure(&pair.films().replace(pair.local.to_str().unwrap(), other.to_str().unwrap()))?;
+    let mut pair = pair.reopen()?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert_eq!(edited(&pair.profile)[0].copy, copy);
+    let away = pair.local.with_file_name("away");
+    fs::rename(&pair.local, away)?;
+    fs::create_dir_all(copy.parent().unwrap())?;
+    fs::write(copy, b"substitute")?;
+    assert_eq!(edited(&pair.profile), []);
+    Ok(())
+}
+
+#[test]
 fn a_replaced_version_is_deleted_after_30_days() -> io::Result<()> {
     for apart in [false, true] {
         let (mut pair, _, copy, at) = updated(apart)?;
