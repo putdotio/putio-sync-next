@@ -174,7 +174,10 @@ impl Profile {
         }
         if self.cleaning.begin(now) {
             let previous = self.journal.previous().into_iter();
-            self.cleaning.queue = previous.chain(self.journal.all_retained()).map(Check::new).collect();
+            self.cleaning.queue = previous
+                .chain(self.journal.all_retained())
+                .map(Check::new)
+                .collect();
         }
         let mut saves = 0;
         for _ in 0..LOOKS {
@@ -347,7 +350,10 @@ impl Profile {
                 return read_copy(&folder, &name, Purpose::Inspect);
             };
             if reading.receipt() != old {
-                return Ok(Found::Edited(Some(reading.stamp), reading.receipt().identity));
+                return Ok(Found::Edited(
+                    Some(reading.stamp),
+                    reading.receipt().identity,
+                ));
             }
         }
         let Some(at) = at else {
