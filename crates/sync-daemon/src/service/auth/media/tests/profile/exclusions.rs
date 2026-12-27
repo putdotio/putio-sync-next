@@ -17,8 +17,8 @@ impl Transport for FileReads<'_> {
     }
 }
 
-fn download(pair: &Pair, bytes: &[u8]) -> io::Result<Receipt> {
-    pair.begin("films", FILE, REQUEST)?;
+fn download(pair: &Pair, bytes: &[u8]) -> io::Result<(String, Receipt)> {
+    let id = pair.begin("films", FILE)?;
     let mut file = metadata(bytes);
     file["parent_id"] = json!(EXTRAS.get());
     let mut reads = Api([file.clone(), file].into());
@@ -31,7 +31,7 @@ fn download(pair: &Pair, bytes: &[u8]) -> io::Result<Receipt> {
             let mut api = putio_sdk::Client::new(FileReads(&mut reads), Some(token));
             profile.stage_with(
                 account.user_id,
-                REQUEST,
+                &id,
                 SystemTime::now(),
                 || pair.read(),
                 |op, offset, stage| {
@@ -52,9 +52,15 @@ fn download(pair: &Pair, bytes: &[u8]) -> io::Result<Receipt> {
     let Outcome::Staged(file) = op.outcome else {
         panic!("expected staged download");
     };
-    assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
-    assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
-    Ok(file)
+    assert_eq!(
+        pair.advance_request(&id, Goal::Verify)?,
+        Outcome::Verified(file)
+    );
+    assert_eq!(
+        pair.advance_request(&id, Goal::Commit)?,
+        Outcome::Committed(file)
+    );
+    Ok((id, file))
 }
 
 fn apply(pair: &Pair, config: String, excluded: bool) -> io::Result<Profile> {
@@ -113,7 +119,7 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
     let root = pair.root.with_file_name("films");
     fs::create_dir_all(root.join(FOLDER))?;
     let local = root.join(&relative);
-    let receipt = download(&pair, &fs::read(&remote)?)?;
+    let (id, receipt) = download(&pair, &fs::read(&remote)?)?;
     assert_eq!(fs::read(&local)?, DATA);
     assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
     let cursor = pair.open()?.runtime()?;
@@ -159,7 +165,7 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
         let mut profile = pair.open()?;
         let replay = profile.stage_with(
             7,
-            REQUEST,
+            &id,
             SystemTime::now(),
             || panic!("repeat source read"),
             |_, _, _| panic!("repeat download"),
@@ -197,11 +203,11 @@ fn nested_exclusion_preserves_both_copies_across_restart_and_rescan() -> io::Res
     drop(profile);
     let removal = rescan(pair.open()?)?.expect("re-included file is missing");
     assert_eq!(removal.outcome, Outcome::Removed(receipt));
-    assert_ne!(removal.id, REQUEST);
+    assert_ne!(removal.id, id);
     assert!(rescan(pair.open()?)?.is_none());
     let reopened = pair.open()?;
     assert_eq!(
-        reopened.operation(7, REQUEST)?.outcome,
+        reopened.operation(7, &id)?.outcome,
         Outcome::Committed(receipt)
     );
     assert_eq!(

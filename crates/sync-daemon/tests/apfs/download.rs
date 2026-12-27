@@ -15,7 +15,6 @@ pub(super) const COMPLETE: &str =
 pub(super) const AUTOMATIC: &str =
     "APFS automatic=committed replacement=unchanged ranges=0,3 inode=preserved";
 pub(super) const FIRST: &str = "APFS first=committed absent=blocked replacement=unchanged restart=unchanged next_plan=empty competing=blocked rollback=restored";
-const REQUEST: &str = "00000000000000000000000000000001";
 const DATA: &[u8; 8] = b"abcdefgh";
 const PREFIX: &[u8] = b"abc";
 
@@ -49,6 +48,7 @@ fn source() -> io::Result<Source> {
 struct Partial<'a> {
     profile: &'a Path,
     fixture: Fixture,
+    request: String,
     receipt: Receipt,
 }
 
@@ -74,15 +74,14 @@ impl<'a> Partial<'a> {
             profile.join("replica.json"),
             serde_json::to_vec(&[(2, NAME, DATA)])?,
         )?;
-        let op =
-            owner.prepare_local(&source()?, owner.current()?.0, "films", 2, REQUEST, |_| {
-                Ok(())
-            })?;
-        assert_eq!(op.outcome, State::Intent);
+        let request = owner
+            .request_download(&source()?, "films", 2, |_| Ok(()))?
+            .expect("missing download request");
+        assert_eq!(owner.operation(7, &request)?.outcome, State::Intent);
         let error = owner
             .stage_with(
                 7,
-                REQUEST,
+                &request,
                 SystemTime::now(),
                 source,
                 |_, offset, stage| {
@@ -96,12 +95,13 @@ impl<'a> Partial<'a> {
             )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-        let State::Allocated(identity) = owner.operation(7, REQUEST)?.outcome else {
+        let State::Allocated(identity) = owner.operation(7, &request)?.outcome else {
             panic!("missing partial download receipt")
         };
         Ok(Self {
             profile,
             fixture,
+            request,
             receipt: Receipt {
                 identity,
                 content: Verified::of(DATA),
@@ -115,7 +115,7 @@ impl<'a> Partial<'a> {
         let error = owner
             .stage_with(
                 7,
-                REQUEST,
+                &self.request,
                 SystemTime::now(),
                 source,
                 |_, _, _| panic!("opened media without the original drive"),
@@ -135,7 +135,7 @@ impl<'a> Partial<'a> {
             .unwrap_err();
         assert!(scan.to_string().contains(problem));
         assert_eq!(
-            owner.operation(7, REQUEST)?.outcome,
+            owner.operation(7, &self.request)?.outcome,
             State::Allocated(self.receipt.identity)
         );
         assert_eq!(owner.runtime()?, before);
@@ -148,7 +148,7 @@ impl<'a> Partial<'a> {
         assert_eq!(stage.metadata()?.ino(), self.receipt.identity);
         let staged = Profile::open(self.profile)?.stage_with(
             7,
-            REQUEST,
+            &self.request,
             SystemTime::now(),
             source,
             |_, offset, stream| {
@@ -165,13 +165,13 @@ impl<'a> Partial<'a> {
         let step = |step| -> io::Result<Outcome> {
             let command = Command::Operation {
                 account: 7,
-                request: REQUEST.into(),
+                request: self.request.clone(),
                 step,
             };
             let op = call(self.profile, command)?
                 .operation
                 .expect("download receipt");
-            assert_eq!(op.request, REQUEST);
+            assert_eq!(op.request, self.request);
             assert_eq!(op.remote, 2);
             Ok(op.outcome)
         };
@@ -460,7 +460,7 @@ pub(super) fn run(profile: &Path, original: &str, other: &str) -> io::Result<()>
     let marker = fs::read(MARKER)?;
     eprintln!("APFS download=prepare profile_volume=separate");
     let partial = Partial::interrupt(profile)?;
-    let name = format!("{REQUEST}.stage");
+    let name = format!("{}.stage", partial.request);
     let entries = manifest()?;
     let mut stages = entries
         .keys()
@@ -537,7 +537,7 @@ fn replay_stream_and_restart_with_directories_on_one_volume() -> io::Result<()> 
     owner.apply(&catalog, &token, |_| Ok(()))?;
     drop(owner);
     let partial = Partial::interrupt(&profile)?;
-    let stage = profile.join(format!("{REQUEST}.stage"));
+    let stage = profile.join(format!("{}.stage", partial.request));
     assert_eq!(fs::read(&stage)?, PREFIX);
     fs::rename(&films, &away)?;
     partial.refuse("Reconnect the original folder")?;

@@ -1,4 +1,4 @@
-use super::super::{Boundary, Goal, Outcome, Profile, Source};
+use super::super::{Boundary, Goal, Operation, Outcome, Profile, Source, Stale, Unattended};
 use crate::folders::{Catalog, Entry, FileId, Filters};
 use std::cell::Cell;
 use std::fs;
@@ -73,15 +73,39 @@ impl Pair {
         Source::new(self.catalog.clone(), [(42, data.to_vec())].into())
     }
 
-    fn prepare(&self, request: &str, data: &[u8]) -> io::Result<PathBuf> {
+    fn request(&self, data: &[u8]) -> io::Result<Operation> {
+        let mut profile = Profile::open(&self.root)?;
+        let id = profile
+            .request_download(&self.source(data)?, "films", 42, |_| Ok(()))?
+            .expect("a download request");
+        profile.operation(7, &id)
+    }
+
+    fn prepare(&self, data: &[u8]) -> io::Result<(String, PathBuf)> {
+        OTHER_DEVICE.set(true);
+        let result = self.request(data);
+        OTHER_DEVICE.set(false);
+        let op = result?;
+        let path = self.private_path(&op)?;
+        Ok((op.id, path))
+    }
+
+    fn explicit(&self, request: &str, data: &[u8]) -> io::Result<Operation> {
         let mut profile = Profile::open(&self.root)?;
         let source = self.source(data)?;
         let revision = profile.current()?.0;
+        profile.prepare_local(&source, revision, "films", 42, request, |_| Ok(()))
+    }
+
+    fn manual(&self, request: &str, data: &[u8]) -> io::Result<PathBuf> {
         OTHER_DEVICE.set(true);
-        let result = profile.prepare_local(&source, revision, "films", 42, request, |_| Ok(()));
+        let result = self.explicit(request, data);
         OTHER_DEVICE.set(false);
-        let op = result?;
-        let path = self.local.join(op.staging.unwrap().name());
+        self.private_path(&result?)
+    }
+
+    fn private_path(&self, op: &Operation) -> io::Result<PathBuf> {
+        let path = self.local.join(op.staging.as_ref().unwrap().name());
         let metadata = fs::metadata(&path)?;
         assert_eq!(metadata.dev(), fs::metadata(&self.local)?.dev());
         assert_eq!(metadata.mode() & 0o777, 0o700);
@@ -105,9 +129,9 @@ impl Pair {
 #[test]
 fn missing_idle_staging_is_replaced_only_when_a_new_download_needs_it() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    let scratch = pair.prepare(FIRST, b"old")?;
+    let (first, scratch) = pair.prepare(b"old")?;
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        pair.step(FIRST, b"old", goal)?;
+        pair.step(&first, b"old", goal)?;
     }
     fs::remove_file(scratch.join(".putio-sync-root"))?;
     fs::remove_dir(&scratch)?;
@@ -119,25 +143,25 @@ fn missing_idle_staging_is_replaced_only_when_a_new_download_needs_it() -> io::R
     profile.preview(&catalog, profile.current()?.0, config)?;
     drop(profile);
     assert_eq!(fs::read_dir(&pair.local)?.count(), 2);
-    let next = pair.prepare(SECOND, b"new")?;
+    let (second, next) = pair.prepare(b"new")?;
     assert_ne!(next, scratch);
     assert!(!scratch.try_exists()?);
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        pair.step(SECOND, b"new", goal)?;
+        pair.step(&second, b"new", goal)?;
     }
     assert_eq!(fs::read(pair.target)?, b"new");
-    assert_eq!(fs::read(next.join(format!("{SECOND}.previous")))?, b"old");
+    assert_eq!(fs::read(next.join(format!("{second}.previous")))?, b"old");
     Ok(())
 }
 
 #[test]
 fn a_new_directory_cannot_resume_an_old_request_or_expose_returned_stages() -> io::Result<()> {
     let pair = Pair::new(true)?;
-    let scratch = pair.prepare(FIRST, b"abc")?;
+    let scratch = pair.manual(FIRST, b"abc")?;
     pair.step(FIRST, b"abc", Goal::Stage)?;
     let away = pair.root.with_file_name("away");
     fs::rename(&scratch, &away)?;
-    let next = pair.prepare(SECOND, b"abc")?;
+    let next = pair.manual(SECOND, b"abc")?;
     let name = format!("{FIRST}.stage");
     fs::rename(away.join(&name), next.join(&name))?;
     assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
@@ -165,16 +189,16 @@ fn a_new_directory_cannot_resume_an_old_request_or_expose_returned_stages() -> i
 #[test]
 fn cancel_releases_the_claim_when_private_staging_is_missing() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    let scratch = pair.prepare(FIRST, b"abc")?;
-    pair.step(FIRST, b"abc", Goal::Stage)?;
+    let (first, scratch) = pair.prepare(b"abc")?;
+    pair.step(&first, b"abc", Goal::Stage)?;
     let away = pair.root.with_file_name("away");
     fs::rename(&scratch, &away)?;
     let mut profile = Profile::open(&pair.root)?;
-    let cancelled = profile.cancel(7, FIRST, || panic!("unexpected read"), |_| Ok(()))?;
+    let cancelled = profile.cancel(7, &first, || panic!("unexpected read"), |_| Ok(()))?;
     assert_eq!(cancelled.outcome, Outcome::Cancelled);
     drop(profile);
-    assert!(!Profile::open(&pair.root)?.operation(7, FIRST)?.claimed());
-    assert_eq!(fs::read(away.join(format!("{FIRST}.stage")))?, b"abc");
+    assert!(!Profile::open(&pair.root)?.operation(7, &first)?.claimed());
+    assert_eq!(fs::read(away.join(format!("{first}.stage")))?, b"abc");
     assert!(!scratch.try_exists()?);
     Ok(())
 }
@@ -183,9 +207,9 @@ fn cancel_releases_the_claim_when_private_staging_is_missing() -> io::Result<()>
 fn offline_cancellation_retains_stages_and_keeps_publication_claims() -> io::Result<()> {
     for paused in [false, true] {
         let pair = Pair::new(false)?;
-        let scratch = pair.prepare(FIRST, b"abc")?;
+        let scratch = pair.manual(FIRST, b"abc")?;
         pair.step(FIRST, b"abc", Goal::Stage)?;
-        pair.prepare(SECOND, b"abc")?;
+        pair.manual(SECOND, b"abc")?;
         pair.step(SECOND, b"abc", Goal::Stage)?;
         pair.step(SECOND, b"abc", Goal::Verify)?;
         let mut profile = Profile::open(&pair.root)?;
@@ -260,9 +284,9 @@ fn a_running_download_reserves_space_unless_its_volume_is_surely_another() -> io
 
     for reservation in [ProfileDisk, Same, Other, Inconsistent, Unknown] {
         let pair = Pair::new(false)?;
-        pair.prepare(FIRST, b"abc")?;
+        let (first, _) = pair.prepare(b"abc")?;
         let mut profile = Profile::open(&pair.root)?;
-        let mut other = profile.operation(7, FIRST)?;
+        let mut other = profile.operation(7, &first)?;
         other.directory.pair = "disconnected".into();
         other.id = THIRD.into();
         other.content.size = i64::MAX.unsigned_abs();
@@ -289,7 +313,7 @@ fn a_running_download_reserves_space_unless_its_volume_is_surely_another() -> io
         other.identity = serde_json::to_vec(&root)?;
         other.staging = serde_json::from_value(stage)?;
         profile.journal.insert(&other)?;
-        let first = profile.operation(7, FIRST)?;
+        let first = profile.operation(7, &first)?;
         let scratch = profile.scratch(&first)?;
         profile.check_space(&first, &scratch, 0)?;
         let running = profile.running.lease(THIRD, profile.deadlines());
@@ -309,13 +333,13 @@ fn a_running_download_reserves_space_unless_its_volume_is_surely_another() -> io
 fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Result<()> {
     for nested in [false, true] {
         let pair = Pair::new(nested)?;
-        let scratch = pair.prepare(FIRST, b"abcd")?;
-        let stage = scratch.join(format!("{FIRST}.stage"));
+        let (first, scratch) = pair.prepare(b"abcd")?;
+        let stage = scratch.join(format!("{first}.stage"));
         let read = || pair.source(b"abcd");
         let interrupted = Profile::open(&pair.root)?
             .stage_with(
                 7,
-                FIRST,
+                &first,
                 SystemTime::now(),
                 read,
                 |_, offset, file| {
@@ -328,13 +352,13 @@ fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Res
             .unwrap_err();
         assert_eq!(interrupted.kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(fs::read(&stage)?, b"ab");
-        assert!(!pair.root.join(format!("{FIRST}.stage")).try_exists()?);
+        assert!(!pair.root.join(format!("{first}.stage")).try_exists()?);
         let inode = fs::metadata(&stage)?.ino();
         let refuse_resume = || -> io::Result<()> {
             let mut profile = Profile::open(&pair.root)?;
             let result = profile.stage_with(
                 7,
-                FIRST,
+                &first,
                 SystemTime::now(),
                 read,
                 |_, _, _| panic!("opened media without the original folder"),
@@ -342,7 +366,7 @@ fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Res
             );
             assert!(result.is_err());
             assert!(matches!(
-                profile.operation(7, FIRST)?.outcome,
+                profile.operation(7, &first)?.outcome,
                 Outcome::Allocated(_)
             ));
             Ok(())
@@ -366,7 +390,7 @@ fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Res
         assert!(Filters::new(&[], &[])?.excluded(relative));
         Profile::open(&pair.root)?.stage_with(
             7,
-            FIRST,
+            &first,
             SystemTime::now(),
             read,
             |_, offset, file| {
@@ -378,9 +402,9 @@ fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Res
             },
             |_| Ok(()),
         )?;
-        pair.step(FIRST, b"abcd", Goal::Verify)?;
+        pair.step(&first, b"abcd", Goal::Verify)?;
         assert!(matches!(
-            pair.step(FIRST, b"abcd", Goal::Commit)?,
+            pair.step(&first, b"abcd", Goal::Commit)?,
             Outcome::Committed(_)
         ));
         assert_eq!(fs::metadata(&pair.target)?.ino(), inode);
@@ -398,15 +422,15 @@ fn resume_in_verified_pair_after_restart_and_ignore_private_entries() -> io::Res
 #[test]
 fn refuse_replaced_staging_even_when_the_original_file_moves_with_it() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    let scratch = pair.prepare(FIRST, b"abc")?;
-    let stage = scratch.join(format!("{FIRST}.stage"));
-    pair.step(FIRST, b"abc", Goal::Stage)?;
+    let (id, scratch) = pair.prepare(b"abc")?;
+    let stage = scratch.join(format!("{id}.stage"));
+    pair.step(&id, b"abc", Goal::Stage)?;
     let saved = pair.root.with_file_name("saved");
     fs::rename(&scratch, &saved)?;
     symlink(&saved, &scratch)?;
-    assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
+    assert!(pair.step(&id, b"abc", Goal::Verify).is_err());
     fs::remove_file(&scratch)?;
-    assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
+    assert!(pair.step(&id, b"abc", Goal::Verify).is_err());
     assert!(!scratch.try_exists()?);
     fs::create_dir(&scratch)?;
     fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))?;
@@ -414,21 +438,22 @@ fn refuse_replaced_staging_even_when_the_original_file_moves_with_it() -> io::Re
         saved.join(".putio-sync-root"),
         scratch.join(".putio-sync-root"),
     )?;
-    let original = saved.join(format!("{FIRST}.stage"));
+    let original = saved.join(format!("{id}.stage"));
     fs::rename(&original, &stage)?;
-    assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
-    assert!(pair.prepare(SECOND, b"abc").is_err());
+    assert!(pair.step(&id, b"abc", Goal::Verify).is_err());
+    let error = pair.prepare(b"abc").unwrap_err();
+    assert_eq!(error.to_string(), "Restore the original staging directory.");
     assert_eq!(fs::read(&stage)?, b"abc");
     fs::rename(stage, original)?;
     fs::rename(&scratch, pair.root.with_file_name("other"))?;
     fs::rename(saved, &scratch)?;
     let marker = scratch.join(".putio-sync-root");
     fs::rename(&marker, scratch.join("unbound"))?;
-    assert!(pair.step(FIRST, b"abc", Goal::Verify).is_err());
+    assert!(pair.step(&id, b"abc", Goal::Verify).is_err());
     fs::rename(scratch.join("unbound"), marker)?;
-    pair.step(FIRST, b"abc", Goal::Verify)?;
+    pair.step(&id, b"abc", Goal::Verify)?;
     fs::write(&pair.target, b"editor")?;
-    assert!(pair.step(FIRST, b"abc", Goal::Commit).is_err());
+    assert!(pair.step(&id, b"abc", Goal::Commit).is_err());
     assert_eq!(fs::read(pair.target)?, b"editor");
     Ok(())
 }
@@ -436,14 +461,14 @@ fn refuse_replaced_staging_even_when_the_original_file_moves_with_it() -> io::Re
 #[test]
 fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    let scratch = pair.prepare(FIRST, b"abc")?;
-    let stage = scratch.join(format!("{FIRST}.stage"));
+    let (first, scratch) = pair.prepare(b"abc")?;
+    let stage = scratch.join(format!("{first}.stage"));
     let read = || pair.source(b"abc");
     let mut profile = Profile::open(&pair.root)?;
     profile
         .stage_with(
             7,
-            FIRST,
+            &first,
             SystemTime::now(),
             read,
             |_, _, file| {
@@ -454,7 +479,7 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
         )
         .unwrap_err();
     profile
-        .cancel(7, FIRST, read, |at| {
+        .cancel(7, &first, read, |at| {
             if at == Boundary::CleanupPending {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -467,7 +492,7 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
     let mut profile = Profile::open(&pair.root)?;
     assert!(profile.plan(&read()?.catalog, "films").is_err());
     fs::create_dir(&scratch)?;
-    assert!(profile.cancel(7, FIRST, read, |_| Ok(())).is_err());
+    assert!(profile.cancel(7, &first, read, |_| Ok(())).is_err());
     fs::remove_dir(&scratch)?;
     drop(profile);
     fs::rename(moved, &scratch)?;
@@ -476,7 +501,7 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
     fs::write(&stage, b"x")?;
     assert!(
         Profile::open(&pair.root)?
-            .cancel(7, FIRST, read, |_| Ok(()))
+            .cancel(7, &first, read, |_| Ok(()))
             .is_err()
     );
     assert_eq!(fs::read(&stage)?, b"x");
@@ -484,19 +509,20 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
     fs::rename(saved, &stage)?;
     assert_eq!(
         Profile::open(&pair.root)?
-            .cancel(7, FIRST, read, |_| Ok(()))?
+            .cancel(7, &first, read, |_| Ok(()))?
             .outcome,
         Outcome::Cancelled
     );
     assert!(
         Profile::open(&pair.root)?
-            .inspect_operation(7, FIRST)?
+            .inspect_operation(7, &first)?
             .1
             .is_some()
     );
-    assert_eq!(pair.prepare(SECOND, b"abc")?, scratch);
+    let (second, next) = pair.prepare(b"abc")?;
+    assert_eq!(next, scratch);
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        pair.step(SECOND, b"abc", goal)?;
+        pair.step(&second, b"abc", goal)?;
     }
     assert_eq!(fs::read(stage)?, b"x");
     assert_eq!(fs::read(pair.target)?, b"abc");
@@ -506,8 +532,8 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
 #[test]
 fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    pair.prepare(FIRST, b"abc")?;
-    pair.prepare(SECOND, b"abc")?;
+    pair.manual(FIRST, b"abc")?;
+    pair.manual(SECOND, b"abc")?;
     pair.step(FIRST, b"abc", Goal::Stage)?;
     pair.step(FIRST, b"abc", Goal::Verify)?;
     let interrupted = Profile::open(&pair.root)?.advance(
@@ -546,21 +572,26 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
     for replace in [false, true] {
         for boundary in [Boundary::BeforeInstall, Boundary::Installed] {
             let pair = Pair::new(false)?;
-            let prepare = |id: &str, data: &[u8]| {
-                let mut profile = Profile::open(&pair.root)?;
-                let revision = profile.current()?.0;
-                profile.prepare_local(&pair.source(data)?, revision, "films", 42, id, |_| Ok(()))
-            };
             if replace {
-                prepare(FIRST, b"old")?;
+                let first = pair.request(b"old")?.id;
                 for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-                    pair.step(FIRST, b"old", goal)?;
+                    pair.step(&first, b"old", goal)?;
                 }
             }
-            assert!(prepare(SECOND, b"new")?.staging.is_none());
-            pair.step(SECOND, b"new", Goal::Stage)?;
-            pair.step(SECOND, b"new", Goal::Verify)?;
-            let stage = pair.root.join(format!("{SECOND}.stage"));
+            let reservation = !replace && boundary == Boundary::BeforeInstall;
+            let prepare = |id: &str| {
+                if reservation {
+                    pair.explicit(id, b"new")
+                } else {
+                    pair.request(b"new")
+                }
+            };
+            let op = prepare(SECOND)?;
+            assert!(op.staging.is_none());
+            let second = op.id.as_str();
+            pair.step(second, b"new", Goal::Stage)?;
+            pair.step(second, b"new", Goal::Verify)?;
+            let stage = pair.root.join(format!("{second}.stage"));
             let changed = if boundary == Boundary::BeforeInstall {
                 &stage
             } else {
@@ -568,7 +599,7 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
             };
             let result = Profile::open(&pair.root)?.advance(
                 7,
-                SECOND,
+                second,
                 Goal::Commit,
                 SystemTime::now(),
                 || pair.source(b"new"),
@@ -585,14 +616,23 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
             assert_eq!(fs::read(changed)?, b"bad");
             if replace {
                 assert_eq!(
-                    fs::read(pair.root.join(format!("{SECOND}.previous")))?,
+                    fs::read(pair.root.join(format!("{second}.previous")))?,
                     b"old"
                 );
             }
-            let op = Profile::open(&pair.root)?.operation(7, SECOND)?;
+            let op = Profile::open(&pair.root)?.operation(7, second)?;
             assert!(matches!(op.outcome, Outcome::Ambiguous(_)));
             assert!(op.claimed());
-            assert!(prepare(THIRD, b"new").is_err());
+            let error = prepare(THIRD).unwrap_err();
+            if reservation {
+                assert_eq!(
+                    error.to_string(),
+                    format!("File already reserved. Inspect request {second} before retrying.")
+                );
+            } else {
+                let error = error.downcast::<Unattended>().unwrap();
+                assert!(error.cause.get_ref().unwrap().is::<Stale>());
+            }
         }
     }
     Ok(())
@@ -602,14 +642,14 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
 fn late_changes_never_publish_a_substitute_or_overwrite_an_occupant() -> io::Result<()> {
     for swap in [false, true] {
         let pair = Pair::new(false)?;
-        let scratch = pair.prepare(FIRST, b"abc")?;
-        pair.step(FIRST, b"abc", Goal::Stage)?;
-        pair.step(FIRST, b"abc", Goal::Verify)?;
-        let stage = scratch.join(format!("{FIRST}.stage"));
+        let (first, scratch) = pair.prepare(b"abc")?;
+        pair.step(&first, b"abc", Goal::Stage)?;
+        pair.step(&first, b"abc", Goal::Verify)?;
+        let stage = scratch.join(format!("{first}.stage"));
         let saved = scratch.join("saved");
         let result = Profile::open(&pair.root)?.advance(
             7,
-            FIRST,
+            &first,
             Goal::Commit,
             SystemTime::now(),
             || pair.source(b"abc"),
@@ -640,20 +680,16 @@ fn late_changes_never_publish_a_substitute_or_overwrite_an_occupant() -> io::Res
 
 #[test]
 fn nested_install_requires_the_original_parent_even_with_private_staging() -> io::Result<()> {
-    for (request, inside) in [
-        (FIRST, false),
-        (SECOND, false),
-        (FIRST, true),
-        (SECOND, true),
-    ] {
+    for (replace, inside) in [(false, false), (true, false), (false, true), (true, true)] {
         let pair = Pair::new(true)?;
-        if request == SECOND {
-            pair.prepare(FIRST, b"old")?;
+        if replace {
+            let (first, _) = pair.prepare(b"old")?;
             for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-                pair.step(FIRST, b"old", goal)?;
+                pair.step(&first, b"old", goal)?;
             }
         }
-        let scratch = pair.prepare(request, b"new")?;
+        let (id, scratch) = pair.prepare(b"new")?;
+        let request = id.as_str();
         pair.step(request, b"new", Goal::Stage)?;
         pair.step(request, b"new", Goal::Verify)?;
         let stage = scratch.join(format!("{request}.stage"));
@@ -688,7 +724,7 @@ fn nested_install_requires_the_original_parent_even_with_private_staging() -> io
         assert!(op.claimed());
         assert_eq!(fs::read(&stage)?, b"new");
         assert_eq!(stage.metadata()?.ino(), inode);
-        if request == SECOND {
+        if replace {
             assert_eq!(fs::read(&backup)?, b"old");
         }
         fs::remove_dir(&parent)?;
@@ -699,7 +735,7 @@ fn nested_install_requires_the_original_parent_even_with_private_staging() -> io
         ));
         assert_eq!(pair.target.metadata()?.ino(), inode);
         assert_eq!(fs::read(&pair.target)?, b"new");
-        if request == SECOND {
+        if replace {
             assert_eq!(fs::read(backup)?, b"old");
         }
     }
@@ -709,13 +745,15 @@ fn nested_install_requires_the_original_parent_even_with_private_staging() -> io
 #[test]
 fn replacement_keeps_backup_on_destination_through_recovery_and_rollback() -> io::Result<()> {
     let pair = Pair::new(true)?;
-    let scratch = pair.prepare(FIRST, b"old")?;
+    let (first, scratch) = pair.prepare(b"old")?;
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
-        pair.step(FIRST, b"old", goal)?;
+        pair.step(&first, b"old", goal)?;
     }
     let original = fs::metadata(&pair.target)?.ino();
-    for (request, stop) in [(SECOND, Boundary::Installed), (THIRD, Boundary::Backup)] {
-        assert_eq!(pair.prepare(request, b"new")?, scratch);
+    for stop in [Boundary::Installed, Boundary::Backup] {
+        let (id, next) = pair.prepare(b"new")?;
+        assert_eq!(next, scratch);
+        let request = id.as_str();
         pair.step(request, b"new", Goal::Stage)?;
         pair.step(request, b"new", Goal::Verify)?;
         let backup = scratch.join(format!("{request}.previous"));
@@ -771,6 +809,9 @@ fn replacement_keeps_backup_on_destination_through_recovery_and_rollback() -> io
             Profile::open(&pair.root)?.rollback(7, request, |_| Ok(()))?;
             assert_eq!(fs::read(scratch.join(format!("{request}.stage")))?, b"new");
             assert_eq!(fs::metadata(&pair.target)?.ino(), original);
+            let profile = Profile::open(&pair.root)?;
+            profile.plan(&pair.source(b"new")?.catalog, "films")?;
+            profile.reads.wait_idle();
         } else {
             assert!(matches!(
                 pair.step(request, b"new", Goal::Commit)?,
