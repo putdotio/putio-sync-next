@@ -2877,6 +2877,11 @@ fn interrupted_nested_download_leaves_a_moved_folder_alone() -> io::Result<()> {
 
 #[test]
 fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Result<()> {
+    check_interrupted_create(Replacement::Manual)?;
+    check_interrupted_create(Replacement::Automatic)
+}
+
+fn check_interrupted_create(mode: Replacement) -> io::Result<()> {
     for replace in [false, true] {
         let case = Case::new()?;
         let owner = case.pair()?;
@@ -2884,40 +2889,97 @@ fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Resul
             first_download(&case)?;
             case.files(&[(2, MOVIE, b"new")])?;
         }
-        case.verify(SECOND, 2)?;
         let phase = if replace { "Backup" } else { "Installed" };
-        case.crash(owner, phase, commit(SECOND))?;
-        if !replace {
-            fs::remove_file(case.local.join(MOVIE))?;
+        let request = match mode {
+            Replacement::Manual => {
+                case.verify(SECOND, 2)?;
+                case.crash(owner, phase, commit(SECOND))?;
+                SECOND.to_owned()
+            }
+            Replacement::Automatic => crash_download(&case, owner, phase)?,
+        };
+        let path = case.local.join(MOVIE);
+        let stage = case.root.join(format!("{request}.stage"));
+        let backup = case.root.join(format!("{request}.previous"));
+        if replace {
+            assert!(!path.try_exists()?);
+            assert_eq!(fs::read(&stage)?, b"new");
+            assert_eq!(fs::read(&backup)?, b"old");
+        } else {
+            assert_eq!(fs::read(&path)?, b"old");
+            assert!(!stage.try_exists()?);
+            assert!(!backup.try_exists()?);
+            fs::remove_file(&path)?;
         }
         case.files(&[(2, MOVIE, b"old")])?;
+        if !replace && matches!(mode, Replacement::Automatic) {
+            fs::write(case.root.join("clock-ms"), "100000")?;
+        }
         let _restart = case.start()?;
         let cursor = case.call(Command::Snapshot)?.cursor;
-        assert_eq!(case.call(rescan(2))?.cursor, cursor);
-        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
-        assert_eq!(
-            case.status(op(SECOND, Step::Rollback))?,
-            Outcome::RolledBack
-        );
+        let scan = case.call(rescan(2));
+        match mode {
+            Replacement::Manual => {
+                assert_eq!(scan?.cursor, cursor);
+                assert_eq!(
+                    case.status(op(&request, Step::Inspect))?,
+                    Outcome::Ambiguous
+                );
+                assert_eq!(
+                    case.status(op(&request, Step::Rollback))?,
+                    Outcome::RolledBack
+                );
+                if !replace {
+                    // A rollback is a request by the user, like a cancel. It records no removal.
+                    assert_eq!(case.plan()?, []);
+                    assert_eq!(case.deleted()?, [PathBuf::from(MOVIE)]);
+                    let before = case.call(Command::Snapshot)?;
+                    assert_eq!(case.call(rescan(2))?.cursor, before.cursor);
+                    let latest = before.operation.map(|op| op.outcome);
+                    assert_eq!(latest, Some(Outcome::RolledBack));
+                    case.call(Command::RestoreDeleted {
+                        account: 7,
+                        name: "films".into(),
+                        remote: 2,
+                    })?;
+                }
+            }
+            Replacement::Automatic => {
+                if replace {
+                    assert!(scan?.operation.is_none());
+                } else {
+                    assert_refusal(scan, "Its unfinished file disappeared or changed.");
+                    let pending = case.call(Command::Snapshot)?.operation.unwrap();
+                    assert_ne!(pending.request, request);
+                    let due = pending.retry.unwrap().after;
+                    let millis = due
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis();
+                    fs::write(case.root.join("clock-ms"), (millis + 1).to_string())?;
+                }
+                assert_eq!(
+                    case.status(op(&request, Step::Inspect))?,
+                    Outcome::Cancelled
+                );
+                assert_refusal(
+                    case.call(op(&request, Step::Rollback)),
+                    "Only interrupted local commits can roll back.",
+                );
+            }
+        }
+        assert!(!backup.try_exists()?);
         if replace {
-            assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+            assert_eq!(fs::read(&stage)?, b"new");
+            assert_eq!(fs::read(&path)?, b"old");
             assert!(case.settled_plan()?.is_empty());
+            assert!(case.deleted()?.is_empty());
         } else {
-            // A rollback is a request by the user, like a cancel. It records no removal.
-            assert_eq!(case.plan()?, []);
-            assert_eq!(case.deleted()?, [PathBuf::from(MOVIE)]);
-            let before = case.call(Command::Snapshot)?;
-            assert_eq!(case.call(rescan(2))?.cursor, before.cursor);
-            let latest = before.operation.map(|op| op.outcome);
-            assert_eq!(latest, Some(Outcome::RolledBack));
-            case.call(Command::RestoreDeleted {
-                account: 7,
-                name: "films".into(),
-                remote: 2,
-            })?;
+            assert!(!path.try_exists()?);
+            assert!(case.deleted()?.is_empty());
             assert_eq!(case.plan()?[0].action, Action::Download);
             assert_eq!(case.status(rescan(2))?, Outcome::Committed);
-            assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+            assert_eq!(fs::read(&path)?, b"old");
         }
     }
     Ok(())

@@ -5,7 +5,7 @@ use crate::failure::{Failure, reason};
 use crate::hold::Hold;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
@@ -15,6 +15,7 @@ use sync_client::{
     Command, LOG, OWNED, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
     check_profile, wire,
 };
+use sync_client::{LOGIN_OFF as TURNED_OFF, LOGIN_PROMISED as PROMISE};
 
 const THEN: &str = "Then run \"putio-sync start\".";
 const POLL: Duration = Duration::from_millis(20);
@@ -22,12 +23,6 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// This name differs from the folders of the earlier `putio-sync` and of its desktop app.
 const NAME: &str = "io.put.sync";
-
-/// This file in the profile says that the start at login is promised, but not complete.
-const PROMISE: &str = "login.promised";
-
-/// This file in the profile says that the user turned the start at login off with this program.
-const TURNED_OFF: &str = "login.off";
 
 pub struct Service {
     profile: PathBuf,
@@ -435,27 +430,56 @@ impl Service {
     }
 
     fn turned_off(&self) -> bool {
-        self.profile.join(TURNED_OFF).exists()
+        self.profile.join(TURNED_OFF).try_exists().unwrap_or(true)
+    }
+
+    /// Serialize changes to the login service independently of the daemon and Stop.
+    fn login_change(&self) -> Result<fs::File, Failure> {
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.profile.join("login.lock"))
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::Error(error)) => return Err(self.unusable(&reason(&error))),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(POLL)
+                }
+                Err(_) => return Err(slow()),
+            }
+        }
     }
 
     /// Turn the start at login on because the user asks for it. This never starts Sync.
     pub fn turn_on(&self) -> Result<Runs, Failure> {
         let login = self.registration()?;
         let running = self.ask(Command::Snapshot)?.is_some();
-        login.check()?;
+        let runs = login.check()?;
         let _hold = Hold::new();
+        let change = self.login_change()?;
+        fs::write(self.profile.join(PROMISE), "")
+            .map_err(|error| self.unusable(&reason(&error)))?;
         match fs::remove_file(self.profile.join(TURNED_OFF)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                self.forget_promise();
                 return Err(self.unusable(&reason(&error)));
             }
-            _ => self.promise(),
+            _ => (),
         }
         let result = if running {
+            drop(change);
             self.hand_over()
         } else {
             login
                 .permissions(false)
-                .and_then(|permissions| login.register(permissions))
+                .and_then(|permissions| login.register_checked(permissions))
+                .map(|()| runs)
         };
         self.forget_promise();
         match result {
@@ -468,6 +492,7 @@ impl Service {
     pub fn turn_off(&self) -> Result<(), Failure> {
         let login = self.registration()?;
         let _hold = Hold::new();
+        let _change = self.login_change()?;
         let saved = fs::write(self.profile.join(TURNED_OFF), "");
         saved.map_err(|error| self.unusable(&reason(&error)))?;
         self.forget_promise();
@@ -523,18 +548,12 @@ impl Service {
         Ok(runs)
     }
 
-    /// Remember that the user agreed to the start at login, so that `start` completes it after a
-    /// kill. Without this, a half registered service looks like one that the user turned off.
-    pub fn promise(&self) {
-        let _ = fs::write(self.profile.join(PROMISE), "");
-    }
-
-    pub fn forget_promise(&self) {
+    fn forget_promise(&self) {
         let _ = fs::remove_file(self.profile.join(PROMISE));
     }
 
     pub fn has_promise(&self) -> bool {
-        self.own && !self.turned_off() && self.profile.join(PROMISE).exists()
+        self.own && !self.turned_off() && self.profile.join(PROMISE).is_file()
     }
 
     /// Install the start at login if the system can. Otherwise a service that does not start is
@@ -542,13 +561,23 @@ impl Service {
     pub fn hand_over(&self) -> Result<Runs, Failure> {
         // Nothing changes then, and a later `start` can still keep the promise.
         let login = self.registration()?;
-        login.check()?;
-        let permissions = login.permissions(false)?;
-        let registered = self
-            .ask(Command::Snapshot)
-            .and_then(|_| login.register(permissions));
+        let runs = login.check()?;
+        self.ask(Command::Snapshot)?;
+        let change = match self.login_change() {
+            Ok(lock) => lock,
+            Err(failure) => return Ok(Runs::Refused(failure.text().into())),
+        };
+        if !self.has_promise() {
+            if !self.turned_off() && login.state() == State::Installed {
+                return Ok(runs);
+            }
+            return Ok(Runs::Refused(crate::autostart::OFF.into()));
+        }
+        let permissions = login.permissions(true)?;
+        let registered = login.register_checked(permissions);
         self.forget_promise();
-        let runs = registered.inspect_err(|_| {
+        drop(change);
+        registered.inspect_err(|_| {
             let _ = self.join_alone(permissions);
         })?;
         self.transfer(&login, permissions, runs).or_else(|mut failure| {

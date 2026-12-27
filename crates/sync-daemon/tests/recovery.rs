@@ -404,8 +404,7 @@ fn wait(mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
 
 #[test]
 fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()> {
-    let case = Case::new()?;
-    let build = case.root.join("build");
+    let build = tempfile::tempdir()?;
     assert!(
         Process::new(env!("CARGO"))
             .args([
@@ -416,25 +415,46 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
                 "putio-sync",
                 "--target-dir"
             ])
-            .arg(&build)
+            .arg(build.path())
             .status()?
             .success()
     );
-    let cli = || {
-        let mut cmd = isolated(&build.join("debug/putio-sync"), &case.root);
-        cmd.args(["--profile", ".", "operation", "commit", "7", FIRST])
+    let binary = build.path().join("debug/putio-sync");
+    check_cli_replay(&binary, Replacement::Manual)?;
+    check_cli_replay(&binary, Replacement::Automatic)
+}
+
+fn check_cli_replay(binary: &Path, mode: Replacement) -> io::Result<()> {
+    let case = Case::new()?;
+    let cli = |args: &[&str]| {
+        let mut cmd = isolated(binary, &case.root);
+        cmd.args(["--profile", "."])
+            .args(args)
             .stdout(Stdio::piped());
         cmd
     };
     let owner = case.pair()?;
     let initial = case.call(Command::Snapshot)?;
-    case.verify(FIRST, 2)?;
+    let rescan = ["operation", "rescan", "7", "2", "films"];
+    let mut start = match mode {
+        Replacement::Manual => {
+            case.verify(FIRST, 2)?;
+            cli(&["operation", "commit", "7", FIRST])
+        }
+        Replacement::Automatic => cli(&rescan),
+    };
     case.hold("Committed")?;
-    let mut lost = cli().stderr(Stdio::piped()).spawn()?;
+    let mut lost = start.stderr(Stdio::piped()).spawn()?;
     case.paused("Committed")?;
     drop(owner);
     assert!(!lost.wait()?.success());
     case.release()?;
+    let saved = case.latest_download()?;
+    match mode {
+        Replacement::Manual => assert_eq!(saved.id, FIRST),
+        Replacement::Automatic => assert_eq!(serde_json::to_value(&saved)?["download"], "Rescan"),
+    }
+    let request = saved.id.as_str();
     let target = case.local.join(MOVIE);
     let installed = target.metadata()?.ino();
     let restarted = case.start()?;
@@ -443,42 +463,47 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
     let last = fresh.operation.unwrap();
     assert_eq!(
         (last.request.as_str(), last.outcome),
-        (FIRST, Outcome::Committed)
+        (request, Outcome::Committed)
     );
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
-    let clients = [cli().spawn()?, cli().spawn()?];
+    let retry = ["operation", "commit", "7", request];
+    let clients = [cli(&retry).spawn()?, cli(&retry).spawn()?];
     for client in clients {
         let result = client.wait_with_output()?;
         assert!(result.status.success());
         assert!(
             String::from_utf8(result.stdout)
                 .unwrap()
-                .contains(&format!("Request {FIRST} | Committed"))
+                .contains(&format!("Request {request} | Committed"))
         );
     }
-    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Committed);
-    assert!(case.call(prepare(FIRST, 3)).is_err());
+    if matches!(mode, Replacement::Manual) {
+        assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Committed);
+        assert_refusal(
+            case.call(prepare(FIRST, 3)),
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.",
+        );
+    }
     assert_eq!(case.call(Command::Snapshot)?.cursor, fresh.cursor);
     assert_eq!(target.metadata()?.ino(), installed);
     assert_eq!(fs::read(target)?, b"old");
     assert!(case.plan()?.is_empty());
     let other = Case::new()?;
     let _other_owner = other.pair()?;
-    assert!(other.call(op(FIRST, Step::Inspect)).is_err());
+    assert_refusal(
+        other.call(op(request, Step::Inspect)),
+        "Unknown operation. Check the profile and request ID.",
+    );
     drop(restarted);
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
     let _owner = case.start()?;
     fs::remove_file(case.local.join(MOVIE))?;
     let cli = |args: &[&str]| -> io::Result<String> {
-        let output = isolated(&build.join("debug/putio-sync"), &case.root)
-            .args(["--profile", "."])
-            .args(args)
-            .output()?;
+        let output = cli(args).output()?;
         assert!(output.status.success(), "{:?}", output.stderr);
         Ok(String::from_utf8(output.stdout).unwrap())
     };
     assert!(cli(&["plan", "7", "films"])?.contains("\nDeleted here, kept on put.io | "));
-    let rescan = ["operation", "rescan", "7", "2", "films"];
     assert!(cli(&rescan)?.contains("RemovedLocally"));
     assert!(cli(&["plan", "7", "films"])?.contains("No changes proposed."));
     case.files(&[(2, MOVIE, b"new")])?;
@@ -985,23 +1010,49 @@ fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
 
 #[test]
 fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<()> {
+    check_source_retries(Replacement::Manual)?;
+    check_source_retries(Replacement::Automatic)
+}
+
+fn check_source_retries(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
-    case.call(prepare(SECOND, 2))?;
+    let (owner, request) = match mode {
+        Replacement::Manual => {
+            case.call(prepare(FIRST, 2))?;
+            case.call(prepare(SECOND, 2))?;
+            (owner, FIRST.to_owned())
+        }
+        Replacement::Automatic => {
+            let request = crash_download(&case, owner, "Intent")?;
+            (case.start()?, request)
+        }
+    };
+    let timeout = "Source read timed out.";
+    let again = format!("{timeout} Repeat the step after the wait.");
+    let exhausted =
+        format!("{timeout} Check the source, then use operation retry before repeating the step.");
+    let message = |attempt| if attempt == 3 { &exhausted } else { &again };
+    let advice = |attempt| match mode {
+        Replacement::Automatic => timeout,
+        Replacement::Manual => message(attempt).as_str(),
+    };
     let fault = case.root.join("source-timeout");
     let clock = case.root.join("clock-ms");
     let mut ms = 1_900_000_000_000_u128;
     fs::write(&clock, ms.to_string())?;
     fs::write(&fault, b"")?;
-    case.crash(owner, "Deferred", op(FIRST, Step::Stage))?;
+    case.crash(owner, "Deferred", op(&request, Step::Stage))?;
     let _restart = case.start()?;
-    assert!(case.call(op(SECOND, Step::Stage)).is_err());
-    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    if matches!(mode, Replacement::Manual) {
+        let error = case.call(op(SECOND, Step::Stage)).unwrap_err();
+        assert_eq!(error.to_string(), again);
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    }
     for (i, backoff) in [1000, 2000, 4000].into_iter().enumerate() {
         let inspect = || -> io::Result<_> {
             Ok(case
-                .call(op(FIRST, Step::Inspect))?
+                .call(op(&request, Step::Inspect))?
                 .operation
                 .unwrap()
                 .retry
@@ -1009,7 +1060,7 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         };
         let saved = inspect()?;
         assert_eq!(usize::from(saved.attempts), i + 1);
-        assert!(saved.message.contains("timed out"));
+        assert_eq!(&saved.message, message(i + 1));
         let deadline = saved
             .after
             .duration_since(std::time::UNIX_EPOCH)
@@ -1019,25 +1070,23 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         fs::remove_file(&fault)?;
         fs::write(&clock, (deadline - 1).to_string())?;
         for step in [Step::Stage, Step::Retry] {
-            let error = case.call(op(FIRST, step)).unwrap_err();
-            assert_eq!(error.to_string(), saved.message);
+            let error = case.call(op(&request, step)).unwrap_err();
+            assert_eq!(error.to_string(), advice(i + 1));
             assert_eq!(inspect()?, saved);
         }
-        assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
+        assert!(!case.root.join(format!("{request}.stage")).try_exists()?);
         ms = deadline;
         fs::write(&clock, ms.to_string())?;
         if i < 2 {
             fs::write(&fault, b"")?;
-            assert!(case.call(op(FIRST, Step::Stage)).is_err());
+            let error = case.call(op(&request, Step::Stage)).unwrap_err();
+            assert_eq!(error.to_string(), advice(i + 2));
         } else {
+            let error = case.call(op(&request, Step::Stage)).unwrap_err();
+            assert_eq!(error.to_string(), advice(3));
+            assert_eq!(inspect()?, saved);
             assert!(
-                case.call(op(FIRST, Step::Stage))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("operation retry")
-            );
-            assert!(
-                case.call(op(FIRST, Step::Retry))?
+                case.call(op(&request, Step::Retry))?
                     .operation
                     .unwrap()
                     .retry
@@ -1045,8 +1094,18 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
             );
         }
     }
-    case.verify(FIRST, 2)?;
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    match mode {
+        Replacement::Manual => {
+            case.verify(FIRST, 2)?;
+            assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+        }
+        Replacement::Automatic => {
+            let finished = case.call(rescan_films())?.operation.unwrap();
+            assert_eq!(finished.request, request);
+            assert_eq!(finished.outcome, Outcome::Committed);
+        }
+    }
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     assert!(case.plan()?.is_empty());
     Ok(())
 }
@@ -1100,9 +1159,20 @@ fn owner_exit_identifies_fixture_validation_without_printing_credentials() -> io
 
 #[test]
 fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<()> {
+    check_owner_exclusion(Replacement::Manual)?;
+    check_owner_exclusion(Replacement::Automatic)
+}
+
+fn check_owner_exclusion(mode: Replacement) -> io::Result<()> {
     let first = Case::new()?;
     let owner = first.pair()?;
-    first.commit(FIRST, 2)?;
+    let request = match mode {
+        Replacement::Manual => {
+            first.commit(FIRST, 2)?;
+            FIRST.to_owned()
+        }
+        Replacement::Automatic => first_download(&first)?,
+    };
     let lock = first.root.join("owner.lock");
     fs::rename(&lock, first.root.join("held"))?;
     let mut competing = first.spawn()?;
@@ -1114,7 +1184,10 @@ fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<(
         "{reason}"
     );
     assert!(reason.contains("Profile already owned"), "{reason}");
-    assert_eq!(first.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(
+        first.status(op(&request, Step::Inspect))?,
+        Outcome::Committed
+    );
     drop(owner);
     let other = Case::new()?;
     fs::copy(first.root.join("held"), other.root.join("owner.lock"))?;
@@ -1156,61 +1229,91 @@ fn a_missing_or_inconsistent_checkpoint_cannot_be_reused() -> io::Result<()> {
     Ok(())
 }
 
+fn download_intent(case: &Case, mode: Replacement) -> io::Result<(Owner, String)> {
+    let owner = case.pair()?;
+    match mode {
+        Replacement::Manual => {
+            assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
+            Ok((owner, FIRST.into()))
+        }
+        Replacement::Automatic => {
+            let request = crash_download(case, owner, "Intent")?;
+            let owner = case.start()?;
+            assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Intent);
+            Ok((owner, request))
+        }
+    }
+}
+
 #[test]
 fn lost_stage_and_verify_replies_cannot_authorize_publication() -> io::Result<()> {
+    check_lost_replies(Replacement::Manual)?;
+    check_lost_replies(Replacement::Automatic)
+}
+
+fn check_lost_replies(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let mut owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
+    let (mut owner, request) = download_intent(&case, mode)?;
     for (step, phase, outcome) in [
         (Step::Stage, "Staged", Outcome::Staged),
         (Step::Verify, "Verified", Outcome::Verified),
     ] {
-        assert!(case.call(commit(FIRST)).is_err());
-        case.crash(owner, phase, op(FIRST, step))?;
+        assert_refusal(
+            case.call(commit(&request)),
+            "Stage and verify the operation before committing.",
+        );
+        case.crash(owner, phase, op(&request, step))?;
         owner = case.start()?;
         let snapshot = case.call(Command::Snapshot)?;
         for _ in 0..2 {
-            assert_eq!(case.status(op(FIRST, step))?, outcome);
+            assert_eq!(case.status(op(&request, step))?, outcome);
             assert!(!case.local.join(MOVIE).try_exists()?);
         }
         assert_eq!(snapshot.cursor, case.call(Command::Snapshot)?.cursor);
     }
-    case.crash(owner, "Publishing", commit(FIRST))?;
+    case.crash(owner, "Publishing", commit(&request))?;
     let _next = case.start()?;
     assert_eq!(
-        case.status(op(FIRST, Step::Cancel)).unwrap_err().kind(),
+        case.status(op(&request, Step::Cancel)).unwrap_err().kind(),
         io::ErrorKind::Other
     );
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Recovered);
+    assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
 
 #[test]
 fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<()> {
+    check_unreceipted_stage(Replacement::Manual)?;
+    check_unreceipted_stage(Replacement::Automatic)
+}
+
+fn check_unreceipted_stage(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
+    let (owner, request) = download_intent(&case, mode)?;
     let inspect = || {
-        case.call(op(FIRST, Step::Inspect))
+        case.call(op(&request, Step::Inspect))
             .map(|reply| reply.warning)
     };
     assert_eq!(inspect()?, None);
-    case.crash(owner, "Created", op(FIRST, Step::Stage))?;
+    case.crash(owner, "Created", op(&request, Step::Stage))?;
     let _next = case.start()?;
-    let stage = case.root.join(format!("{FIRST}.stage"));
+    let stage = case.root.join(format!("{request}.stage"));
     assert_eq!(fs::read(&stage)?, b"");
     assert!(inspect()?.unwrap().contains("Cancel this request"));
-    let message = case.call(op(FIRST, Step::Stage)).unwrap_err().to_string();
+    let message = case
+        .call(op(&request, Step::Stage))
+        .unwrap_err()
+        .to_string();
     assert!(message.contains("Cancel this request and retry with a new request ID."));
-    assert!(!message.contains(&format!("{FIRST}.stage")));
+    assert!(!message.contains(&format!("{request}.stage")));
     fs::write(&stage, b"preserve")?;
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
     case.commit(SECOND, 2)?;
     assert_eq!(fs::read(&stage)?, b"preserve");
     let retained = inspect()?.unwrap();
     assert!(retained.contains("may still use disk space"));
-    assert!(!retained.contains(FIRST));
+    assert!(!retained.contains(request.as_str()));
     assert_eq!(case.call(op(SECOND, Step::Inspect))?.warning, None);
     fs::rename(&stage, case.root.join("saved"))?;
     assert_eq!(inspect()?, None);
@@ -1934,9 +2037,37 @@ fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()>
 
 #[test]
 fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
+    for mode in [Replacement::Manual, Replacement::Automatic] {
+        let (case, _owner, request) = check_paused_publication(mode)?;
+        assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_current_rescan_after_resume_finishes_the_verified_download() -> io::Result<()> {
+    let (case, _owner, request) = check_paused_publication(Replacement::Automatic)?;
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = fs::metadata(stage)?.ino();
+    let snapshot = case.call(Command::RescanLocal {
+        account: 7,
+        revision: 4,
+        name: "films".into(),
+    })?;
+    let finished = snapshot.operation.expect("resumed download");
+    assert_eq!(finished.request, request);
+    assert_eq!(finished.outcome, Outcome::Committed);
+    let movie = case.local.join(MOVIE);
+    assert_eq!(fs::metadata(&movie)?.ino(), inode);
+    assert_eq!(fs::read(movie)?, b"old");
+    Ok(())
+}
+
+fn check_paused_publication(mode: Replacement) -> io::Result<(Case, Owner, String)> {
+    let stale = "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.";
+    let paused = "Resume this folder pair before planning.";
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
+    let (owner, request) = verified_for_cancel(&case, mode)?;
     let pause = |revision, paused| Command::Pause {
         account: 7,
         revision,
@@ -1945,36 +2076,44 @@ fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
     };
     case.call(pause(2, true))?;
     drop(owner);
-    let _owner = case.start()?;
-    assert!(case.call(commit(FIRST)).is_err());
+    let owner = case.start()?;
+    let refusal = match mode {
+        Replacement::Manual => stale,
+        Replacement::Automatic => paused,
+    };
+    assert_refusal(case.call(commit(&request)), refusal);
     case.call(Command::Stop)?;
     case.call(Command::Start)?;
-    assert!(case.plan().is_err());
+    assert_eq!(case.plan().unwrap_err().to_string(), paused);
     case.call(pause(3, false))?;
-    assert!(case.call(commit(FIRST)).is_err());
+    let command = match mode {
+        Replacement::Manual => commit(&request),
+        Replacement::Automatic => rescan_films(),
+    };
+    assert_refusal(case.call(command), stale);
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
-    Ok(())
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+    Ok((case, owner, request))
 }
 
 #[test]
 fn competing_owners_and_interrupted_schema_upgrade_preserve_pending_config() -> io::Result<()> {
     for phase in ["Migrating", "SchemaCommitted", "Migrated"] {
-        for exchanged in [false, true] {
+        for (exchanged, legacy) in [(false, true), (true, true), (false, false), (true, false)] {
             let case = Case::new()?;
             let next = "download_limit_kib = 250\n";
-            let checkpoint =
+            let config = case.root.join("config.toml");
+            let pending = case.root.join("config.pending");
+            fs::write(&config, if exchanged { next } else { INITIAL })?;
+            fs::write(&pending, if exchanged { INITIAL } else { next })?;
+            let mut checkpoint =
                 serde_json::json!({"active":INITIAL, "bindings":{}, "prepared":[next,{}]});
+            if !legacy {
+                let staged = if exchanged { &config } else { &pending };
+                checkpoint["staged_inode"] = staged.metadata()?.ino().into();
+            }
             let original = format!("7\n\0{checkpoint}");
             fs::write(case.root.join("sync.db"), &original)?;
-            fs::write(
-                case.root.join("config.toml"),
-                if exchanged { next } else { INITIAL },
-            )?;
-            fs::write(
-                case.root.join("config.pending"),
-                if exchanged { INITIAL } else { next },
-            )?;
             case.hold(phase)?;
             let mut owners = [case.spawn()?, case.spawn()?];
             case.paused(phase)?;
@@ -1988,16 +2127,20 @@ fn competing_owners_and_interrupted_schema_upgrade_preserve_pending_config() -> 
             drop(owners);
             case.release()?;
             assert_eq!(fs::read_to_string(case.root.join("sync.db"))?, original);
-            assert!(case.root.join("config.pending").try_exists()?);
-            let _winner = case.start()?;
-            let status = case.call(Command::Snapshot)?;
+            assert!(pending.try_exists()?);
             let expected = if exchanged { (8, 250) } else { (7, 100) };
-            assert_eq!((status.revision, status.download_limit_kib), expected);
-            assert!(!case.root.join("config.pending").try_exists()?);
-            assert_eq!(
-                fs::read_to_string(case.root.join("config.toml"))?,
-                if exchanged { next } else { INITIAL }
-            );
+            for _ in 0..2 {
+                let _winner = case.start()?;
+                let status = case.call(Command::Snapshot)?;
+                assert_eq!((status.revision, status.download_limit_kib), expected);
+                if legacy && !exchanged {
+                    assert_eq!(fs::read_to_string(&pending)?, next);
+                } else {
+                    assert!(!pending.try_exists()?);
+                }
+                let active = if exchanged { next } else { INITIAL };
+                assert_eq!(fs::read_to_string(&config)?, active);
+            }
         }
     }
     Ok(())

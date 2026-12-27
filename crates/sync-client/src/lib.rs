@@ -14,6 +14,10 @@ pub use answer::{Addition, Amount, Answer, Changed, Found, Refusal, Removal, Rev
 pub const EXPIRED: &str = "Preview expired.";
 /// In the reason of a command that can work once a folder opens.
 pub const NOT_OPEN: &str = "does not open yet.";
+/// An explicit opt-out takes precedence over an earlier offer.
+pub const LOGIN_OFF: &str = "login.off";
+/// A confirmed start at login whose handover has not finished.
+pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
@@ -94,6 +98,10 @@ pub enum Command {
         after: u64,
     },
     Apply {
+        token: String,
+    },
+    /// Apply the confirmed first add and remember login consent before replying.
+    ApplyWithLogin {
         token: String,
     },
     Pause {
@@ -341,6 +349,9 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// The daemon uses the original open result when building the problem list.
+    #[serde(skip)]
+    pub waiting_for_open: bool,
     /// It stopped above its limit.
     pub too_large: bool,
     /// `None` for a two-way folder pair and in a preview.
