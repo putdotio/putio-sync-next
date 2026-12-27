@@ -13,7 +13,10 @@ use tokio::time::{Instant, sleep};
 pub(in super::super) enum Scope {
     Status,
     Browse(FileId),
-    Review { existing: Vec<FileId> },
+    Review {
+        existing: Vec<FileId>,
+        synced: Vec<FileId>,
+    },
 }
 
 /// Items in one page.
@@ -298,7 +301,7 @@ impl Auth {
             })
         };
         let review = matches!(scope, Scope::Review { .. });
-        if let Scope::Review { existing } = &scope {
+        if let Scope::Review { existing, .. } = &scope {
             for &id in existing {
                 if !roots.contains(&id) {
                     self.ancestors(&mut tree, id, false).await?;
@@ -307,8 +310,8 @@ impl Auth {
         }
         for &root in roots {
             self.ancestors(&mut tree, root, review).await?;
-            if let Scope::Review { existing } = &scope {
-                let known = existing.contains(&root);
+            if let Scope::Review { synced, .. } = &scope {
+                let known = synced.contains(&root);
                 let limit = if known { limits.synced } else { limits.new };
                 expand.insert(root, budgets.len());
                 budgets.push(Budget::new(limit));
