@@ -173,12 +173,24 @@ fn only_a_saved_rescan_allows_automatic_resume_after_reopening() -> io::Result<(
     ] {
         let tag = record["download"].clone();
         let dir = saved_intent(record)?;
+        let saved = || {
+            database(dir.path())
+                .query_row("SELECT data FROM operations WHERE id=?1", [FIRST], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        };
+        let before = saved();
         let open = Profile::open(dir.path())?;
         let op = open.operation(7, FIRST)?;
         let key = op.pair_key()?;
         assert!(open.journal.is_pending(&key, op.mapping.id));
         assert_eq!(op.automatic(), automatic, "{tag}");
         assert_eq!(open.journal.can_resume(&key), automatic, "{tag}");
+        drop(open);
+        assert_eq!(saved(), before, "{tag}");
+        let stage = dir.path().join(format!("{FIRST}.stage"));
+        assert_eq!(fs::read(stage)?, b"partial");
     }
     Ok(())
 }
