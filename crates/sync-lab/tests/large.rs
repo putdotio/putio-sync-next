@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use sync_client::{Answer, Command, Found, Pair, Problem, Refusal, State};
-use sync_lab::installed::{Answer as Output, answer};
+use sync_lab::installed::{Answer as Output, answer, wait};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -629,17 +629,9 @@ fn a_moved_folder_waits_before_listing_in_review() -> io::Result<()> {
     let answer = daemon.call(Command::Review)?.answer;
     let requests = case.lab.cloud.take_requests();
     case.lab.release()?;
-    let Some(Answer::Refused(Refusal::Pair { name, reason })) = &answer else {
-        panic!("{answer:?}");
-    };
-    assert_eq!(name, "Films");
-    assert!(
-        matches!(reason.as_ref(), Refusal::Waiting { path, .. } if path == &moved),
-        "{answer:?}"
-    );
+    assert!(waiting_for_move(answer.as_ref(), &moved), "{answer:?}");
     assert!(requests.is_empty(), "{requests:?}");
-    daemon.call(confirm_move(&daemon)?)?;
-    Ok(())
+    apply_released_move(&daemon, &moved)
 }
 
 fn moved_pair() -> io::Result<(Case, Daemon, PathBuf)> {
@@ -655,20 +647,39 @@ fn moved_pair() -> io::Result<(Case, Daemon, PathBuf)> {
     Ok((case, daemon, moved))
 }
 
-fn confirm_move(daemon: &Daemon) -> io::Result<Command> {
-    let answer = daemon.call(Command::Review)?.answer;
+fn waiting_for_move(answer: Option<&Answer>, moved: &Path) -> bool {
+    matches!(
+        answer,
+        Some(Answer::Refused(Refusal::Pair { name, reason }))
+            if name == "Films"
+                && matches!(reason.as_ref(), Refusal::Waiting { path, .. } if path == moved)
+    )
+}
+
+fn apply_released_move(daemon: &Daemon, moved: &Path) -> io::Result<()> {
+    wait("the released folder still waits", || {
+        let answer = daemon.call(Command::Review)?.answer;
+        if waiting_for_move(answer.as_ref(), moved) {
+            return Ok(false);
+        }
+        daemon.call(confirm_move(answer))?;
+        Ok(true)
+    })
+}
+
+fn confirm_move(answer: Option<Answer>) -> Command {
     let Some(Answer::Review(review)) = answer else {
         panic!("{answer:?}");
     };
-    Ok(Command::Apply {
+    Command::Apply {
         token: review.token,
-    })
+    }
 }
 
 #[test]
 fn a_moved_folder_waits_before_listing_at_confirmation() -> io::Result<()> {
     let (case, daemon, moved) = moved_pair()?;
-    let command = confirm_move(&daemon)?;
+    let command = confirm_move(daemon.call(Command::Review)?.answer);
     case.lab.hold(&moved, 0)?;
     case.lab.cloud.take_requests();
     let error = daemon.call(command.clone()).unwrap_err().to_string();
@@ -679,8 +690,7 @@ fn a_moved_folder_waits_before_listing_at_confirmation() -> io::Result<()> {
     assert!(requests.is_empty(), "{requests:?}");
     let expired = daemon.call(command).unwrap_err().to_string();
     assert!(expired.starts_with("Preview expired."), "{expired}");
-    daemon.call(confirm_move(&daemon)?)?;
-    Ok(())
+    apply_released_move(&daemon, &moved)
 }
 
 #[test]
