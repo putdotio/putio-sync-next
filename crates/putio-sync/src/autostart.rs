@@ -242,10 +242,8 @@ impl Autostart {
     }
 
     /// Register the service from the next login on. This never starts or ends a daemon.
-    pub(crate) fn register(&mut self) -> Result<Runs, Failure> {
+    pub(crate) fn register(&self) -> Result<Runs, Failure> {
         let runs = self.check()?;
-        #[cfg(target_os = "linux")]
-        manager::keep_permissions(self);
         self.write()?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
@@ -269,8 +267,20 @@ impl Autostart {
         manager::halt(self);
     }
 
+    fn save(&self, repair: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            manager::save(self, repair)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = repair;
+            write(&self.file, &self.text)
+        }
+    }
+
     fn write(&self) -> Result<(), Failure> {
-        write(&self.file, &self.text).map_err(|error| {
+        self.save(false).map_err(|error| {
             let path = self.file.display();
             Failure::Failed(format!(
                 "Sync cannot start at login. It cannot write \"{path}\". {}",
@@ -285,7 +295,7 @@ impl Autostart {
         if self.state() != State::Outdated {
             return true;
         }
-        let written = write(&self.file, &self.text);
+        let written = self.save(true);
         if let Err(error) = &written {
             static ONCE: Once = Once::new();
             let path = self.file.display();
@@ -522,17 +532,27 @@ mod manager {
             .unwrap_or(0o077)
     }
 
-    pub fn keep_permissions(service: &mut Autostart) {
+    pub fn save(service: &Autostart, repair: bool) -> std::io::Result<()> {
         let running = match sync_client::process(&service.profile) {
-            Ok(pid) => umask(&format!("/proc/{pid}/status")),
-            Err(error) if unreached(&error) => return,
-            Err(_) => 0o077,
+            Ok(pid) => Some(umask(&format!("/proc/{pid}/status"))),
+            Err(error) if unreached(&error) => None,
+            Err(_) => Some(0o077),
         };
-        service.text = unit_text(
-            &service.program,
-            &service.profile.to_string_lossy(),
-            umask("/proc/self/status") | running,
-        );
+        let mut mask = umask("/proc/self/status") | running.unwrap_or_default();
+        if repair {
+            let old = fs::read_to_string(&service.file)?;
+            for value in old.lines().filter_map(|line| line.strip_prefix(UMASK)) {
+                mask |= u32::from_str_radix(value, 8).unwrap_or(0o077) & 0o777;
+            }
+        }
+        let text = unit_text(&service.program, &service.profile.to_string_lossy(), mask);
+        super::write(&service.file, &text)?;
+        if running.is_some_and(|current| current != mask) && (repair || service.running()) {
+            eprintln!(
+                "Sync is still running with the old file permissions. To use the new permissions, run \"putio-sync stop\" and then \"putio-sync start\"."
+            );
+        }
+        Ok(())
     }
 
     /// Another terminal can have another umask, which is no reason to repair the unit.

@@ -157,10 +157,16 @@ fn start_repairs_a_service_without_a_umask() -> io::Result<()> {
     assert_eq!(started.code, Some(0), "{started:?}");
     let repaired = fs::read_to_string(path)?;
     assert!(repaired.contains("\nUMask=0077\n"), "{repaired}");
-    fs::write(unit(&sync), text.replace("UMask=", "Other="))?;
+    let moved = repaired
+        .replace("UMask=0077", "UMask=0177")
+        .replace("ExecStart=", "ExecStart=/old/");
+    fs::write(unit(&sync), moved)?;
     let again = with_systemd(&sync, &cases, &["start"])?;
     assert_eq!(again.code, Some(0), "{again:?}");
     assert!(again.err.contains("putio-sync stop"), "{again:?}");
+    let current = fs::read_to_string(unit(&sync))?;
+    assert!(current.contains("\nUMask=0177\n"), "{current}");
+    assert!(!current.contains("/old/"));
     Ok(())
 }
 
