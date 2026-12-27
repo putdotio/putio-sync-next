@@ -93,6 +93,11 @@ impl Case {
 
     /// Write these download-only pairs to the settings file, and run `apply`.
     fn edit(&self, pairs: &[(&str, &str, u64)]) -> io::Result<Output> {
+        self.write_pairs(pairs)?;
+        self.run(&["apply", "--yes"])
+    }
+
+    fn write_pairs(&self, pairs: &[(&str, &str, u64)]) -> io::Result<()> {
         let mut text = "download_limit_kib = 1048576\n".to_owned();
         for (name, local, remote) in pairs {
             let local = self.home.join(local);
@@ -100,8 +105,7 @@ impl Case {
                 "[folders.{ACCOUNT}.pairs.{name}]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
             );
         }
-        fs::write(self.lab.profile().join("config.toml"), text)?;
-        self.run(&["apply", "--yes"])
+        fs::write(self.lab.profile().join("config.toml"), text)
     }
 
     /// `apply` accepts these pairs, and the text has this line.
@@ -529,6 +533,93 @@ fn a_small_folder_inside_a_very_large_one_can_be_added() -> io::Result<()> {
     case.others_go_on("a.mp3");
     pair(&daemon, "Small", |pair| pair.too_large)?;
     assert_eq!(fs::read(here.join("a.mkv"))?.len(), 5);
+    Ok(())
+}
+
+fn swap() -> io::Result<(Case, Daemon, u64)> {
+    let mut kept = 0;
+    let mut case = Case::new(LIMITS, |library, _| {
+        kept = library.folder(0, "Books");
+    })?;
+    case.lab.downloads = None;
+    let daemon = case.start()?;
+    for (name, id) in [
+        ("Films", case.films),
+        ("Music", case.music),
+        ("Books", kept),
+    ] {
+        apply(&daemon, id, &case.home.join(name))?;
+    }
+    case.put(kept, names(0..21));
+    Ok((case, daemon, kept))
+}
+
+fn swapped(case: &Case, kept: u64) -> [(&'static str, &'static str, u64); 3] {
+    [
+        ("Films", "Films", case.music),
+        ("Music", "Music", case.films),
+        ("Books", "Books", kept),
+    ]
+}
+
+#[test]
+fn swap_limits_the_new_remote_folder() -> io::Result<()> {
+    let (case, _daemon, kept) = swap()?;
+    case.put(case.films, names(0..11));
+    let text = "Music: The put.io folder /Films has more than 10 items. Choose a smaller one, or move items out of it on put.io.";
+    let mut pairs = swapped(&case, kept);
+    case.refuses(&pairs, text)?;
+    pairs[1].1 = "different";
+    case.refuses(&pairs, text)
+}
+
+#[test]
+fn swap_limits_the_local_folder() -> io::Result<()> {
+    let (case, _daemon, kept) = swap()?;
+    for name in names(0..11) {
+        fs::write(case.home.join("Films").join(name), b"local")?;
+    }
+    let text = "Films: Sync cannot use this local folder. There are more than 10 items here. Choose a smaller folder, or move files out of it.";
+    let mut pairs = swapped(&case, kept);
+    case.refuses(&pairs, text)?;
+    fs::rename(case.home.join("Films"), case.home.join("moved"))?;
+    pairs[0].1 = "moved";
+    case.refuses(&pairs, text)
+}
+
+#[test]
+fn swap_rechecks_both_limits_at_confirmation() -> io::Result<()> {
+    let (case, daemon, kept) = swap()?;
+    let here = case.home.join("Films");
+    for name in names(0..10) {
+        fs::write(here.join(name), b"local")?;
+    }
+    case.put(case.films, names(0..10));
+    let pairs = swapped(&case, kept);
+    case.write_pairs(&pairs)?;
+    let preview = || {
+        let Some(Answer::Review(review)) = daemon.call(Command::Review)?.answer else {
+            panic!("swap refused at the limit");
+        };
+        assert_eq!(review.changed.len(), 2);
+        Ok::<_, io::Error>(Command::Apply {
+            token: review.token,
+        })
+    };
+    let command = preview()?;
+    let extra = case.put(case.films, names(10..11));
+    let remote = daemon.call(command).unwrap_err().to_string();
+    case.remove(extra[0])?;
+    let command = preview()?;
+    fs::write(here.join("extra"), b"local")?;
+    let local = daemon.call(command).unwrap_err().to_string();
+    fs::remove_file(here.join("extra"))?;
+    case.accepts(&pairs, "Changed: Music")?;
+    assert!(
+        remote.contains("/Films has more than 10 items")
+            && local.contains("more than 10 items here"),
+        "remote: {remote}, local: {local}"
+    );
     Ok(())
 }
 

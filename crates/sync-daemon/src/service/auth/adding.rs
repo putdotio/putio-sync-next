@@ -37,8 +37,11 @@ impl Owner {
         if let Err(error) = opens {
             return refusal(error).map(Answer::Refused);
         }
-        let roots = [FileId::new(remote)];
-        if let Some((_, refusal)) = self.lists(profile, account, &roots).await? {
+        let roots = sync_core::folders::ReviewRoots {
+            trees: vec![FileId::new(remote)],
+            synced: Vec::new(),
+        };
+        if let Some((_, refusal)) = self.lists(profile, account, roots).await? {
             return Ok(Answer::Refused(refusal));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
@@ -94,7 +97,7 @@ impl Owner {
         self.sign_in().await?;
         let account = self.account().ok_or_else(signed_out)?;
         let roots = profile.reviewed_roots(account, &text)?;
-        let listed = self.lists(profile, account, &roots).await;
+        let listed = self.lists(profile, account, roots).await;
         let listed = listed.map_err(|error| {
             let name = lost(&error).and_then(|id| profile.pair_of(account, &text, id).ok()?);
             match name {
@@ -139,7 +142,7 @@ impl Owner {
         &mut self,
         profile: &mut Profile,
         account: u64,
-        roots: &[FileId],
+        roots: sync_core::folders::ReviewRoots,
     ) -> io::Result<Option<(FileId, Refusal)>> {
         match self.review(profile, account, roots).await {
             Ok(catalog) => self.install(profile, Ok(catalog)).map(|()| None),
@@ -155,12 +158,14 @@ impl Owner {
         &mut self,
         profile: &Profile,
         account: u64,
-        roots: &[FileId],
+        roots: sync_core::folders::ReviewRoots,
     ) -> io::Result<sync_core::folders::Catalog> {
         if self.account().ok_or_else(signed_out)? != account {
             return Err(changed());
         }
-        let existing = profile.remote_roots(account, None)?;
-        self.scan(account, roots, Scope::Review { existing }).await
+        let existing = profile.remote_roots(account)?;
+        let sync_core::folders::ReviewRoots { trees, synced } = roots;
+        self.scan(account, &trees, Scope::Review { existing, synced })
+            .await
     }
 }

@@ -780,7 +780,10 @@ fn complete_pages_and_ancestry_are_bound_to_one_session() {
         ]);
         let mut auth = headless(&api).await;
         let roots = [FileId::new(1)];
-        let review = || Scope::Review { existing: vec![] };
+        let review = || Scope::Review {
+            existing: vec![],
+            synced: vec![],
+        };
         assert!(auth.catalog(8, &roots, review()).await.is_err());
         assert_eq!(
             auth.catalog(7, &roots, Scope::Status).await.unwrap().len(),
@@ -834,9 +837,16 @@ fn reject_missing_ancestors_partial_lists_and_revocation_between_pages() {
             );
             let mut auth = headless(&api).await;
             assert!(
-                auth.catalog(7, &[FileId::new(1)], Scope::Review { existing: vec![] })
-                    .await
-                    .is_err()
+                auth.catalog(
+                    7,
+                    &[FileId::new(1)],
+                    Scope::Review {
+                        existing: vec![],
+                        synced: vec![]
+                    }
+                )
+                .await
+                .is_err()
             );
             assert_eq!(auth.account(), active.then_some(7));
             if !active {
@@ -894,7 +904,13 @@ fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
                 Scope::Status,
                 vec![films(9), reply("GET /v2/files/9", 404, "")],
             ),
-            (Scope::Review { existing: vec![] }, vec![regular(1, FILMS)]),
+            (
+                Scope::Review {
+                    existing: vec![],
+                    synced: vec![],
+                },
+                vec![regular(1, FILMS)],
+            ),
             (Scope::Browse(FileId::new(1)), vec![regular(1, FILMS)]),
             (
                 Scope::Browse(FileId::ROOT),

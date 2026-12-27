@@ -661,34 +661,46 @@ impl Profile {
         proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
     }
 
-    pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
-        self.roots(account, config, Change::Edit)
-    }
-
-    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
-        let mut accounts = parse(config.unwrap_or(&self.active))?.2;
-        let settings = accounts.remove(&account).unwrap_or_default();
-        if config.is_some() {
-            let mut active = parse(&self.active)?.2;
-            let previous = active.remove(&account).unwrap_or_default();
-            if active != accounts {
-                return Err(folders::other_account(&active, &accounts));
-            }
-            return Ok(folders::ReviewPlan::remote_trees(
-                &previous, &settings, change,
-            ));
-        }
-        Ok(settings
+    pub fn remote_roots(&self, account: u64) -> io::Result<Vec<FileId>> {
+        let active = parse(&self.active)?.2.remove(&account).unwrap_or_default();
+        Ok(active
             .pairs
             .values()
             .map(|pair| FileId::new(pair.remote))
             .collect())
     }
 
-    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
+    pub fn preview_roots(&self, account: u64, config: &str) -> io::Result<folders::ReviewRoots> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(
+        &self,
+        account: u64,
+        config: &str,
+        change: Change,
+    ) -> io::Result<folders::ReviewRoots> {
+        let mut accounts = parse(config)?.2;
+        let settings = accounts.remove(&account).unwrap_or_default();
+        let mut active = parse(&self.active)?.2;
+        let previous = active.remove(&account).unwrap_or_default();
+        if active != accounts {
+            return Err(folders::other_account(&active, &accounts));
+        }
+        Ok(folders::ReviewPlan::remote_trees(
+            &self.bindings,
+            account,
+            &self.root,
+            &previous,
+            &settings,
+            change,
+        ))
+    }
+
+    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<folders::ReviewRoots> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.roots(account, Some(&proposal.text), proposal.change)
+        self.roots(account, &proposal.text, proposal.change)
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {

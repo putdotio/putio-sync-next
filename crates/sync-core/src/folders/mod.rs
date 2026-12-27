@@ -267,17 +267,48 @@ pub(crate) struct ReviewPlan {
     rebind: bool,
 }
 
+pub struct ReviewRoots {
+    pub trees: Vec<FileId>,
+    pub synced: Vec<FileId>,
+}
+
+impl Bindings {
+    fn synced(
+        &self,
+        account: u64,
+        previous: &Settings,
+        pair: &Pair,
+        moved: impl FnOnce(&Root) -> bool,
+    ) -> bool {
+        let mut pairs = previous.pairs.iter();
+        let Some((name, old)) = pairs.find(|(_, old)| old.remote == pair.remote) else {
+            return false;
+        };
+        old.local == pair.local || self.root(account, name).is_some_and(moved)
+    }
+}
+
 impl ReviewPlan {
     pub(crate) fn remote_trees(
+        bindings: &Bindings,
+        account: u64,
+        profile: &Path,
         previous: &Settings,
         next: &Settings,
         change: Change,
-    ) -> Vec<FileId> {
-        Self::between(previous, next, change)
-            .reviewed
-            .iter()
-            .map(|name| FileId::new(next.pairs[name].remote))
-            .collect()
+    ) -> ReviewRoots {
+        let mut trees = Vec::new();
+        let mut synced = Vec::new();
+        for name in Self::between(previous, next, change).reviewed {
+            let pair = &next.pairs[&name];
+            let id = FileId::new(pair.remote);
+            trees.push(id);
+            let moved = |root: &Root| Root::inspect(&pair.local, profile, Some(root)).is_ok();
+            if bindings.synced(account, previous, pair, moved) {
+                synced.push(id);
+            }
+        }
+        ReviewRoots { trees, synced }
     }
 
     fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
@@ -683,9 +714,8 @@ impl Preview {
                     excluded,
                 });
             };
-            // A pair is as large as a synced one only while it keeps its put.io folder. The files
-            // of another one arrive beside those that are here.
-            let known = previous.pairs.values().any(|old| old.remote == pair.remote);
+            let moved = |root: &Root| root.check(&saved[name].root).is_ok();
+            let known = bindings.synced(account, &previous, pair, moved);
             let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =

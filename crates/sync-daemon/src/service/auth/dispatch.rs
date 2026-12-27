@@ -331,7 +331,7 @@ impl Owner {
         let Some(account) = self.account() else {
             return Ok(None);
         };
-        let roots = profile.remote_roots(account, None)?.into_iter();
+        let roots = profile.remote_roots(account)?.into_iter();
         let catalog = Catalog::new(account, [])?.with_unknown(roots.map(|id| (id, None)));
         Ok(Some(Cow::Owned(catalog)))
     }
@@ -348,7 +348,7 @@ impl Owner {
         let Some(account) = self.account() else {
             return Ok(());
         };
-        let result = match profile.remote_roots(account, None) {
+        let result = match profile.remote_roots(account) {
             Ok(roots) if roots.is_empty() => Catalog::new(account, []),
             Ok(roots) => self.scan(account, &roots, Scope::Status).await,
             Err(error) => Err(error),
@@ -411,7 +411,8 @@ impl Owner {
         let account = self.account().ok_or_else(signed_out)?;
         let roots = [FileId::new(remote)];
         let scope = Scope::Review {
-            existing: roots.to_vec(),
+            existing: Vec::new(),
+            synced: roots.to_vec(),
         };
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
@@ -642,11 +643,13 @@ impl Owner {
             | Command::Start
             | Command::Retry { .. } => command,
             Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {
+                let root = profile.plan_root(*account, name)?;
                 refresh = Some((
                     *account,
-                    vec![profile.plan_root(*account, name)?],
+                    vec![root],
                     Scope::Review {
-                        existing: profile.remote_roots(*account, None)?,
+                        existing: profile.remote_roots(*account)?,
+                        synced: vec![root],
                     },
                 ));
                 command
@@ -654,11 +657,13 @@ impl Owner {
             Command::Preview {
                 account, config, ..
             } => {
+                let roots = profile.preview_roots(*account, config)?;
                 refresh = Some((
                     *account,
-                    profile.remote_roots(*account, Some(config))?,
+                    roots.trees,
                     Scope::Review {
-                        existing: profile.remote_roots(*account, None)?,
+                        existing: profile.remote_roots(*account)?,
+                        synced: roots.synced,
                     },
                 ));
                 command
@@ -666,11 +671,13 @@ impl Owner {
             Command::Apply { token } if profile.removes(token) => command,
             Command::Apply { token } => {
                 let account = active()?;
+                let roots = profile.proposed_roots(account, token)?;
                 refresh = Some((
                     account,
-                    profile.proposed_roots(account, token)?,
+                    roots.trees,
                     Scope::Review {
-                        existing: profile.remote_roots(account, None)?,
+                        existing: profile.remote_roots(account)?,
+                        synced: roots.synced,
                     },
                 ));
                 command
@@ -682,7 +689,7 @@ impl Owner {
                     Command::Browse { parent, .. } => Scope::Browse(FileId::new(*parent)),
                     _ => Scope::Status,
                 };
-                refresh = Some((account, profile.remote_roots(account, None)?, scope));
+                refresh = Some((account, profile.remote_roots(account)?, scope));
                 command
             }
         };

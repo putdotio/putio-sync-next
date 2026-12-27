@@ -73,8 +73,8 @@ impl Profile {
     }
 
     /// The put.io folders that a review of this text has to list.
-    pub fn reviewed_roots(&self, account: u64, text: &str) -> io::Result<Vec<FileId>> {
-        self.roots(account, Some(text), Change::File)
+    pub fn reviewed_roots(&self, account: u64, text: &str) -> io::Result<folders::ReviewRoots> {
+        self.roots(account, text, Change::File)
     }
 
     /// Take what Sync itself downloaded since a preview out of a later one. Every other difference
