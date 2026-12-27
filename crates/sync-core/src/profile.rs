@@ -491,12 +491,15 @@ impl Profile {
         let mut conflict = pending.try_exists()?;
         if conflict {
             let kept = read(&pending, MAX_CONFIG);
+            let metadata = fs::symlink_metadata(&pending);
+            let readable = kept.is_ok() && metadata.is_ok();
             // Even an exact match can be the editor's only copy after an exchange.
             let known = |text: String| {
                 text == profile.active
                     || profile.unchanged(&text)
                     || (prepared.as_ref().is_some_and(|(next, _)| text == *next)
-                        && fs::symlink_metadata(&pending)
+                        && metadata
+                            .as_ref()
                             .is_ok_and(|meta| Some(meta.ino()) == staged_inode))
             };
             if kept.is_ok_and(known) {
@@ -504,7 +507,7 @@ impl Profile {
                 conflict = false;
             } else if profile.revision == 0 {
                 return Err(lasting(CONFLICT));
-            } else if prepared.is_some() {
+            } else if readable && prepared.is_some() {
                 profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
             }
         }
@@ -1512,6 +1515,32 @@ mod tests {
             drop(profile);
             check_restarts(dir.path(), PROPOSED, config)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_pending_file_keeps_the_prepared_save() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let pending = root.join("config.pending");
+        let checkpoint = root.join("sync.db");
+        fs::write(root.join("config.toml"), ORIGINAL)?;
+        let mut profile = Profile::open(root)?;
+        let crash = profile.set_limit(1, 3, |_| Err(io::Error::other("process exit")));
+        assert_eq!(crash.unwrap_err().to_string(), "process exit");
+        drop(profile);
+        let prepared = fs::read(&checkpoint)?;
+        fs::write(&pending, [0xff])?;
+        let mut profile = Profile::open(root)?;
+        assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
+        assert_eq!(fs::read(&checkpoint)?, prepared);
+        assert_eq!(fs::read(&pending)?, [0xff]);
+        drop(profile);
+        fs::write(&pending, PROPOSED)?;
+        let mut profile = Profile::open(root)?;
+        profile.refresh()?;
+        assert_eq!(profile.current()?, (1, 1));
+        assert!(!pending.try_exists()?);
         Ok(())
     }
 
