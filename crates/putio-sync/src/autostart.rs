@@ -242,8 +242,10 @@ impl Autostart {
     }
 
     /// Register the service from the next login on. This never starts or ends a daemon.
-    pub(crate) fn register(&self) -> Result<Runs, Failure> {
+    pub(crate) fn register(&mut self) -> Result<Runs, Failure> {
         let runs = self.check()?;
+        #[cfg(target_os = "linux")]
+        manager::keep_permissions(self);
         self.write()?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
@@ -510,10 +512,27 @@ mod manager {
     /// systemd starts a service with a umask of its own, so the unit names the one of the user.
     const UMASK: &str = "UMask=";
 
-    fn umask() -> String {
-        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let mask = status.lines().find_map(|line| line.strip_prefix("Umask:"));
-        mask.map_or(String::new(), |mask| format!("{UMASK}{}\n", mask.trim()))
+    fn umask(status: &str) -> u32 {
+        fs::read_to_string(status)
+            .ok()
+            .and_then(|text| {
+                let mask = text.lines().find_map(|line| line.strip_prefix("Umask:"))?;
+                u32::from_str_radix(mask.trim(), 8).ok()
+            })
+            .unwrap_or(0o077)
+    }
+
+    pub fn keep_permissions(service: &mut Autostart) {
+        let running = match sync_client::process(&service.profile) {
+            Ok(pid) => umask(&format!("/proc/{pid}/status")),
+            Err(error) if unreached(&error) => return,
+            Err(_) => 0o077,
+        };
+        service.text = unit_text(
+            &service.program,
+            &service.profile.to_string_lossy(),
+            umask("/proc/self/status") | running,
+        );
     }
 
     /// Another terminal can have another umask, which is no reason to repair the unit.
@@ -537,7 +556,11 @@ mod manager {
     /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
     /// 203 when it cannot run the program, and would try a deleted one again without end.
     pub fn text(program: &str, profile: &str) -> String {
-        let umask = umask();
+        unit_text(program, profile, umask("/proc/self/status"))
+    }
+
+    fn unit_text(program: &str, profile: &str, mask: u32) -> String {
+        let umask = format!("{UMASK}{mask:04o}\n");
         format!(
             "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\n{umask}Restart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
             escape(program),

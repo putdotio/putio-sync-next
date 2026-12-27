@@ -76,7 +76,7 @@ fn a_refused_service_leaves_nothing_behind() -> io::Result<()> {
 fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
     let sync = installed(35)?;
     for (umask, wanted) in [(0o077, "\nUMask=0077\n"), (0o022, "\nUMask=0022\n")] {
-        let mut on = command(&sync, "", &["autostart", "on"])?;
+        let mut on = command(&sync, &working(&sync, ""), &["autostart", "on"])?;
         // SAFETY: the call is safe between fork and exec.
         unsafe {
             on.pre_exec(move || {
@@ -88,8 +88,46 @@ fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
         assert_eq!(on.code, Some(0), "{on:?}");
         let text = fs::read_to_string(unit(&sync))?;
         assert!(text.contains(wanted), "{text}");
-        assert!(!sync.cli(&["autostart"])?.out.contains("repair"));
+        assert_eq!(state(&sync, "")?, ON);
     }
+    Ok(())
+}
+
+#[test]
+fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
+    let sync = installed(37)?;
+    let mut start = command(&sync, "", &["start"])?;
+    let cases = working(&sync, "").replace(
+        " start) touch",
+        &format!(
+            " start) umask \"$(sed -n 's/^UMask=//p' '{}')\" || exit 1; touch",
+            unit(&sync).display()
+        ),
+    );
+    let mut on = command(&sync, &cases, &["autostart", "on"])?;
+    // SAFETY: both calls are safe between fork and exec.
+    unsafe {
+        start.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+        on.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+    let started = answer(start.spawn()?)?;
+    assert_eq!(started.code, Some(0), "{started:?}");
+    let first = sync.services()?;
+    let enabled = answer(on.spawn()?)?;
+    assert_eq!(enabled.code, Some(0), "{enabled:?}");
+    sync.settles("not one service", 1)?;
+    assert_ne!(sync.services()?, first);
+    let text = fs::read_to_string(unit(&sync))?;
+    assert!(text.contains("\nUMask=0077\n"), "{text}");
+    let pid = sync.services()?[0];
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    assert!(status.lines().any(|line| line == "Umask:\t0077"));
     Ok(())
 }
 
@@ -119,6 +157,10 @@ fn start_repairs_a_service_without_a_umask() -> io::Result<()> {
     assert_eq!(started.code, Some(0), "{started:?}");
     let repaired = fs::read_to_string(path)?;
     assert!(repaired.contains("\nUMask=0077\n"), "{repaired}");
+    fs::write(unit(&sync), text.replace("UMask=", "Other="))?;
+    let again = with_systemd(&sync, &cases, &["start"])?;
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert!(again.err.contains("putio-sync stop"), "{again:?}");
     Ok(())
 }
 

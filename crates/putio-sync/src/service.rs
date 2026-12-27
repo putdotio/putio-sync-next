@@ -477,7 +477,7 @@ impl Service {
     /// Register the start at login, and hand a running daemon over to it, so that the system
     /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
     pub fn install(&self) -> Result<Runs, Failure> {
-        let login = self.registration()?;
+        let mut login = self.registration()?;
         // Another version is refused before anything changes.
         self.ask(Command::Snapshot)?;
         let runs = login.register()?;
@@ -701,8 +701,13 @@ impl Service {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
             if self.tell(Command::Start, older)?.is_some() {
-                if let Some(login) = self.login()? {
-                    login.repair();
+                if let Some(login) = self.login()?
+                    && login.state() == State::Outdated
+                    && login.repair()
+                {
+                    eprintln!(
+                        "Sync is still running with the old settings. To use the new settings, run \"putio-sync stop\" and then \"putio-sync start\"."
+                    );
                 }
                 return Ok(());
             }
