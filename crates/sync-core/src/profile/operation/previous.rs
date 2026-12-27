@@ -155,8 +155,11 @@ fn read_copy(folder: &File, name: &str, purpose: Purpose) -> io::Result<Found> {
 
 fn trustworthy(stamp: Stamp, before: SystemTime) -> bool {
     let latest = stamp.modified.max(stamp.changed);
-    stamp.modified > 0 && stamp.changed > 0
-        && before.duration_since(UNIX_EPOCH).is_ok_and(|age| age.as_nanos() >= latest.unsigned_abs().into())
+    stamp.modified > 0
+        && stamp.changed > 0
+        && before
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|age| age.as_nanos() >= latest.unsigned_abs().into())
         && stamp.unsettled().is_zero()
 }
 
@@ -368,7 +371,8 @@ impl Profile {
         let before = SystemTime::now();
         let due = at.is_some_and(|at| expired(at, now));
         if trustworthy(stamp, before)
-            && let Some((verified, content)) = self.journal.digests().one(name.as_bytes(), old.identity)?
+            && let Some((verified, content)) =
+                self.journal.digests().one(name.as_bytes(), old.identity)?
             && stamp == verified
         {
             if content != old.content {
@@ -425,7 +429,9 @@ impl Profile {
                 return Ok(());
             }
             if let Purpose::Verify(before) | Purpose::Expired(before) = purpose
-                && reading.receipt().identity == old.identity && trustworthy(reading.stamp, before) {
+                && reading.receipt().identity == old.identity
+                && trustworthy(reading.stamp, before)
+            {
                 self.journal.digests().save(&[Digest {
                     scope: op.backup().into_bytes(),
                     inode: old.identity,
@@ -454,7 +460,9 @@ impl Profile {
         match deleted {
             Ok(true) => {
                 self.journal.forget_previous(&request.id);
-                self.journal.digests().forget(op.backup().as_bytes(), &[old.identity])?;
+                self.journal
+                    .digests()
+                    .forget(op.backup().as_bytes(), &[old.identity])?;
             }
             Ok(false) => (),
             Err(error) => report(&op, &error),
@@ -462,12 +470,7 @@ impl Profile {
         Ok(())
     }
 
-    fn keep_edited(
-        &mut self,
-        op: &Operation,
-        inode: u64,
-        staged: bool,
-    ) -> io::Result<()> {
+    fn keep_edited(&mut self, op: &Operation, inode: u64, staged: bool) -> io::Result<()> {
         let account = op.directory.account;
         let (directory, identity) = op.root();
         let owner = self.journal.scratch(&self.root)?;
