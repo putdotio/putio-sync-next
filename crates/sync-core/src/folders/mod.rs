@@ -159,6 +159,7 @@ pub(crate) struct Bindings(BTreeMap<u64, BTreeMap<String, Binding>>);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Binding {
+    #[cfg_attr(target_os = "linux", serde(flatten, with = "local::saved_root"))]
     root: Root,
     paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +167,24 @@ struct Binding {
 }
 
 impl Bindings {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn confirm_serials(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut pending = self
+            .0
+            .values()
+            .flat_map(|pairs| pairs.values())
+            .map(|binding| &binding.root.serial)
+            .filter(|serial| serial.get() == local::Serial::Verified)
+            .peekable();
+        if pending.peek().is_some() {
+            sync()?;
+            for serial in pending {
+                serial.set(local::Serial::Durable);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn root(&self, account: u64, name: &str) -> Option<&Root> {
         Some(&self.0.get(&account)?.get(name)?.root)
     }
@@ -443,7 +462,10 @@ impl Bindings {
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
+        #[cfg(target_os = "linux")] persist: impl FnOnce() -> io::Result<()>,
     ) -> Vec<Status<io::Error>> {
+        #[cfg(target_os = "linux")]
+        let mut learned = false;
         let mut roots = BTreeMap::new();
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
@@ -455,7 +477,14 @@ impl Bindings {
                 }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
-                let (root, _) = expected.inspect(&pair.local, profile)?;
+                let (root, _dir) = expected.inspect(&pair.local, profile)?;
+                #[cfg(target_os = "linux")]
+                if expected.root.serial.get() != local::Serial::Durable
+                    && root.serial.get() == local::Serial::Verified
+                {
+                    expected.root.serial.set(local::Serial::Verified);
+                    learned = true;
+                }
                 roots.insert(name.clone(), root);
                 Ok(())
             })();
@@ -471,6 +500,14 @@ impl Bindings {
             if let Err(error) = check_overlap(&status.name, settings, &roots, catalog) {
                 status.unavailable = Some(error);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if learned && let Err(error) = persist() {
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "Cannot save verified SMB volume serial numbers: {error}"
+            );
         }
         statuses
     }
@@ -535,8 +572,7 @@ fn check_overlap(
         let both = roots.get(name).zip(roots.get(other));
         if nested(&pair.local, &spec.local)
             || both.is_some_and(|(a, b)| {
-                let new = a.is_new() && b.is_new();
-                a.overlaps(b) || (new && nested(&folded(&pair.local), &folded(&spec.local)))
+                a.overlaps(b) || a.overlaps_missing(&pair.local, b, &spec.local)
             })
         {
             return Err(overlap(name, other, "local"));
@@ -615,8 +651,15 @@ impl Preview {
                 {
                     return Err(other(absent(catalog, name, pair.remote)));
                 }
-                let (root, _) = Root::inspect(&pair.local, profile, Some(&saved_pair(name)?.root))
-                    .map_err(other)?;
+                let unreviewed = next == Some(pair) && !plan.reviewed.contains(name);
+                let known = &saved_pair(name)?.root;
+                let root = match Root::inspect(&pair.local, profile, Some(known)) {
+                    // Nothing of this pair changes, so its saved identity is compared below.
+                    Err(error) if (file || unreviewed) && known.is_away(&pair.local, &error) => {
+                        continue;
+                    }
+                    found => found.map_err(other)?.0,
+                };
                 roots.insert(name.clone(), root);
             }
         }
@@ -664,7 +707,8 @@ impl Preview {
                     if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
-                        || (existing.is_none() && root.overlaps_location(&spec.local)?)
+                        || (existing.is_none()
+                            && root.overlaps_location(&pair.local, &spec.local)?)
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
                         return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
@@ -673,13 +717,17 @@ impl Preview {
             }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    if root.overlaps_location(&spec.local)? {
+                    if root.overlaps_location(&pair.local, &spec.local)? {
                         if let Some(retained) = settings.pairs.get(key)
                             && retained.local == spec.local
                         {
                             return Err(overlap(name, key, "local"));
                         }
-                        Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root))?;
+                        match Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root)) {
+                            // This pair goes away, and so did its folder.
+                            Err(error) if root_was_missing(&error) => (),
+                            found => drop(found?),
+                        }
                     }
                 }
             }
@@ -803,6 +851,8 @@ impl Preview {
     }
 
     pub(crate) fn bind(mut self, profile: &Path) -> io::Result<Bindings> {
+        let known = self.bindings.0.values().flat_map(BTreeMap::values);
+        let mut known: Vec<_> = known.map(|binding| binding.root.clone()).collect();
         if let Some(pairs) = self.bindings.0.get_mut(&self.catalog.account) {
             for (name, binding) in pairs {
                 if !self.reviewed.contains(name) {
@@ -811,12 +861,14 @@ impl Preview {
                 let local = &self.settings.pairs[name].local;
                 let mut claim = || {
                     if binding.root.is_new() {
-                        binding.root = binding.root.create(local, profile)?;
+                        binding.root = binding.root.create(local, profile, &known)?;
+                        known.push(binding.root.clone());
                     }
                     let (current, dir) = Root::inspect(local, profile, None)?;
-                    if current != binding.root {
+                    if !binding.root.matches(&current) {
                         return Err(io::Error::other("Folder changed. Preview again."));
                     }
+                    binding.root = current;
                     binding.root.mark(dir)
                 };
                 claim().map_err(|error| {

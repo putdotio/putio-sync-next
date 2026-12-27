@@ -73,16 +73,45 @@ fn stable(kind: FsWord, id: u64) -> Option<u64> {
     (id != 0).then_some(id)
 }
 
-pub(super) fn volume_id(dir: &File) -> io::Result<u64> {
+#[cfg(test)]
+thread_local! {
+    static SHARE: std::cell::Cell<Option<(u64, FsWord, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+fn filesystem(dir: &File) -> io::Result<(FsWord, u64)> {
+    #[cfg(test)]
+    if let Some((inode, kind, id)) = SHARE.get()
+        && dir.metadata()?.ino() == inode
+    {
+        return Ok((kind, id));
+    }
     let kind = fstatfs(dir)?.f_type;
     // XFS reports its device number as `f_fsid`.
     if kind == XFS {
-        return xfs_id(dir);
+        return Ok((kind, xfs_id(dir)?));
     }
-    match stable(kind, fstatvfs(dir)?.f_fsid) {
-        Some(id) => Ok(id),
-        None => Ok(dir.metadata()?.dev()),
+    Ok((kind, fstatvfs(dir)?.f_fsid))
+}
+
+fn volume(dir: &File) -> io::Result<(u64, bool)> {
+    let (kind, id) = filesystem(dir)?;
+    if kind == XFS {
+        return Ok((id, false));
     }
+    match stable(kind, id) {
+        Some(id) => Ok((id, matches!(kind, CIFS | SMB2))),
+        None => Ok((dir.metadata()?.dev(), false)),
+    }
+}
+
+pub(super) fn volume_id(dir: &File) -> io::Result<u64> {
+    volume(dir).map(|(id, _)| id)
+}
+
+pub(super) fn identity(dir: &File) -> io::Result<(super::Identity, bool)> {
+    let inode = dir.metadata()?.ino();
+    let (volume, serial) = volume(dir)?;
+    Ok((super::Identity { volume, inode }, serial))
 }
 
 #[test]
@@ -130,5 +159,207 @@ fn an_unreadable_drive_id_names_the_folder() -> io::Result<()> {
         cause.and_then(io::Error::raw_os_error),
         Some(rustix::io::Errno::NOTTY.raw_os_error())
     );
+    Ok(())
+}
+
+#[test]
+fn a_missing_child_requires_the_previewed_share_serial() -> io::Result<()> {
+    use crate::folders::{Catalog, Entry, FileId};
+    use crate::profile::Profile;
+    use std::fs;
+
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let share = base.join("share");
+    fs::create_dir(&profile)?;
+    fs::create_dir(&share)?;
+    let meta = share.metadata()?;
+    let serial = meta.dev();
+    assert!((1..=u64::from(u32::MAX)).contains(&serial));
+    let mounted = Some((meta.ino(), CIFS, serial));
+    let unknown = Some((meta.ino(), SMB2, 9 << 32));
+    let catalog = Catalog::new(
+        7,
+        [Entry {
+            id: FileId::new(1),
+            parent: FileId::ROOT,
+            name: "Films".into(),
+            directory: true,
+            version: None,
+        }],
+    )?
+    .with_complete_trees(&[FileId::ROOT])?;
+    fs::write(profile.join("config.toml"), "download_limit_kib = 100\n")?;
+    let mut p = Profile::open(&profile)?;
+    let local = share.join("new/films");
+    SHARE.set(mounted);
+    let token = p.add(&catalog, 1, &local)?.token;
+    SHARE.set(unknown);
+    assert!(p.apply(&catalog, &token, |_| Ok(())).is_err());
+    assert_eq!(fs::read_dir(&share)?.count(), 0);
+
+    SHARE.set(mounted);
+    let (planned, _) = super::Root::expect(&local, &profile)?;
+    fs::create_dir(share.join("new"))?;
+    SHARE.set(unknown);
+    assert!(planned.create(&local, &profile, &[]).is_err());
+    assert_eq!(fs::read_dir(share.join("new"))?.count(), 0);
+    SHARE.set(mounted);
+    planned.create(&local, &profile, &[])?;
+    assert!(local.is_dir());
+    SHARE.set(None);
+    Ok(())
+}
+
+#[test]
+fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
+    use crate::folders::{Catalog, Entry, FileId};
+    use crate::profile::Profile;
+    use std::fs;
+
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let films = base.join("films");
+    let docs = base.join("docs");
+    for dir in [&profile, &films, &docs] {
+        fs::create_dir(dir)?;
+    }
+    let entries = [(1, "Films"), (2, "Docs")].map(|(id, name)| Entry {
+        id: FileId::new(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        directory: true,
+        version: None,
+    });
+    let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
+    let inode = fs::metadata(&films)?.ino();
+    // A missing serial falls back to st_dev, even when that number matches the saved serial.
+    let serial = fs::metadata(&films)?.dev();
+    assert!((1..=u64::from(u32::MAX)).contains(&serial));
+    SHARE.set(Some((inode, CIFS, serial)));
+    let first = format!(
+        "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {films:?}\nremote = 1\nmode = 'download'\n"
+    );
+    let both =
+        format!("{first}[folders.7.pairs.docs]\nlocal = {docs:?}\nremote = 2\nmode = 'download'\n");
+    fs::write(profile.join("config.toml"), "download_limit_kib = 100\n")?;
+    let mut p = Profile::open(&profile)?;
+    let token = p.preview(&catalog, 1, first.clone())?.token.clone();
+    SHARE.set(Some((inode, SMB2, 9 << 32)));
+    assert!(p.apply(&catalog, &token, |_| Ok(())).is_err());
+    assert!(!films.join(".putio-sync-root").try_exists()?);
+    SHARE.set(Some((inode, CIFS, serial)));
+    let token = p.preview(&catalog, 1, first)?.token.clone();
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    drop(p);
+    let db = profile.join("sync.db");
+    let saved = fs::read_to_string(&db)?;
+    let flag = "\"stable_serial\":true,";
+    assert!(saved.contains(flag));
+    let old = saved.replace(flag, "");
+    fs::write(&db, &old)?;
+    SHARE.set(None);
+    let mut p = Profile::open(&profile)?;
+    assert!(p.preview(&catalog, 2, both.clone()).is_err());
+    SHARE.set(Some((inode, SMB2, (9 << 32) | serial)));
+    let marker = films.join(".putio-sync-root");
+    let contents = fs::read(&marker)?;
+    fs::remove_file(&marker)?;
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_some());
+    assert_eq!(fs::read_to_string(&db)?, old);
+    fs::write(&marker, &contents)?;
+    let pending = profile.join("config.pending");
+    fs::write(&pending, "pending")?;
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
+    assert_eq!(fs::read_to_string(&db)?, old);
+    fs::remove_file(pending)?;
+    let blocked = profile.join("sync.db.new");
+    fs::create_dir(&blocked)?;
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
+    assert_eq!(fs::read_to_string(&db)?, old);
+    fs::remove_dir(blocked)?;
+    SHARE.set(Some((inode, SMB2, 9 << 32)));
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_some());
+    assert!(p.plan(&catalog, "films").is_err());
+    drop(p);
+    let mut p = Profile::open(&profile)?;
+    SHARE.set(None);
+    assert!(p.preview(&catalog, 2, both.clone()).is_err());
+    let settings = p.folders(&catalog)?.0;
+    drop(p);
+    SHARE.set(Some((inode, SMB2, (9 << 32) | serial)));
+    // The checkpoint is already visible when the directory sync fails.
+    let mut record: serde_json::Value = serde_json::from_str(old.split_once('\0').unwrap().1)?;
+    let bindings: crate::folders::Bindings = serde_json::from_value(record["bindings"].take())?;
+    let statuses = bindings.status(&profile, &catalog, &settings, || {
+        record["bindings"] = serde_json::to_value(&bindings)?;
+        let temp = profile.join("sync.db.new");
+        fs::write(&temp, format!("2\n\0{record}"))?;
+        File::open(&temp)?.sync_all()?;
+        fs::rename(temp, &db)?;
+        Err(io::Error::other("directory sync failed"))
+    });
+    assert!(statuses[0].unavailable.is_none());
+    SHARE.set(None);
+    let known = bindings.root(7, "films").unwrap();
+    assert!(!known.is_away(&films, &super::Root::replaced()));
+    let visible = fs::read_to_string(&db)?;
+    let record: serde_json::Value = serde_json::from_str(visible.split_once('\0').unwrap().1)?;
+    let reopened: crate::folders::Bindings = serde_json::from_value(record["bindings"].clone())?;
+    let failed = reopened.confirm_serials(|| Err(io::Error::other("directory sync failed")));
+    assert!(failed.is_err());
+    let known = reopened.root(7, "films").unwrap();
+    assert!(!known.is_away(&films, &super::Root::replaced()));
+    let mut p = Profile::open(&profile)?;
+    p.preview(&catalog, 2, both.clone())?;
+    SHARE.set(Some((inode, SMB2, 9 << 32)));
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_some());
+    p.pause(&catalog, 2, "films", true)?;
+    drop(p);
+    let mut p = Profile::open(&profile)?;
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_some());
+    SHARE.set(None);
+    p.preview(&catalog, 3, both.clone())?;
+    drop(p);
+    fs::write(&db, &old)?;
+    let mut p = Profile::open(&profile)?;
+    SHARE.set(Some((inode, SMB2, (9 << 32) | serial)));
+    let token = p.preview(&catalog, 2, both.clone())?.token.clone();
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
+    assert_eq!(fs::read_to_string(&db)?, saved);
+    SHARE.set(None);
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    drop(p);
+    let mut p = Profile::open(&profile)?;
+    let edit = both.replace(".docs]", ".more]");
+    assert!(p.preview(&catalog, 3, edit.clone()).is_ok());
+    SHARE.set(Some((inode, SMB2, 9 << 32)));
+    assert!(p.preview(&catalog, 3, edit.clone()).is_err());
+    let (_, statuses) = p.folders(&catalog)?;
+    let films_status = statuses.iter().find(|s| s.name == "films").unwrap();
+    assert!(films_status.unavailable.is_some());
+    assert!(p.plan(&catalog, "films").is_err());
+    drop(p);
+    let mut p = Profile::open(&profile)?;
+    assert!(p.preview(&catalog, 3, edit.clone()).is_err());
+    SHARE.set(Some((inode, SMB2, serial)));
+    assert!(p.preview(&catalog, 3, edit.clone()).is_ok());
+    fs::remove_file(&marker)?;
+    assert!(p.preview(&catalog, 3, edit).is_err());
+    fs::write(&marker, &contents)?;
+    let swapped = both
+        .replace(".docs]", ".swap]")
+        .replace(".films]", ".docs]")
+        .replace(".swap]", ".films]");
+    let token = p.preview(&catalog, 3, swapped)?.token.clone();
+    p.apply(&catalog, &token, |_| Ok(()))?;
+    let saved = fs::read_to_string(db)?;
+    let checkpoint: serde_json::Value = serde_json::from_str(saved.split_once('\0').unwrap().1)?;
+    let bindings = &checkpoint["bindings"]["7"];
+    assert_eq!(bindings["docs"]["stable_serial"], true);
+    assert!(bindings["films"].get("stable_serial").is_none());
+    SHARE.set(None);
     Ok(())
 }

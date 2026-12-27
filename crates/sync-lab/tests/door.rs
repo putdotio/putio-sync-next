@@ -94,6 +94,21 @@ fn tree(folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(found)
 }
 
+fn stages(lab: &Lab, larger_than: u64) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(lab.profile())? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|end| end == "stage") {
+            let meta = entry.metadata()?;
+            if meta.is_file() && meta.len() > larger_than {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn here(path: &Path) -> io::Result<()> {
     wait(&format!("no {}", path.display()), || Ok(path.exists()))
 }
@@ -218,12 +233,7 @@ fn a_wait_at_any_open_never_looks_like_another_folder() -> io::Result<()> {
         .library(|library| library.file(films, "half.mkv", 9_000_000));
     lab.cloud.hold_file("half.mkv");
     retry(&daemon, "films")?;
-    let stage = || -> io::Result<Vec<PathBuf>> {
-        let private = tree(&lab.profile())?.into_iter();
-        let big = private.filter(|(_, bytes)| !bytes.is_empty());
-        let big = big.filter(|(path, _)| path.extension().is_some_and(|end| end == "stage"));
-        Ok(big.map(|(path, _)| path).collect())
-    };
+    let stage = || stages(&lab, 0);
     wait("no half file", || Ok(stage()?.len() == 1))?;
     let (half_here, before) = (stage()?, tree(&local)?);
 
@@ -319,10 +329,7 @@ fn a_file_that_finishes_during_the_wait_arrives_after_it() -> io::Result<()> {
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &local, films)?;
-    wait("no download", || {
-        let private = tree(&lab.profile())?;
-        Ok(private.values().any(|bytes| bytes.len() > 100_000))
-    })?;
+    wait("no download", || Ok(!stages(&lab, 100_000)?.is_empty()))?;
     lab.hold(&local, 0)?;
     wait("the folder does not wait", || {
         Ok(!waiting(&daemon)?.is_empty())
@@ -516,4 +523,69 @@ fn add_and_apply_wait_and_go_on_by_themselves() -> io::Result<()> {
     assert_eq!(applied.code, Some(0), "{applied:?}");
     assert!(applied.out.contains("Waiting for "), "{applied:?}");
     here(&moved.join("a.mkv"))
+}
+
+/// Hold every open on the way to a missing folder once, its parents included.
+#[test]
+fn a_missing_folder_that_does_not_open_yet_still_blocks() -> io::Result<()> {
+    let mut library = Library::new(55);
+    let films = library.folder(0, "Films");
+    let docs = library.folder(0, "Docs");
+    let lab = Lab::new(DAEMON, library)?;
+    let (media, home) = (lab.local("media")?, lab.local("home")?);
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let (gig, new) = (media.join("Gig"), home.join("docs"));
+    let here = gig.join("films");
+    let added = add(&daemon, films, &here)?.expect("an open folder");
+    apply(&daemon, added.token)?;
+    fs::rename(&gig, home.join("away"))?;
+    let config = lab.profile().join("config.toml");
+    let before = (fs::read(&config)?, tree(&media)?, tree(&home)?);
+    let ask = || -> io::Result<Option<Addition>> {
+        let command = Command::Add {
+            account: ACCOUNT,
+            remote: docs,
+            local: new.clone(),
+        };
+        match call(&daemon, command)?.answer {
+            Some(Answer::Add(added)) => Ok(Some(added)),
+            Some(Answer::Refused(refusal)) => {
+                assert!(refusal.to_string().contains(NOT_OPEN), "{refusal}");
+                Ok(None)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let opens = || wait("the folder does not open", || Ok(ask()?.is_some()));
+    // Each open below `media` waits in turn: the folder itself first, then only a parent of it.
+    for (folder, least) in [(&here, 3), (&media, 5)] {
+        let mut waits = 0;
+        for after in 0.. {
+            lab.hold(folder, after)?;
+            let found = ask()?;
+            lab.release()?;
+            assert_eq!((fs::read(&config)?, tree(&media)?, tree(&home)?), before);
+            if found.is_some() {
+                break;
+            }
+            waits += 1;
+            opens()?;
+        }
+        assert!(waits >= least, "{folder:?}: only {waits} opens");
+    }
+    for after in 0.. {
+        opens()?;
+        let added = ask()?.expect("an open folder");
+        lab.hold(&media, after)?;
+        let done = apply(&daemon, added.token);
+        lab.release()?;
+        match done {
+            Ok(()) => break,
+            Err(error) => assert!(error.to_string().contains(NOT_OPEN), "{after}: {error}"),
+        }
+        assert_eq!((fs::read(&config)?, tree(&media)?, tree(&home)?), before);
+    }
+    assert!(new.is_dir());
+    assert_eq!(tree(&media)?, before.1);
+    Ok(())
 }

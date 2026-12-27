@@ -349,6 +349,9 @@ pub struct Pair {
     pub exclude: Vec<String>,
     pub paused: bool,
     pub unavailable: Option<String>,
+    /// The daemon uses the original open result when building the problem list.
+    #[serde(skip)]
+    pub waiting_for_open: bool,
     /// It stopped above its limit.
     pub too_large: bool,
     /// `None` for a two-way folder pair and in a preview.
