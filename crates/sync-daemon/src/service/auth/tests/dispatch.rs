@@ -1,5 +1,6 @@
 use super::*;
 use crate::service::auth::Owner;
+use crate::service::downloads::Noise;
 use std::fs;
 use sync_client::{Command, Snapshot};
 use sync_core::profile::Profile;
@@ -41,12 +42,6 @@ fn notification_window_ancestor_move_blocks_worker_and_resume() -> io::Result<()
 #[test]
 fn notification_window_outside_ids_allow_both_pairs_to_finish() -> io::Result<()> {
     exercise_queue(Queue::Pairs(Noise::Outside))
-}
-
-pub(in crate::service) enum Noise {
-    Sibling,
-    Move,
-    Outside,
 }
 
 enum Queue {
@@ -152,22 +147,8 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                 post(2, 0)
             })?;
         } else if let Queue::Pairs(noise) = order {
-            let mut clock = None;
-            downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, |turn, remote| {
-                match noise {
-                    Noise::Move => {
-                        clock = Some(events::before_batch(&hints, 10));
-                        return true;
-                    }
-                    Noise::Sibling if turn > 0 => post(remote + 2, remote),
-                    Noise::Outside if turn > 0 => post(100 + turn, 99),
-                    _ => {
-                        post(10, 0);
-                        post(20, 0);
-                    }
-                }
-                false
-            })?;
+            let _clock = matches!(noise, Noise::Move).then(|| events::before_batch(&hints, 10));
+            downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, noise, post)?;
         }
     }
     api.done();

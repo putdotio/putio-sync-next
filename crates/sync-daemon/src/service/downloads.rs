@@ -252,11 +252,14 @@ impl Pair {
             return true;
         };
         let catalog = &source.catalog;
-        let parent = catalog.file_parent(file).and_then(|id| catalog.display_path(id));
+        let parent = catalog
+            .file_parent(file)
+            .and_then(|id| catalog.display_path(id));
         let relevant = |id| {
-            id == file || catalog.display_path(id).is_some_and(|folder| {
-                parent.is_none_or(|path| path.starts_with(folder))
-            })
+            id == file
+                || catalog
+                    .display_path(id)
+                    .is_some_and(|folder| parent.is_none_or(|path| path.starts_with(folder)))
         };
         self.hint.affects(relevant) || hints.is_some_and(|queue| queue.affects(relevant))
     }
@@ -1121,7 +1124,8 @@ impl Downloads {
         }
         let result = match (&finished, &pair.source) {
             (Ok(_), Some(source)) => {
-                let stale = || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
+                let stale =
+                    || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
                 publish(profile, account, &worker.request, source, stale)
             }
             _ => finished.map(|_| false),
@@ -1660,12 +1664,20 @@ pub(super) fn exercise_hint(
 }
 
 #[cfg(test)]
+pub(super) enum Noise {
+    Sibling,
+    Move,
+    Outside,
+}
+
+#[cfg(test)]
 pub(super) fn exercise_pairs(
     owner: &mut Owner,
     profile: &mut Profile,
     runtime: &Runtime,
     inbox: &Inbox,
-    mut post: impl FnMut(u64, u64) -> bool,
+    noise: Noise,
+    post: impl Fn(u64, u64),
 ) -> io::Result<()> {
     use putio_sdk::FileId;
     use sync_core::folders::{Catalog, Entry};
@@ -1722,7 +1734,11 @@ pub(super) fn exercise_pairs(
         survey(name, pair, &mut profile, 7);
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
     }
-    let moving = post(0, 0);
+    let moving = matches!(noise, Noise::Move);
+    if !moving {
+        post(10, 0);
+        post(20, 0);
+    }
     downloads.hear(owner);
     for _ in pairs {
         let ended = runtime.block_on(async {
@@ -1741,19 +1757,35 @@ pub(super) fn exercise_pairs(
     }
     if moving {
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
+        assert!(downloads.running.is_empty());
+        assert_eq!(downloads.pairs["films"].aside.len(), 1);
         assert!(!base.join("films/first").exists(), "stale resume");
         return Ok(());
     }
     downloads.last = "films".into();
     downloads.quiet = Instant::now() + SHORT;
-    for (turn, (name, remote)) in pairs.into_iter().cycle().take(3).enumerate() {
+    let took = Duration::from_secs(5);
+    let mut now = Instant::now();
+    let mut next = now + Events::SHIPPED.settle;
+    let mut outside = 100;
+    for (name, remote) in pairs.into_iter().cycle().take(3) {
         let pair = downloads.pairs.get_mut(name).unwrap();
-        let now = Instant::now();
-        let took = Duration::from_secs(5);
-        post(2 * turn as u64 + 1, remote);
-        pair.checked(now - took, now, schedule, false);
-        post(2 * turn as u64 + 2, remote);
+        let start = now;
+        now += took;
+        while next <= now {
+            if matches!(noise, Noise::Outside) {
+                post(outside, 99);
+                outside += 1;
+            } else {
+                post(remote + 2, remote);
+            }
+            next += Events::SHIPPED.settle;
+        }
+        pair.checked(start, now, schedule, false);
         downloads.hear(owner);
+        if matches!(noise, Noise::Outside) {
+            assert!(downloads.pairs.values().all(|p| p.hint.parents.is_none()));
+        }
         assert!(downloads.compare_next(owner, now, &mut profile, 7, runtime)?);
         if downloads.surveyed {
             assert_eq!(downloads.step(owner, &mut profile, runtime, inbox)?, NOW);

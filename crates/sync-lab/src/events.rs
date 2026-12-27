@@ -22,6 +22,8 @@ pub const SOCKET: &str = "socket.put.io";
 pub enum Frame {
     Text(String),
     Binary(Vec<u8>),
+    /// Acknowledge when the client has read all earlier frames.
+    Barrier(std::sync::mpsc::Sender<()>),
     /// Bytes that do not have to be a frame.
     Raw(Vec<u8>),
     Close(u16),
@@ -121,6 +123,15 @@ where
             }
         };
         match frame {
+            Frame::Barrier(done) => {
+                socket.send(Message::Ping(Bytes::new())).await.ok()?;
+                loop {
+                    if matches!(socket.next().await?.ok()?, Message::Pong(_)) {
+                        let _ = done.send(());
+                        break;
+                    }
+                }
+            }
             Frame::Text(text) => socket.send(Message::text(text)).await.ok()?,
             Frame::Binary(bytes) => socket.send(Message::binary(bytes)).await.ok()?,
             Frame::Raw(bytes) => {

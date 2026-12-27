@@ -743,6 +743,34 @@ fn a_file_created_in_a_nested_child_lists_only_that_child() -> io::Result<()> {
 }
 
 #[test]
+fn moving_an_ancestor_while_downloading_keeps_the_old_path_private() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    cloud.hold();
+    let id = cloud.library(|library| library.file(nested.films, "late.mkv", 200_000));
+    let value = format!(r#"{{"id":{id},"parent_id":{}}}"#, nested.films);
+    cloud.tell(message("file_create", &value));
+    wait("the worker did not start", || {
+        let folders = nested.daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders.pairs[0].downloads.as_ref().is_some_and(|d| d.received > 0))
+    })?;
+    cloud.library(|library| library.move_to(nested.films, nested.shows))?;
+    let value = format!(
+        r#"{{"id":{},"parent_id":{},"old_parent_id":{}}}"#,
+        nested.films, nested.shows, nested.media
+    );
+    cloud.tell(message("file_move", &value));
+    let (sent, heard) = std::sync::mpsc::channel();
+    cloud.tell(Frame::Barrier(sent));
+    heard.recv_timeout(QUIET).map_err(io::Error::other)?;
+    cloud.release();
+    wait("the file did not follow its folder", || {
+        assert!(!nested.local.join("Films/late.mkv").exists());
+        nested.local.join("Shows/Films/late.mkv").try_exists()
+    })
+}
+
+#[test]
 fn a_file_moved_between_nested_siblings_lists_both_parents_once() -> io::Result<()> {
     let nested = Nested::new()?;
     nested.move_film(nested.films, nested.shows)?;

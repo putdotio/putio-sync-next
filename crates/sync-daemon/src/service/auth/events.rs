@@ -144,9 +144,9 @@ impl Hints {
 
     pub fn affects(&self, affected: impl Fn(u64) -> bool) -> bool {
         let held = self.lock();
-        [&held.collecting, &held.found].into_iter().any(|batch| {
-            batch.everything || batch.items.iter().any(|&(id, _)| affected(id))
-        })
+        [&held.collecting, &held.found]
+            .into_iter()
+            .any(|batch| batch.everything || batch.items.iter().any(|&(id, _)| affected(id)))
     }
 
     fn flush(&self) {
@@ -418,11 +418,7 @@ async fn follow(
             sleep_until(due).await;
             continue;
         }
-        let until = if !batching {
-            silent
-        } else {
-            due.min(silent)
-        };
+        let until = if !batching { silent } else { due.min(silent) };
         let Ok(message) = timeout_at(until, socket.next()).await else {
             continue;
         };
@@ -479,7 +475,11 @@ pub(super) fn before_batch(hints: &Hints, id: u64) -> tokio::runtime::Runtime {
         server.send(Message::Ping(Bytes::new())).await.unwrap();
         assert!(matches!(server.next().await, Some(Ok(Message::Pong(_)))));
         assert!(now.elapsed() < Events::SHIPPED.settle);
-        assert!(hints.poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(
+            hints
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
     });
     clock
 }
