@@ -98,12 +98,19 @@ fn read(path: &Path, limit: u64) -> io::Result<String> {
     Ok(text)
 }
 
-fn write_new(path: &Path, text: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
+fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)?;
+        .open(path)
+}
+
+fn write_new(path: &Path, text: &str) -> io::Result<()> {
+    write_synced(&create_new(path)?, text)
+}
+
+fn write_synced(mut file: &File, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -115,15 +122,25 @@ fn stage_pending(
 ) -> io::Result<()> {
     let id = getrandom::u64().map_err(|_| io::Error::other("Cannot stage settings."))?;
     let staged = pending.with_file_name(format!("config.{id:016x}.tmp"));
-    write_new(&staged, next)?;
-    fs::symlink_metadata(&staged)
-        .and_then(|meta| prepare(meta.ino()))
+    let file = create_new(&staged)?;
+    let still_ours = || -> io::Result<bool> {
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(&staged)?;
+        Ok((opened.dev(), opened.ino()) == (named.dev(), named.ino()))
+    };
+    write_synced(&file, next)
+        .and_then(|()| prepare(file.metadata()?.ino()))
         .and_then(|()| {
+            if !still_ours()? {
+                return Err(io::Error::other(STALE));
+            }
             renameat_with(CWD, &staged, CWD, pending, RenameFlags::NOREPLACE)
                 .map_err(io::Error::from)
         })
         .inspect_err(|_| {
-            let _ = fs::remove_file(&staged);
+            if matches!(still_ours(), Ok(true)) {
+                let _ = fs::remove_file(&staged);
+            }
         })
 }
 
@@ -1628,6 +1645,59 @@ mod tests {
             assert_eq!(fs::read_to_string(&pending)?, mine);
             let checkpoint = fs::read_to_string(root.join("sync.db"))?;
             assert_eq!(checkpoint, format!("1\n{ORIGINAL}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn staging_cleans_up_a_failed_write() -> io::Result<()> {
+        if std::env::var_os("SYNC_TEST_LIMIT_FILE_SIZE").is_none() {
+            let output = std::process::Command::new("sh")
+                .args(["-ec", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "profile::tests::staging_cleans_up_a_failed_write",
+                ])
+                .env("SYNC_TEST_LIMIT_FILE_SIZE", "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let pending = dir.path().join("config.pending");
+        let error = stage_pending(&pending, DEFAULT_CONFIG, |_| unreachable!()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn staging_leaves_a_replacement_alone() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pending = dir.path().join("config.pending");
+        for fail in [true, false] {
+            let mut staged = PathBuf::new();
+            let error = stage_pending(&pending, DEFAULT_CONFIG, |_| {
+                staged = fs::read_dir(dir.path())?.next().unwrap()?.path();
+                fs::remove_file(&staged)?;
+                fs::write(&staged, "mine")?;
+                if fail {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            if fail {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            }
+            assert!(!pending.try_exists()?);
+            let collision = create_new(&staged).unwrap_err();
+            assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&staged)?, "mine");
+            fs::remove_file(staged)?;
         }
         Ok(())
     }
