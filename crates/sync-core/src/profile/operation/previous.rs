@@ -1,4 +1,4 @@
-//! The versions that updates replaced. Each one stays in private storage for 30 days.
+//! Private copies from finished and interrupted updates. Only finished updates expire.
 
 #[cfg(test)]
 mod tests;
@@ -114,7 +114,7 @@ impl Operation {
 
 enum Found {
     Missing,
-    Unreachable,
+    Skip,
     /// Too young.
     Kept,
     /// Seen for the first time.
@@ -145,7 +145,7 @@ impl Profile {
         }
         if self.cleaning.begin(now) {
             self.cleaning.queue = self.journal.previous().into();
-            self.cleaning.retained.extend(self.journal.retained(None));
+            self.cleaning.retained.extend(self.journal.all_retained());
         }
         let mut saves = 0;
         for _ in 0..LOOKS {
@@ -159,7 +159,7 @@ impl Profile {
                 self.find_previous(&op, now)
             };
             match found {
-                Ok(Found::Unreachable) => (),
+                Ok(Found::Skip) => (),
                 Ok(Found::Kept) => {
                     self.cleaning.edited.remove(&op.backup());
                 }
@@ -207,6 +207,7 @@ impl Profile {
     /// The copies of this account that a program edited after an update replaced them, as far as
     /// the last pass knows.
     pub fn edited_versions(&self, account: u64) -> impl Iterator<Item = EditedVersion> {
+        let mut settings = None;
         self.cleaning.edited.values().filter_map(move |edit| {
             let version = &edit.version;
             if version.account != account {
@@ -220,9 +221,9 @@ impl Profile {
             let mut version = version.clone();
             let pair = version.pair.as_ref()?;
             let root = self.bindings.root(account, pair).and_then(|root| root.key().ok());
-            let settings = Self::saved_settings(&self.active, account).ok()?;
+            let settings = settings.get_or_insert_with(|| Self::saved_settings(&self.active, account).ok());
             if root.as_ref() != Some(&edit.root)
-                || settings.pairs.get(pair).is_none_or(|p| p.remote != edit.remote)
+                || settings.as_ref().and_then(|s| s.pairs.get(pair)).is_none_or(|p| p.remote != edit.remote)
             {
                 version.pair = None;
             }
@@ -235,8 +236,8 @@ impl Profile {
         let Change::Replace(old) = op.change else {
             return Err(stale());
         };
-        let Some(folder) = self.private_folder(op)? else {
-            return Ok(Found::Unreachable);
+        let Ok(Some(folder)) = self.private_folder(op) else {
+            return Ok(Found::Skip);
         };
         let mut present = false;
         for (name, staged) in [(op.backup(), false), (op.stage(), true)] {
@@ -271,22 +272,22 @@ impl Profile {
         if !present && matches!(self.private_folder(op), Ok(Some(_))) {
             self.journal.forget_retained(op)?;
         }
-        Ok(Found::Unreachable)
+        Ok(Found::Skip)
     }
 
     fn find_previous(&self, op: &Operation, now: SystemTime) -> io::Result<Found> {
         let Some((old, at)) = op.replaced_version() else {
-            return Ok(Found::Unreachable);
+            return Ok(Found::Skip);
         };
         let Ok(Some(folder)) = self.private_folder(op) else {
-            return Ok(Found::Unreachable);
+            return Ok(Found::Skip);
         };
         let name = op.backup();
         let entry = match statat(&folder, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) if matches!(self.private_folder(op), Ok(Some(_))) => {
                 return Ok(Found::Missing);
             }
-            Err(rustix::io::Errno::NOENT) => return Ok(Found::Unreachable),
+            Err(rustix::io::Errno::NOENT) => return Ok(Found::Skip),
             entry => entry?,
         };
         let stamp = Stamp::of(&entry);

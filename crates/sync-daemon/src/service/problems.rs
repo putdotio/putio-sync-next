@@ -492,8 +492,7 @@ impl Downloads {
         profile: &'a Profile,
         snapshot: &Snapshot,
     ) -> impl Iterator<Item = EditedVersion> + use<'a> {
-        let account = snapshot.folders.as_ref().map(|folders| folders.account);
-        let account = account.filter(|_| !snapshot.stopped);
+        let account = snapshot.account.filter(|_| !snapshot.stopped);
         account.into_iter().flat_map(|account| profile.edited_versions(account))
     }
 

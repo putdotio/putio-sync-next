@@ -153,7 +153,8 @@ impl Downloads {
                 self.reclaimable.insert(op.id.clone());
             }
             Outcome::Dropped => {
-                if !self.reclaimable.remove(&op.id) && op.retained() {
+                self.reclaimable.remove(&op.id);
+                if op.retained() {
                     self.retained.insert(op.id.clone());
                 }
             }
@@ -939,11 +940,13 @@ impl Journal {
         }
     }
 
-    pub(super) fn retained(&self, key: Option<&[u8]>) -> impl Iterator<Item = String> {
-        self.downloads
-            .iter()
-            .filter(move |(scope, _)| key.is_none_or(|key| key == scope.as_slice()))
-            .flat_map(|(_, pair)| pair.retained.iter().cloned())
+    pub(super) fn retained(&self, key: &[u8]) -> impl Iterator<Item = String> {
+        let pair = self.downloads.get(key).into_iter();
+        pair.flat_map(|pair| pair.retained.iter().cloned())
+    }
+
+    pub(super) fn all_retained(&self) -> impl Iterator<Item = String> {
+        self.downloads.values().flat_map(|pair| pair.retained.iter().cloned())
     }
 
     pub(super) fn forget_retained(&mut self, op: &Operation) -> io::Result<()> {

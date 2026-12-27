@@ -512,7 +512,7 @@ impl Profile {
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
         let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
-        self.cleaning.retained.extend(self.journal.retained(Some(&key)));
+        self.cleaning.retained.extend(self.journal.retained(&key));
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
