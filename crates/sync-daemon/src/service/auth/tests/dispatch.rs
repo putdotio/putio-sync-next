@@ -10,15 +10,30 @@ fn owner(api: &Server, vault: &Memory) -> Owner {
 
 #[test]
 fn queued_download_waits_for_a_fresh_listing() -> io::Result<()> {
-    exercise_queue(false)
+    exercise_queue(Queue::Failure { late: false })
 }
 
 #[test]
 fn a_worker_finishing_after_a_failed_comparison_stays_private() -> io::Result<()> {
-    exercise_queue(true)
+    exercise_queue(Queue::Failure { late: true })
 }
 
-fn exercise_queue(late: bool) -> io::Result<()> {
+#[test]
+fn a_message_before_settlement_keeps_the_stage_private() -> io::Result<()> {
+    exercise_queue(Queue::Hint { during: false })
+}
+
+#[test]
+fn a_message_during_comparison_leaves_a_start_before_the_next_check() -> io::Result<()> {
+    exercise_queue(Queue::Hint { during: true })
+}
+
+enum Queue {
+    Failure { late: bool },
+    Hint { during: bool },
+}
+
+fn exercise_queue(order: Queue) -> io::Result<()> {
     use crate::service::{Inbox, downloads};
     use tokio::runtime::Runtime;
 
@@ -28,8 +43,8 @@ fn exercise_queue(late: bool) -> io::Result<()> {
         item["crc32"] = json!("00000000");
         item
     };
-    let listing = || {
-        let files = [empty(2, "first"), empty(3, "second")];
+    let listing = |first| {
+        let files = [empty(2, first), empty(3, "second")];
         ok(
             ROOT,
             &json!({"status":"OK","parent":null,"cursor":null,"files":files}).to_string(),
@@ -44,17 +59,30 @@ fn exercise_queue(late: bool) -> io::Result<()> {
     let mut replies = vec![
         ok(VALIDATE, USER),
         ok(VALIDATE, USER),
-        listing(),
+        listing("first"),
         ok(VALIDATE, USER),
         ok(VALIDATE, USER),
-        listing(),
+        listing("first"),
         ok(VALIDATE, USER),
         account(),
-        ok(VALIDATE, USER),
-        reply(ROOT, 400, "cannot list"),
     ];
-    for _ in 0..3 + usize::from(late) {
-        replies.extend([ok(VALIDATE, USER), listing(), ok(VALIDATE, USER), account()]);
+    let listings = if let Queue::Failure { late } = order {
+        replies.extend([ok(VALIDATE, USER), reply(ROOT, 400, "cannot list")]);
+        3 + usize::from(late)
+    } else {
+        1
+    };
+    let first = match order {
+        Queue::Hint { during: false } => "moved",
+        _ => "first",
+    };
+    for _ in 0..listings {
+        replies.extend([
+            ok(VALIDATE, USER),
+            listing(first),
+            ok(VALIDATE, USER),
+            account(),
+        ]);
     }
     let api = Server::new(replies);
     let vault = Memory::default();
@@ -85,7 +113,20 @@ fn exercise_queue(late: bool) -> io::Result<()> {
         user.dispatch(&mut profile, &root, confirmation(preview))
             .await
     })?;
-    downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    let listener = tokio::runtime::Builder::new_current_thread().build()?;
+    user.listen(Some(Events::SHIPPED), &listener);
+    if let Queue::Failure { late } = order {
+        downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    } else if let Queue::Hint { during } = order {
+        let hints = user.hints().unwrap().clone();
+        let post = || {
+            hints.post(events::Found {
+                items: [(2, Some(0))].into(),
+                ..Default::default()
+            })
+        };
+        downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, post)?;
+    }
     api.done();
     Ok(())
 }
