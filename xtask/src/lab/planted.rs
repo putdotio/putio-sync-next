@@ -75,6 +75,7 @@ struct Bug {
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
 const QUEUED: &str =
     "service::downloads::a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup";
+const RELIST: &str = "service::auth::tests::dispatch::an_unsuccessful_listing_ends_the_move_sweep";
 const FILES: &str = "local files are never lost";
 const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
@@ -103,6 +104,30 @@ const ACCESS: &str =
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: FILES,
+        name: "a failed listing keeps a move confirmation",
+        file: DOWNLOADS,
+        from: "profile.end_move_sweep(account, name);",
+        to: "",
+        catch: Catch::Daemon(RELIST),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an interrupted listing keeps a move confirmation",
+        file: DOWNLOADS,
+        from: "if !pair.fresh()\n            && let Some((account, _))",
+        to: "if pair.checks.failures > 0 && let Some((account, _))",
+        catch: Catch::Daemon(RELIST),
+    },
+    Bug {
+        breaks: "a successful listing keeps the current batch of move checks",
+        name: "a successful listing discards a move confirmation",
+        file: DOWNLOADS,
+        from: "if !pair.fresh()\n            && let Some((account, _))",
+        to: "if let Some((account, _))",
+        catch: Catch::Daemon(RELIST),
+    },
     Bug {
         breaks: WAIT,
         name: "a long comparison loses every start to the next listing",

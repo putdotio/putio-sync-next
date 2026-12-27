@@ -727,6 +727,11 @@ impl Profile {
         self.reads.busy()
     }
 
+    /// A failed or interrupted listing ends this pair's batch of move checks.
+    pub fn end_move_sweep(&self, account: u64, pair: &str) {
+        self.reads.end_sweep(account, pair);
+    }
+
     pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
         Self::saved_settings(&self.active, account)?
             .pairs

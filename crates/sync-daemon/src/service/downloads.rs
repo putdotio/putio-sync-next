@@ -779,6 +779,11 @@ impl Downloads {
             }
             Err(_) => (),
         }
+        if !pair.fresh()
+            && let Some((account, _)) = self.current
+        {
+            profile.end_move_sweep(account, name);
+        }
         self.quiet = Instant::now() + start.elapsed();
         Ok(())
     }
@@ -1305,5 +1310,74 @@ pub(super) fn exercise_queued_download(
     }
     let worker = downloads.running.values().next().unwrap();
     assert_eq!(queued.front(), Some(&Next::Download(worker.file)));
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum Relist {
+    Success,
+    Failure,
+    Interrupted,
+}
+
+#[cfg(test)]
+pub(super) fn exercise_move(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    relist: Relist,
+) -> io::Result<()> {
+    let schedule = Schedule::SHIPPED;
+    let mut downloads = Downloads::new(Some(schedule));
+    downloads.reload(profile, 7)?;
+    let local = downloads.pairs["films"].settings.local.clone();
+    let old = local.join("old");
+    let new = local.join("new");
+    assert_eq!(std::fs::read(&old)?, b"one");
+    let idle = |profile: &Profile| {
+        let deadline = Instant::now() + SHORT;
+        while profile.reading() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+    assert!(downloads.pairs["films"].reading);
+    idle(profile);
+    downloads.pairs.get_mut("films").unwrap().check = Instant::now();
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    match relist {
+        Relist::Success => assert!(pair.fresh()),
+        Relist::Failure => assert_eq!(pair.checks.failures, 1),
+        Relist::Interrupted => {
+            assert!(!pair.fresh());
+            assert_eq!(pair.checks.failures, 0);
+            assert!(matches!(
+                inbox.deferred.borrow().front(),
+                Some((sync_client::Command::Stop, _))
+            ));
+        }
+    }
+    if !matches!(relist, Relist::Success) {
+        pair.checks.until = None;
+        downloads.quiet = Instant::now();
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        assert!(downloads.pairs["films"].fresh());
+    }
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    if !matches!(relist, Relist::Success) {
+        assert!(
+            old.exists() && !new.exists(),
+            "used a stale move confirmation"
+        );
+        assert!(downloads.pairs["films"].reading);
+        idle(profile);
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    }
+    assert_eq!(std::fs::read(new)?, b"one");
     Ok(())
 }
