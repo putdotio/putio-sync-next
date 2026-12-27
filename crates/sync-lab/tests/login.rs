@@ -201,7 +201,11 @@ impl Login {
             thread::sleep(Duration::from_millis(200));
         }
         let starts = looks()? - before;
-        assert!(starts <= 1, "a stopped service started {starts} times");
+        if login {
+            assert_eq!(starts, 1, "the login service must read the saved Stop once");
+        } else {
+            assert!(starts <= 1, "a stopped service started {starts} times");
+        }
         assert_eq!(self.cli(&["status"])?, off(OFF));
         Ok(())
     }
