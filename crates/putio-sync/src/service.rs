@@ -628,10 +628,19 @@ impl Service {
     /// Send one command, and start the service if none runs. A command that may have arrived is
     /// never sent again.
     pub fn send(&self, command: Command) -> Result<Snapshot, Failure> {
-        match call(&self.profile, command.clone()) {
+        self.send_with_progress(command, |_| {})
+    }
+
+    pub fn send_with_progress(
+        &self,
+        command: Command,
+        mut show: impl FnMut(usize),
+    ) -> Result<Snapshot, Failure> {
+        let mut send = |command| sync_client::call_with_progress(&self.profile, command, &mut show);
+        match send(command.clone()) {
             Err(error) if unreached(&error) => {
                 self.join()?;
-                Ok(call(&self.profile, command)?)
+                Ok(send(command)?)
             }
             Err(error) => Err(self.explain(error)),
             Ok(snapshot) => Ok(snapshot),

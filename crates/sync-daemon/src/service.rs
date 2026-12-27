@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
@@ -19,6 +19,11 @@ use sync_core::profile::{Deadlines, Profile, SavePhase};
 
 const READERS: usize = 32;
 const BEAT: Duration = Duration::from_secs(5);
+
+// Only the Add request that owns the listing can send its counts.
+tokio::task_local! {
+    static LISTING: Cell<Option<(usize, usize)>>;
+}
 
 mod auth;
 pub use auth::Network;
@@ -359,18 +364,23 @@ fn serve(
                 let _ = profile.refresh();
             }
             let limits = profile.deadlines();
+            let adding = matches!(command, Command::Add { .. });
             let work = owner.dispatch(&mut profile, root, command);
-            let result = runtime
-                .block_on(attend(&inbox, Some(response), &pending, &limits, work))
-                .map_err(str::to_owned)
-                .and_then(|result| {
-                    result.map_err(|error| {
-                        // Look often from now on, because the user can restore the folder.
-                        let lost = planned.filter(|_| auth::is_gone(&error));
-                        lost.iter().for_each(|name| fetches.check_now(name));
-                        error.to_string()
-                    })
-                });
+            let attended = attend(&inbox, Some(response), &pending, &limits, work);
+            let result = if adding {
+                runtime.block_on(LISTING.scope(Cell::new(None), attended))
+            } else {
+                runtime.block_on(attended)
+            }
+            .map_err(str::to_owned)
+            .and_then(|result| {
+                result.map_err(|error| {
+                    // Look often from now on, because the user can restore the folder.
+                    let lost = planned.filter(|_| auth::is_gone(&error));
+                    lost.iter().for_each(|name| fetches.check_now(name));
+                    error.to_string()
+                })
+            });
             match (&result, &again) {
                 (Ok(_), Some((name, true))) => fetches.retry(name),
                 (Ok(_), Some((name, false))) => fetches.check_now(name),
@@ -802,6 +812,8 @@ async fn attend_or_yield<T>(
     let mut work = std::pin::pin!(work);
     let mut beat = tokio::time::interval(BEAT);
     beat.reset();
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = None;
     loop {
         let event = poll_fn(|cx| {
             if let Poll::Ready(result) = work.as_mut().poll(cx) {
@@ -818,8 +830,20 @@ async fn attend_or_yield<T>(
             Event::Client(request) => request,
             Event::Beat => {
                 inbox.beat();
-                if client.as_mut().is_some_and(|client| client.beat().is_err()) {
-                    return Err("Cancelled because the client left.");
+                if let Some(client) = client.as_mut() {
+                    let count = LISTING
+                        .try_with(Cell::get)
+                        .ok()
+                        .flatten()
+                        .map(|(items, _)| items);
+                    let sent = match count {
+                        Some(items) if last != Some(items) => {
+                            last = Some(items);
+                            client.listing(items)
+                        }
+                        _ => client.beat(),
+                    };
+                    sent.map_err(|_| "Cancelled because the client left.")?;
                 }
                 continue;
             }

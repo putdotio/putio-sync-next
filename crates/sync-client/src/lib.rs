@@ -17,7 +17,7 @@ pub const NOT_OPEN: &str = "does not open yet.";
 #[cfg(unix)]
 pub use unix::{
     LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
-    check_profile, process, received, request, respond,
+    call_with_progress, check_profile, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -519,7 +519,16 @@ mod unix {
         }
     }
 
-    fn exchange(mut stream: UnixStream, command: Command) -> io::Result<Snapshot> {
+    fn exchange(stream: UnixStream, command: Command) -> io::Result<Snapshot> {
+        exchange_with(stream, command, |_| {})
+    }
+
+    fn exchange_with(
+        mut stream: UnixStream,
+        command: Command,
+        show: impl FnMut(usize),
+    ) -> io::Result<Snapshot> {
+        let adding = matches!(command, Command::Add { .. });
         let ends = matches!(command, Command::End);
         send(&mut stream, command).map_err(ended)?;
         let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
@@ -528,7 +537,11 @@ mod unix {
             deadline: Instant::now() + idle,
             idle: Some(idle),
         };
-        let reply = wire::receive::<Reply>(&mut stream)?;
+        let reply = if adding {
+            wire::addition(&mut stream, show)?
+        } else {
+            wire::receive::<Reply>(&mut stream)?
+        };
         // The system closes the connection when the process of the service ends.
         while ends && stream.read(&mut [0]).is_ok_and(|count| count > 0) {}
         reply.map_err(io::Error::other)
@@ -536,6 +549,14 @@ mod unix {
 
     pub fn call(profile: &Path, command: Command) -> io::Result<Snapshot> {
         exchange(connect(profile)?, command)
+    }
+
+    pub fn call_with_progress(
+        profile: &Path,
+        command: Command,
+        show: impl FnMut(usize),
+    ) -> io::Result<Snapshot> {
+        exchange_with(connect(profile)?, command, show)
     }
 
     fn peer(stream: &UnixStream) -> io::Result<i32> {
@@ -581,6 +602,10 @@ mod unix {
         /// Tell the client that its command is still running.
         pub fn beat(&mut self) -> io::Result<()> {
             io::Write::write_all(&mut self.0, b" ")
+        }
+
+        pub fn listing(&mut self, count: usize) -> io::Result<()> {
+            send(&mut self.0, wire::Frame::Listing(count))
         }
 
         pub fn reply(mut self, reply: Reply) -> io::Result<()> {

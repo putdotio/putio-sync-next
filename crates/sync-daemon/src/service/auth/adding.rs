@@ -7,7 +7,9 @@ use putio_sdk::FileId;
 use std::io;
 use std::path::Path;
 use sync_client::{Answer, Changed, Refusal, Removal, Review};
-use sync_core::folders::{Mode, Pair, access, is_waiting, named, place, refused_pair};
+use sync_core::folders::{
+    Limit, Mode, Pair, access, grouped, is_waiting, named, place, refused_pair,
+};
 use sync_core::profile::{Profile, Waiting};
 
 /// Say which folder pair a refusal is about, if it is known.
@@ -19,6 +21,24 @@ fn of_pair(name: Option<String>, reason: Refusal) -> Refusal {
         },
         None => reason,
     }
+}
+
+fn warnings(limit: Limit, items: usize, folders: usize, here: usize) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (place, count, most, unit) in [
+        ("On put.io", items, limit.items, "items"),
+        ("Here", here, limit.items, "items"),
+        ("On put.io", folders, limit.folders, "folders"),
+    ] {
+        if count >= (most * 4).div_ceil(5) {
+            warnings.push(format!(
+                "{place}: {} {unit}. The limit for add is {}.",
+                grouped(count),
+                grouped(most)
+            ));
+        }
+    }
+    warnings
 }
 
 impl Owner {
@@ -43,7 +63,23 @@ impl Owner {
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
         match profile.add(catalog, remote, local) {
-            Ok(added) => Ok(Answer::Add(addition(catalog, added))),
+            Ok(added) => {
+                let mut added = addition(catalog, added);
+                if let Ok(Some((items, folders))) =
+                    super::super::LISTING.try_with(|count| count.get())
+                {
+                    let proposal = profile.proposal(&added.token).ok_or_else(changed)?;
+                    let here = proposal
+                        .preview
+                        .observations
+                        .iter()
+                        .filter(|item| item.remote_id.is_none())
+                        .count();
+                    let auth = self.auth.as_ref().ok_or_else(signed_out)?;
+                    added.warnings = warnings(auth.transport.limits.new, items, folders, here);
+                }
+                Ok(Answer::Add(added))
+            }
             Err(error) => refusal(error).map(Answer::Refused),
         }
     }

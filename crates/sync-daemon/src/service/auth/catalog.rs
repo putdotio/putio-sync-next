@@ -279,6 +279,7 @@ impl Auth {
         self.unknown.clear();
         let mut tree = Tree::default();
         let limits = self.transport.limits;
+        let _ = super::super::LISTING.try_with(|count| count.set(Some((0, 0))));
         let mut budgets = vec![Budget::new(limits.new)];
         let mut expand = HashMap::new();
         let mut needed = HashSet::new();
@@ -432,6 +433,10 @@ impl Auth {
                 {
                     return Err(too_large(&tree, parent, excess));
                 }
+            }
+            if let Some(at) = listing {
+                let _ =
+                    super::super::LISTING.try_with(|count| count.set(Some(budgets[at].counts())));
             }
             if !children.is_empty() {
                 return Err(incomplete());
