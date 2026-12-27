@@ -963,8 +963,6 @@ impl Profile {
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
-        // This does not write config.toml, so an edit can wait.
-        let _ = self.refresh();
         let (settings, statuses) = self.folder_status(catalog)?;
         let status = statuses
             .into_iter()
@@ -976,12 +974,14 @@ impl Profile {
             }
             catalog.check_locations(&settings)?;
         }
-        if paused == status.paused {
-            return Ok(());
-        }
-        if paused {
+        if paused && !status.paused {
             let account = catalog.account();
             self.return_files(|of| of.account == account && of.pair == name)?;
+        }
+        // Taking an edit advances the revision. Wait until no reader can defer this command.
+        let _ = self.refresh();
+        if paused == status.paused {
+            return Ok(());
         }
         let mut bindings = self.bindings.clone();
         bindings.pause(catalog.account(), name, paused)?;

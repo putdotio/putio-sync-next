@@ -70,7 +70,12 @@ fn settings_wait_for_a_reader_and_stop_can_cancel_before_save() -> io::Result<()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let held = settings::hold().await;
+            let (entered, opening) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            settings::before_open(move || {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
             let root = &pair.root;
             let listener = crate::service::listen(root)?;
             listener.set_nonblocking(true)?;
@@ -80,11 +85,10 @@ fn settings_wait_for_a_reader_and_stop_can_cancel_before_save() -> io::Result<()
             let client = {
                 let work = owner.dispatch(&mut profile, root, command);
                 let mut waiting = std::pin::pin!(attend(&inbox, None, &pending, &limits, work));
-                std::future::poll_fn(|cx| {
-                    assert!(waiting.as_mut().poll(cx).is_pending());
-                    std::task::Poll::Ready(())
-                })
-                .await;
+                tokio::select! {
+                    result = &mut waiting => panic!("Settings finished before open: {result:?}"),
+                    opened = tokio::time::timeout(Duration::from_secs(5), opening) => opened?.unwrap(),
+                }
                 let path = root.clone();
                 let client = tokio::task::spawn_blocking(move || {
                     let status = sync_client::call(&path, Command::Snapshot)?;
@@ -99,7 +103,7 @@ fn settings_wait_for_a_reader_and_stop_can_cancel_before_save() -> io::Result<()
             assert!(matches!(stop, Command::Stop));
             response.reply(Ok(owner.dispatch(&mut profile, root, stop).await?))?;
             assert!(client.await??.stopped);
-            drop(held);
+            release.send(()).unwrap();
             Ok::<_, io::Error>(())
         })?;
         drop(profile);

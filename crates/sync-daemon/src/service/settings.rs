@@ -8,8 +8,13 @@ use tokio::sync::{Semaphore, oneshot};
 static SLOT: Semaphore = Semaphore::const_new(1);
 
 #[cfg(test)]
-pub(super) async fn hold() -> tokio::sync::SemaphorePermit<'static> {
-    SLOT.acquire().await.unwrap()
+thread_local! {
+    static BEFORE_OPEN: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn before_open(gate: impl FnOnce() + Send + 'static) {
+    BEFORE_OPEN.set(Some(Box::new(gate)));
 }
 
 pub(super) async fn handle(
@@ -40,10 +45,16 @@ pub(super) async fn check(profile: &Profile, read: SettingsRead) -> io::Result<(
     // A cancelled command can leave a system read in progress. Keep its slot until it returns.
     let permit = SLOT.acquire().await.map_err(io::Error::other)?;
     let (send, receive) = oneshot::channel();
+    #[cfg(test)]
+    let gate = BEFORE_OPEN.take();
     std::thread::Builder::new()
         .name("settings".into())
         .spawn(move || {
             let _permit = permit;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate();
+            }
             let result = read.check(|| send.is_closed());
             let _ = send.send(result);
         })?;

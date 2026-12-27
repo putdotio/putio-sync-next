@@ -75,6 +75,10 @@ fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
 impl Seen {
     pub(crate) const CAPACITY: usize = 1024;
 
+    pub(crate) fn identity(dir: &File, name: &str) -> io::Result<Option<(u64, u64, Stamp)>> {
+        Ok(look(dir, name)?.map(|((device, inode), stamp)| (device, inode, stamp)))
+    }
+
     pub(crate) fn learn(&self, reading: Reading) {
         let mut seen = self.0.borrow_mut();
         let next = seen.next;

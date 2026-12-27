@@ -111,15 +111,12 @@ impl Profile {
                 let name = item.path.file_name().and_then(|name| name.to_str());
                 let found = folders::descendant(&dir, above)
                     .and_then(|dir| self.settings_receipt(&dir, name.unwrap_or_default()));
-                match found {
-                    Ok(found) => other.is_none_or(|other| other == id) && found == Some(*file),
-                    Err(error) => {
-                        if super::SettingsRead::needed(&error) {
-                            pending = Some(error);
-                        }
-                        false
-                    }
+                if found.as_ref().is_err_and(super::SettingsRead::needed) {
+                    pending = found.err();
+                    return false;
                 }
+                other.is_none_or(|other| other == id)
+                    && found.is_ok_and(|found| found == Some(*file))
             };
             all.retain(|item| {
                 let new = item.pair == *name && item.remote_id.is_none();

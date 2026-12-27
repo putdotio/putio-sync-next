@@ -702,6 +702,42 @@ fn settings_recovery_never_reads_on_the_owner() -> io::Result<()> {
 }
 
 #[test]
+fn settings_report_an_open_failure_from_the_worker() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let before = pair.profile.current()?;
+    let backup = pair.private(&format!("{request}.previous"));
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o000))?;
+    let result = pair.profile.pause(&pair.catalog, before.0, "films", true);
+    let read = result.unwrap_err().downcast::<super::SettingsRead>()?;
+    let error = pair.check(read).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(pair.profile.current()?, before);
+    assert!(pair.profile.operation(7, &request)?.claimed());
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))?;
+    pair.pause_for_update()?;
+    assert_eq!(std::fs::read(backup)?, b"old");
+    Ok(())
+}
+
+#[test]
+fn settings_pause_keeps_a_pending_limit_but_rejects_a_stale_revision() -> io::Result<()> {
+    let (mut pair, _) = Pair::interrupted(true, Boundary::Installed)?;
+    let (revision, limit) = pair.profile.current()?;
+    let config = pair.private("config.toml");
+    let edited = format!("download_limit_kib = {}\n{}", limit + 1, pair.films());
+    std::fs::write(&config, &edited)?;
+    pair.pause_for_update()?;
+    assert_eq!(pair.profile.current()?, (revision + 2, limit + 1));
+    assert_eq!(std::fs::read_to_string(config)?, edited);
+    let stale = pair.profile.pause(&pair.catalog, revision, "films", false);
+    assert_eq!(stale.unwrap_err().to_string(), crate::limit::STALE);
+    assert!(pair.profile.download_pairs(7)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn settings_recheck_the_preview_and_files_after_a_worker_returns() -> io::Result<()> {
     let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
     let (revision, limit) = pair.profile.current()?;
@@ -721,7 +757,10 @@ fn settings_recheck_the_preview_and_files_after_a_worker_returns() -> io::Result
     let text = std::fs::read_to_string(&config)?;
     let edit = format!("{text}exclude = ['a']\n");
     std::fs::write(&config, &edit)?;
-    pair.check(read)?;
+    assert!(
+        pair.check(read).is_err(),
+        "the backup was replaced before open"
+    );
     assert!(pair.apply(&token).is_err());
     assert_eq!(pair.profile.current()?.0, revision);
     assert_eq!(std::fs::read_to_string(&config)?, edit);
