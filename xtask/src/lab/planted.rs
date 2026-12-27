@@ -1809,8 +1809,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "autostart on keeps a service that systemd does not start",
         file: REACH,
-        from: "let result = if running {\n            self.hand_over()",
-        to: "let result = if running {\n            self.install()",
+        from: "failure = login.remove().err()",
+        to: "failure = Ok::<(), Failure>(()).err()",
         catch: Catch::Test("autostart", "autostart_on_leaves_no_service_that_systemd_does_not_start"),
     },
     Bug {

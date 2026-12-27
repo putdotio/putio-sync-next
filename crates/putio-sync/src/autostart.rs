@@ -86,6 +86,45 @@ pub struct Autostart {
     user: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Permissions {
+    pub mask: Option<libc::mode_t>,
+    #[cfg(target_os = "linux")]
+    running: Option<u32>,
+    #[cfg(target_os = "linux")]
+    upgrade: bool,
+}
+
+impl Permissions {
+    pub fn upgrade(pid: i32) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                mask: Some(manager::terminal() | manager::daemon(pid)),
+                running: None,
+                upgrade: true,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = pid;
+            Self::default()
+        }
+    }
+
+    pub fn private(self) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                mask: Some(self.mask.unwrap_or_else(manager::terminal) | 0o077),
+                ..self
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self
+    }
+}
+
 fn write(path: &Path, text: &str) -> io::Result<()> {
     let folder = path.parent().ok_or(io::ErrorKind::NotFound)?;
     DirBuilder::new()
@@ -172,7 +211,7 @@ impl Autostart {
     pub fn state(&self) -> State {
         match fs::read(&self.file) {
             Ok(text) if text.is_empty() && cfg!(target_os = "linux") => State::Masked,
-            Ok(text) if text == self.text.as_bytes() => {
+            Ok(text) if manager::same(&text, &self.text) => {
                 if !manager::enabled(self) {
                     State::Disabled
                 } else if manager::refuses(self) {
@@ -208,7 +247,7 @@ impl Autostart {
         match self.state() {
             State::Masked => format!("The start at login is off. {}", manager::masked()),
             _ if self.is_off() => manager::OFF.into(),
-            State::Outdated => "The start at login is on, but for an earlier place of Sync. To repair it, run: putio-sync start".into(),
+            State::Outdated => "The start at login is on, but its settings are outdated. To repair it, run: putio-sync start".into(),
             State::Refused => format!("The start at login does not work, because {}", manager::odd(self)),
             _ => ON.into(),
         }
@@ -242,9 +281,47 @@ impl Autostart {
     }
 
     /// Register the service from the next login on. This never starts or ends a daemon.
-    pub(crate) fn register(&self) -> Result<Runs, Failure> {
+    pub(crate) fn register(&self, permissions: Permissions) -> Result<Runs, Failure> {
         let runs = self.check()?;
-        self.write()?;
+        let save = |value| self.save(value, false).map_err(|e| self.write_error(e));
+        #[cfg(target_os = "linux")]
+        {
+            let new = !self.file.try_exists().map_err(|e| self.write_error(e))?;
+            let stopped = !new && permissions.running.is_none();
+            let protected = if stopped {
+                manager::include_saved(self, permissions).map_err(|e| self.write_error(e))?
+            } else {
+                permissions
+            };
+            let failed =
+                "Sync could not reload its service. Try again with \"putio-sync autostart on\".";
+            save(protected)?;
+            if !manager::reload() {
+                if new {
+                    fs::remove_file(&self.file).map_err(|e| self.write_error(e))?;
+                }
+                return Err(Failure::Failed(failed.into()));
+            }
+            // Only an explicit registration while stopped can relax an existing unit.
+            let relaxing = protected.mask != permissions.mask;
+            if relaxing {
+                save(permissions)?;
+                if !manager::reload() {
+                    save(protected)?;
+                    return Err(Failure::Failed(failed.into()));
+                }
+            }
+            if stopped {
+                let enabled = manager::register(self);
+                if relaxing && enabled.is_err() {
+                    save(protected)?;
+                    manager::reload();
+                }
+                return enabled.map(|()| runs);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        save(permissions)?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
         })?;
@@ -261,29 +338,76 @@ impl Autostart {
         Runs::Refused(manager::refused(self))
     }
 
-    /// End the daemon of this service until the next launch or login, which use this program.
+    /// End the daemon without asking it another question.
     pub(crate) fn halt(&self) {
-        self.repair();
         manager::halt(self);
     }
 
-    fn write(&self) -> Result<(), Failure> {
-        write(&self.file, &self.text).map_err(|error| {
-            let path = self.file.display();
-            Failure::Failed(format!(
-                "Sync cannot start at login. It cannot write \"{path}\". {}",
-                reason(&error)
-            ))
-        })
+    pub(crate) fn permissions(&self, repair: bool) -> Result<Permissions, Failure> {
+        #[cfg(target_os = "linux")]
+        {
+            manager::permissions(self, repair).map_err(|error| self.write_error(error))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = repair;
+            Ok(Permissions::default())
+        }
+    }
+
+    fn for_launch(&self, handover: Option<Permissions>) -> Result<Permissions, Failure> {
+        let Some(permissions) = handover else {
+            return self.permissions(true);
+        };
+        #[cfg(target_os = "linux")]
+        if permissions.upgrade {
+            return manager::include_saved(self, permissions)
+                .map_err(|error| self.write_error(error));
+        }
+        Ok(permissions)
+    }
+
+    fn save(&self, permissions: Permissions, repair: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            manager::save(self, permissions, repair)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (permissions, repair);
+            write(&self.file, &self.text)
+        }
+    }
+
+    fn write_error(&self, error: io::Error) -> Failure {
+        let path = self.file.display();
+        Failure::Failed(format!(
+            "Sync cannot start at login. It cannot write \"{path}\". {}",
+            reason(&error)
+        ))
     }
 
     /// Name the current program and profile. A missing service stays missing. A failure is only a
     /// warning, because Sync itself works without the start at login.
-    pub(crate) fn repair(&self) -> bool {
-        if self.state() != State::Outdated {
+    pub(crate) fn repair(&self, permissions: Option<Permissions>) -> bool {
+        let state = self.state();
+        #[cfg(target_os = "linux")]
+        let upgrade = permissions.is_some_and(|p| p.upgrade)
+            && matches!(state, State::Installed | State::Disabled | State::Refused);
+        #[cfg(target_os = "macos")]
+        let upgrade = false;
+        if state != State::Outdated && !upgrade {
             return true;
         }
-        let written = write(&self.file, &self.text);
+        let launching = permissions.is_some();
+        let permissions = match permissions.map_or_else(|| self.permissions(true), Ok) {
+            Ok(permissions) => permissions,
+            Err(failure) => {
+                eprintln!("Warning: {}", failure.text());
+                return false;
+            }
+        };
+        let written = self.save(permissions, true);
         if let Err(error) = &written {
             static ONCE: Once = Once::new();
             let path = self.file.display();
@@ -294,8 +418,7 @@ impl Autostart {
                 );
             });
         }
-        manager::reload();
-        written.is_ok()
+        written.is_ok() && (launching || manager::reload())
     }
 
     /// End the start at login. A running daemon goes on.
@@ -319,10 +442,21 @@ impl Autostart {
         }
     }
 
-    /// Start the daemon as the login does, so that it starts again after a crash. `false` when
-    /// the system cannot do it now.
-    pub(crate) fn launch(&self) -> bool {
-        self.repair() && manager::start(self)
+    /// On failure the caller launches the daemon with the same permissions.
+    pub(crate) fn launch(&self, handover: Option<Permissions>) -> Result<(), Permissions> {
+        let permissions = self.for_launch(handover).map_err(|failure| {
+            eprintln!("Warning: {}", failure.text());
+            handover.unwrap_or_default().private()
+        })?;
+        #[cfg(target_os = "linux")]
+        let registered = handover.is_some() && !permissions.upgrade;
+        #[cfg(target_os = "macos")]
+        let registered = false;
+        // Even a current unit on disk can have an older copy in systemd.
+        if !registered && (!self.repair(Some(permissions)) || !manager::reload()) {
+            return Err(permissions);
+        }
+        manager::start(self).then_some(()).ok_or(permissions)
     }
 }
 
@@ -396,6 +530,10 @@ mod manager {
         )
     }
 
+    pub fn same(file: &[u8], wanted: &str) -> bool {
+        file == wanted.as_bytes()
+    }
+
     pub const OFF: &str = NOT_YET;
     const NOT_YET: &str = "The start at login is not available on macOS yet.";
 
@@ -453,7 +591,9 @@ mod manager {
         }
     }
 
-    pub fn reload() {}
+    pub fn reload() -> bool {
+        true
+    }
 
     pub fn start(service: &Autostart) -> bool {
         let target = target(service);
@@ -486,7 +626,7 @@ mod manager {
 
 #[cfg(target_os = "linux")]
 mod manager {
-    use super::{Autostart, Failure, ask, label, quiet, tool};
+    use super::{Autostart, Failure, Permissions, ask, label, quiet, tool};
     use crate::service::unreached;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -503,11 +643,107 @@ mod manager {
         text.replace('%', "%%")
     }
 
+    /// systemd starts a service with a umask of its own, so the unit names the one of the user.
+    const UMASK: &str = "UMask=";
+
+    fn umask(status: &str) -> u32 {
+        fs::read_to_string(status)
+            .ok()
+            .and_then(|text| {
+                let mask = text.lines().find_map(|line| line.strip_prefix("Umask:"))?;
+                u32::from_str_radix(mask.trim(), 8).ok()
+            })
+            .unwrap_or(0o077)
+    }
+
+    pub fn terminal() -> u32 {
+        umask("/proc/self/status")
+    }
+
+    pub fn daemon(pid: i32) -> u32 {
+        umask(&format!("/proc/{pid}/status"))
+    }
+
+    pub fn permissions(service: &Autostart, repair: bool) -> std::io::Result<Permissions> {
+        let running = match sync_client::process(&service.profile) {
+            Ok(pid) => Some(daemon(pid)),
+            Err(error) if unreached(&error) => None,
+            Err(_) => Some(0o077),
+        };
+        let permissions = Permissions {
+            mask: Some(terminal() | running.unwrap_or_default()),
+            running,
+            upgrade: false,
+        };
+        if repair || running.is_some() {
+            include_saved(service, permissions)
+        } else {
+            Ok(permissions)
+        }
+    }
+
+    pub fn include_saved(
+        service: &Autostart,
+        mut permissions: Permissions,
+    ) -> std::io::Result<Permissions> {
+        let old = match fs::read_to_string(&service.file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(permissions),
+            Err(error) => return Err(error),
+        };
+        let mask = permissions.mask.get_or_insert(0o077);
+        for value in old.lines().filter_map(|line| line.strip_prefix(UMASK)) {
+            *mask |= u32::from_str_radix(value, 8).unwrap_or(0o077) & 0o777;
+        }
+        Ok(permissions)
+    }
+
+    pub fn save(
+        service: &Autostart,
+        permissions: Permissions,
+        repair: bool,
+    ) -> std::io::Result<()> {
+        let mask = permissions.mask.unwrap_or(0o077);
+        let text = unit_text(&service.program, &service.profile.to_string_lossy(), mask);
+        super::write(&service.file, &text)?;
+        if permissions.running.is_some_and(|current| current != mask)
+            && (repair || service.running())
+        {
+            eprintln!(
+                "Sync is still running with the old file permissions. To use the new permissions, run \"putio-sync stop\" and then \"putio-sync start\"."
+            );
+        }
+        Ok(())
+    }
+
+    /// Another terminal can have another umask, which is no reason to repair the unit.
+    pub fn same(file: &[u8], wanted: &str) -> bool {
+        fn setting(line: &str) -> &str {
+            if let Some(mask) = line.strip_prefix(UMASK).and_then(|s| s.strip_suffix('\n'))
+                && mask.len() == 4
+                && mask.bytes().all(|b| matches!(b, b'0'..=b'7'))
+            {
+                return UMASK;
+            }
+            line
+        }
+        std::str::from_utf8(file).is_ok_and(|file| {
+            file.split_inclusive('\n')
+                .map(setting)
+                .eq(wanted.split_inclusive('\n').map(setting))
+        })
+    }
+
     /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
     /// 203 when it cannot run the program, and would try a deleted one again without end.
     pub fn text(program: &str, profile: &str) -> String {
+        unit_text(program, profile, 0)
+    }
+
+    fn unit_text(program: &str, profile: &str, mask: u32) -> String {
+        let umask = format!("{UMASK}{mask:04o}\n");
         format!(
-            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=put.io Sync\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\nExecStart=\"{}\" \"{}\" --background\n{umask}Restart=on-failure\nRestartSec=5\nRestartPreventExitStatus=203\n\n[Install]\nWantedBy=default.target\n",
             escape(program),
             escape(profile).replace('$', "$$")
         )
@@ -626,7 +862,6 @@ mod manager {
     }
 
     pub fn register(_: &Autostart) -> Result<(), Failure> {
-        reload();
         if !quiet(SYSTEMCTL, &["--user", "enable", &unit()]) {
             return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
         }
@@ -659,8 +894,8 @@ mod manager {
         quiet(SYSTEMCTL, &["--user", "disable", &unit()]);
     }
 
-    pub fn reload() {
-        quiet(SYSTEMCTL, &["--user", "daemon-reload"]);
+    pub fn reload() -> bool {
+        ask(SYSTEMCTL, &["--user", "daemon-reload"]).is_some_and(|(ok, _)| ok)
     }
 
     pub fn start(_: &Autostart) -> bool {
@@ -679,13 +914,13 @@ fn sample(folder: &Path) -> Autostart {
 fn a_repair_follows_the_program_and_never_adds_a_service() -> io::Result<()> {
     let folder = std::env::temp_dir().join(format!("putio-sync-{}", std::process::id()));
     let service = sample(&folder);
-    assert!(service.repair());
+    assert!(service.repair(None));
     assert_eq!(service.state(), State::Missing);
     write(&service.file, "an earlier program")?;
     assert_eq!(service.state(), State::Outdated);
     #[cfg(target_os = "macos")]
     {
-        assert!(service.repair());
+        assert!(service.repair(None));
         assert_eq!(service.state(), State::Installed);
         assert!(quiet(
             "/usr/bin/plutil",
