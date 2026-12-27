@@ -112,7 +112,11 @@ fn absolute(typed: &str) -> Result<PathBuf, Failure> {
             Component::CurDir => (),
             Component::ParentDir => {
                 match fs::canonicalize(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && path
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
                     found => path = found.map_err(unusable)?,
                 }
                 path.pop();
