@@ -98,6 +98,15 @@ fn order_suites(files: &mut [String]) {
     files.sort_unstable_by(|a, b| (rank(a), a).cmp(&(rank(b), b)));
 }
 
+fn suite_shard(position: usize, count: usize) -> usize {
+    // The live stand-ins take most of a job even on a warm runner.
+    if position == 0 || count == 1 {
+        0
+    } else {
+        1 + (position - 1) % (count - 1)
+    }
+}
+
 /// Run one part of the lab tests. The first part also runs the unit tests.
 fn test(shard: &str) -> Result<ExitCode, String> {
     let (index, count) = part(shard).ok_or(USAGE)?;
@@ -115,8 +124,10 @@ fn test(shard: &str) -> Result<ExitCode, String> {
     if index == 0 {
         args.extend(["--lib", "--bins"]);
     }
-    for file in files.iter().skip(index).step_by(count) {
-        args.extend(["--test", file]);
+    for (position, file) in files.iter().enumerate() {
+        if suite_shard(position, count) == index {
+            args.extend(["--test", file]);
+        }
     }
     if args.len() == 5 {
         return Err(format!("There are only {} parts.", files.len()));
@@ -262,7 +273,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, order_suites, part};
+    use super::{options, order_suites, part, suite_shard};
 
     #[test]
     fn new_suites_keep_long_tests_on_separate_shards() {
@@ -271,6 +282,9 @@ mod tests {
         order_suites(&mut files);
         assert_eq!(files[..4], ["live", "door", "downloads", "autostart"]);
         assert_eq!(files[4..], ["edits", "large"]);
+        let shards = |count| std::array::from_fn(|i| suite_shard(i, count));
+        assert_eq!(shards(4), [0, 1, 2, 3, 1, 2]);
+        assert_eq!(shards(1), [0; 6]);
     }
 
     #[test]
