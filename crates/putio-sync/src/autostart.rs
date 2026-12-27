@@ -91,19 +91,37 @@ pub(crate) struct Permissions {
     pub mask: Option<libc::mode_t>,
     #[cfg(target_os = "linux")]
     running: Option<u32>,
+    #[cfg(target_os = "linux")]
+    upgrade: bool,
 }
 
 impl Permissions {
-    pub fn private() -> Self {
+    pub fn upgrade(pid: i32) -> Self {
         #[cfg(target_os = "linux")]
         {
             Self {
-                mask: Some(manager::terminal() | 0o077),
+                mask: Some(manager::terminal() | manager::daemon(pid)),
                 running: None,
+                upgrade: true,
             }
         }
         #[cfg(target_os = "macos")]
-        Self::default()
+        {
+            let _ = pid;
+            Self::default()
+        }
+    }
+
+    pub fn private(self) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                mask: Some(self.mask.unwrap_or_else(manager::terminal) | 0o077),
+                ..self
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self
     }
 }
 
@@ -300,6 +318,18 @@ impl Autostart {
         }
     }
 
+    pub(crate) fn for_launch(&self, handover: Option<Permissions>) -> Result<Permissions, Failure> {
+        let Some(permissions) = handover else {
+            return self.permissions(true);
+        };
+        #[cfg(target_os = "linux")]
+        if permissions.upgrade {
+            return manager::include_saved(self, permissions)
+                .map_err(|error| self.write_error(error));
+        }
+        Ok(permissions)
+    }
+
     fn save(&self, permissions: Permissions, repair: bool) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -323,7 +353,13 @@ impl Autostart {
     /// Name the current program and profile. A missing service stays missing. A failure is only a
     /// warning, because Sync itself works without the start at login.
     pub(crate) fn repair(&self, permissions: Option<Permissions>) -> bool {
-        if self.state() != State::Outdated {
+        let state = self.state();
+        #[cfg(target_os = "linux")]
+        let upgrade = permissions.is_some_and(|p| p.upgrade)
+            && matches!(state, State::Installed | State::Disabled | State::Refused);
+        #[cfg(target_os = "macos")]
+        let upgrade = false;
+        if state != State::Outdated && !upgrade {
             return true;
         }
         let permissions = match permissions.map_or_else(|| self.permissions(true), Ok) {
@@ -574,27 +610,42 @@ mod manager {
         umask("/proc/self/status")
     }
 
+    pub fn daemon(pid: i32) -> u32 {
+        umask(&format!("/proc/{pid}/status"))
+    }
+
     pub fn permissions(service: &Autostart, repair: bool) -> std::io::Result<Permissions> {
         let running = match sync_client::process(&service.profile) {
-            Ok(pid) => Some(umask(&format!("/proc/{pid}/status"))),
+            Ok(pid) => Some(daemon(pid)),
             Err(error) if unreached(&error) => None,
             Err(_) => Some(0o077),
         };
-        let mut mask = terminal() | running.unwrap_or_default();
-        if repair || running.is_some() {
-            let old = match fs::read_to_string(&service.file) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(error) => return Err(error),
-            };
-            for value in old.lines().filter_map(|line| line.strip_prefix(UMASK)) {
-                mask |= u32::from_str_radix(value, 8).unwrap_or(0o077) & 0o777;
-            }
-        }
-        Ok(Permissions {
-            mask: Some(mask),
+        let permissions = Permissions {
+            mask: Some(terminal() | running.unwrap_or_default()),
             running,
-        })
+            upgrade: false,
+        };
+        if repair || running.is_some() {
+            include_saved(service, permissions)
+        } else {
+            Ok(permissions)
+        }
+    }
+
+    pub fn include_saved(
+        service: &Autostart,
+        mut permissions: Permissions,
+    ) -> std::io::Result<Permissions> {
+        let old = match fs::read_to_string(&service.file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(permissions),
+            Err(error) => return Err(error),
+        };
+        let mask = permissions.mask.get_or_insert(0o077);
+        for value in old.lines().filter_map(|line| line.strip_prefix(UMASK)) {
+            *mask |= u32::from_str_radix(value, 8).unwrap_or(0o077) & 0o777;
+        }
+        Ok(permissions)
     }
 
     pub fn save(

@@ -556,17 +556,17 @@ mod unix {
         Ok(id)
     }
 
-    /// Send one command. When `ends` accepts the result, the process that gave it gets SIGTERM.
+    /// Give `ends` the peer PID and result before sending SIGTERM if it accepts.
     pub fn call_or_end(
         profile: &Path,
         command: Command,
-        ends: impl FnOnce(&io::Result<Snapshot>) -> bool,
+        ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
     ) -> io::Result<Snapshot> {
         use nix::sys::signal::{Signal, kill};
         let stream = connect(profile)?;
         let id = peer(&stream)?;
         let result = exchange(stream, command);
-        if ends(&result) && id > 1 {
+        if ends(id, &result) && id > 1 {
             let id = nix::unistd::Pid::from_raw(id);
             let _ = kill(id, Signal::SIGTERM);
             // A suspended process takes the signal only when it goes on.

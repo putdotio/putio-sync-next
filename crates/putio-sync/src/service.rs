@@ -68,7 +68,7 @@ enum Saved {
 
 enum Delivery {
     Answered,
-    Absent,
+    Absent(Option<Permissions>),
     TimedOut,
 }
 
@@ -181,9 +181,14 @@ impl Service {
 
     /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
     fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
-        let told = call_or_end(&self.profile, command, |result| {
+        let starting = matches!(command, Command::Start);
+        let mut replacement = None;
+        let told = call_or_end(&self.profile, command, |pid, result| {
             let useless = result.as_ref().is_err_and(ends);
             if useless {
+                if starting {
+                    replacement = Some(Permissions::upgrade(pid));
+                }
                 // A login service would start the earlier program again.
                 match self.login() {
                     Ok(login) => login.iter().for_each(Autostart::halt),
@@ -197,7 +202,7 @@ impl Service {
             Err(error) if ends(&error) && error.kind() == io::ErrorKind::TimedOut => {
                 Ok(Delivery::TimedOut)
             }
-            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent),
+            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
             Err(error) => Err(self.explain(error)),
         }
     }
@@ -495,7 +500,7 @@ impl Service {
         if login.running() {
             return Ok(runs);
         }
-        match call_or_end(&self.profile, Command::Snapshot, Result::is_ok) {
+        match call_or_end(&self.profile, Command::Snapshot, |_, reply| reply.is_ok()) {
             Ok(_) => (),
             Err(error) if self.absent(&error) => return Ok(runs),
             Err(error) => return Err(self.explain(error)),
@@ -608,11 +613,11 @@ impl Service {
             return Ok(snapshot);
         }
         if let Some(login) = self.login()? {
-            let permissions = match handover.map_or_else(|| login.permissions(true), Ok) {
+            let permissions = match login.for_launch(handover) {
                 Ok(permissions) => permissions,
                 Err(failure) => {
                     eprintln!("Warning: {}", failure.text());
-                    return self.join_alone(Permissions::private());
+                    return self.join_alone(handover.unwrap_or_default().private());
                 }
             };
             return self.launch_login(&login, permissions);
@@ -717,22 +722,29 @@ impl Service {
 
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
+        let mut replacement = None;
         while Instant::now() < deadline {
             let older = |error: &io::Error| {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
-            if matches!(self.tell(Command::Start, older)?, Delivery::Answered) {
-                if let Some(login) = self.login()? {
-                    login.repair(None);
+            if replacement.is_none() {
+                match self.tell(Command::Start, older)? {
+                    Delivery::Answered => {
+                        if let Some(login) = self.login()? {
+                            login.repair(None);
+                        }
+                        return Ok(());
+                    }
+                    Delivery::Absent(permissions) => replacement = permissions,
+                    Delivery::TimedOut => return Err(slow()),
                 }
-                return Ok(());
             }
             let saved = self
                 .saved("--clear-stopped")
                 .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
             match saved {
                 Saved::Busy => thread::sleep(POLL),
-                _ => return self.join().map(drop),
+                _ => return self.join_using(replacement).map(drop),
             }
         }
         Err(slow())
@@ -750,7 +762,7 @@ impl Service {
                 match self.tell(Command::End, useless)? {
                     Delivery::Answered => return Ok(true),
                     Delivery::TimedOut => timed_out = true,
-                    Delivery::Absent => (),
+                    Delivery::Absent(_) => (),
                 }
             }
             let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);

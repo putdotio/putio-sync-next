@@ -51,7 +51,7 @@ fn stop_never_asks_a_silent_service_to_repair_an_old_unit() -> io::Result<()> {
     Ok(())
 }
 
-fn with_umask(mut command: Command, mask: u32) -> io::Result<Answer> {
+fn masked(mut command: Command, mask: u32) -> Command {
     // SAFETY: the call is safe between fork and exec.
     unsafe {
         command.pre_exec(move || {
@@ -59,11 +59,19 @@ fn with_umask(mut command: Command, mask: u32) -> io::Result<Answer> {
             Ok(())
         });
     }
-    answer(command.spawn()?)
+    command
+}
+
+fn with_umask(command: Command, mask: u32) -> io::Result<Answer> {
+    answer(masked(command, mask).spawn()?)
 }
 
 #[test]
 fn a_failed_systemd_start_keeps_downloads_private() -> io::Result<()> {
+    fallback("exit 1", true)
+}
+
+fn fallback(action: &str, registered: bool) -> io::Result<()> {
     let mut library = Library::new(361);
     let movies = library.folder(0, "Movies");
     let film = library.file(movies, "film.mkv", 10);
@@ -73,24 +81,82 @@ fn a_failed_systemd_start_keeps_downloads_private() -> io::Result<()> {
     assert_eq!(start.code, Some(0), "{start:?}");
     sync.sign_in()?;
     let first = sync.services()?[0];
-    let cases = format!(" start) exit 1;;\n{}", working(&sync, ""));
+    let cases = format!(" start) {action};;\n{}", working(&sync, ""));
     let on = command(&sync, &cases, &["autostart", "on"])?;
     let result = with_umask(on, 0o022)?;
     assert_eq!(result.code, Some(1), "{result:?}");
     assert!(result.err.contains("systemd did not start"), "{result:?}");
-    assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+    if registered {
+        assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+    } else {
+        let cause = "because systemd did not start its service.";
+        assert!(result.err.contains(cause), "{result:?}");
+        assert!(!unit(&sync).exists());
+    }
     sync.settles("replacement", 1)?;
     let second = sync.services()?[0];
     assert_ne!(first, second);
+    assert_eq!(download(&sync, film)?, 0o600);
+    Ok(())
+}
+
+#[test]
+fn upgrading_an_older_service_keeps_downloads_private() -> io::Result<()> {
+    let (sync, film) = signed_in(362, 10)?;
+    sync.kill()?;
+    let cases = working(&sync, "").replace(
+        " start) touch",
+        &format!(
+            " start) umask \"$(sed -n 's/^UMask=//p' '{}')\" || exit 1; touch",
+            unit(&sync).display()
+        ),
+    );
+    let on = command(&sync, &cases, &["autostart", "on"])?;
+    assert_eq!(with_umask(on, 0o022)?.code, Some(0));
+    let path = unit(&sync);
+    let current = fs::read_to_string(&path)?;
+    let old = current.replace("UMask=0022\n", "");
+    assert_ne!(old, current);
+    fs::write(&path, old)?;
+    let mut earlier = masked(sync.command("putio-sync"), 0o077)
+        .arg("other-version")
+        .arg(sync.profile())
+        .arg("1")
+        .spawn()?;
+    wait("no earlier version", || {
+        Ok(sync.cli(&["status"])?.err.contains("Another version"))
+    })?;
+    let status = fs::read_to_string(format!("/proc/{}/status", earlier.id()))?;
+    assert!(status.lines().any(|line| line == "Umask:\t0077"));
+    let start = with_umask(command(&sync, &cases, &["start"])?, 0o022)?;
+    let _ = earlier.kill();
+    assert_eq!(earlier.wait()?.signal(), Some(libc::SIGTERM));
+    assert_eq!(start.code, Some(0), "{start:?}");
+    let repaired = fs::read_to_string(path)?;
+    let mode = download(&sync, film)?;
+    assert!(
+        repaired.contains("\nUMask=0077\n"),
+        "{repaired}mode={mode:04o}"
+    );
+    assert_eq!(mode, 0o600);
+    Ok(())
+}
+
+fn download(sync: &Installed, film: u64) -> io::Result<u32> {
+    let services = sync.services()?;
+    assert_eq!(services.len(), 1);
     let file = sync.home.path().join("Movies/film.mkv");
     assert!(!file.exists());
-    let add = with_systemd(&sync, &cases, &["add", "/Movies", "~/Movies", "--yes"])?;
+    let add = with_systemd(
+        sync,
+        "show-environment) exit 1;;",
+        &["add", "/Movies", "~/Movies", "--yes"],
+    )?;
     assert_eq!(add.code, Some(0), "{add:?}");
     wait("download", || Ok(file.exists()))?;
-    assert_eq!(sync.services()?, vec![second]);
+    assert_eq!(sync.services()?, services);
     assert_eq!(fs::read(&file)?, sync.lab.cloud.library(|l| l.bytes(film))?);
-    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
-    Ok(())
+    Ok(fs::metadata(&file)?.permissions().mode() & 0o777)
 }
 
 fn installed(seed: u64) -> io::Result<Installed> {
@@ -1137,14 +1203,7 @@ fn a_sync_with_a_piped_token_is_never_handed_over() -> io::Result<()> {
 
 #[test]
 fn autostart_on_leaves_no_service_that_systemd_does_not_start() -> io::Result<()> {
-    let sync = installed(77)?;
-    sync.start()?;
-    let on = with_systemd(&sync, " start) ;;", &["autostart", "on"])?;
-    let cause = "because systemd did not start its service.";
-    assert_eq!(on.code, Some(1), "{on:?}");
-    assert!(on.err.contains(cause), "{on:?}");
-    assert!(!unit(&sync).exists());
-    sync.settles("not one service", 1)
+    fallback("exit 0", false)
 }
 
 #[test]
