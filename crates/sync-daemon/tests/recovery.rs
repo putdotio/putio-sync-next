@@ -1010,23 +1010,49 @@ fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
 
 #[test]
 fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<()> {
+    check_source_retries(Replacement::Manual)?;
+    check_source_retries(Replacement::Automatic)
+}
+
+fn check_source_retries(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
-    case.call(prepare(SECOND, 2))?;
+    let (owner, request) = match mode {
+        Replacement::Manual => {
+            case.call(prepare(FIRST, 2))?;
+            case.call(prepare(SECOND, 2))?;
+            (owner, FIRST.to_owned())
+        }
+        Replacement::Automatic => {
+            let request = crash_download(&case, owner, "Intent")?;
+            (case.start()?, request)
+        }
+    };
+    let timeout = "Source read timed out.";
+    let again = format!("{timeout} Repeat the step after the wait.");
+    let exhausted =
+        format!("{timeout} Check the source, then use operation retry before repeating the step.");
+    let message = |attempt| if attempt == 3 { &exhausted } else { &again };
+    let advice = |attempt| match mode {
+        Replacement::Automatic => timeout,
+        Replacement::Manual => message(attempt).as_str(),
+    };
     let fault = case.root.join("source-timeout");
     let clock = case.root.join("clock-ms");
     let mut ms = 1_900_000_000_000_u128;
     fs::write(&clock, ms.to_string())?;
     fs::write(&fault, b"")?;
-    case.crash(owner, "Deferred", op(FIRST, Step::Stage))?;
+    case.crash(owner, "Deferred", op(&request, Step::Stage))?;
     let _restart = case.start()?;
-    assert!(case.call(op(SECOND, Step::Stage)).is_err());
-    assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    if matches!(mode, Replacement::Manual) {
+        let error = case.call(op(SECOND, Step::Stage)).unwrap_err();
+        assert_eq!(error.to_string(), again);
+        assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
+    }
     for (i, backoff) in [1000, 2000, 4000].into_iter().enumerate() {
         let inspect = || -> io::Result<_> {
             Ok(case
-                .call(op(FIRST, Step::Inspect))?
+                .call(op(&request, Step::Inspect))?
                 .operation
                 .unwrap()
                 .retry
@@ -1034,7 +1060,7 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         };
         let saved = inspect()?;
         assert_eq!(usize::from(saved.attempts), i + 1);
-        assert!(saved.message.contains("timed out"));
+        assert_eq!(&saved.message, message(i + 1));
         let deadline = saved
             .after
             .duration_since(std::time::UNIX_EPOCH)
@@ -1044,25 +1070,23 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
         fs::remove_file(&fault)?;
         fs::write(&clock, (deadline - 1).to_string())?;
         for step in [Step::Stage, Step::Retry] {
-            let error = case.call(op(FIRST, step)).unwrap_err();
-            assert_eq!(error.to_string(), saved.message);
+            let error = case.call(op(&request, step)).unwrap_err();
+            assert_eq!(error.to_string(), advice(i + 1));
             assert_eq!(inspect()?, saved);
         }
-        assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
+        assert!(!case.root.join(format!("{request}.stage")).try_exists()?);
         ms = deadline;
         fs::write(&clock, ms.to_string())?;
         if i < 2 {
             fs::write(&fault, b"")?;
-            assert!(case.call(op(FIRST, Step::Stage)).is_err());
+            let error = case.call(op(&request, Step::Stage)).unwrap_err();
+            assert_eq!(error.to_string(), advice(i + 2));
         } else {
+            let error = case.call(op(&request, Step::Stage)).unwrap_err();
+            assert_eq!(error.to_string(), advice(3));
+            assert_eq!(inspect()?, saved);
             assert!(
-                case.call(op(FIRST, Step::Stage))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("operation retry")
-            );
-            assert!(
-                case.call(op(FIRST, Step::Retry))?
+                case.call(op(&request, Step::Retry))?
                     .operation
                     .unwrap()
                     .retry
@@ -1070,8 +1094,18 @@ fn source_retries_are_bounded_persistent_cancellable_and_scoped() -> io::Result<
             );
         }
     }
-    case.verify(FIRST, 2)?;
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    match mode {
+        Replacement::Manual => {
+            case.verify(FIRST, 2)?;
+            assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+        }
+        Replacement::Automatic => {
+            let finished = case.call(rescan_films())?.operation.unwrap();
+            assert_eq!(finished.request, request);
+            assert_eq!(finished.outcome, Outcome::Committed);
+        }
+    }
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     assert!(case.plan()?.is_empty());
     Ok(())
 }
