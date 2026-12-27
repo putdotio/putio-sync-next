@@ -10,15 +10,25 @@ fn owner(api: &Server, vault: &Memory) -> Owner {
 
 #[test]
 fn queued_download_waits_for_a_fresh_listing() -> io::Result<()> {
-    exercise_queue(false)
+    exercise_queue(false, None)
 }
 
 #[test]
 fn a_worker_finishing_after_a_failed_comparison_stays_private() -> io::Result<()> {
-    exercise_queue(true)
+    exercise_queue(true, None)
 }
 
-fn exercise_queue(late: bool) -> io::Result<()> {
+#[test]
+fn failed_orphan_cleanup_keeps_workers_until_stop() -> io::Result<()> {
+    exercise_queue(false, Some(Command::Stop))
+}
+
+#[test]
+fn failed_orphan_cleanup_keeps_workers_until_logout() -> io::Result<()> {
+    exercise_queue(false, Some(Command::Logout))
+}
+
+fn exercise_queue(late: bool, end: Option<Command>) -> io::Result<()> {
     use crate::service::{Inbox, downloads};
     use tokio::runtime::Runtime;
 
@@ -41,7 +51,7 @@ fn exercise_queue(late: bool) -> io::Result<()> {
             r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#,
         )
     };
-    let api = Server::new([
+    let replies = [
         ok(VALIDATE, USER),
         ok(VALIDATE, USER),
         listing(),
@@ -50,13 +60,18 @@ fn exercise_queue(late: bool) -> io::Result<()> {
         listing(),
         ok(VALIDATE, USER),
         account(),
-        ok(VALIDATE, USER),
-        reply(ROOT, 400, "cannot list"),
-        ok(VALIDATE, USER),
-        listing(),
-        ok(VALIDATE, USER),
-        account(),
-    ]);
+    ];
+    let later = end.is_none().then(|| {
+        [
+            ok(VALIDATE, USER),
+            reply(ROOT, 400, "cannot list"),
+            ok(VALIDATE, USER),
+            listing(),
+            ok(VALIDATE, USER),
+            account(),
+        ]
+    });
+    let api = Server::new(replies.into_iter().chain(later.into_iter().flatten()));
     let vault = Memory::default();
     vault.saved.replace(Some(format!("7:42:{TOKEN}")));
     let mut user = owner(&api, &vault);
@@ -85,7 +100,18 @@ fn exercise_queue(late: bool) -> io::Result<()> {
         user.dispatch(&mut profile, &root, confirmation(preview))
             .await
     })?;
-    downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    if let Some(command) = end {
+        downloads::exercise_failed_cleanup(
+            &mut user,
+            &mut profile,
+            &runtime,
+            &inbox,
+            &root,
+            command,
+        )?;
+    } else {
+        downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    }
     api.done();
     Ok(())
 }
