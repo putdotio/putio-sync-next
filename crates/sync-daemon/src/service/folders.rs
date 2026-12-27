@@ -129,6 +129,7 @@ fn pair(name: &str, spec: &folders::Pair, remote_path: Option<PathBuf>) -> Pair 
         exclude: spec.exclude.clone(),
         paused: false,
         unavailable: None,
+        waiting_for_open: false,
         too_large: false,
         state: None,
         files: None,
@@ -257,7 +258,7 @@ pub(super) fn view(
     preview: Option<Preview>,
     plan: Option<sync_client::Plan>,
 ) -> io::Result<Folders> {
-    let (settings, statuses) = profile.folders(catalog)?;
+    let (settings, statuses) = profile.folder_status(catalog)?;
     let mut choices = Vec::new();
     let mut next = None;
     if let Some((parent, after)) = page {
@@ -281,7 +282,8 @@ pub(super) fn view(
             .into_iter()
             .map(|s| Pair {
                 paused: s.paused,
-                unavailable: s.unavailable,
+                waiting_for_open: s.unavailable.as_ref().is_some_and(folders::is_waiting),
+                unavailable: s.unavailable.map(|error| error.to_string()),
                 ..pair(&s.name, &s.pair, s.remote_path)
             })
             .collect(),
