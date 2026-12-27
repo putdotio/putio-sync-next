@@ -716,7 +716,7 @@ impl Profile {
                 self.persist(self.revision, &self.active, &self.bindings, None)?;
                 Ok(true)
             },
-        )?;
+        );
         Ok((settings, statuses))
     }
 

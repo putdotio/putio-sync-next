@@ -215,6 +215,14 @@ fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
     assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
     assert_eq!(fs::read_to_string(&db)?, old);
     fs::remove_file(pending)?;
+    let blocked = profile.join("sync.db.new");
+    fs::create_dir(&blocked)?;
+    assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
+    assert_eq!(fs::read_to_string(&db)?, old);
+    fs::remove_dir(blocked)?;
+    SHARE.set(None);
+    assert!(p.preview(&catalog, 2, both.clone()).is_err());
+    SHARE.set(Some((inode, SMB2, (9 << 32) | serial)));
     let token = p.preview(&catalog, 2, both.clone())?.token.clone();
     assert!(p.folders(&catalog)?.1[0].unavailable.is_none());
     assert_eq!(fs::read_to_string(&db)?, saved);

@@ -429,7 +429,7 @@ impl Bindings {
         catalog: &Catalog,
         settings: &Settings,
         #[cfg(target_os = "linux")] persist: impl FnOnce() -> io::Result<bool>,
-    ) -> io::Result<Vec<Status<io::Error>>> {
+    ) -> Vec<Status<io::Error>> {
         #[cfg(target_os = "linux")]
         let mut learned = Vec::new();
         let mut roots = BTreeMap::new();
@@ -477,9 +477,11 @@ impl Bindings {
                     serial.set(false);
                 }
             }
-            saved?;
+            if let Err(error) = saved {
+                eprintln!("Cannot save verified SMB volume serial numbers: {error}");
+            }
         }
-        Ok(statuses)
+        statuses
     }
 
     pub(crate) fn pause(&mut self, account: u64, name: &str, paused: bool) -> io::Result<()> {
