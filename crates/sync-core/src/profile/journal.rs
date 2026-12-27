@@ -940,11 +940,6 @@ impl Journal {
         }
     }
 
-    pub(super) fn retained(&self, key: &[u8]) -> impl Iterator<Item = String> {
-        let pair = self.downloads.get(key).into_iter();
-        pair.flat_map(|pair| pair.retained.iter().cloned())
-    }
-
     pub(super) fn all_retained(&self) -> impl Iterator<Item = String> {
         self.downloads
             .values()

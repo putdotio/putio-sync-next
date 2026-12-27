@@ -7,7 +7,7 @@ use super::{Change, Operation, Outcome, Profile, stale};
 use crate::folders::{Reading, Stamp};
 use crate::planner::Receipt;
 use rustix::fs::{AtFlags, Mode, OFlags, openat, statat, unlinkat};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -39,13 +39,25 @@ pub struct EditedVersion {
 struct Edit {
     stamp: Option<Stamp>,
     folder: (u64, u64),
+    inode: u64,
     root: Vec<u8>,
     remote: u64,
     version: EditedVersion,
 }
 
+struct Check {
+    id: String,
+    reads: u8,
+}
+
+impl Check {
+    fn new(id: String) -> Self {
+        Self { id, reads: 0 }
+    }
+}
+
 struct Worker {
-    request: String,
+    request: Check,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<io::Result<Option<Reading>>>,
 }
@@ -54,8 +66,7 @@ struct Worker {
 #[derive(Default)]
 pub(in crate::profile) struct Cleaning {
     last: Option<SystemTime>,
-    queue: VecDeque<String>,
-    pub(super) retained: BTreeSet<String>,
+    queue: VecDeque<Check>,
     worker: Option<Worker>,
     edited: BTreeMap<String, Edit>,
     #[cfg(test)]
@@ -63,6 +74,12 @@ pub(in crate::profile) struct Cleaning {
 }
 
 impl Cleaning {
+    pub(super) fn enqueue(&mut self, id: String) {
+        if self.last.is_some() {
+            self.queue.push_back(Check::new(id));
+        }
+    }
+
     pub(in crate::profile) fn cancel(&self) {
         if let Some(worker) = &self.worker {
             worker.cancel.store(true, Ordering::Relaxed);
@@ -119,7 +136,7 @@ enum Found {
     Kept,
     /// Seen for the first time.
     New,
-    Edited(Option<Stamp>),
+    Edited(Option<Stamp>, u64),
     Read(File),
 }
 
@@ -144,20 +161,15 @@ impl Profile {
             self.finish_previous(worker.request, read, now)?;
         }
         if self.cleaning.begin(now) {
-            self.cleaning.queue = self.journal.previous().into();
-            self.cleaning.retained.extend(self.journal.all_retained());
+            let previous = self.journal.previous().into_iter();
+            self.cleaning.queue = previous.chain(self.journal.all_retained()).map(Check::new).collect();
         }
         let mut saves = 0;
         for _ in 0..LOOKS {
-            let Some(request) = self
-                .cleaning
-                .retained
-                .pop_first()
-                .or_else(|| self.cleaning.queue.pop_front())
-            else {
+            let Some(request) = self.cleaning.queue.pop_front() else {
                 return Ok(false);
             };
-            let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
+            let mut op = self.journal.get(&request.id)?.ok_or_else(stale)?;
             let found = if op.retained() {
                 self.inspect_retained(&op)
             } else {
@@ -179,9 +191,11 @@ impl Profile {
                 }
                 Ok(Found::Missing) => {
                     self.cleaning.edited.remove(&op.backup());
-                    self.journal.forget_previous(&request);
+                    self.journal.forget_previous(&request.id);
                 }
-                Ok(Found::Edited(stamp)) => self.keep_edited(&op, stamp, false)?,
+                Ok(Found::Edited(stamp, inode)) => self.keep_edited(&op, stamp, inode, false)?,
+                // At most one read per possible private name, even under continuous writes.
+                Ok(Found::Read(_)) if request.reads >= 2 => (),
                 Ok(Found::Read(mut file)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let stop = Arc::clone(&cancel);
@@ -222,7 +236,10 @@ impl Profile {
             if (folder.dev(), folder.ino()) != edit.folder {
                 return None;
             }
-            version.copy.symlink_metadata().ok()?;
+            let entry = version.copy.symlink_metadata().ok()?;
+            if !entry.is_file() || entry.dev() != folder.dev() || entry.ino() != edit.inode {
+                return None;
+            }
             let mut version = version.clone();
             let pair = version.pair.as_ref()?;
             let root = self
@@ -286,7 +303,7 @@ impl Profile {
                     continue;
                 }
             }
-            self.keep_edited(op, stamp, staged)?;
+            self.keep_edited(op, stamp, entry.st_ino, staged)?;
         }
         if !present && matches!(self.private_folder(op), Ok(Some(_))) {
             self.journal.forget_retained(op)?;
@@ -314,7 +331,16 @@ impl Profile {
         let same =
             |stamp: &Stamp| entry.st_ino == old.identity && stamp.size == old.content.version.size;
         if !stamp.as_ref().is_some_and(same) || known.is_some_and(|edit| edit.stamp == stamp) {
-            return Ok(Found::Edited(stamp));
+            return Ok(Found::Edited(stamp, entry.st_ino));
+        }
+        if matches!(op.outcome, Outcome::Recovered(_)) && !at.is_some_and(|at| expired(at, now)) {
+            let Some(reading) = self.seen.reading(&folder, &name)? else {
+                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+                return Ok(Found::Read(openat(&folder, name, flags, Mode::empty())?.into()));
+            };
+            if reading.receipt() != old {
+                return Ok(Found::Edited(Some(reading.stamp), reading.receipt().identity));
+            }
         }
         let Some(at) = at else {
             return Ok(Found::New);
@@ -330,11 +356,11 @@ impl Profile {
     /// Delete a version that was read in full, if it is still that file in the recorded folder.
     fn finish_previous(
         &mut self,
-        request: String,
+        mut request: Check,
         read: io::Result<Option<Reading>>,
         now: SystemTime,
     ) -> io::Result<()> {
-        let op = self.journal.get(&request)?.ok_or_else(stale)?;
+        let op = self.journal.get(&request.id)?.ok_or_else(stale)?;
         let reading = match read {
             Ok(Some(reading)) => reading,
             Ok(None) => return Ok(()),
@@ -347,16 +373,18 @@ impl Profile {
                 return Ok(());
             }
         };
-        if op.retained() {
+        if op.retained() || (matches!(op.outcome, Outcome::Recovered(_))
+            && !op.replaced_at.is_some_and(|at| expired(at, now))) {
             self.seen.learn(reading);
-            self.cleaning.retained.insert(request);
+            request.reads += 1;
+            self.cleaning.queue.push_front(request);
             return Ok(());
         }
         let Some((old, Some(at))) = op.replaced_version() else {
             return Ok(());
         };
         if reading.receipt() != old {
-            return self.keep_edited(&op, Some(reading.stamp), false);
+            return self.keep_edited(&op, Some(reading.stamp), reading.receipt().identity, false);
         }
         self.cleaning.edited.remove(&op.backup());
         let deleted = match self.private_folder(&op) {
@@ -366,7 +394,7 @@ impl Profile {
             _ => Ok(false),
         };
         match deleted {
-            Ok(true) => self.journal.forget_previous(&request),
+            Ok(true) => self.journal.forget_previous(&request.id),
             Ok(false) => (),
             Err(error) => report(&op, &error),
         }
@@ -377,6 +405,7 @@ impl Profile {
         &mut self,
         op: &Operation,
         stamp: Option<Stamp>,
+        inode: u64,
         staged: bool,
     ) -> io::Result<()> {
         let account = op.directory.account;
@@ -405,6 +434,7 @@ impl Profile {
             Edit {
                 stamp,
                 folder: (meta.dev(), meta.ino()),
+                inode,
                 root: identity.to_vec(),
                 remote: directory.parent,
                 version,

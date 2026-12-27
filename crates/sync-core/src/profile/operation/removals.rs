@@ -512,7 +512,6 @@ impl Profile {
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
         let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
-        self.cleaning.retained.extend(self.journal.retained(&key));
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
@@ -837,7 +836,7 @@ impl Profile {
         (op.lost, op.retry) = (0, None);
         self.journal.finish(&op, None, observe)?;
         if op.retained() {
-            self.cleaning.retained.insert(op.id);
+            self.cleaning.enqueue(op.id);
         }
         Ok(())
     }

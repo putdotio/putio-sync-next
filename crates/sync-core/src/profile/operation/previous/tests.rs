@@ -195,10 +195,9 @@ fn retained_after_a_late_edit_of_either_private_file() -> io::Result<()> {
         assert_eq!(edited(&pair.profile), []);
         assert_eq!(original.len(), 3);
         fs::write(&copy, b"own")?;
-        pair.survey()?;
         for _ in 0..2 {
             let reads = crate::folders::READS.get();
-            pass(&mut pair.profile, now)?;
+            pass(&mut pair.profile, now + DAY)?;
             assert_eq!(crate::folders::READS.get(), reads);
             assert_eq!(edited(&pair.profile)[0].copy, copy);
             assert_eq!(edited(&pair.profile)[0].staged, stage);
