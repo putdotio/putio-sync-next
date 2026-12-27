@@ -1978,11 +1978,33 @@ fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()>
 
 #[test]
 fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
-    check_paused_publication(Replacement::Manual)?;
-    check_paused_publication(Replacement::Automatic)
+    for mode in [Replacement::Manual, Replacement::Automatic] {
+        let (case, _owner, request) = check_paused_publication(mode)?;
+        assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
+    }
+    Ok(())
 }
 
-fn check_paused_publication(mode: Replacement) -> io::Result<()> {
+#[test]
+fn a_current_rescan_after_resume_finishes_the_verified_download() -> io::Result<()> {
+    let (case, _owner, request) = check_paused_publication(Replacement::Automatic)?;
+    let stage = case.root.join(format!("{request}.stage"));
+    let inode = fs::metadata(stage)?.ino();
+    let snapshot = case.call(Command::RescanLocal {
+        account: 7,
+        revision: 4,
+        name: "films".into(),
+    })?;
+    let finished = snapshot.operation.expect("resumed download");
+    assert_eq!(finished.request, request);
+    assert_eq!(finished.outcome, Outcome::Committed);
+    let movie = case.local.join(MOVIE);
+    assert_eq!(fs::metadata(&movie)?.ino(), inode);
+    assert_eq!(fs::read(movie)?, b"old");
+    Ok(())
+}
+
+fn check_paused_publication(mode: Replacement) -> io::Result<(Case, Owner, String)> {
     let stale = "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.";
     let paused = "Resume this folder pair before planning.";
     let case = Case::new()?;
@@ -1995,7 +2017,7 @@ fn check_paused_publication(mode: Replacement) -> io::Result<()> {
     };
     case.call(pause(2, true))?;
     drop(owner);
-    let _owner = case.start()?;
+    let owner = case.start()?;
     let refusal = match mode {
         Replacement::Manual => stale,
         Replacement::Automatic => paused,
@@ -2011,8 +2033,8 @@ fn check_paused_publication(mode: Replacement) -> io::Result<()> {
     };
     assert_refusal(case.call(command), stale);
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
-    Ok(())
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+    Ok((case, owner, request))
 }
 
 #[test]
