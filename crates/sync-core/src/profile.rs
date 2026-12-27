@@ -867,14 +867,16 @@ impl Profile {
         }
         // This does not write config.toml, so an edit can wait.
         let _ = self.refresh();
-        let status = self
-            .folder_status(catalog)?
-            .1
+        let (settings, statuses) = self.folder_status(catalog)?;
+        let status = statuses
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
-        if !paused && let Some(reason) = status.unavailable {
-            return Err(reason);
+        if !paused {
+            if let Some(reason) = status.unavailable {
+                return Err(reason);
+            }
+            catalog.check_locations(&settings)?;
         }
         if paused == status.paused {
             return Ok(());

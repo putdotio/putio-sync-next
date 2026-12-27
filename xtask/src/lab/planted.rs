@@ -1153,6 +1153,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
     },
     Bug {
+        breaks: APPLIED,
+        name: "a last known folder takes a new file's name",
+        file: NAMES,
+        from: "self.last_paths.insert(folder, path.to_owned());",
+        to: "self.last_paths.insert(folder, path.to_owned()); if let Some(node) = older.entries.get(&folder) { self.entries.insert(folder, node.clone()); }",
+        catch: Catch::Test("add", "a_file_can_take_the_name_of_a_folder_that_moved_away"),
+    },
+    Bug {
         breaks: TRUTH,
         name: "one failed question loses the known place of a folder",
         file: DISPATCH,

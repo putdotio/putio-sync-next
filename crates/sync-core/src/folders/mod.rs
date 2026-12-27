@@ -410,12 +410,10 @@ impl Bindings {
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
             let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
-            let remote = catalog.directory(pair.remote);
-            let remote = remote.map_err(|_| absent(catalog, name, pair.remote));
-            let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
+            let remote_path = catalog.display_path(pair.remote).map(Path::to_owned);
             let valid = (|| -> io::Result<()> {
-                if catalog.unknown.get(&pair.remote) != Some(&None) {
-                    remote?;
+                if remote_path.is_none() && catalog.unknown.get(&pair.remote) != Some(&None) {
+                    return Err(absent(catalog, name, pair.remote));
                 }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;

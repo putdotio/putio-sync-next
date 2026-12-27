@@ -688,7 +688,6 @@ fn a_folder_on_another_drive_downloads_again_after_remove_and_add() -> io::Resul
 }
 
 /// Save this pair in the settings file, and ask what `apply` would do.
-#[cfg(target_os = "linux")]
 fn review(daemon: &Daemon, lab: &Lab, pair: (&str, &Path, u64, &str)) -> io::Result<Answer> {
     let (name, local, remote, mode) = pair;
     let text = format!(
@@ -696,6 +695,44 @@ fn review(daemon: &Daemon, lab: &Lab, pair: (&str, &Path, u64, &str)) -> io::Res
     );
     fs::write(config(lab), text)?;
     answer(daemon, Command::Review)
+}
+
+#[test]
+fn a_file_can_take_the_name_of_a_folder_that_moved_away() -> io::Result<()> {
+    let mut library = Library::new(227);
+    let films = library.folder(0, "Films");
+    let show = library.folder(films, "Show");
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let local = lab.local("films")?;
+    let paired = daemon.pair("show", &lab.local("show")?, show)?;
+    daemon.call(Command::Pause {
+        account: ACCOUNT,
+        revision: paired.revision,
+        name: "show".into(),
+        paused: true,
+    })?;
+    lab.cloud.library(|library| library.move_to(show, 0))?;
+    let file = lab
+        .cloud
+        .library(|library| library.file(films, "Show", 300));
+    lab.cloud
+        .refuse_folder(show, Some((503, "ServiceUnavailable")));
+    let seen = review(&daemon, &lab, ("films", &local, films, "download"))?;
+    let Answer::Review(seen) = seen else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(seen.removed[0].remote_path, Some("/Films/Show".into()));
+    apply(&daemon, &seen.token)?;
+    let bytes = lab.cloud.library(|library| library.bytes(file))?;
+    let wrong = local.join(format!("Show-{file}"));
+    wait("the replacement file", || {
+        local.join("Show").is_file() || wrong.is_file()
+    });
+    assert!(!wrong.exists(), "downloaded to {wrong:?}");
+    assert_eq!(fs::read(local.join("Show"))?, bytes);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
