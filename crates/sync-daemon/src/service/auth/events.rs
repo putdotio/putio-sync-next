@@ -356,7 +356,7 @@ async fn open(
 
 /// Post what the messages name until the connection ends. Also return when put.io was last heard.
 async fn follow(
-    socket: &mut WebSocketStream<Upgraded>,
+    socket: &mut WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     events: Events,
     hints: &Hints,
 ) -> (End, Instant) {
@@ -425,6 +425,32 @@ async fn follow(
         hints.post(found);
     }
     (end, heard)
+}
+
+#[cfg(test)]
+pub(super) fn before_batch(hints: &Hints, id: u64) -> tokio::runtime::Runtime {
+    let clock = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    clock.block_on(async {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let queue = hints.clone();
+        tokio::spawn(async move { follow(&mut client, Events::SHIPPED, &queue).await });
+        std::future::poll_fn(|cx| hints.poll(cx)).await;
+        assert!(hints.take().everything);
+        let now = Instant::now();
+        let text = format!(r#"{{"type":"file_move","value":{{"id":{id},"parent_id":99}}}}"#);
+        server.send(Message::text(text)).await.unwrap();
+        server.send(Message::Ping(Bytes::new())).await.unwrap();
+        assert!(matches!(server.next().await, Some(Ok(Message::Pong(_)))));
+        assert!(now.elapsed() < Events::SHIPPED.settle);
+        assert!(hints.poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    });
+    clock
 }
 
 #[cfg(test)]

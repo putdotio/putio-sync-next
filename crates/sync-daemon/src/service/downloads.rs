@@ -1631,7 +1631,7 @@ pub(super) fn exercise_pairs(
     profile: &mut Profile,
     runtime: &Runtime,
     inbox: &Inbox,
-    post: impl Fn(u64, u64),
+    mut post: impl FnMut(u64, u64) -> bool,
 ) -> io::Result<()> {
     use putio_sdk::FileId;
     use sync_core::folders::{Catalog, Entry};
@@ -1688,7 +1688,7 @@ pub(super) fn exercise_pairs(
         survey(name, pair, &mut profile, 7);
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
     }
-    post(10, 0);
+    let moving = post(0, 0);
     downloads.hear(owner);
     for _ in pairs {
         let ended = runtime.block_on(async {
@@ -1697,17 +1697,28 @@ pub(super) fn exercise_pairs(
         downloads.settle(&mut profile, ended.unwrap())?;
     }
     for (name, pair) in &mut downloads.pairs {
+        if moving && name == "shows" {
+            assert!(base.join(name).join("first").exists());
+            continue;
+        }
         assert!(!base.join(name).join("first").exists());
         survey(name, pair, &mut profile, 7);
         assert!(matches!(pair.next.front(), Some(Next::Resume(_))));
     }
+    if moving {
+        assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
+        assert!(!base.join("films/first").exists(), "stale resume");
+        return Ok(());
+    }
     downloads.last = "films".into();
     downloads.quiet = Instant::now() + SHORT;
-    for (name, remote) in pairs.into_iter().cycle().take(3) {
+    for (turn, (name, remote)) in pairs.into_iter().cycle().take(3).enumerate() {
         let pair = downloads.pairs.get_mut(name).unwrap();
         let now = Instant::now();
-        pair.checked(now, now, schedule, false);
-        post(remote + 2, remote);
+        let took = Duration::from_secs(5);
+        post(2 * turn as u64 + 1, remote);
+        pair.checked(now - took, now, schedule, false);
+        post(2 * turn as u64 + 2, remote);
         downloads.hear(owner);
         assert!(downloads.compare_next(owner, now, &mut profile, 7, runtime)?);
         if downloads.surveyed {

@@ -30,13 +30,29 @@ fn a_message_during_comparison_leaves_a_start_before_the_next_check() -> io::Res
 
 #[test]
 fn unrelated_messages_leave_both_pairs_a_turn_to_publish() -> io::Result<()> {
-    exercise_queue(Queue::Pairs)
+    exercise_queue(Queue::Pairs(Noise::Sibling))
+}
+
+#[test]
+fn notification_window_ancestor_move_blocks_worker_and_resume() -> io::Result<()> {
+    exercise_queue(Queue::Pairs(Noise::Move))
+}
+
+#[test]
+fn notification_window_outside_ids_allow_both_pairs_to_finish() -> io::Result<()> {
+    exercise_queue(Queue::Pairs(Noise::Outside))
+}
+
+pub(in crate::service) enum Noise {
+    Sibling,
+    Move,
+    Outside,
 }
 
 enum Queue {
     Failure { late: bool },
     Hint { during: bool },
-    Pairs,
+    Pairs(Noise),
 }
 
 fn exercise_queue(order: Queue) -> io::Result<()> {
@@ -135,8 +151,23 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
             downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, || {
                 post(2, 0)
             })?;
-        } else {
-            downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, post)?;
+        } else if let Queue::Pairs(noise) = order {
+            let mut clock = None;
+            downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, |turn, remote| {
+                match noise {
+                    Noise::Move => {
+                        clock = Some(events::before_batch(&hints, 10));
+                        return true;
+                    }
+                    Noise::Sibling if turn > 0 => post(remote + 2, remote),
+                    Noise::Outside if turn > 0 => post(100 + turn, 99),
+                    _ => {
+                        post(10, 0);
+                        post(20, 0);
+                    }
+                }
+                false
+            })?;
         }
     }
     api.done();
