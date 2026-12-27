@@ -3,7 +3,7 @@
 
 use super::{Boundary, Downloads, Journal, invalid, scope, sql};
 use crate::filenames::{Directory, key};
-use crate::folders::{Catalog, PlanItem, Shared, Successor};
+use crate::folders::{Cancellation, Catalog, PlanItem, Shared, Successor};
 use crate::planner::{Action, Baseline, Version};
 use crate::profile::operation::{Operation, Outcome};
 use crate::profile::reads::Digest;
@@ -130,10 +130,19 @@ impl Downloads {
     }
 
     /// Whether the user cancelled this version of the file, also when it had another ID.
-    pub(super) fn cancelled_before(&self, id: u64, version: Version, catalog: &Catalog) -> bool {
+    pub(super) fn cancelled_before(
+        &self,
+        id: u64,
+        version: Version,
+        catalog: &Catalog,
+    ) -> Option<Cancellation> {
         let mut same = self.cancelled.values().filter(|op| op.content == version);
-        same.any(|op| {
+        let op = same.find(|op| {
             op.mapping.id == id || (!catalog.contains(op.mapping.id) && held_place(op, id, catalog))
+        })?;
+        Some(match op.outcome {
+            Outcome::RolledBack => Cancellation::RolledBack,
+            _ => Cancellation::Cancelled,
         })
     }
 
@@ -201,16 +210,19 @@ impl Journal {
     }
 
     /// The files whose listed version the user cancelled.
-    pub(in crate::profile) fn cancelled(&self, key: &[u8], catalog: &Catalog) -> BTreeSet<u64> {
+    pub(in crate::profile) fn cancelled(
+        &self,
+        key: &[u8],
+        catalog: &Catalog,
+    ) -> BTreeMap<u64, Cancellation> {
         let Some(pair) = self.downloads.get(key).filter(|p| !p.cancelled.is_empty()) else {
-            return BTreeSet::new();
+            return BTreeMap::new();
         };
         let sizes: BTreeSet<_> = pair.cancelled.values().map(|op| op.content.size).collect();
         catalog
             .versions()
             .filter(|(_, version)| sizes.contains(&version.size))
-            .filter(|&(id, version)| pair.cancelled_before(id, version, catalog))
-            .map(|(id, _)| id)
+            .filter_map(|(id, version)| Some((id, pair.cancelled_before(id, version, catalog)?)))
             .collect()
     }
 
@@ -260,7 +272,7 @@ impl Journal {
         let renewed: BTreeSet<_> = renewed.iter().map(|next| next.mapping.id).collect();
         let cancelled = self.cancelled(scope, catalog);
         for (item, place) in items.iter_mut().zip(held) {
-            let known = |id: &u64| renewed.contains(id) || cancelled.contains(id);
+            let known = |id: &u64| renewed.contains(id) || cancelled.contains_key(id);
             let Some(place) = place else {
                 continue;
             };

@@ -975,7 +975,7 @@ impl Journal {
     ) -> bool {
         let same = catalog.folded_name(id).and_then(|name| gone.get(&name));
         self.downloads.get(key).is_none_or(|pair| {
-            !pair.cancelled_before(id, version, catalog)
+            pair.cancelled_before(id, version, catalog).is_none()
                 && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
                 && (pair.files.contains_key(&id) || !same.into_iter().flatten().filter_map(|id| pair.files.get(id)).any(|op| {
                     !matches!(op.outcome, Outcome::Removed(file) if version != file.content.version)

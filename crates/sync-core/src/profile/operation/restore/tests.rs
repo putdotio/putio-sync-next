@@ -1413,26 +1413,80 @@ fn a_cancelled_restore_can_start_again() -> io::Result<()> {
 }
 
 #[test]
-fn a_cancelled_update_returns_with_a_restore_once_the_old_file_is_deleted() -> io::Result<()> {
-    for reopen in [false, true] {
+fn a_cancelled_update_returns_with_a_restore() -> io::Result<()> {
+    for (deleted, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut pair = synced()?;
         let mut files = FILES;
         files[3].3 = b"newer";
         pair.catalog = library(&files)?;
         pair.cancel(5)?;
-        assert_eq!(pair.listed()?, (vec![5], vec![]));
+        assert_eq!(pair.listed()?, (vec![], vec![5]));
         let plan = pair.profile.plan(&pair.catalog, "films")?;
         assert!(plan.iter().all(|item| item.action != Action::Conflict));
-        pair.delete("04.mkv")?;
+        if deleted {
+            pair.delete("04.mkv")?;
+        }
         pair = pair.again(reopen)?;
         assert_eq!(pair.survey()?, []);
+        if !deleted {
+            assert_eq!(pair.read("04.mkv"), Some(b"four".to_vec()));
+        }
         assert_eq!(pair.listed()?, (vec![], vec![5]));
         pair.restore(5)?;
         pair = pair.again(reopen)?;
+        assert_eq!(pair.listed()?, (vec![5], vec![]));
         pair.survey()?;
         pair.arrives(5, b"newer")?;
         assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
         assert_eq!(pair.listed()?, (vec![], vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_explicit_update_can_resume_automatically_after_restore() -> io::Result<()> {
+    let mut pair = synced()?;
+    let mut files = FILES;
+    files[3].3 = b"newer";
+    pair.catalog = library(&files)?;
+    pair.cancel(5)?;
+    let source = pair.source()?;
+    let profile = &mut pair.profile;
+    let op = profile.prepare_local(&source, profile.revision, "films", 5, &nonce()?, |_| Ok(()))?;
+    assert!(!op.automatic());
+    assert_eq!(pair.listed()?, (vec![5], vec![]));
+    pair.profile.cancel(7, &op.id, || Ok(source), |_| Ok(()))?;
+    pair.restore(5)?;
+    assert_eq!(pair.survey()?, [Next::Download(5)]);
+    let request = pair.request(5)?;
+    assert!(pair.profile.operation(7, &request)?.automatic());
+    pair.complete(&request, b"newer")?;
+    assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_update_does_not_hide_edits_or_later_versions() -> io::Result<()> {
+    for edited in [false, true] {
+        let mut pair = synced()?;
+        let mut files = FILES;
+        files[3].3 = b"newer";
+        pair.catalog = library(&files)?;
+        pair.cancel(5)?;
+        if edited {
+            fs::write(pair.local.join("04.mkv"), b"mine")?;
+            assert_eq!(pair.reread()?, []);
+            let plan = pair.profile.plan(&pair.catalog, "films")?;
+            assert_eq!(plan[0].action, Action::Conflict);
+            assert!(pair.restore(5).is_err());
+            assert_eq!(pair.read("04.mkv"), Some(b"mine".to_vec()));
+        } else {
+            files[3].3 = b"later";
+            pair.catalog = library(&files)?;
+            assert_eq!(pair.listed()?, (vec![5], vec![]));
+            pair.arrives(5, b"later")?;
+            assert_eq!(pair.read("04.mkv"), Some(b"later".to_vec()));
+        }
     }
     Ok(())
 }

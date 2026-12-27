@@ -31,7 +31,7 @@ pub use local::{RECONNECT, access, closed_folder, destination_was_missing, root_
 pub(crate) use moves::{Installed, Move};
 pub use moves::{Kept, Reason, Taken, Twin};
 pub use plan::PlanItem;
-pub(crate) use plan::{PairHistory, Poll, Request, Subfolder, Successor};
+pub(crate) use plan::{Cancellation, PairHistory, Poll, Request, Subfolder, Successor};
 pub(crate) use seen::{Reading, Seen};
 use serde::{Deserialize, Serialize};
 pub use size::{Budget, Excess, Limit, Limits, grouped, local_excess};

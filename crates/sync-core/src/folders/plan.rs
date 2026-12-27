@@ -201,6 +201,11 @@ pub(crate) struct Request<'a> {
 /// The saved digest of one inode in a paired folder.
 pub(crate) type SavedDigest<'a> = dyn Fn(&[u8], u64) -> io::Result<Option<(Stamp, Verified)>> + 'a;
 
+pub(crate) enum Cancellation {
+    Cancelled,
+    RolledBack,
+}
+
 #[derive(Default)]
 pub(crate) struct PairHistory<'a> {
     /// Files with an unfinished request. A local copy may be its own unrecorded result.
@@ -212,8 +217,8 @@ pub(crate) struct PairHistory<'a> {
     pub installed: BTreeMap<u64, Installed<'a>>,
     /// Every folder that ever got a download, by its path.
     pub folders: BTreeSet<PathBuf>,
-    /// Files whose listed version the user cancelled.
-    pub cancelled: BTreeSet<u64>,
+    /// Files whose listed version the user cancelled or rolled back.
+    pub cancelled: BTreeMap<u64, Cancellation>,
     /// Deleted files that the user wants back.
     pub restoring: BTreeSet<u64>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
@@ -1008,11 +1013,11 @@ impl Settings {
                     if elsewhere && change.action == Action::Download && !restoring {
                         change.action = Action::Conflict;
                     }
-                    let absent = matches!(
+                    let downloadable = matches!(
                         change.action,
                         Action::Download | Action::ReviewMissing(Side::Local)
                     );
-                    if absent
+                    if downloadable
                         && !restoring
                         && let Some(version) = catalog.version(id)
                     {
@@ -1020,9 +1025,14 @@ impl Settings {
                         let known = removed.contains_key(&id) || installed.is_some();
                         let same =
                             known && last.is_some_and(|file| file.content.version == version);
-                        let unwanted = folder_deleted || (gone && history.cancelled.contains(&id));
+                        let unwanted = folder_deleted
+                            || match history.cancelled.get(&id) {
+                                Some(Cancellation::Cancelled) => true,
+                                Some(Cancellation::RolledBack) => gone,
+                                None => false,
+                            };
                         let stays = same || (unwanted && !history.pending.contains(&id));
-                        if stays && last.is_some_and(|file| observed.holds(id, &file)) {
+                        if stays && gone && last.is_some_and(|file| observed.holds(id, &file)) {
                             change.action = Action::Conflict;
                         } else if stays {
                             deleted.push(PlanItem {
