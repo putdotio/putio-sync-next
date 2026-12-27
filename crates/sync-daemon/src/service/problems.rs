@@ -594,7 +594,7 @@ impl Downloads {
         } else if checking || pair.reading {
             State::Checking
         } else if downloads.waiting > 0 {
-            match !held && self.has_slot() && !pair.next.is_empty() {
+            match !held && self.has_slot() && pair.can_start() {
                 true => State::Downloading,
                 false => State::Waiting,
             }
