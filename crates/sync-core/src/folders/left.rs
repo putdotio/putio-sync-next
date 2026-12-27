@@ -85,10 +85,11 @@ impl Bindings {
                 let pair = accounts.get(account).and_then(|all| all.pairs.get(name));
                 let before = previous.0.get(account).and_then(|all| all.get(name));
                 #[cfg(target_os = "linux")]
-                if before
-                    .is_some_and(|old| old.root == binding.root && old.root.stable_serial.get())
+                if let Some(old) = before
+                    && old.root == binding.root
+                    && old.root.serial.get() != super::local::Serial::Unknown
                 {
-                    binding.root.stable_serial.set(true);
+                    binding.root.serial.set(old.root.serial.get());
                 }
                 let new = binding.staging.is_none() && before != Some(&*binding);
                 let Some(pair) = pair.filter(|_| new) else {

@@ -167,6 +167,24 @@ struct Binding {
 }
 
 impl Bindings {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn confirm_serials(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut pending = self
+            .0
+            .values()
+            .flat_map(|pairs| pairs.values())
+            .map(|binding| &binding.root.serial)
+            .filter(|serial| serial.get() == local::Serial::Verified)
+            .peekable();
+        if pending.peek().is_some() {
+            sync()?;
+            for serial in pending {
+                serial.set(local::Serial::Durable);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn root(&self, account: u64, name: &str) -> Option<&Root> {
         Some(&self.0.get(&account)?.get(name)?.root)
     }
@@ -406,10 +424,10 @@ impl Bindings {
         profile: &Path,
         catalog: &Catalog,
         settings: &Settings,
-        #[cfg(target_os = "linux")] persist: impl FnOnce() -> io::Result<bool>,
+        #[cfg(target_os = "linux")] persist: impl FnOnce() -> io::Result<()>,
     ) -> Vec<Status<io::Error>> {
         #[cfg(target_os = "linux")]
-        let mut learned = Vec::new();
+        let mut learned = false;
         let mut roots = BTreeMap::new();
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
@@ -425,8 +443,11 @@ impl Bindings {
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
                 let (root, _dir) = expected.inspect(&pair.local, profile)?;
                 #[cfg(target_os = "linux")]
-                if !expected.root.stable_serial.get() && root.stable_serial.get() {
-                    learned.push(&expected.root.stable_serial);
+                if expected.root.serial.get() != local::Serial::Durable
+                    && root.serial.get() == local::Serial::Verified
+                {
+                    expected.root.serial.set(local::Serial::Verified);
+                    learned = true;
                 }
                 roots.insert(name.clone(), root);
                 Ok(())
@@ -445,23 +466,12 @@ impl Bindings {
             }
         }
         #[cfg(target_os = "linux")]
-        if !learned.is_empty() {
-            for serial in &learned {
-                serial.set(true);
-            }
-            let saved = persist();
-            if !matches!(saved, Ok(true)) {
-                for serial in learned {
-                    serial.set(false);
-                }
-            }
-            if let Err(error) = saved {
-                use std::io::Write;
-                let _ = writeln!(
-                    io::stderr(),
-                    "Cannot save verified SMB volume serial numbers: {error}"
-                );
-            }
+        if learned && let Err(error) = persist() {
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "Cannot save verified SMB volume serial numbers: {error}"
+            );
         }
         statuses
     }

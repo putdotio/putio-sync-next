@@ -484,11 +484,31 @@ pub(crate) fn capture(
     }))
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Serial {
+    #[default]
+    Unknown,
+    Verified,
+    Durable,
+}
+
+#[cfg(target_os = "linux")]
+impl Serial {
+    fn observed(serial: bool) -> Self {
+        if serial {
+            Self::Verified
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub(crate) struct Root {
     #[cfg(target_os = "linux")]
     #[serde(skip)]
-    pub(super) stable_serial: std::cell::Cell<bool>,
+    pub(super) serial: std::cell::Cell<Serial>,
     id: Identity,
     parents: Vec<Identity>,
     pub marker: Option<String>,
@@ -504,7 +524,7 @@ impl PartialEq for Root {
 // Keep the serial flag beside `root` in existing checkpoints.
 #[cfg(target_os = "linux")]
 pub(super) mod saved_root {
-    use super::Root;
+    use super::{Root, Serial};
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
@@ -516,7 +536,7 @@ pub(super) mod saved_root {
 
     pub(crate) fn serialize<S: serde::Serializer>(root: &Root, s: S) -> Result<S::Ok, S::Error> {
         Saved {
-            stable_serial: root.stable_serial.get(),
+            stable_serial: root.serial.get() != Serial::Unknown,
             root,
         }
         .serialize(s)
@@ -524,7 +544,7 @@ pub(super) mod saved_root {
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Root, D::Error> {
         let saved = Saved::<Root>::deserialize(d)?;
-        saved.root.stable_serial.set(saved.stable_serial);
+        saved.root.serial.set(Serial::observed(saved.stable_serial));
         Ok(saved.root)
     }
 }
@@ -956,7 +976,7 @@ impl Root {
         writable(&dir)?;
         let root = Self {
             #[cfg(target_os = "linux")]
-            stable_serial: serial.into(),
+            serial: Serial::observed(serial).into(),
             id,
             parents,
             marker: marker(&dir).map_err(|e| {
@@ -992,7 +1012,7 @@ impl Root {
         let id = Identity { inode: 0, ..parent };
         let root = Self {
             #[cfg(target_os = "linux")]
-            stable_serial: serial.into(),
+            serial: Serial::observed(serial).into(),
             id,
             parents,
             marker: None,
@@ -1008,7 +1028,7 @@ impl Root {
     fn creation_parent<'a>(&self, path: &'a Path) -> io::Result<(&'a Path, File, Vec<Identity>)> {
         // A sibling can have created an intermediate folder. Verify the original share first.
         #[cfg(target_os = "linux")]
-        if self.stable_serial.get() {
+        if self.serial.get() != Serial::Unknown {
             let mut components = path.components();
             let anchor: std::path::PathBuf = components.by_ref().take(self.parents.len()).collect();
             let (dir, mut parents) = open(&anchor)?;
@@ -1049,6 +1069,10 @@ impl Root {
     /// Whether this known folder is surely not at its path after [`Self::inspect`] failed there:
     /// nothing has the path, or a folder on another drive, such as an empty mount point.
     pub(super) fn is_away(&self, path: &Path, error: &io::Error) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.serial.get() == Serial::Verified {
+            return false;
+        }
         let other = || {
             if !error.get_ref().is_some_and(|cause| cause.is::<Replaced>()) {
                 return None;
@@ -1064,7 +1088,7 @@ impl Root {
             #[cfg(target_os = "macos")]
             let saved = self.id.drive();
             #[cfg(target_os = "linux")]
-            let saved = if self.stable_serial.get() {
+            let saved = if self.serial.get() == Serial::Durable {
                 self.id.volume()
             } else {
                 self.id.drive()
@@ -1137,8 +1161,8 @@ impl Root {
 
     fn retains_serial(&self, _current: &Self) -> bool {
         #[cfg(target_os = "linux")]
-        if self.stable_serial.get() {
-            return _current.stable_serial.get();
+        if self.serial.get() != Serial::Unknown {
+            return _current.serial.get() != Serial::Unknown;
         }
         true
     }
@@ -1343,13 +1367,13 @@ fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
         let parents = Vec::new();
         let marker = None;
         let root = Root {
-            stable_serial: Default::default(),
+            serial: Default::default(),
             id,
             parents,
             marker,
         };
         assert_eq!(root.is_away(&base, &error), expected, "{volume:x}");
-        root.stable_serial.set(true);
+        root.serial.set(Serial::Durable);
         assert!(!root.is_away(&base, &io::Error::other("inaccessible")));
     }
     Ok(())
