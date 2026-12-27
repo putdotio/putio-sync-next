@@ -2018,21 +2018,21 @@ fn check_paused_publication(mode: Replacement) -> io::Result<()> {
 #[test]
 fn competing_owners_and_interrupted_schema_upgrade_preserve_pending_config() -> io::Result<()> {
     for phase in ["Migrating", "SchemaCommitted", "Migrated"] {
-        for exchanged in [false, true] {
+        for (exchanged, legacy) in [(false, true), (true, true), (false, false), (true, false)] {
             let case = Case::new()?;
             let next = "download_limit_kib = 250\n";
-            let checkpoint =
+            let config = case.root.join("config.toml");
+            let pending = case.root.join("config.pending");
+            fs::write(&config, if exchanged { next } else { INITIAL })?;
+            fs::write(&pending, if exchanged { INITIAL } else { next })?;
+            let mut checkpoint =
                 serde_json::json!({"active":INITIAL, "bindings":{}, "prepared":[next,{}]});
+            if !legacy {
+                let staged = if exchanged { &config } else { &pending };
+                checkpoint["staged_inode"] = staged.metadata()?.ino().into();
+            }
             let original = format!("7\n\0{checkpoint}");
             fs::write(case.root.join("sync.db"), &original)?;
-            fs::write(
-                case.root.join("config.toml"),
-                if exchanged { next } else { INITIAL },
-            )?;
-            fs::write(
-                case.root.join("config.pending"),
-                if exchanged { INITIAL } else { next },
-            )?;
             case.hold(phase)?;
             let mut owners = [case.spawn()?, case.spawn()?];
             case.paused(phase)?;
@@ -2046,16 +2046,20 @@ fn competing_owners_and_interrupted_schema_upgrade_preserve_pending_config() -> 
             drop(owners);
             case.release()?;
             assert_eq!(fs::read_to_string(case.root.join("sync.db"))?, original);
-            assert!(case.root.join("config.pending").try_exists()?);
-            let _winner = case.start()?;
-            let status = case.call(Command::Snapshot)?;
+            assert!(pending.try_exists()?);
             let expected = if exchanged { (8, 250) } else { (7, 100) };
-            assert_eq!((status.revision, status.download_limit_kib), expected);
-            assert!(!case.root.join("config.pending").try_exists()?);
-            assert_eq!(
-                fs::read_to_string(case.root.join("config.toml"))?,
-                if exchanged { next } else { INITIAL }
-            );
+            for _ in 0..2 {
+                let _winner = case.start()?;
+                let status = case.call(Command::Snapshot)?;
+                assert_eq!((status.revision, status.download_limit_kib), expected);
+                if legacy && !exchanged {
+                    assert_eq!(fs::read_to_string(&pending)?, next);
+                } else {
+                    assert!(!pending.try_exists()?);
+                }
+                let active = if exchanged { next } else { INITIAL };
+                assert_eq!(fs::read_to_string(&config)?, active);
+            }
         }
     }
     Ok(())
