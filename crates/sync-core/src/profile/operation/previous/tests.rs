@@ -90,6 +90,68 @@ fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 }
 
 #[test]
+fn retained_reports_stop_when_another_entry_takes_the_name() -> io::Result<()> {
+    for link in [false, true] {
+        let (mut pair, _, copy, at) = updated(false)?;
+        fs::write(&copy, b"edited")?;
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile).len(), 1);
+        let saved = pair.local.join("saved");
+        fs::rename(&copy, &saved)?;
+        if link {
+            std::os::unix::fs::symlink(&saved, &copy)?;
+        } else {
+            fs::write(&copy, b"edited")?;
+        }
+        assert_eq!(edited(&pair.profile), []);
+        pass(&mut pair.profile, at + DAYS_30)?;
+        assert_eq!(edited(&pair.profile).len(), usize::from(!link));
+        assert_eq!(fs::read(&saved)?, b"edited");
+        assert_eq!(fs::read(&copy)?, b"edited");
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_checks_do_not_restart_on_every_survey() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let copy = pair.private(&format!("{request}.previous"));
+    let now = SystemTime::now();
+    pass(&mut pair.profile, now)?;
+    fs::write(pair.local.join("a"), b"mine")?;
+    pair.survey()?;
+    fs::write(&copy, b"first edit")?;
+    pass(&mut pair.profile, now)?;
+    assert_eq!(edited(&pair.profile).len(), 1);
+    fs::write(&copy, OLD)?;
+    pair.survey()?;
+    assert!(!pair.profile.clean_previous(now)?);
+    pass(&mut pair.profile, now + DAY)?;
+    assert_eq!(edited(&pair.profile), []);
+    Ok(())
+}
+
+#[test]
+fn retained_same_size_edit_after_recovery_is_visible_before_expiry() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    pair.survey()?;
+    let op = pair.profile.operation(7, &request)?;
+    assert!(matches!(op.outcome, Outcome::Recovered(_)));
+    let copy = pair.private(&op.backup());
+    let at = SystemTime::now();
+    pass(&mut pair.profile, at)?;
+    assert_eq!(edited(&pair.profile), []);
+    fs::write(&copy, b"own")?;
+    for _ in 0..2 {
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile).len(), 1);
+        assert_eq!(fs::read(&copy)?, b"own");
+        pair = pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_after_both_versions_changed_and_the_pair_left() -> io::Result<()> {
     let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
     let copy = pair.private(&format!("{request}.previous"));
