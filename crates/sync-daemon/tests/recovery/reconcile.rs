@@ -9,14 +9,7 @@ fn interrupted(case: &Case, phase: &str, mode: Replacement) -> io::Result<(Owner
     let owner = case.pair()?;
     let first = first_download(case)?;
     case.files(&[(2, MOVIE, b"new")])?;
-    let request = match mode {
-        Replacement::Manual => {
-            case.verify(SECOND, 2)?;
-            case.crash(owner, phase, commit(SECOND))?;
-            SECOND.to_owned()
-        }
-        Replacement::Automatic => crash_download(case, owner, phase)?,
-    };
+    let request = crash_change(case, owner, phase, mode)?;
     assert_ne!(request, first, "{phase}");
     if phase == "Backup" {
         assert!(!case.local.join(MOVIE).try_exists()?);
@@ -26,6 +19,37 @@ fn interrupted(case: &Case, phase: &str, mode: Replacement) -> io::Result<(Owner
         );
     }
     Ok((case.start()?, request))
+}
+
+fn change_command(case: &Case, mode: Replacement) -> io::Result<Command> {
+    match mode {
+        Replacement::Manual => {
+            case.verify(SECOND, 2)?;
+            Ok(commit(SECOND))
+        }
+        Replacement::Automatic => Ok(rescan_films()),
+    }
+}
+
+fn change_request(case: &Case, mode: Replacement) -> io::Result<String> {
+    let operation = case.latest_download()?;
+    assert_eq!(operation.mapping.id, 2);
+    assert!(matches!(
+        operation.outcome,
+        sync_core::profile::Outcome::Ambiguous(_)
+    ));
+    match mode {
+        Replacement::Manual => assert_eq!(operation.id, SECOND),
+        Replacement::Automatic => {
+            assert_eq!(serde_json::to_value(&operation)?["download"], "Rescan");
+        }
+    }
+    Ok(operation.id)
+}
+
+fn crash_change(case: &Case, owner: Owner, phase: &str, mode: Replacement) -> io::Result<String> {
+    case.crash(owner, phase, change_command(case, mode)?)?;
+    change_request(case, mode)
 }
 
 pub(super) fn other(case: &Case) -> io::Result<()> {
@@ -119,27 +143,49 @@ fn unrelated_commit_while_backup_needs_inspection() -> io::Result<()> {
 
 #[test]
 fn edit_to_original_while_confirmation_is_pending() -> io::Result<()> {
+    check_pending_edit(Replacement::Manual)?;
+    check_pending_edit(Replacement::Automatic)
+}
+
+fn assert_stale_change(reply: io::Result<Snapshot>, mode: Replacement) {
+    let expected = match mode {
+        Replacement::Manual => {
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback."
+        }
+        Replacement::Automatic => {
+            "The download no longer matches its file or folder. Sync checks both again."
+        }
+    };
+    assert_refusal(reply, expected);
+}
+
+fn check_pending_edit(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    first_download(&case)?;
+    let first = first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
-    case.verify(SECOND, 2)?;
+    let command = change_command(&case, mode)?;
     case.hold("BeforeBackup")?;
-    let error = thread::scope(|scope| -> io::Result<_> {
-        let reply = scope.spawn(|| case.call(commit(SECOND)));
+    let request = thread::scope(|scope| -> io::Result<_> {
+        let reply = scope.spawn(|| case.call(command));
         case.paused("BeforeBackup")?;
+        let request = change_request(&case, mode)?;
+        assert_ne!(request, first);
         fs::write(case.local.join(MOVIE), b"user edit")?;
         case.release()?;
-        Ok(reply.join().unwrap().unwrap_err().to_string())
+        assert_stale_change(reply.join().unwrap(), mode);
+        Ok(request)
     })?;
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"user edit");
-    assert!(!case.root.join(format!("{SECOND}.previous")).try_exists()?);
-    assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
-    assert!(error.contains("rollback"), "{error}");
+    assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
     drop(owner);
     let _next = case.start()?;
     assert_eq!(
-        case.status(op(SECOND, Step::Rollback))?,
+        case.status(op(&request, Step::Rollback))?,
         Outcome::RolledBack
     );
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"user edit");
@@ -150,11 +196,16 @@ fn edit_to_original_while_confirmation_is_pending() -> io::Result<()> {
 
 #[test]
 fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
-    for rename in [false, true] {
+    check_pre_move(Replacement::Manual, &[false, true])?;
+    check_pre_move(Replacement::Automatic, &[false])
+}
+
+fn check_pre_move(mode: Replacement, changes: &[bool]) -> io::Result<()> {
+    for &rename in changes {
         for delete in [false, true] {
             let case = Case::new()?;
             let owner = case.pair()?;
-            first_download(&case)?;
+            let first = first_download(&case)?;
             let phase = if rename {
                 case.files(&[(2, "renamed.mp4", b"old")])?;
                 "Ambiguous"
@@ -162,12 +213,14 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
                 case.files(&[(2, MOVIE, b"new")])?;
                 "BeforeBackup"
             };
-            case.verify(SECOND, 2)?;
+            let command = change_command(&case, mode)?;
             let original = case.local.join(MOVIE);
             case.hold(phase)?;
-            thread::scope(|scope| -> io::Result<()> {
-                let reply = scope.spawn(|| case.call(commit(SECOND)));
+            let request = thread::scope(|scope| -> io::Result<_> {
+                let reply = scope.spawn(|| case.call(command));
                 case.paused(phase)?;
+                let request = change_request(&case, mode)?;
+                assert_ne!(request, first);
                 if delete {
                     fs::remove_file(&original)?;
                 } else {
@@ -176,20 +229,26 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
                     fs::rename(temp, &original)?;
                 }
                 case.release()?;
-                assert!(reply.join().unwrap().is_err());
-                Ok(())
+                assert_stale_change(reply.join().unwrap(), mode);
+                Ok(request)
             })?;
             drop(owner);
             let next = case.start()?;
-            assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
-            assert!(!case.root.join(format!("{SECOND}.previous")).try_exists()?);
             assert_eq!(
-                case.status(op(SECOND, Step::Rollback))?,
+                case.status(op(&request, Step::Inspect))?,
+                Outcome::Ambiguous
+            );
+            assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+            assert_eq!(
+                case.status(op(&request, Step::Rollback))?,
                 Outcome::RolledBack
             );
             drop(next);
             let _again = case.start()?;
-            assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::RolledBack);
+            assert_eq!(
+                case.status(op(&request, Step::Inspect))?,
+                Outcome::RolledBack
+            );
             assert!(!case.local.join("renamed.mp4").try_exists()?);
             if delete {
                 assert!(!original.try_exists()?);
@@ -197,7 +256,10 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
                 assert_eq!(fs::read(&original)?, b"user edit");
             }
             if !rename {
-                assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+                assert_eq!(
+                    fs::read(case.root.join(format!("{request}.stage")))?,
+                    b"new"
+                );
             }
             let db = Connection::open_with_flags(
                 case.root.join("runtime.sqlite"),
@@ -207,7 +269,7 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
             let reserved: bool = db
                 .query_row(
                     "SELECT ambiguous FROM operations WHERE id=?1",
-                    [SECOND],
+                    [&request],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -222,6 +284,12 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
 fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
     check_rollback_source(Replacement::Manual)?;
     check_rollback_source(Replacement::Automatic)
+}
+
+fn ownership_refusal(request: &str) -> String {
+    format!(
+        "Cannot prove ownership. Keep {MOVIE:?}, {request}.previous and {request}.stage. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback."
+    )
 }
 
 fn check_rollback_source(mode: Replacement) -> io::Result<()> {
@@ -251,9 +319,7 @@ fn check_rollback_source(mode: Replacement) -> io::Result<()> {
             source.try_exists()?,
             "{boundary}: moved the substituted file"
         );
-        let refusal = format!(
-            "Cannot prove ownership. Keep {MOVIE:?}, {request}.previous and {request}.stage. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback."
-        );
+        let refusal = ownership_refusal(&request);
         assert_refusal(reply, &refusal);
         drop(owner);
         let _owner = case.start()?;
@@ -338,6 +404,11 @@ fn check_editor_save(mode: Replacement) -> io::Result<()> {
 
 #[test]
 fn rollback_rechecks_retracted_bytes_after_a_crash() -> io::Result<()> {
+    check_retracted_bytes(Replacement::Manual)?;
+    check_retracted_bytes(Replacement::Automatic)
+}
+
+fn check_retracted_bytes(mode: Replacement) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
 
     for replace in [false, true] {
@@ -347,24 +418,23 @@ fn rollback_rechecks_retracted_bytes_after_a_crash() -> io::Result<()> {
             first_download(&case)?;
         }
         case.files(&[(2, MOVIE, b"new")])?;
-        case.verify(SECOND, 2)?;
-        case.crash(owner, "Installed", commit(SECOND))?;
+        let request = crash_change(&case, owner, "Installed", mode)?;
         let target = case.local.join(MOVIE);
         let editor = fs::OpenOptions::new().write(true).open(&target)?;
-        let undo = || op(SECOND, Step::Rollback);
+        let undo = || op(&request, Step::Rollback);
         case.crash(case.start()?, "Retracted", undo())?;
         editor.write_all_at(b"usr", 0)?;
         drop(editor);
         let _next = case.start()?;
         let message = case.call(undo()).unwrap_err().to_string();
-        assert!(message.contains(&format!("{SECOND}.stage")), "{message}");
+        assert!(message.contains(&format!("{request}.stage")), "{message}");
         assert_eq!(
-            case.status(op(SECOND, Step::Inspect))?,
+            case.status(op(&request, Step::Inspect))?,
             Outcome::RollingBack
         );
         assert!(!target.try_exists()?);
         let saved = case.local.join("saved");
-        fs::rename(case.root.join(format!("{SECOND}.stage")), &saved)?;
+        fs::rename(case.root.join(format!("{request}.stage")), &saved)?;
         assert_eq!(case.status(undo())?, Outcome::RolledBack);
         assert_eq!(fs::read(saved)?, b"usr");
         if replace {
@@ -418,27 +488,36 @@ fn check_reverse_moves(mode: Replacement) -> io::Result<()> {
 
 #[test]
 fn rollback_refuses_an_arrival_and_preserves_edits_to_the_backup() -> io::Result<()> {
+    check_arrival(Replacement::Manual)?;
+    check_arrival(Replacement::Automatic)
+}
+
+fn check_arrival(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let _owner = manual_backup(&case)?;
+    let (_owner, request) = interrupted(&case, "Backup", mode)?;
     let target = case.local.join(MOVIE);
-    let backup = case.root.join(format!("{SECOND}.previous"));
-    let undo = || op(SECOND, Step::Rollback);
+    let backup = case.root.join(format!("{request}.previous"));
+    let undo = || op(&request, Step::Rollback);
+    let refusal = ownership_refusal(&request);
     case.hold("BeforeRestore")?;
     thread::scope(|scope| -> io::Result<()> {
         let reply = scope.spawn(|| case.call(undo()));
         case.paused("BeforeRestore")?;
         fs::write(&target, b"arrival")?;
         case.release()?;
-        assert!(
-            reply.join().unwrap().is_err(),
-            "rollback clobbered an arrival"
-        );
+        assert_refusal(reply.join().unwrap(), &refusal);
         Ok(())
     })?;
-    assert!(case.call(undo()).is_err());
+    assert_refusal(case.call(undo()), &refusal);
     assert_eq!(fs::read(&target)?, b"arrival");
     assert_eq!(fs::read(&backup)?, b"old");
-    other(&case)?;
+    match mode {
+        Replacement::Manual => other(&case)?,
+        Replacement::Automatic => {
+            let pending = other(&case).unwrap_err().to_string();
+            assert!(pending.contains(&request), "{pending}");
+        }
+    }
     fs::rename(&target, case.root.join("arrival"))?;
     fs::write(&backup, b"user edit")?;
     let error = case.call(undo()).unwrap_err().to_string();
@@ -452,7 +531,13 @@ fn rollback_refuses_an_arrival_and_preserves_edits_to_the_backup() -> io::Result
     assert_eq!(case.status(undo())?, Outcome::RolledBack);
     assert_eq!(fs::read(target)?, b"user edit");
     assert_eq!(fs::read(case.root.join("arrival"))?, b"arrival");
-    assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+    if matches!(mode, Replacement::Automatic) {
+        other(&case)?;
+    }
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
     Ok(())
 }
 
@@ -565,31 +650,35 @@ fn reverse_rename_keeps_an_edit_at_the_new_name_until_repaired() -> io::Result<(
 
 #[test]
 fn installed_create_and_rename_can_be_undone_without_removing_edits() -> io::Result<()> {
-    for rename in [false, true] {
+    check_installed_edits(Replacement::Manual, &[false, true])?;
+    check_installed_edits(Replacement::Automatic, &[false])
+}
+
+fn check_installed_edits(mode: Replacement, changes: &[bool]) -> io::Result<()> {
+    for &rename in changes {
         let case = Case::new()?;
         let owner = case.pair()?;
         if rename {
             first_download(&case)?;
         }
         case.files(&[(2, "other", b"old")])?;
-        case.verify(SECOND, 2)?;
-        case.crash(owner, "Installed", commit(SECOND))?;
+        let request = crash_change(&case, owner, "Installed", mode)?;
         let _restart = case.start()?;
         let target = case.local.join("other");
         fs::write(&target, b"user edit")?;
-        assert!(case.call(op(SECOND, Step::Rollback)).is_err());
+        assert!(case.call(op(&request, Step::Rollback)).is_err());
         assert_eq!(fs::read(&target)?, b"user edit");
         fs::copy(&target, case.root.join("saved-edit"))?;
         fs::write(&target, b"old")?;
         assert_eq!(
-            case.status(op(SECOND, Step::Rollback))?,
+            case.status(op(&request, Step::Rollback))?,
             Outcome::RolledBack
         );
         assert!(!target.try_exists()?);
         let previous = if rename {
             case.local.join(MOVIE)
         } else {
-            case.root.join(format!("{SECOND}.stage"))
+            case.root.join(format!("{request}.stage"))
         };
         assert_eq!(fs::read(previous)?, b"old");
         assert_eq!(fs::read(case.root.join("saved-edit"))?, b"user edit");
@@ -599,7 +688,12 @@ fn installed_create_and_rename_can_be_undone_without_removing_edits() -> io::Res
 
 #[test]
 fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io::Result<()> {
-    for change in ["create", "rename", "replace"] {
+    check_vacant_names(Replacement::Manual, &["create", "rename", "replace"])?;
+    check_vacant_names(Replacement::Automatic, &["create", "replace"])
+}
+
+fn check_vacant_names(mode: Replacement, changes: &[&str]) -> io::Result<()> {
+    for &change in changes {
         for edit in ["in-place", "atomic", "delete"] {
             let case = Case::new()?;
             let owner = case.pair()?;
@@ -609,8 +703,7 @@ fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io:
             let name = if change == "replace" { MOVIE } else { "other" };
             let content = if change == "rename" { b"old" } else { b"new" };
             case.files(&[(2, name, content)])?;
-            case.verify(SECOND, 2)?;
-            case.crash(owner, "Installed", commit(SECOND))?;
+            let request = crash_change(&case, owner, "Installed", mode)?;
             let next = case.start()?;
             let target = case.local.join(name);
             let saved = case.local.join("saved");
@@ -624,7 +717,7 @@ fn installed_rollback_releases_vacant_names_without_touching_user_edits() -> io:
                 }
                 _ => fs::remove_file(&target)?,
             }
-            let undo = || op(SECOND, Step::Rollback);
+            let undo = || op(&request, Step::Rollback);
             if edit != "delete" {
                 let result = case.status(undo());
                 assert_eq!(fs::read(&target)?, b"user");
