@@ -1270,7 +1270,7 @@ const BUGS: &[Bug] = &[
         breaks: REVIEW,
         name: "a new folder inside another pair is accepted",
         file: LOCAL,
-        from: "        parents.push(identity(&dir)?);\n        if parents.contains",
+        from: "        parents.push(parent.clone());\n        if parents.contains",
         to: "        if parents.contains",
         catch: Catch::Test("add", "a_folder_that_cannot_be_paired_is_refused_and_nothing_changes"),
     },

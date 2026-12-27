@@ -980,18 +980,19 @@ impl Root {
             result => return result.map(|(root, dir)| (root, Some(dir))),
         };
         let (_, dir, mut parents) = above(path)?.ok_or(missing)?;
-        parents.push(identity(&dir)?);
+        #[cfg(target_os = "linux")]
+        let (parent, serial) = linux::identity(&dir)?;
+        #[cfg(target_os = "macos")]
+        let parent = identity(&dir)?;
+        parents.push(parent.clone());
         if parents.contains(&identity(&open_now(&profile.canonicalize()?)?.0)?) {
             return Err(in_profile());
         }
         writable(&dir)?;
-        let id = Identity {
-            inode: 0,
-            ..identity(&dir)?
-        };
+        let id = Identity { inode: 0, ..parent };
         let root = Self {
             #[cfg(target_os = "linux")]
-            stable_serial: Default::default(),
+            stable_serial: serial.into(),
             id,
             parents,
             marker: None,
@@ -1004,17 +1005,35 @@ impl Root {
         self.id.inode == 0
     }
 
+    fn creation_parent<'a>(&self, path: &'a Path) -> io::Result<(&'a Path, File, Vec<Identity>)> {
+        // A sibling can have created an intermediate folder. Verify the original share first.
+        #[cfg(target_os = "linux")]
+        if self.stable_serial.get() {
+            let mut components = path.components();
+            let anchor: std::path::PathBuf = components.by_ref().take(self.parents.len()).collect();
+            let (dir, mut parents) = open(&anchor)?;
+            let (id, serial) = linux::identity(&dir)?;
+            if !serial {
+                return Err(changed());
+            }
+            parents.push(id);
+            return Ok((components.as_path(), dir, parents));
+        }
+        let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
+        parents.push(identity(&dir)?);
+        let missing = path.strip_prefix(found).map_err(io::Error::other)?;
+        Ok((missing, dir, parents))
+    }
+
     /// Create the folder that [`Self::expect`] did not find. It never gets the identity of a folder
     /// in `known`, which can be deleted or on a drive that is away.
     pub(super) fn create(&self, path: &Path, profile: &Path, known: &[Self]) -> io::Result<Self> {
-        let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
-        parents.push(identity(&dir)?);
+        let (missing, dir, parents) = self.creation_parent(path)?;
         if !parents.starts_with(&self.parents)
             || known.iter().any(|root| parents.contains(&root.id))
         {
             return Err(changed());
         }
-        let missing = path.strip_prefix(found).map_err(io::Error::other)?;
         create_path(&dir, missing, known, |_, new| {
             let id = identity(new)?;
             let mut known = known.iter();

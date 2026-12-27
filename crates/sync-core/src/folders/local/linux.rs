@@ -163,6 +163,56 @@ fn an_unreadable_drive_id_names_the_folder() -> io::Result<()> {
 }
 
 #[test]
+fn a_missing_child_requires_the_previewed_share_serial() -> io::Result<()> {
+    use crate::folders::{Catalog, Entry, FileId};
+    use crate::profile::Profile;
+    use std::fs;
+
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let profile = base.join("profile");
+    let share = base.join("share");
+    fs::create_dir(&profile)?;
+    fs::create_dir(&share)?;
+    let meta = share.metadata()?;
+    let serial = meta.dev();
+    assert!((1..=u64::from(u32::MAX)).contains(&serial));
+    let mounted = Some((meta.ino(), CIFS, serial));
+    let unknown = Some((meta.ino(), SMB2, 9 << 32));
+    let catalog = Catalog::new(
+        7,
+        [Entry {
+            id: FileId::new(1),
+            parent: FileId::ROOT,
+            name: "Films".into(),
+            directory: true,
+            version: None,
+        }],
+    )?
+    .with_complete_trees(&[FileId::ROOT])?;
+    fs::write(profile.join("config.toml"), "download_limit_kib = 100\n")?;
+    let mut p = Profile::open(&profile)?;
+    let local = share.join("new/films");
+    SHARE.set(mounted);
+    let token = p.add(&catalog, 1, &local)?.token;
+    SHARE.set(unknown);
+    assert!(p.apply(&catalog, &token, |_| Ok(())).is_err());
+    assert_eq!(fs::read_dir(&share)?.count(), 0);
+
+    SHARE.set(mounted);
+    let (planned, _) = super::Root::expect(&local, &profile)?;
+    fs::create_dir(share.join("new"))?;
+    SHARE.set(unknown);
+    assert!(planned.create(&local, &profile, &[]).is_err());
+    assert_eq!(fs::read_dir(share.join("new"))?.count(), 0);
+    SHARE.set(mounted);
+    planned.create(&local, &profile, &[])?;
+    assert!(local.is_dir());
+    SHARE.set(None);
+    Ok(())
+}
+
+#[test]
 fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
     use crate::folders::{Catalog, Entry, FileId};
     use crate::profile::Profile;
