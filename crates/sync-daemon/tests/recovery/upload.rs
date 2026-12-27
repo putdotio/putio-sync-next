@@ -8,6 +8,49 @@ use sync_testkit::api::{APPEND, CREATE, OFFSET, VALIDATE};
 #[path = "upload/in_flight.rs"]
 mod in_flight;
 
+fn configure(case: &Case, revision: u64, config: String) -> io::Result<()> {
+    let preview = case.call(Command::Preview {
+        account: 7,
+        revision,
+        config,
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    assert_eq!(case.call(Command::Apply { token })?.revision, revision + 1);
+    Ok(())
+}
+
+fn enable_uploads(case: &Case, name: &str, config: String) -> io::Result<()> {
+    assert_eq!(
+        case.status(Command::RescanLocal {
+            account: 7,
+            revision: 2,
+            name: name.into(),
+        })?,
+        Outcome::Committed
+    );
+    configure(case, 2, config)
+}
+
+pub(super) fn baseline(case: &Case) -> io::Result<Owner> {
+    let owner = case.pair()?;
+    let config = format!(
+        "{INITIAL}[folders.7.pairs.films]\nlocal = {:?}\nremote = 1\nmode = 'two-way'\n",
+        case.local
+    );
+    enable_uploads(case, "films", config)?;
+    Ok(owner)
+}
+
+fn prepare_upload(request: &str) -> Command {
+    Command::PrepareLocal {
+        account: 7,
+        revision: 3,
+        name: "films".into(),
+        remote: 2,
+        request: request.into(),
+    }
+}
+
 fn race(case: &Case, commands: [Command; 2]) -> [io::Result<Outcome>; 2] {
     let start = Barrier::new(2);
     thread::scope(|scope| {
@@ -69,34 +112,33 @@ fn wait_for_upload(case: &Case, request: &str) -> io::Result<()> {
 fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<()> {
     let case = Case::new()?;
     case.files(&[(2, "movie?.mp4", b"old")])?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     let local = case.local.join("movie_.mp4");
     assert_eq!(fs::read(&local)?, b"old");
     fs::write(&local, b"new")?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     case.call(Command::Stop)?;
     assert!(
-        case.call(prepare(SECOND, 2))
+        case.call(prepare_upload(SECOND))
             .unwrap_err()
             .to_string()
             .contains("Sync is stopped")
     );
     case.call(Command::Start)?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     drop(owner);
     let owner = case.start()?;
     case.call(Command::Stop)?;
     fs::remove_file(case.root.join("replica.json"))?;
     assert!(
-        case.call(prepare(SECOND, 2))
+        case.call(prepare_upload(SECOND))
             .unwrap_err()
             .to_string()
             .contains("Sync is stopped")
     );
     case.files(&[(2, "movie?.mp4", b"old")])?;
     case.call(Command::Start)?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     drop(owner);
     case.checkpoint(1, &[(2, "movie?.mp4", "movie_.mp4")])?;
     check_progress(&case, SECOND, Phase::Bound, (0, 0))?;
@@ -112,15 +154,14 @@ fn creation_uses_the_remote_name_and_parent_once_across_restart() -> io::Result<
 #[test]
 fn losing_creation_reply_keeps_the_claim_without_a_session() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     let local = case.local.join(MOVIE);
     fs::write(&local, b"new")?;
     let before = fs::read(case.root.join("replica.json"))?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     let fault = case.root.join("drop-create-reply");
     fs::write(&fault, b"")?;
-    let error = case.call(prepare(SECOND, 2)).unwrap_err();
+    let error = case.call(prepare_upload(SECOND)).unwrap_err();
     assert!(
         error.to_string().contains("connection to put.io failed"),
         "{error}"
@@ -136,10 +177,10 @@ fn losing_creation_reply_keeps_the_claim_without_a_session() -> io::Result<()> {
         assert!(snapshot.warning.unwrap().contains("Do not resubmit"));
         let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
         assert!(error.to_string().contains("Inspect the upload"), "{error}");
-        let replay = case.call(prepare(SECOND, 2))?;
+        let replay = case.call(prepare_upload(SECOND))?;
         assert_eq!(replay.operation.unwrap().outcome, Outcome::Ambiguous);
         assert!(replay.warning.unwrap().contains("Do not resubmit"));
-        assert!(case.call(prepare(THIRD, 2)).is_err());
+        assert!(case.call(prepare_upload(THIRD)).is_err());
         drop(owner);
         let profile = Profile::open(&case.root)?;
         assert!(profile.upload_wakeups(7)?.is_empty());
@@ -160,12 +201,11 @@ fn losing_creation_reply_keeps_the_claim_without_a_session() -> io::Result<()> {
 #[test]
 fn dropped_reply_arms_an_idle_timer_without_an_owner_restart() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     fs::write(case.local.join(MOVIE), b"new")?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     set_clock(&case, 100000)?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     case.hold("UploadTimer")?;
     let error = case.call(op(SECOND, Step::Retry)).unwrap_err();
     assert!(
@@ -189,12 +229,11 @@ fn dropped_reply_arms_an_idle_timer_without_an_owner_restart() -> io::Result<()>
 fn idle_owner_wakes_after_restart_and_honors_cancellation() -> io::Result<()> {
     for cancel in [false, true] {
         let case = Case::new()?;
-        let owner = case.pair_with("two-way")?;
-        case.commit(FIRST, 2)?;
+        let owner = baseline(&case)?;
         fs::write(case.local.join(MOVIE), b"new")?;
         fs::write(case.root.join("drop-upload-reply-2"), b"")?;
         set_clock(&case, 100000)?;
-        assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+        assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
         case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
         let profile = Profile::open(&case.root)?;
         let deadline = std::time::UNIX_EPOCH + Duration::from_secs(102);
@@ -237,11 +276,10 @@ fn idle_owner_wakes_after_restart_and_honors_cancellation() -> io::Result<()> {
 #[test]
 fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     fs::write(case.local.join(MOVIE), b"new")?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN OLD.ambiguous=1
@@ -272,7 +310,7 @@ fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> i
     assert!(inspected.warning.unwrap().contains("retries cancelled"));
     assert!(inspected.operation.unwrap().retry.is_none());
     assert!(case.call(op(SECOND, Step::Retry)).is_err());
-    assert!(case.call(prepare(THIRD, 2)).is_err());
+    assert!(case.call(prepare_upload(THIRD)).is_err());
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
     fs::write(case.root.join("clock-ms"), "900000")?;
     assert_eq!(case.status(op(SECOND, Step::Retry))?, Outcome::Ambiguous);
@@ -290,13 +328,12 @@ fn failed_retry_reservation_sends_nothing_and_cancel_survives_owner_death() -> i
 #[test]
 fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     let local = case.local.join(MOVIE);
     fs::write(&local, b"new")?;
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
     fs::write(case.root.join("expire-completed-upload"), b"")?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
     fs::write(case.root.join("clock-ms"), "100000")?;
     case.crash(owner, "UploadReplyLost", op(SECOND, Step::Retry))?;
     claim(&case, SECOND, Phase::Bound, (0, 3))?;
@@ -323,8 +360,8 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
     let refusal = case.call(op(SECOND, Step::Retry)).unwrap_err();
     assert!(refusal.to_string().contains("Inspect the upload"));
     case.files(&[(2, MOVIE, b"new")])?;
-    assert_eq!(case.status(prepare(SECOND, 2))?, Outcome::Ambiguous);
-    assert!(case.call(prepare(THIRD, 2)).is_err());
+    assert_eq!(case.status(prepare_upload(SECOND))?, Outcome::Ambiguous);
+    assert!(case.call(prepare_upload(THIRD)).is_err());
     claim(&case, SECOND, Phase::Review, (0, 3))?;
     assert_eq!(fs::read(local)?, b"new");
     drop(last);
@@ -340,8 +377,7 @@ fn missing_session_after_a_lost_reply_stays_in_review_across_restart() -> io::Re
 #[test]
 fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair_with("two-way")?;
-    case.commit(FIRST, 2)?;
+    let owner = baseline(&case)?;
     let local = case.local.join(MOVIE);
     fs::write(&local, b"new")?;
     let upload = [PlanItem {
@@ -351,11 +387,12 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     }];
     assert_eq!(case.plan()?, upload);
     fs::write(case.root.join("drop-upload-reply-2"), b"")?;
-    let (winner, loser, refusal) = match race(&case, [prepare(SECOND, 2), prepare(THIRD, 2)]) {
-        [Ok(Outcome::Ambiguous), Err(error)] => (SECOND, THIRD, error),
-        [Err(error), Ok(Outcome::Ambiguous)] => (THIRD, SECOND, error),
-        other => panic!("expected a single upload reservation, got {other:?}"),
-    };
+    let (winner, loser, refusal) =
+        match race(&case, [prepare_upload(SECOND), prepare_upload(THIRD)]) {
+            [Ok(Outcome::Ambiguous), Err(error)] => (SECOND, THIRD, error),
+            [Err(error), Ok(Outcome::Ambiguous)] => (THIRD, SECOND, error),
+            other => panic!("expected a single upload reservation, got {other:?}"),
+        };
     let reserved = format!("File already reserved. Inspect request {winner} before retrying.");
     assert_eq!(refusal.to_string(), reserved);
     fs::write(case.root.join("clock-ms"), "100000")?;
@@ -381,8 +418,8 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
     set_clock(&case, ms)?;
     wait_for_upload(&case, winner)?;
     assert_eq!(case.status(op(winner, Step::Inspect))?, Outcome::Ambiguous);
-    assert_eq!(case.status(prepare(winner, 2))?, Outcome::Ambiguous);
-    let [competing, resumed] = race(&case, [prepare(loser, 2), op(winner, Step::Retry)]);
+    assert_eq!(case.status(prepare_upload(winner))?, Outcome::Ambiguous);
+    let [competing, resumed] = race(&case, [prepare_upload(loser), op(winner, Step::Retry)]);
     assert_eq!(competing.unwrap_err().to_string(), reserved);
     assert!(
         resumed
@@ -398,10 +435,10 @@ fn two_clients_share_one_upload_across_a_lost_patch_and_owner_restart() -> io::R
 
     fs::write(&local, b"later")?;
     case.files(&[(2, MOVIE, b"bad")])?;
-    assert_eq!(case.status(prepare(winner, 2))?, Outcome::Ambiguous);
+    assert_eq!(case.status(prepare_upload(winner))?, Outcome::Ambiguous);
     claim(&case, winner, Phase::ReceiptUnknown, (3, 3))?;
     case.files(&[(2, MOVIE, b"new")])?;
-    for reply in race(&case, [prepare(winner, 2), prepare(winner, 2)]) {
+    for reply in race(&case, [prepare_upload(winner), prepare_upload(winner)]) {
         assert_eq!(reply?, Outcome::Recovered);
     }
     drop(restarted);

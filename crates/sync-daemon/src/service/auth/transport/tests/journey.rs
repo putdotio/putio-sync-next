@@ -15,7 +15,6 @@ pub(in crate::service::auth) mod restart;
 mod retry;
 mod timeout;
 
-const DOWNLOAD: &str = "00000000000000000000000000000001";
 const REQUEST: &str = "00000000000000000000000000000002";
 const OTHER: &str = "00000000000000000000000000000003";
 const NAME: &str = "test";
@@ -43,7 +42,7 @@ fn download(
     request: &str,
     read: impl Fn() -> io::Result<Source>,
 ) -> io::Result<()> {
-    profile.prepare_local(&read()?, 2, "files", id, request, |_| Ok(()))?;
+    profile.prepare_local(&read()?, 3, "files", id, request, |_| Ok(()))?;
     for goal in [Goal::Stage, Goal::Verify, Goal::Commit] {
         profile.advance(7, request, goal, UNIX_EPOCH, &read, |_| Ok(()))?;
     }
@@ -58,15 +57,29 @@ fn seed(scratch: &Path) -> io::Result<(PathBuf, PathBuf)> {
     fs::create_dir(&local)?;
     let initial = "download_limit_kib = 100\n";
     fs::write(root.join("config.toml"), initial)?;
-    let config = format!(
-        "{initial}[folders.7.pairs.files]\nlocal = {local:?}\nremote = 0\nmode = 'two-way'\n"
-    );
+    let config = |mode: &str| {
+        format!(
+            "{initial}[folders.7.pairs.files]\nlocal = {local:?}\nremote = 0\nmode = '{mode}'\n"
+        )
+    };
     let mut profile = Profile::open(&root)?;
-    let source = listing(2, b"old")?;
-    let token = profile.preview(&source.catalog, 1, config)?.token.clone();
+    let read = || listing(2, b"old");
+    let source = read()?;
+    let token = profile
+        .preview(&source.catalog, 1, config("download"))?
+        .token
+        .clone();
     profile.apply(&source.catalog, &token, |_| Ok(()))?;
-    download(&mut profile, 2, DOWNLOAD, || listing(2, b"old"))?;
+    let download = profile
+        .rescan_local(7, 2, "files", UNIX_EPOCH, read, |_| Ok(()))?
+        .unwrap();
+    assert!(matches!(download.outcome, Outcome::Committed(_)));
     assert_eq!(fs::read(local.join(NAME))?, b"old");
+    let token = profile
+        .preview(&source.catalog, 2, config("two-way"))?
+        .token
+        .clone();
+    profile.apply(&source.catalog, &token, |_| Ok(()))?;
     fs::write(local.join(NAME), DATA)?;
     Ok((root, local))
 }
@@ -111,9 +124,13 @@ fn owner_runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 fn prepare_upload() -> sync_client::Command {
+    prepare_upload_at(3)
+}
+
+fn prepare_upload_at(revision: u64) -> sync_client::Command {
     sync_client::Command::PrepareLocal {
         account: 7,
-        revision: 2,
+        revision,
         name: "files".into(),
         remote: 2,
         request: REQUEST.into(),
@@ -296,6 +313,16 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
             let error = begin(&mut profile, &source, &mut auth, &slot).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
+        let error = authenticated(transport.clone())
+            .begin_upload(
+                &mut profile,
+                &source.catalog,
+                &prepare_upload_at(2),
+                &owner_runtime()?,
+                |_, _, _, _| -> io::Result<Location> { panic!("stale revision opened storage") },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Operation changed"), "{error}");
         profile
             .deadlines()
             .record_api(UNIX_EPOCH + Duration::from_secs(120), SystemTime::now())?;
@@ -575,7 +602,7 @@ fn lost_patch_resumes_after_profile_reopen_and_rebinds_only_verified_bytes() -> 
     fs::write(&file, b"later")?;
     let reconcile = |source: &Source| {
         Profile::open(&root)?
-            .begin_upload(source, 2, "files", 2, REQUEST, |_| panic!("duplicate POST"))
+            .begin_upload(source, 3, "files", 2, REQUEST, |_| panic!("duplicate POST"))
     };
     for wrong in [listing(2, &stored)?, listing(42, b"123456780")?] {
         assert_eq!(reconcile(&wrong)?, RemoteDecision::Inspect);
@@ -779,7 +806,7 @@ fn missing_out_of_bounds_and_full_heads_stop_resume_without_a_receipt() -> io::R
         for id in [42, 2] {
             let decision = Profile::open(&root)?.begin_upload(
                 &listing(id, DATA)?,
-                2,
+                3,
                 "files",
                 2,
                 REQUEST,

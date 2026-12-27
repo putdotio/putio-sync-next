@@ -10,7 +10,7 @@ use super::moves::{Arrival, Installed, Moves, View, other_case};
 use super::{
     Bindings, Budget, Catalog, Filters, Limit, Mode, Root, Seen, Settings, Shared, Stamp, local,
 };
-use crate::filenames::{Directory, Mapping, key};
+use crate::filenames::{Blocked, Directory, Mapping, key};
 use crate::planner::{
     Action, Baseline, Change, Generation, Kind, Local, Observation, Plan, Receipt, Remote, Side,
     Verified, Version,
@@ -971,13 +971,13 @@ impl Settings {
                         !local.contains_key(&prefix.join(&mapping.local))
                     });
                     if file.is_none()
-                        && gone
-                        && matches!(
-                            change.action,
+                        && match change.action {
+                            Action::Blocked(Blocked::Occupied) => true,
                             Action::Conflict
-                                | Action::Download
-                                | Action::ReviewMissing(Side::Local)
-                        )
+                            | Action::Download
+                            | Action::ReviewMissing(Side::Local) => gone,
+                            _ => false,
+                        }
                         && let Some(last) = last.filter(|last| observed.unsure(id, last))
                         && let Some(path) = places.get(&last.identity)
                         && let Some(&stamp) = stamps.get(&last.identity)

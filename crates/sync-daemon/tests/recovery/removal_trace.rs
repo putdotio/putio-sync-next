@@ -15,6 +15,7 @@ fn scan() -> Command {
 
 #[derive(Default)]
 struct Trace {
+    first: Option<String>,
     requests: BTreeSet<String>,
     writes: BTreeSet<(u64, u64)>,
 }
@@ -36,17 +37,20 @@ impl Trace {
             let id: String = row.get(0).unwrap();
             let data: Vec<u8> = row.get(1).unwrap();
             let record: Value = serde_json::from_slice(&data)?;
-            let origin = record["download"].as_str();
+            assert_eq!(record["download"], "Rescan");
             let change = record["change"].as_str();
-            let (parent, path) = match (origin, change) {
-                (Some("Explicit"), Some("Create")) if id == FIRST => (1, MOVIE),
-                (Some("Explicit"), Some("Remove")) => (1, MOVIE),
-                (Some("Rescan"), Some("Create")) => {
+            let (parent, path) = match change {
+                Some("Create") if record["subfolder"].is_null() => {
+                    assert_eq!(self.first.get_or_insert_with(|| id.clone()), &id);
+                    (1, MOVIE)
+                }
+                Some("Remove") => (1, MOVIE),
+                Some("Create") => {
                     assert_eq!(record["subfolder"]["root"], 1);
                     self.requests.insert(id.clone());
                     (5, MOVED)
                 }
-                _ => panic!("unexpected operation {origin:?} {change:?}"),
+                _ => panic!("unexpected operation {change:?}"),
             };
             let op: Operation = serde_json::from_value(record)?;
             assert_eq!(op.id, id);
@@ -93,9 +97,9 @@ impl Trace {
             Err(error) if error.kind() == io::ErrorKind::NotFound => "missing".into(),
             Err(error) => return Err(error),
         };
-        let phase = match (op.id.as_str(), op.outcome) {
-            (FIRST, State::Ambiguous(_)) => "pending",
-            (FIRST, State::Committed(_)) => "complete",
+        let phase = match (self.first.as_ref() == Some(&op.id), op.outcome) {
+            (true, State::Ambiguous(_)) => "pending",
+            (true, State::Committed(_)) => "complete",
             (_, State::Removed(_)) => "removed",
             (_, State::Intent | State::Verified(_)) => "prepared",
             (_, State::Ambiguous(_)) if local != "missing" => "installed",
@@ -126,14 +130,15 @@ fn replay_removal() -> io::Result<()> {
     let case = Case::new()?;
     let mut trace = Trace::default();
     let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
     case.hold("Installed")?;
     thread::scope(|scope| -> io::Result<()> {
-        let reply = scope.spawn(|| case.status(commit(FIRST)));
+        let reply = scope.spawn(|| case.call(scan()));
         case.paused("Installed")?;
         trace.observe(&case, "")?;
         case.release()?;
-        assert_eq!(reply.join().unwrap()?, Outcome::Committed);
+        let op = reply.join().unwrap()?.operation.expect("first download");
+        assert_eq!(op.outcome, Outcome::Committed);
+        assert_eq!(trace.first.as_ref(), Some(&op.request));
         Ok(())
     })?;
     trace.observe(&case, "Record")?;
