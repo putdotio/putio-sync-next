@@ -243,7 +243,7 @@ fn no_check_takes_a_waiting_folder_for_another_one() -> io::Result<()> {
     let held = hold(&local)?;
     let errors = [
         crate::folders::known(&local, &profile).err(),
-        root.overlaps_location(&local).err(),
+        root.overlaps_location(&other, &local).err(),
         crate::folders::nearest(&local.join("new")).err(),
         pair.profile.left[0].fits(7, &local, &profile).err(),
     ];

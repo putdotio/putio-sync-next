@@ -438,6 +438,11 @@ impl Profile {
             }
             Err(error) => return Err(error),
         };
+        // A previous rename can be visible even though syncing the directory failed.
+        #[cfg(target_os = "linux")]
+        if let Err(error) = bindings.confirm_serials(|| File::open(root)?.sync_all()) {
+            let _ = writeln!(io::stderr(), "Cannot confirm SMB checkpoint: {error}");
+        }
         let journal = journal::Journal::open(root, lock, observe)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
@@ -557,7 +562,10 @@ impl Profile {
                 "Reduce the number or depth of folder pairs.",
             ));
         }
-        replace(&self.root, "sync.db", &record)
+        replace(&self.root, "sync.db", &record)?;
+        #[cfg(target_os = "linux")]
+        bindings.confirm_serials(|| Ok(()))?;
+        Ok(())
     }
 
     /// Forget which files the user wanted back in pairs that are gone or no longer download-only.
@@ -724,7 +732,18 @@ impl Profile {
             .2
             .remove(&catalog.account())
             .unwrap_or_default();
-        let statuses = self.bindings.status(&self.root, catalog, &settings);
+        let statuses = self.bindings.status(
+            &self.root,
+            catalog,
+            &settings,
+            #[cfg(target_os = "linux")]
+            || {
+                if !self.unchanged(&self.active) || self.root.join("config.pending").try_exists()? {
+                    return Ok(());
+                }
+                self.persist(self.revision, &self.active, &self.bindings, None)
+            },
+        );
         Ok((settings, statuses))
     }
 
