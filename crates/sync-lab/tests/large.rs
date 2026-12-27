@@ -598,6 +598,26 @@ fn swapped(case: &Case, kept: u64) -> [(&'static str, &'static str, u64); 3] {
 }
 
 #[test]
+fn an_already_paired_remote_is_refused_before_listing() -> io::Result<()> {
+    let (case, daemon, _) = swap()?;
+    case.put(case.films, names(0..11));
+    let other = case.home.join("other");
+    case.lab.cloud.take_requests();
+    let answer = ask(&daemon, case.films, &other)?;
+    let pair = "Films".to_owned();
+    assert_eq!(answer, Answer::Refused(Refusal::RemoteOverlap { pair }));
+    let requests = case.lab.cloud.take_requests();
+    assert!(requests.is_empty(), "{requests:?}");
+    let Output { code, out, err } = case.run(&["add", "/Films", &other.to_string_lossy(), "--yes"])?;
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert_eq!(err, "This put.io folder is inside the one of Films, or holds it.\n");
+    let requests = case.lab.cloud.take_requests();
+    assert!(!requests.iter().any(|line| line.contains("parent_id=-1")));
+    assert!(!other.exists());
+    Ok(())
+}
+
+#[test]
 fn swap_limits_the_new_remote_folder() -> io::Result<()> {
     let (case, _daemon, kept) = swap()?;
     case.put(case.films, names(0..11));
