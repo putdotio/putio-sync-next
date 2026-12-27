@@ -90,6 +90,59 @@ fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 }
 
 #[test]
+fn finished_copies_verify_changes_once_and_read_again_at_expiry() -> io::Result<()> {
+    for recovered in [false, true] {
+        let (mut pair, request) = if recovered {
+            let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+            pair.survey()?;
+            (pair, request)
+        } else {
+            let (mut pair, request) = Pair::updated_in(false, OLD, b"new")?;
+            let fetched = pair.fetch_apart(&request, b"new")?;
+            pair.publish(fetched)?;
+            (pair, request)
+        };
+        let copy = pair.private(&format!("{request}.previous"));
+        let at = SystemTime::now();
+        fs::write(&copy, b"own")?;
+        let reads = crate::folders::READS.get();
+        pass(&mut pair.profile, at)?;
+        assert_eq!(crate::folders::READS.get(), reads);
+        assert_eq!(edited(&pair.profile).len(), 1);
+        fs::write(&copy, OLD)?;
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+        pair.configure("")?;
+        let mut pair = pair.reopen()?;
+        assert!(!pair.profile.clean_previous(at + 2 * DAY)?);
+        fs::write(&copy, OLD)?;
+        read(&mut pair.profile, at + 3 * DAY)?;
+        pass(&mut pair.profile, at + 3 * DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+        assert!(!pair.profile.clean_previous(at + 4 * DAY)?);
+        read(&mut pair.profile, at + DAY + DAYS_30)?;
+        assert!(copy.exists());
+        pass(&mut pair.profile, at + DAY + DAYS_30)?;
+        assert!(!copy.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn finished_copies_do_not_save_a_later_stat_as_verified() -> io::Result<()> {
+    let (mut pair, _, copy, at) = updated(false)?;
+    fs::write(&copy, OLD)?;
+    read(&mut pair.profile, at + DAY)?;
+    fs::write(&copy, b"own")?;
+    pass(&mut pair.profile, at + DAY)?;
+    let mut pair = pair.reopen()?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert_eq!(edited(&pair.profile).len(), 1);
+    assert_eq!(fs::read(&copy)?, b"own");
+    Ok(())
+}
+
+#[test]
 fn retained_reports_stop_when_another_entry_takes_the_name() -> io::Result<()> {
     for link in [false, true] {
         let (mut pair, _, copy, at) = updated(false)?;
