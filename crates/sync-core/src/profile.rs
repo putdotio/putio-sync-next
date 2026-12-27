@@ -741,7 +741,17 @@ impl Profile {
 
     /// Compare a whole folder pair, and read the files that need it in the background.
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
-        let mut poll = self.poll_file(catalog, name, None, (false, true))?;
+        let poll = self.poll_file(catalog, name, None, (false, true))?;
+        self.schedule_reads(catalog, name, poll, reads::Purpose::Poll)
+    }
+
+    fn schedule_reads(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        mut poll: folders::Poll,
+        purpose: reads::Purpose,
+    ) -> io::Result<folders::Poll> {
         self.journal
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
@@ -756,8 +766,15 @@ impl Profile {
                 local: pair.local.clone(),
                 root: root.clone(),
                 files,
+                moves: Default::default(),
             };
-            self.reads.want(account, name, folder)?;
+            if self.reads.want(account, name, folder, &mut poll, purpose)? {
+                // A partial chain could release a name for a competing download.
+                poll.moves.ready.clear();
+                poll.checking = true;
+            }
+        } else {
+            poll.moves.ready.clear();
         }
         Ok(poll)
     }
