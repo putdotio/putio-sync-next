@@ -1126,14 +1126,16 @@ impl Profile {
                 return Ok(Vec::new());
             };
             let mut files = Vec::new();
-            for (dir, name) in [
-                (&scratch, &op.stage()),
-                (&scratch, &op.backup()),
-                (&dir, &op.mapping.local),
+            for (dir, name, target) in [
+                (&scratch, &op.stage(), false),
+                (&scratch, &op.backup(), false),
+                (&dir, &op.mapping.local, true),
             ] {
                 if self.seen.unread(dir, name)? {
                     match open_file(dir, name) {
                         Ok(file) => files.push(file),
+                        // Before either move, the target helps republish but cannot block undo.
+                        Err(_) if target && !self.left_stage(op) && !self.holds_backup(op) => (),
                         Err(error) => failed = Some(error),
                     }
                 }
