@@ -154,6 +154,45 @@ fn an_earlier_profile_without_records_still_opens() -> io::Result<()> {
     Ok(())
 }
 
+fn saved_intent(mut record: Value) -> io::Result<tempfile::TempDir> {
+    let dir = profile()?;
+    record["content"] = json!({"size": 3, "crc32": 1});
+    let db = database(dir.path());
+    insert(&db, FIRST, &record, &serde_json::to_vec(&record)?);
+    Ok(dir)
+}
+
+#[test]
+fn only_a_saved_rescan_allows_automatic_resume_after_reopening() -> io::Result<()> {
+    let mut explicit = later(FIRST, &json!("Intent"));
+    explicit["download"] = json!("Explicit");
+    for (record, automatic) in [
+        (earlier(FIRST, &json!("Intent")), false),
+        (explicit, false),
+        (later(FIRST, &json!("Intent")), true),
+    ] {
+        let tag = record["download"].clone();
+        let dir = saved_intent(record)?;
+        let open = Profile::open(dir.path())?;
+        let op = open.operation(7, FIRST)?;
+        let key = op.pair_key()?;
+        assert!(open.journal.is_pending(&key, op.mapping.id));
+        assert_eq!(op.automatic(), automatic, "{tag}");
+        assert_eq!(open.journal.can_resume(&key), automatic, "{tag}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_download_tag_is_refused_and_kept() -> io::Result<()> {
+    let mut record = later(FIRST, &json!("Intent"));
+    record["download"] = json!("Unknown");
+    let dir = saved_intent(record)?;
+    let error = refusal(dir.path())?;
+    assert!(![EARLIER, NEWER].contains(&error.as_str()), "{error}");
+    Ok(())
+}
+
 #[test]
 fn a_version_three_profile_keeps_its_records_even_after_a_crash() -> io::Result<()> {
     let dir = profile()?;
