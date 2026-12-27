@@ -947,14 +947,14 @@ fn glance(
 
 fn handle(
     profile: &mut Profile,
-    _root: &Path,
+    root: &Path,
     catalog: Option<&Catalog>,
     command: Command,
 ) -> io::Result<Snapshot> {
     let save = |_phase: SavePhase| {
         #[cfg(feature = "fixture")]
         sync_testkit::save_barrier(
-            _root,
+            root,
             match _phase {
                 SavePhase::Staged => "staged",
                 SavePhase::Checked => "checked",
@@ -975,9 +975,9 @@ fn handle(
     let replica = if matches!(
         command,
         Command::Plan { .. } | Command::RestoreDeleted { .. }
-    ) && _root.join("replica.json").try_exists()?
+    ) && root.join("replica.json").try_exists()?
     {
-        Some(recovery::source(_root)?)
+        Some(recovery::source(root)?)
     } else {
         None
     };
@@ -996,7 +996,7 @@ fn handle(
         }
         #[cfg(feature = "fixture")]
         Command::PrepareLocal { .. } | Command::Operation { .. } | Command::RescanLocal { .. } => {
-            let (result, warning) = recovery::dispatch(profile, _root, require()?, command)?;
+            let (result, warning) = recovery::dispatch(profile, root, require()?, command)?;
             operation = result;
             warning
         }
@@ -1079,6 +1079,27 @@ fn handle(
         Command::Apply { token } => {
             profile.apply(require()?, &token, save)?;
             None
+        }
+        Command::ApplyWithLogin { token } => {
+            if !profile.first_add(&token)? {
+                return Err(io::Error::other(sync_client::EXPIRED));
+            }
+            profile.apply(require()?, &token, save)?;
+            let promise = root.join(sync_client::LOGIN_PROMISED);
+            let saved = root
+                .join(sync_client::LOGIN_OFF)
+                .try_exists()
+                .and_then(|off| {
+                    if off || promise.is_file() {
+                        return Ok(());
+                    }
+                    fs::File::create_new(promise).map(drop)
+                });
+            saved.err().map(|error| {
+                let text = format!("Cannot save the start at login: {error}");
+                eprintln!("{text}");
+                text
+            })
         }
         Command::Pause {
             account,

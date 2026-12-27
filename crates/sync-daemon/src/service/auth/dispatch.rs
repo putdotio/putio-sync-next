@@ -544,7 +544,7 @@ impl Owner {
         root: &Path,
         command: Command,
     ) -> io::Result<Snapshot> {
-        if let Command::Apply { token } = &command {
+        if let Command::Apply { token } | Command::ApplyWithLogin { token } = &command {
             profile.check_preview(token)?;
         }
         if matches!(command, Command::Stop | Command::Start) {
@@ -591,6 +591,7 @@ impl Owner {
                 | Command::Preview { .. }
                 | Command::Plan { .. }
                 | Command::Apply { .. }
+                | Command::ApplyWithLogin { .. }
                 | Command::Pause { .. }
                 | Command::Retry { .. }
                 | Command::Find { .. }
@@ -721,7 +722,7 @@ impl Owner {
                 command
             }
             Command::Apply { token } if profile.removes(token) => command,
-            Command::Apply { token } => {
+            Command::Apply { token } | Command::ApplyWithLogin { token } => {
                 let account = active()?;
                 let roots = profile.proposed_roots(account, token)?;
                 refresh = Some((
@@ -762,7 +763,10 @@ impl Owner {
                 }
             };
             self.install(profile, Ok(catalog))?;
-            let applies = matches!(command, Command::Apply { .. });
+            let applies = matches!(
+                command,
+                Command::Apply { .. } | Command::ApplyWithLogin { .. }
+            );
             self.fresh = applies.then(|| (roots, Instant::now()));
         }
         let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);

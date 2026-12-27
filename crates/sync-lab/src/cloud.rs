@@ -122,6 +122,7 @@ pub(crate) struct State {
     received: usize,
     blocks: usize,
     held: watch::Receiver<bool>,
+    listing: Option<Listing>,
     closes: bool,
     open: usize,
     peak: usize,
@@ -145,6 +146,12 @@ pub(crate) struct State {
     overwrites: bool,
     renames: bool,
     page: usize,
+}
+
+struct Listing {
+    parent: u64,
+    reached: std::sync::mpsc::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 /// A put.io library served over HTTPS on loopback.
@@ -199,6 +206,7 @@ impl Cloud {
             received: 0,
             blocks: 0,
             held,
+            listing: None,
             closes: false,
             open: 0,
             peak: 0,
@@ -417,6 +425,21 @@ impl Cloud {
     /// Take the number of requests refused for exceeding a quota.
     pub fn take_refused(&self) -> usize {
         std::mem::take(&mut lock(&self.state).refused)
+    }
+
+    /// Hold the next listing of this folder until the caller drops the sender.
+    pub fn hold_listing(
+        &self,
+        parent: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (resume, release) = oneshot::channel();
+        lock(&self.state).listing = Some(Listing {
+            parent,
+            reached,
+            release,
+        });
+        (wait, resume)
     }
 
     /// Stop file bytes after the next block of every transfer, until `release`.
@@ -714,6 +737,14 @@ async fn answer(
             ("X-RateLimit-Remaining", "0".into()),
             ("Retry-After", seconds.to_string()),
         ]);
+    }
+    if call.path == "/v2/files/list" {
+        let parent = call.query.get("parent_id").and_then(|id| id.parse().ok());
+        let held = lock(&state).listing.take_if(|l| Some(l.parent) == parent);
+        if let Some(listing) = held {
+            let _ = listing.reached.send(());
+            let _ = listing.release.await;
+        }
     }
     let length = reply.body.len();
     let void = match fault {
