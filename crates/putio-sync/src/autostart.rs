@@ -794,6 +794,7 @@ mod manager {
     }
 
     const BUS: &str = "DBUS_SESSION_BUS_ADDRESS=";
+    const UNKNOWN_SESSION: &str = "the D-Bus session of the running Sync is unknown. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".";
 
     /// Why a Sync that systemd starts cannot read the sign-in of the running one, and what helps.
     /// Without an answer Sync stays where it is, because there it has its sign-in.
@@ -805,10 +806,12 @@ mod manager {
         let read = |id, what| fs::read(format!("/proc/{id}/{what}"));
         let Ok((args, own)) = id.and_then(|id| Ok((read(id, "cmdline")?, read(id, "environ")?)))
         else {
-            return Some(
-                "the D-Bus session of the running Sync is unknown. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
-            );
+            return Some(UNKNOWN_SESSION);
         };
+        handover_refusal(&args, &own, systemd)
+    }
+
+    fn handover_refusal(args: &[u8], own: &[u8], systemd: &str) -> Option<&'static str> {
         if args
             .split(|byte| *byte == 0)
             .any(|arg| arg == b"--token-stdin")
@@ -817,12 +820,26 @@ mod manager {
                 "its sign-in came from standard input and is not saved. Sync can save one only with a keyring, such as GNOME Keyring. If you have one, run \"putio-sync stop\", \"putio-sync start\" and \"putio-sync login\". Then run \"putio-sync autostart on\".",
             );
         }
-        let own = String::from_utf8_lossy(&own);
+        if own.is_empty() {
+            return Some(UNKNOWN_SESSION);
+        }
+        let own = String::from_utf8_lossy(own);
         let own = own.split('\0').find_map(bus)?;
         let same = systemd.lines().find_map(bus) == Some(own);
         (!same).then_some(
             "it runs in its own D-Bus session, which systemd cannot reach. Run \"putio-sync start\" after each login, or restart Sync in a normal session and run \"putio-sync autostart on\".",
         )
+    }
+
+    #[test]
+    fn an_empty_environment_leaves_the_session_unknown() {
+        let systemd = "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/bus";
+        let refusal = |args: &[u8], env: &[u8]| handover_refusal(args, env, systemd);
+        assert_eq!(refusal(b"sync\0", b"HOME=/home/x\0"), None);
+        assert_eq!(refusal(b"sync\0", b"DBUS_SESSION_BUS_ADDRESS=\0"), None);
+        let token = refusal(b"sync\0--token-stdin\0", b"");
+        assert!(token.is_some_and(|why| why.contains("standard input")));
+        assert_eq!(refusal(b"sync\0", b""), Some(UNKNOWN_SESSION));
     }
 
     /// The address in one line of an environment. Its `guid` only names the running bus.
