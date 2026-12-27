@@ -17,6 +17,138 @@ const ON: &str = "The start at login is on.";
 const OFF_NOW: &str = "The start at login is off. To turn it on, run: putio-sync autostart on";
 const WANTS: &str = ".config/systemd/user/default.target.wants";
 
+#[test]
+fn capture_requests() -> io::Result<()> {
+    let Some(dir) = std::env::var_os("AUDIT_SOCKET_DIR") else { return Ok(()) };
+    let dir = PathBuf::from(dir);
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    let mut held = Vec::new();
+    let listener = UnixListener::bind(dir.join(sync_client::SOCKET))?;
+    let start = Instant::now();
+    let mut log = fs::File::create(dir.join("events"))?;
+    for stream in listener.incoming() {
+        let mut reader = BufReader::new(stream?);
+        let mut frame = String::new();
+        reader.read_line(&mut frame)?;
+        writeln!(log, "{:?} {frame:?}", start.elapsed())?;
+        held.push(reader);
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_frozen_stop() -> io::Result<()> {
+    for stale in [false, true] {
+        let sync = installed(362)?;
+        let cases = working(&sync, "");
+        for args in [&["autostart", "on"][..], &["start"]] {
+            assert_eq!(with_systemd(&sync, &cases, args)?.code, Some(0));
+        }
+        let path = unit(&sync);
+        let current = fs::read_to_string(&path)?;
+        if stale {
+            let old = current.replace("ExecStart=", "ExecStart=/old/");
+            assert_ne!(old, current);
+            fs::write(&path, old)?;
+        }
+        let pid = sync.services()?[0];
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        wait("not suspended", || {
+            Ok(fs::read_to_string(format!("/proc/{pid}/status"))?.contains("State:\tT"))
+        })?;
+        let spawn = || command(&sync, &cases, &["stop"])?.env("SYNC_LAB_PATIENCE", "2").spawn();
+        let start = Instant::now();
+        let result = answer(spawn()?)?;
+        eprintln!("stale={stale} elapsed={:?} {result:?}", start.elapsed());
+        assert_eq!(result.code, Some(0));
+        sync.settles("still suspended", 0)?;
+        eprintln!("repaired={}",!fs::read_to_string(&path)?.contains("/old/"));
+        fs::remove_file(sync.root.join("active"))?;
+        assert_eq!(with_systemd(&sync, &cases, &["start"])?.code, Some(0));
+        let pid = sync.services()?[0];
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        if stale {
+            fs::write(&path, current.replace("ExecStart=", "ExecStart=/old/"))?;
+        }
+        let socket = sync.profile().join(sync_client::SOCKET);
+        let saved = sync.profile().join("saved.sock");
+        fs::rename(&socket, &saved)?;
+        let mut helper = Command::new(std::env::current_exe()?)
+            .args(["--exact","capture_requests"]).env("AUDIT_SOCKET_DIR",sync.profile()).spawn()?;
+        let events = sync.profile().join("events");
+        wait("listener", || Ok(events.exists()))?;
+        let mut probe = spawn()?;
+        wait("no termination", || Ok(helper.try_wait()?.is_some() || probe.try_wait()?.is_some()))?;
+        let _ = probe.kill();
+        probe.wait()?;
+        let _ = helper.kill();
+        let status = helper.wait()?;
+        let text = fs::read_to_string(events)?;
+        eprintln!("stale={stale} helper={status} requests:\n{text}");
+        sync.kill()?;
+        assert!(!text.contains("Snapshot"));
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_failed_launch() -> io::Result<()> {
+    for fail in [false, true] {
+        let mut library = Library::new(361);
+        let movies = library.folder(0, "Movies");
+        let film = library.file(movies, "film.mkv", 10);
+        let sync = Installed::new(env!("CARGO_BIN_EXE_lab-cli"), env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+        let mut start = command(&sync, "", &["start"])?;
+        unsafe {
+            start.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        assert_eq!(answer(start.spawn()?)?.code, Some(0));
+        sync.sign_in()?;
+        let first = sync.services()?[0];
+        let mask = |pid| -> io::Result<String> {
+            let s = fs::read_to_string(format!("/proc/{pid}/status"))?;
+            Ok(s.lines().find(|l| l.starts_with("Umask:")).unwrap().to_owned())
+        };
+        assert_eq!(mask(first)?, "Umask:\t0077");
+        let action = if fail { "exit 1" } else { "umask \"$m\"" };
+        let cases = working(&sync, "").replace(" start) touch", &format!(
+            " start) m=$(sed -n 's/^UMask=//p' '{}'); echo \"$m\" > \"$HOME/mask\"; if kill -0 {first} 2>/dev/null; then echo alive >> \"$HOME/mask\"; fi; {action}; touch",
+            unit(&sync).display()
+        ));
+        let mut on = command(&sync, &cases, &["autostart", "on"])?;
+        unsafe {
+            on.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
+        let result = answer(on.spawn()?)?;
+        eprintln!("fail={fail} on={result:?}");
+        assert_eq!(result.code, Some(i32::from(fail)));
+        assert_eq!(fs::read_to_string(sync.root.join("active-calls"))?, "enable\n");
+        assert_eq!(fs::read_to_string(sync.home.path().join("mask"))?, "0077\n");
+        sync.settles("replacement", 1)?;
+        let second = sync.services()?[0];
+        assert_ne!(first, second);
+        eprintln!("{first} 0077 -> {second} {} unit remains={}", mask(second)?, unit(&sync).exists());
+        let file = sync.home.path().join("Movies/film.mkv");
+        assert!(!file.exists());
+        let add = with_systemd(&sync, &cases, &["add", "/Movies", "~/Movies", "--yes"])?;
+        assert_eq!(add.code, Some(0), "{add:?}");
+        wait("download", || Ok(file.exists()))?;
+        assert_eq!(sync.services()?, vec![second]);
+        assert_eq!(fs::read(&file)?, sync.lab.cloud.library(|l| l.bytes(film))?);
+        let mode = fs::metadata(&file)?.permissions().mode() & 0o777;
+        eprintln!("fail={fail} verified 10 bytes mode={mode:04o}");
+        assert_eq!(mode, 0o600);
+    }
+    Ok(())
+}
+
 fn installed(seed: u64) -> io::Result<Installed> {
     let cli = env!("CARGO_BIN_EXE_lab-cli");
     Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), Library::new(seed))
