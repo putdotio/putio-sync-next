@@ -147,7 +147,14 @@ impl Owner {
         };
         self.sign_in().await?;
         let account = self.account().ok_or_else(signed_out)?;
-        let roots = profile.reviewed_roots(account, &text)?;
+        let refused = |error: io::Error| {
+            let name = refused_pair(&error).map(str::to_owned);
+            Ok(Answer::Refused(of_pair(name, refusal(error)?)))
+        };
+        let roots = match profile.reviewed_roots(account, &text) {
+            Ok(roots) => roots,
+            Err(error) => return refused(error),
+        };
         let listed = self.lists(profile, account, roots).await;
         let listed = listed.map_err(|error| {
             let name = lost(&error).and_then(|id| profile.pair_of(account, &text, id).ok()?);
@@ -180,11 +187,7 @@ impl Owner {
                     token: token.clone(),
                 }))
             }
-            Err(error) => {
-                let name = refused_pair(&error).map(str::to_owned);
-                let reason = refusal(error)?;
-                Ok(Answer::Refused(of_pair(name, reason)))
-            }
+            Err(error) => refused(error),
         }
     }
 

@@ -687,20 +687,28 @@ impl Profile {
         if active != accounts {
             return Err(folders::other_account(&active, &accounts));
         }
-        Ok(folders::ReviewPlan::remote_trees(
+        folders::ReviewPlan::remote_trees(
             &self.bindings,
             account,
             &self.root,
             &previous,
             &settings,
             change,
-        ))
+        )
     }
 
-    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<folders::ReviewRoots> {
+    pub fn proposed_roots(
+        &mut self,
+        account: u64,
+        token: &str,
+    ) -> io::Result<folders::ReviewRoots> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.roots(account, &proposal.text, proposal.change)
+        let roots = self.roots(account, &proposal.text, proposal.change);
+        if roots.is_err() {
+            self.proposals.retain(|p| p.token != token);
+        }
+        roots
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {

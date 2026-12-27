@@ -660,7 +660,9 @@ fn confirm_move(daemon: &Daemon) -> io::Result<Command> {
     let Some(Answer::Review(review)) = answer else {
         panic!("{answer:?}");
     };
-    Ok(Command::Apply { token: review.token })
+    Ok(Command::Apply {
+        token: review.token,
+    })
 }
 
 #[test]

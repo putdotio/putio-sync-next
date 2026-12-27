@@ -278,13 +278,16 @@ impl Bindings {
         account: u64,
         previous: &Settings,
         pair: &Pair,
-        moved: impl FnOnce(&Root) -> bool,
-    ) -> bool {
+        moved: impl FnOnce(&Root) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let mut pairs = previous.pairs.iter();
         let Some((name, old)) = pairs.find(|(_, old)| old.remote == pair.remote) else {
-            return false;
+            return Ok(false);
         };
-        old.local == pair.local || self.root(account, name).is_some_and(moved)
+        if old.local == pair.local {
+            return Ok(true);
+        }
+        self.root(account, name).map_or(Ok(false), moved)
     }
 }
 
@@ -296,19 +299,23 @@ impl ReviewPlan {
         previous: &Settings,
         next: &Settings,
         change: Change,
-    ) -> ReviewRoots {
+    ) -> io::Result<ReviewRoots> {
         let mut trees = Vec::new();
         let mut synced = Vec::new();
         for name in Self::between(previous, next, change).reviewed {
             let pair = &next.pairs[&name];
             let id = FileId::new(pair.remote);
             trees.push(id);
-            let moved = |root: &Root| Root::inspect(&pair.local, profile, Some(root)).is_ok();
-            if bindings.synced(account, previous, pair, moved) {
+            let moved = |root: &Root| match Root::inspect(&pair.local, profile, Some(root)) {
+                Ok(_) => Ok(true),
+                Err(error) if is_waiting(&error) => Err(named(&name, &error)),
+                Err(_) => Ok(false),
+            };
+            if bindings.synced(account, previous, pair, moved)? {
                 synced.push(id);
             }
         }
-        ReviewRoots { trees, synced }
+        Ok(ReviewRoots { trees, synced })
     }
 
     fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
@@ -715,8 +722,8 @@ impl Preview {
                     excluded,
                 });
             };
-            let moved = |root: &Root| root.check(&saved[name].root).is_ok();
-            let known = bindings.synced(account, &previous, pair, moved);
+            let moved = |root: &Root| Ok(root.check(&saved[name].root).is_ok());
+            let known = bindings.synced(account, &previous, pair, moved)?;
             let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =
