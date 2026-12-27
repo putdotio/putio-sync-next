@@ -94,7 +94,11 @@ impl Profile {
             let items = all.iter().filter(|item| item.pair == *name);
             let listed = items.filter_map(|item| Some((place(&item.path), item.remote_id?)));
             let listed: BTreeMap<_, _> = listed.collect();
-            let ours = |item: &Observation| {
+            let mut pending = None;
+            let mut ours = |item: &Observation| {
+                if pending.is_some() {
+                    return false;
+                }
                 let other = listed.get(&place(&item.path));
                 if item.directory {
                     return folders.contains(&item.path)
@@ -106,14 +110,24 @@ impl Profile {
                 let above = item.path.parent().unwrap_or(Path::new(""));
                 let name = item.path.file_name().and_then(|name| name.to_str());
                 let found = folders::descendant(&dir, above)
-                    .and_then(|dir| self.seen.receipt(&dir, name.unwrap_or_default()));
-                other.is_none_or(|other| other == id)
-                    && found.is_ok_and(|found| found == Some(*file))
+                    .and_then(|dir| self.settings_receipt(&dir, name.unwrap_or_default()));
+                match found {
+                    Ok(found) => other.is_none_or(|other| other == id) && found == Some(*file),
+                    Err(error) => {
+                        if super::SettingsRead::needed(&error) {
+                            pending = Some(error);
+                        }
+                        false
+                    }
+                }
             };
             all.retain(|item| {
                 let new = item.pair == *name && item.remote_id.is_none();
                 !(new && seen.observations.binary_search(item).is_err() && ours(item))
             });
+            if let Some(error) = pending {
+                return Err(error);
+            }
         }
         now.observations = all;
         Ok(())

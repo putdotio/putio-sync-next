@@ -19,8 +19,8 @@ mod review;
 pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
-    EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
-    Retry, Source, Started, Survey, upload,
+    CheckedFile, EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal,
+    RemoteDecision, Rescan, Retry, SettingsRead, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
 pub use review::{Review, Reviewed, Waiting};
@@ -1227,6 +1227,23 @@ impl Profile {
         {
             return Err(stale());
         }
+        let checked = self.check_change(catalog, &proposal);
+        if let Err(error) = checked {
+            if SettingsRead::needed(&error) {
+                self.proposals.push_back(proposal);
+            }
+            return Err(error);
+        }
+        if proposal.text == self.active {
+            return Ok(());
+        }
+        let bindings = proposal.preview.bind(&self.root)?;
+        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
+        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    fn check_change(&mut self, catalog: Option<&Catalog>, proposal: &Proposal) -> io::Result<()> {
+        let stale = || io::Error::other(EXPIRED);
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
             let mut current = self.inspect(catalog, &proposal.text, proposal.change)?;
@@ -1238,10 +1255,7 @@ impl Profile {
         if proposal.text == self.active {
             return Ok(());
         }
-        self.return_changed(&proposal.text)?;
-        let bindings = proposal.preview.bind(&self.root)?;
-        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
-        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+        self.return_changed(&proposal.text)
     }
 
     /// Return the user's files before these settings change their pairs.

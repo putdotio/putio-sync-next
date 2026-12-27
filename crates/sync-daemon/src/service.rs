@@ -35,6 +35,7 @@ mod pace;
 mod problems;
 #[cfg(feature = "fixture")]
 mod recovery;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -217,6 +218,32 @@ fn serve(
             // `event` may never look while many small files arrive.
             let _ = profile.watch();
         }
+        let check =
+            |profile: &Profile, owner: &auth::Owner, fetches: &downloads::Downloads, read| {
+                let pending = owner
+                    .peek(profile)
+                    .map(|mut snapshot| {
+                        fetches.show(profile, &mut snapshot);
+                        snapshot
+                    })
+                    .map_err(|error| error.to_string());
+                let limits = profile.deadlines();
+                let work = settings::check(profile, read);
+                runtime.block_on(attend_or_yield(&inbox, None, &pending, &limits, true, work))
+            };
+        if inbox.is_idle()
+            && let Some(read) = profile.pending_edit()
+            && profile.runtime().is_ok_and(|(_, stopped)| !stopped)
+        {
+            match check(&profile, &owner, &fetches, read) {
+                Ok(Ok(())) => {
+                    let _ = profile.refresh();
+                }
+                Ok(Err(error)) => eprintln!("Cannot check the edited settings: {error}"),
+                Err(_) => (),
+            }
+            continue;
+        }
         if inbox.is_idle() && owner.begin_sign_in(&profile, Instant::now()) {
             if let Err(error) = sign_in(&mut owner, &mut profile, &runtime, &inbox) {
                 let text = error.to_string();
@@ -253,7 +280,12 @@ fn serve(
             #[cfg(feature = "fixture")]
             let delay = delay.into_iter().chain(download).min();
             let fetch = if inbox.is_idle() {
-                failed.after(fetches.step(&mut owner, &mut profile, &runtime, &inbox))
+                let step = fetches.step(&mut owner, &mut profile, &runtime, &inbox);
+                failed.after(step.or_else(|error| {
+                    let read = error.downcast::<sync_core::profile::SettingsRead>()?;
+                    check(&profile, &owner, &fetches, read).unwrap_or(Ok(()))?;
+                    Ok(Some(Duration::ZERO))
+                }))
             } else {
                 None
             };

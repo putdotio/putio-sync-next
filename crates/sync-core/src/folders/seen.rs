@@ -7,8 +7,6 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-const LIMIT: usize = 1024;
-
 /// A volume and an inode.
 type Key = (u64, u64);
 
@@ -75,12 +73,14 @@ fn look(dir: &File, name: &str) -> io::Result<Option<(Key, Stamp)>> {
 }
 
 impl Seen {
+    pub(crate) const CAPACITY: usize = 1024;
+
     pub(crate) fn learn(&self, reading: Reading) {
         let mut seen = self.0.borrow_mut();
         let next = seen.next;
         seen.next += 1;
         seen.readings.insert(reading.key, (next, reading));
-        if seen.readings.len() > LIMIT {
+        if seen.readings.len() > Self::CAPACITY {
             let oldest = seen.readings.iter().min_by_key(|(_, (at, _))| *at);
             if let Some(key) = oldest.map(|(key, _)| *key) {
                 seen.readings.remove(&key);
@@ -231,7 +231,7 @@ fn a_full_cache_keeps_the_latest_readings() -> io::Result<()> {
         std::fs::write(&path, name)?;
         readings.push(Reading::of(&mut File::open(path)?, || false)?.expect("a reading"));
     }
-    for inode in 0..LIMIT as u64 - 1 {
+    for inode in 0..Seen::CAPACITY as u64 - 1 {
         seen.learn(Reading {
             key: (0, inode),
             ..readings[0]
@@ -242,6 +242,6 @@ fn a_full_cache_keeps_the_latest_readings() -> io::Result<()> {
     }
     assert!(seen.reading(&dir, "first")?.is_some());
     assert!(seen.reading(&dir, "second")?.is_some());
-    assert_eq!(seen.0.borrow().readings.len(), LIMIT);
+    assert_eq!(seen.0.borrow().readings.len(), Seen::CAPACITY);
     Ok(())
 }

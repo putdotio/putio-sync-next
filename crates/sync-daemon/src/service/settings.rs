@@ -1,0 +1,54 @@
+use std::io;
+use std::path::Path;
+use sync_client::{Command, Snapshot};
+use sync_core::folders::Catalog;
+use sync_core::profile::{Profile, SettingsRead};
+use tokio::sync::{Semaphore, oneshot};
+
+static SLOT: Semaphore = Semaphore::const_new(1);
+
+#[cfg(test)]
+pub(super) async fn hold() -> tokio::sync::SemaphorePermit<'static> {
+    SLOT.acquire().await.unwrap()
+}
+
+pub(super) async fn handle(
+    profile: &mut Profile,
+    root: &Path,
+    catalog: Option<&Catalog>,
+    command: Command,
+) -> io::Result<Snapshot> {
+    if !matches!(command, Command::Pause { .. } | Command::Apply { .. }) {
+        return super::handle(profile, root, catalog, command);
+    }
+    let mut remaining = profile.settings_read_limit();
+    loop {
+        match super::handle(profile, root, catalog, command.clone()) {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => {
+                let read = error.downcast::<SettingsRead>()?;
+                remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    io::Error::other("Too many local changes. Run the command again.")
+                })?;
+                check(profile, read).await?;
+            }
+        }
+    }
+}
+
+pub(super) async fn check(profile: &Profile, read: SettingsRead) -> io::Result<()> {
+    // A cancelled command can leave a system read in progress. Keep its slot until it returns.
+    let permit = SLOT.acquire().await.map_err(io::Error::other)?;
+    let (send, receive) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("settings".into())
+        .spawn(move || {
+            let _permit = permit;
+            let result = read.check(|| send.is_closed());
+            let _ = send.send(result);
+        })?;
+    let file = receive.await.map_err(io::Error::other)??;
+    tokio::task::yield_now().await;
+    profile.checked_file(file);
+    Ok(())
+}

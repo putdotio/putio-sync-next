@@ -86,7 +86,35 @@ impl Pair {
         let config = format!("download_limit_kib = {limit}\n{folders}");
         let proposal = self.profile.preview(&self.catalog, revision, config)?;
         let token = proposal.token.clone();
-        self.profile.apply(&self.catalog, &token, |_| Ok(()))
+        self.apply(&token)
+    }
+
+    fn apply(&mut self, token: &str) -> io::Result<()> {
+        self.change(|pair| pair.profile.apply(&pair.catalog, token, |_| Ok(())))
+    }
+
+    pub fn pause_for_update(&mut self) -> io::Result<()> {
+        let revision = self.profile.current()?.0;
+        self.change(|pair| pair.profile.pause(&pair.catalog, revision, "films", true))
+    }
+
+    fn change(&mut self, change: impl Fn(&mut Self) -> io::Result<()>) -> io::Result<()> {
+        for _ in 0..8 {
+            let Err(error) = change(self) else {
+                return Ok(());
+            };
+            let read = error.downcast::<super::SettingsRead>()?;
+            self.check(read)?;
+        }
+        panic!("settings never settled")
+    }
+
+    fn check(&self, read: super::SettingsRead) -> io::Result<()> {
+        let file = std::thread::spawn(move || read.check(|| false))
+            .join()
+            .unwrap()?;
+        self.profile.checked_file(file);
+        Ok(())
     }
 
     pub fn source(&self) -> io::Result<Source> {
@@ -642,6 +670,75 @@ fn after_a_crash_only_workers_read_the_files_of_an_interrupted_update() -> io::R
     Ok(())
 }
 
+#[test]
+fn settings_recovery_never_reads_on_the_owner() -> io::Result<()> {
+    for change in ["pause", "apply", "filter"] {
+        let (mut pair, _) = Pair::interrupted(true, Boundary::Installed)?;
+        let (revision, limit) = pair.profile.current()?;
+        let config = pair.private("config.toml");
+        let before = crate::folders::READS.get();
+        let result = match change {
+            "pause" => pair.profile.pause(&pair.catalog, revision, "films", true),
+            "apply" => {
+                let config = format!("download_limit_kib = {limit}\n");
+                let token = pair
+                    .profile
+                    .preview(&pair.catalog, revision, config)?
+                    .token
+                    .clone();
+                pair.profile.apply(&pair.catalog, &token, |_| Ok(()))
+            }
+            _ => {
+                let text = std::fs::read_to_string(&config)?;
+                std::fs::write(&config, format!("{text}exclude = ['a']\n"))?;
+                pair.profile.refresh()
+            }
+        };
+        assert_eq!(crate::folders::READS.get(), before, "{change}");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(pair.profile.current()?.0, revision);
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_recheck_the_preview_and_files_after_a_worker_returns() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let (revision, limit) = pair.profile.current()?;
+    let config = format!("download_limit_kib = {limit}\n");
+    let token = pair
+        .profile
+        .preview(&pair.catalog, revision, config)?
+        .token
+        .clone();
+    let result = pair.profile.apply(&pair.catalog, &token, |_| Ok(()));
+    let read = result.unwrap_err().downcast::<super::SettingsRead>()?;
+    let backup = pair.private(&format!("{request}.previous"));
+    let moved = pair.local.join("original");
+    std::fs::rename(&backup, &moved)?;
+    std::fs::write(&backup, b"mine")?;
+    let config = pair.private("config.toml");
+    let text = std::fs::read_to_string(&config)?;
+    let edit = format!("{text}exclude = ['a']\n");
+    std::fs::write(&config, &edit)?;
+    pair.check(read)?;
+    assert!(pair.apply(&token).is_err());
+    assert_eq!(pair.profile.current()?.0, revision);
+    assert_eq!(std::fs::read_to_string(&config)?, edit);
+    assert_eq!(std::fs::read(&backup)?, b"mine");
+    let error = pair.profile.refresh().unwrap_err();
+    let read = pair.profile.pending_edit().ok_or(error)?;
+    assert!(pair.profile.unused().is_some());
+    let latest = format!("{text}exclude = ['b']\n");
+    std::fs::write(&config, &latest)?;
+    pair.check(read)?;
+    pair.refresh_after_reads()?;
+    assert_eq!(pair.profile.active, latest);
+    assert_eq!(std::fs::read(pair.local.join("a"))?, b"mine");
+    assert_eq!(std::fs::read(moved)?, b"old");
+    Ok(())
+}
+
 /// The worker can wait for put.io, but the user's own file cannot.
 #[test]
 fn an_old_file_returns_before_any_worker_or_listing() -> io::Result<()> {
@@ -770,7 +867,7 @@ fn an_undo_that_failed_before_a_change_to_two_way_still_ends() -> io::Result<()>
     std::fs::remove_file(link)?;
     let mut pair = pair.reopen()?;
     assert!(pair.profile.operation(7, &request)?.claimed());
-    pair.profile.drop_orphans(7)?;
+    pair.change(|pair| pair.profile.drop_orphans(7))?;
     assert!(!pair.profile.operation(7, &request)?.claimed());
     assert_eq!(std::fs::read(pair.local.join("a"))?, b"old");
     Ok(())
@@ -970,8 +1067,7 @@ fn interrupt(replaces: bool, step: Boundary, then: Then) -> io::Result<()> {
             pair.profile.stop(false)?;
         }
         PausedFirst => {
-            let revision = pair.profile.current()?.0;
-            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+            pair.pause_for_update()?;
             pair.configure("")?;
         }
         ConfigEdited => {
@@ -1220,6 +1316,19 @@ fn an_edit_in_private_storage_is_returned_or_reported() -> io::Result<()> {
     Ok(())
 }
 
+impl Pair {
+    fn refresh_after_reads(&mut self) -> io::Result<()> {
+        for _ in 0..8 {
+            let Err(error) = self.profile.refresh() else {
+                return Ok(());
+            };
+            let read = self.profile.pending_edit().ok_or(error)?;
+            self.check(read)?;
+        }
+        panic!("filter edit never settled")
+    }
+}
+
 #[test]
 fn a_new_pattern_returns_the_old_file_of_an_interrupted_update() -> io::Result<()> {
     let (mut pair, _) = Pair::interrupted(true, Boundary::Backup)?;
@@ -1228,7 +1337,12 @@ fn a_new_pattern_returns_the_old_file_of_an_interrupted_update() -> io::Result<(
     let config = pair.private("config.toml");
     let text = std::fs::read_to_string(&config)?;
     std::fs::write(&config, format!("{text}exclude = ['a']\n"))?;
-    pair.profile.refresh()?;
+    assert_eq!(
+        pair.profile.refresh().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read(&file)?, b"old");
+    pair.refresh_after_reads()?;
     assert_eq!(std::fs::read(&file)?, b"old");
     assert!(pair.survey()?.is_empty());
     assert_eq!(std::fs::read(&file)?, b"old");
@@ -1273,8 +1387,7 @@ fn an_edit_in_private_storage_returns_before_its_pair_is_removed() -> io::Result
         let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
         std::fs::write(pair.private(&format!("{request}.previous")), b"mine")?;
         if pause {
-            let revision = pair.profile.current()?.0;
-            pair.profile.pause(&pair.catalog, revision, "films", true)?;
+            pair.pause_for_update()?;
         }
         pair.configure("")?;
         assert_eq!(std::fs::read(pair.local.join("a"))?, b"mine");

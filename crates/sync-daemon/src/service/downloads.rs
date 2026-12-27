@@ -724,10 +724,16 @@ impl Downloads {
             let pair = self.pairs.get(&worker.pair);
             pair.is_none_or(|pair| !pair.connects(&worker.settings))
         });
-        profile.drop_orphans(account)?;
+        self.drop_orphans(profile, account)?;
         self.offline = Backoff::default();
         self.current = current;
         Ok(())
+    }
+
+    fn drop_orphans(&mut self, profile: &mut Profile, account: u64) -> io::Result<()> {
+        profile.drop_orphans(account).inspect_err(|_| {
+            self.current = None;
+        })
     }
 
     fn check(
@@ -926,12 +932,12 @@ impl Downloads {
         };
         let pair = self.pairs.get_mut(&worker.pair);
         let Some(pair) = pair.filter(|pair| pair.connects(&worker.settings)) else {
-            return profile.drop_orphans(account);
+            return self.drop_orphans(profile, account);
         };
         if cancelled {
             pair.aside.insert(next);
             pair.survey = Some(Instant::now());
-            return profile.drop_orphans(account);
+            return self.drop_orphans(profile, account);
         }
         if finished.is_ok() && !pair.current_plan() {
             // The journal keeps the stage. The next survey can resume it or drop it.

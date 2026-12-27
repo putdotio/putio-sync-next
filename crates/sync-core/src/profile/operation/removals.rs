@@ -21,6 +21,63 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// A settings change needs this file checked before it can continue.
+#[derive(Debug)]
+pub struct SettingsRead(File);
+
+impl std::fmt::Display for SettingsRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sync is checking a local file before changing settings.")
+    }
+}
+
+impl std::error::Error for SettingsRead {}
+
+pub struct CheckedFile(Reading);
+
+impl SettingsRead {
+    pub(in crate::profile) fn needed(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    pub fn check(mut self, cancelled: impl Fn() -> bool) -> io::Result<CheckedFile> {
+        Reading::of(&mut self.0, cancelled)?
+            .map(CheckedFile)
+            .ok_or_else(|| io::Error::other("A local file changed while Sync checked it."))
+    }
+}
+
+impl Profile {
+    /// An interrupted update has at most a stage, backup and target. A preview can
+    /// recheck only as many other arrivals as the cache can hold at once.
+    pub fn settings_read_limit(&self) -> usize {
+        3 * self.journal.pending_requests().count() + crate::folders::Seen::CAPACITY
+    }
+
+    pub fn checked_file(&self, file: CheckedFile) {
+        self.seen.learn(file.0);
+    }
+
+    pub(in crate::profile) fn settings_receipt(
+        &self,
+        dir: &File,
+        name: &str,
+    ) -> io::Result<Option<Receipt>> {
+        match self.seen.known(dir, name) {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && self.seen.unread(dir, name)? =>
+            {
+                let file = open_file(dir, name)?;
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    SettingsRead(file),
+                ))
+            }
+            result => result,
+        }
+    }
+}
+
 /// How many staged files one step deletes. Each one syncs a folder and the journal.
 const DELETIONS: usize = 4;
 /// How many requests one survey drops. Each one syncs the journal.
@@ -919,6 +976,9 @@ impl Profile {
                 continue;
             }
             if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
+                if SettingsRead::needed(&error) {
+                    return Err(error);
+                }
                 eprintln!("Cannot undo the update of {}: {error}", path.display());
                 continue;
             }
@@ -946,7 +1006,13 @@ impl Profile {
             if op.resumable_download() && op.claimed() {
                 let (path, edited) = (op.local_path(), self.holds_backup(&op));
                 let directory = op.directory.clone();
+                if edited && let Err(error) = self.return_backup(&op) {
+                    eprintln!("Cannot return {}: {error}", path.display());
+                }
                 if let Err(error) = self.end(op, true) {
+                    if SettingsRead::needed(&error) {
+                        return Err(error);
+                    }
                     // Without its pair, nothing would return this file later.
                     if edited && is_waiting(&error) && leaves(&directory) {
                         return Err(error);
@@ -985,8 +1051,8 @@ impl Profile {
             return Ok(false);
         };
         let file = op.receipt().ok_or_else(stale)?;
-        let kept = self.seen.receipt(&scratch, &op.backup())?;
-        if self.seen.receipt(dir, &op.mapping.local)? != Some(file)
+        let kept = self.settings_receipt(&scratch, &op.backup())?;
+        if self.settings_receipt(dir, &op.mapping.local)? != Some(file)
             || kept.is_some_and(|kept| op.change != Change::Replace(kept))
         {
             return Ok(false);
@@ -1210,25 +1276,32 @@ impl Profile {
             ))
         };
         let saved = match old {
-            Some(_) => self.seen.receipt(&scratch, &backup)?,
+            Some(_) => self.settings_receipt(&scratch, &backup)?,
             None => None,
         };
-        let mut staged = self.seen.receipt(&scratch, &stage)?;
+        let mut staged = self.settings_receipt(&scratch, &stage)?;
         if staged.is_some() && staged != file {
             return Err(edited(&stage));
         }
-        if leaving && staged.is_none() && saved.is_some() && self.seen.receipt(dir, target)? == file
+        if leaving
+            && staged.is_none()
+            && saved.is_some()
+            && self.settings_receipt(dir, target)? == file
         {
             move_exclusive(dir, target, &scratch, &stage)?;
-            self.seen.moved(&scratch, &stage)?;
-            staged = self.seen.receipt(&scratch, &stage)?;
-            if staged != file {
+            let moved = self
+                .seen
+                .moved(&scratch, &stage)
+                .and_then(|()| self.seen.known(&scratch, &stage));
+            if moved.as_ref().is_ok_and(|found| *found == file) {
+                staged = file;
+            } else {
                 move_exclusive(&scratch, &stage, dir, target)?;
-                staged = None;
+                moved?;
             }
         }
         if saved.is_some() {
-            if self.seen.receipt(dir, target)?.is_none() {
+            if self.settings_receipt(dir, target)?.is_none() {
                 self.move_back(&scratch, op, dir)?;
             } else if saved != old {
                 return Err(edited(&backup));
