@@ -876,6 +876,7 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     assert_eq!(mode, "wal");
     drop(db);
     let request = crash_download(&case, case.start()?, "Verified")?;
+    assert!(case.root.join("runtime.sqlite-wal").metadata()?.len() > 0);
     let owner = case.start()?;
     assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     let inode = case.root.join(format!("{request}.stage")).metadata()?.ino();
