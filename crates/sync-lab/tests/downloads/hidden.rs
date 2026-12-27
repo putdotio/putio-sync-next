@@ -259,6 +259,76 @@ fn a_same_size_save_through_the_old_handle_is_reported_before_expiry() -> io::Re
 }
 
 #[test]
+fn stop_interrupts_pause_while_recovery_reads_the_old_copy() -> io::Result<()> {
+    check_stop(true)
+}
+
+#[test]
+fn stop_interrupts_apply_while_recovery_reads_the_old_copy() -> io::Result<()> {
+    check_stop(false)
+}
+
+fn check_stop(pause: bool) -> io::Result<()> {
+    let Update {
+        mut case, previous, ..
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    let profile = case.lab.profile();
+    let gate = profile.parent().unwrap().join("secrets.read");
+    let meta = previous.metadata()?;
+    fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
+    let before = fs::read(&previous)?;
+    let visible = files(&case.local)?;
+    let daemon = case.start()?;
+    let current = daemon.call(Command::Snapshot)?;
+    let revision = current.revision;
+    let command = if pause {
+        Command::Pause {
+            account: ACCOUNT,
+            revision,
+            name: "films".into(),
+            paused: true,
+        }
+    } else {
+        let preview = daemon.call(Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config: format!("download_limit_kib = {}\n", current.download_limit_kib),
+        })?;
+        let token = preview.folders.unwrap().preview.unwrap().token;
+        Command::Apply { token }
+    };
+    thread::scope(|scope| -> io::Result<()> {
+        let change = scope.spawn(|| daemon.call(command));
+        let reading = gate.with_extension("reading");
+        wait("no recovery read", || reading.try_exists())?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let daemon = &daemon;
+        let control = scope.spawn(move || {
+            let status = daemon.call(Command::Snapshot);
+            let stop = daemon.call(Command::Stop);
+            let _ = send.send((status, stop));
+        });
+        let replies = receive.recv_timeout(Duration::from_secs(2));
+        fs::remove_file(gate)?;
+        control.join().unwrap();
+        let (status, stop) = replies.expect("status and Stop waited for a file read");
+        assert_eq!(status?.revision, revision);
+        assert!(stop?.stopped);
+        let error = change.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled by stop.");
+        Ok(())
+    })?;
+    daemon.kill()?;
+    let saved = case.lab.daemon()?.call(Command::Snapshot)?;
+    assert!(saved.stopped);
+    assert_eq!(saved.revision, revision);
+    assert!(files(&case.local)? == visible);
+    assert!(fs::read(previous)? == before);
+    Ok(())
+}
+
+#[test]
 fn an_abandoned_partial_download_that_never_reached_the_folder_is_cleaned_up() -> io::Result<()> {
     let mut film = 0;
     let case = Case::new(1, HOUR, |library, remote| {

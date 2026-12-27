@@ -368,6 +368,13 @@ thread_local! {
     pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+static BEFORE_READ: std::sync::OnceLock<fn(&File)> = std::sync::OnceLock::new();
+
+/// Let the lab hold a file read on the thread that checks the bytes.
+pub fn before_read(call: fn(&File)) {
+    let _ = BEFORE_READ.set(call);
+}
+
 /// Read an open file from its first byte, as long as it keeps this stamp.
 pub(super) fn read_through(
     source: &mut File,
@@ -376,6 +383,9 @@ pub(super) fn read_through(
 ) -> io::Result<Outcome> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
+    if let Some(call) = BEFORE_READ.get() {
+        call(source);
+    }
     source.rewind()?;
     let mut hash = Digests::default();
     let mut buffer = vec![0; stamp.size.clamp(1, 1024 * 1024) as usize];
@@ -451,6 +461,9 @@ pub(crate) fn capture(
     };
     #[cfg(test)]
     READS.set(READS.get() + 1);
+    if let Some(call) = BEFORE_READ.get() {
+        call(&file);
+    }
     let before = file.metadata()?;
     let changed =
         || io::Error::other("File identity changed. Keep both copies and inspect the folder.");
