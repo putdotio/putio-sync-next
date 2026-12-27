@@ -91,6 +91,21 @@ fn tree(folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(found)
 }
 
+fn stages(lab: &Lab, larger_than: u64) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(lab.profile())? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|end| end == "stage") {
+            let meta = entry.metadata()?;
+            if meta.is_file() && meta.len() > larger_than {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn here(path: &Path) -> io::Result<()> {
     wait(&format!("no {}", path.display()), || Ok(path.exists()))
 }
@@ -215,12 +230,7 @@ fn a_wait_at_any_open_never_looks_like_another_folder() -> io::Result<()> {
         .library(|library| library.file(films, "half.mkv", 9_000_000));
     lab.cloud.hold_file("half.mkv");
     retry(&daemon, "films")?;
-    let stage = || -> io::Result<Vec<PathBuf>> {
-        let private = tree(&lab.profile())?.into_iter();
-        let big = private.filter(|(_, bytes)| !bytes.is_empty());
-        let big = big.filter(|(path, _)| path.extension().is_some_and(|end| end == "stage"));
-        Ok(big.map(|(path, _)| path).collect())
-    };
+    let stage = || stages(&lab, 0);
     wait("no half file", || Ok(stage()?.len() == 1))?;
     let (half_here, before) = (stage()?, tree(&local)?);
 
@@ -316,10 +326,7 @@ fn a_file_that_finishes_during_the_wait_arrives_after_it() -> io::Result<()> {
     let local = lab.local("films")?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &local, films)?;
-    wait("no download", || {
-        let private = tree(&lab.profile())?;
-        Ok(private.values().any(|bytes| bytes.len() > 100_000))
-    })?;
+    wait("no download", || Ok(!stages(&lab, 100_000)?.is_empty()))?;
     lab.hold(&local, 0)?;
     wait("the folder does not wait", || {
         Ok(!waiting(&daemon)?.is_empty())
