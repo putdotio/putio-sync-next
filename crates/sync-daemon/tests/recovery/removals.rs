@@ -793,10 +793,14 @@ fn first_rescan_downloads_once_and_respects_existing_requests() -> io::Result<()
 
 #[test]
 fn cancelled_and_removed_downloads_do_not_hide_new_content() -> io::Result<()> {
+    check_new_content(Replacement::Manual)?;
+    check_new_content(Replacement::Automatic)
+}
+
+fn check_new_content(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    let (owner, request) = verified_for_cancel(&case, mode)?;
+    assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
     drop(owner);
     let _owner = case.start()?;
     case.files(&[(2, MOVIE, b"new")])?;
@@ -1540,17 +1544,13 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     let first = first_download(&case)?;
-    let original = fs::File::open(case.local.join(MOVIE))?;
-    fs::remove_file(case.local.join(MOVIE))?;
     case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
-    case.verify(SECOND, 4)?;
-    drop(original);
-    let stage = case.root.join(format!("{SECOND}.stage"));
+    let second = crash_download(&case, owner, "Verified")?;
+    let stage = case.root.join(format!("{second}.stage"));
     let inode = stage.metadata()?.ino();
+    fs::remove_file(case.local.join(MOVIE))?;
     if installed {
-        case.crash(owner, "Installed", commit(SECOND))?;
-    } else {
-        drop(owner);
+        case.crash(case.start()?, "Installed", commit(&second))?;
     }
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
     let data: Vec<u8> = db
@@ -1584,7 +1584,7 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     } else {
         Outcome::Committed
     };
-    assert_eq!(case.status(commit(SECOND))?, done);
+    assert_eq!(case.status(commit(&second))?, done);
     let target = case.local.join("other");
     assert_eq!(fs::read(&target)?, b"next");
     assert_eq!(target.metadata()?.ino(), inode);
@@ -1599,7 +1599,7 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     assert_eq!(newer.outcome, Outcome::Committed);
     assert_eq!(newer.remote, 2);
     assert_ne!(newer.request, first);
-    assert_ne!(newer.request, SECOND);
+    assert_ne!(newer.request, second);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"newer");
     assert_eq!(fs::read(target)?, b"next");
     assert!(case.plan()?.is_empty());
@@ -2232,15 +2232,13 @@ fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> i
     })?;
     let token = preview.folders.unwrap().preview.unwrap().token;
     assert_eq!(case.call(Command::Apply { token })?.revision, 2);
-    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
-    assert_eq!(case.status(op(FIRST, Step::Stage))?, Outcome::Staged);
-    let stage = case.root.join(format!("{FIRST}.stage"));
+    let film = crash_download(&case, owner, "Staged")?;
+    let stage = case.root.join(format!("{film}.stage"));
     let inode = stage.metadata()?.ino();
-    drop(owner);
     fs::rename(&case.local, &away)?;
     let owner = case.start()?;
     let cursor = case.call(Command::Snapshot)?.cursor;
-    for command in [op(FIRST, Step::Verify), rescan(2)] {
+    for command in [op(&film, Step::Verify), rescan(2)] {
         let error = case.call(command).unwrap_err();
         assert!(
             error.to_string().contains("Reconnect the original folder"),
@@ -2248,29 +2246,27 @@ fn missing_pair_keeps_its_stage_while_another_pair_finishes_after_restart() -> i
         );
     }
     assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
-    assert_eq!(
-        case.status(Command::PrepareLocal {
+    let song = case
+        .call(Command::RescanLocal {
             account: 7,
             revision: 2,
             name: "music".into(),
-            remote: 4,
-            request: SECOND.into(),
-        })?,
-        Outcome::Intent
-    );
-    assert_eq!(case.status(op(SECOND, Step::Stage))?, Outcome::Staged);
-    assert_eq!(case.status(op(SECOND, Step::Verify))?, Outcome::Verified);
-    assert_eq!(case.status(commit(SECOND))?, Outcome::Committed);
+        })?
+        .operation
+        .expect("music download");
+    assert_eq!(song.remote, 4);
+    assert_eq!(song.outcome, Outcome::Committed);
     let track = music.join("track.flac");
     assert_eq!(fs::read(&track)?, b"music");
     assert!(!case.local.try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Staged);
+    assert_eq!(case.status(op(&film, Step::Inspect))?, Outcome::Staged);
     assert_eq!(fs::read(&stage)?, b"film");
     drop(owner);
     fs::rename(&away, &case.local)?;
     let owner = case.start()?;
-    assert_eq!(case.status(op(FIRST, Step::Verify))?, Outcome::Verified);
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    let resumed = case.call(rescan(2))?.operation.expect("film download");
+    assert_eq!(resumed.request, film);
+    assert_eq!(resumed.outcome, Outcome::Committed);
     let cursor = case.call(Command::Snapshot)?.cursor;
     drop(owner);
     let owner = case.start()?;
