@@ -410,7 +410,7 @@ const BUGS: &[Bug] = &[
         name: "a kept edit beside the settings stops the start",
         file: PROFILE,
         from: "} else if profile.revision == 0 {",
-        to: "} else {",
+        to: "} else if true {",
         catch: Catch::Test("edits", "a_kept_edit_beside_the_settings_never_stops_downloads"),
     },
     Bug {
