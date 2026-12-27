@@ -533,7 +533,10 @@ fn a_local_path_means_what_the_shell_would_mean() -> io::Result<()> {
     let _daemon = start(&setup)?;
     fs::create_dir_all(home.join("deep/dir"))?;
     std::os::unix::fs::symlink(home.join("deep/dir"), home.join("link"))?;
+    std::os::unix::fs::symlink(home.join("deep/missing"), home.join("broken"))?;
+    let before = settings(lab)?;
     for (local, why) in [
+        ("broken/../Movies", "Cannot use \"broken/../Movies\"."),
         (
             "~bob/Movies",
             "Cannot use \"~bob/Movies\". Write the whole path",
@@ -555,6 +558,8 @@ fn a_local_path_means_what_the_shell_would_mean() -> io::Result<()> {
             "{local}: {shown}"
         );
     }
+    assert_eq!(settings(lab)?, before);
+    assert!(!home.join("Movies").exists());
     let output = piped(
         lab,
         home,
