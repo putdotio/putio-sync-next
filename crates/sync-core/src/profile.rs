@@ -496,18 +496,16 @@ impl Profile {
                 text == profile.active
                     || profile.unchanged(&text)
                     || (prepared.as_ref().is_some_and(|(next, _)| text == *next)
-                        && match staged_inode {
-                            Some(inode) => {
-                                fs::symlink_metadata(&pending).is_ok_and(|meta| meta.ino() == inode)
-                            }
-                            None => profile.unchanged(&profile.active),
-                        })
+                        && fs::symlink_metadata(&pending)
+                            .is_ok_and(|meta| Some(meta.ino()) == staged_inode))
             };
             if kept.is_ok_and(known) {
                 fs::remove_file(pending)?;
                 conflict = false;
             } else if profile.revision == 0 {
                 return Err(lasting(CONFLICT));
+            } else if prepared.is_some() {
+                profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
             }
         }
         if let Some((text, bindings)) = prepared
@@ -1266,9 +1264,7 @@ impl Profile {
         let displaced = read(&pending, MAX_CONFIG)?;
         if displaced != self.active {
             // Older readers identify a staged command by its text alone.
-            if displaced == next {
-                self.persist(self.revision, &self.active, &self.bindings, None)?;
-            }
+            self.persist(self.revision, &self.active, &self.bindings, None)?;
             return Err(io::Error::other(CONFLICT));
         }
         fs::remove_file(pending)?;
@@ -1520,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_checkpoint_keeps_an_identical_edit_after_a_third_edit() -> io::Result<()> {
+    fn a_legacy_checkpoint_keeps_an_ambiguous_edit() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("config.toml"), ORIGINAL)?;
@@ -1531,9 +1527,12 @@ mod tests {
             "bindings": Bindings::default(),
             "prepared": [PROPOSED, Bindings::default()],
         });
-        fs::write(root.join("sync.db"), format!("1\n\0{legacy}"))?;
-        fs::write(root.join("config.pending"), PROPOSED)?;
-        check_restarts(root, PROPOSED, "download_limit_kib = 4\n")
+        for config in [ORIGINAL, "download_limit_kib = 4\n"] {
+            fs::write(root.join("sync.db"), format!("1\n\0{legacy}"))?;
+            fs::write(root.join("config.pending"), PROPOSED)?;
+            check_restarts(root, PROPOSED, config)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -1543,17 +1542,30 @@ mod tests {
 
     #[test]
     fn a_restart_keeps_an_edit_that_only_removed_lines() -> io::Result<()> {
-        saved_conflict(PREFIX, PROPOSED)
+        prefix_conflict(PROPOSED)
     }
 
     #[test]
     fn a_restart_keeps_a_prefix_after_a_third_edit() -> io::Result<()> {
-        saved_conflict(PREFIX, "download_limit_kib = 4\n")
+        prefix_conflict("download_limit_kib = 4\n")
     }
 
     #[test]
     fn a_restart_keeps_a_prefix_after_restoring_the_original() -> io::Result<()> {
-        saved_conflict(PREFIX, ORIGINAL)
+        prefix_conflict(ORIGINAL)
+    }
+
+    fn prefix_conflict(config: &str) -> io::Result<()> {
+        saved_conflict(PREFIX, config)?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("config.toml"), ORIGINAL)?;
+        let mut profile = Profile::open(root)?;
+        let crash = profile.set_limit(1, 3, |_| Err(io::Error::other("process exit")));
+        assert_eq!(crash.unwrap_err().to_string(), "process exit");
+        drop(profile);
+        fs::write(root.join("config.pending"), PREFIX)?;
+        check_restarts(root, PREFIX, config)
     }
 
     fn saved_conflict(mine: &str, config: &str) -> io::Result<()> {
@@ -1568,10 +1580,8 @@ mod tests {
         });
         assert_eq!(edited.unwrap_err().to_string(), CONFLICT);
         assert_eq!(fs::read_to_string(&pending)?, mine);
-        if mine == PROPOSED {
-            let checkpoint = fs::read_to_string(dir.path().join("sync.db"))?;
-            assert_eq!(checkpoint, format!("1\n{ORIGINAL}"));
-        }
+        let checkpoint = fs::read_to_string(dir.path().join("sync.db"))?;
+        assert_eq!(checkpoint, format!("1\n{ORIGINAL}"));
         drop(profile);
         check_restarts(dir.path(), mine, config)
     }
@@ -1587,6 +1597,8 @@ mod tests {
             assert_eq!(profile.current()?, (1, 1));
             assert_eq!(profile.refresh().unwrap_err().to_string(), CONFLICT);
             assert_eq!(fs::read_to_string(&pending)?, mine);
+            let checkpoint = fs::read_to_string(root.join("sync.db"))?;
+            assert_eq!(checkpoint, format!("1\n{ORIGINAL}"));
         }
         Ok(())
     }

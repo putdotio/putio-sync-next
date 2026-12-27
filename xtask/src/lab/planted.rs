@@ -425,9 +425,9 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "a restart deletes an editor save identical to the command",
         file: PROFILE,
-        from: "if displaced == next {",
-        to: "if false && displaced == next {",
-        catch: Catch::Core("profile::tests::a_restart_keeps_an_identical_edit_after_a_third_edit"),
+        from: "Some(meta.ino()) == staged_inode",
+        to: "Some(meta.ino()) == staged_inode || staged_inode.is_some()",
+        catch: Catch::Core("profile::tests::an_exit_at_exchange_keeps_an_identical_edit_after_a_third_edit"),
     },
     Bug {
         breaks: EDITED,
