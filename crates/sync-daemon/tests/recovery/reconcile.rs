@@ -543,9 +543,26 @@ fn check_arrival(mode: Replacement) -> io::Result<()> {
 
 #[test]
 fn rollback_rechecks_running_pair_and_original_root() -> io::Result<()> {
+    check_rollback_root(Replacement::Manual)?;
+    check_rollback_root(Replacement::Automatic)
+}
+
+fn check_rollback_root(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let owner = manual_backup(&case)?;
-    let undo = || op(SECOND, Step::Rollback);
+    let (mut owner, request) = interrupted(&case, "Backup", mode)?;
+    let undo = || op(&request, Step::Rollback);
+    let backup = case.root.join(format!("{request}.previous"));
+    let stage = case.root.join(format!("{request}.stage"));
+    let check_pending = || -> io::Result<()> {
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Ambiguous
+        );
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(fs::read(&backup)?, b"old");
+        assert_eq!(fs::read(&stage)?, b"new");
+        Ok(())
+    };
     let pause = |revision, paused| Command::Pause {
         account: 7,
         revision,
@@ -553,12 +570,41 @@ fn rollback_rechecks_running_pair_and_original_root() -> io::Result<()> {
         paused,
     };
     case.call(Command::Stop)?;
-    assert!(case.call(undo()).is_err());
+    assert_refusal(
+        case.call(undo()),
+        "Sync stopped. Start explicitly to continue.",
+    );
+    check_pending()?;
     case.call(Command::Start)?;
     case.call(pause(2, true))?;
-    assert!(case.call(undo()).is_err());
+    match mode {
+        Replacement::Manual => {
+            assert_refusal(
+                case.call(undo()),
+                "Resume the folder pair before continuing.",
+            );
+            check_pending()?;
+        }
+        Replacement::Automatic => {
+            assert_refusal(
+                case.call(undo()),
+                "Only interrupted local commits can roll back.",
+            );
+            assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+            assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+            assert_eq!(fs::read(&stage)?, b"new");
+            assert!(!backup.try_exists()?);
+        }
+    }
     case.call(pause(3, false))?;
-    assert!(case.call(commit(SECOND)).is_err());
+    if matches!(mode, Replacement::Automatic) {
+        case.crash(owner, "Backup", commit(&request))?;
+        owner = case.start()?;
+        check_pending()?;
+        case.files(&[(2, MOVIE, b"newer")])?;
+    }
+    assert_stale_change(case.call(commit(&request)), mode);
+    check_pending()?;
     let away = case.root.join("away");
     fs::rename(&case.local, &away)?;
     fs::create_dir(&case.local)?;
@@ -566,14 +612,22 @@ fn rollback_rechecks_running_pair_and_original_root() -> io::Result<()> {
         away.join(".putio-sync-root"),
         case.local.join(".putio-sync-root"),
     )?;
-    assert!(case.call(undo()).is_err());
-    assert!(!case.local.join(MOVIE).try_exists()?);
+    assert_refusal(
+        case.call(undo()),
+        "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
+    );
+    check_pending()?;
+    assert!(!away.join(MOVIE).try_exists()?);
     fs::rename(&case.local, case.root.join("replacement"))?;
     fs::rename(away, &case.local)?;
     drop(owner);
     let _restart = case.start()?;
+    check_pending()?;
     assert_eq!(case.status(undo())?, Outcome::RolledBack);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert_eq!(fs::read(&stage)?, b"new");
+    assert!(!backup.try_exists()?);
+    assert!(!case.root.join("replacement").join(MOVIE).try_exists()?);
     Ok(())
 }
 
