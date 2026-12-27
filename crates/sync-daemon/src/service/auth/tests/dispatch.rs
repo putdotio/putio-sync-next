@@ -3,7 +3,7 @@ use crate::service::auth::Owner;
 use crate::service::downloads::Noise;
 use std::fs;
 use sync_client::{Command, Snapshot};
-use sync_core::profile::Profile;
+use sync_core::profile::{Boundary, Profile};
 
 fn owner(api: &Server, vault: &Memory) -> Owner {
     Owner::new(api.auth(vault))
@@ -44,10 +44,26 @@ fn notification_window_outside_ids_allow_both_pairs_to_finish() -> io::Result<()
     exercise_queue(Queue::Pairs(Noise::Outside))
 }
 
+#[test]
+fn last_notification_before_create_keeps_the_stage_private() -> io::Result<()> {
+    exercise_queue(Queue::Commit(false, Boundary::BeforeInstall))
+}
+
+#[test]
+fn last_notification_before_backup_leaves_the_original_in_place() -> io::Result<()> {
+    exercise_queue(Queue::Commit(true, Boundary::BeforeBackup))
+}
+
+#[test]
+fn last_notification_after_backup_returns_the_original() -> io::Result<()> {
+    exercise_queue(Queue::Commit(true, Boundary::BeforeInstall))
+}
+
 enum Queue {
     Failure { late: bool },
     Hint { during: bool },
     Pairs(Noise),
+    Commit(bool, Boundary),
 }
 
 fn exercise_queue(order: Queue) -> io::Result<()> {
@@ -145,6 +161,10 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
         if let Queue::Hint { during } = order {
             downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, || {
                 post(2, 0)
+            })?;
+        } else if let Queue::Commit(replace, at) = order {
+            downloads::exercise_commit(&mut user, &mut profile, &runtime, &inbox, replace, at, || {
+                post(if replace { 2 } else { 0 }, 99)
             })?;
         } else if let Queue::Pairs(noise) = order {
             let _clock = matches!(noise, Noise::Move).then(|| events::before_batch(&hints, 10));

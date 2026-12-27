@@ -19,7 +19,7 @@ use sync_client::{Problem, Reason};
 use sync_core::folders::{
     self, Tally, closed_folder, destination_was_missing, is_waiting, local_excess, root_was_missing,
 };
-use sync_core::profile::{Fetched, Goal, Next, Profile, Source, Started};
+use sync_core::profile::{Boundary, Fetched, Goal, Next, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::{Id, JoinError, JoinSet};
@@ -995,7 +995,7 @@ impl Downloads {
         let begun = match begun {
             Ok(Some(Started::Settled(op))) => {
                 let stale = || pair.affected(op.mapping.id, self.hints.as_ref());
-                match publish(profile, account, &op.id, &source, stale) {
+                match publish(profile, account, &op.id, &source, stale, |_| Ok(())) {
                     Ok(false) => {
                         pair.aside.insert(key);
                         return true;
@@ -1126,7 +1126,7 @@ impl Downloads {
             (Ok(_), Some(source)) => {
                 let stale =
                     || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
-                publish(profile, account, &worker.request, source, stale)
+                publish(profile, account, &worker.request, source, stale, |_| Ok(()))
             }
             _ => finished.map(|_| false),
         };
@@ -1277,6 +1277,7 @@ fn publish(
     request: &str,
     source: &Source,
     stale: impl Fn() -> bool,
+    mut observe: impl FnMut(Boundary) -> io::Result<()>,
 ) -> io::Result<bool> {
     for goal in [Goal::Verify, Goal::Commit] {
         if stale() {
@@ -1284,7 +1285,7 @@ fn publish(
         }
         let read = || Ok(source.clone());
         let now = profile.now();
-        profile.advance(account, request, goal, now, read, |_| Ok(()))?;
+        profile.advance(account, request, goal, now, read, &mut observe)?;
     }
     Ok(true)
 }
@@ -1660,6 +1661,95 @@ pub(super) fn exercise_hint(
         assert!(!first.exists());
     }
     assert_eq!(downloads.pairs["films"].check, full);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_commit(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    replace: bool,
+    at: Boundary,
+    post: impl Fn(),
+) -> io::Result<()> {
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    let path = pair.settings.local.join("first");
+    let stage = |profile: &mut Profile, source: &Source| -> io::Result<String> {
+        let request = profile.request_download(source, "films", 2, |_| Ok(()))?.unwrap();
+        let now = profile.now();
+        profile.advance(7, &request, Goal::Stage, now, || Ok(source.clone()), |_| Ok(()))?;
+        Ok(request)
+    };
+    let source = |bytes: &[u8]| {
+        let catalog = pair.source.as_ref().unwrap().catalog.as_ref().clone();
+        Source::new(catalog, [(2, bytes.to_vec())].into())
+    };
+    if replace {
+        let old = source(b"old")?;
+        let request = stage(profile, &old)?;
+        assert!(publish(profile, 7, &request, &old, || false, |_| Ok(()))?);
+    }
+    let new = source(b"new")?;
+    let request = stage(profile, &new)?;
+    pair.source = Some(new.clone());
+    let stale = || pair.affected(2, downloads.hints.as_ref());
+    let mut heard = false;
+    let observe = |step| {
+        if step == at {
+            post();
+            heard = true;
+        }
+        if at == Boundary::BeforeBackup {
+            assert_ne!(step, Boundary::Backup);
+        }
+        assert_ne!(step, Boundary::Installed);
+        Ok(())
+    };
+    assert!(!publish(profile, 7, &request, &new, stale, observe)?);
+    assert!(heard);
+    if replace {
+        assert_eq!(std::fs::read(&path)?, b"old");
+    } else {
+        assert!(!path.exists());
+    }
+    assert!(matches!(
+        profile.operation(7, &request)?.outcome,
+        sync_core::profile::Outcome::Verified(_)
+    ));
+    downloads.hear(owner);
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    let now = Instant::now();
+    pair.checked(now, now, Schedule::SHIPPED, false);
+    let stale = || pair.affected(2, downloads.hints.as_ref());
+    assert!(publish(profile, 7, &request, &new, stale, |_| Ok(()))?);
+    assert_eq!(std::fs::read(path)?, b"new");
+    Ok(())
+}
+
+#[test]
+fn same_named_folders_do_not_share_notifications() -> io::Result<()> {
+    use putio_sdk::FileId;
+    use sync_core::folders::{Catalog, Entry};
+
+    let entries = [(1, 0), (2, 0), (3, 1)].map(|(id, parent)| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: "same".into(),
+        directory: id != 3,
+        version: None,
+    });
+    let catalog = Catalog::new(7, entries)?;
+    assert_eq!(catalog.display_path(1), catalog.display_path(2));
+    let mut pair = Pair::new(films());
+    pair.source = Some(Source::new(catalog, [(3, vec![])].into())?);
+    pair.hint.note_files(Instant::now(), None, [2].into());
+    assert!(!pair.affected(3, None));
+    pair.hint.note_files(Instant::now(), None, [1].into());
+    assert!(pair.affected(3, None));
     Ok(())
 }
 
