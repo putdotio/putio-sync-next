@@ -622,6 +622,66 @@ fn an_already_paired_remote_is_refused_before_listing() -> io::Result<()> {
 }
 
 #[test]
+fn a_moved_folder_waits_before_listing_in_review() -> io::Result<()> {
+    let (case, daemon, moved) = moved_pair()?;
+    case.lab.hold(&moved, 0)?;
+    case.lab.cloud.take_requests();
+    let answer = daemon.call(Command::Review)?.answer;
+    let requests = case.lab.cloud.take_requests();
+    case.lab.release()?;
+    let Some(Answer::Refused(Refusal::Pair { name, reason })) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(name, "Films");
+    assert!(
+        matches!(reason.as_ref(), Refusal::Waiting { path, .. } if path == &moved),
+        "{answer:?}"
+    );
+    assert!(requests.is_empty(), "{requests:?}");
+    daemon.call(confirm_move(&daemon)?)?;
+    Ok(())
+}
+
+fn moved_pair() -> io::Result<(Case, Daemon, PathBuf)> {
+    let (case, daemon, kept) = swap()?;
+    case.put(case.films, names(0..11));
+    let moved = case.home.join("moved");
+    fs::rename(case.home.join("Films"), &moved)?;
+    case.write_pairs(&[
+        ("Films", "moved", case.films),
+        ("Music", "Music", case.music),
+        ("Books", "Books", kept),
+    ])?;
+    Ok((case, daemon, moved))
+}
+
+fn confirm_move(daemon: &Daemon) -> io::Result<Command> {
+    let answer = daemon.call(Command::Review)?.answer;
+    let Some(Answer::Review(review)) = answer else {
+        panic!("{answer:?}");
+    };
+    Ok(Command::Apply { token: review.token })
+}
+
+#[test]
+fn a_moved_folder_waits_before_listing_at_confirmation() -> io::Result<()> {
+    let (case, daemon, moved) = moved_pair()?;
+    let command = confirm_move(&daemon)?;
+    case.lab.hold(&moved, 0)?;
+    case.lab.cloud.take_requests();
+    let error = daemon.call(command.clone()).unwrap_err().to_string();
+    let requests = case.lab.cloud.take_requests();
+    case.lab.release()?;
+    let wait = format!("Films: {} does not open yet.", moved.display());
+    assert!(error.starts_with(&wait), "{error}");
+    assert!(requests.is_empty(), "{requests:?}");
+    let expired = daemon.call(command).unwrap_err().to_string();
+    assert!(expired.starts_with("Preview expired."), "{expired}");
+    daemon.call(confirm_move(&daemon)?)?;
+    Ok(())
+}
+
+#[test]
 fn only_the_moved_folder_keeps_its_limit_even_when_the_marker_is_copied() -> io::Result<()> {
     let (case, _daemon, kept) = swap()?;
     case.put(case.films, names(0..11));
