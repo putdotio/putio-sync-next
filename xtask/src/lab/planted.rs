@@ -53,6 +53,8 @@ enum Catch {
     Test(&'static str, &'static str),
     /// A unit test of sync-core, as its path.
     Core(&'static str),
+    /// A unit test of sync-daemon, as its path.
+    Daemon(&'static str),
     /// The hunt, by any of these checks.
     Hunt(&'static [&'static str]),
     /// The same for the hunt while the daemon downloads.
@@ -71,6 +73,8 @@ struct Bug {
 }
 
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
+const QUEUED: &str =
+    "service::downloads::a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup";
 const FILES: &str = "local files are never lost";
 const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
@@ -99,6 +103,54 @@ const ACCESS: &str =
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: WAIT,
+        name: "a long comparison loses every start to the next listing",
+        file: DOWNLOADS,
+        from: "if crossed {",
+        to: "if false {",
+        catch: Catch::Daemon("service::auth::tests::dispatch::queued_download_waits_for_a_fresh_listing"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a finished download appears after a failed comparison",
+        file: DOWNLOADS,
+        from: "!pair.current_plan(Instant::now())",
+        to: "!pair.fresh(Instant::now())",
+        catch: Catch::Daemon("service::auth::tests::dispatch::a_worker_finishing_after_a_failed_comparison_stays_private"),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a queued survey runs after a failed listing",
+        file: DOWNLOADS,
+        from: "pair.next_survey(now).is_some_and",
+        to: "pair.survey.is_some_and",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: "a failed listing sleeps until retry",
+        name: "a queued survey wakes the daemon during listing backoff",
+        file: DOWNLOADS,
+        from: "pair.next_survey(now)]",
+        to: "pair.survey]",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a free slot starts a stale download",
+        file: DOWNLOADS,
+        from: "!self.next.is_empty() && self.current_plan(now)",
+        to: "!self.next.is_empty()",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a finished download appears after a failed listing",
+        file: DOWNLOADS,
+        from: "finished.is_ok() && !pair.current_plan(Instant::now())",
+        to: "false",
+        catch: Catch::Test("downloads", "a_finished_download_waits_for_a_fresh_listing_and_comparison"),
+    },
     Bug {
         breaks: REVIEW,
         name: "add progress reaches a terminal with --yes",
@@ -1755,7 +1807,7 @@ impl Copy {
                 self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"])
             }
             Catch::Test(file, _) => self.cargo(&["test", "--no-run", "--test", file]),
-            Catch::Core(_) => self.cargo(&["test", "--no-run", "--lib"]),
+            Catch::Core(_) | Catch::Daemon(_) => self.cargo(&["test", "--no-run", "--lib"]),
         };
         let built = command.args(["--frozen", "-p", catch.package()]).output();
         let built = built.map_err(|error| error.to_string())?;
@@ -1773,7 +1825,7 @@ impl Copy {
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--test", file])
                 .args(["--", "--exact", name])
                 .output(),
-            Catch::Core(name) => self
+            Catch::Core(name) | Catch::Daemon(name) => self
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--lib"])
                 .args(["--", "--exact", name])
                 .output(),
@@ -1799,6 +1851,7 @@ impl Catch {
     fn package(&self) -> &'static str {
         match self {
             Self::Core(_) => "sync-core",
+            Self::Daemon(_) => "sync-daemon",
             Self::Test(..) | Self::Hunt(_) | Self::Downloads(_) => "sync-lab",
         }
     }
@@ -1806,7 +1859,7 @@ impl Catch {
     /// The hunt is one check, whatever it has to find.
     fn check(&self) -> &'static str {
         match self {
-            Self::Test(_, name) | Self::Core(name) => name,
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => name,
             Self::Hunt(_) => "hunt",
             Self::Downloads(_) => "hunt downloads",
         }
@@ -1823,7 +1876,7 @@ impl Catch {
     /// Whether the output shows that this check failed. A failure elsewhere proves nothing.
     fn failed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) | Self::Core(name) => {
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => {
                 text.contains(&format!("test {name} ... FAILED"))
             }
             Self::Hunt(checks) | Self::Downloads(checks) => text.lines().any(|line| {
@@ -1837,7 +1890,9 @@ impl Catch {
 
     fn passed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) | Self::Core(name) => text.contains(&format!("test {name} ... ok")),
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => {
+                text.contains(&format!("test {name} ... ok"))
+            }
             Self::Hunt(_) | Self::Downloads(_) => {
                 let (_, runs) = self.hunt();
                 text.contains(&format!("{runs}/{runs} passed"))
@@ -1847,7 +1902,7 @@ impl Catch {
 
     fn name(&self) -> String {
         match self {
-            Self::Test(_, name) | Self::Core(name) => (*name).into(),
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => (*name).into(),
             Self::Hunt(checks) | Self::Downloads(checks) => checks.join(" or "),
         }
     }

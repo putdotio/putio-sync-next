@@ -8,6 +8,88 @@ fn owner(api: &Server, vault: &Memory) -> Owner {
     Owner::new(api.auth(vault))
 }
 
+#[test]
+fn queued_download_waits_for_a_fresh_listing() -> io::Result<()> {
+    exercise_queue(false)
+}
+
+#[test]
+fn a_worker_finishing_after_a_failed_comparison_stays_private() -> io::Result<()> {
+    exercise_queue(true)
+}
+
+fn exercise_queue(late: bool) -> io::Result<()> {
+    use crate::service::{Inbox, downloads};
+    use tokio::runtime::Runtime;
+
+    let empty = |id, name| {
+        let mut item = file(id, 0, name, false);
+        item["size"] = json!(0);
+        item["crc32"] = json!("00000000");
+        item
+    };
+    let listing = || {
+        let files = [empty(2, "first"), empty(3, "second")];
+        ok(
+            ROOT,
+            &json!({"status":"OK","parent":null,"cursor":null,"files":files}).to_string(),
+        )
+    };
+    let account = || {
+        ok(
+            "GET /v2/account/info?download_token=1",
+            r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#,
+        )
+    };
+    let api = Server::new([
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        listing(),
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        listing(),
+        ok(VALIDATE, USER),
+        account(),
+        ok(VALIDATE, USER),
+        reply(ROOT, 400, "cannot list"),
+        ok(VALIDATE, USER),
+        listing(),
+        ok(VALIDATE, USER),
+        account(),
+    ]);
+    let vault = Memory::default();
+    vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+    let mut user = owner(&api, &vault);
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    let initial = "download_limit_kib = 100\n";
+    fs::write(root.join("config.toml"), initial)?;
+    let config = format!(
+        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+    );
+    let mut profile = Profile::open(&root)?;
+    let runtime = Runtime::new()?;
+    let inbox = {
+        let _guard = runtime.enter();
+        Inbox::new(tokio::net::UnixListener::bind(base.join("socket"))?)
+    };
+    runtime.block_on(async {
+        user.dispatch(&mut profile, &root, Command::Restore).await?;
+        let preview = user
+            .dispatch(&mut profile, &root, preview(1, &config))
+            .await?;
+        user.dispatch(&mut profile, &root, confirmation(preview))
+            .await
+    })?;
+    downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    api.done();
+    Ok(())
+}
+
 fn preview(revision: u64, config: &str) -> Command {
     Command::Preview {
         account: 7,
