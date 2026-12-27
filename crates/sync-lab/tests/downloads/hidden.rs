@@ -268,15 +268,63 @@ fn stop_interrupts_apply_while_recovery_reads_the_old_copy() -> io::Result<()> {
     check_stop(false)
 }
 
+fn hold_read(case: &Case, file: &Path) -> io::Result<PathBuf> {
+    let profile = case.lab.profile();
+    let gate = profile.parent().unwrap().join("secrets.read");
+    let meta = file.metadata()?;
+    fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
+    Ok(gate)
+}
+
+#[test]
+fn a_filter_edit_takes_effect_after_the_recovery_read_without_another_save() -> io::Result<()> {
+    let Update {
+        mut case,
+        previous,
+        old,
+        new,
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    save(old, OLD)?;
+    let gate = hold_read(&case, &previous)?;
+    let config = case.lab.profile().join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{text}\nexclude = ['{FILM}']\n"))?;
+    let daemon = case.lab.signing_in(&case.lab.cloud.token())?;
+    let reading = gate.with_extension("reading");
+    wait("no filter recovery read", || reading.try_exists())?;
+    let pending = daemon.call(Command::Snapshot)?;
+    assert_eq!(previous.metadata()?.len(), OLD.len() as u64);
+    assert_eq!(
+        case.local.join(FILM).metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    fs::remove_file(gate)?;
+    let visible = case.local.join(FILM);
+    wait("the filter edit stayed pending", || {
+        match fs::read(&visible) {
+            Ok(bytes) => Ok(bytes == OLD),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    })?;
+    assert_eq!(
+        daemon.call(Command::Snapshot)?.revision,
+        pending.revision + 1
+    );
+    assert_eq!(
+        previous.with_extension("stage").metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    Ok(())
+}
+
 fn check_stop(pause: bool) -> io::Result<()> {
     let Update {
         mut case, previous, ..
     } = update(Install::Interrupted)?;
     case.lab.downloads = None;
-    let profile = case.lab.profile();
-    let gate = profile.parent().unwrap().join("secrets.read");
-    let meta = previous.metadata()?;
-    fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
+    let gate = hold_read(&case, &previous)?;
     let before = fs::read(&previous)?;
     let visible = files(&case.local)?;
     let daemon = case.start()?;

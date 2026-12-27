@@ -188,7 +188,9 @@ fn wait_read(file: &fs::File) {
     };
     if target == format!("{}:{}", meta.dev(), meta.ino()) {
         fs::write(gate.with_extension("reading"), b"").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while gate.exists() {
+            assert!(std::time::Instant::now() < deadline, "recovery read held");
             thread::sleep(Duration::from_millis(5));
         }
     }
