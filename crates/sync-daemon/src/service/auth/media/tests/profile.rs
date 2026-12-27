@@ -13,7 +13,6 @@ use sync_core::folders::{Catalog, Entry};
 use sync_core::planner::{Action, Receipt, Verified, Version};
 use sync_core::profile::{Boundary, Goal, Operation, Outcome, Profile, Source};
 
-const REQUEST: &str = "0123456789abcdef0123456789abcdef";
 const DATA: &[u8] = b"abcdefgh";
 const NAME: &str = "fixture.bin";
 
@@ -53,15 +52,15 @@ impl Pair {
         })
     }
 
-    fn prepare() -> io::Result<Self> {
+    fn prepare() -> io::Result<(Self, String)> {
         Self::prepare_bytes(DATA)
     }
 
-    fn prepare_bytes(bytes: &[u8]) -> io::Result<Self> {
+    fn prepare_bytes(bytes: &[u8]) -> io::Result<(Self, String)> {
         let pair = Self::unprepared(bytes)?;
         assert_eq!(pair.open()?.plan(&pair.catalog, "films")?.len(), 1);
-        pair.begin("films", FILE, REQUEST)?;
-        Ok(pair)
+        let id = pair.begin("films", FILE)?;
+        Ok((pair, id))
     }
 
     fn unprepared(bytes: &[u8]) -> io::Result<Self> {
@@ -80,23 +79,18 @@ impl Pair {
         Self::configured(catalog, &[("films", FileId::ROOT)])
     }
 
-    fn begin(&self, pair: &str, id: FileId, request: &str) -> io::Result<()> {
+    fn begin(&self, pair: &str, id: FileId) -> io::Result<String> {
         let mut profile = self.open()?;
         let plan = profile.plan(&self.catalog, pair)?;
         assert!(
             plan.iter()
                 .any(|item| { item.remote == Some(id.get()) && item.action == Action::Download })
         );
-        let op = profile.prepare_local(
-            &self.read()?,
-            profile.current()?.0,
-            pair,
-            id.get(),
-            request,
-            |_| Ok(()),
-        )?;
-        assert_eq!(op.outcome, Outcome::Intent);
-        Ok(())
+        let request = profile
+            .request_download(&self.read()?, pair, id.get(), |_| Ok(()))?
+            .expect("expected download request");
+        assert_eq!(profile.operation(7, &request)?.outcome, Outcome::Intent);
+        Ok(request)
     }
 
     fn open(&self) -> io::Result<Profile> {
@@ -107,10 +101,6 @@ impl Pair {
         Source::new(self.catalog.clone(), Default::default())
     }
 
-    fn advance(&self, goal: Goal) -> io::Result<Outcome> {
-        self.advance_request(REQUEST, goal)
-    }
-
     fn advance_request(&self, request: &str, goal: Goal) -> io::Result<Outcome> {
         Ok(self
             .open()?
@@ -118,16 +108,17 @@ impl Pair {
             .outcome)
     }
 
-    fn outcome(&self) -> io::Result<Outcome> {
-        Ok(self.open()?.operation(7, REQUEST)?.outcome)
+    fn outcome(&self, id: &str) -> io::Result<Outcome> {
+        Ok(self.open()?.operation(7, id)?.outcome)
     }
 
     fn stage(
         &self,
+        id: &str,
         script: impl IntoIterator<Item = (Option<u64>, Vec<u8>)> + Send,
         file: Value,
     ) -> io::Result<Outcome> {
-        self.stage_observed(REQUEST, DATA, script, file, None, |_| Ok(()))
+        self.stage_observed(id, DATA, script, file, None, |_| Ok(()))
     }
 
     fn download(
@@ -191,8 +182,8 @@ impl Pair {
         Err(ErrorKind::NotFound.into())
     }
 
-    fn interrupt(&self) -> io::Result<fs::DirEntry> {
-        let file = self.interrupt_at(REQUEST, DATA, 3)?;
+    fn interrupt(&self, id: &str) -> io::Result<fs::DirEntry> {
+        let file = self.interrupt_at(id, DATA, 3)?;
         assert!(!self.target.try_exists()?);
         self.entry(file.identity)
     }
@@ -298,8 +289,8 @@ fn range(size: usize, start: usize, body: &[u8]) -> [(Option<u64>, Vec<u8>); 1] 
 
 #[test]
 fn abrupt_origin_eof_preserves_the_verified_prefix_and_retry_deadline() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let prefix = pair.interrupt()?;
+    let (pair, id) = Pair::prepare()?;
+    let prefix = pair.interrupt(&id)?;
     let inode = prefix.metadata()?.ino();
     let mut profile = pair.open()?;
     let error = serve_at(
@@ -310,7 +301,7 @@ fn abrupt_origin_eof_preserves_the_verified_prefix_and_retry_deadline() -> io::R
             let mut api = api([metadata(DATA), metadata(DATA)]);
             profile.stage_with(
                 7,
-                REQUEST,
+                &id,
                 pair.now.get(),
                 || pair.read(),
                 |op, offset, stage| {
@@ -325,38 +316,38 @@ fn abrupt_origin_eof_preserves_the_verified_prefix_and_retry_deadline() -> io::R
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
     drop(profile);
-    let saved = pair.open()?.operation(7, REQUEST)?.retry.unwrap();
+    let saved = pair.open()?.operation(7, &id)?.retry.unwrap();
     assert_eq!(saved.attempts, 2, "abrupt TLS close lost the retry");
     assert_eq!(saved.automatic_after(), Some(saved.after));
     assert_eq!(fs::read(prefix.path())?, b"abc");
     assert!(!pair.target.try_exists()?);
     pair.now.set(saved.after - Duration::from_millis(1));
     assert_eq!(
-        pair.download(REQUEST, DATA, []).unwrap_err().to_string(),
-        saved.message()
+        pair.download(&id, DATA, []).unwrap_err().to_string(),
+        saved.cause()
     );
     pair.now.set(saved.after);
-    let staged = pair.download(REQUEST, DATA, range(DATA.len(), 3, &DATA[3..]))?;
-    let committed = pair.commit_download(REQUEST, DATA, staged, None)?;
+    let staged = pair.download(&id, DATA, range(DATA.len(), 3, &DATA[3..]))?;
+    let committed = pair.commit_download(&id, DATA, staged, None)?;
     assert_eq!(committed.identity, inode);
-    assert!(pair.open()?.operation(7, REQUEST)?.retry.is_none());
+    assert!(pair.open()?.operation(7, &id)?.retry.is_none());
     Ok(())
 }
 
 #[test]
 fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let prefix = pair.interrupt()?.path();
-    let allocated = pair.outcome()?;
+    let (pair, id) = Pair::prepare()?;
+    let prefix = pair.interrupt(&id)?.path();
+    let allocated = pair.outcome(&id)?;
     let limited = reply(429, "Retry-After: 600\r\nContent-Length: 0", "");
     let error = pair
-        .stage([(Some(3), limited)], metadata(DATA))
+        .stage(&id, [(Some(3), limited)], metadata(DATA))
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
-    let error = pair.stage([], metadata(DATA)).unwrap_err();
+    let error = pair.stage(&id, [], metadata(DATA)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
-    assert_eq!(pair.outcome()?, allocated);
-    let saved = pair.open()?.operation(7, REQUEST)?.retry.unwrap();
+    assert_eq!(pair.outcome(&id)?, allocated);
+    let saved = pair.open()?.operation(7, &id)?.retry.unwrap();
     assert_eq!((saved.attempts, saved.after), (1, pair.now.get()));
     assert_eq!(fs::read(prefix)?, b"abc");
     assert!(!pair.target.try_exists()?);
@@ -365,17 +356,17 @@ fn media_limit_preserves_the_allocated_prefix_after_reopen() -> io::Result<()> {
 
 #[test]
 fn only_a_wait_for_the_account_uses_no_attempt() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    pair.interrupt()?;
+    let (pair, id) = Pair::prepare()?;
+    pair.interrupt(&id)?;
     let now = pair.now.get();
     let ask = |now| {
         let mut profile = pair.open()?;
         let read = || Err(ErrorKind::WouldBlock.into());
         let error = profile
-            .advance(7, REQUEST, Goal::Stage, now, read, |_| Ok(()))
+            .advance(7, &id, Goal::Stage, now, read, |_| Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
-        Ok::<_, io::Error>(profile.operation(7, REQUEST)?.retry.unwrap().attempts)
+        Ok::<_, io::Error>(profile.operation(7, &id)?.retry.unwrap().attempts)
     };
     let due = now + Duration::from_secs(60);
     pair.open()?
@@ -390,22 +381,16 @@ fn only_a_wait_for_the_account_uses_no_attempt() -> io::Result<()> {
 
 #[test]
 fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let interrupted = pair.stage_observed(
-        REQUEST,
-        DATA,
-        full(DATA),
-        metadata(DATA),
-        None,
-        |boundary| {
+    let (pair, id) = Pair::prepare()?;
+    let interrupted =
+        pair.stage_observed(&id, DATA, full(DATA), metadata(DATA), None, |boundary| {
             if boundary == Boundary::StageWritten {
                 return Err(ErrorKind::Interrupted.into());
             }
             Ok(())
-        },
-    );
+        });
     assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
-    let Outcome::Allocated(file) = pair.outcome()? else {
+    let Outcome::Allocated(file) = pair.outcome(&id)? else {
         panic!("expected an interrupted stage");
     };
     let file = saved(file, DATA);
@@ -418,14 +403,20 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
     let mut wrong = metadata(DATA);
     wrong["crc32"] = json!("00000000");
     assert_eq!(
-        pair.stage([], wrong).unwrap_err().kind(),
+        pair.stage(&id, [], wrong).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
-    assert_eq!(pair.outcome()?, Outcome::Allocated(file.identity));
+    assert_eq!(pair.outcome(&id)?, Outcome::Allocated(file.identity));
     assert!(!pair.target.try_exists()?);
-    assert_eq!(pair.stage([], metadata(DATA))?, Outcome::Staged(file));
-    assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
-    assert_eq!(pair.advance(Goal::Commit)?, Outcome::Committed(file));
+    assert_eq!(pair.stage(&id, [], metadata(DATA))?, Outcome::Staged(file));
+    assert_eq!(
+        pair.advance_request(&id, Goal::Verify)?,
+        Outcome::Verified(file)
+    );
+    assert_eq!(
+        pair.advance_request(&id, Goal::Commit)?,
+        Outcome::Committed(file)
+    );
     assert_eq!(fs::read(&pair.target)?, DATA);
     assert_eq!(pair.target.metadata()?.ino(), file.identity);
     assert!(pair.open()?.plan(&pair.catalog, "films")?.is_empty());
@@ -434,46 +425,46 @@ fn complete_stream_rechecks_disk_and_metadata_without_an_eof_range() -> io::Resu
 
 #[test]
 fn rejects_bad_prefix_and_wrong_source_before_requesting_media() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let prefix = pair.interrupt()?;
+    let (pair, id) = Pair::prepare()?;
+    let prefix = pair.interrupt(&id)?;
     let mut wrong = metadata(DATA);
     wrong["name"] = json!("other.bin");
     assert_eq!(
-        pair.stage([], wrong).unwrap_err().kind(),
+        pair.stage(&id, [], wrong).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
     assert_eq!(fs::read(prefix.path())?, b"abc");
     fs::write(prefix.path(), b"abx")?;
     assert_eq!(
-        pair.stage([], metadata(DATA)).unwrap_err().kind(),
+        pair.stage(&id, [], metadata(DATA)).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
     assert_eq!(fs::read(prefix.path())?, b"abx");
-    assert!(matches!(pair.outcome()?, Outcome::Allocated(_)));
-    assert!(pair.advance(Goal::Commit).is_err());
+    assert!(matches!(pair.outcome(&id)?, Outcome::Allocated(_)));
+    assert!(pair.advance_request(&id, Goal::Commit).is_err());
     assert!(!pair.target.try_exists()?);
     Ok(())
 }
 
 #[test]
 fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
-    let pair = Pair::prepare()?;
+    let (pair, id) = Pair::prepare()?;
     let corrupt = b"abcdefgX";
-    let error = pair.stage(full(corrupt), metadata(DATA)).unwrap_err();
+    let error = pair.stage(&id, full(corrupt), metadata(DATA)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
-    let Outcome::Allocated(file) = pair.outcome()? else {
+    let Outcome::Allocated(file) = pair.outcome(&id)? else {
         panic!("unverified response advanced the journal");
     };
     let file = saved(file, DATA);
     assert_eq!(fs::read(pair.entry(file.identity)?.path())?, corrupt);
-    assert!(pair.advance(Goal::Stage).is_err());
-    assert!(pair.advance(Goal::Verify).is_err());
-    assert!(pair.advance(Goal::Commit).is_err());
+    assert!(pair.advance_request(&id, Goal::Stage).is_err());
+    assert!(pair.advance_request(&id, Goal::Verify).is_err());
+    assert!(pair.advance_request(&id, Goal::Commit).is_err());
     assert!(!pair.target.try_exists()?);
     let stage = pair.entry(file.identity)?.path();
     let interrupted = pair.open()?.cancel(
         7,
-        REQUEST,
+        &id,
         || pair.read(),
         |boundary| {
             if boundary == Boundary::CleanupPending {
@@ -483,23 +474,14 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
         },
     );
     assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
-    pair.open()?
-        .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
-    assert_eq!(pair.outcome()?, Outcome::Cancelled);
+    pair.open()?.cancel(7, &id, || pair.read(), |_| Ok(()))?;
+    assert_eq!(pair.outcome(&id)?, Outcome::Cancelled);
     assert_eq!(fs::read(&stage)?, corrupt);
-    let (operation, warning) = pair.open()?.inspect_operation(7, REQUEST)?;
+    let (operation, warning) = pair.open()?.inspect_operation(7, &id)?;
     assert_eq!(operation.outcome, Outcome::Cancelled);
     assert!(warning.unwrap().contains("may still use disk space"));
-    let mut owner = pair.open()?;
-    let next = owner.prepare_local(
-        &pair.read()?,
-        owner.current()?.0,
-        "films",
-        FILE.get(),
-        "1123456789abcdef0123456789abcdef",
-        |_| Ok(()),
-    )?;
-    assert_eq!(next.outcome, Outcome::Intent);
+    let next = pair.begin("films", FILE)?;
+    assert_ne!(next, id);
     assert_eq!(fs::read(stage)?, corrupt);
     assert!(!pair.target.try_exists()?);
     Ok(())
@@ -507,14 +489,14 @@ fn corrupt_response_cannot_fall_back_to_fixture_bytes() -> io::Result<()> {
 
 #[test]
 fn inspection_keeps_the_journal_visible_when_the_profile_path_changes() -> io::Result<()> {
-    let pair = Pair::prepare()?;
+    let (pair, id) = Pair::prepare()?;
     let profile = pair.open()?;
     let moved = pair.root.with_file_name("moved");
     fs::rename(&pair.root, &moved)?;
-    let missing = profile.inspect_operation(7, REQUEST);
+    let missing = profile.inspect_operation(7, &id);
     fs::create_dir(&pair.root)?;
-    let replaced = profile.inspect_operation(7, REQUEST);
-    let wrong_account = profile.inspect_operation(8, REQUEST);
+    let replaced = profile.inspect_operation(7, &id);
+    let wrong_account = profile.inspect_operation(8, &id);
     fs::remove_dir(&pair.root)?;
     fs::rename(&moved, &pair.root)?;
     for result in [missing, replaced] {
@@ -523,37 +505,35 @@ fn inspection_keeps_the_journal_visible_when_the_profile_path_changes() -> io::R
         assert!(warning.unwrap().contains("Could not check"));
     }
     assert!(wrong_account.is_err());
-    assert_eq!(profile.inspect_operation(7, REQUEST)?.1, None);
+    assert_eq!(profile.inspect_operation(7, &id)?.1, None);
     Ok(())
 }
 
 #[test]
 fn interrupted_creation_preserves_unclaimed_bytes_and_allows_a_new_request() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let interrupted = pair.stage_observed(REQUEST, DATA, [], metadata(DATA), None, |boundary| {
+    let (pair, id) = Pair::prepare()?;
+    let interrupted = pair.stage_observed(&id, DATA, [], metadata(DATA), None, |boundary| {
         if boundary == Boundary::Created {
             return Err(ErrorKind::Interrupted.into());
         }
         Ok(())
     });
     assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
-    assert_eq!(pair.outcome()?, Outcome::Intent);
-    let stage = pair.root.join(format!("{REQUEST}.stage"));
+    assert_eq!(pair.outcome(&id)?, Outcome::Intent);
+    let stage = pair.root.join(format!("{id}.stage"));
     assert_eq!(stage.metadata()?.len(), 0);
     fs::write(&stage, b"unexpected")?;
-    let error = pair.stage([], metadata(DATA)).unwrap_err();
+    let error = pair.stage(&id, [], metadata(DATA)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     assert_eq!(
         error.to_string(),
         "Cannot verify the existing staging file. Cancel this request and retry with a new request ID."
     );
-    assert_eq!(pair.outcome()?, Outcome::Intent);
-    pair.open()?
-        .cancel(7, REQUEST, || pair.read(), |_| Ok(()))?;
-    assert_eq!(pair.outcome()?, Outcome::Cancelled);
+    assert_eq!(pair.outcome(&id)?, Outcome::Intent);
+    pair.open()?.cancel(7, &id, || pair.read(), |_| Ok(()))?;
+    assert_eq!(pair.outcome(&id)?, Outcome::Cancelled);
     assert!(!pair.target.try_exists()?);
-    let next = "1123456789abcdef0123456789abcdef";
-    pair.begin("films", FILE, next)?;
+    let next = &pair.begin("films", FILE)?;
     let staged = pair.download(next, DATA, full(DATA))?;
     pair.commit_download(next, DATA, staged, None)?;
     assert_eq!(fs::read(stage)?, b"unexpected");
@@ -562,13 +542,13 @@ fn interrupted_creation_preserves_unclaimed_bytes_and_allows_a_new_request() -> 
 
 #[test]
 fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let stage = pair.interrupt()?.path();
+    let (pair, id) = Pair::prepare()?;
+    let stage = pair.interrupt(&id)?.path();
     assert!(
         pair.open()?
             .advance(
                 7,
-                REQUEST,
+                &id,
                 Goal::Stage,
                 pair.now.get(),
                 || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
@@ -582,11 +562,11 @@ fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Res
     fs::write(&stage, b"abc")?;
     assert!(
         pair.open()?
-            .cancel(7, REQUEST, || pair.read(), |_| Ok(()))
+            .cancel(7, &id, || pair.read(), |_| Ok(()))
             .is_err()
     );
     assert!(matches!(
-        pair.outcome()?,
+        pair.outcome(&id)?,
         Outcome::CleanupPending { file: None, .. }
     ));
     assert_eq!(fs::read(stage)?, b"abc");
@@ -597,13 +577,13 @@ fn interrupted_stream_refuses_replica_resume_and_substitute_cleanup() -> io::Res
 
 #[test]
 fn bounded_append_failure_keeps_the_partial_even_with_a_complete_replica() -> io::Result<()> {
-    let pair = Pair::prepare()?;
-    let prefix = pair.interrupt()?;
+    let (pair, id) = Pair::prepare()?;
+    let prefix = pair.interrupt(&id)?;
     let error = pair
         .open()?
         .stage_with(
             7,
-            REQUEST,
+            &id,
             pair.now.get(),
             || Source::new(pair.catalog.clone(), [(FILE.get(), DATA.to_vec())].into()),
             |_, offset, stage| {
@@ -617,7 +597,7 @@ fn bounded_append_failure_keeps_the_partial_even_with_a_complete_replica() -> io
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(fs::read(prefix.path())?, b"abcd");
-    assert!(matches!(pair.outcome()?, Outcome::Allocated(_)));
+    assert!(matches!(pair.outcome(&id)?, Outcome::Allocated(_)));
     assert!(!pair.target.try_exists()?);
     Ok(())
 }
@@ -625,24 +605,27 @@ fn bounded_append_failure_keeps_the_partial_even_with_a_complete_replica() -> io
 #[test]
 fn commit_refuses_a_substituted_stage_or_late_occupant() -> io::Result<()> {
     for substitute in [true, false] {
-        let pair = Pair::prepare()?;
-        let Outcome::Staged(file) = pair.stage(full(DATA), metadata(DATA))? else {
+        let (pair, id) = Pair::prepare()?;
+        let Outcome::Staged(file) = pair.stage(&id, full(DATA), metadata(DATA))? else {
             panic!("expected completed stage");
         };
-        assert_eq!(pair.advance(Goal::Verify)?, Outcome::Verified(file));
+        assert_eq!(
+            pair.advance_request(&id, Goal::Verify)?,
+            Outcome::Verified(file)
+        );
         let stage = pair.entry(file.identity)?.path();
         if substitute {
             fs::rename(&stage, pair.root.join("original"))?;
             fs::write(&stage, DATA)?;
-            assert!(pair.advance(Goal::Commit).is_err());
-            assert_eq!(pair.outcome()?, Outcome::Verified(file));
+            assert!(pair.advance_request(&id, Goal::Commit).is_err());
+            assert_eq!(pair.outcome(&id)?, Outcome::Verified(file));
             assert!(!pair.target.try_exists()?);
         } else {
             let error = pair
                 .open()?
                 .advance(
                     7,
-                    REQUEST,
+                    &id,
                     Goal::Commit,
                     SystemTime::now(),
                     || pair.read(),
@@ -656,7 +639,7 @@ fn commit_refuses_a_substituted_stage_or_late_occupant() -> io::Result<()> {
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::AlreadyExists);
             assert_eq!(fs::read(&pair.target)?, b"local");
-            assert_eq!(pair.outcome()?, Outcome::Ambiguous(file));
+            assert_eq!(pair.outcome(&id)?, Outcome::Ambiguous(file));
         }
         assert_eq!(fs::read(stage)?, DATA);
     }

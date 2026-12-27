@@ -36,7 +36,7 @@ fn streamed_rescan_reopens_the_same_file_and_requests_only_the_suffix() -> io::R
     use sync_testkit::api::{RANGE, VALIDATE};
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let bytes = 42u64.to_be_bytes();
     case.files(&[(2, MOVIE, &bytes)])?;
     fs::write(case.root.join("range-download"), b"")?;
@@ -582,7 +582,7 @@ fn startup_rechecks_stream_version_and_durable_deadlines() -> io::Result<()> {
     use sync_testkit::api::{RANGE, VALIDATE};
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let bytes = 42u64.to_be_bytes();
     case.files(&[(2, MOVIE, &bytes)])?;
     for marker in ["range-download", "resume-downloads", "interrupt-range"] {
@@ -817,7 +817,7 @@ fn deleting_the_previous_copy_during_refresh_downloads_the_new_version() -> io::
     for phase in ["Verified", "BeforeBackup"] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = first_download(&case)?;
         case.files(&[(2, MOVIE, b"new")])?;
         case.crash(owner, phase, rescan(2))?;
         let path = case.local.join(MOVIE);
@@ -825,7 +825,7 @@ fn deleting_the_previous_copy_during_refresh_downloads_the_new_version() -> io::
         let owner = case.start()?;
         let snapshot = case.call(Command::Snapshot)?;
         let request = snapshot.operation.unwrap().request;
-        assert_ne!(request, FIRST);
+        assert_ne!(request, first);
         assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
         assert_eq!(
             case.status(op(&request, Step::Inspect))?,
@@ -847,7 +847,7 @@ fn deleting_the_previous_copy_during_refresh_downloads_the_new_version() -> io::
 fn rescan_refreshes_only_unchanged_local_copies() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let path = case.local.join(MOVIE);
     case.files(&[(2, MOVIE, b"new")])?;
     assert_eq!(case.status(rescan(2))?, Outcome::Committed);
@@ -875,12 +875,12 @@ fn rescan_waits_for_interrupted_rollback_to_finish() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = first_download(&case)?;
         case.files(&[(2, MOVIE, b"new")])?;
         case.crash(owner, "Installed", rescan(2))?;
         let owner = case.start()?;
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
-        assert_ne!(request, FIRST);
+        assert_ne!(request, first);
         case.crash(owner, phase, op(&request, Step::Rollback))?;
         let owner = case.start()?;
         let snapshot = case.call(op(&request, Step::Inspect))?;
@@ -939,7 +939,7 @@ fn startup_preserves_local_edits_during_streamed_refresh() -> io::Result<()> {
     for phase in ["Verified", "Backup", "Installed"] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         let bytes = 42u64.to_be_bytes();
         case.files(&[(2, MOVIE, &bytes)])?;
         fs::write(case.root.join("range-download"), b"")?;
@@ -1007,14 +1007,14 @@ fn recover_refresh(phase: &str, startup: bool) -> io::Result<()> {
     use sync_testkit::api::{RANGE, VALIDATE};
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    let first = first_download(&case)?;
     let bytes = 42u64.to_be_bytes();
     case.files(&[(2, MOVIE, &bytes)])?;
     fs::write(case.root.join("range-download"), b"")?;
     case.crash(owner, phase, rescan(2))?;
     let target = case.local.join(MOVIE);
     let request = Profile::open(&case.root)?.latest(7)?.unwrap().id;
-    assert_ne!(request, FIRST);
+    assert_ne!(request, first);
     let stage = case.root.join(format!("{request}.stage"));
     let backup = case.root.join(format!("{request}.previous"));
     let payload = if phase == "Installed" {
@@ -1073,12 +1073,12 @@ fn rescan_refresh_recovers_the_same_replacement() -> io::Result<()> {
     for phase in ["Intent", "StageWritten", "Backup", "Installed"] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = first_download(&case)?;
         case.files(&[(2, MOVIE, b"new")])?;
         case.crash(owner, phase, rescan(2))?;
         let _owner = case.start()?;
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
-        assert_ne!(request, FIRST);
+        assert_ne!(request, first);
         let result = case.call(rescan(2))?;
         finished(&case, phase, &result, &request)?;
         assert_eq!(
@@ -1097,7 +1097,7 @@ fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
     for local_edit in [true, false] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         case.files(&[(2, MOVIE, b"new")])?;
         case.crash(owner, "BeforeBackup", rescan(2))?;
         let path = case.local.join(MOVIE);
@@ -1129,7 +1129,7 @@ fn rescan_rechecks_both_versions_before_replacing() -> io::Result<()> {
 fn an_edit_during_a_refresh_releases_the_pair_and_survives() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.crash(owner, "BeforeBackup", rescan(2))?;
     let path = case.local.join(MOVIE);
@@ -1155,12 +1155,12 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
     for phase in ["Verified", "Backup", "Installed"] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = first_download(&case)?;
         case.files(&[(2, MOVIE, b"new")])?;
         case.crash(owner, phase, rescan(2))?;
         let owner = case.start()?;
         let request = case.call(Command::Snapshot)?.operation.unwrap().request;
-        assert_ne!(request, FIRST);
+        assert_ne!(request, first);
         let (step, outcome) = if phase == "Verified" {
             assert!(case.call(op(&request, Step::Rollback)).is_err());
             (Step::Cancel, Outcome::Cancelled)
@@ -1199,7 +1199,7 @@ fn interrupted_refresh_can_be_cancelled_or_rolled_back_across_restart() -> io::R
 fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     case.files(&[(2, MOVIE, b"new")])?;
     case.verify(SECOND, 2)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
@@ -1539,7 +1539,7 @@ fn a_download_with_the_inode_of_a_deleted_file_keeps_both_known() -> io::Result<
 fn reused_stage_inode(installed: bool) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    let first = first_download(&case)?;
     let original = fs::File::open(case.local.join(MOVIE))?;
     fs::remove_file(case.local.join(MOVIE))?;
     case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
@@ -1554,7 +1554,7 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     }
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
     let data: Vec<u8> = db
-        .query_row("SELECT data FROM operations WHERE id=?1", [FIRST], |row| {
+        .query_row("SELECT data FROM operations WHERE id=?1", [&first], |row| {
             row.get(0)
         })
         .unwrap();
@@ -1569,7 +1569,7 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     files["2"] = original.clone();
     db.execute(
         "UPDATE operations SET data=?1 WHERE id=?2",
-        rusqlite::params![serde_json::to_vec(&record)?, FIRST],
+        rusqlite::params![serde_json::to_vec(&record)?, first],
     )
     .unwrap();
     db.execute(
@@ -1595,7 +1595,11 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     assert!(!case.local.join(MOVIE).try_exists()?);
     assert_eq!(case.deleted()?, [Path::new(MOVIE)]);
     case.files(&[(2, MOVIE, b"newer"), (4, "other", b"next")])?;
-    case.commit(THIRD, 2)?;
+    let newer = case.call(rescan(2))?.operation.expect("new version");
+    assert_eq!(newer.outcome, Outcome::Committed);
+    assert_eq!(newer.remote, 2);
+    assert_ne!(newer.request, first);
+    assert_ne!(newer.request, SECOND);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"newer");
     assert_eq!(fs::read(target)?, b"next");
     assert!(case.plan()?.is_empty());
@@ -1607,7 +1611,7 @@ fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result
     for remembered in [false, true] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         let target = case.local.join(MOVIE);
         let original = fs::File::open(&target)?;
         fs::remove_file(&target)?;
@@ -1647,7 +1651,7 @@ fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result
 fn rescan_does_not_stale_an_unrelated_verified_request() -> io::Result<()> {
     let case = Case::new()?;
     let _owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     case.files(&[(2, MOVIE, b"new"), (4, "other", b"next")])?;
     case.verify(SECOND, 4)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
@@ -2311,7 +2315,7 @@ fn removed_download(old: &[u8], new: &[u8], streamed: bool) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.files(&[(2, MOVIE, old)])?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let original = case.local.join(MOVIE);
     assert_eq!(fs::read(&original)?, old);
     fs::remove_file(&original)?;
@@ -2417,9 +2421,15 @@ fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
     let _owner = case.pair()?;
     let other = "b.mp4";
     let moved = "Extras/movie.mp4";
+    let first = first_download(&case)?;
     case.files(&[(2, MOVIE, b"old"), (3, other, b"other")])?;
-    case.commit(FIRST, 2)?;
-    case.commit(SECOND, 3)?;
+    let second = case.call(rescan(2))?.operation.expect("second download");
+    assert_eq!(second.outcome, Outcome::Committed);
+    assert_eq!(second.remote, 3);
+    assert_ne!(second.request, first);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    assert_eq!(fs::read(case.local.join(other))?, b"other");
+    assert!(case.plan()?.is_empty());
     fs::remove_file(case.local.join(MOVIE))?;
     assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
     case.files(&[(2, moved, b"new"), (3, other, b"other")])?;
@@ -2444,7 +2454,7 @@ fn a_download_into_a_new_folder_does_not_hide_a_removal() -> io::Result<()> {
 fn only_a_complete_current_scan_on_the_bound_root_can_remember_absence() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let movie = case.local.join(MOVIE);
     let moved = case.local.join("sub/moved");
     fs::create_dir(case.local.join("sub"))?;
@@ -2581,7 +2591,7 @@ fn configure(case: &Case, revision: u64, name: &str, mode: &str, extra: &str) ->
 fn exclusions_modes_and_pair_identity_do_not_share_removals() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     fs::remove_file(case.local.join(MOVIE))?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     let revision = configure(&case, 2, "films", "download", "exclude = ['*.mp4']\n")?;
@@ -2628,7 +2638,7 @@ fn two_way_receipts_cannot_authorize_a_removal_after_switching_modes() -> io::Re
 fn a_legacy_receipt_without_mode_evidence_stays_read_only() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     drop(owner);
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
@@ -2711,7 +2721,7 @@ fn nested_exclusion_or_a_replaced_parent_cannot_confirm_absence() -> io::Result<
     let movie = "Extras/movie.mp4";
     fs::create_dir(&folder)?;
     case.files(&[(2, movie, b"old")])?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     fs::remove_file(case.local.join(movie))?;
     let revision = configure(&case, 2, "films", "download", "exclude = ['Extras/**']\n")?;
@@ -2845,7 +2855,7 @@ fn nested_refresh_waits_for_the_original_parent_after_backup() -> io::Result<()>
 fn interrupted_nested_download_leaves_a_moved_folder_alone() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     fs::remove_file(case.local.join(MOVIE))?;
     assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
     let parent = case.local.join("Extras");
@@ -2875,7 +2885,7 @@ fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Resul
         let case = Case::new()?;
         let owner = case.pair()?;
         if replace {
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
             case.files(&[(2, MOVIE, b"new")])?;
         }
         case.verify(SECOND, 2)?;
@@ -2921,7 +2931,7 @@ fn interrupted_create_and_private_backup_are_never_local_removals() -> io::Resul
 fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    let first = first_download(&case)?;
     let target = case.local.join(MOVIE);
     fs::remove_file(&target)?;
     let cursor = case.call(Command::Snapshot)?.cursor;
@@ -2961,7 +2971,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
     assert!(case.plan()?.is_empty());
     assert_eq!(case.call(rescan(2))?.cursor, cursor + 1);
     assert!(!target.try_exists()?);
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(case.status(commit(&first))?, Outcome::Committed);
     Ok(())
 }
 
@@ -2969,7 +2979,7 @@ fn removal_rechecks_late_edits_and_survives_a_lost_reply() -> io::Result<()> {
 fn changed_version_is_exclusive_and_a_lost_commit_does_not_download_again() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     let target = case.local.join(MOVIE);
     fs::remove_file(&target)?;
     let removed = case.call(rescan(2))?.cursor;
@@ -3010,7 +3020,7 @@ fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         let target = case.local.join(MOVIE);
         fs::remove_file(&target)?;
         assert_eq!(case.status(rescan(2))?, Outcome::RemovedLocally);
@@ -3065,7 +3075,7 @@ fn rescan_resumes_only_its_own_interrupted_download() -> io::Result<()> {
 fn a_missing_removal_record_cannot_silently_restore_a_download() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
-    case.commit(FIRST, 2)?;
+    first_download(&case)?;
     fs::remove_file(case.local.join(MOVIE))?;
     let removed = case.call(rescan(2))?.operation.unwrap();
     drop(owner);
