@@ -281,8 +281,7 @@ impl Autostart {
     }
 
     /// Register the service from the next login on. This never starts or ends a daemon.
-    pub(crate) fn register(&self, permissions: Permissions) -> Result<Runs, Failure> {
-        let runs = self.check()?;
+    pub(crate) fn register_checked(&self, permissions: Permissions) -> Result<(), Failure> {
         let save = |value| self.save(value, false).map_err(|e| self.write_error(e));
         #[cfg(target_os = "linux")]
         {
@@ -317,15 +316,14 @@ impl Autostart {
                     save(protected)?;
                     manager::reload();
                 }
-                return enabled.map(|()| runs);
+                return enabled;
             }
         }
         #[cfg(target_os = "macos")]
         save(permissions)?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
-        })?;
-        Ok(runs)
+        })
     }
 
     /// Whether the system runs the daemon of this service now.

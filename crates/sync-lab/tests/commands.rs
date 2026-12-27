@@ -567,7 +567,7 @@ fn add_reports_a_count_once_during_a_wait_and_stop_cancels_it() -> io::Result<()
 fn an_older_client_cannot_apply_a_preview() -> io::Result<()> {
     use std::os::unix::net::UnixStream;
     use sync_client::{Answer, Command, Reply, SOCKET, wire};
-    assert_eq!(wire::VERSION, 22);
+    assert_eq!(wire::VERSION, 23);
     let setup = setup(97)?;
     let daemon = start(&setup)?;
     let original = settings(&setup.lab)?;
@@ -580,7 +580,7 @@ fn an_older_client_cannot_apply_a_preview() -> io::Result<()> {
     let Some(Answer::Add(added)) = daemon.call(add)?.answer else {
         panic!("no preview")
     };
-    for version in [20, 21] {
+    for version in [20, 21, 22] {
         let mut socket = UnixStream::connect(setup.lab.profile().join(SOCKET))?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         writeln!(
@@ -1632,6 +1632,54 @@ fn apply_changes_nothing_while_sync_is_stopped() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::Result<()> {
+    interrupted_add(Apply::Saved)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_add_that_expired_never_grants_login() -> io::Result<()> {
+    interrupted_add(Apply::Expired)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_add_that_stop_cancelled_never_grants_login() -> io::Result<()> {
+    interrupted_add(Apply::Stopped)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autostart_off_during_apply_overrides_the_offer() -> io::Result<()> {
+    interrupted_add(Apply::Off)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritable_login_promise_reports_the_problem_after_saving() -> io::Result<()> {
+    interrupted_add(Apply::Unwritable)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlapping_confirmations_keep_login_with_the_saved_proposal() -> io::Result<()> {
+    for offered in [true, false] {
+        interrupted_add(Apply::Overlap { offered })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+enum Apply {
+    Saved,
+    Expired,
+    Stopped,
+    Off,
+    Unwritable,
+    Overlap { offered: bool },
+}
+
+#[cfg(target_os = "linux")]
+fn interrupted_add(apply: Apply) -> io::Result<()> {
     const PLAN: &str = "Sync will start when you log in and end when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger";
     use std::os::unix::fs::PermissionsExt;
     let mut library = Library::new(60);
@@ -1644,39 +1692,116 @@ fn add_names_the_start_at_login_before_it_asks_and_then_keeps_its_word() -> io::
     // This systemd accepts everything and says that it runs the daemon already.
     for name in ["systemctl", "loginctl"] {
         let tool = sync.home.path().join(name);
-        fs::write(&tool, "#!/bin/sh\n")?;
+        fs::write(&tool, "#!/bin/sh\necho \"$2\" >> \"$HOME/calls\"\n")?;
         fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
     }
-    let unit = sync.home.path().join(".config/systemd/user");
+    let label = sync_lab::installed::LABEL;
+    let unit = sync
+        .home
+        .path()
+        .join(format!(".config/systemd/user/{label}.service"));
     let question = QUESTION.replace("Start?", &format!("{PLAN}\nStart?"));
-    for (answer, result) in [
-        ("n", "Nothing changed."),
-        (
-            "y",
-            "^CDownloading.\nSync ends when you log out, even during a download. To keep it on after a logout, run: loginctl enable-linger",
-        ),
-    ] {
-        assert!(!unit.exists());
+    let add = |local: &str, offer: bool| -> io::Result<Terminal> {
         let mut command = sync.command("putio-sync");
-        command.args(["add", "/Movies", "~/Movies"]);
-        command.env("PATH", sync.home.path());
-        let mut open = Terminal::run(command)?.asks("[y/N] ");
-        if answer == "y" {
-            // Press Ctrl-C while Sync still checks the folder pair at put.io.
-            sync.lab.cloud.set_link(Link {
-                delay: Duration::from_secs(1),
-                pace: Duration::ZERO,
-            });
-            open.press(b"y\n")?;
-            wait("no check at put.io", || sync.lab.cloud.open() > 0);
-            open.press(b"\x03")?;
-        } else {
-            open.press(b"n\n")?;
+        command.args(["add", "/Movies", local]);
+        command.env("PATH", if offer { sync.home.path() } else { &sync.root });
+        Ok(Terminal::run(command)?.asks("[y/N] "))
+    };
+    if let Apply::Overlap { offered } = apply {
+        use std::os::unix::net::UnixListener;
+        let mut first = add("~/Movies", offered)?;
+        let mut second = add("~/Other", true)?;
+        // Capture both confirmed requests before the daemon saves either proposal.
+        let socket = sync.profile().join(sync_client::SOCKET);
+        let real = socket.with_extension("real");
+        fs::rename(&socket, &real)?;
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let confirm = |client: &mut Terminal| -> io::Result<_> {
+            client.press(b"y\n")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return sync_client::request(stream),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::yield_now();
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let (winner, _first) = confirm(&mut first)?;
+        let (stale, _second) = confirm(&mut second)?;
+        fs::rename(real, socket)?;
+        for client in [first, second] {
+            assert_eq!(client.types("\x03")?.0.code(), Some(130));
         }
-        let (status, shown) = open.ends()?;
-        assert_eq!(status.signal(), (answer == "y").then_some(libc::SIGINT));
-        assert_eq!(shown, format!("{question}{answer}\n{result}\n"));
+        sync_client::call(&sync.profile(), winner)?;
+        assert!(sync_client::call(&sync.profile(), stale).is_err());
+        assert!(!sync.home.path().join("Other").exists());
+    } else {
+        let (status, shown) = add("~/Movies", true)?.types("n\n")?;
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(shown, format!("{question}n\nNothing changed.\n"));
+        assert!(!unit.exists());
+        let mut open = add("~/Movies", true)?;
+        let (reached, release) = sync.lab.cloud.hold_listing(movies);
+        open.press(b"y\n")?;
+        reached
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)?;
+        match apply {
+            Apply::Off => {
+                let off = sync
+                    .command("putio-sync")
+                    .env("PATH", sync.home.path())
+                    .args(["autostart", "off"])
+                    .output()?;
+                assert!(off.status.success(), "{off:?}");
+                drop(release);
+                let (status, shown) = open.ends()?;
+                assert!(status.success(), "{shown}");
+                assert!(!sync.profile().join("login.promised").exists());
+            }
+            Apply::Unwritable => {
+                fs::create_dir(sync.profile().join("login.promised"))?;
+                drop(release);
+                let (status, shown) = open.ends()?;
+                assert!(status.success(), "{shown}");
+                assert!(shown.contains("Cannot save the start at login"), "{shown}");
+            }
+            Apply::Stopped => {
+                open.child.kill()?;
+                assert_eq!(open.ends()?.0.signal(), Some(libc::SIGKILL));
+                sync.stop()?;
+                assert_eq!(sync.cli(&["status"])?, off(OFF));
+                drop(release);
+            }
+            Apply::Saved | Apply::Expired => {
+                if matches!(apply, Apply::Expired) {
+                    let config = sync.profile().join("config.toml");
+                    fs::write(&config, fs::read_to_string(&config)? + "# edited\n")?;
+                }
+                let (status, shown) = open.types("\x03")?;
+                assert_eq!(status.code(), Some(130), "{shown}");
+                let hint = "Sync can still finish this. Check with \"putio-sync status\".";
+                assert_eq!(shown, format!("{question}y\n^C\n{hint}\n"));
+                drop(release);
+            }
+            Apply::Overlap { .. } => unreachable!(),
+        }
     }
-    assert!(unit.exists());
+    assert!(!unit.exists());
+    let mut start = sync.command("putio-sync");
+    let started = start.env("PATH", sync.home.path()).arg("start").output()?;
+    assert!(started.status.success(), "{started:?}");
+    let save = !matches!(apply, Apply::Expired | Apply::Stopped);
+    let login = matches!(apply, Apply::Saved | Apply::Overlap { offered: true });
+    assert_eq!(sync.home.path().join("Movies").exists(), save);
+    assert_eq!(unit.exists(), login);
+    let calls = fs::read_to_string(sync.home.path().join("calls"))?;
+    assert_eq!(calls.lines().any(|call| call == "enable"), login, "{calls}");
     Ok(())
 }

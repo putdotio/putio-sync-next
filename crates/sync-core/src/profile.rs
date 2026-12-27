@@ -661,6 +661,16 @@ impl Profile {
         proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
     }
 
+    pub fn first_add(&self, token: &str) -> io::Result<bool> {
+        let Some(proposal) = self.proposal(token) else {
+            return Ok(false);
+        };
+        Ok(proposal.change == Change::Add
+            && Self::saved_settings(&self.active, proposal.preview.account())?
+                .pairs
+                .is_empty())
+    }
+
     pub fn remote_roots(&self, account: u64) -> io::Result<Vec<FileId>> {
         let active = parse(&self.active)?.2.remove(&account).unwrap_or_default();
         Ok(active

@@ -1785,8 +1785,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "a start at login that autostart off ended comes back",
         file: REACH,
-        from: "self.profile.join(TURNED_OFF).exists()",
-        to: "false && self.profile.join(TURNED_OFF).exists()",
+        from: "self.profile.join(TURNED_OFF).try_exists().unwrap_or(true)",
+        to: "false && self.profile.join(TURNED_OFF).try_exists().unwrap_or(true)",
         catch: Catch::Test("autostart", "a_start_at_login_that_was_turned_off_stays_off"),
     },
     Bug {
@@ -1833,8 +1833,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "start leaves a killed handover as it is",
         file: REACH,
-        from: "self.profile.join(PROMISE).exists()",
-        to: "false && self.profile.join(PROMISE).exists()",
+        from: "self.profile.join(PROMISE).is_file()",
+        to: "false && self.profile.join(PROMISE).is_file()",
         catch: Catch::Test("autostart", "start_completes_a_handover_that_was_killed"),
     },
     Bug {

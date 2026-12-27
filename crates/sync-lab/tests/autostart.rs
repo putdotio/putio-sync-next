@@ -1010,6 +1010,71 @@ fn start_completes_a_handover_that_was_killed() -> io::Result<()> {
 }
 
 #[test]
+fn off_during_the_last_login_check_prevents_registration() -> io::Result<()> {
+    let (sync, _) = signed_in(79, 10)?;
+    let client = sync.root.join("putio-sync");
+    let systemd = format!(
+        " show-environment) if [ -e \"$HOME/Movies\" ]; then
+           '{}' autostart off > /dev/null || exit 1
+           touch \"$HOME/turned-off\"
+         fi;;\n{}",
+        client.display(),
+        working(&sync, "")
+    );
+    let first = sync.services()?;
+    let added = with_systemd(&sync, &systemd, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(added.code, Some(0), "{added:?}");
+    assert!(sync.home.path().join("turned-off").exists());
+    assert!(sync.profile().join("login.off").exists());
+    assert!(!unit(&sync).exists(), "{added:?}");
+    assert!(!sync.root.join("active-calls").exists());
+    assert_eq!(sync.services()?, first);
+    Ok(())
+}
+
+#[test]
+fn a_pair_saved_between_find_and_add_ends_the_login_offer() -> io::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let (sync, _) = signed_in(80, 10)?;
+    let systemd = working(&sync, "");
+    let socket = sync.profile().join(sync_client::SOCKET);
+    let real = socket.with_extension("real");
+    fs::rename(&socket, &real)?;
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let later = command(&sync, &systemd, &["add", "/Music", "~/Music", "--yes"])?.spawn()?;
+    let mut found = None;
+    wait("no Find request", || match listener.accept() {
+        Ok((stream, _)) => {
+            found = Some(sync_client::request(stream)?);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    })?;
+    fs::rename(real, socket)?;
+    let (find, reply) = found.unwrap();
+    assert!(matches!(find, sync_client::Command::Find { .. }));
+    let empty = sync_client::call(&sync.profile(), find)?;
+    assert!(empty.folders.as_ref().unwrap().pairs.is_empty());
+    let first = sync
+        .command("putio-sync")
+        .env("PATH", &sync.root)
+        .args(["add", "/Movies", "~/Movies", "--yes"])
+        .spawn()?;
+    assert_eq!(answer(first)?.code, Some(0));
+    reply.reply(Ok(empty))?;
+    let added = answer(later)?;
+    assert_eq!(added.code, Some(0), "{added:?}");
+    assert!(!added.out.contains(PLAN), "{added:?}");
+    assert!(!unit(&sync).exists());
+    for name in ["Movies", "Music"] {
+        assert!(sync.home.path().join(name).exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_stop_during_the_handover_is_no_failure_of_add() -> io::Result<()> {
     for (seed, point) in [(55, "enable"), (56, "start")] {
         let (sync, _) = signed_in(seed, 10)?;
