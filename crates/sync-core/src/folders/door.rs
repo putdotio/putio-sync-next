@@ -61,7 +61,7 @@ fn waits(path: &Path) -> io::Error {
     };
     let text = format!("{} does not open yet. {advice}", path.display());
     forbid(
-        Forbidden::Contents(text.clone()),
+        Forbidden::Waiting(path.to_owned(), advice),
         io::Error::other(Waits(text)),
     )
 }

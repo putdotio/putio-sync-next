@@ -564,10 +564,10 @@ fn add_reports_a_count_once_during_a_wait_and_stop_cancels_it() -> io::Result<()
 }
 
 #[test]
-fn a_wire_20_client_cannot_apply_a_wire_21_preview() -> io::Result<()> {
+fn an_older_client_cannot_apply_a_preview() -> io::Result<()> {
     use std::os::unix::net::UnixStream;
     use sync_client::{Answer, Command, Reply, SOCKET, wire};
-    assert_eq!(wire::VERSION, 21);
+    assert_eq!(wire::VERSION, 22);
     let setup = setup(97)?;
     let daemon = start(&setup)?;
     let original = settings(&setup.lab)?;
@@ -580,15 +580,17 @@ fn a_wire_20_client_cannot_apply_a_wire_21_preview() -> io::Result<()> {
     let Some(Answer::Add(added)) = daemon.call(add)?.answer else {
         panic!("no preview")
     };
-    let mut socket = UnixStream::connect(setup.lab.profile().join(SOCKET))?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    writeln!(
-        socket,
-        "[20,{{\"Apply\":{{\"token\":\"{}\"}}}}]",
-        added.token
-    )?;
-    let error = wire::receive::<Reply>(socket)?.unwrap_err();
-    assert!(error.contains("different versions"), "{error}");
+    for version in [20, 21] {
+        let mut socket = UnixStream::connect(setup.lab.profile().join(SOCKET))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        writeln!(
+            socket,
+            "[{version},{{\"Apply\":{{\"token\":\"{}\"}}}}]",
+            added.token
+        )?;
+        let error = wire::receive::<Reply>(socket)?.unwrap_err();
+        assert!(error.contains("different versions"), "{error}");
+    }
     assert_eq!(settings(&setup.lab)?, original);
     assert!(!local.exists());
     Ok(())

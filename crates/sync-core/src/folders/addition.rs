@@ -26,6 +26,7 @@ pub enum Forbidden {
     LocalOverlap(String),
     RemoteOverlap(String),
     OtherAccount,
+    Waiting(PathBuf, &'static str),
     Contents(String),
     /// Downloads to a drive with this format fail.
     Drive(&'static str),
