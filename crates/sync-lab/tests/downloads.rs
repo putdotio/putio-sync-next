@@ -890,7 +890,7 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
 #[test]
 fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
 -> io::Result<()> {
-    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+    let shipped = sync_daemon::Network::from(sync_daemon::client())
         .downloads
         .expect("The shipped program downloads.");
     assert_eq!(shipped.every, Duration::from_secs(15 * 60));

@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use service::{Network, Schedule, run};
+pub use service::{Network, Schedule, client, client_for, run};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use sync_core::folders::{Limit, Limits, before_open};
 

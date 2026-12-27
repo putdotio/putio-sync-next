@@ -57,7 +57,10 @@ fn add(daemon: &Daemon, remote: u64, local: &Path) -> io::Result<Option<Addition
     };
     match call(daemon, command)?.answer {
         Some(Answer::Add(added)) => Ok(Some(added)),
-        Some(Answer::Refused(Refusal::Contents { reason })) if reason.contains(NOT_OPEN) => {
+        Some(Answer::Refused(Refusal::Waiting { .. })) => Ok(None),
+        Some(Answer::Refused(Refusal::Pair { name, reason })) => {
+            assert_eq!(name, "films");
+            assert!(matches!(*reason, Refusal::Waiting { .. }), "{reason:?}");
             Ok(None)
         }
         other => panic!("{other:?}"),
@@ -365,6 +368,89 @@ fn a_slow_folder_goes_on_while_another_one_waits() -> io::Result<()> {
         })?;
     }
     lab.release()
+}
+
+#[test]
+fn a_file_name_cannot_make_add_wait_for_a_drive() -> io::Result<()> {
+    let mut library = Library::new(54);
+    library.folder(0, "Films");
+    let lab = Lab::new(DAEMON, library)?;
+    let file = lab.local("here")?.join("does not open yet.");
+    fs::write(&file, "mine")?;
+    let _daemon = lab.headless(&lab.cloud.token())?;
+    let mut add = client(&lab, &["add", "/Films", file.to_str().unwrap(), "--yes"])?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while add.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            add.kill()?;
+            panic!("add waited for a regular file: {:?}", answer(add)?);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let refused = answer(add)?;
+    assert_eq!(refused.code, Some(1), "{refused:?}");
+    assert!(refused.err.contains("is not a folder"), "{refused:?}");
+    assert!(!refused.out.contains("Waiting for"), "{refused:?}");
+    assert_eq!(fs::read_to_string(file)?, "mine");
+    Ok(())
+}
+
+#[test]
+fn a_retained_pair_can_delay_both_previews() -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    for apply in [false, true] {
+        let mut library = Library::new(55);
+        let films = library.folder(0, "Films");
+        let music = library.folder(0, "Music");
+        let lab = Lab::new(DAEMON, library)?;
+        let old = lab.local("old")?;
+        let new = lab.local("new")?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        daemon.pair("films", &old, films)?;
+        let config = lab.profile().join("config.toml");
+        let add = ["add", "/Music", new.to_str().unwrap(), "--yes"];
+        let args: &[&str] = if apply {
+            let text = fs::read_to_string(&config)?;
+            let extra = format!(
+                "\n[folders.{ACCOUNT}.pairs.music]\nlocal = {new:?}\nremote = {music}\nmode = 'download'\n"
+            );
+            fs::write(&config, text + &extra)?;
+            &["apply", "--yes"]
+        } else {
+            &add
+        };
+        let saved = fs::read(&config)?;
+        lab.hold(&old, 0)?;
+        let mut child = client(&lab, args)?;
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            let _ = send.send(lines.next().transpose());
+            lines.collect::<io::Result<Vec<_>>>()
+        });
+        let first = receive.recv_timeout(Duration::from_secs(10));
+        let unchanged = fs::read(&config)?;
+        lab.release()?;
+        let done = answer(child)?;
+        let rest = reader.join().unwrap()?;
+        assert_eq!(done.code, Some(0), "{args:?}: {done:?}");
+        assert_eq!(unchanged, saved);
+        let expected = if cfg!(target_os = "macos") {
+            "macOS may ask about \"sync-daemon\" on the screen. Waiting for your answer...".into()
+        } else {
+            format!(
+                "films: {} does not open yet. Waiting for the drive or network share...",
+                old.display()
+            )
+        };
+        assert_eq!(first.unwrap()?, Some(expected));
+        assert!(!rest.iter().any(|line| line.contains("Waiting for ")));
+        assert!(fs::read_to_string(config)?.contains(new.to_str().unwrap()));
+    }
+    Ok(())
 }
 
 #[test]

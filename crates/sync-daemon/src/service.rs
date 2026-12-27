@@ -26,7 +26,7 @@ tokio::task_local! {
 }
 
 mod auth;
-pub use auth::Network;
+pub use auth::{Network, client, client_for};
 mod background;
 mod downloads;
 pub use downloads::Schedule;
