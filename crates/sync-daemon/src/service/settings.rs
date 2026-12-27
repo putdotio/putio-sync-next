@@ -23,7 +23,10 @@ pub(super) async fn handle(
     catalog: Option<&Catalog>,
     command: Command,
 ) -> io::Result<Snapshot> {
-    if !matches!(command, Command::Pause { .. } | Command::Apply { .. }) {
+    if !matches!(
+        command,
+        Command::Pause { .. } | Command::Apply { .. } | Command::ApplyWithLogin { .. }
+    ) {
         return super::handle(profile, root, catalog, command);
     }
     let mut remaining = profile.settings_read_limit();

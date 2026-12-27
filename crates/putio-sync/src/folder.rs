@@ -66,10 +66,7 @@ fn confirm(question: &str, yes: bool) -> Result<(), Failure> {
 }
 
 /// Ctrl-C ends this program, but the service can have the request already.
-fn apply(
-    send: impl FnOnce(Command) -> Result<Snapshot, Failure>,
-    token: String,
-) -> Result<(), Failure> {
+fn apply(send: impl FnOnce() -> Result<Snapshot, Failure>) -> Result<Snapshot, Failure> {
     extern "C" fn interrupted(_: libc::c_int) {
         let text = b"\nSync can still finish this. Check with \"putio-sync status\".\n";
         // SAFETY: a signal handler can call both, and the text outlives the call.
@@ -81,7 +78,7 @@ fn apply(
     let handler = interrupted as extern "C" fn(libc::c_int);
     // SAFETY: the handler calls only functions that a signal handler can call.
     unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
-    let done = send(Command::Apply { token }).map(drop);
+    let done = send();
     // SAFETY: this restores the default, for a question that can follow.
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     done
@@ -371,6 +368,7 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         _ => return Err(unexpected()),
     };
     let account = found.account.ok_or_else(unexpected)?;
+    let mut first = false;
     let added = once_open(OPENS, || {
         let local = local.clone();
         let command = Command::Add {
@@ -384,10 +382,11 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
                 let _ = writeln!(io::stderr(), "Listing on put.io: {items} so far.");
             }
         };
-        service
-            .send_with_progress(command, show)?
-            .answer
-            .ok_or_else(unexpected)
+        let preview = service.send_with_progress(command, show)?;
+        first = preview
+            .folders
+            .is_some_and(|folders| folders.pairs.is_empty());
+        preview.answer.ok_or_else(unexpected)
     })?;
     let Answer::Add(added) = added else {
         return Err(unexpected());
@@ -399,23 +398,19 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
         }
     }
     // Only the first folder pair, so a service that the user removed never comes back by itself.
-    let first = found
-        .folders
-        .is_some_and(|folders| folders.pairs.is_empty());
     let login = if first { service.offer() } else { None };
     if let Some(Ok(runs)) = &login {
         say(runs.plan())?;
     }
     confirm("Start?", yes)?;
-    let hold = matches!(login, Some(Ok(_))).then(Hold::new);
-    if hold.is_some() {
-        service.promise();
-    }
-    let applied = apply(|command| service.send(command), added.token);
-    if applied.is_err() && hold.is_some() {
-        service.forget_promise();
-    }
-    applied?;
+    let accepted = matches!(login, Some(Ok(_)));
+    let token = added.token;
+    let command = if accepted {
+        Command::ApplyWithLogin { token }
+    } else {
+        Command::Apply { token }
+    };
+    let saved = apply(|| service.send(command))?;
     let started = if added.download.files > 0 {
         "Downloading."
     } else {
@@ -425,6 +420,11 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     let Some(offer) = login else {
         return say(&closing(service, started, service.complete()));
     };
+    if accepted && !service.has_promise() {
+        let warning = saved.warning.map(|why| Err(failed(why)));
+        return say(&closing(service, started, warning));
+    }
+    let _hold = accepted.then(Hold::new);
     let login = offer.and_then(|_| service.hand_over());
     let off = match service.status() {
         Ok(Ok(_)) => return say(&closing(service, started, Some(login))),
@@ -492,7 +492,7 @@ pub fn edits(service: &Service, yes: bool) -> Result<(), Failure> {
         };
         say(&review(&seen))?;
         confirm("Apply?", yes)?;
-        match apply(|command| service.send(command), seen.token) {
+        match apply(|| service.send(Command::Apply { token: seen.token })) {
             Err(Failure::Failed(why)) if !yes && why.starts_with(EXPIRED) => {
                 say("Something changed after this preview, so nothing was applied.\n")?;
             }
@@ -535,7 +535,8 @@ pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
         }
         removed = again;
     }
-    apply(|command| link.send(command), removed.token)?;
+    let token = removed.token;
+    apply(|| link.send(Command::Apply { token }))?;
     say("Removed. Both copies stay.")
 }
 
