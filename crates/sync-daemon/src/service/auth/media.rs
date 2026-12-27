@@ -6,9 +6,9 @@ use putio_sdk::{Account, FileId, RateLimit, Response};
 #[cfg(test)]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, LOCATION, RANGE};
-#[cfg(test)]
-use reqwest::{Certificate, redirect, retry};
 use reqwest::{Client, Url};
+#[cfg(test)]
+use reqwest::{redirect, retry};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind, Write};
@@ -233,12 +233,11 @@ impl Media {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let client = Client::builder()
+        let client = super::transport::client_for(der)
+            .map_err(|_| invalid())?
             .no_proxy()
             .https_only(true)
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(Certificate::from_der(der).map_err(|_| invalid())?)
-            .dns_resolver2(Loopback(addr))
+            .dns_resolver(Loopback(addr))
             .no_gzip()
             .no_brotli()
             .no_deflate()
