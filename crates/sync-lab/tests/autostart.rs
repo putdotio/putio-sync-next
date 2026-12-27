@@ -18,134 +18,78 @@ const OFF_NOW: &str = "The start at login is off. To turn it on, run: putio-sync
 const WANTS: &str = ".config/systemd/user/default.target.wants";
 
 #[test]
-fn capture_requests() -> io::Result<()> {
-    let Some(dir) = std::env::var_os("AUDIT_SOCKET_DIR") else { return Ok(()) };
-    let dir = PathBuf::from(dir);
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
-    let mut held = Vec::new();
-    let listener = UnixListener::bind(dir.join(sync_client::SOCKET))?;
-    let start = Instant::now();
-    let mut log = fs::File::create(dir.join("events"))?;
-    for stream in listener.incoming() {
-        let mut reader = BufReader::new(stream?);
-        let mut frame = String::new();
-        reader.read_line(&mut frame)?;
-        writeln!(log, "{:?} {frame:?}", start.elapsed())?;
-        held.push(reader);
-    }
+fn stop_never_asks_a_silent_service_to_repair_an_old_unit() -> io::Result<()> {
+    let sync = installed(362)?;
+    sync.start()?;
+    sync.stop()?;
+    let cases = working(&sync, "");
+    let on = with_systemd(&sync, &cases, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(0), "{on:?}");
+    let path = unit(&sync);
+    fs::write(&path, "an earlier unit")?;
+    let socket = sync.profile().join(sync_client::SOCKET);
+    let _ = fs::remove_file(&socket);
+    let mut silent = sync
+        .command("putio-sync")
+        .arg("other-version")
+        .arg(sync.profile())
+        .arg("silent")
+        .spawn()?;
+    wait("no silent service", || Ok(socket.exists()))?;
+    let stop = command(&sync, &cases, &["stop"])?
+        .env("SYNC_LAB_PATIENCE", "2")
+        .spawn()?;
+    let result = answer(stop)?;
+    let _ = silent.kill();
+    let requests = silent.wait_with_output()?;
+    assert_eq!(result, done(STOPPED));
+    assert_eq!(requests.status.signal(), Some(libc::SIGTERM));
+    let text = String::from_utf8_lossy(&requests.stdout);
+    assert!(text.contains("\"End\""), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(fs::read_to_string(path)?, "an earlier unit");
     Ok(())
 }
 
-#[test]
-fn audit_frozen_stop() -> io::Result<()> {
-    for stale in [false, true] {
-        let sync = installed(362)?;
-        let cases = working(&sync, "");
-        for args in [&["autostart", "on"][..], &["start"]] {
-            assert_eq!(with_systemd(&sync, &cases, args)?.code, Some(0));
-        }
-        let path = unit(&sync);
-        let current = fs::read_to_string(&path)?;
-        if stale {
-            let old = current.replace("ExecStart=", "ExecStart=/old/");
-            assert_ne!(old, current);
-            fs::write(&path, old)?;
-        }
-        let pid = sync.services()?[0];
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-        wait("not suspended", || {
-            Ok(fs::read_to_string(format!("/proc/{pid}/status"))?.contains("State:\tT"))
-        })?;
-        let spawn = || command(&sync, &cases, &["stop"])?.env("SYNC_LAB_PATIENCE", "2").spawn();
-        let start = Instant::now();
-        let result = answer(spawn()?)?;
-        eprintln!("stale={stale} elapsed={:?} {result:?}", start.elapsed());
-        assert_eq!(result.code, Some(0));
-        sync.settles("still suspended", 0)?;
-        eprintln!("repaired={}",!fs::read_to_string(&path)?.contains("/old/"));
-        fs::remove_file(sync.root.join("active"))?;
-        assert_eq!(with_systemd(&sync, &cases, &["start"])?.code, Some(0));
-        let pid = sync.services()?[0];
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-        if stale {
-            fs::write(&path, current.replace("ExecStart=", "ExecStart=/old/"))?;
-        }
-        let socket = sync.profile().join(sync_client::SOCKET);
-        let saved = sync.profile().join("saved.sock");
-        fs::rename(&socket, &saved)?;
-        let mut helper = Command::new(std::env::current_exe()?)
-            .args(["--exact","capture_requests"]).env("AUDIT_SOCKET_DIR",sync.profile()).spawn()?;
-        let events = sync.profile().join("events");
-        wait("listener", || Ok(events.exists()))?;
-        let mut probe = spawn()?;
-        wait("no termination", || Ok(helper.try_wait()?.is_some() || probe.try_wait()?.is_some()))?;
-        let _ = probe.kill();
-        probe.wait()?;
-        let _ = helper.kill();
-        let status = helper.wait()?;
-        let text = fs::read_to_string(events)?;
-        eprintln!("stale={stale} helper={status} requests:\n{text}");
-        sync.kill()?;
-        assert!(!text.contains("Snapshot"));
+fn with_umask(mut command: Command, mask: u32) -> io::Result<Answer> {
+    // SAFETY: the call is safe between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
     }
-    Ok(())
+    answer(command.spawn()?)
 }
 
 #[test]
-fn audit_failed_launch() -> io::Result<()> {
-    for fail in [false, true] {
-        let mut library = Library::new(361);
-        let movies = library.folder(0, "Movies");
-        let film = library.file(movies, "film.mkv", 10);
-        let sync = Installed::new(env!("CARGO_BIN_EXE_lab-cli"), env!("CARGO_BIN_EXE_lab-daemon"), library)?;
-        let mut start = command(&sync, "", &["start"])?;
-        unsafe {
-            start.pre_exec(|| {
-                libc::umask(0o077);
-                Ok(())
-            });
-        }
-        assert_eq!(answer(start.spawn()?)?.code, Some(0));
-        sync.sign_in()?;
-        let first = sync.services()?[0];
-        let mask = |pid| -> io::Result<String> {
-            let s = fs::read_to_string(format!("/proc/{pid}/status"))?;
-            Ok(s.lines().find(|l| l.starts_with("Umask:")).unwrap().to_owned())
-        };
-        assert_eq!(mask(first)?, "Umask:\t0077");
-        let action = if fail { "exit 1" } else { "umask \"$m\"" };
-        let cases = working(&sync, "").replace(" start) touch", &format!(
-            " start) m=$(sed -n 's/^UMask=//p' '{}'); echo \"$m\" > \"$HOME/mask\"; if kill -0 {first} 2>/dev/null; then echo alive >> \"$HOME/mask\"; fi; {action}; touch",
-            unit(&sync).display()
-        ));
-        let mut on = command(&sync, &cases, &["autostart", "on"])?;
-        unsafe {
-            on.pre_exec(|| {
-                libc::umask(0o022);
-                Ok(())
-            });
-        }
-        let result = answer(on.spawn()?)?;
-        eprintln!("fail={fail} on={result:?}");
-        assert_eq!(result.code, Some(i32::from(fail)));
-        assert_eq!(fs::read_to_string(sync.root.join("active-calls"))?, "enable\n");
-        assert_eq!(fs::read_to_string(sync.home.path().join("mask"))?, "0077\n");
-        sync.settles("replacement", 1)?;
-        let second = sync.services()?[0];
-        assert_ne!(first, second);
-        eprintln!("{first} 0077 -> {second} {} unit remains={}", mask(second)?, unit(&sync).exists());
-        let file = sync.home.path().join("Movies/film.mkv");
-        assert!(!file.exists());
-        let add = with_systemd(&sync, &cases, &["add", "/Movies", "~/Movies", "--yes"])?;
-        assert_eq!(add.code, Some(0), "{add:?}");
-        wait("download", || Ok(file.exists()))?;
-        assert_eq!(sync.services()?, vec![second]);
-        assert_eq!(fs::read(&file)?, sync.lab.cloud.library(|l| l.bytes(film))?);
-        let mode = fs::metadata(&file)?.permissions().mode() & 0o777;
-        eprintln!("fail={fail} verified 10 bytes mode={mode:04o}");
-        assert_eq!(mode, 0o600);
-    }
+fn a_failed_systemd_start_keeps_downloads_private() -> io::Result<()> {
+    let mut library = Library::new(361);
+    let movies = library.folder(0, "Movies");
+    let film = library.file(movies, "film.mkv", 10);
+    let cli = env!("CARGO_BIN_EXE_lab-cli");
+    let sync = Installed::new(cli, env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    let start = with_umask(command(&sync, "", &["start"])?, 0o077)?;
+    assert_eq!(start.code, Some(0), "{start:?}");
+    sync.sign_in()?;
+    let first = sync.services()?[0];
+    let cases = format!(" start) exit 1;;\n{}", working(&sync, ""));
+    let on = command(&sync, &cases, &["autostart", "on"])?;
+    let result = with_umask(on, 0o022)?;
+    assert_eq!(result.code, Some(1), "{result:?}");
+    assert!(result.err.contains("systemd did not start"), "{result:?}");
+    assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+    sync.settles("replacement", 1)?;
+    let second = sync.services()?[0];
+    assert_ne!(first, second);
+    let file = sync.home.path().join("Movies/film.mkv");
+    assert!(!file.exists());
+    let add = with_systemd(&sync, &cases, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(add.code, Some(0), "{add:?}");
+    wait("download", || Ok(file.exists()))?;
+    assert_eq!(sync.services()?, vec![second]);
+    assert_eq!(fs::read(&file)?, sync.lab.cloud.library(|l| l.bytes(film))?);
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
     Ok(())
 }
 
@@ -208,15 +152,8 @@ fn a_refused_service_leaves_nothing_behind() -> io::Result<()> {
 fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
     let sync = installed(35)?;
     for (umask, wanted) in [(0o077, "\nUMask=0077\n"), (0o022, "\nUMask=0022\n")] {
-        let mut on = command(&sync, &working(&sync, ""), &["autostart", "on"])?;
-        // SAFETY: the call is safe between fork and exec.
-        unsafe {
-            on.pre_exec(move || {
-                libc::umask(umask);
-                Ok(())
-            })
-        };
-        let on = answer(on.spawn()?)?;
+        let on = command(&sync, &working(&sync, ""), &["autostart", "on"])?;
+        let on = with_umask(on, umask)?;
         assert_eq!(on.code, Some(0), "{on:?}");
         let text = fs::read_to_string(unit(&sync))?;
         assert!(text.contains(wanted), "{text}");
@@ -228,7 +165,7 @@ fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
 #[test]
 fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
     let sync = installed(37)?;
-    let mut start = command(&sync, "", &["start"])?;
+    let start = command(&sync, "", &["start"])?;
     let cases = working(&sync, "").replace(
         " start) touch",
         &format!(
@@ -236,22 +173,11 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
             unit(&sync).display()
         ),
     );
-    let mut on = command(&sync, &cases, &["autostart", "on"])?;
-    // SAFETY: both calls are safe between fork and exec.
-    unsafe {
-        start.pre_exec(|| {
-            libc::umask(0o077);
-            Ok(())
-        });
-        on.pre_exec(|| {
-            libc::umask(0o022);
-            Ok(())
-        });
-    }
-    let started = answer(start.spawn()?)?;
+    let on = command(&sync, &cases, &["autostart", "on"])?;
+    let started = with_umask(start, 0o077)?;
     assert_eq!(started.code, Some(0), "{started:?}");
     let first = sync.services()?;
-    let enabled = answer(on.spawn()?)?;
+    let enabled = with_umask(on, 0o022)?;
     assert_eq!(enabled.code, Some(0), "{enabled:?}");
     sync.settles("not one service", 1)?;
     assert_ne!(sync.services()?, first);
@@ -267,17 +193,7 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
 fn another_registration_cannot_relax_a_pending_umask() -> io::Result<()> {
     let sync = installed(39)?;
     let cases = working(&sync, "");
-    let run = |args: &[&str], mask| {
-        let mut cli = command(&sync, &cases, args)?;
-        // SAFETY: the call is safe between fork and exec.
-        unsafe {
-            cli.pre_exec(move || {
-                libc::umask(mask);
-                Ok(())
-            });
-        }
-        answer(cli.spawn()?)
-    };
+    let run = |args: &[&str], mask| with_umask(command(&sync, &cases, args)?, mask);
     let on = ["autostart", "on"];
     assert_eq!(run(&on, 0o022)?.code, Some(0));
     assert_eq!(run(&["start"], 0o022)?.code, Some(0));
@@ -307,15 +223,7 @@ fn start_repairs_a_service_without_a_umask() -> io::Result<()> {
         .collect();
     assert_ne!(old, text);
     fs::write(&path, old)?;
-    let mut start = command(&sync, &cases, &["start"])?;
-    // SAFETY: the call is safe between fork and exec.
-    unsafe {
-        start.pre_exec(|| {
-            libc::umask(0o077);
-            Ok(())
-        })
-    };
-    let started = answer(start.spawn()?)?;
+    let started = with_umask(command(&sync, &cases, &["start"])?, 0o077)?;
     assert_eq!(started.code, Some(0), "{started:?}");
     let repaired = fs::read_to_string(path)?;
     assert!(repaired.contains("\nUMask=0077\n"), "{repaired}");
@@ -953,11 +861,11 @@ fn a_unit_that_cannot_change_never_blocks_start_or_stop() -> io::Result<()> {
     assert_eq!(running.len(), 1);
     assert_eq!((stop.code, &*stop.out), (Some(0), STOPPED), "{stop:?}");
     assert!(!left, "the earlier version still runs");
-    for text in [start.err, stop.err] {
-        assert_eq!(text.matches("Warning: ").count(), 1, "{text}");
-        assert!(text.contains(&*unit.to_string_lossy()), "{text}");
-        assert!(text.contains("You have no permission."), "{text}");
-    }
+    assert!(stop.err.is_empty(), "{stop:?}");
+    let text = start.err;
+    assert_eq!(text.matches("Warning: ").count(), 1, "{text}");
+    assert!(text.contains(&*unit.to_string_lossy()), "{text}");
+    assert!(text.contains("You have no permission."), "{text}");
     Ok(())
 }
 
