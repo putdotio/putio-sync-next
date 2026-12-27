@@ -493,13 +493,18 @@ impl Downloads {
         snapshot: &Snapshot,
     ) -> impl Iterator<Item = EditedVersion> + use<'a> {
         let account = snapshot.account.filter(|_| !snapshot.stopped);
-        account.into_iter().flat_map(|account| profile.edited_versions(account))
+        account
+            .into_iter()
+            .flat_map(|account| profile.edited_versions(account))
     }
 
     fn problems(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
         let mut found = self.urgent(profile, snapshot);
         found.extend(self.left(snapshot));
-        found.extend(self.edited(profile, snapshot).map(|edit| edited_copy(&edit)));
+        found.extend(
+            self.edited(profile, snapshot)
+                .map(|edit| edited_copy(&edit)),
+        );
         found
     }
 
@@ -530,7 +535,9 @@ impl Downloads {
             for shown in &mut folders.pairs {
                 let named = |problem: &&Problem| problem.pair.as_ref() == Some(&shown.name);
                 let named = problems.iter().filter(named).count();
-                let copies = copies.iter().filter(|edited| edited.pair.as_ref() == Some(&shown.name));
+                let copies = copies
+                    .iter()
+                    .filter(|edited| edited.pair.as_ref() == Some(&shown.name));
                 let left = left.get(&shown.name).copied().unwrap_or(0);
                 shown.problems = (named + left + copies.count()) as u64;
                 let pair = self.pair(folders.account, shown);

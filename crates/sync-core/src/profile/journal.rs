@@ -946,7 +946,9 @@ impl Journal {
     }
 
     pub(super) fn all_retained(&self) -> impl Iterator<Item = String> {
-        self.downloads.values().flat_map(|pair| pair.retained.iter().cloned())
+        self.downloads
+            .values()
+            .flat_map(|pair| pair.retained.iter().cloned())
     }
 
     pub(super) fn forget_retained(&mut self, op: &Operation) -> io::Result<()> {

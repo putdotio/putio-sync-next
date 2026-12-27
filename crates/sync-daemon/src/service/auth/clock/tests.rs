@@ -133,7 +133,10 @@ fn retained_problems_follow_the_signed_in_account_after_removal() -> io::Result<
     let downloads = Downloads::new(None);
     for user_id in [7, 8] {
         let mut auth = Auth::new(Https::new(crate::client())?, None);
-        auth.state = State::Active(Session { user_id, token_id: 1 });
+        auth.state = State::Active(Session {
+            user_id,
+            token_id: 1,
+        });
         let owner = Owner::new(auth);
         let mut snapshot = owner.peek(profile)?;
         let warning = downloads.show(profile, &mut snapshot);

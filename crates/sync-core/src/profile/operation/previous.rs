@@ -149,7 +149,12 @@ impl Profile {
         }
         let mut saves = 0;
         for _ in 0..LOOKS {
-            let Some(request) = self.cleaning.retained.pop_first().or_else(|| self.cleaning.queue.pop_front()) else {
+            let Some(request) = self
+                .cleaning
+                .retained
+                .pop_first()
+                .or_else(|| self.cleaning.queue.pop_front())
+            else {
                 return Ok(false);
             };
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
@@ -220,10 +225,17 @@ impl Profile {
             version.copy.symlink_metadata().ok()?;
             let mut version = version.clone();
             let pair = version.pair.as_ref()?;
-            let root = self.bindings.root(account, pair).and_then(|root| root.key().ok());
-            let settings = settings.get_or_insert_with(|| Self::saved_settings(&self.active, account).ok());
+            let root = self
+                .bindings
+                .root(account, pair)
+                .and_then(|root| root.key().ok());
+            let settings =
+                settings.get_or_insert_with(|| Self::saved_settings(&self.active, account).ok());
             if root.as_ref() != Some(&edit.root)
-                || settings.as_ref().and_then(|s| s.pairs.get(pair)).is_none_or(|p| p.remote != edit.remote)
+                || settings
+                    .as_ref()
+                    .and_then(|s| s.pairs.get(pair))
+                    .is_none_or(|p| p.remote != edit.remote)
             {
                 version.pair = None;
             }
@@ -250,11 +262,18 @@ impl Profile {
             };
             present = true;
             let stamp = Stamp::of(&entry);
-            let expected = if staged { op.content } else { old.content.version };
+            let expected = if staged {
+                op.content
+            } else {
+                old.content.version
+            };
             if stamp.is_some_and(|stamp| stamp.size == expected.size) {
                 let Some(reading) = self.seen.reading(&folder, &name)? else {
-                    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-                    return Ok(Found::Read(openat(&folder, name, flags, Mode::empty())?.into()));
+                    let flags =
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+                    return Ok(Found::Read(
+                        openat(&folder, name, flags, Mode::empty())?.into(),
+                    ));
                 };
                 // A dropped request retains only the listed size and CRC of the download.
                 let unchanged = if staged {
@@ -354,7 +373,12 @@ impl Profile {
         Ok(())
     }
 
-    fn keep_edited(&mut self, op: &Operation, stamp: Option<Stamp>, staged: bool) -> io::Result<()> {
+    fn keep_edited(
+        &mut self,
+        op: &Operation,
+        stamp: Option<Stamp>,
+        staged: bool,
+    ) -> io::Result<()> {
         let account = op.directory.account;
         let (directory, identity) = op.root();
         let owner = self.journal.scratch(&self.root)?;
@@ -376,13 +400,16 @@ impl Profile {
             copy: folder.1.join(&name),
             staged,
         };
-        self.cleaning.edited.insert(name, Edit {
-            stamp,
-            folder: (meta.dev(), meta.ino()),
-            root: identity.to_vec(),
-            remote: directory.parent,
-            version,
-        });
+        self.cleaning.edited.insert(
+            name,
+            Edit {
+                stamp,
+                folder: (meta.dev(), meta.ino()),
+                root: identity.to_vec(),
+                remote: directory.parent,
+                version,
+            },
+        );
         Ok(())
     }
 }

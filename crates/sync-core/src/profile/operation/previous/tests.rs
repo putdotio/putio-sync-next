@@ -123,7 +123,10 @@ fn retained_after_a_late_edit_of_either_private_file() -> io::Result<()> {
             previous
         };
         pair.survey()?;
-        assert_eq!(pair.profile.operation(7, &request)?.outcome, Outcome::Dropped);
+        assert_eq!(
+            pair.profile.operation(7, &request)?.outcome,
+            Outcome::Dropped
+        );
         let original = fs::read(&copy)?;
         let now = SystemTime::now();
         pass(&mut pair.profile, now)?;
@@ -156,7 +159,11 @@ fn retained_on_the_original_drive_after_name_reuse() -> io::Result<()> {
     pair.configure("")?;
     let other = pair.local.with_file_name("other");
     fs::create_dir(&other)?;
-    pair.configure(&pair.films().replace(pair.local.to_str().unwrap(), other.to_str().unwrap()))?;
+    pair.configure(
+        &pair
+            .films()
+            .replace(pair.local.to_str().unwrap(), other.to_str().unwrap()),
+    )?;
     let mut pair = pair.reopen()?;
     pass(&mut pair.profile, at + DAY)?;
     assert_eq!(edited(&pair.profile)[0].copy, copy);
