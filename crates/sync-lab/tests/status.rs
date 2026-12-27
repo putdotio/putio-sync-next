@@ -1172,6 +1172,35 @@ fn a_moved_file_with_a_hard_link_names_the_link() -> io::Result<()> {
     Ok(())
 }
 
+/// The user puts another file at the old place of a file that moved to another folder.
+#[test]
+fn a_moved_file_without_a_hard_link_names_no_link() -> io::Result<()> {
+    for traded in [false, true] {
+        let case = Case::new(|library, remote| {
+            let show = library.folder(remote, "Show");
+            library.file(show, "a.mkv", 1_000);
+            library.file(remote, "a.mkv", 1_000);
+        })?;
+        let daemon = case.pair()?;
+        wait(&daemon, "not up to date", at(State::UpToDate))?;
+        let (from, to) = (case.local.join("a.mkv"), case.local.join("Show/a.mkv"));
+        let kept = case.local.with_file_name("kept");
+        fs::rename(&from, &kept)?;
+        if traded {
+            fs::rename(&to, &from)?;
+            fs::rename(&kept, &to)?;
+        } else {
+            fs::write(&from, "mine")?;
+            fs::rename(&kept, case.local.join("Show/kept.mkv"))?;
+        }
+        look_again(&daemon)?;
+        wait(&daemon, "not up to date", at(State::UpToDate))?;
+        let found = problems(&daemon)?.0;
+        assert_eq!(found, [], "{traded}");
+    }
+    Ok(())
+}
+
 /// Sync knows two files with one name, and one new file replaced both.
 #[test]
 fn a_file_that_replaced_two_known_ones_says_why_it_waits() -> io::Result<()> {
