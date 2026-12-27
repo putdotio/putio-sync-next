@@ -112,6 +112,7 @@ pub(in crate::service) struct Hints(Arc<Mutex<Pending>>);
 
 #[derive(Default)]
 struct Pending {
+    /// Blocks publication immediately. Only a finished batch wakes the scheduler.
     collecting: Found,
     found: Found,
     waker: Option<Waker>,
@@ -184,6 +185,7 @@ impl Hints {
 pub(in crate::service) struct Hint {
     /// An empty set is idle. `None` requires a complete check.
     pub parents: Option<BTreeSet<u64>>,
+    /// A full listing can still have a precise set of affected IDs.
     files: BTreeSet<u64>,
     all: bool,
     calm: Time,
@@ -455,38 +457,75 @@ async fn follow(
 }
 
 #[cfg(test)]
-pub(super) fn before_batch(hints: &Hints, id: u64) -> tokio::runtime::Runtime {
+pub(super) fn before_batch(
+    hints: &Hints,
+    id: u64,
+) -> (
+    tokio::runtime::Runtime,
+    WebSocketStream<tokio::io::DuplexStream>,
+) {
     let clock = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
         .build()
         .unwrap();
-    clock.block_on(async {
+    let server = clock.block_on(async {
         let (client, server) = tokio::io::duplex(4096);
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let queue = hints.clone();
         tokio::spawn(async move { follow(&mut client, Events::SHIPPED, &queue).await });
-        std::future::poll_fn(|cx| hints.poll(cx)).await;
+        timeout(HANDSHAKE, std::future::poll_fn(|cx| hints.poll(cx)))
+            .await
+            .unwrap();
         assert!(hints.take().everything);
         let now = Instant::now();
         let text = format!(r#"{{"type":"file_move","value":{{"id":{id},"parent_id":99}}}}"#);
         server.send(Message::text(text)).await.unwrap();
         server.send(Message::Ping(Bytes::new())).await.unwrap();
-        assert!(matches!(server.next().await, Some(Ok(Message::Pong(_)))));
+        let pong = timeout(Events::SHIPPED.settle, server.next())
+            .await
+            .unwrap();
+        assert!(matches!(pong, Some(Ok(Message::Pong(_)))));
         assert!(now.elapsed() < Events::SHIPPED.settle);
         assert!(
             hints
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
+        server
     });
-    clock
+    (clock, server)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unread_batch_and_the_next_move_both_hold_publication() {
+        let hints = Hints::default();
+        let (clock, _server) = before_batch(&hints, 10);
+        assert!(hints.affects(|id| id == 10));
+        assert!(!hints.affects(|id| id == 11));
+        clock.block_on(async {
+            timeout(HANDSHAKE, std::future::poll_fn(|cx| hints.poll(cx)))
+                .await
+                .unwrap();
+        });
+        let second = Found::read(r#"{"type":"file_update","value":{"id":11}}"#).unwrap();
+        hints.lock().collecting.add(second);
+        assert!(hints.affects(|id| id == 10));
+        assert!(hints.affects(|id| id == 11));
+        assert_eq!(hints.take().items, [(10, Some(99))].into());
+        assert!(!hints.affects(|id| id == 10));
+        assert!(hints.affects(|id| id == 11));
+        assert!(
+            hints
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn messages_wait_for_the_scheduler_retry_without_losing_items() -> std::io::Result<()> {

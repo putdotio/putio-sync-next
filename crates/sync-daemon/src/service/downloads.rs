@@ -616,7 +616,7 @@ impl Downloads {
     /// folder can be anywhere.
     fn hear(&mut self, owner: &mut Owner) {
         self.hints = owner.hints().cloned();
-        let Some(hints) = owner.hints() else {
+        let Some(hints) = &self.hints else {
             return;
         };
         let found = hints.take();

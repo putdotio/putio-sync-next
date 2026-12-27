@@ -2052,6 +2052,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: FILES,
+        name: "a pending message about a folder overlooks its descendants",
+        file: DOWNLOADS,
+        from: "path.starts_with(folder)",
+        to: "false",
+        catch: Catch::Daemon("service::auth::tests::dispatch::notification_window_ancestor_move_blocks_worker_and_resume"),
+    },
+    Bug {
+        breaks: FILES,
         name: "a pending message stays invisible until the batch closes",
         file: EVENTS,
         from: "[&held.collecting, &held.found]",

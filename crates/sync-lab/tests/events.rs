@@ -752,7 +752,10 @@ fn moving_an_ancestor_while_downloading_keeps_the_old_path_private() -> io::Resu
     cloud.tell(message("file_create", &value));
     wait("the worker did not start", || {
         let folders = nested.daemon.call(Command::Snapshot)?.folders.unwrap();
-        Ok(folders.pairs[0].downloads.as_ref().is_some_and(|d| d.received > 0))
+        Ok(folders.pairs[0]
+            .downloads
+            .as_ref()
+            .is_some_and(|d| d.received > 0))
     })?;
     cloud.library(|library| library.move_to(nested.films, nested.shows))?;
     let value = format!(
