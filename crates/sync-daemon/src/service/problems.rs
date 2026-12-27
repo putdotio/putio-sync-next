@@ -384,7 +384,7 @@ impl Downloads {
     }
 
     /// The problems that concern more than what the last survey left alone, the most urgent first.
-    fn urgent(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
+    pub(super) fn urgent(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
         let mut found = Vec::new();
         if self.current.is_none() || snapshot.stopped {
             return found;
@@ -435,6 +435,9 @@ impl Downloads {
                 let mut shown = shown.filter(|shown| shown.name == *name);
                 let found = shown.find_map(|shown| {
                     let text = shown.unavailable.as_deref()?;
+                    if shown.waiting_for_open {
+                        return Some((Reason::Unreadable, text.to_owned()));
+                    }
                     Some(denied(&shown.local).unwrap_or_else(|| {
                         let text = match text {
                             RECONNECT => missing_folder(&shown.local),
