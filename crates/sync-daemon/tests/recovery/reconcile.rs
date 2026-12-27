@@ -286,6 +286,12 @@ fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
     check_rollback_source(Replacement::Automatic)
 }
 
+fn ownership_refusal(request: &str) -> String {
+    format!(
+        "Cannot prove ownership. Keep {MOVIE:?}, {request}.previous and {request}.stage. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback."
+    )
+}
+
 fn check_rollback_source(mode: Replacement) -> io::Result<()> {
     for (stop, boundary) in [("Installed", "BeforeRetract"), ("Backup", "BeforeRestore")] {
         let case = Case::new()?;
@@ -313,9 +319,7 @@ fn check_rollback_source(mode: Replacement) -> io::Result<()> {
             source.try_exists()?,
             "{boundary}: moved the substituted file"
         );
-        let refusal = format!(
-            "Cannot prove ownership. Keep {MOVIE:?}, {request}.previous and {request}.stage. Restore the original to its vacant name or move a new occupant aside, then repeat operation rollback."
-        );
+        let refusal = ownership_refusal(&request);
         assert_refusal(reply, &refusal);
         drop(owner);
         let _owner = case.start()?;
@@ -494,19 +498,17 @@ fn check_arrival(mode: Replacement) -> io::Result<()> {
     let target = case.local.join(MOVIE);
     let backup = case.root.join(format!("{request}.previous"));
     let undo = || op(&request, Step::Rollback);
+    let refusal = ownership_refusal(&request);
     case.hold("BeforeRestore")?;
     thread::scope(|scope| -> io::Result<()> {
         let reply = scope.spawn(|| case.call(undo()));
         case.paused("BeforeRestore")?;
         fs::write(&target, b"arrival")?;
         case.release()?;
-        assert!(
-            reply.join().unwrap().is_err(),
-            "rollback clobbered an arrival"
-        );
+        assert_refusal(reply.join().unwrap(), &refusal);
         Ok(())
     })?;
-    assert!(case.call(undo()).is_err());
+    assert_refusal(case.call(undo()), &refusal);
     assert_eq!(fs::read(&target)?, b"arrival");
     assert_eq!(fs::read(&backup)?, b"old");
     match mode {
