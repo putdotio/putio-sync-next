@@ -1408,6 +1408,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
     Bug {
+        breaks: "a cancelled update waits for restore",
+        name: "a cancelled update still says Download while the old file is here",
+        file: PLAN,
+        from: "Some(Cancellation::Cancelled) => true,",
+        to: "Some(Cancellation::Cancelled) => gone,",
+        catch: Catch::Core("profile::operation::restore::tests::a_cancelled_update_returns_with_a_restore"),
+    },
+    Bug {
         breaks: "a deleted file returns when the user asks for it",
         name: "a restart forgets which files to restore",
         file: JOURNAL,
