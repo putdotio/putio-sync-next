@@ -147,6 +147,18 @@ fn edit_to_original_while_confirmation_is_pending() -> io::Result<()> {
     check_pending_edit(Replacement::Automatic)
 }
 
+fn assert_stale_change(reply: io::Result<Snapshot>, mode: Replacement) {
+    let expected = match mode {
+        Replacement::Manual => {
+            "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback."
+        }
+        Replacement::Automatic => {
+            "The download no longer matches its file or folder. Sync checks both again."
+        }
+    };
+    assert_refusal(reply, expected);
+}
+
 fn check_pending_edit(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
@@ -154,14 +166,15 @@ fn check_pending_edit(mode: Replacement) -> io::Result<()> {
     case.files(&[(2, MOVIE, b"new")])?;
     let command = change_command(&case, mode)?;
     case.hold("BeforeBackup")?;
-    let (request, error) = thread::scope(|scope| -> io::Result<_> {
+    let request = thread::scope(|scope| -> io::Result<_> {
         let reply = scope.spawn(|| case.call(command));
         case.paused("BeforeBackup")?;
         let request = change_request(&case, mode)?;
         assert_ne!(request, first);
         fs::write(case.local.join(MOVIE), b"user edit")?;
         case.release()?;
-        Ok((request, reply.join().unwrap().unwrap_err().to_string()))
+        assert_stale_change(reply.join().unwrap(), mode);
+        Ok(request)
     })?;
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"user edit");
     assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
@@ -169,13 +182,6 @@ fn check_pending_edit(mode: Replacement) -> io::Result<()> {
         fs::read(case.root.join(format!("{request}.stage")))?,
         b"new"
     );
-    match mode {
-        Replacement::Manual => assert!(error.contains("rollback"), "{error}"),
-        Replacement::Automatic => assert_eq!(
-            error,
-            "The download no longer matches its file or folder. Sync checks both again."
-        ),
-    }
     drop(owner);
     let _next = case.start()?;
     assert_eq!(
@@ -223,7 +229,7 @@ fn check_pre_move(mode: Replacement, changes: &[bool]) -> io::Result<()> {
                     fs::rename(temp, &original)?;
                 }
                 case.release()?;
-                assert!(reply.join().unwrap().is_err());
+                assert_stale_change(reply.join().unwrap(), mode);
                 Ok(request)
             })?;
             drop(owner);
