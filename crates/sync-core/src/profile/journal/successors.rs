@@ -129,16 +129,26 @@ impl Downloads {
         Renewed { successors, marks }
     }
 
-    /// Whether the user cancelled this version of the file, also when it had another ID.
+    /// Prefer this ID's decision, then the latest one at the same place under a retired ID.
     pub(super) fn cancelled_before(
         &self,
         id: u64,
         version: Version,
         catalog: &Catalog,
     ) -> Option<Cancellation> {
-        let mut same = self.cancelled.values().filter(|op| op.content == version);
-        let op = same.find(|op| {
-            op.mapping.id == id || (!catalog.contains(op.mapping.id) && held_place(op, id, catalog))
+        let current = self
+            .cancelled
+            .get(&id)
+            .filter(|(_, op)| op.content == version);
+        let (_, op) = current.or_else(|| {
+            self.cancelled
+                .values()
+                .filter(|(_, op)| {
+                    op.content == version
+                        && !catalog.contains(op.mapping.id)
+                        && held_place(op, id, catalog)
+                })
+                .max_by_key(|(order, _)| *order)
         })?;
         Some(match op.outcome {
             Outcome::RolledBack => Cancellation::RolledBack,
@@ -218,7 +228,11 @@ impl Journal {
         let Some(pair) = self.downloads.get(key).filter(|p| !p.cancelled.is_empty()) else {
             return BTreeMap::new();
         };
-        let sizes: BTreeSet<_> = pair.cancelled.values().map(|op| op.content.size).collect();
+        let sizes: BTreeSet<_> = pair
+            .cancelled
+            .values()
+            .map(|(_, op)| op.content.size)
+            .collect();
         catalog
             .versions()
             .filter(|(_, version)| sizes.contains(&version.size))
