@@ -90,6 +90,28 @@ fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
 }
 
 #[test]
+fn finished_copies_recheck_legacy_and_untrustworthy_times() -> io::Result<()> {
+    let (mut pair, request, copy, at) = updated(false)?;
+    let scope = format!("{request}.previous");
+    let inode = copy.metadata()?.ino();
+    let digests = pair.profile.journal.digests();
+    digests.forget(scope.as_bytes(), &[inode])?;
+    read(&mut pair.profile, at + DAY)?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert!(digests.one(scope.as_bytes(), inode)?.is_some());
+    let file = File::options().write(true).open(&copy)?;
+    for uncertain in [UNIX_EPOCH, SystemTime::now() + DAY] {
+        file.set_modified(uncertain)?;
+        read(&mut pair.profile, at + 2 * DAY)?;
+        pass(&mut pair.profile, at + 2 * DAY)?;
+        read(&mut pair.profile, at + 3 * DAY)?;
+        pass(&mut pair.profile, at + 3 * DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+    }
+    Ok(())
+}
+
+#[test]
 fn finished_copies_verify_changes_once_and_read_again_at_expiry() -> io::Result<()> {
     for recovered in [false, true] {
         let (mut pair, request) = if recovered {

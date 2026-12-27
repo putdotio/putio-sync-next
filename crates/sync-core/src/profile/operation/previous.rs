@@ -133,7 +133,7 @@ impl Operation {
 enum Purpose {
     Inspect,
     Verify(SystemTime),
-    Expired,
+    Expired(SystemTime),
 }
 
 enum Found {
@@ -171,6 +171,7 @@ impl Profile {
             self.cleaning.cancel();
             return Ok(false);
         }
+        let mut saves = 0;
         if let Some(worker) = self.cleaning.worker.take() {
             if !worker.thread.is_finished() {
                 self.cleaning.worker = Some(worker);
@@ -179,7 +180,8 @@ impl Profile {
             let read = worker.thread.join();
             let read = read.unwrap_or_else(|_| Err(io::Error::other("The reader failed.")));
             self.finish_previous(worker.request, worker.purpose, read, now)?;
-            return Ok(true);
+            // A verification can save both a digest and the start of the retention period.
+            saves = 2;
         }
         if self.cleaning.begin(now) {
             let previous = self.journal.previous().into_iter();
@@ -188,7 +190,6 @@ impl Profile {
                 .map(Check::new)
                 .collect();
         }
-        let mut saves = 0;
         for _ in 0..LOOKS {
             let Some(request) = self.cleaning.queue.pop_front() else {
                 return Ok(false);
@@ -364,21 +365,24 @@ impl Profile {
         if entry.st_ino != old.identity || stamp.size != old.content.version.size {
             return Ok(Found::Edited(entry.st_ino));
         }
-        if at.is_some_and(|at| expired(at, now)) {
-            return read_copy(&folder, &name, Purpose::Expired);
-        }
         let before = SystemTime::now();
+        let due = at.is_some_and(|at| expired(at, now));
         if trustworthy(stamp, before)
             && let Some((verified, content)) = self.journal.digests().one(name.as_bytes(), old.identity)?
             && stamp == verified
         {
-            return Ok(if content != old.content {
-                Found::Edited(entry.st_ino)
-            } else if at.is_some() {
-                Found::Kept
-            } else {
-                Found::New
-            });
+            if content != old.content {
+                return Ok(Found::Edited(entry.st_ino));
+            }
+            if at.is_none() {
+                return Ok(Found::New);
+            }
+            if !due {
+                return Ok(Found::Kept);
+            }
+        }
+        if due {
+            return read_copy(&folder, &name, Purpose::Expired(before));
         }
         read_copy(&folder, &name, Purpose::Verify(before))
     }
@@ -413,14 +417,15 @@ impl Profile {
         let Some((old, at)) = op.replaced_version() else {
             return Ok(());
         };
-        if let Purpose::Verify(before) = purpose {
+        if matches!(purpose, Purpose::Verify(_)) || reading.receipt() != old {
             let Ok(Some(folder)) = self.private_folder(&op) else {
                 return Ok(());
             };
             if !reading.describes(&folder, &op.backup())? {
                 return Ok(());
             }
-            if reading.receipt().identity == old.identity && trustworthy(reading.stamp, before) {
+            if let Purpose::Verify(before) | Purpose::Expired(before) = purpose
+                && reading.receipt().identity == old.identity && trustworthy(reading.stamp, before) {
                 self.journal.digests().save(&[Digest {
                     scope: op.backup().into_bytes(),
                     inode: old.identity,
@@ -437,7 +442,7 @@ impl Profile {
             op.replaced_at = Some(now);
             return self.journal.annotate(&op);
         }
-        if !matches!(purpose, Purpose::Expired) {
+        if !matches!(purpose, Purpose::Expired(_)) {
             return Ok(());
         }
         let deleted = match self.private_folder(&op) {
