@@ -338,7 +338,7 @@ fn profiles() {
             uploads::cleanup(&first, &second);
         }
         "logout-second" => {
-            Auth::desktop(&first, reqwest::Client::builder())
+            Auth::desktop(&first, crate::client())
                 .unwrap()
                 .logout()
                 .unwrap();

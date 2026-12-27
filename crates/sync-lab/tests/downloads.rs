@@ -713,6 +713,73 @@ fn stages(case: &Case, bytes: u64) -> io::Result<()> {
 }
 
 #[test]
+fn a_finished_download_waits_for_a_fresh_listing_and_comparison() -> io::Result<()> {
+    const SIZE: u64 = 200_000;
+    for (changed, new_id) in [(false, false), (true, false), (true, true)] {
+        let mut id = 0;
+        let case = Case::new(1, HOUR, |library, remote| {
+            id = library.file(remote, "film.mkv", SIZE);
+        })?;
+        let cloud = &case.lab.cloud;
+        let other = cloud.library(|library| library.folder(0, "Other"));
+        cloud.hold();
+        let daemon = case.two_pairs(other)?;
+        stages(&case, 1)?;
+        cloud.refuse_folder(case.remote, Some((403, "AccessDenied")));
+        case.check(&daemon)?;
+        shows(&daemon, "HTTP 403")?;
+        cloud.release();
+        let progress = || -> io::Result<_> {
+            let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+            let pair = folders
+                .pairs
+                .iter()
+                .find(|pair| pair.name == "films")
+                .unwrap();
+            Ok(pair.downloads.unwrap_or_default())
+        };
+        case.wait("the worker did not finish", |found| {
+            assert!(found.is_empty(), "published during listing failure");
+            Ok(progress()?.running == 0)
+        })?;
+        assert_eq!(progress()?.waiting, 1);
+        assert_eq!(staged(&case)?, SIZE);
+        assert_eq!(asked(&case, id), 1);
+        cloud.library(|library| library.file(other, "track", 1000));
+        daemon.call(Command::Retry {
+            account: ACCOUNT,
+            name: "other".into(),
+        })?;
+        let track = case.local.with_file_name("other").join("track");
+        case.wait("the other pair stalled", |found| {
+            assert!(found.is_empty());
+            track.try_exists()
+        })?;
+        if changed {
+            if new_id {
+                id = cloud.library(|library| library.overwrite(id, SIZE + 1))?;
+            } else {
+                cloud.library(|library| library.rewrite(id, SIZE + 1))?;
+            }
+            cloud.hold();
+        }
+        cloud.refuse_folder(case.remote, None);
+        case.check(&daemon)?;
+        if changed {
+            case.wait("replacement did not start", |found| {
+                assert!(found.is_empty(), "published the previous version");
+                Ok(progress()?.running == 1)
+            })?;
+            cloud.release();
+        }
+        case.synced()?;
+        case.finished(&daemon)?;
+        assert_eq!(asked(&case, id), usize::from(changed));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_that_finished_around_a_sign_out_arrives_after_the_next_sign_in() -> io::Result<()> {
     const SIZE: u64 = 200_000;
     for (refused, update) in [(false, false), (false, true), (true, false)] {
@@ -823,7 +890,7 @@ fn a_lost_network_uses_no_attempts() -> io::Result<()> {
 #[test]
 fn the_shipped_schedule_downloads_four_files_at_once_and_continues_after_a_restart()
 -> io::Result<()> {
-    let shipped = sync_daemon::Network::from(reqwest::Client::builder())
+    let shipped = sync_daemon::Network::from(sync_daemon::client())
         .downloads
         .expect("The shipped program downloads.");
     assert_eq!(shipped.every, Duration::from_secs(15 * 60));

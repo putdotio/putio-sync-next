@@ -96,6 +96,13 @@ impl Backoff {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    NeedsListing,
+    NeedsComparison,
+    Ready,
+}
+
 pub(super) struct Pair {
     settings: folders::Pair,
     pace: Pace,
@@ -111,7 +118,8 @@ pub(super) struct Pair {
     pub reading: bool,
     /// Survey again after each finished file, because interrupted updates come first.
     undoing: bool,
-    pub next: VecDeque<Next>,
+    plan: Plan,
+    next: VecDeque<Next>,
     pub later: BTreeMap<Next, Backoff>,
     /// Files that wait for the user, and why.
     pub held: BTreeMap<Next, Problem>,
@@ -139,6 +147,7 @@ impl Pair {
             surveys: Backoff::default(),
             reading: false,
             undoing: false,
+            plan: Plan::NeedsListing,
             next: VecDeque::new(),
             later: BTreeMap::new(),
             held: BTreeMap::new(),
@@ -165,6 +174,23 @@ impl Pair {
         let at = self.wanted_check();
         let first = self.source.is_none() && self.checks.failures == 0;
         if first { at } else { at.max(quiet) }
+    }
+
+    fn fresh(&self) -> bool {
+        self.plan != Plan::NeedsListing
+    }
+
+    fn current_plan(&self) -> bool {
+        self.plan == Plan::Ready
+    }
+
+    pub(super) fn can_start(&self) -> bool {
+        !self.next.is_empty() && self.current_plan()
+    }
+
+    // A survey queued before a failed listing can still move files and record removals.
+    fn next_survey(&self) -> Option<Instant> {
+        self.survey.filter(|_| self.fresh())
     }
 
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
@@ -353,6 +379,9 @@ impl Pair {
             };
         let found = trouble(action, reason, error);
         self.aside.extend(self.next.drain(..));
+        if self.current_plan() {
+            self.plan = Plan::NeedsComparison;
+        }
         self.surveys.fail(LONGEST);
         self.surveys.too_large = excess.is_some();
         self.surveys.reason = Some(Problem {
@@ -485,6 +514,7 @@ impl Downloads {
         if let Some(pair) = self.pairs.get_mut(name) {
             pair.held.clear();
             pair.checks = Backoff::default();
+            pair.plan = Plan::NeedsListing;
             pair.check = Instant::now();
         }
     }
@@ -527,6 +557,21 @@ impl Downloads {
         }
     }
 
+    fn due_survey(&mut self, now: Instant) -> Option<(&String, &mut Pair)> {
+        self.pairs
+            .iter_mut()
+            .filter(|(_, pair)| pair.next_survey().is_some_and(|at| at <= now))
+            .min_by_key(|(_, pair)| pair.survey)
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.pairs
+            .values()
+            .flat_map(|pair| [Some(pair.next_check(self.quiet)), pair.next_survey()])
+            .flatten()
+            .min()
+    }
+
     /// Do one short piece of work, and return how long to wait before the next one. `None` waits
     /// for a command or a worker.
     pub(super) fn step(
@@ -564,8 +609,7 @@ impl Downloads {
             self.check(&name, schedule, owner, profile, runtime, inbox)?;
             return Ok(NOW);
         }
-        if std::mem::take(&mut self.surveyed)
-            && self.start_next(schedule, profile, account, runtime)? == NOW
+        if std::mem::take(&mut self.surveyed) && self.start_next(profile, account, runtime)? == NOW
         {
             return Ok(NOW);
         }
@@ -576,43 +620,56 @@ impl Downloads {
                 pair.survey = Some(Instant::now());
             }
         }
-        let due = self.pairs.iter_mut();
-        let due = due.filter(|(_, pair)| pair.survey.is_some_and(|at| at <= Instant::now()));
-        if let Some((name, pair)) = due.min_by_key(|(_, pair)| pair.survey) {
-            let outdated = survey(name, pair, profile, account);
-            self.cancel(|worker| outdated.contains(&worker.request));
-            self.surveyed = true;
+        if self.compare_next(Instant::now(), profile, account, runtime)? {
             return Ok(NOW);
         }
         if profile.clean_stages(account, |_| Ok(()))? {
             return Ok(NOW);
         }
-        let wait = self.start_next(schedule, profile, account, runtime)?;
+        let wait = self.start_next(profile, account, runtime)?;
         if wait == NOW {
             return Ok(NOW);
         }
         let reads = self.pairs.values().any(|pair| pair.reading);
         let reads = reads.then_some(Duration::from_secs(1));
-        let pairs = self
-            .pairs
-            .values()
-            .flat_map(|pair| [Some(pair.next_check(self.quiet)), pair.survey]);
-        let pairs = pairs.flatten().map(remaining);
+        let pairs = self.next_wake().map(remaining).into_iter();
         let time = owner.trusted_time();
         let cleaning = time.map_or(Ok(false), |now| profile.clean_previous(now))?;
         let cleaning = cleaning.then_some(Duration::from_secs(1));
         Ok(pairs.chain(reads).chain(wait).chain(cleaning).min())
     }
 
+    fn compare_next(
+        &mut self,
+        now: Instant,
+        profile: &mut Profile,
+        account: u64,
+        runtime: &Runtime,
+    ) -> io::Result<bool> {
+        let Some((name, pair)) = self.due_survey(now) else {
+            return Ok(false);
+        };
+        let outdated = survey(name, pair, profile, account);
+        let crossed = pair.current_plan() && pair.check <= Instant::now();
+        self.cancel(|worker| outdated.contains(&worker.request));
+        // A long comparison can consume the entire interval. Give this turn its one
+        // start before the next listing replaces the plan. No command intervenes.
+        if crossed {
+            self.start_next(profile, account, runtime)?;
+        } else {
+            self.surveyed = true;
+        }
+        Ok(true)
+    }
+
     /// Start a file if one may start now. Otherwise return how long to wait, if a limit says so.
     fn start_next(
         &mut self,
-        schedule: Schedule,
         profile: &mut Profile,
         account: u64,
         runtime: &Runtime,
     ) -> io::Result<Option<Duration>> {
-        if self.running.len() >= schedule.at_once {
+        if !self.has_slot() {
             return Ok(None);
         }
         let (limits, now) = (profile.deadlines(), SystemTime::now());
@@ -655,6 +712,7 @@ impl Downloads {
             let mut pair = kept.unwrap_or_else(|| Pair::new(settings.clone()));
             if pair.settings != settings {
                 pair.settings = settings;
+                pair.plan = Plan::NeedsListing;
                 pair.check = Instant::now();
                 pair.checks = Backoff::default();
             }
@@ -689,11 +747,13 @@ impl Downloads {
             return Ok(());
         };
         let (start, limits) = (Instant::now(), profile.deadlines());
+        pair.plan = Plan::NeedsListing;
         let listing = owner.listing(profile, pair.settings.remote);
         match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, listing)) {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+                pair.plan = Plan::NeedsComparison;
                 pair.check = Instant::now() + schedule.every;
                 pair.checks = Backoff::default();
                 pair.survey = Some(Instant::now());
@@ -719,22 +779,29 @@ impl Downloads {
             }
             Err(_) => (),
         }
+        if !pair.fresh()
+            && let Some((account, _)) = self.current
+        {
+            profile.end_move_sweep(account, name);
+        }
         self.quiet = Instant::now() + start.elapsed();
         Ok(())
     }
 
-    /// Start the next file, folder pairs in turn. Return whether anything changed.
-    fn start(&mut self, profile: &mut Profile, account: u64, runtime: &Runtime) -> bool {
+    fn next_pair(&self) -> Option<&str> {
         let after = self.pairs.range::<str, _>((
             std::ops::Bound::Excluded(self.last.as_str()),
             std::ops::Bound::Unbounded,
         ));
-        let ready = |(_, pair): &(&String, &Pair)| !pair.next.is_empty();
-        let Some(name) = after
+        after
             .chain(&self.pairs)
-            .find(ready)
-            .map(|(name, _)| name.clone())
-        else {
+            .find(|(_, pair)| pair.can_start())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Start the next file, folder pairs in turn. Return whether anything changed.
+    fn start(&mut self, profile: &mut Profile, account: u64, runtime: &Runtime) -> bool {
+        let Some(name) = self.next_pair().map(str::to_owned) else {
             return false;
         };
         self.last.clone_from(&name);
@@ -861,6 +928,16 @@ impl Downloads {
         let Some(pair) = pair.filter(|pair| pair.connects(&worker.settings)) else {
             return profile.drop_orphans(account);
         };
+        if cancelled {
+            pair.aside.insert(next);
+            pair.survey = Some(Instant::now());
+            return profile.drop_orphans(account);
+        }
+        if finished.is_ok() && !pair.current_plan() {
+            // The journal keeps the stage. The next survey can resume it or drop it.
+            pair.aside.insert(next);
+            return Ok(());
+        }
         let result = match (&finished, &pair.source) {
             (Ok(_), Some(source)) => publish(profile, account, &worker.request, source),
             _ => finished.map(drop),
@@ -872,11 +949,6 @@ impl Downloads {
                 pair.later.remove(&next);
                 pair.aside.remove(&next);
                 pair.arrived(worker.file);
-            }
-            Err(_) if cancelled => {
-                pair.aside.insert(next);
-                pair.survey = Some(Instant::now());
-                profile.drop_orphans(account)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
                 self.offline.fail(SHORT);
@@ -927,6 +999,7 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
     let read = || Ok(source.clone());
     match profile.survey(account, name, source, read, |_| Ok(())) {
         Ok(survey) => {
+            pair.plan = Plan::Ready;
             pair.surveys = Backoff::default();
             pair.skipped = survey.kept.iter().map(|kept| explain(name, kept)).collect();
             pair.tally = survey.tally;
@@ -1106,4 +1179,205 @@ fn a_new_request_keeps_the_wait_after_earlier_failures() {
     later.fail(LONGEST);
     let wait = remaining(later.until.expect("a wait"));
     assert!(wait > Duration::from_secs(7) && wait <= Duration::from_secs(8));
+}
+
+#[test]
+fn a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup() {
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    let now = Instant::now();
+    let retry = now + SHORT;
+    let mut failed = Pair::new(films());
+    failed.check = now;
+    failed.checks.failures = 1;
+    failed.checks.until = Some(retry);
+    failed.survey = Some(now);
+    failed.next.push_back(Next::Download(11));
+    downloads.pairs.insert("films".into(), failed);
+    assert!(downloads.due_survey(now).is_none());
+    assert_eq!(downloads.next_wake(), Some(retry));
+    assert_eq!(downloads.next_pair(), None);
+
+    let mut other = Pair::new(folders::Pair {
+        remote: 2,
+        local: "/shows".into(),
+        ..films()
+    });
+    other.check = retry + SHORT;
+    other.survey = Some(now);
+    other.plan = Plan::Ready;
+    other.next.push_back(Next::Download(12));
+    downloads.pairs.insert("shows".into(), other);
+    downloads.last = "shows".into();
+    assert_eq!(downloads.next_pair(), Some("shows"));
+    let (name, pair) = downloads.due_survey(now).unwrap();
+    assert_eq!(name, "shows");
+    pair.survey = None;
+    assert_eq!(downloads.next_wake(), Some(retry));
+    assert!(downloads.due_survey(retry).is_none());
+    assert_eq!(downloads.next_pair(), Some("shows"));
+    downloads.pairs.get_mut("shows").unwrap().check = now;
+    downloads.quiet = retry;
+    assert_eq!(downloads.next_pair(), Some("shows"));
+    downloads.retry("shows");
+    assert_eq!(downloads.next_pair(), None);
+}
+
+#[cfg(test)]
+pub(super) fn exercise_queued_download(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    late: bool,
+) -> io::Result<()> {
+    let schedule = Schedule {
+        at_once: 1,
+        ..Schedule::SHIPPED
+    };
+    let mut downloads = Downloads::new(Some(schedule));
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    let deadline = Instant::now();
+    let before = deadline - Duration::from_nanos(1);
+    pair.survey = Some(before);
+    pair.check = deadline;
+    assert!(downloads.compare_next(before, profile, 7, runtime)?);
+    assert_eq!(downloads.pairs["films"].check, deadline);
+    assert!(!downloads.has_slot());
+    let request = downloads.running.values().next().unwrap().request.clone();
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    assert_eq!(pair.next.len(), 1);
+    let queued = pair.next.clone();
+    let now = Instant::now();
+    pair.survey = Some(now);
+    pair.check = now;
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    let pair = &downloads.pairs["films"];
+    assert_eq!(pair.checks.failures, 1);
+    assert!(pair.survey.is_some());
+    let retry = pair.checks.until.unwrap();
+    let finish = |downloads: &mut Downloads, profile: &mut Profile| -> io::Result<()> {
+        let ended = runtime.block_on(async {
+            tokio::time::timeout(SHORT, downloads.workers.join_next_with_id()).await
+        })?;
+        downloads.settle(profile, ended.unwrap())?;
+        assert!(downloads.has_slot());
+        Ok(())
+    };
+    if !late {
+        finish(&mut downloads, profile)?;
+    }
+    assert_eq!(downloads.start_next(profile, 7, runtime)?, None);
+    assert_eq!(downloads.pairs["films"].next, queued);
+    assert_eq!(downloads.next_wake(), Some(retry.max(downloads.quiet)));
+
+    downloads.retry("films");
+    downloads.quiet = Instant::now() + SHORT;
+    assert_eq!(downloads.start_next(profile, 7, runtime)?, None);
+    assert_eq!(downloads.next_wake(), Some(downloads.quiet));
+    downloads.quiet = Instant::now();
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    assert_eq!(downloads.pairs["films"].checks.failures, 0);
+    assert_eq!(downloads.start_next(profile, 7, runtime)?, None);
+    let local = downloads.pairs["films"].settings.local.clone();
+    let away = local.with_file_name("away");
+    std::fs::rename(&local, &away)?;
+    let (name, pair) = downloads.due_survey(Instant::now()).unwrap();
+    assert!(survey(name, pair, profile, 7).is_empty());
+    std::fs::rename(away, &local)?;
+    if late {
+        finish(&mut downloads, profile)?;
+    }
+    let pair = &downloads.pairs["films"];
+    assert_eq!(pair.surveys.failures, 1);
+    assert_eq!(downloads.next_wake(), pair.surveys.until);
+    assert_eq!(downloads.start_next(profile, 7, runtime)?, None);
+    assert!(matches!(
+        profile.operation(7, &request)?.outcome,
+        sync_core::profile::Outcome::Staged(_)
+    ));
+    assert!(!local.join("first").exists());
+    downloads.pairs.get_mut("films").unwrap().survey = Some(Instant::now());
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let next = &downloads.pairs["films"].next;
+    assert!(next.contains(&Next::Resume(request)));
+    assert!(next.contains(&queued[0]));
+    for _ in 0..2 {
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        if !downloads.has_slot() {
+            break;
+        }
+    }
+    let worker = downloads.running.values().next().unwrap();
+    assert_eq!(queued.front(), Some(&Next::Download(worker.file)));
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum Relist {
+    Success,
+    Failure,
+    Interrupted,
+}
+
+#[cfg(test)]
+pub(super) fn exercise_move(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    relist: Relist,
+) -> io::Result<()> {
+    let schedule = Schedule::SHIPPED;
+    let mut downloads = Downloads::new(Some(schedule));
+    downloads.reload(profile, 7)?;
+    let local = downloads.pairs["films"].settings.local.clone();
+    let old = local.join("old");
+    let new = local.join("new");
+    assert_eq!(std::fs::read(&old)?, b"one");
+    let idle = |profile: &Profile| {
+        let deadline = Instant::now() + SHORT;
+        while profile.reading() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+    assert!(downloads.pairs["films"].reading);
+    idle(profile);
+    downloads.pairs.get_mut("films").unwrap().check = Instant::now();
+    downloads.check("films", schedule, owner, profile, runtime, inbox)?;
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    match relist {
+        Relist::Success => assert!(pair.fresh()),
+        Relist::Failure => assert_eq!(pair.checks.failures, 1),
+        Relist::Interrupted => {
+            assert!(!pair.fresh());
+            assert_eq!(pair.checks.failures, 0);
+            assert!(matches!(
+                inbox.deferred.borrow().front(),
+                Some((sync_client::Command::Stop, _))
+            ));
+        }
+    }
+    if !matches!(relist, Relist::Success) {
+        pair.checks.until = None;
+        downloads.quiet = Instant::now();
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        assert!(downloads.pairs["films"].fresh());
+    }
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    if !matches!(relist, Relist::Success) {
+        assert!(
+            old.exists() && !new.exists(),
+            "used a stale move confirmation"
+        );
+        assert!(downloads.pairs["films"].reading);
+        idle(profile);
+        assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    }
+    assert_eq!(std::fs::read(new)?, b"one");
+    Ok(())
 }

@@ -712,34 +712,54 @@ impl Profile {
         proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
     }
 
-    pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
-        self.roots(account, config, Change::Edit)
-    }
-
-    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
-        let mut accounts = parse(config.unwrap_or(&self.active))?.2;
-        let settings = accounts.remove(&account).unwrap_or_default();
-        if config.is_some() {
-            let mut active = parse(&self.active)?.2;
-            let previous = active.remove(&account).unwrap_or_default();
-            if active != accounts {
-                return Err(folders::other_account(&active, &accounts));
-            }
-            return Ok(folders::ReviewPlan::remote_trees(
-                &previous, &settings, change,
-            ));
-        }
-        Ok(settings
+    pub fn remote_roots(&self, account: u64) -> io::Result<Vec<FileId>> {
+        let active = parse(&self.active)?.2.remove(&account).unwrap_or_default();
+        Ok(active
             .pairs
             .values()
             .map(|pair| FileId::new(pair.remote))
             .collect())
     }
 
-    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
+    pub fn preview_roots(&self, account: u64, config: &str) -> io::Result<folders::ReviewRoots> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(
+        &self,
+        account: u64,
+        config: &str,
+        change: Change,
+    ) -> io::Result<folders::ReviewRoots> {
+        let mut accounts = parse(config)?.2;
+        let settings = accounts.remove(&account).unwrap_or_default();
+        let mut active = parse(&self.active)?.2;
+        let previous = active.remove(&account).unwrap_or_default();
+        if active != accounts {
+            return Err(folders::other_account(&active, &accounts));
+        }
+        folders::ReviewPlan::remote_trees(
+            &self.bindings,
+            account,
+            &self.root,
+            &previous,
+            &settings,
+            change,
+        )
+    }
+
+    pub fn proposed_roots(
+        &mut self,
+        account: u64,
+        token: &str,
+    ) -> io::Result<folders::ReviewRoots> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.roots(account, Some(&proposal.text), proposal.change)
+        let roots = self.roots(account, &proposal.text, proposal.change);
+        if roots.is_err() {
+            self.proposals.retain(|p| p.token != token);
+        }
+        roots
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
@@ -778,6 +798,11 @@ impl Profile {
         self.reads.busy()
     }
 
+    /// A failed or interrupted listing ends this pair's batch of move checks.
+    pub fn end_move_sweep(&self, account: u64, pair: &str) {
+        self.reads.end_sweep(account, pair);
+    }
+
     pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {
         Self::saved_settings(&self.active, account)?
             .pairs
@@ -792,7 +817,17 @@ impl Profile {
 
     /// Compare a whole folder pair, and read the files that need it in the background.
     fn poll(&self, catalog: &Catalog, name: &str) -> io::Result<folders::Poll> {
-        let mut poll = self.poll_file(catalog, name, None, (false, true))?;
+        let poll = self.poll_file(catalog, name, None, (false, true))?;
+        self.schedule_reads(catalog, name, poll, reads::Purpose::Poll)
+    }
+
+    fn schedule_reads(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        mut poll: folders::Poll,
+        purpose: reads::Purpose,
+    ) -> io::Result<folders::Poll> {
         self.journal
             .digests()
             .forget(&poll.scope, &poll.forgotten)?;
@@ -807,8 +842,15 @@ impl Profile {
                 local: pair.local.clone(),
                 root: root.clone(),
                 files,
+                moves: Default::default(),
             };
-            self.reads.want(account, name, folder)?;
+            if self.reads.want(account, name, folder, &mut poll, purpose)? {
+                // A partial chain could release a name for a competing download.
+                poll.moves.ready.clear();
+                poll.checking = true;
+            }
+        } else {
+            poll.moves.ready.clear();
         }
         Ok(poll)
     }
@@ -901,14 +943,16 @@ impl Profile {
         }
         // This does not write config.toml, so an edit can wait.
         let _ = self.refresh();
-        let status = self
-            .folder_status(catalog)?
-            .1
+        let (settings, statuses) = self.folder_status(catalog)?;
+        let status = statuses
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
-        if !paused && let Some(reason) = status.unavailable {
-            return Err(reason);
+        if !paused {
+            if let Some(reason) = status.unavailable {
+                return Err(reason);
+            }
+            catalog.check_locations(&settings)?;
         }
         if paused == status.paused {
             return Ok(());

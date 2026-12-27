@@ -306,10 +306,7 @@ fn creation_requires_isolation_account_and_a_due_deadline_before_reservation() -
             user_id: 8,
             token_id: 42,
         });
-        for mut auth in [
-            wrong,
-            authenticated(Https::new(reqwest::Client::builder())?),
-        ] {
+        for mut auth in [wrong, authenticated(Https::new(crate::client())?)] {
             let error = begin(&mut profile, &source, &mut auth, &slot).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }

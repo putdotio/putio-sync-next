@@ -1,6 +1,6 @@
 //! Find, start, join and end the service of one profile. The service owns every decision.
 
-use crate::autostart::{Autostart, Runs, State};
+use crate::autostart::{Autostart, Permissions, Runs, State};
 use crate::failure::{Failure, reason};
 use crate::hold::Hold;
 use std::fs::{self, DirBuilder};
@@ -64,6 +64,12 @@ enum Saved {
     Unused,
     /// A service starts or ends at this moment.
     Busy,
+}
+
+enum Delivery {
+    Answered,
+    Absent(Option<Permissions>),
+    TimedOut,
 }
 
 /// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
@@ -174,14 +180,15 @@ impl Service {
     }
 
     /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
-    fn tell(
-        &self,
-        command: Command,
-        ends: fn(&io::Error) -> bool,
-    ) -> Result<Option<Snapshot>, Failure> {
-        let told = call_or_end(&self.profile, command, |result| {
+    fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
+        let starting = matches!(command, Command::Start);
+        let mut replacement = None;
+        let told = call_or_end(&self.profile, command, |pid, result| {
             let useless = result.as_ref().is_err_and(ends);
             if useless {
+                if starting {
+                    replacement = Some(Permissions::upgrade(pid));
+                }
                 // A login service would start the earlier program again.
                 match self.login() {
                     Ok(login) => login.iter().for_each(Autostart::halt),
@@ -191,8 +198,11 @@ impl Service {
             useless
         });
         match told {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(error) if ends(&error) || self.absent(&error) => Ok(None),
+            Ok(_) => Ok(Delivery::Answered),
+            Err(error) if ends(&error) && error.kind() == io::ErrorKind::TimedOut => {
+                Ok(Delivery::TimedOut)
+            }
+            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
             Err(error) => Err(self.explain(error)),
         }
     }
@@ -280,14 +290,17 @@ impl Service {
         }
     }
 
-    fn launch(&self) -> Result<Child, Failure> {
+    fn launch(&self, permissions: Permissions) -> Result<Child, Failure> {
         let mut command = self.command("--background")?;
         command.stderr(Stdio::null());
         // SAFETY: these calls are safe between fork and exec, and the set lives through them. The
         // daemon leaves the terminal before a Ctrl-C for the client can reach it, and never
         // inherits the signals that a [`Hold`](crate::hold::Hold) blocks.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if let Some(mask) = permissions.mask {
+                    libc::umask(mask);
+                }
                 libc::setsid();
                 let mut none = std::mem::zeroed();
                 libc::sigemptyset(&mut none);
@@ -440,7 +453,9 @@ impl Service {
         let result = if running {
             self.hand_over()
         } else {
-            self.install()
+            login
+                .permissions(false)
+                .and_then(|permissions| login.register(permissions))
         };
         self.forget_promise();
         match result {
@@ -474,19 +489,17 @@ impl Service {
         })
     }
 
-    /// Register the start at login, and hand a running daemon over to it, so that the system
-    /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
-    pub fn install(&self) -> Result<Runs, Failure> {
-        let login = self.registration()?;
-        // Another version is refused before anything changes.
-        self.ask(Command::Snapshot)?;
-        let runs = login.register()?;
-        // `start` completes the rest without the promise.
-        self.forget_promise();
+    /// No stop is saved, so a kill during handover leaves Sync allowed.
+    fn transfer(
+        &self,
+        login: &Autostart,
+        permissions: Permissions,
+        runs: Runs,
+    ) -> Result<Runs, Failure> {
         if login.running() {
             return Ok(runs);
         }
-        match call_or_end(&self.profile, Command::Snapshot, Result::is_ok) {
+        match call_or_end(&self.profile, Command::Snapshot, |_, reply| reply.is_ok()) {
             Ok(_) => (),
             Err(error) if self.absent(&error) => return Ok(runs),
             Err(error) => return Err(self.explain(error)),
@@ -498,7 +511,7 @@ impl Service {
             }
             thread::sleep(POLL);
         }
-        self.join()?;
+        self.join_using(Some(permissions))?;
         // Without the service, `join` starts the daemon itself.
         let handed = Instant::now() + Duration::from_secs(3);
         while !login.running() {
@@ -528,10 +541,17 @@ impl Service {
     /// removed again, and Sync runs without it.
     pub fn hand_over(&self) -> Result<Runs, Failure> {
         // Nothing changes then, and a later `start` can still keep the promise.
-        if let Ok(Some(login)) = self.autostart() {
-            login.check()?;
-        }
-        let result = self.install().or_else(|mut failure| {
+        let login = self.registration()?;
+        login.check()?;
+        let permissions = login.permissions(false)?;
+        let registered = self
+            .ask(Command::Snapshot)
+            .and_then(|_| login.register(permissions));
+        self.forget_promise();
+        let runs = registered.inspect_err(|_| {
+            let _ = self.join_alone(permissions);
+        })?;
+        self.transfer(&login, permissions, runs).or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
                 // The user stopped Sync in the meantime. That does not end the start at login.
                 if matches!(self.off(), Off::Stopped) {
@@ -540,11 +560,9 @@ impl Service {
                 failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
             }
             // The caller asks whether Sync runs.
-            let _ = self.join_alone();
+            let _ = self.join_alone(permissions);
             Err(failure)
-        });
-        self.forget_promise();
-        result
+        })
     }
 
     /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
@@ -558,10 +576,11 @@ impl Service {
     }
 
     /// Start the daemon through the login service, if the user has one.
-    fn launch_login(&self) -> Result<Option<Snapshot>, Failure> {
-        let Some(login) = self.login()? else {
-            return Ok(None);
-        };
+    fn launch_login(
+        &self,
+        login: &Autostart,
+        handover: Option<Permissions>,
+    ) -> Result<Snapshot, Failure> {
         let log = self.log_end();
         let mut launched = false;
         let deadline = Instant::now() + DEADLINE;
@@ -569,14 +588,14 @@ impl Service {
             if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
                 return Err(Failure::Failed(Off::Stopped.text()));
             }
-            if !launched && !login.launch() {
-                return Ok(None);
+            if !launched && let Err(permissions) = login.launch(handover) {
+                return self.join_alone(permissions);
             }
             launched = true;
             let next = Instant::now() + Duration::from_secs(2);
             while Instant::now() < next {
                 if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                    return Ok(Some(snapshot));
+                    return Ok(snapshot);
                 }
                 if let Some(why) = self.refused(log) {
                     return Err(Failure::Failed(format!("{REFUSED}{why}")));
@@ -589,18 +608,22 @@ impl Service {
 
     /// Join the service, or start it. Of several that start together, one stays.
     pub fn join(&self) -> Result<Snapshot, Failure> {
+        self.join_using(None)
+    }
+
+    fn join_using(&self, handover: Option<Permissions>) -> Result<Snapshot, Failure> {
         self.create()?;
         if let Some(snapshot) = self.ask(Command::Snapshot)? {
             return Ok(snapshot);
         }
-        if let Some(snapshot) = self.launch_login()? {
-            return Ok(snapshot);
+        if let Some(login) = self.login()? {
+            return self.launch_login(&login, handover);
         }
-        self.join_alone()
+        self.join_alone(handover.unwrap_or_default())
     }
 
     /// Join the service, or start it without the login service.
-    fn join_alone(&self) -> Result<Snapshot, Failure> {
+    fn join_alone(&self, permissions: Permissions) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + DEADLINE;
         let mut child: Option<Child> = None;
         let mut log = self.log_end();
@@ -612,7 +635,7 @@ impl Service {
                 Some(child) => child.try_wait().map_err(|error| failed(&reason(&error)))?,
                 None => {
                     log = self.log_end();
-                    child = Some(self.launch()?);
+                    child = Some(self.launch(permissions)?);
                     None
                 }
             };
@@ -628,10 +651,19 @@ impl Service {
     /// Send one command, and start the service if none runs. A command that may have arrived is
     /// never sent again.
     pub fn send(&self, command: Command) -> Result<Snapshot, Failure> {
-        match call(&self.profile, command.clone()) {
+        self.send_with_progress(command, |_| {})
+    }
+
+    pub fn send_with_progress(
+        &self,
+        command: Command,
+        mut show: impl FnMut(usize),
+    ) -> Result<Snapshot, Failure> {
+        let mut send = |command| sync_client::call_with_progress(&self.profile, command, &mut show);
+        match send(command.clone()) {
             Err(error) if unreached(&error) => {
                 self.join()?;
-                Ok(call(&self.profile, command)?)
+                Ok(send(command)?)
             }
             Err(error) => Err(self.explain(error)),
             Ok(snapshot) => Ok(snapshot),
@@ -696,22 +728,29 @@ impl Service {
 
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
+        let mut replacement = None;
         while Instant::now() < deadline {
             let older = |error: &io::Error| {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
-            if self.tell(Command::Start, older)?.is_some() {
-                if let Some(login) = self.login()? {
-                    login.repair();
+            if replacement.is_none() {
+                match self.tell(Command::Start, older)? {
+                    Delivery::Answered => {
+                        if let Some(login) = self.login()? {
+                            login.repair(None);
+                        }
+                        return Ok(());
+                    }
+                    Delivery::Absent(permissions) => replacement = permissions,
+                    Delivery::TimedOut => return Err(slow()),
                 }
-                return Ok(());
             }
             let saved = self
                 .saved("--clear-stopped")
                 .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
             match saved {
                 Saved::Busy => thread::sleep(POLL),
-                _ => return self.join().map(drop),
+                _ => return self.join_using(replacement).map(drop),
             }
         }
         Err(slow())
@@ -722,10 +761,15 @@ impl Service {
         let useless = |error: &io::Error| {
             [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
         };
+        let mut timed_out = false;
         let mut deadline = None;
         loop {
-            if self.tell(Command::End, useless)?.is_some() {
-                return Ok(true);
+            if !timed_out {
+                match self.tell(Command::End, useless)? {
+                    Delivery::Answered => return Ok(true),
+                    Delivery::TimedOut => timed_out = true,
+                    Delivery::Absent(_) => (),
+                }
             }
             let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);
             match self.saved("--set-stopped")? {

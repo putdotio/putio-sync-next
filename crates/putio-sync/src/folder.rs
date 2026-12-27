@@ -112,7 +112,11 @@ fn absolute(typed: &str) -> Result<PathBuf, Failure> {
             Component::CurDir => (),
             Component::ParentDir => {
                 match fs::canonicalize(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && path
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
                     found => path = found.map_err(unusable)?,
                 }
                 path.pop();
@@ -311,29 +315,39 @@ fn unexpected() -> Failure {
 }
 
 /// Ask again until every folder opens. Nothing changes during the wait, so Ctrl-C can end it.
-fn once_open<T>(
+fn once_open(
     limit: Duration,
-    mut ask: impl FnMut() -> Result<T, Failure>,
-) -> Result<T, Failure> {
+    mut ask: impl FnMut() -> Result<Answer, Failure>,
+) -> Result<Answer, Failure> {
+    fn waiting(reason: &Refusal) -> Option<String> {
+        match reason {
+            Refusal::Waiting { path, .. } => Some(path.display().to_string()),
+            Refusal::Pair { name, reason } => Some(format!("{name}: {}", waiting(reason)?)),
+            _ => None,
+        }
+    }
     let deadline = Instant::now() + limit;
     let mut pause = Duration::from_millis(500);
     let mut told = String::new();
     loop {
-        let why = match ask() {
-            Err(Failure::Failed(why)) if why.contains(NOT_OPEN) => why,
-            done => return done,
+        let reply = ask()?;
+        let Answer::Refused(reason) = reply else {
+            return Ok(reply);
+        };
+        let Some(path) = waiting(&reason) else {
+            return Err(failed(reason));
         };
         if Instant::now() >= deadline {
             let minutes = count(limit.as_secs() / 60, "minute");
             return Err(failed(format!(
-                "{why} Then run the same command again. Nothing changed in {minutes}."
+                "{reason} Then run the same command again. Nothing changed in {minutes}."
             )));
         }
         let text = if cfg!(target_os = "macos") {
             "macOS may ask about \"sync-daemon\" on the screen. Waiting for your answer...".into()
         } else {
-            let folder = why.split(NOT_OPEN).next().unwrap_or_default();
-            format!("{folder}{NOT_OPEN} Waiting for the drive or network share...")
+            let folder = one_line(&path);
+            format!("{folder} {NOT_OPEN} Waiting for the drive or network share...")
         };
         if told != text {
             say(&text)?;
@@ -359,16 +373,31 @@ pub fn add(service: &Service, remote: &str, local: &str, yes: bool) -> Result<()
     let account = found.account.ok_or_else(unexpected)?;
     let added = once_open(OPENS, || {
         let local = local.clone();
-        answer(&mut service.send(Command::Add {
+        let command = Command::Add {
             account,
             remote,
             local,
-        })?)
+        };
+        let show = |items: usize| {
+            if !yes && io::stderr().is_terminal() {
+                let items = count(items as u64, "item");
+                let _ = writeln!(io::stderr(), "Listing on put.io: {items} so far.");
+            }
+        };
+        service
+            .send_with_progress(command, show)?
+            .answer
+            .ok_or_else(unexpected)
     })?;
     let Answer::Add(added) = added else {
         return Err(unexpected());
     };
     say(&summary(&added))?;
+    if !yes {
+        for warning in &added.warnings {
+            say(&one_line(warning))?;
+        }
+    }
     // Only the first folder pair, so a service that the user removed never comes back by itself.
     let first = found
         .folders
@@ -447,7 +476,9 @@ fn removal(link: &mut Link, name: &str) -> Result<Removal, Failure> {
 pub fn edits(service: &Service, yes: bool) -> Result<(), Failure> {
     check_terminal(yes)?;
     loop {
-        let seen = once_open(OPENS, || answer(&mut service.send(Command::Review)?))?;
+        let seen = once_open(OPENS, || {
+            service.send(Command::Review)?.answer.ok_or_else(unexpected)
+        })?;
         let seen = match seen {
             Answer::Unchanged => return say("Nothing to apply."),
             Answer::Missing => {
@@ -513,12 +544,23 @@ fn a_wait_for_a_folder_ends_with_its_reason() {
     let mut asked = 0;
     let seen = once_open(Duration::from_millis(700), || {
         asked += 1;
-        Err::<(), _>(failed(format!("/films {NOT_OPEN} Check the drive.")))
+        Ok(Answer::Refused(Refusal::Waiting {
+            path: "/films".into(),
+            advice: "Check the drive.".into(),
+        }))
     });
     let text = "/films does not open yet. Check the drive. Then run the same command again. Nothing changed in 0 minutes.";
     assert_eq!((seen, asked), (Err(failed(text)), 3));
-    let other = once_open(OPENS, || Err::<(), _>(failed("No.")));
-    assert_eq!(other, Err(failed("No.")));
+    let file = Refusal::NotFolder {
+        path: "/films does not open yet.".into(),
+    };
+    let other = once_open(Duration::ZERO, || Ok(Answer::Refused(file.clone())));
+    assert_eq!(other, Err(failed(file)));
+    let why = "Server does not open yet.";
+    assert_eq!(
+        once_open(Duration::ZERO, || Err(failed(why))),
+        Err(failed(why))
+    );
 }
 
 #[test]
@@ -552,6 +594,7 @@ fn amounts_are_short_and_never_round_to_a_thousand() {
 fn the_summary_says_everything_that_differs_from_a_plain_download() {
     let count = |files, bytes| Amount { files, bytes };
     let mut added = Addition {
+        warnings: Vec::new(),
         token: "token".into(),
         name: "Movies".into(),
         local: "/drive/Movies".into(),

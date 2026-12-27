@@ -267,17 +267,55 @@ pub(crate) struct ReviewPlan {
     rebind: bool,
 }
 
+pub struct ReviewRoots {
+    pub trees: Vec<FileId>,
+    pub synced: Vec<FileId>,
+}
+
+impl Bindings {
+    fn synced(
+        &self,
+        account: u64,
+        previous: &Settings,
+        pair: &Pair,
+        moved: impl FnOnce(&Root) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let mut pairs = previous.pairs.iter();
+        let Some((name, old)) = pairs.find(|(_, old)| old.remote == pair.remote) else {
+            return Ok(false);
+        };
+        if old.local == pair.local {
+            return Ok(true);
+        }
+        self.root(account, name).map_or(Ok(false), moved)
+    }
+}
+
 impl ReviewPlan {
     pub(crate) fn remote_trees(
+        bindings: &Bindings,
+        account: u64,
+        profile: &Path,
         previous: &Settings,
         next: &Settings,
         change: Change,
-    ) -> Vec<FileId> {
-        Self::between(previous, next, change)
-            .reviewed
-            .iter()
-            .map(|name| FileId::new(next.pairs[name].remote))
-            .collect()
+    ) -> io::Result<ReviewRoots> {
+        let mut trees = Vec::new();
+        let mut synced = Vec::new();
+        for name in Self::between(previous, next, change).reviewed {
+            let pair = &next.pairs[&name];
+            let id = FileId::new(pair.remote);
+            trees.push(id);
+            let moved = |root: &Root| match Root::inspect(&pair.local, profile, Some(root)) {
+                Ok(_) => Ok(true),
+                Err(error) if is_waiting(&error) => Err(named(&name, &error)),
+                Err(_) => Ok(false),
+            };
+            if bindings.synced(account, previous, pair, moved)? {
+                synced.push(id);
+            }
+        }
+        Ok(ReviewRoots { trees, synced })
     }
 
     fn between(previous: &Settings, next: &Settings, change: Change) -> Self {
@@ -410,12 +448,10 @@ impl Bindings {
         let mut statuses = Vec::new();
         for (name, pair) in &settings.pairs {
             let binding = self.0.get(&catalog.account).and_then(|m| m.get(name));
-            let remote = catalog.directory(pair.remote);
-            let remote = remote.map_err(|_| absent(catalog, name, pair.remote));
-            let remote_path = remote.as_ref().ok().map(|n| n.path.clone());
+            let remote_path = catalog.display_path(pair.remote).map(Path::to_owned);
             let valid = (|| -> io::Result<()> {
-                if catalog.unknown.get(&pair.remote) != Some(&None) {
-                    remote?;
+                if remote_path.is_none() && catalog.unknown.get(&pair.remote) != Some(&None) {
+                    return Err(absent(catalog, name, pair.remote));
                 }
                 let expected =
                     binding.ok_or_else(|| io::Error::other("Verify this folder first."))?;
@@ -558,6 +594,9 @@ impl Preview {
         if plan.rebind {
             for (name, pair) in &previous.pairs {
                 let other = |error: io::Error| {
+                    if is_waiting(&error) {
+                        return named(name, &error);
+                    }
                     let why = advice(&error, &pair.local).unwrap_or_else(|| error.to_string());
                     let text = format!("{name}: {why}");
                     forbid(
@@ -683,9 +722,8 @@ impl Preview {
                     excluded,
                 });
             };
-            // A pair is as large as a synced one only while it keeps its put.io folder. The files
-            // of another one arrive beside those that are here.
-            let known = previous.pairs.values().any(|old| old.remote == pair.remote);
+            let moved = |root: &Root| Ok(root.check(&saved[name].root).is_ok());
+            let known = bindings.synced(account, &previous, pair, moved)?;
             let budget = &mut Budget::new(if known { limits.synced } else { limits.new });
             let staging = saved[name].staging.as_ref();
             let mut visit =

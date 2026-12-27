@@ -32,16 +32,25 @@ const FOURTH: &str = "00000000000000000000000000000004";
 const MOVIE: &str = "movie.mp4";
 const INITIAL: &str = "download_limit_kib = 100\n";
 
-fn first_download(case: &Case) -> io::Result<String> {
-    let snapshot = case.call(Command::RescanLocal {
+fn rescan_films() -> Command {
+    Command::RescanLocal {
         account: 7,
         revision: 2,
         name: "films".into(),
-    })?;
+    }
+}
+
+fn first_download(case: &Case) -> io::Result<String> {
+    let snapshot = case.call(rescan_films())?;
     let op = snapshot.operation.expect("first download");
     assert_eq!(op.remote, 2);
     assert_eq!(op.outcome, Outcome::Committed);
     Ok(op.request)
+}
+
+fn crash_download(case: &Case, owner: Owner, phase: &str) -> io::Result<String> {
+    case.crash(owner, phase, rescan_films())?;
+    Ok(case.latest_download()?.id)
 }
 
 fn prepare(request: &str, remote: u64) -> Command {
@@ -242,6 +251,32 @@ impl Case {
 
     fn paused(&self, phase: &str) -> io::Result<()> {
         wait(|| Ok(fs::read_to_string(self.root.join("paused")).is_ok_and(|text| text == phase)))
+    }
+
+    fn latest_download(&self) -> io::Result<sync_core::profile::Operation> {
+        let db = Connection::open_with_flags(
+            self.root.join("runtime.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let data: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM operations WHERE account=?1 ORDER BY updated DESC LIMIT 1",
+                ["7"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    fn paused_download(&self) -> io::Result<String> {
+        self.paused("Verified")?;
+        let operation = self.latest_download()?;
+        assert!(matches!(
+            operation.outcome,
+            sync_core::profile::Outcome::Verified(_)
+        ));
+        Ok(operation.id)
     }
 
     fn release(&self) -> io::Result<()> {
@@ -450,8 +485,19 @@ fn two_cli_processes_retry_the_same_lost_reply_after_restart() -> io::Result<()>
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Replacement {
+    Manual,
+    Automatic,
+}
+
 #[test]
 fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()> {
+    check_replacements(Replacement::Manual)?;
+    check_replacements(Replacement::Automatic)
+}
+
+fn check_replacements(mode: Replacement) -> io::Result<()> {
     for (phase, before, expected) in [
         ("Intent", 0, Outcome::Intent),
         ("Allocated", 1, Outcome::Allocated),
@@ -467,52 +513,94 @@ fn kill_at_each_replacement_boundary_preserves_both_versions() -> io::Result<()>
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        let first = match mode {
+            Replacement::Manual => {
+                case.commit(FIRST, 2)?;
+                FIRST.to_owned()
+            }
+            Replacement::Automatic => first_download(&case)?,
+        };
         case.files(&[(2, MOVIE, b"new")])?;
         let remote = fs::read(case.root.join("replica.json"))?;
-        let mut commands = [
-            prepare(SECOND, 2),
-            op(SECOND, Step::Stage),
-            op(SECOND, Step::Verify),
-            commit(SECOND),
-        ]
-        .into_iter();
-        for _ in 0..before {
-            case.call(commands.next().unwrap())?;
-        }
-        case.crash(owner, phase, commands.next().unwrap())?;
+        let request = match mode {
+            Replacement::Manual => {
+                let mut commands = [
+                    prepare(SECOND, 2),
+                    op(SECOND, Step::Stage),
+                    op(SECOND, Step::Verify),
+                    commit(SECOND),
+                ]
+                .into_iter();
+                for _ in 0..before {
+                    case.call(commands.next().unwrap())?;
+                }
+                case.crash(owner, phase, commands.next().unwrap())?;
+                SECOND.to_owned()
+            }
+            Replacement::Automatic => crash_download(&case, owner, phase)?,
+        };
+        assert_ne!(request, first, "{mode:?} {phase}");
         let target = case.local.join(MOVIE);
-        let backup = case.root.join(format!("{SECOND}.previous"));
+        let backup = case.root.join(format!("{request}.previous"));
+        let stage = case.root.join(format!("{request}.stage"));
         if matches!(phase, "Installed" | "Recording" | "Committed") {
             assert_eq!(fs::read(&target)?, b"new");
             assert_eq!(fs::read(&backup)?, b"old");
+            assert!(!stage.try_exists()?);
         } else if matches!(phase, "Backup" | "BeforeInstall") {
             assert!(!target.try_exists()?);
             assert_eq!(fs::read(&backup)?, b"old");
-            assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+            assert_eq!(fs::read(&stage)?, b"new");
         } else {
             assert_eq!(fs::read(&target)?, b"old");
+            assert!(!backup.try_exists()?);
+            match phase {
+                "Intent" => assert!(!stage.try_exists()?),
+                "Allocated" => assert!(fs::read(&stage)?.is_empty()),
+                _ => assert_eq!(fs::read(&stage)?, b"new"),
+            }
         }
         let restarted = case.start()?;
-        let snapshot = case.call(op(SECOND, Step::Inspect))?;
-        assert_eq!(snapshot.operation.unwrap().outcome, expected, "{phase}");
+        let snapshot = case.call(op(&request, Step::Inspect))?;
+        assert_eq!(
+            snapshot.operation.unwrap().outcome,
+            expected,
+            "{mode:?} {phase}"
+        );
         if expected == Outcome::Ambiguous {
             assert!(snapshot.warning.is_none(), "{phase}");
-            assert!(case.call(op(SECOND, Step::Cancel)).is_err());
+            assert!(case.call(op(&request, Step::Cancel)).is_err());
         }
-        assert_eq!(case.status(prepare(SECOND, 2))?, expected);
-        case.call(op(SECOND, Step::Stage))?;
-        case.call(op(SECOND, Step::Verify))?;
-        let state = case.status(commit(SECOND))?;
+        let (state, recovered) = match mode {
+            Replacement::Manual => {
+                assert_eq!(case.status(prepare(SECOND, 2))?, expected);
+                case.call(op(SECOND, Step::Stage))?;
+                case.call(op(SECOND, Step::Verify))?;
+                (case.status(commit(SECOND))?, expected == Outcome::Ambiguous)
+            }
+            Replacement::Automatic => {
+                let result = case.call(rescan_films())?;
+                let installed = matches!(phase, "Installed" | "Recording");
+                if installed || phase == "Committed" {
+                    assert_eq!(result.operation, None, "{phase}");
+                } else {
+                    let resumed = result.operation.expect(phase);
+                    assert_eq!(resumed.request, request, "{phase}");
+                    assert_eq!(resumed.outcome, Outcome::Committed, "{phase}");
+                }
+                (case.status(op(&request, Step::Inspect))?, installed)
+            }
+        };
         assert_eq!(
             state,
-            if expected == Outcome::Ambiguous {
+            if recovered {
                 Outcome::Recovered
             } else {
                 Outcome::Committed
             },
-            "{phase}"
+            "{mode:?} {phase}"
         );
+        assert!(!stage.try_exists()?);
         assert_eq!(fs::read(target)?, b"new");
         assert_eq!(fs::read(backup)?, b"old");
         assert_eq!(fs::read(case.root.join("replica.json"))?, remote);
@@ -587,8 +675,29 @@ fn duplicate_names_rename_once_while_another_reservation_is_blocked() -> io::Res
     Ok(())
 }
 
+fn verified_for_cancel(case: &Case, mode: Replacement) -> io::Result<(Owner, String)> {
+    let owner = case.pair()?;
+    match mode {
+        Replacement::Manual => {
+            case.verify(FIRST, 2)?;
+            Ok((owner, FIRST.into()))
+        }
+        Replacement::Automatic => {
+            let request = crash_download(case, owner, "Verified")?;
+            let owner = case.start()?;
+            assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+            Ok((owner, request))
+        }
+    }
+}
+
 #[test]
 fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
+    check_orders(Replacement::Manual)?;
+    check_orders(Replacement::Automatic)
+}
+
+fn check_orders(mode: Replacement) -> io::Result<()> {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Event {
         Commit,
@@ -615,8 +724,7 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
     assert_eq!(schedules.len(), 60);
     for order in schedules {
         let case = Case::new()?;
-        let mut owner = case.pair()?;
-        case.verify(FIRST, 2)?;
+        let (mut owner, request) = verified_for_cancel(&case, mode)?;
         let target = case.local.join(MOVIE);
         let writes = order.iter().find(|e| matches!(e, Commit | Stop | Cancel)) == Some(&Commit);
         let mut published = None;
@@ -624,12 +732,12 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
         for event in &order {
             match event {
                 Commit if writes => {
-                    case.crash(owner, "Committed", commit(FIRST))?;
+                    case.crash(owner, "Committed", commit(&request))?;
                     published = Some(target.metadata()?.ino());
                     owner = case.start()?;
                 }
                 Commit | Retry => {
-                    let applied = case.status(commit(FIRST));
+                    let applied = case.status(commit(&request));
                     assert_eq!(
                         matches!(applied, Ok(Outcome::Committed)),
                         writes,
@@ -637,7 +745,7 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
                     );
                 }
                 Cancel => {
-                    let cancelled = case.status(op(FIRST, Step::Cancel))?;
+                    let cancelled = case.status(op(&request, Step::Cancel))?;
                     assert_eq!(cancelled == Outcome::Cancelled, !writes, "{order:?}");
                 }
                 Stop => {
@@ -667,7 +775,7 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
             }
         }
         case.call(Command::Start)?;
-        let retry = case.status(commit(FIRST))?;
+        let retry = case.status(commit(&request))?;
         assert_eq!(
             retry,
             if writes {
@@ -677,7 +785,7 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
             },
             "{order:?}"
         );
-        assert!(!case.root.join(format!("{FIRST}.stage")).try_exists()?);
+        assert!(!case.root.join(format!("{request}.stage")).try_exists()?);
         assert_eq!(case.settled_plan()?, [], "{order:?}");
         let cancelled = if writes {
             vec![]
@@ -696,56 +804,92 @@ fn model_all_commit_cancel_stop_and_owner_death_orders() -> io::Result<()> {
     Ok(())
 }
 
+fn assert_refusal(reply: io::Result<Snapshot>, expected: &str) {
+    let error = reply.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+    let message = error.to_string();
+    assert_ne!(message, "Save barrier timeout.");
+    assert_eq!(message, expected);
+}
+
 #[test]
 fn a_late_remote_edit_or_missing_backup_blocks_the_commit() -> io::Result<()> {
+    let mismatch = "The download no longer matches its file or folder. Sync checks both again.";
     for replace in [false, true] {
         let case = Case::new()?;
         let owner = case.pair()?;
         if replace {
-            case.commit(FIRST, 2)?;
+            first_download(&case)?;
             case.files(&[(2, MOVIE, b"new")])?;
         }
-        case.verify(SECOND, 2)?;
         let boundary = if replace { "Backup" } else { "Publishing" };
-        case.hold(boundary)?;
-        thread::scope(|scope| -> io::Result<()> {
-            let reply = scope.spawn(|| case.call(commit(SECOND)));
+        case.hold("Verified")?;
+        let request = thread::scope(|scope| -> io::Result<_> {
+            let reply = scope.spawn(|| case.call(rescan_films()));
+            let request = case.paused_download()?;
+            case.hold(boundary)?;
             case.paused(boundary)?;
             case.files(&[(2, MOVIE, b"bad")])?;
             case.release()?;
-            assert!(reply.join().unwrap().is_err());
-            Ok(())
+            assert_refusal(reply.join().unwrap(), mismatch);
+            Ok(request)
         })?;
         assert!(!case.local.join(MOVIE).try_exists()?);
-        assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Ambiguous
+        );
         drop(owner);
         let _next = case.start()?;
-        let stage = case.root.join(format!("{SECOND}.stage"));
+        let stage = case.root.join(format!("{request}.stage"));
         let expected = if replace { b"new" } else { b"old" };
         assert_eq!(fs::read(&stage)?, expected);
         case.files(&[(2, MOVIE, expected)])?;
         if replace {
-            let backup = case.root.join(format!("{SECOND}.previous"));
+            let backup = case.root.join(format!("{request}.previous"));
             let saved = case.root.join("saved");
             fs::rename(&backup, &saved)?;
-            assert!(case.call(commit(SECOND)).is_err());
+            assert_refusal(case.call(commit(&request)), mismatch);
             assert_eq!(fs::read(&saved)?, b"old");
             assert!(!case.local.join(MOVIE).try_exists()?);
             fs::rename(saved, backup)?;
         }
-        assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
+        assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
         assert_eq!(fs::read(case.local.join(MOVIE))?, expected);
         assert!(case.plan()?.is_empty());
     }
     Ok(())
 }
 
+fn check_stopped_download(case: &Case, request: &str, inode: u64) -> io::Result<()> {
+    let stage = case.root.join(format!("{request}.stage"));
+    let before = case.call(Command::Snapshot)?;
+    assert!(before.stopped);
+    for (command, expected) in [
+        (rescan_films(), "Sync is stopped. Run \"putio-sync start\"."),
+        (
+            commit(request),
+            "Sync stopped. Start explicitly to continue.",
+        ),
+    ] {
+        assert_refusal(case.call(command), expected);
+        let after = case.call(op(request, Step::Inspect))?;
+        assert!(after.stopped);
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!(after.operation.unwrap().outcome, Outcome::Verified);
+        assert_eq!(stage.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&stage)?, b"old");
+        assert!(!case.local.join(MOVIE).try_exists()?);
+    }
+    Ok(())
+}
+
 #[test]
 fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
+    use rusqlite::OptionalExtension;
+
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
-    drop(owner);
+    drop(case.pair()?);
     let path = case.root.join("runtime.sqlite");
     let db = Connection::open(&path).unwrap();
     let mode: String = db
@@ -753,7 +897,31 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
         .unwrap();
     assert_eq!(mode, "wal");
     drop(db);
+    let request = crash_download(&case, case.start()?, "Verified")?;
+    assert!(case.root.join("runtime.sqlite-wal").metadata()?.len() > 0);
+    let copies = tempfile::tempdir()?;
+    let before_restart = copies.path().join("before-restart.sqlite");
+    fs::copy(&path, &before_restart)?;
+    let data: Option<Vec<u8>> =
+        Connection::open_with_flags(before_restart, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT data FROM operations WHERE id=?1",
+                [&request],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+    if let Some(data) = data {
+        let operation: sync_core::profile::Operation = serde_json::from_slice(&data)?;
+        assert!(
+            !matches!(operation.outcome, sync_core::profile::Outcome::Verified(_)),
+            "Verified was already checkpointed before restart"
+        );
+    }
     let owner = case.start()?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+    let inode = case.root.join(format!("{request}.stage")).metadata()?.ino();
     assert!(case.call(Command::Stop)?.stopped);
     drop(owner);
     for suffix in ["", "-wal", "-shm"] {
@@ -762,7 +930,6 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
         assert_eq!(meta.mode() & 0o077, 0);
         assert!(meta.len() > 0);
     }
-    let copies = tempfile::tempdir()?;
     let copy = copies.path().join("without-sidecars.sqlite");
     fs::copy(&path, &copy)?;
     let stopped = |path: &Path| -> bool {
@@ -773,10 +940,7 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     };
     assert!(!stopped(&copy));
     let next = case.start()?;
-    assert!(case.call(Command::Snapshot)?.stopped);
-    assert!(case.call(commit(FIRST)).is_err());
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
-    assert!(!case.local.join(MOVIE).try_exists()?);
+    check_stopped_download(&case, &request, inode)?;
     drop(next);
     let db = Connection::open(&path).unwrap();
     let result: (i64, i64, i64) = db
@@ -790,10 +954,10 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     fs::copy(&path, &checkpointed)?;
     assert!(stopped(&checkpointed));
     let _owner = case.start()?;
-    assert!(case.call(Command::Snapshot)?.stopped);
-    assert!(case.call(commit(FIRST)).is_err());
+    check_stopped_download(&case, &request, inode)?;
     assert!(!case.call(Command::Start)?.stopped);
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(case.status(commit(&request))?, Outcome::Committed);
+    assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
@@ -801,17 +965,18 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
 #[test]
 fn stop_before_commit_rejects_retry_until_start() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
+    let request = crash_download(&case, case.pair()?, "Verified")?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
+    let inode = case.root.join(format!("{request}.stage")).metadata()?.ino();
     case.call(Command::Stop)?;
-    assert!(case.call(commit(FIRST)).is_err());
+    check_stopped_download(&case, &request, inode)?;
     drop(owner);
     let _next = case.start()?;
-    assert!(case.call(commit(FIRST)).is_err());
-    assert!(!case.local.join(MOVIE).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    check_stopped_download(&case, &request, inode)?;
     case.call(Command::Start)?;
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Committed);
+    assert_eq!(case.status(commit(&request))?, Outcome::Committed);
+    assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
@@ -973,7 +1138,7 @@ fn a_missing_or_inconsistent_checkpoint_cannot_be_reused() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        case.commit(FIRST, 2)?;
+        first_download(&case)?;
         drop(owner);
         let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
         assert_eq!(db.execute(damage, []).unwrap(), 1);
@@ -1562,26 +1727,30 @@ fn competing_confirmations_only_consume_one_verified_generation() -> io::Result<
 
 #[test]
 fn cancel_survives_cleanup_failure_and_never_unlinks_a_substitute() -> io::Result<()> {
+    check_cleanup(Replacement::Manual)?;
+    check_cleanup(Replacement::Automatic)
+}
+
+fn check_cleanup(mode: Replacement) -> io::Result<()> {
     for phase in ["CleanupPending", "Cleaned", "Cancelled"] {
         let case = Case::new()?;
-        let owner = case.pair()?;
-        case.verify(FIRST, 2)?;
-        let stage = case.root.join(format!("{FIRST}.stage"));
-        case.crash(owner, phase, op(FIRST, Step::Cancel))?;
+        let (owner, request) = verified_for_cancel(&case, mode)?;
+        let stage = case.root.join(format!("{request}.stage"));
+        case.crash(owner, phase, op(&request, Step::Cancel))?;
         let _restart = case.start()?;
         if phase == "CleanupPending" {
             let saved = case.root.join("intact");
             fs::rename(&stage, &saved)?;
             fs::write(&stage, b"old")?;
-            assert!(case.call(op(FIRST, Step::Cancel)).is_err());
-            assert_eq!(case.status(commit(FIRST))?, Outcome::CleanupPending);
+            assert!(case.call(op(&request, Step::Cancel)).is_err());
+            assert_eq!(case.status(commit(&request))?, Outcome::CleanupPending);
             assert_eq!(fs::read(&stage)?, b"old");
             fs::rename(&stage, case.root.join("other"))?;
             fs::rename(saved, &stage)?;
         }
-        assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+        assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
         assert!(!stage.try_exists()?);
-        assert_eq!(case.status(commit(FIRST))?, Outcome::Cancelled);
+        assert_eq!(case.status(commit(&request))?, Outcome::Cancelled);
         assert!(!case.local.join(MOVIE).try_exists()?);
     }
     Ok(())
@@ -1638,23 +1807,21 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
     ] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        let request = if replacing {
-            case.commit(FIRST, 2)?;
-            SECOND
-        } else {
-            FIRST
-        };
+        if replacing {
+            first_download(&case)?;
+        }
         case.files(&[(2, MOVIE, b"new")])?;
-        case.verify(request, 2)?;
-        let stage = case.root.join(format!("{request}.stage"));
-        let inode = stage.metadata()?.ino();
         let away = case.local.with_file_name("away");
         let old = replacing
             .then(|| case.local.join(MOVIE).metadata().map(|m| m.ino()))
             .transpose()?;
-        case.hold(phase)?;
-        thread::scope(|scope| -> io::Result<()> {
-            let result = scope.spawn(|| case.call(commit(request)));
+        case.hold("Verified")?;
+        let (request, stage, inode) = thread::scope(|scope| -> io::Result<_> {
+            let result = scope.spawn(|| case.call(rescan_films()));
+            let request = case.paused_download()?;
+            let stage = case.root.join(format!("{request}.stage"));
+            let inode = stage.metadata()?.ino();
+            case.hold(phase)?;
             case.paused(phase)?;
             fs::rename(&case.local, &away)?;
             fs::create_dir(&case.local)?;
@@ -1664,10 +1831,18 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
             )?;
             substitute.populate(&away, &case.local)?;
             case.release()?;
-            assert!(result.join().unwrap().is_err());
-            Ok(())
+            assert_refusal(
+                result.join().unwrap(),
+                "Restore the original drive, folder and marker. To replace it, confirm removal of the pair first.",
+            );
+            Ok((request, stage, inode))
         })?;
-        assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Ambiguous);
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Ambiguous
+        );
+        assert!(stage.try_exists()?, "lost the private stage at {phase}");
+        assert_eq!(stage.metadata()?.ino(), inode);
         assert_eq!(fs::read(&stage)?, b"new");
         let backup = case.root.join(format!("{request}.previous"));
         if phase == "BeforeBackup" {
@@ -1680,7 +1855,7 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
         fs::rename(&case.local, case.local.with_file_name("substitute"))?;
         fs::rename(away, &case.local)?;
         let _owner = case.start()?;
-        assert_eq!(case.status(commit(request))?, Outcome::Recovered);
+        assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
         assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
         assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
         assert!(case.plan()?.is_empty());
@@ -1691,64 +1866,67 @@ fn moving_the_root_before_install_keeps_the_stage_private() -> io::Result<()> {
 #[test]
 fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
+    let request = crash_download(&case, case.pair()?, "Intent")?;
+    let owner = case.start()?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Intent);
     let target = case.local.join(MOVIE);
-    let stage = case.root.join(format!("{FIRST}.stage"));
+    let stage = case.root.join(format!("{request}.stage"));
     case.files(&[(2, MOVIE, b"new")])?;
-    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    assert!(case.call(op(&request, Step::Stage)).is_err());
     assert!(!stage.try_exists()? && !target.try_exists()?);
     case.files(&[(2, MOVIE, b"old")])?;
     fs::write(&stage, b"unowned")?;
-    assert!(case.call(op(FIRST, Step::Stage)).is_err());
+    assert!(case.call(op(&request, Step::Stage)).is_err());
     assert_eq!(fs::read(&stage)?, b"unowned");
     fs::rename(&stage, case.root.join("intact"))?;
-    case.verify(FIRST, 2)?;
+    assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Intent);
+    assert_eq!(case.status(op(&request, Step::Stage))?, Outcome::Staged);
+    assert_eq!(case.status(op(&request, Step::Verify))?, Outcome::Verified);
     drop(owner);
     let _owner = case.start()?;
     let marker = case.local.join(".putio-sync-root");
     let saved = fs::read(&marker)?;
     fs::write(&marker, b"0123456789abcdef0123456789abcdef")?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     fs::write(&marker, &saved)?;
     let away = case.root.join("away");
     fs::rename(&case.local, &away)?;
     fs::create_dir(&case.local)?;
     fs::write(&marker, &saved)?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     assert_eq!(fs::read_dir(&case.local)?.count(), 1);
     fs::rename(&case.local, case.root.join("substitute"))?;
     fs::rename(away, &case.local)?;
     assert!(
         case.call(Command::Operation {
             account: 8,
-            request: FIRST.into(),
+            request: request.clone(),
             step: Step::Commit
         })
         .is_err()
     );
     case.files(&[(2, MOVIE, b"new")])?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     case.files(&[(2, MOVIE, b"old")])?;
     fs::write(&target, b"occupant")?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     assert_eq!(fs::read(&target)?, b"occupant");
     fs::rename(&target, case.root.join("first-arrival"))?;
     case.hold("BeforeInstall")?;
     thread::scope(|scope| -> io::Result<()> {
-        let commit = scope.spawn(|| case.call(commit(FIRST)));
+        let commit = scope.spawn(|| case.call(commit(&request)));
         case.paused("BeforeInstall")?;
         fs::write(&target, b"last-instant arrival")?;
         case.release()?;
-        assert!(
-            commit.join().unwrap().is_err(),
-            "late occupant was overwritten"
+        assert_refusal(
+            commit.join().unwrap(),
+            "Destination occupied. Keep both copies and move the new occupant aside before retrying.",
         );
         Ok(())
     })?;
     assert_eq!(fs::read(&target)?, b"last-instant arrival");
     assert_eq!(fs::read(&stage)?, b"old");
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     assert_eq!(fs::read(&target)?, b"last-instant arrival");
     Ok(())
 }

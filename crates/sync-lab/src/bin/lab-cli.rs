@@ -1,5 +1,6 @@
 //! The shipped command line client, built next to the lab daemon.
 //! `lab-cli other-version PROFILE VERSION` plays a running service of another version.
+//! With `silent` as the version it records requests and never replies.
 //! `SYNC_LAB_PATIENCE` is the time in seconds that the client waits for an answer.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -12,9 +13,16 @@ fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()
     lock.lock()?;
     let socket = profile.join(sync_client::SOCKET);
     let _ = fs::remove_file(&socket);
+    let mut held = Vec::new();
     for stream in std::os::unix::net::UnixListener::bind(socket)?.incoming() {
         let mut stream = stream?;
-        BufReader::new(&stream).read_line(&mut String::new())?;
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request)?;
+        if version == "silent" {
+            std::io::stdout().write_all(request.as_bytes())?;
+            held.push(stream);
+            continue;
+        }
         writeln!(stream, "[{version},{{\"Err\":\"Restart the service.\"}}]")?;
     }
     Ok(())

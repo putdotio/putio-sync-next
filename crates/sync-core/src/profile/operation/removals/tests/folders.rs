@@ -41,6 +41,9 @@ impl Pair {
     }
 
     fn once(&mut self, stop: Option<(Boundary, usize)>) -> io::Result<Survey> {
+        if stop.is_some() {
+            self.check_moves()?;
+        }
         let source = self.source()?;
         let read = || Ok(source.clone());
         let mut seen = 0;
@@ -511,6 +514,7 @@ fn stop_ends_the_moves_after_the_current_one() -> io::Result<()> {
     for listed in [folders, files] {
         let mut pair = Pair::holds(&old)?;
         pair.catalog = catalog(&listed)?;
+        pair.check_moves()?;
         let source = pair.source()?;
         let read = || Ok(source.clone());
         let db = rusqlite::Connection::open(pair.private("runtime.sqlite"));

@@ -53,6 +53,8 @@ enum Catch {
     Test(&'static str, &'static str),
     /// A unit test of sync-core, as its path.
     Core(&'static str),
+    /// A unit test of sync-daemon, as its path.
+    Daemon(&'static str),
     /// The hunt, by any of these checks.
     Hunt(&'static [&'static str]),
     /// The same for the hunt while the daemon downloads.
@@ -71,6 +73,9 @@ struct Bug {
 }
 
 const READS: &str = "existing_files_are_read_once_while_commands_still_answer";
+const QUEUED: &str =
+    "service::downloads::a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup";
+const RELIST: &str = "service::auth::tests::dispatch::an_unsuccessful_listing_ends_the_move_sweep";
 const FILES: &str = "local files are never lost";
 const ARRIVED: &str = "a file that arrived never leaves its place";
 const PLACE: &str = "nothing is written outside the folder or to another drive";
@@ -99,6 +104,102 @@ const ACCESS: &str =
 
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
+    Bug {
+        breaks: FILES,
+        name: "a failed listing keeps a move confirmation",
+        file: DOWNLOADS,
+        from: "profile.end_move_sweep(account, name);",
+        to: "",
+        catch: Catch::Daemon(RELIST),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an interrupted listing keeps a move confirmation",
+        file: DOWNLOADS,
+        from: "if !pair.fresh()\n            && let Some((account, _))",
+        to: "if pair.checks.failures > 0 && let Some((account, _))",
+        catch: Catch::Daemon(RELIST),
+    },
+    Bug {
+        breaks: "a successful listing keeps the current batch of move checks",
+        name: "a successful listing discards a move confirmation",
+        file: DOWNLOADS,
+        from: "if !pair.fresh()\n            && let Some((account, _))",
+        to: "if let Some((account, _))",
+        catch: Catch::Daemon(RELIST),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a long comparison loses every start to the next listing",
+        file: DOWNLOADS,
+        from: "if crossed {",
+        to: "if false {",
+        catch: Catch::Daemon("service::auth::tests::dispatch::queued_download_waits_for_a_fresh_listing"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a finished download appears after a failed comparison",
+        file: DOWNLOADS,
+        from: "!pair.current_plan()",
+        to: "!pair.fresh()",
+        catch: Catch::Daemon("service::auth::tests::dispatch::a_worker_finishing_after_a_failed_comparison_stays_private"),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a queued survey runs after a failed listing",
+        file: DOWNLOADS,
+        from: "pair.next_survey().is_some_and",
+        to: "pair.survey.is_some_and",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: "a failed listing sleeps until retry",
+        name: "a queued survey wakes the daemon during listing backoff",
+        file: DOWNLOADS,
+        from: "pair.next_survey()]",
+        to: "pair.survey]",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: DELETION,
+        name: "a free slot starts a stale download",
+        file: DOWNLOADS,
+        from: "!self.next.is_empty() && self.current_plan()",
+        to: "!self.next.is_empty()",
+        catch: Catch::Daemon(QUEUED),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a finished download appears after a failed listing",
+        file: DOWNLOADS,
+        from: "finished.is_ok() && !pair.current_plan()",
+        to: "false",
+        catch: Catch::Test("downloads", "a_finished_download_waits_for_a_fresh_listing_and_comparison"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add progress reaches a terminal with --yes",
+        file: FOLDER,
+        from: "if !yes && io::stderr().is_terminal()",
+        to: "if io::stderr().is_terminal()",
+        catch: Catch::Test("commands", "add_with_yes_keeps_progress_off_the_terminal"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add progress repeats a count instead of a heartbeat",
+        file: SERVICE,
+        from: "Some(items) if last != Some(items)",
+        to: "Some(items) if true || last != Some(items)",
+        catch: Catch::Test("commands", "add_reports_a_count_once_during_a_wait_and_stop_cancels_it"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "add progress warns one item too late",
+        file: ADDING,
+        from: "count >= (most * 4).div_ceil(5)",
+        to: "count > (most * 4).div_ceil(5)",
+        catch: Catch::Test("commands", "add_names_each_limit_at_four_fifths_before_the_question"),
+    },
     Bug {
         breaks: ACCESS,
         name: "a downloaded file stays private",
@@ -872,6 +973,94 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: FILES,
+        name: "a cached digest lets an edited file move",
+        file: "crates/sync-core/src/profile/reads.rs",
+        from: ".map_or(Check::Reading, |(_, check)| check.clone());",
+        to: ".map_or(Check::Confirmed, |(_, check)| check.clone());",
+        catch: Catch::Core("profile::operation::fetch::tests::an_automatic_rename_leaves_an_edit_hidden_by_a_cached_digest_in_place"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a failed move keeps its failure between sweeps",
+        file: "crates/sync-core/src/profile/reads.rs",
+        from: "folder.moves.clear();",
+        to: "folder.moves.retain(|_, (_, check)| matches!(check, Check::Deferred(Some(Reason::Failed(_)))));",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_failed_move_checks_the_file_again_before_retrying"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a plan confirms a move for a later survey",
+        file: "crates/sync-core/src/profile.rs",
+        from: "self.schedule_reads(catalog, name, poll, reads::Purpose::Poll)",
+        to: "self.schedule_reads(catalog, name, poll, reads::Purpose::Sweep)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_plan_cannot_confirm_a_later_move"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a blocked survey starts a move check",
+        file: "crates/sync-core/src/profile/operation/removals.rs",
+        from: "Purpose::Poll",
+        to: "Purpose::Sweep",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_blocked_survey_cannot_confirm_a_later_move"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a retry keeps a confirmed move",
+        file: "crates/sync-core/src/profile/operation/removals.rs",
+        from: "self.running.forget_all_attempts();\n        self.reads.end_sweep(account, pair);",
+        to: "self.running.forget_all_attempts();",
+        catch: Catch::Core("profile::operation::removals::tests::moved::retry_discards_a_confirmed_move"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a removed folder keeps its checks between sweeps",
+        file: "crates/sync-core/src/profile/reads.rs",
+        from: "folder.moves.clear();",
+        to: "folder.moves.retain(|_, (_, check)| matches!(check, Check::Deferred(Some(Reason::FolderRemoved))));",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_removed_folder_and_the_names_behind_it_need_fresh_checks"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a manual request leaves a move confirmed",
+        file: "crates/sync-core/src/profile/operation.rs",
+        from: "self.reads.end_sweep(op.directory.account, pair);",
+        to: "",
+        catch: Catch::Core("profile::operation::removals::tests::moved::manual_work_ends_a_sweep_before_the_next_survey"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "an ordinary read releases a name in a move chain",
+        file: "crates/sync-core/src/folders/moves.rs",
+        from: "names.extend(waiting.iter().map(|&id| (id, Name::Free)));",
+        to: "",
+        catch: Catch::Core("profile::operation::removals::tests::moved::an_ordinary_read_reserves_every_name_in_its_chain"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a pending move releases the name of a dependent file",
+        file: "crates/sync-core/src/profile.rs",
+        from: "poll.moves.ready.clear();\n                poll.checking = true;",
+        to: "poll.checking = true;",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_pending_move_reserves_every_name_in_its_chain"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "each batch rereads every failed move",
+        file: "crates/sync-core/src/profile/operation/removals.rs",
+        from: "is_ok_and(|s| s.again || s.checking)",
+        to: "is_ok_and(|s| s.checking)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::failed_moves_wait_while_the_other_batches_finish"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a later batch releases a name behind a failed move",
+        file: "crates/sync-core/src/folders/moves.rs",
+        from: "if !waits && matches!(reason, Reason::FolderRemoved | Reason::NameTaken)",
+        to: "if matches!(reason, Reason::FolderRemoved | Reason::NameTaken)",
+        catch: Catch::Core("profile::operation::removals::tests::moved::a_later_batch_waits_for_the_name_of_a_failed_move"),
+    },
+    Bug {
+        breaks: FILES,
         name: "a move replaces a file that just got the new name",
         file: MOVES,
         from: "renameat_with(from, name, to, target, RenameFlags::NOREPLACE)",
@@ -1071,6 +1260,14 @@ const BUGS: &[Bug] = &[
         from: "&& !matches!(error.status, None | Some(404))",
         to: "&& false",
         catch: Catch::Test("truth", "a_folder_that_put_io_refuses_stops_only_itself"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a last known folder takes a new file's name",
+        file: NAMES,
+        from: "self.last_paths.insert(folder, path.to_owned());",
+        to: "self.last_paths.insert(folder, path.to_owned()); if let Some(node) = older.entries.get(&folder) { self.entries.insert(folder, node.clone()); }",
+        catch: Catch::Test("add", "a_file_can_take_the_name_of_a_folder_that_moved_away"),
     },
     Bug {
         breaks: TRUTH,
@@ -1460,8 +1657,8 @@ const BUGS: &[Bug] = &[
         breaks: GROWS,
         name: "a synced folder has the limit of a new one",
         file: CATALOG,
-        from: "let known = existing.contains(&root);",
-        to: "let known = false && existing.contains(&root);",
+        from: "let known = synced.contains(&root);",
+        to: "let known = false && synced.contains(&root);",
         catch: Catch::Test("large", "a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own"),
     },
     Bug {
@@ -1508,17 +1705,65 @@ const BUGS: &[Bug] = &[
         breaks: GROWS,
         name: "apply gives a grown folder here the limit of a new one",
         file: FOLDERS,
-        from: "let known = previous.pairs.values().any(|old| old.remote == pair.remote);",
-        to: "let known = false && previous.pairs.values().any(|old| old.remote == pair.remote);",
+        from: "let known = bindings.synced(account, &previous, pair, moved)?;",
+        to: "let known = false && bindings.synced(account, &previous, pair, moved)?;",
         catch: Catch::Test("large", "apply_keeps_a_grown_folder_and_limits_every_new_one"),
     },
     Bug {
         breaks: GROWS,
         name: "apply counts the files here as synced for another put.io folder",
         file: FOLDERS,
-        from: ".any(|old| old.remote == pair.remote);",
-        to: ".any(|old| old.remote == pair.remote || old.local == pair.local);",
+        from: "let known = bindings.synced(account, &previous, pair, moved)?;",
+        to: "let known = bindings.synced(account, &previous, pair, moved)? || previous.pairs.values().any(|old| old.local == pair.local);",
         catch: Catch::Test("large", "apply_keeps_a_grown_folder_and_limits_every_new_one"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a duplicate pair hits the add limit before the overlap check",
+        file: ADDING,
+        from: "if let Some(pair) = profile.paired_remote(account, id)? {",
+        to: "if let Some(pair) = profile.paired_remote(account, id)?.filter(|_| false) {",
+        catch: Catch::Test("large", "an_already_paired_remote_is_refused_before_listing"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a copied marker preserves the synced limit after a move",
+        file: FOLDERS,
+        from: "match Root::inspect(&pair.local, profile, Some(root)) {",
+        to: "match Root::inspect(&pair.local, profile, Some(root)) {\n                Err(_) if pair.local.join(\".putio-sync-root\").is_file() => Ok(true),",
+        catch: Catch::Test("large", "only_the_moved_folder_keeps_its_limit_even_when_the_marker_is_copied"),
+    },
+    Bug {
+        breaks: REVIEW,
+        name: "a moved folder that waits gets the new limit",
+        file: FOLDERS,
+        from: "Err(error) if is_waiting(&error) => Err(named(&name, &error)),",
+        to: "Err(error) if is_waiting(&error) => Ok(false),",
+        catch: Catch::Test("large", "a_moved_folder_waits_before_listing_in_review"),
+    },
+    Bug {
+        breaks: APPLIED,
+        name: "a wait while checking the limit leaves confirmation usable",
+        file: PROFILE,
+        from: "self.proposals.retain(|p| p.token != token);",
+        to: "self.proposals.retain(|_| true);",
+        catch: Catch::Test("large", "a_moved_folder_waits_before_listing_at_confirmation"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a swap gives the local folder another pair's limit",
+        file: FOLDERS,
+        from: "let known = bindings.synced(account, &previous, pair, moved)?;",
+        to: "let known = bindings.synced(account, &previous, pair, moved)? || previous.pairs.values().any(|old| old.remote == pair.remote);",
+        catch: Catch::Test("large", "swap_limits_the_local_folder"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a swap gives the put.io folder another pair's limit",
+        file: FOLDERS,
+        from: "if bindings.synced(account, previous, pair, moved)? {",
+        to: "if bindings.synced(account, previous, pair, moved)? || previous.pairs.values().any(|old| old.remote == pair.remote) {",
+        catch: Catch::Test("large", "swap_limits_the_new_remote_folder"),
     },
     Bug {
         breaks: GROWS,
@@ -1596,8 +1841,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "autostart on keeps a service that systemd does not start",
         file: REACH,
-        from: "let result = if running {\n            self.hand_over()",
-        to: "let result = if running {\n            self.install()",
+        from: "failure = login.remove().err()",
+        to: "failure = Ok::<(), Failure>(()).err()",
         catch: Catch::Test("autostart", "autostart_on_leaves_no_service_that_systemd_does_not_start"),
     },
     Bug {
@@ -1763,7 +2008,7 @@ impl Copy {
                 self.cargo(&["build", "--bin", "lab-host", "--bin", "lab-daemon"])
             }
             Catch::Test(file, _) => self.cargo(&["test", "--no-run", "--test", file]),
-            Catch::Core(_) => self.cargo(&["test", "--no-run", "--lib"]),
+            Catch::Core(_) | Catch::Daemon(_) => self.cargo(&["test", "--no-run", "--lib"]),
         };
         let built = command.args(["--frozen", "-p", catch.package()]).output();
         let built = built.map_err(|error| error.to_string())?;
@@ -1781,7 +2026,7 @@ impl Copy {
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--test", file])
                 .args(["--", "--exact", name])
                 .output(),
-            Catch::Core(name) => self
+            Catch::Core(name) | Catch::Daemon(name) => self
                 .cargo(&["test", "--frozen", "-p", catch.package(), "--lib"])
                 .args(["--", "--exact", name])
                 .output(),
@@ -1807,6 +2052,7 @@ impl Catch {
     fn package(&self) -> &'static str {
         match self {
             Self::Core(_) => "sync-core",
+            Self::Daemon(_) => "sync-daemon",
             Self::Test(..) | Self::Hunt(_) | Self::Downloads(_) => "sync-lab",
         }
     }
@@ -1814,7 +2060,7 @@ impl Catch {
     /// The hunt is one check, whatever it has to find.
     fn check(&self) -> &'static str {
         match self {
-            Self::Test(_, name) | Self::Core(name) => name,
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => name,
             Self::Hunt(_) => "hunt",
             Self::Downloads(_) => "hunt downloads",
         }
@@ -1831,7 +2077,7 @@ impl Catch {
     /// Whether the output shows that this check failed. A failure elsewhere proves nothing.
     fn failed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) | Self::Core(name) => {
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => {
                 text.contains(&format!("test {name} ... FAILED"))
             }
             Self::Hunt(checks) | Self::Downloads(checks) => text.lines().any(|line| {
@@ -1845,7 +2091,9 @@ impl Catch {
 
     fn passed_in(&self, text: &str) -> bool {
         match self {
-            Self::Test(_, name) | Self::Core(name) => text.contains(&format!("test {name} ... ok")),
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => {
+                text.contains(&format!("test {name} ... ok"))
+            }
             Self::Hunt(_) | Self::Downloads(_) => {
                 let (_, runs) = self.hunt();
                 text.contains(&format!("{runs}/{runs} passed"))
@@ -1855,7 +2103,7 @@ impl Catch {
 
     fn name(&self) -> String {
         match self {
-            Self::Test(_, name) | Self::Core(name) => (*name).into(),
+            Self::Test(_, name) | Self::Core(name) | Self::Daemon(name) => (*name).into(),
             Self::Hunt(checks) | Self::Downloads(checks) => checks.join(" or "),
         }
     }
