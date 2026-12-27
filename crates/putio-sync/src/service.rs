@@ -455,7 +455,7 @@ impl Service {
         } else {
             login
                 .permissions(false)
-                .and_then(|permissions| self.install(&login, permissions))
+                .and_then(|permissions| login.register(permissions))
         };
         self.forget_promise();
         match result {
@@ -489,14 +489,13 @@ impl Service {
         })
     }
 
-    /// Register the start at login, and hand a running daemon over to it, so that the system
-    /// starts it again after a crash. No stop is saved, so a kill in between leaves Sync allowed.
-    fn install(&self, login: &Autostart, permissions: Permissions) -> Result<Runs, Failure> {
-        // Another version is refused before anything changes.
-        self.ask(Command::Snapshot)?;
-        let runs = login.register(permissions)?;
-        // `start` completes the rest without the promise.
-        self.forget_promise();
+    /// No stop is saved, so a kill during handover leaves Sync allowed.
+    fn transfer(
+        &self,
+        login: &Autostart,
+        permissions: Permissions,
+        runs: Runs,
+    ) -> Result<Runs, Failure> {
         if login.running() {
             return Ok(runs);
         }
@@ -545,7 +544,14 @@ impl Service {
         let login = self.registration()?;
         login.check()?;
         let permissions = login.permissions(false)?;
-        let result = self.install(&login, permissions).or_else(|mut failure| {
+        let registered = self
+            .ask(Command::Snapshot)
+            .and_then(|_| login.register(permissions));
+        self.forget_promise();
+        let runs = registered.inspect_err(|_| {
+            let _ = self.join_alone(permissions);
+        })?;
+        self.transfer(&login, permissions, runs).or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
                 // The user stopped Sync in the meantime. That does not end the start at login.
                 if matches!(self.off(), Off::Stopped) {
@@ -556,9 +562,7 @@ impl Service {
             // The caller asks whether Sync runs.
             let _ = self.join_alone(permissions);
             Err(failure)
-        });
-        self.forget_promise();
-        result
+        })
     }
 
     /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
@@ -575,7 +579,7 @@ impl Service {
     fn launch_login(
         &self,
         login: &Autostart,
-        permissions: Permissions,
+        handover: Option<Permissions>,
     ) -> Result<Snapshot, Failure> {
         let log = self.log_end();
         let mut launched = false;
@@ -584,7 +588,7 @@ impl Service {
             if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
                 return Err(Failure::Failed(Off::Stopped.text()));
             }
-            if !launched && !login.launch(permissions) {
+            if !launched && let Err(permissions) = login.launch(handover) {
                 return self.join_alone(permissions);
             }
             launched = true;
@@ -613,14 +617,7 @@ impl Service {
             return Ok(snapshot);
         }
         if let Some(login) = self.login()? {
-            let permissions = match login.for_launch(handover) {
-                Ok(permissions) => permissions,
-                Err(failure) => {
-                    eprintln!("Warning: {}", failure.text());
-                    return self.join_alone(handover.unwrap_or_default().private());
-                }
-            };
-            return self.launch_login(&login, permissions);
+            return self.launch_login(&login, handover);
         }
         self.join_alone(handover.unwrap_or_default())
     }

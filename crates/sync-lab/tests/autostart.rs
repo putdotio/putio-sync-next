@@ -66,6 +66,90 @@ fn with_umask(command: Command, mask: u32) -> io::Result<Answer> {
     answer(masked(command, mask).spawn()?)
 }
 
+fn stale_cache(sync: &Installed) -> String {
+    let systemd = working(sync, "").replace(
+        " start) touch",
+        " start) echo start >> \"$HOME/calls\"; umask 0022; touch",
+    );
+    format!(" daemon-reload) echo reload >> \"$HOME/calls\"; exit 1;;\n{systemd}")
+}
+
+#[test]
+fn a_failed_reload_never_starts_the_cached_unit() -> io::Result<()> {
+    for later in [false, true] {
+        let (sync, film) = signed_in(364, 10)?;
+        sync.stop()?;
+        let on = command(&sync, &working(&sync, ""), &["autostart", "on"])?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let path = unit(&sync);
+        let current = fs::read_to_string(&path)?;
+        assert!(current.contains("\nUMask=0077\n"));
+        fs::write(&path, current.replace("ExecStart=", "ExecStart=/old/"))?;
+        let cases = stale_cache(&sync);
+        let start = || with_umask(command(&sync, &cases, &["start"])?, 0o022);
+        let started = start()?;
+        assert_eq!(started.code, Some(0), "{started:?}");
+        assert_eq!(fs::read_to_string(&path)?, current);
+        if later {
+            sync.stop()?;
+            let started = start()?;
+            assert_eq!(started.code, Some(0), "{started:?}");
+        }
+        let mode = download(&sync, film)?;
+        let calls = fs::read_to_string(sync.home.path().join("calls"))?;
+        let expected = if later {
+            "reload\nreload\n"
+        } else {
+            "reload\n"
+        };
+        assert_eq!(calls, expected, "later={later} mode={mode:04o}");
+        assert_eq!(mode, 0o600);
+    }
+    Ok(())
+}
+
+#[test]
+fn registration_rejects_a_failed_reload_before_handover() -> io::Result<()> {
+    for running in [false, true] {
+        let sync = installed(365)?;
+        if running {
+            let start = command(&sync, "", &["start"])?;
+            assert_eq!(with_umask(start, 0o077)?.code, Some(0));
+        }
+        let before = sync.services()?;
+        let on = command(&sync, &stale_cache(&sync), &["autostart", "on"])?;
+        let result = with_umask(on, 0o077)?;
+        assert_eq!(result.code, Some(1), "{result:?}");
+        assert_eq!(sync.services()?, before);
+        assert!(!sync.root.join("active-calls").exists());
+        let calls = fs::read_to_string(sync.home.path().join("calls"))?;
+        assert_eq!(calls, "reload\n");
+        assert!(!unit(&sync).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_reload_keeps_the_existing_login_choice() -> io::Result<()> {
+    for enabled in [true, false] {
+        let sync = installed(366)?;
+        let args = ["autostart", "on"];
+        let on = command(&sync, &working(&sync, ""), &args)?;
+        assert_eq!(with_umask(on, 0o022)?.code, Some(0));
+        if !enabled {
+            let wants = sync.home.path().join(WANTS);
+            fs::remove_file(wants.join(format!("{LABEL}.service")))?;
+        }
+        let cases = stale_cache(&sync);
+        let on = command(&sync, &cases, &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(1));
+        assert_eq!(state(&sync, &cases)?, if enabled { ON } else { OFF_NOW });
+        assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+        assert!(sync.services()?.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_failed_systemd_start_keeps_downloads_private() -> io::Result<()> {
     fallback("exit 1", true)
@@ -239,12 +323,15 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
             unit(&sync).display()
         ),
     );
+    let cases = format!(" daemon-reload) echo reload >> \"$HOME/calls\";;\n{cases}");
     let on = command(&sync, &cases, &["autostart", "on"])?;
     let started = with_umask(start, 0o077)?;
     assert_eq!(started.code, Some(0), "{started:?}");
     let first = sync.services()?;
     let enabled = with_umask(on, 0o022)?;
     assert_eq!(enabled.code, Some(0), "{enabled:?}");
+    let calls = fs::read_to_string(sync.home.path().join("calls"))?;
+    assert_eq!(calls, "reload\n");
     sync.settles("not one service", 1)?;
     assert_ne!(sync.services()?, first);
     let text = fs::read_to_string(unit(&sync))?;

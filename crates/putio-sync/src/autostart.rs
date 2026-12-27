@@ -283,8 +283,20 @@ impl Autostart {
     /// Register the service from the next login on. This never starts or ends a daemon.
     pub(crate) fn register(&self, permissions: Permissions) -> Result<Runs, Failure> {
         let runs = self.check()?;
+        #[cfg(target_os = "linux")]
+        let new = !self.file.exists();
         self.save(permissions, false)
             .map_err(|error| self.write_error(error))?;
+        #[cfg(target_os = "linux")]
+        if !manager::reload() {
+            if new {
+                fs::remove_file(&self.file).map_err(|error| self.write_error(error))?;
+            }
+            return Err(Failure::Failed(
+                "Sync could not reload its service. Try again with \"putio-sync autostart on\"."
+                    .into(),
+            ));
+        }
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
         })?;
@@ -318,7 +330,7 @@ impl Autostart {
         }
     }
 
-    pub(crate) fn for_launch(&self, handover: Option<Permissions>) -> Result<Permissions, Failure> {
+    fn for_launch(&self, handover: Option<Permissions>) -> Result<Permissions, Failure> {
         let Some(permissions) = handover else {
             return self.permissions(true);
         };
@@ -362,6 +374,7 @@ impl Autostart {
         if state != State::Outdated && !upgrade {
             return true;
         }
+        let launching = permissions.is_some();
         let permissions = match permissions.map_or_else(|| self.permissions(true), Ok) {
             Ok(permissions) => permissions,
             Err(failure) => {
@@ -380,8 +393,7 @@ impl Autostart {
                 );
             });
         }
-        manager::reload();
-        written.is_ok()
+        written.is_ok() && (launching || manager::reload())
     }
 
     /// End the start at login. A running daemon goes on.
@@ -405,10 +417,21 @@ impl Autostart {
         }
     }
 
-    /// Start the daemon as the login does, so that it starts again after a crash. `false` when
-    /// the system cannot do it now.
-    pub(crate) fn launch(&self, permissions: Permissions) -> bool {
-        self.repair(Some(permissions)) && manager::start(self)
+    /// On failure the caller launches the daemon with the same permissions.
+    pub(crate) fn launch(&self, handover: Option<Permissions>) -> Result<(), Permissions> {
+        let permissions = self.for_launch(handover).map_err(|failure| {
+            eprintln!("Warning: {}", failure.text());
+            handover.unwrap_or_default().private()
+        })?;
+        #[cfg(target_os = "linux")]
+        let registered = handover.is_some() && !permissions.upgrade;
+        #[cfg(target_os = "macos")]
+        let registered = false;
+        // Even a current unit on disk can have an older copy in systemd.
+        if !registered && (!self.repair(Some(permissions)) || !manager::reload()) {
+            return Err(permissions);
+        }
+        manager::start(self).then_some(()).ok_or(permissions)
     }
 }
 
@@ -543,7 +566,9 @@ mod manager {
         }
     }
 
-    pub fn reload() {}
+    pub fn reload() -> bool {
+        true
+    }
 
     pub fn start(service: &Autostart) -> bool {
         let target = target(service);
@@ -812,7 +837,6 @@ mod manager {
     }
 
     pub fn register(_: &Autostart) -> Result<(), Failure> {
-        reload();
         if !quiet(SYSTEMCTL, &["--user", "enable", &unit()]) {
             return Err(Failure::Failed("Sync cannot start at login by itself, because systemd did not accept its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
         }
@@ -845,8 +869,8 @@ mod manager {
         quiet(SYSTEMCTL, &["--user", "disable", &unit()]);
     }
 
-    pub fn reload() {
-        quiet(SYSTEMCTL, &["--user", "daemon-reload"]);
+    pub fn reload() -> bool {
+        ask(SYSTEMCTL, &["--user", "daemon-reload"]).is_some_and(|(ok, _)| ok)
     }
 
     pub fn start(_: &Autostart) -> bool {
