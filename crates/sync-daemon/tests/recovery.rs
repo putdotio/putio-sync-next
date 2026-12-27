@@ -1098,9 +1098,20 @@ fn owner_exit_identifies_fixture_validation_without_printing_credentials() -> io
 
 #[test]
 fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<()> {
+    check_owner_exclusion(Replacement::Manual)?;
+    check_owner_exclusion(Replacement::Automatic)
+}
+
+fn check_owner_exclusion(mode: Replacement) -> io::Result<()> {
     let first = Case::new()?;
     let owner = first.pair()?;
-    first.commit(FIRST, 2)?;
+    let request = match mode {
+        Replacement::Manual => {
+            first.commit(FIRST, 2)?;
+            FIRST.to_owned()
+        }
+        Replacement::Automatic => first_download(&first)?,
+    };
     let lock = first.root.join("owner.lock");
     fs::rename(&lock, first.root.join("held"))?;
     let mut competing = first.spawn()?;
@@ -1112,7 +1123,10 @@ fn copied_journal_and_replaced_lock_cannot_elect_another_owner() -> io::Result<(
         "{reason}"
     );
     assert!(reason.contains("Profile already owned"), "{reason}");
-    assert_eq!(first.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+    assert_eq!(
+        first.status(op(&request, Step::Inspect))?,
+        Outcome::Committed
+    );
     drop(owner);
     let other = Case::new()?;
     fs::copy(first.root.join("held"), other.root.join("owner.lock"))?;
@@ -1154,61 +1168,88 @@ fn a_missing_or_inconsistent_checkpoint_cannot_be_reused() -> io::Result<()> {
     Ok(())
 }
 
+fn download_intent(case: &Case, mode: Replacement) -> io::Result<(Owner, String)> {
+    let owner = case.pair()?;
+    match mode {
+        Replacement::Manual => {
+            assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
+            Ok((owner, FIRST.into()))
+        }
+        Replacement::Automatic => {
+            let request = crash_download(case, owner, "Intent")?;
+            let owner = case.start()?;
+            assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Intent);
+            Ok((owner, request))
+        }
+    }
+}
+
 #[test]
 fn lost_stage_and_verify_replies_cannot_authorize_publication() -> io::Result<()> {
+    check_lost_replies(Replacement::Manual)?;
+    check_lost_replies(Replacement::Automatic)
+}
+
+fn check_lost_replies(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let mut owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
+    let (mut owner, request) = download_intent(&case, mode)?;
     for (step, phase, outcome) in [
         (Step::Stage, "Staged", Outcome::Staged),
         (Step::Verify, "Verified", Outcome::Verified),
     ] {
-        assert!(case.call(commit(FIRST)).is_err());
-        case.crash(owner, phase, op(FIRST, step))?;
+        assert!(case.call(commit(&request)).is_err());
+        case.crash(owner, phase, op(&request, step))?;
         owner = case.start()?;
         let snapshot = case.call(Command::Snapshot)?;
         for _ in 0..2 {
-            assert_eq!(case.status(op(FIRST, step))?, outcome);
+            assert_eq!(case.status(op(&request, step))?, outcome);
             assert!(!case.local.join(MOVIE).try_exists()?);
         }
         assert_eq!(snapshot.cursor, case.call(Command::Snapshot)?.cursor);
     }
-    case.crash(owner, "Publishing", commit(FIRST))?;
+    case.crash(owner, "Publishing", commit(&request))?;
     let _next = case.start()?;
     assert_eq!(
-        case.status(op(FIRST, Step::Cancel)).unwrap_err().kind(),
+        case.status(op(&request, Step::Cancel)).unwrap_err().kind(),
         io::ErrorKind::Other
     );
-    assert_eq!(case.status(commit(FIRST))?, Outcome::Recovered);
+    assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     Ok(())
 }
 
 #[test]
 fn allocation_without_a_receipt_never_claims_an_existing_stage() -> io::Result<()> {
+    check_unreceipted_stage(Replacement::Manual)?;
+    check_unreceipted_stage(Replacement::Automatic)
+}
+
+fn check_unreceipted_stage(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.call(prepare(FIRST, 2))?;
+    let (owner, request) = download_intent(&case, mode)?;
     let inspect = || {
-        case.call(op(FIRST, Step::Inspect))
+        case.call(op(&request, Step::Inspect))
             .map(|reply| reply.warning)
     };
     assert_eq!(inspect()?, None);
-    case.crash(owner, "Created", op(FIRST, Step::Stage))?;
+    case.crash(owner, "Created", op(&request, Step::Stage))?;
     let _next = case.start()?;
-    let stage = case.root.join(format!("{FIRST}.stage"));
+    let stage = case.root.join(format!("{request}.stage"));
     assert_eq!(fs::read(&stage)?, b"");
     assert!(inspect()?.unwrap().contains("Cancel this request"));
-    let message = case.call(op(FIRST, Step::Stage)).unwrap_err().to_string();
+    let message = case
+        .call(op(&request, Step::Stage))
+        .unwrap_err()
+        .to_string();
     assert!(message.contains("Cancel this request and retry with a new request ID."));
-    assert!(!message.contains(&format!("{FIRST}.stage")));
+    assert!(!message.contains(&format!("{request}.stage")));
     fs::write(&stage, b"preserve")?;
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
     case.commit(SECOND, 2)?;
     assert_eq!(fs::read(&stage)?, b"preserve");
     let retained = inspect()?.unwrap();
     assert!(retained.contains("may still use disk space"));
-    assert!(!retained.contains(FIRST));
+    assert!(!retained.contains(request.as_str()));
     assert_eq!(case.call(op(SECOND, Step::Inspect))?.warning, None);
     fs::rename(&stage, case.root.join("saved"))?;
     assert_eq!(inspect()?, None);
@@ -1933,9 +1974,13 @@ fn refuse_changes_before_staging_and_at_the_exclusive_rename() -> io::Result<()>
 
 #[test]
 fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
+    check_paused_publication(Replacement::Manual)?;
+    check_paused_publication(Replacement::Automatic)
+}
+
+fn check_paused_publication(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let owner = case.pair()?;
-    case.verify(FIRST, 2)?;
+    let (owner, request) = verified_for_cancel(&case, mode)?;
     let pause = |revision, paused| Command::Pause {
         account: 7,
         revision,
@@ -1945,14 +1990,17 @@ fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
     case.call(pause(2, true))?;
     drop(owner);
     let _owner = case.start()?;
-    assert!(case.call(commit(FIRST)).is_err());
+    assert!(case.call(commit(&request)).is_err());
     case.call(Command::Stop)?;
     case.call(Command::Start)?;
     assert!(case.plan().is_err());
     case.call(pause(3, false))?;
-    assert!(case.call(commit(FIRST)).is_err());
+    match mode {
+        Replacement::Manual => assert!(case.call(commit(&request)).is_err()),
+        Replacement::Automatic => assert!(case.call(rescan_films()).is_err()),
+    }
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
     Ok(())
 }
 
