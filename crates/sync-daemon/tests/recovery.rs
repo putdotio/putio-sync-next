@@ -50,7 +50,9 @@ fn first_download(case: &Case) -> io::Result<String> {
 
 fn crash_download(case: &Case, owner: Owner, phase: &str) -> io::Result<String> {
     case.crash(owner, phase, rescan_films())?;
-    Ok(case.latest_download()?.id)
+    let saved = case.latest_download()?;
+    assert_eq!(serde_json::to_value(&saved)?["download"], "Rescan");
+    Ok(saved.id)
 }
 
 fn prepare(request: &str, remote: u64) -> Command {
@@ -1267,31 +1269,30 @@ fn partial_stage_requires_a_verified_prefix_before_resuming_or_cleaning_up() -> 
         let owner = case.pair()?;
         let bytes: Vec<u8> = (0..100).collect();
         case.files(&[(2, MOVIE, &bytes)])?;
-        case.call(prepare(FIRST, 2))?;
-        case.crash(owner, "Allocated", op(FIRST, Step::Stage))?;
-        let stage = case.root.join(format!("{FIRST}.stage"));
+        let request = crash_download(&case, owner, "Allocated")?;
+        let stage = case.root.join(format!("{request}.stage"));
         let inode = stage.metadata()?.ino();
         fs::write(&stage, &bytes[..68])?;
         let stopped = case.start()?;
         case.call(Command::Stop)?;
         drop(stopped);
         let _restart = case.start()?;
-        assert!(case.call(op(FIRST, Step::Stage)).is_err());
+        assert!(case.call(op(&request, Step::Stage)).is_err());
         assert_eq!(fs::read(&stage)?, &bytes[..68]);
         assert!(!case.local.join(MOVIE).try_exists()?);
         case.call(Command::Start)?;
         let step = if cancel { Step::Cancel } else { Step::Stage };
         fs::write(&stage, &bytes[1..69])?;
-        assert!(case.call(op(FIRST, step)).is_err());
+        assert!(case.call(op(&request, step)).is_err());
         assert_eq!(fs::read(&stage)?, &bytes[1..69]);
         fs::write(&stage, &bytes[..68])?;
         if cancel {
-            assert_eq!(case.status(op(FIRST, step))?, Outcome::Cancelled);
+            assert_eq!(case.status(op(&request, step))?, Outcome::Cancelled);
             assert!(!case.local.join(MOVIE).try_exists()?);
         } else {
-            assert_eq!(case.status(op(FIRST, step))?, Outcome::Staged);
-            case.call(op(FIRST, Step::Verify))?;
-            case.call(commit(FIRST))?;
+            assert_eq!(case.status(op(&request, step))?, Outcome::Staged);
+            case.call(op(&request, Step::Verify))?;
+            case.call(commit(&request))?;
             assert_eq!(fs::read(case.local.join(MOVIE))?, bytes);
             assert_eq!(case.local.join(MOVIE).metadata()?.ino(), inode);
             assert!(case.plan()?.is_empty());
