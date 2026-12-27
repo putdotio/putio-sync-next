@@ -450,7 +450,14 @@ impl Profile {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 start_new(root, &lock)?;
-                (0, String::new(), Bindings::default(), None, None, Vec::new())
+                (
+                    0,
+                    String::new(),
+                    Bindings::default(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
             }
             Err(error)
                 if !is_lasting(&error)

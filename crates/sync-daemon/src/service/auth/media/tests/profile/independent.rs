@@ -11,7 +11,6 @@ struct Download {
     id: FileId,
     name: &'static str,
     bytes: &'static [u8],
-    request: &'static str,
 }
 
 const PREVIOUS: Download = Download {
@@ -20,7 +19,6 @@ const PREVIOUS: Download = Download {
     id: FileId::new(41),
     name: "previous.bin",
     bytes: b"previous",
-    request: "11111111111111111111111111111111",
 };
 const FILM: Download = Download {
     pair: "films",
@@ -28,7 +26,6 @@ const FILM: Download = Download {
     id: FILE,
     name: NAME,
     bytes: DATA,
-    request: REQUEST,
 };
 const TRACK: Download = Download {
     pair: "music",
@@ -36,7 +33,6 @@ const TRACK: Download = Download {
     id: FileId::new(43),
     name: NAME,
     bytes: b"12345678",
-    request: "33333333333333333333333333333333",
 };
 
 impl Transport for Download {
@@ -131,23 +127,23 @@ fn serve_downloads(exercise: impl FnOnce(SocketAddr, &[u8]) -> io::Result<()>) -
 }
 
 impl Download {
-    fn prepare(self, pair: &Pair) -> io::Result<()> {
-        pair.begin(self.pair, self.id, self.request)
+    fn prepare(self, pair: &Pair) -> io::Result<String> {
+        pair.begin(self.pair, self.id)
     }
 
-    fn commit(self, pair: &Pair, staged: Outcome) -> io::Result<Receipt> {
+    fn commit(self, pair: &Pair, request: &str, staged: Outcome) -> io::Result<Receipt> {
         let Outcome::Staged(receipt) = staged else {
             panic!("expected staged file");
         };
         let target = pair.root.with_file_name(self.pair).join(self.name);
         assert!(!target.try_exists()?);
         assert_eq!(
-            pair.advance_request(self.request, Goal::Verify)?,
+            pair.advance_request(request, Goal::Verify)?,
             Outcome::Verified(receipt)
         );
         assert!(!target.try_exists()?);
         assert_eq!(
-            pair.advance_request(self.request, Goal::Commit)?,
+            pair.advance_request(request, Goal::Commit)?,
             Outcome::Committed(receipt)
         );
         assert_eq!(target.metadata()?.ino(), receipt.identity);
@@ -156,7 +152,7 @@ impl Download {
     }
 }
 
-fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
+fn unavailable(pair: &Pair, id: &str, allocated: Receipt) -> io::Result<()> {
     let mut profile = pair.open()?;
     let cursor = profile.runtime()?;
     let (_, states) = profile.folders(&pair.catalog)?;
@@ -185,7 +181,7 @@ fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
     let error = profile
         .stage_with(
             7,
-            REQUEST,
+            id,
             pair.now.get(),
             || pair.read(),
             |_, _, _| panic!("download for unavailable root"),
@@ -194,7 +190,7 @@ fn unavailable(pair: &Pair, allocated: Receipt) -> io::Result<()> {
         .unwrap_err();
     assert_eq!(&error.to_string(), reason);
     assert_eq!(
-        profile.operation(7, REQUEST)?.outcome,
+        profile.operation(7, id)?.outcome,
         Outcome::Allocated(allocated.identity)
     );
     assert_eq!(profile.runtime()?, cursor);
@@ -214,12 +210,12 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
         .build()?;
     let account = runtime.block_on(api([]).account()).unwrap();
     serve_downloads(|addr, der| {
-        let stage = |file: Download| -> io::Result<Outcome> {
+        let stage = |file: Download, request: &str| -> io::Result<Outcome> {
             let mut profile = pair.open()?;
             let mut media = Media::loopback(addr, der, profile.deadlines())?;
             let op = profile.stage_with(
                 account.user_id,
-                file.request,
+                request,
                 pair.now.get(),
                 || pair.read(),
                 |op, offset, stage| {
@@ -238,14 +234,14 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
             Ok(op.outcome)
         };
 
-        PREVIOUS.prepare(&pair)?;
-        let previous = PREVIOUS.commit(&pair, stage(PREVIOUS)?)?;
-        FILM.prepare(&pair)?;
+        let previous_id = PREVIOUS.prepare(&pair)?;
+        let previous = PREVIOUS.commit(&pair, &previous_id, stage(PREVIOUS, &previous_id)?)?;
+        let id = FILM.prepare(&pair)?;
         assert_eq!(
-            stage(FILM).unwrap_err().kind(),
+            stage(FILM, &id).unwrap_err().kind(),
             ErrorKind::ConnectionAborted
         );
-        let op = pair.open()?.operation(7, REQUEST)?;
+        let op = pair.open()?.operation(7, &id)?;
         pair.now.set(op.retry.expect("missing film retry").after);
         let Outcome::Allocated(allocated) = op.outcome else {
             panic!("lost allocation");
@@ -256,10 +252,10 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
         assert!(!pair.target.try_exists()?);
 
         fs::rename(films, &away)?;
-        unavailable(&pair, allocated)?;
+        unavailable(&pair, &id, allocated)?;
         assert!(!films.try_exists()?);
-        TRACK.prepare(&pair)?;
-        let track = TRACK.commit(&pair, stage(TRACK)?)?;
+        let track_id = TRACK.prepare(&pair)?;
+        let track = TRACK.commit(&pair, &track_id, stage(TRACK, &track_id)?)?;
         assert!(!films.try_exists()?);
         assert_eq!(fs::read(&prefix)?, b"abc");
         assert_eq!(
@@ -269,12 +265,12 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
 
         fs::create_dir(films)?;
         assert_ne!(films.metadata()?.ino(), identity);
-        unavailable(&pair, allocated)?;
+        unavailable(&pair, &id, allocated)?;
         assert_eq!(films.read_dir()?.count(), 0);
         fs::remove_dir(films)?;
         fs::rename(&away, films)?;
         assert_eq!(films.metadata()?.ino(), identity);
-        assert_eq!(FILM.commit(&pair, stage(FILM)?)?, allocated);
+        assert_eq!(FILM.commit(&pair, &id, stage(FILM, &id)?)?, allocated);
         assert!(!prefix.try_exists()?);
 
         let profile = pair.open()?;
@@ -283,8 +279,12 @@ fn offline_pair_keeps_its_prefix_while_an_independent_pair_commits() -> io::Resu
         }
         let cursor = profile.runtime()?;
         drop(profile);
-        for (file, receipt) in [(PREVIOUS, previous), (FILM, allocated), (TRACK, track)] {
-            assert_eq!(stage(file)?, Outcome::Committed(receipt));
+        for (file, request, receipt) in [
+            (PREVIOUS, previous_id, previous),
+            (FILM, id, allocated),
+            (TRACK, track_id, track),
+        ] {
+            assert_eq!(stage(file, &request)?, Outcome::Committed(receipt));
         }
         assert_eq!(pair.open()?.runtime()?, cursor);
         assert_eq!(fs::read(films.join(PREVIOUS.name))?, PREVIOUS.bytes);

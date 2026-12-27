@@ -1389,22 +1389,12 @@ impl Pair {
         }
         Ok(())
     }
-
-    /// Prepare a request by hand and download its bytes.
-    fn by_hand(id: &str) -> io::Result<Self> {
-        let mut pair = Pair::new(&[(2, "a", b"new")])?;
-        let (source, revision) = (pair.source()?, pair.profile.current()?.0);
-        let profile = &mut pair.profile;
-        profile.prepare_local(&source, revision, "films", 2, id, |_| Ok(()))?;
-        Ok(pair)
-    }
 }
 
 /// The free-space check counts only pending requests, so a request that reserves space must
 /// never be missing from them.
 #[test]
 fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
-    use super::super::stage::REQUEST;
     let mut audit = Audit::default();
     for (replaces, only) in [
         (false, &[Boundary::Publishing][..]),
@@ -1488,38 +1478,43 @@ fn every_request_that_reserves_space_is_pending() -> io::Result<()> {
     assert_eq!(audit.check(&pair)?, 0);
     audit.restart(pair)?;
 
-    let mut pair = Pair::by_hand(REQUEST)?;
+    let files = [(2, "a", &b"new"[..])];
+    let mut pair = Pair::new(&files)?;
+    let request = pair.request(2)?;
     assert_eq!(audit.check(&pair)?, 3);
-    drop(pair.fetch(REQUEST, b"n")?);
+    drop(pair.fetch(&request, b"n")?);
     let source = pair.source()?;
     let stop = fail_at(Boundary::CleanupPending);
     let read = || Ok(source.clone());
-    assert!(pair.profile.cancel(7, REQUEST, read, stop).is_err());
+    assert!(pair.profile.cancel(7, &request, read, stop).is_err());
     assert_eq!(audit.check(&pair)?, 0);
     pair = audit.restart(pair)?;
-    pair.profile.cancel(7, REQUEST, read, |_| Ok(()))?;
+    pair.profile.cancel(7, &request, read, |_| Ok(()))?;
     audit.restart(pair)?;
 
     for step in [Boundary::Ambiguous, Boundary::Installed] {
-        let mut pair = Pair::by_hand(REQUEST)?;
-        let fetched = pair.fetch(REQUEST, b"new")?;
+        let mut pair = Pair::new(&files)?;
+        let request = pair.request(2)?;
+        let source = pair.source()?;
+        let read = || Ok(source.clone());
+        let fetched = pair.fetch(&request, b"new")?;
         let now = SystemTime::now();
         pair.profile.finish_fetch(fetched, now, |_| Ok(()))?;
         let profile = &mut pair.profile;
-        profile.advance(7, REQUEST, Goal::Verify, now, read, |_| Ok(()))?;
-        let failed = profile.advance(7, REQUEST, Goal::Commit, now, read, fail_at(step));
+        profile.advance(7, &request, Goal::Verify, now, read, |_| Ok(()))?;
+        let failed = profile.advance(7, &request, Goal::Commit, now, read, fail_at(step));
         assert!(failed.is_err());
         pair = audit.restart(pair)?;
         if step == Boundary::Installed {
-            assert!(matches!(pair.commit(REQUEST)?, Outcome::Recovered(_)));
+            assert!(matches!(pair.commit(&request)?, Outcome::Recovered(_)));
             pair = audit.restart(pair)?;
             std::fs::remove_file(pair.local.join("a"))?;
             pair.survey()?;
         } else {
             let stop = fail_at(Boundary::RollingBack);
-            assert!(pair.profile.rollback(7, REQUEST, stop).is_err());
+            assert!(pair.profile.rollback(7, &request, stop).is_err());
             pair = audit.restart(pair)?;
-            pair.profile.rollback(7, REQUEST, |_| Ok(()))?;
+            pair.profile.rollback(7, &request, |_| Ok(()))?;
         }
         audit.restart(pair)?;
     }
@@ -1535,6 +1530,17 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     use crate::profile::journal::tests::directory_sync::{fail, failed, set_broken};
     let mut audit = Audit::default();
 
+    fn cancel(pair: &mut Pair, request: &str, audit: &mut Audit) -> io::Result<()> {
+        let source = pair.source()?;
+        let cancelled = fail(|| {
+            pair.profile
+                .cancel(7, request, || Ok(source.clone()), |_| Ok(()))
+        });
+        assert!(failed(&cancelled.unwrap_err()));
+        assert_eq!(audit.check(pair)?, 0);
+        Ok(())
+    }
+
     let mut pair = Pair::new(&FILES)?;
     let (source, revision) = (pair.source()?, pair.profile.current()?.0);
     let profile = &mut pair.profile;
@@ -1542,12 +1548,18 @@ fn a_saved_request_counts_although_its_commit_failed() -> io::Result<()> {
     assert!(failed(&fail(&mut prepare).unwrap_err()));
     assert_eq!(prepare()?.outcome, Outcome::Intent);
     assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
-    let cancelled = fail(|| {
-        pair.profile
-            .cancel(7, REQUEST, || Ok(source.clone()), |_| Ok(()))
-    });
-    assert!(failed(&cancelled.unwrap_err()));
-    assert_eq!(audit.check(&pair)?, 0);
+    cancel(&mut pair, REQUEST, &mut audit)?;
+
+    let mut pair = Pair::new(&FILES[..1])?;
+    assert!(failed(&fail(|| pair.request(2)).unwrap_err()));
+    let pending: Vec<_> = pair.profile.journal.pending_requests().cloned().collect();
+    let [request] = pending.as_slice() else {
+        panic!("{pending:?}");
+    };
+    assert_eq!(pair.profile.operation(7, request)?.outcome, Outcome::Intent);
+    assert_eq!(audit.check(&pair)?, FILES[0].2.len() as u64);
+    assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+    cancel(&mut pair, request, &mut audit)?;
 
     let mut pair = Pair::new(&FILES)?;
     let requested = fail(|| pair.request(2));
