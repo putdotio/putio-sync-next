@@ -7,9 +7,10 @@ use super::{Change, Operation, Outcome, Profile, stale};
 use crate::folders::{Reading, Stamp};
 use crate::planner::Receipt;
 use rustix::fs::{AtFlags, Mode, OFlags, openat, statat, unlinkat};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,10 +29,19 @@ const SAVES: usize = 4;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditedVersion {
     pub account: u64,
-    pub pair: String,
+    pub pair: Option<String>,
     /// The file that the update replaced, below the paired folder.
     pub path: PathBuf,
     pub copy: PathBuf,
+    pub staged: bool,
+}
+
+struct Edit {
+    stamp: Option<Stamp>,
+    folder: (u64, u64),
+    root: Vec<u8>,
+    remote: u64,
+    version: EditedVersion,
 }
 
 struct Worker {
@@ -45,8 +55,9 @@ struct Worker {
 pub(in crate::profile) struct Cleaning {
     last: Option<SystemTime>,
     queue: VecDeque<String>,
+    pub(super) retained: BTreeSet<String>,
     worker: Option<Worker>,
-    edited: BTreeMap<String, (Option<Stamp>, EditedVersion)>,
+    edited: BTreeMap<String, Edit>,
     #[cfg(test)]
     gate: Option<tests::Gate>,
 }
@@ -81,6 +92,13 @@ impl Drop for Cleaning {
 }
 
 impl Operation {
+    pub(in crate::profile) fn retained(&self) -> bool {
+        self.automatic()
+            && matches!(self.change, Change::Replace(_))
+            && self.outcome == Outcome::Dropped
+            && !self.reclaimable()
+    }
+
     /// The version that this finished automatic update replaced, and when Sync first saw it.
     pub(in crate::profile) fn replaced_version(&self) -> Option<(Receipt, Option<SystemTime>)> {
         match (&self.change, self.outcome) {
@@ -102,7 +120,7 @@ enum Found {
     /// Seen for the first time.
     New,
     Edited(Option<Stamp>),
-    Expired(File),
+    Read(File),
 }
 
 impl Profile {
@@ -127,20 +145,26 @@ impl Profile {
         }
         if self.cleaning.begin(now) {
             self.cleaning.queue = self.journal.previous().into();
+            self.cleaning.retained.extend(self.journal.retained(None));
         }
         let mut saves = 0;
         for _ in 0..LOOKS {
-            let Some(request) = self.cleaning.queue.pop_front() else {
+            let Some(request) = self.cleaning.retained.pop_first().or_else(|| self.cleaning.queue.pop_front()) else {
                 return Ok(false);
             };
             let mut op = self.journal.get(&request)?.ok_or_else(stale)?;
-            match self.find_previous(&op, now) {
+            let found = if op.retained() {
+                self.inspect_retained(&op)
+            } else {
+                self.find_previous(&op, now)
+            };
+            match found {
                 Ok(Found::Unreachable) => (),
                 Ok(Found::Kept) => {
-                    self.cleaning.edited.remove(&request);
+                    self.cleaning.edited.remove(&op.backup());
                 }
                 Ok(Found::New) => {
-                    self.cleaning.edited.remove(&request);
+                    self.cleaning.edited.remove(&op.backup());
                     op.replaced_at = Some(now);
                     self.journal.annotate(&op)?;
                     saves += 1;
@@ -149,11 +173,11 @@ impl Profile {
                     }
                 }
                 Ok(Found::Missing) => {
-                    self.cleaning.edited.remove(&request);
+                    self.cleaning.edited.remove(&op.backup());
                     self.journal.forget_previous(&request);
                 }
-                Ok(Found::Edited(stamp)) => self.keep_edited(&op, stamp)?,
-                Ok(Found::Expired(mut file)) => {
+                Ok(Found::Edited(stamp)) => self.keep_edited(&op, stamp, false)?,
+                Ok(Found::Read(mut file)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let stop = Arc::clone(&cancel);
                     let reader = std::thread::Builder::new().name("previous".into());
@@ -182,10 +206,72 @@ impl Profile {
 
     /// The copies of this account that a program edited after an update replaced them, as far as
     /// the last pass knows.
-    pub fn edited_versions(&self, account: u64) -> impl Iterator<Item = &EditedVersion> {
-        let edited = self.cleaning.edited.values().map(|(_, edited)| edited);
-        let edited = edited.filter(move |edited| edited.account == account);
-        edited.filter(|edited| edited.copy.symlink_metadata().is_ok())
+    pub fn edited_versions(&self, account: u64) -> impl Iterator<Item = EditedVersion> {
+        self.cleaning.edited.values().filter_map(move |edit| {
+            let version = &edit.version;
+            if version.account != account {
+                return None;
+            }
+            let folder = version.copy.parent()?.symlink_metadata().ok()?;
+            if (folder.dev(), folder.ino()) != edit.folder {
+                return None;
+            }
+            version.copy.symlink_metadata().ok()?;
+            let mut version = version.clone();
+            let pair = version.pair.as_ref()?;
+            let root = self.bindings.root(account, pair).and_then(|root| root.key().ok());
+            let settings = Self::saved_settings(&self.active, account).ok()?;
+            if root.as_ref() != Some(&edit.root)
+                || settings.pairs.get(pair).is_none_or(|p| p.remote != edit.remote)
+            {
+                version.pair = None;
+            }
+            Some(version)
+        })
+    }
+
+    /// Recovery can leave either file in private storage. Neither is eligible for deletion.
+    fn inspect_retained(&mut self, op: &Operation) -> io::Result<Found> {
+        let Change::Replace(old) = op.change else {
+            return Err(stale());
+        };
+        let Some(folder) = self.private_folder(op)? else {
+            return Ok(Found::Unreachable);
+        };
+        let mut present = false;
+        for (name, staged) in [(op.backup(), false), (op.stage(), true)] {
+            let entry = match statat(&folder, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {
+                    self.cleaning.edited.remove(&name);
+                    continue;
+                }
+                entry => entry?,
+            };
+            present = true;
+            let stamp = Stamp::of(&entry);
+            let expected = if staged { op.content } else { old.content.version };
+            if stamp.is_some_and(|stamp| stamp.size == expected.size) {
+                let Some(reading) = self.seen.reading(&folder, &name)? else {
+                    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+                    return Ok(Found::Read(openat(&folder, name, flags, Mode::empty())?.into()));
+                };
+                // A dropped request retains only the listed size and CRC of the download.
+                let unchanged = if staged {
+                    reading.content.version == expected
+                } else {
+                    reading.receipt() == old
+                };
+                if unchanged {
+                    self.cleaning.edited.remove(&name);
+                    continue;
+                }
+            }
+            self.keep_edited(op, stamp, staged)?;
+        }
+        if !present && matches!(self.private_folder(op), Ok(Some(_))) {
+            self.journal.forget_retained(op)?;
+        }
+        Ok(Found::Unreachable)
     }
 
     fn find_previous(&self, op: &Operation, now: SystemTime) -> io::Result<Found> {
@@ -204,10 +290,10 @@ impl Profile {
             entry => entry?,
         };
         let stamp = Stamp::of(&entry);
-        let known = self.cleaning.edited.get(&op.id);
+        let known = self.cleaning.edited.get(&name);
         let same =
             |stamp: &Stamp| entry.st_ino == old.identity && stamp.size == old.content.version.size;
-        if !stamp.as_ref().is_some_and(same) || known.is_some_and(|(at, _)| *at == stamp) {
+        if !stamp.as_ref().is_some_and(same) || known.is_some_and(|edit| edit.stamp == stamp) {
             return Ok(Found::Edited(stamp));
         }
         let Some(at) = at else {
@@ -218,7 +304,7 @@ impl Profile {
         }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file = openat(&folder, name, flags, Mode::empty())?;
-        Ok(Found::Expired(file.into()))
+        Ok(Found::Read(file.into()))
     }
 
     /// Delete a version that was read in full, if it is still that file in the recorded folder.
@@ -241,13 +327,18 @@ impl Profile {
                 return Ok(());
             }
         };
+        if op.retained() {
+            self.seen.learn(reading);
+            self.cleaning.retained.insert(request);
+            return Ok(());
+        }
         let Some((old, Some(at))) = op.replaced_version() else {
             return Ok(());
         };
         if reading.receipt() != old {
-            return self.keep_edited(&op, Some(reading.stamp));
+            return self.keep_edited(&op, Some(reading.stamp), false);
         }
-        self.cleaning.edited.remove(&request);
+        self.cleaning.edited.remove(&op.backup());
         let deleted = match self.private_folder(&op) {
             Ok(Some(folder)) if expired(at, now) => {
                 delete_unchanged(&folder, &op.backup(), &reading)
@@ -262,25 +353,35 @@ impl Profile {
         Ok(())
     }
 
-    fn keep_edited(&mut self, op: &Operation, stamp: Option<Stamp>) -> io::Result<()> {
+    fn keep_edited(&mut self, op: &Operation, stamp: Option<Stamp>, staged: bool) -> io::Result<()> {
         let account = op.directory.account;
+        let (directory, identity) = op.root();
+        let owner = self.journal.scratch(&self.root)?;
         let folder = match &op.staging {
-            None => self.root.clone(),
+            None => (owner, self.root.clone()),
             Some(staging) => {
-                let settings = Self::saved_settings(&self.active, account)?;
-                let Some(pair) = settings.pairs.get(&op.directory.pair) else {
+                let Some((root, path)) = self.known_root(&directory, identity)? else {
                     return Ok(());
                 };
-                pair.local.join(staging.name())
+                (staging.open(&root, &owner)?, path.join(staging.name()))
             }
         };
-        let edited = EditedVersion {
+        let meta = folder.0.metadata()?;
+        let name = if staged { op.stage() } else { op.backup() };
+        let version = EditedVersion {
             account,
-            pair: op.directory.pair.clone(),
+            pair: Some(op.directory.pair.clone()),
             path: op.local_path(),
-            copy: folder.join(op.backup()),
+            copy: folder.1.join(&name),
+            staged,
         };
-        self.cleaning.edited.insert(op.id.clone(), (stamp, edited));
+        self.cleaning.edited.insert(name, Edit {
+            stamp,
+            folder: (meta.dev(), meta.ino()),
+            root: identity.to_vec(),
+            remote: directory.parent,
+            version,
+        });
         Ok(())
     }
 }
@@ -302,7 +403,7 @@ fn delete_unchanged(folder: &File, name: &str, reading: &Reading) -> io::Result<
 fn report(op: &Operation, error: &io::Error) {
     let path = op.local_path();
     eprintln!(
-        "Cannot delete the previous version of {}: {error}",
+        "Cannot check the private copy of {}: {error}",
         path.display()
     );
 }

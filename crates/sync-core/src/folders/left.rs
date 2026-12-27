@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Left {
     pub account: u64,
-    local: PathBuf,
+    pub(crate) local: PathBuf,
     #[cfg_attr(target_os = "linux", serde(flatten, with = "super::local::saved_root"))]
     root: Root,
     staging: Staging,
@@ -130,7 +130,7 @@ impl Bindings {
         profile: &Path,
         accounts: &Accounts,
         (account, marker, identity): (u64, &str, &[u8]),
-    ) -> io::Result<Option<File>> {
+    ) -> io::Result<Option<(File, PathBuf)>> {
         for (name, binding) in self.0.get(&account).into_iter().flatten() {
             let pair = accounts.get(&account).and_then(|all| all.pairs.get(name));
             if let Some(pair) = pair
@@ -138,7 +138,7 @@ impl Bindings {
                 && binding.root.key()? == identity
             {
                 let (_, dir) = Root::inspect(&pair.local, profile, Some(&binding.root))?;
-                return Ok(Some(dir));
+                return Ok(Some((dir, pair.local.clone())));
             }
         }
         Ok(None)

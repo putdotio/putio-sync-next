@@ -108,6 +108,8 @@ pub(super) struct Downloads {
     reclaimable: BTreeSet<String>,
     /// Finished updates that can still hold the version that they replaced.
     previous: BTreeSet<String>,
+    /// Interrupted updates whose private files can still receive writes.
+    retained: BTreeSet<String>,
     /// Deleted files that the user wants back, and the age of the listing that showed them.
     restoring: BTreeMap<u64, Age>,
 }
@@ -151,7 +153,9 @@ impl Downloads {
                 self.reclaimable.insert(op.id.clone());
             }
             Outcome::Dropped => {
-                self.reclaimable.remove(&op.id);
+                if !self.reclaimable.remove(&op.id) && op.retained() {
+                    self.retained.insert(op.id.clone());
+                }
             }
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
@@ -933,6 +937,20 @@ impl Journal {
         for pair in self.downloads.values_mut() {
             pair.previous.remove(id);
         }
+    }
+
+    pub(super) fn retained(&self, key: Option<&[u8]>) -> impl Iterator<Item = String> {
+        self.downloads
+            .iter()
+            .filter(move |(scope, _)| key.is_none_or(|key| key == scope.as_slice()))
+            .flat_map(|(_, pair)| pair.retained.iter().cloned())
+    }
+
+    pub(super) fn forget_retained(&mut self, op: &Operation) -> io::Result<()> {
+        if let Some(pair) = self.downloads.get_mut(&op.pair_key()?) {
+            pair.retained.remove(&op.id);
+        }
+        Ok(())
     }
 
     /// Whether a finished download ever lived in this folder.

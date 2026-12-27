@@ -64,7 +64,7 @@ pub(super) fn held(
 
 fn edited(profile: &Profile) -> Vec<EditedVersion> {
     assert_eq!(profile.edited_versions(8).count(), 0);
-    profile.edited_versions(7).cloned().collect()
+    profile.edited_versions(7).collect()
 }
 
 /// Work like the daemon until the pass ends.
@@ -100,6 +100,7 @@ fn retained_after_both_versions_changed_and_the_pair_left() -> io::Result<()> {
     for _ in 0..2 {
         pass(&mut pair.profile, SystemTime::now())?;
         assert_eq!(edited(&pair.profile)[0].copy, copy);
+        assert_eq!(edited(&pair.profile)[0].pair, None);
         assert_eq!(fs::read(&copy)?, b"own");
         assert_eq!(fs::read(pair.local.join("a"))?, b"mine");
         pair = pair.reopen()?;
@@ -135,6 +136,7 @@ fn retained_after_a_late_edit_of_either_private_file() -> io::Result<()> {
             pass(&mut pair.profile, now)?;
             assert_eq!(crate::folders::READS.get(), reads);
             assert_eq!(edited(&pair.profile)[0].copy, copy);
+            assert_eq!(edited(&pair.profile)[0].staged, stage);
             assert_eq!(fs::read(&file)?, b"mine");
             fs::write(&copy, &original)?;
             pass(&mut pair.profile, now + 2 * DAYS_30)?;
@@ -158,6 +160,7 @@ fn retained_on_the_original_drive_after_name_reuse() -> io::Result<()> {
     let mut pair = pair.reopen()?;
     pass(&mut pair.profile, at + DAY)?;
     assert_eq!(edited(&pair.profile)[0].copy, copy);
+    assert_eq!(edited(&pair.profile)[0].pair, None);
     let away = pair.local.with_file_name("away");
     fs::rename(&pair.local, away)?;
     fs::create_dir_all(copy.parent().unwrap())?;
@@ -314,7 +317,8 @@ fn an_edited_copy_is_kept_and_named() -> io::Result<()> {
             fs::write(&copy, bytes)?;
             let named = EditedVersion {
                 account: 7,
-                pair: "films".into(),
+                pair: Some("films".into()),
+                staged: false,
                 path: "a".into(),
                 copy: copy.clone(),
             };
