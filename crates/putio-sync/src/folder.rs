@@ -315,10 +315,10 @@ fn once_open(
     limit: Duration,
     mut ask: impl FnMut() -> Result<Answer, Failure>,
 ) -> Result<Answer, Failure> {
-    fn waiting(reason: &Refusal) -> Option<&Path> {
+    fn waiting(reason: &Refusal) -> Option<String> {
         match reason {
-            Refusal::Waiting { path, .. } => Some(path),
-            Refusal::Pair { reason, .. } => waiting(reason),
+            Refusal::Waiting { path, .. } => Some(path.display().to_string()),
+            Refusal::Pair { name, reason } => Some(format!("{name}: {}", waiting(reason)?)),
             _ => None,
         }
     }
@@ -342,7 +342,7 @@ fn once_open(
         let text = if cfg!(target_os = "macos") {
             "macOS may ask about \"sync-daemon\" on the screen. Waiting for your answer...".into()
         } else {
-            let folder = one_line(&path.to_string_lossy());
+            let folder = one_line(&path);
             format!("{folder} {NOT_OPEN} Waiting for the drive or network share...")
         };
         if told != text {
@@ -537,14 +537,16 @@ pub fn remove(service: &Service, name: &str, yes: bool) -> Result<(), Failure> {
 
 #[test]
 fn a_wait_for_a_folder_ends_with_its_reason() {
-    let seen = once_open(Duration::ZERO, || {
+    let mut asked = 0;
+    let seen = once_open(Duration::from_millis(700), || {
+        asked += 1;
         Ok(Answer::Refused(Refusal::Waiting {
             path: "/films".into(),
             advice: "Check the drive.".into(),
         }))
     });
     let text = "/films does not open yet. Check the drive. Then run the same command again. Nothing changed in 0 minutes.";
-    assert_eq!(seen, Err(failed(text)));
+    assert_eq!((seen, asked), (Err(failed(text)), 3));
     let file = Refusal::NotFolder {
         path: "/films does not open yet.".into(),
     };

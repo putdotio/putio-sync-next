@@ -558,6 +558,9 @@ impl Preview {
         if plan.rebind {
             for (name, pair) in &previous.pairs {
                 let other = |error: io::Error| {
+                    if is_waiting(&error) {
+                        return named(name, &error);
+                    }
                     let why = advice(&error, &pair.local).unwrap_or_else(|| error.to_string());
                     let text = format!("{name}: {why}");
                     forbid(

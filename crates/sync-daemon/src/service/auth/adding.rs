@@ -80,7 +80,14 @@ impl Owner {
                 }
                 Ok(Answer::Add(added))
             }
-            Err(error) => refusal(error).map(Answer::Refused),
+            Err(error) => {
+                let name = refused_pair(&error).map(str::to_owned);
+                let reason = refusal(error)?;
+                Ok(Answer::Refused(match reason {
+                    Refusal::Waiting { .. } => of_pair(name, reason),
+                    other => other,
+                }))
+            }
         }
     }
 
