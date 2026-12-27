@@ -1,15 +1,16 @@
-use super::catalog::{Gone, lost};
+use super::catalog::{Gone, OutsidePair, TooLarge, lost};
 use super::events::Listener;
 use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
 use crate::service::{folders::path, handle};
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use sync_client::{Command, DeviceLink, Snapshot};
-use sync_core::folders::{Catalog, Entry, gone};
+use sync_core::folders::{Budget, Catalog, Entry, gone};
 use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
@@ -358,7 +359,7 @@ impl Owner {
         let Some(account) = self.account() else {
             return Ok(None);
         };
-        let roots = profile.remote_roots(account, None)?.into_iter();
+        let roots = profile.remote_roots(account)?.into_iter();
         let catalog = Catalog::new(account, [])?.with_unknown(roots.map(|id| (id, None)));
         Ok(Some(Cow::Owned(catalog)))
     }
@@ -375,7 +376,7 @@ impl Owner {
         let Some(account) = self.account() else {
             return Ok(());
         };
-        let result = match profile.remote_roots(account, None) {
+        let result = match profile.remote_roots(account) {
             Ok(roots) if roots.is_empty() => Catalog::new(account, []),
             Ok(roots) => self.scan(account, &roots, Scope::Status).await,
             Err(error) => Err(error),
@@ -431,6 +432,7 @@ impl Owner {
         &mut self,
         profile: &mut Profile,
         remote: u64,
+        direct: Option<(&Catalog, &BTreeSet<u64>)>,
     ) -> io::Result<(Catalog, super::Route)> {
         if self.listing.catalog().is_none() {
             self.verify_folders(profile).await?;
@@ -438,17 +440,41 @@ impl Owner {
         let account = self.account().ok_or_else(signed_out)?;
         let roots = [FileId::new(remote)];
         let scope = Scope::Review {
-            existing: roots.to_vec(),
+            existing: Vec::new(),
+            synced: roots.to_vec(),
         };
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
         let fresh = self.fresh.take_if(|found| fresh(found)).is_some();
-        let known = self
-            .listing
-            .catalog()
-            .filter(|catalog| fresh && catalog.account() == account);
+        let known = if let Some((previous, parents)) = direct {
+            let folders: Vec<_> = parents.iter().copied().map(FileId::new).collect();
+            let pair = FileId::new(remote);
+            let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
+                Ok(listed) => previous.replace_children(remote, parents, listed),
+                Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => None,
+                Err(error) if lost(&error).is_some_and(|id| id != pair) => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(catalog) = &updated {
+                let limits = self.auth.as_ref().ok_or_else(signed_out)?.transport.limits;
+                if let Err(excess) = catalog.charge_tree(remote, &mut Budget::new(limits.synced)) {
+                    return Err(io::Error::other(TooLarge::Folder {
+                        id: pair,
+                        path: path(catalog, remote).ok_or_else(super::changed)?,
+                        excess,
+                        new: limits.new,
+                    }));
+                }
+            }
+            updated
+        } else {
+            self.listing
+                .catalog()
+                .filter(|catalog| fresh && catalog.account() == account)
+                .cloned()
+        };
         let catalog = match known {
-            Some(catalog) => catalog.clone(),
+            Some(catalog) => catalog,
             None => {
                 let catalog = self.scan(account, &roots, scope).await?;
                 if let Listing::Verified(known) = &mut self.listing {
@@ -669,11 +695,13 @@ impl Owner {
             | Command::Start
             | Command::Retry { .. } => command,
             Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {
+                let root = profile.plan_root(*account, name)?;
                 refresh = Some((
                     *account,
-                    vec![profile.plan_root(*account, name)?],
+                    vec![root],
                     Scope::Review {
-                        existing: profile.remote_roots(*account, None)?,
+                        existing: profile.remote_roots(*account)?,
+                        synced: vec![root],
                     },
                 ));
                 command
@@ -681,11 +709,13 @@ impl Owner {
             Command::Preview {
                 account, config, ..
             } => {
+                let roots = profile.preview_roots(*account, config)?;
                 refresh = Some((
                     *account,
-                    profile.remote_roots(*account, Some(config))?,
+                    roots.trees,
                     Scope::Review {
-                        existing: profile.remote_roots(*account, None)?,
+                        existing: profile.remote_roots(*account)?,
+                        synced: roots.synced,
                     },
                 ));
                 command
@@ -693,11 +723,13 @@ impl Owner {
             Command::Apply { token } if profile.removes(token) => command,
             Command::Apply { token } => {
                 let account = active()?;
+                let roots = profile.proposed_roots(account, token)?;
                 refresh = Some((
                     account,
-                    profile.proposed_roots(account, token)?,
+                    roots.trees,
                     Scope::Review {
-                        existing: profile.remote_roots(account, None)?,
+                        existing: profile.remote_roots(account)?,
+                        synced: roots.synced,
                     },
                 ));
                 command
@@ -709,7 +741,7 @@ impl Owner {
                     Command::Browse { parent, .. } => Scope::Browse(FileId::new(*parent)),
                     _ => Scope::Status,
                 };
-                refresh = Some((account, profile.remote_roots(account, None)?, scope));
+                refresh = Some((account, profile.remote_roots(account)?, scope));
                 command
             }
         };

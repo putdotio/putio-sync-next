@@ -372,8 +372,17 @@ fn serve(
             }
             let limits = profile.deadlines();
             let adding = matches!(command, Command::Add { .. });
+            let status = matches!(command, Command::Snapshot);
+            let hints = owner.hints().cloned();
             let work = owner.dispatch(&mut profile, root, command);
-            let attended = attend(&inbox, Some(response), &pending, &limits, work);
+            let attended = attend(
+                &inbox,
+                Some(response),
+                &pending,
+                &limits,
+                hints.as_ref(),
+                work,
+            );
             let result = if adding {
                 runtime.block_on(LISTING.scope(Cell::new(None), attended))
             } else {
@@ -396,6 +405,9 @@ fn serve(
             let result = result.map(|mut snapshot| {
                 let line = fetches.show(&profile, &mut snapshot);
                 snapshot.warning = snapshot.warning.or(line);
+                if status {
+                    tell_events(&mut snapshot, owner.hints());
+                }
                 snapshot
             });
             #[cfg(feature = "fixture")]
@@ -436,6 +448,7 @@ fn sign_in(
         None,
         &pending,
         &limits,
+        None,
         true,
         owner.sign_in(),
     )) {
@@ -446,7 +459,7 @@ fn sign_in(
     pending.notice.clone_from(&pending.warning);
     tell(&mut pending, "Looking for your folders on put.io...");
     let scan = owner.resume(profile);
-    match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, scan)) {
+    match runtime.block_on(attend(inbox, None, &Ok(pending), &limits, None, scan)) {
         Ok(Err(error)) => Err(io::Error::other(format!("Folders paused: {error}"))),
         _ => Ok(()),
     }
@@ -782,6 +795,18 @@ fn tell(snapshot: &mut Snapshot, line: &str) {
     }
 }
 
+fn tell_events(snapshot: &mut Snapshot, hints: Option<&auth::Hints>) {
+    if !snapshot.stopped
+        && snapshot.account.is_some()
+        && hints.is_some_and(auth::Hints::disconnected)
+    {
+        tell(
+            snapshot,
+            "Change notifications are unavailable. Sync still checks for changes on a timer.",
+        );
+    }
+}
+
 fn tell_wait(snapshot: &mut Snapshot, limits: &Deadlines) {
     let now = SystemTime::now();
     let limit = limits.api(now).ok().flatten();
@@ -796,9 +821,10 @@ async fn attend<T>(
     client: Option<&mut Responder>,
     pending: &sync_client::Reply,
     limits: &Deadlines,
+    hints: Option<&auth::Hints>,
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
-    attend_or_yield(inbox, client, pending, limits, false, work).await
+    attend_or_yield(inbox, client, pending, limits, hints, false, work).await
 }
 
 /// Like [`attend`]. With `yields`, every command that needs the service cancels the work.
@@ -807,6 +833,7 @@ async fn attend_or_yield<T>(
     mut client: Option<&mut Responder>,
     pending: &sync_client::Reply,
     limits: &Deadlines,
+    hints: Option<&auth::Hints>,
     yields: bool,
     work: impl Future<Output = T>,
 ) -> Result<T, &'static str> {
@@ -863,6 +890,7 @@ async fn attend_or_yield<T>(
                     let mut reply = pending.clone();
                     if let Ok(snapshot) = &mut reply {
                         tell_wait(snapshot, limits);
+                        tell_events(snapshot, hints);
                     }
                     return response.reply(reply).map(|()| None);
                 }

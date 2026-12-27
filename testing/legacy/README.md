@@ -74,10 +74,12 @@ stops the run with a nonzero exit and no success report.
 
 `--samples` accepts 2–50 pairs per case. It discards a warmup pair, then
 alternates Rust first and Go first. `diagnostic_us` includes raw wall times,
-median, minimum and maximum. Each timer covers process launch to observed
-exit (100 µs requested sleep between polls). Go runs `once` with loopback requests and a
-database write path. Rust runs a CLI plan against an already running
-fixture daemon with `replica.json`. Setup, builds, daemon startup, Bolt
+median, minimum and maximum. Each timer runs from the first launch to the
+final observed exit. The harness requests 100 µs between exit polls.
+Go runs `once` with loopback requests and a database write path.
+Rust timing includes all CLI `plan` launches and the requested 10 ms waits
+while the fixture daemon checks the existing file. The daemon is already
+running with `replica.json`. Setup, builds, daemon startup, Bolt
 inspection and post-run checks are outside the timers.
 
 Compare each command against itself on the same machine. These paths do

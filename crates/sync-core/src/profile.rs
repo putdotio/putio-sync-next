@@ -438,6 +438,11 @@ impl Profile {
             }
             Err(error) => return Err(error),
         };
+        // A previous rename can be visible even though syncing the directory failed.
+        #[cfg(target_os = "linux")]
+        if let Err(error) = bindings.confirm_serials(|| File::open(root)?.sync_all()) {
+            let _ = writeln!(io::stderr(), "Cannot confirm SMB checkpoint: {error}");
+        }
         let journal = journal::Journal::open(root, lock, observe)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
@@ -557,7 +562,10 @@ impl Profile {
                 "Reduce the number or depth of folder pairs.",
             ));
         }
-        replace(&self.root, "sync.db", &record)
+        replace(&self.root, "sync.db", &record)?;
+        #[cfg(target_os = "linux")]
+        bindings.confirm_serials(|| Ok(()))?;
+        Ok(())
     }
 
     /// Forget which files the user wanted back in pairs that are gone or no longer download-only.
@@ -661,34 +669,54 @@ impl Profile {
         proposal.map(drop).ok_or_else(|| io::Error::other(EXPIRED))
     }
 
-    pub fn remote_roots(&self, account: u64, config: Option<&str>) -> io::Result<Vec<FileId>> {
-        self.roots(account, config, Change::Edit)
-    }
-
-    fn roots(&self, account: u64, config: Option<&str>, change: Change) -> io::Result<Vec<FileId>> {
-        let mut accounts = parse(config.unwrap_or(&self.active))?.2;
-        let settings = accounts.remove(&account).unwrap_or_default();
-        if config.is_some() {
-            let mut active = parse(&self.active)?.2;
-            let previous = active.remove(&account).unwrap_or_default();
-            if active != accounts {
-                return Err(folders::other_account(&active, &accounts));
-            }
-            return Ok(folders::ReviewPlan::remote_trees(
-                &previous, &settings, change,
-            ));
-        }
-        Ok(settings
+    pub fn remote_roots(&self, account: u64) -> io::Result<Vec<FileId>> {
+        let active = parse(&self.active)?.2.remove(&account).unwrap_or_default();
+        Ok(active
             .pairs
             .values()
             .map(|pair| FileId::new(pair.remote))
             .collect())
     }
 
-    pub fn proposed_roots(&self, account: u64, token: &str) -> io::Result<Vec<FileId>> {
+    pub fn preview_roots(&self, account: u64, config: &str) -> io::Result<folders::ReviewRoots> {
+        self.roots(account, config, Change::Edit)
+    }
+
+    fn roots(
+        &self,
+        account: u64,
+        config: &str,
+        change: Change,
+    ) -> io::Result<folders::ReviewRoots> {
+        let mut accounts = parse(config)?.2;
+        let settings = accounts.remove(&account).unwrap_or_default();
+        let mut active = parse(&self.active)?.2;
+        let previous = active.remove(&account).unwrap_or_default();
+        if active != accounts {
+            return Err(folders::other_account(&active, &accounts));
+        }
+        folders::ReviewPlan::remote_trees(
+            &self.bindings,
+            account,
+            &self.root,
+            &previous,
+            &settings,
+            change,
+        )
+    }
+
+    pub fn proposed_roots(
+        &mut self,
+        account: u64,
+        token: &str,
+    ) -> io::Result<folders::ReviewRoots> {
         let proposal = self.proposal(token);
         let proposal = proposal.ok_or_else(|| io::Error::other(EXPIRED))?;
-        self.roots(account, Some(&proposal.text), proposal.change)
+        let roots = self.roots(account, &proposal.text, proposal.change);
+        if roots.is_err() {
+            self.proposals.retain(|p| p.token != token);
+        }
+        roots
     }
 
     pub fn folders(&self, catalog: &Catalog) -> io::Result<(Settings, Vec<Status>)> {
@@ -704,7 +732,18 @@ impl Profile {
             .2
             .remove(&catalog.account())
             .unwrap_or_default();
-        let statuses = self.bindings.status(&self.root, catalog, &settings);
+        let statuses = self.bindings.status(
+            &self.root,
+            catalog,
+            &settings,
+            #[cfg(target_os = "linux")]
+            || {
+                if !self.unchanged(&self.active) || self.root.join("config.pending").try_exists()? {
+                    return Ok(());
+                }
+                self.persist(self.revision, &self.active, &self.bindings, None)
+            },
+        );
         Ok((settings, statuses))
     }
 
@@ -725,6 +764,11 @@ impl Profile {
     /// Whether existing files are still being read.
     pub fn reading(&self) -> bool {
         self.reads.busy()
+    }
+
+    /// A failed or interrupted listing ends this pair's batch of move checks.
+    pub fn end_move_sweep(&self, account: u64, pair: &str) {
+        self.reads.end_sweep(account, pair);
     }
 
     pub fn plan_root(&self, account: u64, name: &str) -> io::Result<FileId> {

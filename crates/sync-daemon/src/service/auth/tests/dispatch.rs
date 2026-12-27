@@ -8,6 +8,88 @@ fn owner(api: &Server, vault: &Memory) -> Owner {
     Owner::new(api.auth(vault))
 }
 
+#[test]
+fn queued_download_waits_for_a_fresh_listing() -> io::Result<()> {
+    exercise_queue(false)
+}
+
+#[test]
+fn a_worker_finishing_after_a_failed_comparison_stays_private() -> io::Result<()> {
+    exercise_queue(true)
+}
+
+fn exercise_queue(late: bool) -> io::Result<()> {
+    use crate::service::{Inbox, downloads};
+    use tokio::runtime::Runtime;
+
+    let empty = |id, name| {
+        let mut item = file(id, 0, name, false);
+        item["size"] = json!(0);
+        item["crc32"] = json!("00000000");
+        item
+    };
+    let listing = || {
+        let files = [empty(2, "first"), empty(3, "second")];
+        ok(
+            ROOT,
+            &json!({"status":"OK","parent":null,"cursor":null,"files":files}).to_string(),
+        )
+    };
+    let account = || {
+        ok(
+            "GET /v2/account/info?download_token=1",
+            r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#,
+        )
+    };
+    let mut replies = vec![
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        listing(),
+        ok(VALIDATE, USER),
+        ok(VALIDATE, USER),
+        listing(),
+        ok(VALIDATE, USER),
+        account(),
+        ok(VALIDATE, USER),
+        reply(ROOT, 400, "cannot list"),
+    ];
+    for _ in 0..3 + usize::from(late) {
+        replies.extend([ok(VALIDATE, USER), listing(), ok(VALIDATE, USER), account()]);
+    }
+    let api = Server::new(replies);
+    let vault = Memory::default();
+    vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+    let mut user = owner(&api, &vault);
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    let initial = "download_limit_kib = 100\n";
+    fs::write(root.join("config.toml"), initial)?;
+    let config = format!(
+        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+    );
+    let mut profile = Profile::open(&root)?;
+    let runtime = Runtime::new()?;
+    let inbox = {
+        let _guard = runtime.enter();
+        Inbox::new(tokio::net::UnixListener::bind(base.join("socket"))?)
+    };
+    runtime.block_on(async {
+        user.dispatch(&mut profile, &root, Command::Restore).await?;
+        let preview = user
+            .dispatch(&mut profile, &root, preview(1, &config))
+            .await?;
+        user.dispatch(&mut profile, &root, confirmation(preview))
+            .await
+    })?;
+    downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    api.done();
+    Ok(())
+}
+
 fn preview(revision: u64, config: &str) -> Command {
     Command::Preview {
         account: 7,
@@ -470,12 +552,12 @@ fn a_download_check_reuses_only_a_recent_listing_of_its_own_folder() {
         let apply = confirmation(preview.await.unwrap());
         user.dispatch(&mut profile, &path, apply).await.unwrap();
         // The script has no listing for this check, and one for each of the others.
-        user.listing(&mut profile, 1).await.unwrap();
+        user.listing(&mut profile, 1, None).await.unwrap();
         assert!(user.fresh.is_none());
         user.fresh = Some((vec![FileId::new(1)], Instant::now() - FRESH));
-        user.listing(&mut profile, 1).await.unwrap();
+        user.listing(&mut profile, 1, None).await.unwrap();
         user.fresh = Some((vec![FileId::new(2)], Instant::now()));
-        user.listing(&mut profile, 1).await.unwrap();
+        user.listing(&mut profile, 1, None).await.unwrap();
         api.done();
     });
 }
@@ -545,4 +627,94 @@ fn commands_without_an_account_send_nothing_and_keep_a_pending_login() {
         assert_eq!(done.account, Some(7));
         api.done();
     });
+}
+
+#[test]
+fn an_unsuccessful_listing_ends_the_move_sweep() -> io::Result<()> {
+    use crate::service::downloads::Relist;
+    use crate::service::{Inbox, downloads};
+    use std::os::unix::net::UnixStream;
+    use sync_core::folders::{Catalog, Entry};
+    use sync_core::profile::Source;
+    use tokio::runtime::Runtime;
+
+    let listing = || {
+        let mut item = file(2, 0, "new", false);
+        item["size"] = json!(3);
+        item["crc32"] = json!(format!("{:08x}", crc32fast::hash(b"one")));
+        let body = json!({"status":"OK","parent":null,"cursor":null,"files":[item]});
+        [
+            ok(VALIDATE, USER),
+            ok(ROOT, &body.to_string()),
+            ok(VALIDATE, USER),
+            ok(
+                "GET /v2/account/info?download_token=1",
+                r#"{"status":"OK","info":{"user_id":7,"download_token":"fixture-media"}}"#,
+            ),
+        ]
+    };
+    let runtime = Runtime::new()?;
+    for relist in [Relist::Success, Relist::Failure, Relist::Interrupted] {
+        let mut failure = reply(ROOT, 400, "cannot list");
+        if matches!(relist, Relist::Interrupted) {
+            failure.raw.clear();
+        }
+        let script = [ok(VALIDATE, USER)].into_iter().chain(listing());
+        let failed = (!matches!(relist, Relist::Success)).then_some([ok(VALIDATE, USER), failure]);
+        let mut api = Server::new(script.chain(failed.into_iter().flatten()).chain(listing()));
+        let mut user = Owner::new(runtime.block_on(headless(&api)));
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let root = base.join("profile");
+        let local = base.join("films");
+        fs::create_dir(&root)?;
+        fs::create_dir(&local)?;
+        let mut profile = Profile::open(&root)?;
+        let entry = Entry {
+            id: FileId::new(2),
+            parent: FileId::ROOT,
+            name: "old".into(),
+            directory: false,
+            version: None,
+        };
+        let catalog = Catalog::new(7, [entry])?.with_complete_trees(&[FileId::ROOT])?;
+        let source = Source::new(catalog, [(2, b"one".to_vec())].into())?;
+        let (revision, limit) = profile.current()?;
+        let config = format!(
+            "download_limit_kib = {limit}\n[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+        );
+        let token = profile
+            .preview(&source.catalog, revision, config)?
+            .token
+            .clone();
+        profile.apply(&source.catalog, &token, |_| Ok(()))?;
+        let revision = profile.current()?.0;
+        profile.rescan_local(
+            7,
+            revision,
+            "films",
+            profile.now(),
+            || Ok(source.clone()),
+            |_| Ok(()),
+        )?;
+        user.install(&mut profile, Ok((*source.catalog).clone()))?;
+        let socket = base.join("socket");
+        let inbox = {
+            let _guard = runtime.enter();
+            Inbox::new(tokio::net::UnixListener::bind(&socket)?)
+        };
+        thread::scope(|scope| {
+            if matches!(relist, Relist::Interrupted) {
+                let stalled = &mut api.stalled;
+                scope.spawn(move || {
+                    stalled.recv_timeout(HANG).unwrap();
+                    let stream = UnixStream::connect(socket).unwrap();
+                    sync_client::wire::send(stream, Command::Stop).unwrap();
+                });
+            }
+            downloads::exercise_move(&mut user, &mut profile, &runtime, &inbox, relist)
+        })?;
+        api.done();
+    }
+    Ok(())
 }

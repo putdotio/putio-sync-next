@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Left {
     pub account: u64,
     local: PathBuf,
+    #[cfg_attr(target_os = "linux", serde(flatten, with = "super::local::saved_root"))]
     root: Root,
     staging: Staging,
 }
@@ -83,6 +84,13 @@ impl Bindings {
             for (name, binding) in pairs {
                 let pair = accounts.get(account).and_then(|all| all.pairs.get(name));
                 let before = previous.0.get(account).and_then(|all| all.get(name));
+                #[cfg(target_os = "linux")]
+                if let Some(old) = before
+                    && old.root == binding.root
+                    && old.root.serial.get() != super::local::Serial::Unknown
+                {
+                    binding.root.serial.set(old.root.serial.get());
+                }
                 let new = binding.staging.is_none() && before != Some(&*binding);
                 let Some(pair) = pair.filter(|_| new) else {
                     continue;

@@ -657,6 +657,17 @@ fn a_plan_cannot_confirm_a_later_move() -> io::Result<()> {
 }
 
 #[test]
+fn a_listing_failure_discards_a_confirmed_move() -> io::Result<()> {
+    let mut pair = Pair::with(&[A])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one")])?;
+    assert!(pair.survey_once()?.checking);
+    pair.profile.reads.wait_idle();
+    pair.profile.end_move_sweep(7, "films");
+    hide_edit(&pair)?;
+    check_edit(&mut pair)
+}
+
+#[test]
 fn retry_discards_a_confirmed_move() -> io::Result<()> {
     let mut pair = Pair::with(&[A])?;
     pair.catalog = library(&[(2, NEW, "a", b"one")])?;

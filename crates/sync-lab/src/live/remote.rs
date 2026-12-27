@@ -86,7 +86,7 @@ impl Remote {
         Ok(())
     }
 
-    fn sleep(&self, time: Duration) -> io::Result<()> {
+    pub fn sleep(&self, time: Duration) -> io::Result<()> {
         let end = Instant::now() + time;
         if end >= self.until {
             return Err(fault("Out of time while waiting for put.io."));
@@ -203,6 +203,21 @@ impl Remote {
             Err(error) if error.status == Some(404) => Ok(None),
             found => found.map(Some).map_err(io::Error::other),
         }
+    }
+
+    /// What put.io answers about the ID of a file that left this folder, without anything that
+    /// names an item.
+    pub fn answer(&mut self, id: FileId, folder: FileId) -> io::Result<String> {
+        Ok(match self.read(async |client| client.file(id).await)? {
+            Ok(file) if file.id != id => "another item".into(),
+            Ok(file) if file.parent == Some(folder) => "the file, still in its folder".into(),
+            Ok(file) if file.parent.is_none() => "the file, without a folder".into(),
+            Ok(_) => "the file, in another folder".into(),
+            Err(error) => {
+                let code = error.code.map_or("none".into(), |code| format!("{code:?}"));
+                format!("an error. {error} Code: {code}")
+            }
+        })
     }
 
     pub fn create_folder(&mut self, parent: FileId, name: &str) -> Result<File, Trouble> {

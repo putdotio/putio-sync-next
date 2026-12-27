@@ -122,7 +122,7 @@ fn replay_volatile_receipt() -> io::Result<()> {
     case.checkpoint(2, &[(2, MOVIE, MOVIE)])
 }
 
-pub(super) fn retract(case: &Case, action: &str) -> io::Result<()> {
+pub(super) fn retract(case: &Case, request: &str, action: &str) -> io::Result<()> {
     let file = |path: PathBuf| -> io::Result<&'static str> {
         Ok(match bytes(&path)?.as_str() {
             "missing" => "empty",
@@ -133,8 +133,8 @@ pub(super) fn retract(case: &Case, action: &str) -> io::Result<()> {
         })
     };
     let target = file(case.local.join(MOVIE))?;
-    let stage = file(case.root.join(format!("{SECOND}.stage")))?;
-    let backup = file(case.root.join(format!("{SECOND}.previous")))?;
+    let stage = file(case.root.join(format!("{request}.stage")))?;
+    let backup = file(case.root.join(format!("{request}.previous")))?;
     let saved = file(case.local.join("recovered"))?;
     assert!(matches!(backup, "empty" | "original"));
     assert!(matches!(saved, "empty" | "editor"));

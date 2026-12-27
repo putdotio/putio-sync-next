@@ -1,4 +1,4 @@
-use super::{Filters, Twin};
+use super::{Budget, Excess, Filters, Twin};
 use crate::planner::Version;
 pub use putio_sdk::FileId;
 use std::borrow::Cow;
@@ -56,6 +56,8 @@ pub struct Catalog {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Node {
     pub parent: Option<u64>,
+    /// Path budget before shortening or escaping names.
+    scan_bytes: usize,
     /// How many folders are above it.
     pub depth: usize,
     pub path: PathBuf,
@@ -118,6 +120,7 @@ impl Catalog {
             FileId::ROOT.get(),
             Node {
                 parent: None,
+                scan_bytes: 0,
                 depth: 0,
                 path: PathBuf::from("/"),
                 directory: true,
@@ -132,11 +135,13 @@ impl Catalog {
                 return Err(invalid());
             }
             let name = listed_name(entry.id, &entry.name, entry.directory);
+            let scan_bytes = node.scan_bytes + name.len().max(entry.name.len()) + 1;
             let (path, depth) = (node.path.join(&*name), node.depth + 1);
             catalog.entries.insert(
                 id,
                 Node {
                     parent: Some(parent),
+                    scan_bytes,
                     depth,
                     path,
                     directory: entry.directory,
@@ -154,6 +159,75 @@ impl Catalog {
     /// Whether this item was listed, or is a folder above one that was.
     pub fn holds(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
+    }
+
+    pub fn file_parent(&self, id: u64) -> Option<u64> {
+        self.place(id).map(|(parent, _)| parent)
+    }
+
+    pub fn can_list(&self, root: u64, parent: u64) -> bool {
+        self.unknown.is_empty()
+            && self.complete.contains(&root)
+            && self.is_folder(parent)
+            && (parent == root || self.inside(root, parent))
+    }
+
+    /// `listed` includes the verified ancestry and every direct child of each parent.
+    /// A change to the directory tree needs another complete scan.
+    pub fn replace_children(
+        &self,
+        root: u64,
+        parents: &BTreeSet<u64>,
+        listed: Self,
+    ) -> Option<Self> {
+        if self.account != listed.account
+            || !listed.unknown.is_empty()
+            || parents.is_empty()
+            || !parents
+                .iter()
+                .all(|&id| self.can_list(root, id) && listed.is_folder(id))
+        {
+            return None;
+        }
+        let direct = |node: &Node| node.parent.is_some_and(|id| parents.contains(&id));
+        // Keep the old age: unlisted folders cannot settle newer restore wishes.
+        let mut next = self.clone();
+        for (&id, node) in &self.entries {
+            if direct(node) {
+                if node.directory {
+                    if listed.entries.get(&id) != Some(node) {
+                        return None;
+                    }
+                } else {
+                    next.entries.remove(&id);
+                }
+            }
+        }
+        for (id, node) in listed.entries {
+            if node.directory {
+                if self.entries.get(&id) != Some(&node) {
+                    return None;
+                }
+            } else if !direct(&node) || next.entries.insert(id, node).is_some() {
+                return None;
+            }
+        }
+        Some(next)
+    }
+
+    /// As in a full scan, count every descendant, including excluded items.
+    pub fn charge_tree(&self, root: u64, budget: &mut Budget) -> Result<(), Excess> {
+        let mut inside = BTreeMap::from([(root, true)]);
+        for node in self.entries.values() {
+            let Some(parent) = node.parent else { continue };
+            if *inside
+                .entry(parent)
+                .or_insert_with(|| self.inside(root, parent))
+            {
+                budget.charge(node.scan_bytes, node.directory)?;
+            }
+        }
+        Ok(())
     }
 
     /// Take the place of this folder from a newer listing.
@@ -507,4 +581,68 @@ impl Catalog {
                 io::Error::other(format!("Select an available remote folder (ID {id})."))
             })
     }
+}
+
+#[test]
+fn a_merged_budget_counts_both_branches_but_not_the_pair_or_its_ancestors() -> io::Result<()> {
+    let folder = |id, parent, name: &str| Entry {
+        id: FileId::new(id),
+        parent: FileId::new(parent),
+        name: name.into(),
+        directory: true,
+        version: None,
+    };
+    let above = || [folder(1, 0, "a"), folder(2, 1, "b"), folder(3, 2, "c")];
+    let known = Catalog::new(1, above().into_iter().chain([folder(4, 2, "d")]))?
+        .with_complete_trees(&[FileId::new(2)])?;
+    let file = Entry {
+        directory: false,
+        ..folder(5, 3, "é")
+    };
+    let listed = Catalog::new(1, above().into_iter().chain([file]))?;
+    let merged = known.replace_children(2, &[3].into(), listed).unwrap();
+    let charge = |items, folders, paths| {
+        let limit = super::Limit {
+            items,
+            folders,
+            paths,
+        };
+        merged.charge_tree(2, &mut Budget::new(limit))
+    };
+    let bytes = "/a/b/c".len() + "/a/b/d".len() + "/a/b/c/é".len();
+    assert_eq!(charge(3, 2, bytes), Ok(()));
+    assert_eq!(charge(2, 2, bytes), Err(Excess::Items(2)));
+    assert_eq!(charge(3, 1, bytes), Err(Excess::Folders(1)));
+    assert_eq!(charge(3, 2, bytes - 1), Err(Excess::Paths(bytes - 1)));
+    Ok(())
+}
+
+#[test]
+fn only_a_complete_tree_can_be_refreshed_and_it_keeps_its_age() -> io::Result<()> {
+    let folder = || Entry {
+        id: FileId::new(1),
+        parent: FileId::ROOT,
+        name: "Films".into(),
+        directory: true,
+        version: None,
+    };
+    let file = Entry {
+        id: FileId::new(2),
+        parent: FileId::new(1),
+        name: "film".into(),
+        directory: false,
+        version: None,
+    };
+    let known = Catalog::new(1, [folder(), file])?;
+    let parents = BTreeSet::from([1]);
+    let listed = Catalog::new(1, [folder()])?;
+    let incomplete = known.replace_children(1, &parents, listed.clone());
+    assert!(incomplete.is_none());
+    let known = known.with_complete_trees(&[FileId::new(1)])?;
+    let age = listed.age;
+    let next = known.replace_children(1, &parents, listed).unwrap();
+    assert!(next.age.before(age));
+    assert!(!next.holds(2));
+    assert!(known.holds(2));
+    Ok(())
 }

@@ -33,8 +33,8 @@ const QUICK: Events = Events {
     beat: Duration::from_millis(500),
     retry: Duration::from_millis(100),
 };
-/// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`. Without it,
-/// the shipped limits hold.
+/// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`.
+/// A fifth number limits path bytes in a synced pair. Omitted limits keep the shipped values.
 pub const LIMITS: &str = "SYNC_LAB_LIMITS";
 pub(crate) const SLOW: &str = "SYNC_LAB_SLOW";
 
@@ -120,17 +120,26 @@ fn limits() -> io::Result<Limits> {
         .split(' ')
         .map(str::parse)
         .collect::<Result<Vec<_>, _>>();
-    let [new, new_folders, synced, folders] = numbers.map_err(io::Error::other)?[..] else {
-        return Err(io::Error::other(format!("Set {LIMITS} to four numbers.")));
-    };
-    let limit = |items, folders, shipped| Limit {
-        items,
-        folders,
-        ..shipped
+    let mut numbers = numbers.map_err(io::Error::other)?;
+    if numbers.len() == 4 {
+        numbers.push(shipped.synced.paths);
+    }
+    let [new, new_folders, synced, folders, paths] = numbers[..] else {
+        return Err(io::Error::other(format!(
+            "Set {LIMITS} to four or five numbers."
+        )));
     };
     Ok(Limits {
-        new: limit(new, new_folders, shipped.new),
-        synced: limit(synced, folders, shipped.synced),
+        new: Limit {
+            items: new,
+            folders: new_folders,
+            ..shipped.new
+        },
+        synced: Limit {
+            items: synced,
+            folders,
+            paths,
+        },
     })
 }
 

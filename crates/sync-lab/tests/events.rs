@@ -1,8 +1,9 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, LOG};
@@ -11,7 +12,7 @@ use sync_lab::{ACCOUNT, Daemon, Fault, Frame, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
 const CLI: &str = env!("CARGO_BIN_EXE_lab-cli");
-/// No check on schedule happens in a test.
+/// Keep scheduled checks out of tests of individual messages.
 const HOUR: Duration = Duration::from_secs(3600);
 /// Long enough for every short wait of the lab to end several times.
 const QUIET: Duration = Duration::from_secs(2);
@@ -28,6 +29,18 @@ fn message(kind: &str, value: &str) -> Frame {
     Frame::Text(format!(r#"{{"type":"{kind}","value":{value}}}"#))
 }
 
+/// Wait until one connection is open and the check that it causes is over.
+fn settled(lab: &Lab) -> io::Result<()> {
+    wait("no connection", || Ok(lab.cloud.listeners() == 1))?;
+    wait("checks did not settle", || {
+        lab.cloud.take_requests();
+        thread::sleep(QUIET);
+        Ok(!lab.cloud.was_asked())
+    })?;
+    lab.cloud.take_opened();
+    Ok(())
+}
+
 impl Case {
     fn new() -> io::Result<Self> {
         let mut library = Library::new(31);
@@ -36,7 +49,10 @@ impl Case {
             library.file(folder, "first.mkv", 1000);
             folder
         });
-        let mut lab = Lab::new(DAEMON, library)?;
+        Self::start(Lab::new(DAEMON, library)?, remotes)
+    }
+
+    fn start(mut lab: Lab, remotes: [u64; 2]) -> io::Result<Self> {
         (lab.downloads, lab.events) = (Some((2, HOUR)), true);
         let locals = [lab.local("films")?, lab.local("shows")?];
         let daemon = lab.headless(&lab.cloud.token())?;
@@ -50,7 +66,7 @@ impl Case {
         for pair in 0..2 {
             case.arrives(pair, "first.mkv")?;
         }
-        case.settled()?;
+        settled(&case.lab)?;
         Ok(case)
     }
 
@@ -79,19 +95,6 @@ impl Case {
         wait(&format!("{name} did not arrive"), || Ok(path.exists()))?;
         assert!(start.elapsed() < Duration::from_secs(10), "{name} was late");
         Ok(())
-    }
-
-    /// Wait until one connection is open and the check that it causes is over.
-    fn settled(&self) -> io::Result<()> {
-        wait("no connection", || Ok(self.lab.cloud.listeners() == 1))?;
-        loop {
-            self.lab.cloud.take_requests();
-            thread::sleep(QUIET);
-            if !self.lab.cloud.was_asked() {
-                self.lab.cloud.take_opened();
-                return Ok(());
-            }
-        }
     }
 
     fn add(&self, pair: usize, name: &str) -> u64 {
@@ -260,7 +263,7 @@ fn slow_messages_without_end_make_checks_rare_and_never_late() -> io::Result<()>
 fn a_message_after_new_settings_never_uses_their_listing() -> io::Result<()> {
     let case = Case::new()?;
     case.keep(1)?;
-    case.settled()?;
+    settled(&case.lab)?;
     case.keep(1)?;
     case.add(0, "new.mkv");
     case.lab.cloud.tell(message("file_create", "{}"));
@@ -335,10 +338,18 @@ fn a_server_that_drops_every_connection_is_asked_less_and_less() -> io::Result<(
 #[test]
 fn stop_and_sign_out_end_the_connection() -> io::Result<()> {
     let case = Case::new()?;
+    case.lab.cloud.tell(Frame::Close(4001));
+    let disconnected = || {
+        let snapshot = case.daemon.call(Command::Snapshot)?;
+        Ok::<_, io::Error>(snapshot.notice.unwrap_or_default().contains("on a timer"))
+    };
+    wait("no notice before stop", disconnected)?;
     case.daemon.call(Command::Stop)?;
     case.ends()?;
+    assert!(!disconnected()?);
     case.daemon.call(Command::Start)?;
-    case.settled()?;
+    settled(&case.lab)?;
+    assert!(!disconnected()?);
     case.add(0, "new.mkv");
     case.lab.cloud.tell(message("file_create", "{}"));
     case.arrives(0, "new.mkv")?;
@@ -368,6 +379,48 @@ fn a_revoked_sign_in_ends_the_connection() -> io::Result<()> {
 }
 
 #[test]
+fn status_explains_scheduled_checks_until_messages_return() -> io::Result<()> {
+    let mut installed = Installed::new(CLI, DAEMON, Library::new(31))?;
+    installed.lab.events = true;
+    installed.start()?;
+    installed.sign_in()?;
+    let cloud = &installed.lab.cloud;
+    wait("no connection", || Ok(cloud.listeners() == 1))?;
+    let notice = "Change notifications are unavailable. Sync still checks for changes on a timer.";
+    let status = || {
+        let answer = installed.cli(&["status"])?;
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        Ok::<_, io::Error>(answer.out)
+    };
+    assert!(!status()?.contains(notice));
+    wait("no notice after disconnect", || {
+        cloud.tell(Frame::Drop);
+        Ok(status()?.contains(notice))
+    })?;
+    wait("notice after reconnect", || {
+        Ok(cloud.listeners() == 1 && !status()?.contains(notice))
+    })?;
+    cloud.tell(Frame::Close(4001));
+    wait("no notice after refusal", || Ok(status()?.contains(notice)))?;
+    cloud.take_requests();
+    let answer = installed.cli(&["status", "--json"])?;
+    let json: serde_json::Value = serde_json::from_str(&answer.out)?;
+    assert_eq!(json["signed_in"], true);
+    assert_eq!(json["message"], notice);
+    assert!(!cloud.was_asked());
+    let config = installed.profile().join("config.toml");
+    fs::write(&config, "broken")?;
+    wait("missing settings warning", || {
+        let text = status()?;
+        Ok(text.contains("Sync cannot use config.toml") && text.contains(notice))
+    })?;
+    assert_eq!(installed.cli(&["logout"])?.code, Some(0));
+    assert!(!status()?.contains(notice));
+    installed.stop()?;
+    Ok(())
+}
+
+#[test]
 fn the_token_is_in_no_log() -> io::Result<()> {
     let mut library = Library::new(31);
     library.folder(0, "Films");
@@ -386,4 +439,548 @@ fn the_token_is_in_no_log() -> io::Result<()> {
     assert!(!fs::read_to_string(&log)?.contains(&cloud.token()));
     installed.stop()?;
     wait("the connection stays", || Ok(cloud.listeners() == 0))
+}
+
+/// One nested folder pair. "Media" is the pair root; "Films" and "Shows" are its children. A
+/// message that names a child must list that child only, never the pair root, its ancestors or a
+/// sibling.
+struct Nested {
+    daemon: Daemon,
+    lab: Lab,
+    local: PathBuf,
+    media: u64,
+    films: u64,
+    shows: u64,
+}
+
+impl Nested {
+    fn new() -> io::Result<Self> {
+        Self::scheduled(HOUR)
+    }
+
+    fn scheduled(every: Duration) -> io::Result<Self> {
+        let mut library = Library::new(41);
+        let media = library.folder(0, "Media");
+        let films = library.folder(media, "Films");
+        let shows = library.folder(media, "Shows");
+        library.file(films, "film.mkv", 1000);
+        library.file(shows, "show.mkv", 1000);
+        let mut lab = Lab::new(DAEMON, library)?;
+        (lab.downloads, lab.events) = (Some((2, every)), true);
+        let local = lab.local("media")?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        let nested = Self {
+            lab,
+            daemon,
+            local,
+            media,
+            films,
+            shows,
+        };
+        nested.keep()?;
+        nested.arrives("Films/film.mkv")?;
+        nested.arrives("Shows/show.mkv")?;
+        settled(&nested.lab)?;
+        Ok(nested)
+    }
+
+    /// Apply settings with only the "Media" folder pair.
+    fn keep(&self) -> io::Result<()> {
+        let mut config = String::from("download_limit_kib = 1048576\n");
+        config += &format!(
+            "[folders.{ACCOUNT}.pairs.pair-{}]\nlocal = {:?}\nremote = {}\nmode = 'download'\n",
+            self.media, self.local, self.media
+        );
+        let revision = self.daemon.call(Command::Snapshot)?.revision;
+        let preview = self.daemon.call(Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config,
+        })?;
+        let preview = preview.folders.and_then(|folders| folders.preview);
+        let token = preview.ok_or(io::ErrorKind::NotFound)?.token;
+        self.daemon.call(Command::Apply { token }).map(drop)
+    }
+
+    fn arrives(&self, path: &str) -> io::Result<()> {
+        let path = self.local.join(path);
+        let start = Instant::now();
+        wait(&format!("{path:?} did not arrive"), || Ok(path.exists()))?;
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{path:?} was late"
+        );
+        Ok(())
+    }
+
+    fn goes(&self, path: &str) -> io::Result<()> {
+        let path = self.local.join(path);
+        wait(&format!("{path:?} stays"), || Ok(!path.exists()))
+    }
+
+    /// The ID of `film.mkv` inside `folder`.
+    fn film(&self, folder: u64) -> u64 {
+        self.lab
+            .cloud
+            .library(|library| library.tree(folder)[Path::new("film.mkv")])
+    }
+
+    fn move_film(&self, from: u64, to: u64) -> io::Result<()> {
+        let id = self.film(from);
+        self.lab.cloud.library(|library| library.move_to(id, to))?;
+        let value = format!(r#"{{"id":{id},"parent_id":{to},"old_parent_id":{from}}}"#);
+        self.lab.cloud.tell(message("file_move", &value));
+        Ok(())
+    }
+
+    /// How often each folder was listed since the last call.
+    fn listed(&self) -> BTreeMap<u64, usize> {
+        listings(&self.lab)
+    }
+}
+
+fn listings(lab: &Lab) -> BTreeMap<u64, usize> {
+    let mut counts = BTreeMap::new();
+    for line in lab.cloud.take_requests() {
+        if !line.starts_with("GET /v2/files/list?") {
+            continue;
+        }
+        let id = line
+            .split(['?', '&', ' '])
+            .find_map(|field| field.strip_prefix("parent_id="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing or invalid folder: {line}"));
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    counts
+}
+
+#[test]
+fn a_silent_change_arrives_while_the_connection_stays_open() -> io::Result<()> {
+    let case = Nested::scheduled(Duration::from_secs(1))?;
+    let cloud = &case.lab.cloud;
+    cloud.library(|library| library.file(case.shows, "silent.mkv", 1000));
+    case.arrives("Shows/silent.mkv")?;
+    assert_eq!(cloud.take_opened(), 0);
+    assert_eq!(
+        case.listed(),
+        BTreeMap::from([(0, 1), (case.media, 1), (case.films, 1), (case.shows, 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_disconnect_restores_frequent_checks_without_a_command() -> io::Result<()> {
+    let case = Nested::scheduled(Duration::from_secs(3))?;
+    let cloud = &case.lab.cloud;
+    thread::sleep(Duration::from_secs(4));
+    assert!(case.listed().is_empty());
+    cloud.tell(Frame::Close(4001));
+    cloud.library(|library| library.file(case.shows, "missed.mkv", 1000));
+    case.arrives("Shows/missed.mkv")?;
+    assert_eq!(cloud.take_opened(), 0);
+    assert_eq!(
+        case.listed(),
+        BTreeMap::from([(0, 1), (case.media, 1), (case.films, 1), (case.shows, 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn an_oversized_child_outside_the_pair_requires_a_full_check() -> io::Result<()> {
+    let mut library = Library::new(31);
+    let [films, shows] = ["Films", "Shows"].map(|name| {
+        let folder = library.folder(0, name);
+        library.file(folder, "first.mkv", 1000);
+        folder
+    });
+    let child = library.folder(films, "Old");
+    let kept = library.folder(films, "New");
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.limits = Some([3, 2, 4, 2]);
+    let case = Case::start(lab, [films, shows])?;
+    let cloud = &case.lab.cloud;
+    let id = cloud.library(|library| {
+        let id = library.file(child, "late", 1000);
+        library.move_to(child, 0)?;
+        library.grow(child, 0, 5);
+        library.file(kept, "next", 1000);
+        Ok::<_, io::Error>(id)
+    })?;
+    let value = format!(r#"{{"id":{id},"parent_id":{child}}}"#);
+    cloud.tell(message("file_create", &value));
+    wait("the surviving folder was not checked", || {
+        let snapshot = case.daemon.call(Command::Snapshot)?;
+        let folders = snapshot.folders.unwrap();
+        let pair = folders.pairs.iter().find(|p| p.remote == films).unwrap();
+        assert!(!pair.too_large, "the moved child stopped Films");
+        Ok(case.locals[0].join("New/next").exists())
+    })?;
+    thread::sleep(QUIET);
+    assert_eq!(
+        listings(&case.lab),
+        BTreeMap::from([(0, 1), (films, 1), (kept, 1)])
+    );
+    assert!(!case.locals[0].join("Old/late").exists());
+    let id = cloud.library(|library| {
+        library.grow(kept, 0, 5);
+        library.file(kept, "extra", 1000)
+    });
+    let value = format!(r#"{{"id":{id},"parent_id":{kept}}}"#);
+    cloud.tell(message("file_create", &value));
+    wait("the oversized pair did not stop", || {
+        let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders
+            .pairs
+            .iter()
+            .any(|p| p.remote == films && p.too_large))
+    })?;
+    assert_eq!(listings(&case.lab), BTreeMap::from([(kept, 1)]));
+    assert!(!case.locals[0].join("New/extra").exists());
+    Ok(())
+}
+
+#[test]
+fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Result<()> {
+    let paths = [
+        "/Films/first.mkv",
+        "/Films/New",
+        "/Films/Old",
+        "/Films/New/ok",
+    ]
+    .map(str::len)
+    .into_iter()
+    .sum();
+    for (items, bytes, excess) in [
+        (4, None, "4 items"),
+        (10, Some(paths), "0 MiB of file paths"),
+        (10, None, "2 folders"),
+    ] {
+        let mut library = Library::new(31);
+        let [films, shows] = ["Films", "Shows"].map(|name| {
+            let folder = library.folder(0, name);
+            library.file(folder, "first.mkv", 1000);
+            folder
+        });
+        let new = library.folder(films, "New");
+        let old = library.folder(films, "Old");
+        let mut lab = Lab::new(DAEMON, library)?;
+        lab.limits = Some([3, 2, items, 2]);
+        lab.synced_paths = bytes;
+        let case = Case::start(lab, [films, shows])?;
+        let cloud = &case.lab.cloud;
+        let created = |parent, id| {
+            let value = format!(r#"{{"id":{id},"parent_id":{parent}}}"#);
+            cloud.tell(message("file_create", &value));
+        };
+        let ok = cloud.library(|library| library.file(new, "ok", 1000));
+        created(new, ok);
+        case.arrives(0, "New/ok")?;
+        assert_eq!(listings(&case.lab), BTreeMap::from([(new, 1)]));
+
+        let before = fs::read(case.locals[0].join("New/ok"))?;
+        let extra = cloud.library(|library| {
+            if excess == "2 folders" {
+                ["a", "b", "c"]
+                    .map(|name| library.folder(new, name))
+                    .to_vec()
+            } else {
+                vec![library.file(new, "a", 1000)]
+            }
+        });
+        created(new, extra[0]);
+        wait("pair did not stop", || {
+            assert!(!case.locals[0].join("New/a").exists());
+            let snapshot = case.daemon.call(Command::Snapshot)?;
+            let folders = snapshot.folders.unwrap();
+            let pair = |id| folders.pairs.iter().find(|pair| pair.remote == id).unwrap();
+            assert!(!pair(shows).too_large);
+            Ok(pair(films).too_large)
+        })?;
+        assert_eq!(listings(&case.lab), BTreeMap::from([(new, 1)]));
+        let problems = case.daemon.call(Command::Problems { account: ACCOUNT })?;
+        let problems = problems.folders.unwrap().problems.unwrap().items;
+        assert_eq!(problems.len(), 1);
+        let text = &problems[0].text;
+        assert!(
+            text.contains(&format!("/Films has more than {excess}")),
+            "{text}"
+        );
+        assert_eq!(fs::read(case.locals[0].join("New/ok"))?, before);
+        created(shows, case.add(1, "next"));
+        case.arrives(1, "next")?;
+        assert_eq!(listings(&case.lab), BTreeMap::from([(shows, 1)]));
+        cloud.library(|library| {
+            for id in extra {
+                library.remove(id)?;
+            }
+            library.rename(ok, "up")
+        })?;
+        case.arrives(0, "New/up")?;
+        assert_eq!(fs::read(case.locals[0].join("New/up"))?, before);
+        assert_eq!(
+            listings(&case.lab),
+            BTreeMap::from([(0, 1), (films, 1), (new, 1), (old, 1)])
+        );
+        assert_eq!(case.daemon.call(Command::Snapshot)?.problems, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_created_in_a_nested_child_lists_only_that_child() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let id = nested
+        .lab
+        .cloud
+        .library(|library| library.file(nested.films, "new.mkv", 1000));
+    let value = format!(r#"{{"id":{id},"parent_id":{}}}"#, nested.films);
+    nested.lab.cloud.tell(message("file_create", &value));
+    nested.arrives("Films/new.mkv")?;
+    thread::sleep(QUIET);
+    assert_eq!(nested.listed(), BTreeMap::from([(nested.films, 1)]));
+    Ok(())
+}
+
+#[test]
+fn a_file_moved_between_nested_siblings_lists_both_parents_once() -> io::Result<()> {
+    let nested = Nested::new()?;
+    nested.move_film(nested.films, nested.shows)?;
+    nested.arrives("Shows/film.mkv")?;
+    nested.goes("Films/film.mkv")?;
+    thread::sleep(QUIET);
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([(nested.films, 1), (nested.shows, 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn moving_out_of_the_pair_and_back_checks_every_folder_both_ways() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let outside = nested
+        .lab
+        .cloud
+        .library(|library| library.folder(0, "Other"));
+    let path = nested.local.join("Films/film.mkv");
+    let before = fs::read(&path)?;
+    for (from, to, count) in [(nested.films, outside, 1), (outside, nested.films, 2)] {
+        nested.move_film(from, to)?;
+        wait("pair did not reflect the move", || {
+            let folders = nested.daemon.call(Command::Snapshot)?.folders;
+            let files = folders.and_then(|folders| folders.pairs.first()?.files);
+            Ok(files.is_some_and(|files| files.total == count && files.here == count))
+        })?;
+        thread::sleep(QUIET);
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(
+            nested.listed(),
+            BTreeMap::from([
+                (0, 1),
+                (nested.media, 1),
+                (nested.films, 1),
+                (nested.shows, 1)
+            ])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_between_the_pair_root_and_child_lists_each_once() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let child = "Films/film.mkv";
+    let root = "film.mkv";
+    let before = fs::read(nested.local.join(child))?;
+    for (from, to, old, new) in [
+        (nested.films, nested.media, child, root),
+        (nested.media, nested.films, root, child),
+    ] {
+        nested.move_film(from, to)?;
+        nested.arrives(new)?;
+        nested.goes(old)?;
+        thread::sleep(QUIET);
+        assert_eq!(fs::read(nested.local.join(new))?, before);
+        assert_eq!(
+            nested.listed(),
+            BTreeMap::from([(nested.media, 1), (nested.films, 1)])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_id_only_update_lists_only_the_known_parent() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let id = nested.film(nested.films);
+    nested
+        .lab
+        .cloud
+        .library(|library| library.rename(id, "renamed.mkv"))?;
+    let value = format!(r#"{{"id":{id}}}"#);
+    nested.lab.cloud.tell(message("file_update", &value));
+    nested.arrives("Films/renamed.mkv")?;
+    thread::sleep(QUIET);
+    assert_eq!(nested.listed(), BTreeMap::from([(nested.films, 1)]));
+    Ok(())
+}
+
+#[test]
+fn an_id_only_delete_lists_only_the_known_parent_and_preserves_local_bytes() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let file = nested.local.join("Films/film.mkv");
+    let before = fs::read(&file)?;
+    let id = nested.film(nested.films);
+    nested.lab.cloud.library(|library| library.remove(id))?;
+    let value = format!(r#"{{"id":{id}}}"#);
+    nested.lab.cloud.tell(message("file_delete", &value));
+    wait("no check", || Ok(nested.lab.cloud.was_asked()))?;
+    thread::sleep(QUIET);
+    // A published file is never deleted here. The listing only records that it left put.io.
+    assert_eq!(fs::read(file)?, before);
+    assert_eq!(nested.listed(), BTreeMap::from([(nested.films, 1)]));
+    Ok(())
+}
+
+#[test]
+fn a_lost_nested_connection_returns_and_checks_everything() -> io::Result<()> {
+    let nested = Nested::new()?;
+    nested.lab.cloud.tell(Frame::Drop);
+    nested.lab.cloud.library(|library| {
+        library.file(nested.films, "missed.mkv", 1000);
+    });
+    nested.arrives("Films/missed.mkv")?;
+    thread::sleep(QUIET);
+    // A new connection causes a full check of every folder, root and ancestors included.
+    assert_eq!(nested.lab.cloud.take_opened(), 1);
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([
+            (0, 1),
+            (nested.media, 1),
+            (nested.films, 1),
+            (nested.shows, 1)
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_moves_list_the_named_and_known_parents_once_across_pages() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    cloud.set_page(1);
+    let id = nested.film(nested.films);
+    cloud.library(|library| library.move_to(id, nested.shows))?;
+    let value = format!(
+        r#"{{"id":{id},"parent_id":{},"old_parent_id":{}}}"#,
+        nested.shows, nested.media
+    );
+    for _ in 0..3 {
+        cloud.tell(message("file_move", &value));
+    }
+    nested.arrives("Shows/film.mkv")?;
+    nested.goes("Films/film.mkv")?;
+    thread::sleep(QUIET);
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([(nested.media, 1), (nested.films, 1), (nested.shows, 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_short_page_cannot_publish_a_partial_change() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    cloud.set_page(1);
+    let id = cloud.library(|library| library.file(nested.films, "a.mkv", 1000));
+    cloud.fail_call(0, Fault::ShortListing);
+    let value = format!(r#"{{"id":{id},"parent_id":{}}}"#, nested.films);
+    cloud.tell(message("file_create", &value));
+    wait("no failed check", || {
+        Ok(nested.daemon.call(Command::Snapshot)?.problems > 0)
+    })?;
+    assert_eq!(nested.listed(), BTreeMap::from([(nested.films, 1)]));
+    assert!(!nested.local.join("Films/a.mkv").exists());
+    cloud.library(|library| {
+        library.remove(id)?;
+        library.file(nested.shows, "retry.mkv", 1000);
+        Ok::<_, io::Error>(())
+    })?;
+    nested.arrives("Shows/retry.mkv")?;
+    assert!(!nested.local.join("Films/a.mkv").exists());
+    Ok(())
+}
+
+#[test]
+fn a_file_already_in_an_unlisted_folder_requires_a_full_check() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let id = nested.film(nested.films);
+    let other = nested.lab.cloud.library(|library| {
+        library.move_to(id, nested.shows)?;
+        Ok::<_, io::Error>(library.file(nested.shows, "other.mkv", 1000))
+    })?;
+    let value = format!(r#"{{"id":{other},"parent_id":{}}}"#, nested.shows);
+    nested.lab.cloud.tell(message("file_create", &value));
+    nested.arrives("Shows/film.mkv")?;
+    nested.goes("Films/film.mkv")?;
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([
+            (0, 1),
+            (nested.media, 1),
+            (nested.films, 1),
+            (nested.shows, 2)
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_child_requires_a_full_check_without_reporting_the_pair_missing() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    let id = nested.film(nested.films);
+    cloud.library(|library| {
+        library.remove(nested.films)?;
+        library.file(nested.shows, "new.mkv", 1000);
+        Ok::<_, io::Error>(())
+    })?;
+    cloud.tell(message("file_delete", &format!(r#"{{"id":{id}}}"#)));
+    wait("the surviving folder was not checked", || {
+        let snapshot = nested.daemon.call(Command::Snapshot)?;
+        assert_eq!(snapshot.problems, 0, "{:?}", snapshot.warning);
+        Ok(nested.local.join("Shows/new.mkv").exists())
+    })?;
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([(0, 1), (nested.media, 1), (nested.shows, 1)])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_moved_pair_root_requires_a_full_check_even_for_a_child_hint() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let (above, id) = nested.lab.cloud.library(|library| {
+        let above = library.folder(0, "Elsewhere");
+        library.move_to(nested.media, above)?;
+        Ok::<_, io::Error>((above, library.file(nested.shows, "after.mkv", 1000)))
+    })?;
+    let value = format!(r#"{{"id":{id},"parent_id":{}}}"#, nested.shows);
+    nested.lab.cloud.tell(message("file_create", &value));
+    nested.arrives("Shows/after.mkv")?;
+    assert_eq!(
+        nested.listed(),
+        BTreeMap::from([
+            (0, 1),
+            (above, 1),
+            (nested.media, 1),
+            (nested.films, 1),
+            (nested.shows, 2)
+        ])
+    );
+    Ok(())
 }

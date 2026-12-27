@@ -99,7 +99,7 @@ mod command {
             }
         );
         println!(
-            "It downloads {} files at once and checks every {} minutes, like the shipped program. It differs in two points: secrets would go to the run directory, and it counts its memory.",
+            "It downloads up to {} files at once and checks every {} minutes without notifications. It uses the run directory for secrets and measures memory use.",
             SCHEDULE.0,
             SCHEDULE.1.as_secs() / 60
         );

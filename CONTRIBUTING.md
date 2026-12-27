@@ -71,6 +71,9 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
 - Use `folders` to list the root. `folders list ACCOUNT PARENT` opens a folder.
   Follow `Next page` for more results. Preview and confirmation each verify the account, ancestry and selected trees.
   Incomplete listings cannot authorize changes.
+- Download folders get a full check on connection and every two hours while change notifications work.
+  Without notifications, Sync checks every 15 minutes. It still compares local files every 15 minutes while connected.
+  If a listing fails, periodic comparisons wait for a successful listing because they can move local files.
 - Run `putio-sync --profile PROFILE plan ACCOUNT NAME` to preview a configured pair.
   Each request polls both trees. The daemon reports a conflict when it cannot verify matching content.
   An incomplete scan returns an error without a partial plan. The command cannot apply changes.
@@ -107,12 +110,18 @@ Pipe one API token from a secret manager. Never put it in an argument.
 YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account
 ```
 
-The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads three files (28 MiB) into it.
+The [run](crates/sync-lab/src/live.rs) creates one folder with a unique name in the root folder and uploads four files (28 MiB) into it.
 It kills the daemon in one download, stops Sync in another, and requires that both resume and that every SHA-256 matches.
 Then it uploads a new version over the smallest file. It requires that the local file gets the new bytes, without a second copy or a second download of the other files.
 It says if put.io gave the new version another ID. Right before the overwrite, the rename and the move, it checks that the root folder and the run's folder hold exactly the expected items.
 Then it renames the first file on put.io, and moves it into a new folder inside the run's folder. Each time it requires that Sync moves the same local file and downloads nothing.
-At the end it deletes that folder, which can stay in the Trash, like the replaced file. It sends each change once. After a lost reply it looks for the unique name.
+Then it changes nothing for three minutes and checks that the daemon is still running.
+It uploads the fourth file and requires that Sync gets it without a command, within two minutes.
+It reports disconnects in the daemon log through the file's arrival. A reconnect can also trigger a check.
+It ends the daemon before deleting that file by ID. First it checks that the root still holds the exact run folder
+and that the file in it still matches by name, ID and type. An ambiguous name stops the delete.
+It reports what put.io answers for the deleted ID and, if the overwrite changed the ID, for the old one.
+At the end it deletes that folder, which can stay in the Trash, like the replaced file and the deleted one. It sends each change once. After a lost reply it looks for the unique name.
 Everything on this computer is in a private temporary directory. The run does not use your Sync profile or credential store.
 
 Exit `0` means that it passed and cleaned up. Exit `1` means that a check or the cleanup failed, and keeps the run directory.

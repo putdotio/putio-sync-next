@@ -52,6 +52,8 @@ pub struct Lab {
     pub events: bool,
     /// Items and folders of a new folder pair, then of a synced one. `None` keeps the shipped ones.
     pub limits: Option<[usize; 4]>,
+    /// Optional fifth limit: bytes of paths in a synced folder pair.
+    pub synced_paths: Option<usize>,
     /// Each open of this folder or a descendant takes an extra 150 ms.
     pub slow: Option<PathBuf>,
     program: PathBuf,
@@ -75,6 +77,7 @@ impl Lab {
             downloads: None,
             events: false,
             limits: None,
+            synced_paths: None,
             slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
@@ -185,13 +188,17 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
-    if let Some(limits) = lab.and_then(|lab| lab.limits) {
-        command.env(
-            host::LIMITS,
-            limits.map(|limit| limit.to_string()).join(" "),
-        );
+    if let Some(lab) = lab
+        && let Some(limits) = lab.limits
+    {
+        let mut text = limits.map(|limit| limit.to_string()).join(" ");
+        if let Some(paths) = lab.synced_paths {
+            text.push_str(&format!(" {paths}"));
+        }
+        command.env(host::LIMITS, text);
     }
-    if lab.is_some_and(|lab| lab.events) {
+    // The live check also needs notifications when it runs against a stand-in.
+    if lab.is_none_or(|lab| lab.events) {
         command.env(host::EVENTS, "1");
     }
     if let Some(folder) = lab.and_then(|lab| lab.slow.as_deref()) {

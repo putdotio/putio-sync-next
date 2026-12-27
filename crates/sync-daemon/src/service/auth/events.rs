@@ -62,7 +62,7 @@ pub(in crate::service) struct Found {
 }
 
 impl Found {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         !self.everything && self.items.is_empty()
     }
 
@@ -88,9 +88,18 @@ impl Found {
         // The ID finds an item that keeps its folder or leaves it. Others need the new folder.
         let stays = matches!(kind, "file_update" | "file_delete");
         let mut found = Self::default();
+        let known = stays || matches!(kind, "file_create" | "file_move");
+        let invalid = |name| message["value"].get(name).is_some() && field(name).is_none();
+        let valid = known
+            && (stays || parent.is_some())
+            && !invalid("parent_id")
+            && !invalid("old_parent_id");
         match id {
-            Some(id) if stays || parent.is_some() => {
+            Some(id) if valid => {
                 found.items.insert((id, parent));
+                if let Some(old) = field("old_parent_id") {
+                    found.items.insert((id, Some(old)));
+                }
             }
             _ => found.everything = true,
         }
@@ -100,29 +109,57 @@ impl Found {
 
 /// Carries what was found to the main loop, which can be busy for minutes.
 #[derive(Clone, Default)]
-pub(in crate::service) struct Hints(Arc<Mutex<(Found, Option<Waker>)>>);
+pub(in crate::service) struct Hints(Arc<Mutex<Pending>>);
+
+#[derive(Default)]
+struct Pending {
+    found: Found,
+    waker: Option<Waker>,
+    connected: Option<bool>,
+    changed: bool,
+}
 
 impl Hints {
-    fn lock(&self) -> MutexGuard<'_, (Found, Option<Waker>)> {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn disconnected(&self) -> bool {
+        self.lock().connected == Some(false)
+    }
+
+    pub fn connected(&self) -> bool {
+        self.lock().connected == Some(true)
+    }
+
+    fn connection(&self, connected: bool) {
+        let mut held = self.lock();
+        if held.connected.replace(connected) != Some(connected) {
+            held.changed = true;
+            if let Some(waker) = held.waker.take() {
+                waker.wake();
+            }
+        }
     }
 
     pub(super) fn post(&self, found: Found) {
         let mut held = self.lock();
-        held.0.add(found);
-        if let Some(waker) = held.1.take() {
+        held.found.add(found);
+        if let Some(waker) = held.waker.take() {
             waker.wake();
         }
     }
 
     pub fn take(&self) -> Found {
-        std::mem::take(&mut self.lock().0)
+        let mut held = self.lock();
+        held.changed = false;
+        std::mem::take(&mut held.found)
     }
 
     pub fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut held = self.lock();
-        if held.0.is_empty() {
-            held.1 = Some(cx.waker().clone());
+        if !held.changed && held.found.is_empty() {
+            held.waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
         Poll::Ready(())
@@ -131,7 +168,8 @@ impl Hints {
 
 /// Whether messages ask for a check of one folder pair, and when it may start.
 pub(in crate::service) struct Hint {
-    wanted: bool,
+    /// An empty set is idle. `None` requires a complete check.
+    pub parents: Option<BTreeSet<u64>>,
     calm: Time,
     /// The gap starts small again after this much time without a check for messages.
     forget: Time,
@@ -141,28 +179,35 @@ pub(in crate::service) struct Hint {
 impl Hint {
     pub fn new(now: Time) -> Self {
         Self {
-            wanted: false,
+            parents: Some(BTreeSet::new()),
             calm: now,
             forget: now,
             streak: 0,
         }
     }
 
-    pub fn note(&mut self, now: Time) {
-        if !self.wanted && now >= self.forget {
+    pub fn note(&mut self, now: Time, parents: Option<BTreeSet<u64>>) {
+        if self.at().is_none() && now >= self.forget {
             self.streak = 0;
         }
-        self.wanted = true;
+        if let (Some(pending), Some(parents)) = (&mut self.parents, parents) {
+            pending.extend(parents);
+            if pending.len() <= MANY {
+                return;
+            }
+        }
+        self.parents = None;
     }
 
     pub fn at(&self) -> Option<Time> {
-        self.wanted.then_some(self.calm)
+        (!self.parents.as_ref().is_some_and(BTreeSet::is_empty)).then_some(self.calm)
     }
 
     /// A check that took this long has ended. Large folders wait longer for the next one, so that
     /// messages without end leave time for downloads and requests for other apps.
     pub fn checked(&mut self, now: Time, took: Duration, gap: Duration) {
-        if std::mem::take(&mut self.wanted) {
+        if self.at().is_some() {
+            self.parents = Some(BTreeSet::new());
             let longer = gap * (1 << self.streak.min(4)).min(12);
             self.calm = now + longer.max(took * 10);
             self.forget = self.calm + gap * 60;
@@ -226,6 +271,7 @@ async fn listen(client: reqwest::Client, token: AccessToken, events: Events, hin
                 (end, closed, LONGEST)
             }
             Ok(mut socket) => {
+                hints.connection(true);
                 let start = Instant::now();
                 let (end, heard) = follow(&mut socket, events, &hints).await;
                 if heard - start >= events.beat {
@@ -236,6 +282,7 @@ async fn listen(client: reqwest::Client, token: AccessToken, events: Events, hin
                 (end, dropped, LONGEST_OPENED)
             }
         };
+        hints.connection(false);
         if !std::mem::replace(&mut told, true) {
             eprintln!(
                 "No messages about changes on put.io: {} Sync connects again and still checks on its schedule.",
@@ -424,6 +471,57 @@ mod tests {
     }
 
     #[test]
+    fn disconnects_wake_once_even_before_the_loop_starts_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Default)]
+        struct Waiting(AtomicBool);
+        impl std::task::Wake for Waiting {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let waiting = Arc::new(Waiting::default());
+        let waker = Waker::from(waiting.clone());
+        let hints = Hints::default();
+        let poll = || hints.poll(&mut Context::from_waker(&waker));
+        assert!(!hints.connected() && !hints.disconnected());
+        hints.connection(true);
+        assert!(hints.take().is_empty());
+        hints.connection(false);
+        assert!(poll().is_ready());
+        assert!(hints.take().is_empty());
+        assert!(hints.disconnected());
+        hints.connection(false);
+        assert!(poll().is_pending());
+        hints.connection(true);
+        assert!(poll().is_ready());
+        assert!(hints.take().is_empty());
+        assert!(poll().is_pending());
+        waiting.0.store(false, Ordering::Relaxed);
+        hints.connection(false);
+        assert!(waiting.0.load(Ordering::Relaxed));
+        assert!(poll().is_ready());
+        assert!(hints.take().is_empty());
+        assert!(poll().is_pending());
+    }
+
+    #[test]
+    fn pending_parents_accumulate_until_a_complete_check_is_needed() {
+        let now = Time::now();
+        let mut hint = Hint::new(now);
+        hint.note(now, Some([1, 2].into()));
+        hint.note(now, Some([2, 3].into()));
+        assert_eq!(hint.parents, Some([1, 2, 3].into()));
+        hint.note(now, None);
+        hint.note(now, Some([4].into()));
+        assert_eq!(hint.parents, None);
+        hint.checked(now, Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(hint.at(), None);
+        hint.note(now, Some([5].into()));
+        assert_eq!(hint.parents, Some([5].into()));
+    }
+
+    #[test]
     fn a_message_names_an_item_or_everything_or_nothing() {
         let everything = || Found {
             everything: true,
@@ -496,7 +594,7 @@ mod tests {
         let (mut hint, mut now, mut gaps) = (Hint::new(start), start, Vec::new());
         assert_eq!(hint.at(), None);
         for _ in 0..7 {
-            hint.note(now);
+            hint.note(now, None);
             let at = hint.at().expect("a check");
             now = now.max(at);
             hint.checked(now, second / 10, 5 * second);
@@ -506,15 +604,15 @@ mod tests {
         assert_eq!(gaps, [5, 10, 20, 40, 60, 60, 60]);
         // Slow messages keep the gap, but the next check starts at once.
         now += 90 * second;
-        hint.note(now);
+        hint.note(now, None);
         assert!(hint.at().is_some_and(|at| at <= now));
         hint.checked(now, second / 10, 5 * second);
         assert_eq!(hint.calm - now, 60 * second);
         now += 360 * second;
-        hint.note(now);
+        hint.note(now, None);
         hint.checked(now, second / 10, 5 * second);
         assert_eq!(hint.calm - now, 5 * second);
-        hint.note(now);
+        hint.note(now, None);
         hint.checked(now, 240 * second, 5 * second);
         assert_eq!(hint.calm - now, 2400 * second);
     }

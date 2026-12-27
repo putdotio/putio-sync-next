@@ -57,8 +57,19 @@ impl Owner {
         if let Err(error) = opens {
             return refusal(error).map(Answer::Refused);
         }
-        let roots = [FileId::new(remote)];
-        if let Some((_, refusal)) = self.lists(profile, account, &roots).await? {
+        if self.account().ok_or_else(signed_out)? != account {
+            return Err(changed());
+        }
+        let id = FileId::new(remote);
+        if let Some(pair) = profile.paired_remote(account, id)? {
+            profile.refresh()?;
+            return Ok(Answer::Refused(Refusal::RemoteOverlap { pair }));
+        }
+        let roots = sync_core::folders::ReviewRoots {
+            trees: vec![id],
+            synced: Vec::new(),
+        };
+        if let Some((_, refusal)) = self.lists(profile, account, roots).await? {
             return Ok(Answer::Refused(refusal));
         }
         let catalog = self.listing.catalog().ok_or_else(signed_out)?;
@@ -136,8 +147,15 @@ impl Owner {
         };
         self.sign_in().await?;
         let account = self.account().ok_or_else(signed_out)?;
-        let roots = profile.reviewed_roots(account, &text)?;
-        let listed = self.lists(profile, account, &roots).await;
+        let refused = |error: io::Error| {
+            let name = refused_pair(&error).map(str::to_owned);
+            Ok(Answer::Refused(of_pair(name, refusal(error)?)))
+        };
+        let roots = match profile.reviewed_roots(account, &text) {
+            Ok(roots) => roots,
+            Err(error) => return refused(error),
+        };
+        let listed = self.lists(profile, account, roots).await;
         let listed = listed.map_err(|error| {
             let name = lost(&error).and_then(|id| profile.pair_of(account, &text, id).ok()?);
             match name {
@@ -169,11 +187,7 @@ impl Owner {
                     token: token.clone(),
                 }))
             }
-            Err(error) => {
-                let name = refused_pair(&error).map(str::to_owned);
-                let reason = refusal(error)?;
-                Ok(Answer::Refused(of_pair(name, reason)))
-            }
+            Err(error) => refused(error),
         }
     }
 
@@ -182,7 +196,7 @@ impl Owner {
         &mut self,
         profile: &mut Profile,
         account: u64,
-        roots: &[FileId],
+        roots: sync_core::folders::ReviewRoots,
     ) -> io::Result<Option<(FileId, Refusal)>> {
         match self.review(profile, account, roots).await {
             Ok(catalog) => self.install(profile, Ok(catalog)).map(|()| None),
@@ -198,12 +212,14 @@ impl Owner {
         &mut self,
         profile: &Profile,
         account: u64,
-        roots: &[FileId],
+        roots: sync_core::folders::ReviewRoots,
     ) -> io::Result<sync_core::folders::Catalog> {
         if self.account().ok_or_else(signed_out)? != account {
             return Err(changed());
         }
-        let existing = profile.remote_roots(account, None)?;
-        self.scan(account, roots, Scope::Review { existing }).await
+        let existing = profile.remote_roots(account)?;
+        let sync_core::folders::ReviewRoots { trees, synced } = roots;
+        self.scan(account, &trees, Scope::Review { existing, synced })
+            .await
     }
 }
