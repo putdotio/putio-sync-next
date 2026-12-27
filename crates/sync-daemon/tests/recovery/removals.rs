@@ -1529,7 +1529,13 @@ fn manual_after_rescan(phase: &str, outcome: Outcome) -> io::Result<()> {
     assert_eq!(pending.outcome, outcome);
     assert_eq!(case.status(prepare(&pending.request, 2))?, outcome);
     let error = case.call(prepare(SECOND, 4)).unwrap_err();
-    assert!(error.to_string().contains(&pending.request), "{error}");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Request {request} is pending in this folder pair. \
+             Inspect the request before continuing. Cancel it if you no longer need it."
+        )
+    );
     assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
     assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
     assert_eq!(
