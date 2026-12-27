@@ -484,11 +484,49 @@ pub(crate) fn capture(
     }))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub(crate) struct Root {
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(super) stable_serial: std::cell::Cell<bool>,
     id: Identity,
     parents: Vec<Identity>,
     pub marker: Option<String>,
+}
+
+// Learning the source of the volume ID does not change a preview or a staging claim.
+impl PartialEq for Root {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.parents == other.parents && self.marker == other.marker
+    }
+}
+
+// Keep the serial flag beside `root` in existing checkpoints.
+#[cfg(target_os = "linux")]
+pub(super) mod saved_root {
+    use super::Root;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    struct Saved<T> {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stable_serial: bool,
+        root: T,
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(root: &Root, s: S) -> Result<S::Ok, S::Error> {
+        Saved {
+            stable_serial: root.stable_serial.get(),
+            root,
+        }
+        .serialize(s)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Root, D::Error> {
+        let saved = Saved::<Root>::deserialize(d)?;
+        saved.root.stable_serial.set(saved.stable_serial);
+        Ok(saved.root)
+    }
 }
 
 fn child(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
@@ -903,6 +941,9 @@ impl Root {
             return Err(io::Error::other("Choose a folder outside private staging."));
         }
         let (dir, parents) = open(path).map_err(root_error)?;
+        #[cfg(target_os = "linux")]
+        let (id, serial) = linux::identity(&dir)?;
+        #[cfg(target_os = "macos")]
         let id = identity(&dir)?;
         if let Some(original) = expected {
             original.check_identity(&id)?;
@@ -914,6 +955,8 @@ impl Root {
         }
         writable(&dir)?;
         let root = Self {
+            #[cfg(target_os = "linux")]
+            stable_serial: serial.into(),
             id,
             parents,
             marker: marker(&dir).map_err(|e| {
@@ -947,6 +990,8 @@ impl Root {
             ..identity(&dir)?
         };
         let root = Self {
+            #[cfg(target_os = "linux")]
+            stable_serial: Default::default(),
             id,
             parents,
             marker: None,
@@ -982,24 +1027,25 @@ impl Root {
         Ok(root)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn verified_serial(&self, dir: &File) -> bool {
-        (1..=u64::from(u32::MAX)).contains(&self.id.volume)
-            && linux::serial(dir) == Some(self.id.volume)
-    }
-
     /// Whether this known folder is surely not at its path after [`Self::inspect`] failed there:
     /// nothing has the path, or a folder on another drive, such as an empty mount point.
-    pub(super) fn is_away(&self, path: &Path, error: &io::Error, serial: bool) -> bool {
+    pub(super) fn is_away(&self, path: &Path, error: &io::Error) -> bool {
         let other = || {
             if !error.get_ref().is_some_and(|cause| cause.is::<Replaced>()) {
                 return None;
             }
             let dir = open(path).ok()?.0;
+            #[cfg(target_os = "macos")]
             let now = identity(&dir).ok()?.drive();
             #[cfg(target_os = "linux")]
-            let now = now.or_else(|| linux::serial(&dir));
-            let saved = if serial {
+            let now = {
+                let (id, smb) = linux::identity(&dir).ok()?;
+                if smb { id.volume() } else { id.drive() }
+            };
+            #[cfg(target_os = "macos")]
+            let saved = self.id.drive();
+            #[cfg(target_os = "linux")]
+            let saved = if self.stable_serial.get() {
                 self.id.volume()
             } else {
                 self.id.drive()
@@ -1035,6 +1081,20 @@ impl Root {
         }
     }
 
+    pub(super) fn overlaps_missing(&self, local: &Path, other: &Self, path: &Path) -> bool {
+        if !self.is_new() || !other.is_new() {
+            return false;
+        }
+        // Bind mounts can give the nearest existing directory two different paths.
+        let missing = |root: &Self, path: &Path| {
+            let rest: std::path::PathBuf = path.components().skip(root.parents.len()).collect();
+            super::folded(&rest)
+        };
+        super::nested(&super::folded(local), &super::folded(path))
+            || (self.parents.last() == other.parents.last()
+                && super::nested(&missing(self, local), &missing(other, path)))
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         // Folders that are still to be created have no identity. Their paths decide.
         (self.id == other.id && !self.is_new())
@@ -1056,9 +1116,21 @@ impl Root {
         Ok(())
     }
 
+    fn retains_serial(&self, _current: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.stable_serial.get() {
+            return _current.stable_serial.get();
+        }
+        true
+    }
+
+    pub(super) fn matches(&self, current: &Self) -> bool {
+        self == current && self.retains_serial(current)
+    }
+
     pub fn check(&self, current: &Self) -> io::Result<()> {
         self.check_identity(&current.id)?;
-        if self.marker.is_none() || self.marker != current.marker {
+        if !self.retains_serial(current) || self.marker.is_none() || self.marker != current.marker {
             return Err(Self::replaced());
         }
         Ok(())
@@ -1173,7 +1245,11 @@ fn a_missing_folder_overlaps_by_the_place_that_it_would_get() -> io::Result<()> 
     let base = scratch.path().canonicalize()?;
     let profile = base.join("profile");
     fs::create_dir(&profile)?;
-    fs::create_dir_all(base.join("media/other"))?;
+    // Capture the same directory at two depths, as through a bind mount.
+    fs::create_dir_all(base.join("long/alias/other"))?;
+    let alias = base.join("long/alias/Gig/Films");
+    let (planned, _) = Root::expect(&alias, &profile)?;
+    fs::rename(base.join("long/alias"), base.join("media"))?;
     let missing = base.join("media/Gig/Films");
     let mac = cfg!(target_os = "macos");
     for (local, expected) in [
@@ -1189,6 +1265,10 @@ fn a_missing_folder_overlaps_by_the_place_that_it_would_get() -> io::Result<()> 
     ] {
         let local = base.join(local);
         let (root, _) = Root::expect(&local, &profile)?;
+        if root.is_new() {
+            assert_eq!(root.overlaps_missing(&local, &planned, &alias), expected);
+            assert_eq!(planned.overlaps_missing(&alias, &root, &local), expected);
+        }
         assert_eq!(
             root.overlaps_location(&local, &missing)?,
             expected,
@@ -1244,12 +1324,14 @@ fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
         let parents = Vec::new();
         let marker = None;
         let root = Root {
+            stable_serial: Default::default(),
             id,
             parents,
             marker,
         };
-        assert!(!root.is_away(&base, &io::Error::other("inaccessible"), true));
-        assert_eq!(root.is_away(&base, &error, false), expected, "{volume:x}");
+        assert_eq!(root.is_away(&base, &error), expected, "{volume:x}");
+        root.stable_serial.set(true);
+        assert!(!root.is_away(&base, &io::Error::other("inaccessible")));
     }
     Ok(())
 }

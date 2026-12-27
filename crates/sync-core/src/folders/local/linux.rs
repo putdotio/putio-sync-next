@@ -93,22 +93,25 @@ fn filesystem(dir: &File) -> io::Result<(FsWord, u64)> {
     Ok((kind, fstatvfs(dir)?.f_fsid))
 }
 
-pub(super) fn serial(dir: &File) -> Option<u64> {
-    let (kind @ (CIFS | SMB2), id) = filesystem(dir).ok()? else {
-        return None;
-    };
-    stable(kind, id)
+fn volume(dir: &File) -> io::Result<(u64, bool)> {
+    let (kind, id) = filesystem(dir)?;
+    if kind == XFS {
+        return Ok((id, false));
+    }
+    match stable(kind, id) {
+        Some(id) => Ok((id, matches!(kind, CIFS | SMB2))),
+        None => Ok((dir.metadata()?.dev(), false)),
+    }
 }
 
 pub(super) fn volume_id(dir: &File) -> io::Result<u64> {
-    let (kind, id) = filesystem(dir)?;
-    if kind == XFS {
-        return Ok(id);
-    }
-    match stable(kind, id) {
-        Some(id) => Ok(id),
-        None => Ok(dir.metadata()?.dev()),
-    }
+    volume(dir).map(|(id, _)| id)
+}
+
+pub(super) fn identity(dir: &File) -> io::Result<(super::Identity, bool)> {
+    let inode = dir.metadata()?.ino();
+    let (volume, serial) = volume(dir)?;
+    Ok((super::Identity { volume, inode }, serial))
 }
 
 #[test]
@@ -182,7 +185,9 @@ fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
     });
     let catalog = Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?;
     let inode = fs::metadata(&films)?.ino();
-    let serial = 0x801;
+    // A missing serial falls back to st_dev, even when that number matches the saved serial.
+    let serial = fs::metadata(&films)?.dev();
+    assert!((1..=u64::from(u32::MAX)).contains(&serial));
     SHARE.set(Some((inode, CIFS, serial)));
     let first = format!(
         "download_limit_kib = 100\n[folders.7.pairs.films]\nlocal = {films:?}\nremote = 1\nmode = 'download'\n"
@@ -191,6 +196,11 @@ fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
         format!("{first}[folders.7.pairs.docs]\nlocal = {docs:?}\nremote = 2\nmode = 'download'\n");
     fs::write(profile.join("config.toml"), "download_limit_kib = 100\n")?;
     let mut p = Profile::open(&profile)?;
+    let token = p.preview(&catalog, 1, first.clone())?.token.clone();
+    SHARE.set(Some((inode, SMB2, 9 << 32)));
+    assert!(p.apply(&catalog, &token, |_| Ok(())).is_err());
+    assert!(!films.join(".putio-sync-root").try_exists()?);
+    SHARE.set(Some((inode, CIFS, serial)));
     let token = p.preview(&catalog, 1, first)?.token.clone();
     p.apply(&catalog, &token, |_| Ok(()))?;
     drop(p);
@@ -234,7 +244,15 @@ fn a_verified_share_survives_an_unmount_and_a_binding_swap() -> io::Result<()> {
     assert!(p.preview(&catalog, 3, edit.clone()).is_ok());
     SHARE.set(Some((inode, SMB2, 9 << 32)));
     assert!(p.preview(&catalog, 3, edit.clone()).is_err());
+    let (_, statuses) = p.folders(&catalog)?;
+    let films_status = statuses.iter().find(|s| s.name == "films").unwrap();
+    assert!(films_status.unavailable.is_some());
+    assert!(p.plan(&catalog, "films").is_err());
+    drop(p);
+    let mut p = Profile::open(&profile)?;
+    assert!(p.preview(&catalog, 3, edit.clone()).is_err());
     SHARE.set(Some((inode, SMB2, serial)));
+    assert!(p.preview(&catalog, 3, edit.clone()).is_ok());
     fs::remove_file(&marker)?;
     assert!(p.preview(&catalog, 3, edit).is_err());
     fs::write(&marker, &contents)?;

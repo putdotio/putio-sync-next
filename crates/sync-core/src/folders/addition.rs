@@ -335,7 +335,7 @@ impl Preview {
         }
         let inspect = || {
             let (mut root, dir) = Root::expect(local, profile)?;
-            if root != binding.root {
+            if !binding.root.matches(&root) {
                 return Err(incomplete());
             }
             root.marker.get_or_insert_with(|| "new".into());
