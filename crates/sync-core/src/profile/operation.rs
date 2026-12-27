@@ -1149,6 +1149,9 @@ impl Profile {
         let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
         self.check_space(&op, &scratch, 0)?;
         self.journal.insert(&op)?;
+        if !op.automatic() {
+            self.reads.end_sweep(op.directory.account, pair);
+        }
         self.running.forget_attempts(&key);
         observe(Boundary::Intent)?;
         Ok(op)

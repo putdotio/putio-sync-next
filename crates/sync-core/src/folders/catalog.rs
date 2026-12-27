@@ -50,6 +50,7 @@ pub struct Catalog {
     pub(super) complete: BTreeSet<u64>,
     /// Folders that can be on put.io although the entries do not have them, and what went wrong.
     pub(super) unknown: BTreeMap<u64, Option<String>>,
+    last_paths: BTreeMap<u64, PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,6 +112,7 @@ impl Catalog {
             entries: BTreeMap::new(),
             complete: BTreeSet::new(),
             unknown: BTreeMap::new(),
+            last_paths: BTreeMap::new(),
         };
         catalog.entries.insert(
             FileId::ROOT.get(),
@@ -159,6 +161,7 @@ impl Catalog {
         let node = newer.entries.get(&folder).map(|node| (folder, node));
         if node.is_some() {
             self.unknown.remove(&folder);
+            self.last_paths.remove(&folder);
         }
         let chain: Vec<_> = node.into_iter().chain(newer.above(folder)).collect();
         if chain
@@ -171,24 +174,42 @@ impl Catalog {
         }
     }
 
-    /// Keep the last known place of each folder that put.io did not tell this time.
+    /// A previous path can label a pair but cannot reserve a name in a new listing.
     pub fn keep(&mut self, older: &Self) {
-        for &folder in self
-            .unknown
-            .keys()
-            .filter(|_| older.account == self.account)
-        {
-            let node = older.entries.get(&folder).map(|node| (folder, node));
-            for (id, node) in node.into_iter().chain(older.above(folder)) {
-                self.entries.entry(id).or_insert_with(|| node.clone());
+        if older.account != self.account {
+            return;
+        }
+        for &folder in self.unknown.keys() {
+            if !self.entries.contains_key(&folder)
+                && let Some(path) = older.display_path(folder)
+            {
+                self.last_paths.insert(folder, path.to_owned());
             }
         }
+    }
+
+    pub fn display_path(&self, folder: u64) -> Option<&Path> {
+        self.entries
+            .get(&folder)
+            .filter(|node| node.directory)
+            .map(|node| node.path.as_path())
+            .or_else(|| self.last_paths.get(&folder).map(PathBuf::as_path))
+    }
+
+    pub(crate) fn check_locations(&self, settings: &super::Settings) -> io::Result<()> {
+        for (name, pair) in &settings.pairs {
+            if self.unknown.contains_key(&pair.remote) {
+                return Err(super::absent(self, name, pair.remote));
+            }
+        }
+        Ok(())
     }
 
     /// put.io no longer has this folder.
     pub fn forget(&mut self, folder: u64) {
         self.entries.remove(&folder);
         self.unknown.remove(&folder);
+        self.last_paths.remove(&folder);
         self.complete.clear();
     }
 

@@ -47,7 +47,7 @@ fn restart_blocks_both_hops_until_the_exact_deadline() -> io::Result<()> {
             (host == MEDIA).then(due)
         );
         {
-            let transport = super::super::super::Https::new(reqwest::Client::builder())?;
+            let transport = super::super::super::Https::new(crate::client())?;
             transport.attach(deadlines.clone())?;
             transport.set_time(159);
             assert_eq!(transport.ready().is_ok(), host == MEDIA);

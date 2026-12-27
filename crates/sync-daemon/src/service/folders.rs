@@ -177,11 +177,9 @@ pub(super) fn preview(catalog: &Catalog, proposal: &Proposal, after: u64) -> Pre
     }
 }
 
-/// Where put.io has this folder.
+/// The current or last known path for display.
 pub(super) fn path(catalog: &Catalog, id: u64) -> Option<PathBuf> {
-    let mut folders = catalog.directories();
-    let (_, path) = folders.find(|(found, _)| *found == id)?;
-    Some(path.to_owned())
+    catalog.display_path(id).map(PathBuf::from)
 }
 
 pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition {
@@ -200,6 +198,7 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
     };
     let skipped = added.totals.skipped.into_iter();
     sync_client::Addition {
+        warnings: Vec::new(),
         fits: added.fits,
         token: added.token,
         name: added.name,
@@ -232,6 +231,10 @@ pub(super) fn refusal(error: io::Error) -> io::Result<sync_client::Refusal> {
         Core::LocalOverlap(pair) => Refusal::LocalOverlap { pair },
         Core::RemoteOverlap(pair) => Refusal::RemoteOverlap { pair },
         Core::OtherAccount => Refusal::OtherAccount,
+        Core::Waiting(path, advice) => Refusal::Waiting {
+            path,
+            advice: advice.into(),
+        },
         Core::Contents(reason) => Refusal::Contents { reason },
         Core::Drive(format) => Refusal::Drive {
             format: format.into(),

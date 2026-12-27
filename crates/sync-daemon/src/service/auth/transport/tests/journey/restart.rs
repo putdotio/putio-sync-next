@@ -141,7 +141,7 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                 let mut auth = authenticated(server.transport());
                 let mut wakeups = Wakeups::default();
                 let reconcile = |owner: &mut Profile| {
-                    owner.begin_upload(&listing(42, DATA)?, 2, "files", 2, REQUEST, |_| {
+                    owner.begin_upload(&listing(42, DATA)?, 3, "files", 2, REQUEST, |_| {
                         panic!("duplicate POST")
                     })
                 };
@@ -329,7 +329,7 @@ fn live_transport_cannot_dispatch_a_persisted_upload() -> io::Result<()> {
         Some(|profile| Location::mock(profile, 7, REQUEST, 9)),
     )?;
     let mut profile = Profile::open(&scratch.path().join("profile"))?;
-    let transport = Https::new(reqwest::Client::builder())?;
+    let transport = Https::new(crate::client())?;
     transport.set_time(102);
     let mut auth = authenticated(transport);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -399,7 +399,7 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
                 if lost && !read_original {
                     let fresh = listing(2, DATA)?;
                     let recover = |owner: &mut Profile| {
-                        owner.begin_upload(&fresh, 2, "files", 2, REQUEST, |_| {
+                        owner.begin_upload(&fresh, 3, "files", 2, REQUEST, |_| {
                             panic!("duplicate POST")
                         })
                     };

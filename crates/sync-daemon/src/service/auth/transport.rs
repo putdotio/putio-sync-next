@@ -2,6 +2,7 @@ use super::clock::ServerTime;
 use crate::service::downloads::Schedule;
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
+use rustls::{ClientConfig, RootCertStore};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +23,31 @@ const PACED: [(&str, usize); 2] = [
 ];
 pub(super) const PATIENCE: Duration = Duration::from_secs(120);
 const UPLOADS: &str = "https://upload.put.io/files/";
+
+/// A client that trusts the bundled Mozilla roots. It ignores the certificate store of the system.
+pub fn client() -> ClientBuilder {
+    trusting(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())
+}
+
+/// A client that trusts only this DER certificate.
+pub fn client_for(certificate: &[u8]) -> io::Result<ClientBuilder> {
+    let mut roots = RootCertStore::empty();
+    let certificate = certificate.to_vec().into();
+    roots.add(certificate).map_err(io::Error::other)?;
+    Ok(trusting(roots))
+}
+
+fn trusting(roots: RootCertStore) -> ClientBuilder {
+    #[expect(deprecated, reason = "aws-lc-rs would change the TLS handshake")]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .expect("ring supports every TLS version")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec!["http/1.1".into()];
+    Client::builder().tls_backend_preconfigured(tls)
+}
 
 /// How the service reaches put.io.
 pub struct Network {
@@ -242,9 +268,8 @@ impl Https {
     pub(super) fn loopback(addr: std::net::SocketAddr, der: &[u8]) -> Self {
         assert!(addr.ip().is_loopback());
         let mut transport = Self::new(
-            Client::builder()
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(reqwest::Certificate::from_der(der).expect("certificate"))
+            client_for(der)
+                .expect("certificate")
                 .resolve("api.put.io", addr)
                 .resolve(super::media::MEDIA, addr)
                 .resolve("upload.put.io", addr)

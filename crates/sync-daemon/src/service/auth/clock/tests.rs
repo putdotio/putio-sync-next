@@ -158,7 +158,7 @@ fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result
         let socket = pair.root.with_file_name("socket");
         Inbox::new(tokio::net::UnixListener::bind(socket)?)
     };
-    let transport = Https::new(reqwest::Client::builder())?;
+    let transport = Https::new(crate::client())?;
     let time = transport.time.clone();
     let mut auth = Auth::new(transport, None);
     auth.state = State::Active(Session {

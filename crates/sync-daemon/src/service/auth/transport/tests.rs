@@ -72,7 +72,7 @@ fn methods_are_scoped_to_the_original_target_before_url_normalization() {
 #[tokio::test]
 async fn the_shipped_route_refuses_every_upload_request() {
     use putio_sdk::Transport as _;
-    let mut transport = Https::new(reqwest::Client::builder()).unwrap();
+    let mut transport = Https::new(crate::client()).unwrap();
     for (method, target) in [
         ("POST", CREATE),
         ("HEAD", LOCATION),
@@ -540,7 +540,7 @@ fn truncated_rate_limit_blocks_a_reopened_profile_until_the_deadline() {
 fn listings_and_follow_up_pages_wait_for_separate_quotas() {
     let window = Duration::from_millis(500);
     let transport = Https::new(super::Network {
-        client: reqwest::Client::builder(),
+        client: crate::client(),
         window,
         downloads: None,
         clock: std::time::SystemTime::now,

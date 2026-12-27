@@ -1,8 +1,8 @@
 //! Replaces the network route and credential store of the shipped daemon.
 
 use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi, CredentialPersistence};
+use reqwest::ClientBuilder;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Certificate, Client, ClientBuilder};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -75,11 +75,8 @@ fn setting(name: &str) -> io::Result<std::ffi::OsString> {
 
 /// Send every hostname to `route` and trust only `certificate`.
 pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder> {
-    let certificate = Certificate::from_der(certificate).map_err(io::Error::other)?;
-    Ok(Client::builder()
+    Ok(sync_daemon::client_for(certificate)?
         .no_proxy()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(certificate)
         .dns_resolver(Arc::new(Everywhere(route))))
 }
 
@@ -99,7 +96,7 @@ pub fn install() -> io::Result<Network> {
     if live {
         return Ok(Network {
             downloads,
-            ..Client::builder().into()
+            ..sync_daemon::client().into()
         });
     }
     let (route, certificate) = stand_in()?.ok_or(io::ErrorKind::NotFound)?;
