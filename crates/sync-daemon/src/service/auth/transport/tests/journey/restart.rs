@@ -141,7 +141,7 @@ pub(in crate::service::auth) fn resume(base: &Path, mock: Option<Location>) -> i
                 let mut auth = authenticated(server.transport());
                 let mut wakeups = Wakeups::default();
                 let reconcile = |owner: &mut Profile| {
-                    owner.begin_upload(&listing(42, DATA)?, 2, "files", 2, REQUEST, |_| {
+                    owner.begin_upload(&listing(42, DATA)?, 3, "files", 2, REQUEST, |_| {
                         panic!("duplicate POST")
                     })
                 };
@@ -399,7 +399,7 @@ fn uncertain_and_transfer_receipts_keep_the_private_location() -> io::Result<()>
                 if lost && !read_original {
                     let fresh = listing(2, DATA)?;
                     let recover = |owner: &mut Profile| {
-                        owner.begin_upload(&fresh, 2, "files", 2, REQUEST, |_| {
+                        owner.begin_upload(&fresh, 3, "files", 2, REQUEST, |_| {
                             panic!("duplicate POST")
                         })
                     };

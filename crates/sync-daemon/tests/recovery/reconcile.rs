@@ -73,8 +73,13 @@ fn backup_then_limit_change_needs_explicit_rollback() -> io::Result<()> {
 
 #[test]
 fn backup_then_local_sibling() -> io::Result<()> {
+    check_local_sibling(Replacement::Manual)?;
+    check_local_sibling(Replacement::Automatic)
+}
+
+fn check_local_sibling(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let (_owner, request) = interrupted(&case, "Backup", Replacement::Automatic)?;
+    let (_owner, request) = interrupted(&case, "Backup", mode)?;
     fs::write(case.local.join("notes.txt"), b"user")?;
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
@@ -84,8 +89,13 @@ fn backup_then_local_sibling() -> io::Result<()> {
 
 #[test]
 fn backup_then_remote_sibling() -> io::Result<()> {
+    check_remote_sibling(Replacement::Manual)?;
+    check_remote_sibling(Replacement::Automatic)
+}
+
+fn check_remote_sibling(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let (_owner, request) = interrupted(&case, "Backup", Replacement::Automatic)?;
+    let (_owner, request) = interrupted(&case, "Backup", mode)?;
     case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
@@ -210,9 +220,14 @@ fn pre_move_rollback_preserves_atomic_saves_and_deletions() -> io::Result<()> {
 
 #[test]
 fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
+    check_rollback_source(Replacement::Manual)?;
+    check_rollback_source(Replacement::Automatic)
+}
+
+fn check_rollback_source(mode: Replacement) -> io::Result<()> {
     for (stop, boundary) in [("Installed", "BeforeRetract"), ("Backup", "BeforeRestore")] {
         let case = Case::new()?;
-        let (owner, request) = interrupted(&case, stop, Replacement::Automatic)?;
+        let (owner, request) = interrupted(&case, stop, mode)?;
         let target = case.local.join(MOVIE);
         let stage = case.root.join(format!("{request}.stage"));
         let backup = case.root.join(format!("{request}.previous"));
@@ -267,8 +282,13 @@ fn rollback_rechecks_the_source_before_moving_it() -> io::Result<()> {
 
 #[test]
 fn rollback_never_reports_success_with_an_editor_save_hidden_in_staging() -> io::Result<()> {
+    check_editor_save(Replacement::Manual)?;
+    check_editor_save(Replacement::Automatic)
+}
+
+fn check_editor_save(mode: Replacement) -> io::Result<()> {
     let case = Case::new()?;
-    let (owner, request) = interrupted(&case, "Installed", Replacement::Automatic)?;
+    let (owner, request) = interrupted(&case, "Installed", mode)?;
     let target = case.local.join(MOVIE);
     let stage = case.root.join(format!("{request}.stage"));
     let undo = || op(&request, Step::Rollback);
@@ -358,9 +378,14 @@ fn rollback_rechecks_retracted_bytes_after_a_crash() -> io::Result<()> {
 
 #[test]
 fn rollback_is_durable_at_every_reverse_move() -> io::Result<()> {
+    check_reverse_moves(Replacement::Manual)?;
+    check_reverse_moves(Replacement::Automatic)
+}
+
+fn check_reverse_moves(mode: Replacement) -> io::Result<()> {
     for phase in ["RollingBack", "Retracted", "Restored", "RolledBack"] {
         let case = Case::new()?;
-        let (owner, request) = interrupted(&case, "Installed", Replacement::Automatic)?;
+        let (owner, request) = interrupted(&case, "Installed", mode)?;
         let undo = || op(&request, Step::Rollback);
         case.crash(owner, phase, undo())?;
         let owner = case.start()?;
