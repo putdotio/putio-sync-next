@@ -283,20 +283,45 @@ impl Autostart {
     /// Register the service from the next login on. This never starts or ends a daemon.
     pub(crate) fn register(&self, permissions: Permissions) -> Result<Runs, Failure> {
         let runs = self.check()?;
+        let save = |value| self.save(value, false).map_err(|e| self.write_error(e));
         #[cfg(target_os = "linux")]
-        let new = !self.file.exists();
-        self.save(permissions, false)
-            .map_err(|error| self.write_error(error))?;
-        #[cfg(target_os = "linux")]
-        if !manager::reload() {
-            if new {
-                fs::remove_file(&self.file).map_err(|error| self.write_error(error))?;
+        {
+            let new = !self.file.try_exists().map_err(|e| self.write_error(e))?;
+            let stopped = !new && permissions.running.is_none();
+            let protected = if stopped {
+                manager::include_saved(self, permissions).map_err(|e| self.write_error(e))?
+            } else {
+                permissions
+            };
+            let failed =
+                "Sync could not reload its service. Try again with \"putio-sync autostart on\".";
+            save(protected)?;
+            if !manager::reload() {
+                if new {
+                    fs::remove_file(&self.file).map_err(|e| self.write_error(e))?;
+                }
+                return Err(Failure::Failed(failed.into()));
             }
-            return Err(Failure::Failed(
-                "Sync could not reload its service. Try again with \"putio-sync autostart on\"."
-                    .into(),
-            ));
+            // Only an explicit registration while stopped can relax an existing unit.
+            let relaxing = protected.mask != permissions.mask;
+            if relaxing {
+                save(permissions)?;
+                if !manager::reload() {
+                    save(protected)?;
+                    return Err(Failure::Failed(failed.into()));
+                }
+            }
+            if stopped {
+                let enabled = manager::register(self);
+                if relaxing && enabled.is_err() {
+                    save(protected)?;
+                    manager::reload();
+                }
+                return enabled.map(|()| runs);
+            }
         }
+        #[cfg(target_os = "macos")]
+        save(permissions)?;
         manager::register(self).inspect_err(|_| {
             let _ = self.remove();
         })?;

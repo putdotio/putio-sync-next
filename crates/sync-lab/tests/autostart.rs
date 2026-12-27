@@ -151,6 +151,47 @@ fn a_failed_reload_keeps_the_existing_login_choice() -> io::Result<()> {
 }
 
 #[test]
+fn a_failed_registration_cannot_relax_a_stopped_service() -> io::Result<()> {
+    for failure in ["reload", "second", "enable"] {
+        let (sync, film) = signed_in(367, 10)?;
+        sync.stop()?;
+        let args = ["autostart", "on"];
+        let path = unit(&sync);
+        let cases = working(&sync, "").replace(
+            " start) touch",
+            &format!(
+                " start) umask \"$(sed -n 's/^UMask=//p' '{}')\" || exit 1; touch",
+                path.display()
+            ),
+        );
+        let on = command(&sync, &cases, &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let broken = format!(
+            " daemon-reload) sed -n 's/^UMask=//p' '{}' >> \"$HOME/masks\"
+              [ {failure} = reload ] && exit 1
+              [ {failure} = second ] && [ $(wc -l < \"$HOME/masks\") -eq 2 ] && exit 1
+              exit 0;;
+              enable) [ {failure} = enable ] && exit 1; exit 0;;",
+            path.display()
+        );
+        let on = command(&sync, &broken, &args)?;
+        let failed = with_umask(on, 0o022)?;
+        assert_eq!(failed.code, Some(1), "{failure}: {failed:?}");
+        assert!(sync.services()?.is_empty());
+        let masks = fs::read_to_string(sync.home.path().join("masks"))?;
+        let saved = fs::read_to_string(&path)?;
+        let start = with_umask(command(&sync, &cases, &["start"])?, 0o022)?;
+        assert_eq!(start.code, Some(0), "{start:?}");
+        let mode = download(&sync, film)?;
+        assert_eq!(mode, 0o600, "{failure}: {masks:?} mode={mode:04o}");
+        assert!(saved.contains("\nUMask=0077\n"), "{saved}");
+        assert_eq!(state(&sync, &cases)?, ON);
+        assert!(masks.starts_with("0077\n"), "{failure}: {masks:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_systemd_start_keeps_downloads_private() -> io::Result<()> {
     fallback("exit 1", true)
 }
