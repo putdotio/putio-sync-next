@@ -1084,6 +1084,7 @@ fn check_source_retries(mode: Replacement) -> io::Result<()> {
         } else {
             let error = case.call(op(&request, Step::Stage)).unwrap_err();
             assert_eq!(error.to_string(), advice(3));
+            assert_eq!(inspect()?, saved);
             assert!(
                 case.call(op(&request, Step::Retry))?
                     .operation
