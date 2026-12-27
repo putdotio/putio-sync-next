@@ -101,14 +101,25 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: ${{ steps.cargo.outputs.cache-primary-key }}
-      - name: Check folder policy and planning offline
+      - name: Check terminal authentication and recovery offline
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
           unset RUSTUP_TOOLCHAIN
           cargo test --frozen -p sync-daemon --lib service::auth::tests::terminal
           cargo test --frozen -p sync-daemon --features fixture --test recovery
-          cargo test --frozen -p sync-core --lib --test folders --test planner
+      - name: Check folder policy and planning while testing slow folders
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          cargo test --frozen -p sync-core --lib --test folders --test planner &
+          core=$!
+          status=0
+          cargo test --frozen -p sync-lab --test door || status=$?
+          wait "$core" || status=$?
+          exit "$status"
       - name: Name the reason of a folder or file that macOS refuses
         shell: bash
         env:
@@ -118,12 +129,6 @@ jobs:
           cargo test --frozen -p sync-lab --test short -- --exact a_folder_that_macos_refuses_has_its_own_advice \
             | tee "$RUNNER_TEMP/refused.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/refused.log"
-      - name: Go on while a folder does not open
-        env:
-          CARGO_NET_OFFLINE: 'true'
-        run: |
-          unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-lab --test door
       - name: Exercise disposable APFS images and negative controls
         env:
           CARGO_NET_OFFLINE: 'true'
