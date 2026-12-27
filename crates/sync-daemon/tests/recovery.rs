@@ -50,10 +50,7 @@ fn first_download(case: &Case) -> io::Result<String> {
 
 fn crash_download(case: &Case, owner: Owner, phase: &str) -> io::Result<String> {
     case.crash(owner, phase, rescan_films())?;
-    Ok(sync_core::profile::Profile::open(&case.root)?
-        .latest(7)?
-        .expect(phase)
-        .id)
+    Ok(case.latest_download()?.id)
 }
 
 fn prepare(request: &str, remote: u64) -> Command {
@@ -256,8 +253,7 @@ impl Case {
         wait(|| Ok(fs::read_to_string(self.root.join("paused")).is_ok_and(|text| text == phase)))
     }
 
-    fn paused_download(&self) -> io::Result<String> {
-        self.paused("Verified")?;
+    fn latest_download(&self) -> io::Result<sync_core::profile::Operation> {
         let db = Connection::open_with_flags(
             self.root.join("runtime.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -265,12 +261,17 @@ impl Case {
         .unwrap();
         let data: Vec<u8> = db
             .query_row(
-                "SELECT data FROM operations ORDER BY updated DESC LIMIT 1",
-                [],
+                "SELECT data FROM operations WHERE account=?1 ORDER BY updated DESC LIMIT 1",
+                ["7"],
                 |row| row.get(0),
             )
             .unwrap();
-        let operation: sync_core::profile::Operation = serde_json::from_slice(&data)?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    fn paused_download(&self) -> io::Result<String> {
+        self.paused("Verified")?;
+        let operation = self.latest_download()?;
         assert!(matches!(
             operation.outcome,
             sync_core::profile::Outcome::Verified(_)
@@ -866,7 +867,7 @@ fn check_stopped_download(case: &Case, request: &str, inode: u64) -> io::Result<
 #[test]
 fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
     let case = Case::new()?;
-    let request = crash_download(&case, case.pair()?, "Verified")?;
+    drop(case.pair()?);
     let path = case.root.join("runtime.sqlite");
     let db = Connection::open(&path).unwrap();
     let mode: String = db
@@ -874,6 +875,7 @@ fn restart_honors_stop_before_and_after_wal_checkpoint() -> io::Result<()> {
         .unwrap();
     assert_eq!(mode, "wal");
     drop(db);
+    let request = crash_download(&case, case.start()?, "Verified")?;
     let owner = case.start()?;
     assert_eq!(case.status(op(&request, Step::Inspect))?, Outcome::Verified);
     let inode = case.root.join(format!("{request}.stage")).metadata()?.ino();
