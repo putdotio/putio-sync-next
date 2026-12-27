@@ -1199,7 +1199,10 @@ fn check_lost_replies(mode: Replacement) -> io::Result<()> {
         (Step::Stage, "Staged", Outcome::Staged),
         (Step::Verify, "Verified", Outcome::Verified),
     ] {
-        assert!(case.call(commit(&request)).is_err());
+        assert_refusal(
+            case.call(commit(&request)),
+            "Stage and verify the operation before committing.",
+        );
         case.crash(owner, phase, op(&request, step))?;
         owner = case.start()?;
         let snapshot = case.call(Command::Snapshot)?;
@@ -1980,6 +1983,8 @@ fn stale_configuration_and_paused_pair_cannot_publish() -> io::Result<()> {
 }
 
 fn check_paused_publication(mode: Replacement) -> io::Result<()> {
+    let stale = "Operation changed or lacks verified evidence. Keep both copies and rescan. For an interrupted local commit, inspect the request and use operation rollback.";
+    let paused = "Resume this folder pair before planning.";
     let case = Case::new()?;
     let (owner, request) = verified_for_cancel(&case, mode)?;
     let pause = |revision, paused| Command::Pause {
@@ -1991,15 +1996,20 @@ fn check_paused_publication(mode: Replacement) -> io::Result<()> {
     case.call(pause(2, true))?;
     drop(owner);
     let _owner = case.start()?;
-    assert!(case.call(commit(&request)).is_err());
+    let refusal = match mode {
+        Replacement::Manual => stale,
+        Replacement::Automatic => paused,
+    };
+    assert_refusal(case.call(commit(&request)), refusal);
     case.call(Command::Stop)?;
     case.call(Command::Start)?;
-    assert!(case.plan().is_err());
+    assert_eq!(case.plan().unwrap_err().to_string(), paused);
     case.call(pause(3, false))?;
-    match mode {
-        Replacement::Manual => assert!(case.call(commit(&request)).is_err()),
-        Replacement::Automatic => assert!(case.call(rescan_films()).is_err()),
-    }
+    let command = match mode {
+        Replacement::Manual => commit(&request),
+        Replacement::Automatic => rescan_films(),
+    };
+    assert_refusal(case.call(command), stale);
     assert!(!case.local.join(MOVIE).try_exists()?);
     assert_eq!(case.status(op(&request, Step::Cancel))?, Outcome::Cancelled);
     Ok(())
