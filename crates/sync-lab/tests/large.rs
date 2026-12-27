@@ -608,13 +608,43 @@ fn an_already_paired_remote_is_refused_before_listing() -> io::Result<()> {
     assert_eq!(answer, Answer::Refused(Refusal::RemoteOverlap { pair }));
     let requests = case.lab.cloud.take_requests();
     assert!(requests.is_empty(), "{requests:?}");
-    let Output { code, out, err } = case.run(&["add", "/Films", &other.to_string_lossy(), "--yes"])?;
+    let args = ["add", "/Films", &other.to_string_lossy(), "--yes"];
+    let Output { code, out, err } = case.run(&args)?;
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
-    assert_eq!(err, "This put.io folder is inside the one of Films, or holds it.\n");
+    assert_eq!(
+        err,
+        "This put.io folder is inside the one of Films, or holds it.\n"
+    );
     let requests = case.lab.cloud.take_requests();
     assert!(!requests.iter().any(|line| line.contains("parent_id=-1")));
     assert!(!other.exists());
     Ok(())
+}
+
+#[test]
+fn only_the_moved_folder_keeps_its_limit_even_when_the_marker_is_copied() -> io::Result<()> {
+    let (case, _daemon, kept) = swap()?;
+    case.put(case.films, names(0..11));
+    let moved = case.home.join("moved");
+    fs::rename(case.home.join("Films"), &moved)?;
+    let copy = case.home.join("copy");
+    fs::create_dir(&copy)?;
+    for entry in fs::read_dir(&moved)? {
+        let entry = entry?;
+        fs::copy(entry.path(), copy.join(entry.file_name()))?;
+    }
+    assert!(copy.join(".putio-sync-root").is_file());
+    let mut pairs = [
+        ("Films", "copy", case.films),
+        ("Music", "Music", case.music),
+        ("Books", "Books", kept),
+    ];
+    case.refuses(
+        &pairs,
+        "Films: The put.io folder /Films has more than 10 items. Choose a smaller one, or move items out of it on put.io.",
+    )?;
+    pairs[0].1 = "moved";
+    case.accepts(&pairs, "Changed: Films")
 }
 
 #[test]

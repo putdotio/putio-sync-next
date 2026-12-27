@@ -57,8 +57,16 @@ impl Owner {
         if let Err(error) = opens {
             return refusal(error).map(Answer::Refused);
         }
+        if self.account().ok_or_else(signed_out)? != account {
+            return Err(changed());
+        }
+        let id = FileId::new(remote);
+        if let Some(pair) = profile.paired_remote(account, id)? {
+            profile.refresh()?;
+            return Ok(Answer::Refused(Refusal::RemoteOverlap { pair }));
+        }
         let roots = sync_core::folders::ReviewRoots {
-            trees: vec![FileId::new(remote)],
+            trees: vec![id],
             synced: Vec::new(),
         };
         if let Some((_, refusal)) = self.lists(profile, account, roots).await? {

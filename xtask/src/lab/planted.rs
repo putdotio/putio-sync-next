@@ -1609,6 +1609,22 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("large", "apply_keeps_a_grown_folder_and_limits_every_new_one"),
     },
     Bug {
+        breaks: REVIEW,
+        name: "a duplicate pair hits the add limit before the overlap check",
+        file: ADDING,
+        from: "if let Some(pair) = profile.paired_remote(account, id)? {",
+        to: "if let Some(pair) = profile.paired_remote(account, id)?.filter(|_| false) {",
+        catch: Catch::Test("large", "an_already_paired_remote_is_refused_before_listing"),
+    },
+    Bug {
+        breaks: GROWS,
+        name: "a copied marker preserves the synced limit after a move",
+        file: FOLDERS,
+        from: "Root::inspect(&pair.local, profile, Some(root)).is_ok();",
+        to: "Root::inspect(&pair.local, profile, Some(root)).is_ok() || pair.local.join(\".putio-sync-root\").is_file();",
+        catch: Catch::Test("large", "only_the_moved_folder_keeps_its_limit_even_when_the_marker_is_copied"),
+    },
+    Bug {
         breaks: GROWS,
         name: "a swap gives the local folder another pair's limit",
         file: FOLDERS,

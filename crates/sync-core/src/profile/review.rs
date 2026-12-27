@@ -119,6 +119,10 @@ impl Profile {
         Ok(())
     }
 
+    pub fn paired_remote(&self, account: u64, remote: FileId) -> io::Result<Option<String>> {
+        self.pair_of(account, &self.active, remote)
+    }
+
     /// The name of the pair with this put.io folder in a text.
     pub fn pair_of(&self, account: u64, text: &str, remote: FileId) -> io::Result<Option<String>> {
         let settings = parse(text)?.2.remove(&account).unwrap_or_default();
