@@ -567,10 +567,13 @@ impl Service {
             Ok(lock) => lock,
             Err(failure) => return Ok(Runs::Refused(failure.text().into())),
         };
-        if self.turned_off() {
+        if !self.has_promise() {
+            if !self.turned_off() && login.state() == State::Installed {
+                return Ok(runs);
+            }
             return Ok(Runs::Refused(crate::autostart::OFF.into()));
         }
-        let permissions = login.permissions(false)?;
+        let permissions = login.permissions(true)?;
         let registered = login.register_checked(permissions);
         self.forget_promise();
         drop(change);
