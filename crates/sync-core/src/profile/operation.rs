@@ -1482,11 +1482,44 @@ impl Profile {
 
     fn advance_local(
         &mut self,
+        op: Operation,
+        goal: Goal,
+        now: SystemTime,
+        read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Operation> {
+        self.advance_guarded(op, goal, now, read, observe, &|| false)
+    }
+
+    /// False leaves a verified download waiting for another listing. The last notification
+    /// check precedes each exclusive move. A message arriving between that decision and the
+    /// rename syscall belongs to the next check; no listener lock spans filesystem I/O.
+    pub fn commit_download(
+        &mut self,
+        source: &Source,
+        request: &str,
+        superseded: impl Fn() -> bool,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let op = self.operation(source.catalog.account(), request)?;
+        if !op.automatic() {
+            return Err(stale());
+        }
+        let read = || Ok(source.clone());
+        let result = self.advance_guarded(op, Goal::Commit, self.now(), read, observe, &superseded);
+        result
+            .map(|op| !matches!(op.outcome, Outcome::Verified(_)))
+            .map_err(unattended)
+    }
+
+    fn advance_guarded(
+        &mut self,
         mut op: Operation,
         goal: Goal,
         now: SystemTime,
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        superseded: &dyn Fn() -> bool,
     ) -> io::Result<Operation> {
         if !self.admit(&mut op, goal, now, &mut observe)? {
             return Ok(op);
@@ -1520,6 +1553,13 @@ impl Profile {
             }
             Outcome::Verified(file) | Outcome::Ambiguous(file) => {
                 let recovering = matches!(op.outcome, Outcome::Ambiguous(_));
+                let unpublished = op.unpublished;
+                let defer = |mut op: Operation| {
+                    op.outcome = Outcome::Verified(file);
+                    op.unpublished = unpublished;
+                    self.journal.save(&op, |_| Ok(()))?;
+                    Ok(op)
+                };
                 if !recovering {
                     if let Some(reading) = &replaced
                         && !reading.describes(&poll.dir, &op.mapping.local)?
@@ -1547,6 +1587,9 @@ impl Profile {
                             if receipt(&poll.dir, from)? != Some(*old) {
                                 return Err(stale());
                             }
+                            if superseded() {
+                                return defer(op);
+                            }
                             move_exclusive(&poll.dir, from, &poll.dir, &target)?;
                             self.seen.moved(&poll.dir, &target)?;
                         }
@@ -1557,7 +1600,11 @@ impl Profile {
                             op.original(&self.seen, &poll)?;
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
-                            move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
+                            let stage = op.stage();
+                            if superseded() {
+                                return defer(op);
+                            }
+                            move_exclusive(&scratch, &stage, &poll.dir, &target)?;
                             self.seen.moved(&poll.dir, &target)?;
                         }
                         Change::Replace(old) => {
@@ -1577,7 +1624,11 @@ impl Profile {
                                 if current != Some(old) {
                                     return Err(stale());
                                 }
-                                move_exclusive(&poll.dir, &target, &scratch, &op.backup())?;
+                                let backup = op.backup();
+                                if superseded() {
+                                    return defer(op);
+                                }
+                                move_exclusive(&poll.dir, &target, &scratch, &backup)?;
                                 self.seen.moved(&scratch, &op.backup())?;
                                 observe(Boundary::Backup)?;
                             }
@@ -1594,7 +1645,13 @@ impl Profile {
                             }
                             observe(Boundary::BeforeInstall)?;
                             self.check_install(&op, &scratch, &poll)?;
-                            move_exclusive(&scratch, &op.stage(), &poll.dir, &target)?;
+                            let stage = op.stage();
+                            if superseded() {
+                                move_exclusive(&scratch, &op.backup(), &poll.dir, &target)?;
+                                self.seen.moved(&poll.dir, &target)?;
+                                return defer(op);
+                            }
+                            move_exclusive(&scratch, &stage, &poll.dir, &target)?;
                             self.seen.moved(&poll.dir, &target)?;
                         }
                     }

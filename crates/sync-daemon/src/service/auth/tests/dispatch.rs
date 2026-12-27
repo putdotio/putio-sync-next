@@ -163,9 +163,15 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                 post(2, 0)
             })?;
         } else if let Queue::Commit(replace, at) = order {
-            downloads::exercise_commit(&mut user, &mut profile, &runtime, &inbox, replace, at, || {
-                post(if replace { 2 } else { 0 }, 99)
-            })?;
+            downloads::exercise_commit(
+                &mut user,
+                &mut profile,
+                &runtime,
+                &inbox,
+                replace,
+                at,
+                || post(if replace { 2 } else { 0 }, 99),
+            )?;
         } else if let Queue::Pairs(noise) = order {
             let _clock = matches!(noise, Noise::Move).then(|| events::before_batch(&hints, 10));
             downloads::exercise_pairs(&mut user, &mut profile, &runtime, &inbox, noise, post)?;

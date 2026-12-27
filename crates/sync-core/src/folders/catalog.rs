@@ -412,7 +412,7 @@ impl Catalog {
     }
 
     /// Whether an item lies anywhere below this folder.
-    pub(crate) fn inside(&self, folder: u64, id: u64) -> bool {
+    pub fn inside(&self, folder: u64, id: u64) -> bool {
         let Some(top) = self.entries.get(&folder).map(|node| node.depth) else {
             return false;
         };

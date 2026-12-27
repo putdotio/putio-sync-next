@@ -251,16 +251,7 @@ impl Pair {
         let Some(source) = &self.source else {
             return true;
         };
-        let catalog = &source.catalog;
-        let parent = catalog
-            .file_parent(file)
-            .and_then(|id| catalog.display_path(id));
-        let relevant = |id| {
-            id == file
-                || catalog
-                    .display_path(id)
-                    .is_some_and(|folder| parent.is_none_or(|path| path.starts_with(folder)))
-        };
+        let relevant = |id| id == file || source.catalog.inside(id, file);
         self.hint.affects(relevant) || hints.is_some_and(|queue| queue.affects(relevant))
     }
 
@@ -1279,15 +1270,16 @@ fn publish(
     stale: impl Fn() -> bool,
     mut observe: impl FnMut(Boundary) -> io::Result<()>,
 ) -> io::Result<bool> {
-    for goal in [Goal::Verify, Goal::Commit] {
-        if stale() {
-            return Ok(false);
-        }
-        let read = || Ok(source.clone());
-        let now = profile.now();
-        profile.advance(account, request, goal, now, read, &mut observe)?;
+    if stale() {
+        return Ok(false);
     }
-    Ok(true)
+    let read = || Ok(source.clone());
+    let now = profile.now();
+    profile.advance(account, request, Goal::Verify, now, read, &mut observe)?;
+    if stale() {
+        return Ok(false);
+    }
+    profile.commit_download(source, request, stale, observe)
 }
 
 #[test]
@@ -1679,9 +1671,12 @@ pub(super) fn exercise_commit(
     let pair = downloads.pairs.get_mut("films").unwrap();
     let path = pair.settings.local.join("first");
     let stage = |profile: &mut Profile, source: &Source| -> io::Result<String> {
-        let request = profile.request_download(source, "films", 2, |_| Ok(()))?.unwrap();
+        let request = profile
+            .request_download(source, "films", 2, |_| Ok(()))?
+            .unwrap();
         let now = profile.now();
-        profile.advance(7, &request, Goal::Stage, now, || Ok(source.clone()), |_| Ok(()))?;
+        let read = || Ok(source.clone());
+        profile.advance(7, &request, Goal::Stage, now, read, |_| Ok(()))?;
         Ok(request)
     };
     let source = |bytes: &[u8]| {
