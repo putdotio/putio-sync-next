@@ -1631,7 +1631,7 @@ impl Deadlines {
     }
 }
 
-/// Digests of files in paired folders, kept so that each one is read once.
+/// Digests of files in paired folders and private copies.
 pub(super) struct Digests(Arc<Database>);
 
 impl Digests {
@@ -1734,7 +1734,8 @@ impl Digests {
             .query_map([], |row| row.get::<_, Vec<u8>>(0))
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(sql)?;
-        for scope in saved.iter().filter(|scope| !scopes.contains(*scope)) {
+        // Private copies use their unique journal filename and can outlive their pair.
+        for scope in saved.iter().filter(|scope| !scope.ends_with(b".previous") && !scopes.contains(*scope)) {
             db.execute("DELETE FROM digests WHERE scope=?1", [scope])
                 .map_err(sql)?;
         }

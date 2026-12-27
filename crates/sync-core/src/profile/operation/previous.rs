@@ -6,6 +6,7 @@ mod tests;
 use super::{Change, Operation, Outcome, Profile, stale};
 use crate::folders::{Reading, Stamp};
 use crate::planner::Receipt;
+use crate::profile::reads::Digest;
 use rustix::fs::{AtFlags, Mode, OFlags, openat, statat, unlinkat};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -37,7 +38,6 @@ pub struct EditedVersion {
 }
 
 struct Edit {
-    stamp: Option<Stamp>,
     folder: (u64, u64),
     inode: u64,
     root: Vec<u8>,
@@ -132,6 +132,7 @@ impl Operation {
 
 enum Purpose {
     Inspect,
+    Verify(SystemTime),
     Expired,
 }
 
@@ -142,7 +143,7 @@ enum Found {
     Kept,
     /// Seen for the first time.
     New,
-    Edited(Option<Stamp>, u64),
+    Edited(u64),
     Read(File, Purpose),
 }
 
@@ -150,6 +151,13 @@ fn read_copy(folder: &File, name: &str, purpose: Purpose) -> io::Result<Found> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let file = openat(folder, name, flags, Mode::empty())?;
     Ok(Found::Read(file.into(), purpose))
+}
+
+fn trustworthy(stamp: Stamp, before: SystemTime) -> bool {
+    let latest = stamp.modified.max(stamp.changed);
+    stamp.modified > 0 && stamp.changed > 0
+        && before.duration_since(UNIX_EPOCH).is_ok_and(|age| age.as_nanos() >= latest.unsigned_abs().into())
+        && stamp.unsettled().is_zero()
 }
 
 impl Profile {
@@ -171,6 +179,7 @@ impl Profile {
             let read = worker.thread.join();
             let read = read.unwrap_or_else(|_| Err(io::Error::other("The reader failed.")));
             self.finish_previous(worker.request, worker.purpose, read, now)?;
+            return Ok(true);
         }
         if self.cleaning.begin(now) {
             let previous = self.journal.previous().into_iter();
@@ -207,8 +216,19 @@ impl Profile {
                 Ok(Found::Missing) => {
                     self.cleaning.edited.remove(&op.backup());
                     self.journal.forget_previous(&request.id);
+                    if let Some((old, _)) = op.replaced_version() {
+                        let digests = self.journal.digests();
+                        let name = op.backup();
+                        if digests.one(name.as_bytes(), old.identity)?.is_some() {
+                            digests.forget(name.as_bytes(), &[old.identity])?;
+                            saves += 1;
+                            if saves == SAVES {
+                                return Ok(true);
+                            }
+                        }
+                    }
                 }
-                Ok(Found::Edited(stamp, inode)) => self.keep_edited(&op, stamp, inode, false)?,
+                Ok(Found::Edited(inode)) => self.keep_edited(&op, inode, false)?,
                 // Two possible private names. A concurrent writer must not hold up the queue.
                 Ok(Found::Read(..)) if request.reads >= 2 => (),
                 Ok(Found::Read(mut file, purpose)) => {
@@ -315,7 +335,7 @@ impl Profile {
                     continue;
                 }
             }
-            self.keep_edited(op, stamp, entry.st_ino, staged)?;
+            self.keep_edited(op, entry.st_ino, staged)?;
         }
         if !present && matches!(self.private_folder(op), Ok(Some(_))) {
             self.journal.forget_retained(op)?;
@@ -338,31 +358,29 @@ impl Profile {
             Err(rustix::io::Errno::NOENT) => return Ok(Found::Skip),
             entry => entry?,
         };
-        let stamp = Stamp::of(&entry);
-        let known = self.cleaning.edited.get(&name);
-        let same =
-            |stamp: &Stamp| entry.st_ino == old.identity && stamp.size == old.content.version.size;
-        if !stamp.as_ref().is_some_and(same) || known.is_some_and(|edit| edit.stamp == stamp) {
-            return Ok(Found::Edited(stamp, entry.st_ino));
-        }
-        if matches!(op.outcome, Outcome::Recovered(_)) && !at.is_some_and(|at| expired(at, now)) {
-            let Some(reading) = self.seen.reading(&folder, &name)? else {
-                return read_copy(&folder, &name, Purpose::Inspect);
-            };
-            if reading.receipt() != old {
-                return Ok(Found::Edited(
-                    Some(reading.stamp),
-                    reading.receipt().identity,
-                ));
-            }
-        }
-        let Some(at) = at else {
-            return Ok(Found::New);
+        let Some(stamp) = Stamp::of(&entry) else {
+            return Ok(Found::Edited(entry.st_ino));
         };
-        if !expired(at, now) {
-            return Ok(Found::Kept);
+        if entry.st_ino != old.identity || stamp.size != old.content.version.size {
+            return Ok(Found::Edited(entry.st_ino));
         }
-        read_copy(&folder, &name, Purpose::Expired)
+        if at.is_some_and(|at| expired(at, now)) {
+            return read_copy(&folder, &name, Purpose::Expired);
+        }
+        let before = SystemTime::now();
+        if trustworthy(stamp, before)
+            && let Some((verified, content)) = self.journal.digests().one(name.as_bytes(), old.identity)?
+            && stamp == verified
+        {
+            return Ok(if content != old.content {
+                Found::Edited(entry.st_ino)
+            } else if at.is_some() {
+                Found::Kept
+            } else {
+                Found::New
+            });
+        }
+        read_copy(&folder, &name, Purpose::Verify(before))
     }
 
     /// Inspection only updates the cache. Expiry also requires the original file and folder.
@@ -373,7 +391,7 @@ impl Profile {
         read: io::Result<Option<Reading>>,
         now: SystemTime,
     ) -> io::Result<()> {
-        let op = self.journal.get(&request.id)?.ok_or_else(stale)?;
+        let mut op = self.journal.get(&request.id)?.ok_or_else(stale)?;
         let reading = match read {
             Ok(Some(reading)) => reading,
             Ok(None) => return Ok(()),
@@ -392,21 +410,47 @@ impl Profile {
             self.cleaning.queue.push_front(request);
             return Ok(());
         }
-        let Some((old, Some(at))) = op.replaced_version() else {
+        let Some((old, at)) = op.replaced_version() else {
             return Ok(());
         };
+        if let Purpose::Verify(before) = purpose {
+            let Ok(Some(folder)) = self.private_folder(&op) else {
+                return Ok(());
+            };
+            if !reading.describes(&folder, &op.backup())? {
+                return Ok(());
+            }
+            if reading.receipt().identity == old.identity && trustworthy(reading.stamp, before) {
+                self.journal.digests().save(&[Digest {
+                    scope: op.backup().into_bytes(),
+                    inode: old.identity,
+                    stamp: reading.stamp,
+                    content: reading.content,
+                }])?;
+            }
+        }
         if reading.receipt() != old {
-            return self.keep_edited(&op, Some(reading.stamp), reading.receipt().identity, false);
+            return self.keep_edited(&op, reading.receipt().identity, false);
         }
         self.cleaning.edited.remove(&op.backup());
+        if at.is_none() {
+            op.replaced_at = Some(now);
+            return self.journal.annotate(&op);
+        }
+        if !matches!(purpose, Purpose::Expired) {
+            return Ok(());
+        }
         let deleted = match self.private_folder(&op) {
-            Ok(Some(folder)) if expired(at, now) => {
+            Ok(Some(folder)) if at.is_some_and(|at| expired(at, now)) => {
                 delete_unchanged(&folder, &op.backup(), &reading)
             }
             _ => Ok(false),
         };
         match deleted {
-            Ok(true) => self.journal.forget_previous(&request.id),
+            Ok(true) => {
+                self.journal.forget_previous(&request.id);
+                self.journal.digests().forget(op.backup().as_bytes(), &[old.identity])?;
+            }
             Ok(false) => (),
             Err(error) => report(&op, &error),
         }
@@ -416,7 +460,6 @@ impl Profile {
     fn keep_edited(
         &mut self,
         op: &Operation,
-        stamp: Option<Stamp>,
         inode: u64,
         staged: bool,
     ) -> io::Result<()> {
@@ -444,7 +487,6 @@ impl Profile {
         self.cleaning.edited.insert(
             name,
             Edit {
-                stamp,
                 folder: (meta.dev(), meta.ino()),
                 inode,
                 root: identity.to_vec(),

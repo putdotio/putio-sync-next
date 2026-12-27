@@ -183,7 +183,10 @@ fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result
     let revision = pair.profile.current()?.0;
     let catalog = Pair::catalog(b"new")?;
     pair.profile.pause(&catalog, revision, "films", true)?;
-    assert!(!pair.profile.clean_previous(now - 40 * DAY)?);
+    let initial = ServerTime::default();
+    let arrived = Instant::now();
+    initial.heard(now - 40 * DAY, arrived);
+    pair.clean(&initial, now - 40 * DAY, arrived)?;
 
     let runtime = tokio::runtime::Runtime::new()?;
     let inbox = {
