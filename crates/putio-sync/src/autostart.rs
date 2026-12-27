@@ -539,8 +539,12 @@ mod manager {
             Err(_) => Some(0o077),
         };
         let mut mask = umask("/proc/self/status") | running.unwrap_or_default();
-        if repair {
-            let old = fs::read_to_string(&service.file)?;
+        if repair || running.is_some() {
+            let old = match fs::read_to_string(&service.file) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error),
+            };
             for value in old.lines().filter_map(|line| line.strip_prefix(UMASK)) {
                 mask |= u32::from_str_radix(value, 8).unwrap_or(0o077) & 0o777;
             }

@@ -132,6 +132,36 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
 }
 
 #[test]
+fn another_registration_cannot_relax_a_pending_umask() -> io::Result<()> {
+    let sync = installed(39)?;
+    let cases = working(&sync, "");
+    let run = |args: &[&str], mask| {
+        let mut cli = command(&sync, &cases, args)?;
+        // SAFETY: the call is safe between fork and exec.
+        unsafe {
+            cli.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        answer(cli.spawn()?)
+    };
+    let on = ["autostart", "on"];
+    assert_eq!(run(&on, 0o022)?.code, Some(0));
+    assert_eq!(run(&["start"], 0o022)?.code, Some(0));
+    let first = sync.services()?;
+    for mask in [0o077, 0o022] {
+        let changed = run(&on, mask)?;
+        assert_eq!(changed.code, Some(0), "{changed:?}");
+        let saved = fs::read_to_string(unit(&sync))?;
+        assert!(saved.contains("\nUMask=0077\n"), "{saved}");
+        assert!(changed.err.contains("putio-sync stop"), "{changed:?}");
+        assert_eq!(sync.services()?, first);
+    }
+    Ok(())
+}
+
+#[test]
 fn start_repairs_a_service_without_a_umask() -> io::Result<()> {
     let sync = installed(36)?;
     let cases = working(&sync, "");
