@@ -107,7 +107,7 @@ impl Login {
         let text = self.cli(&["autostart"])?.out;
         Ok(match &*text {
             text if text.starts_with("The start at login is on.") => "Installed",
-            text if text.contains("is on, but for an earlier place") => "Outdated",
+            text if text.contains("is on, but its settings are outdated") => "Outdated",
             text if text.contains("does not work, because systemd") => "Refused",
             _ if cfg!(target_os = "linux") && known()? => "Disabled",
             _ => "Missing",

@@ -88,9 +88,37 @@ fn the_service_keeps_the_umask_of_the_user() -> io::Result<()> {
         assert_eq!(on.code, Some(0), "{on:?}");
         let text = fs::read_to_string(unit(&sync))?;
         assert!(text.contains(wanted), "{text}");
-        // Another umask in the next terminal is no earlier place of Sync.
-        assert!(!sync.cli(&["autostart"])?.out.contains("earlier place"));
+        assert!(!sync.cli(&["autostart"])?.out.contains("repair"));
     }
+    Ok(())
+}
+
+#[test]
+fn start_repairs_a_service_without_a_umask() -> io::Result<()> {
+    let sync = installed(36)?;
+    let cases = working(&sync, "");
+    let install = with_systemd(&sync, &cases, &["autostart", "on"])?;
+    assert_eq!(install.code, Some(0), "{install:?}");
+    let path = unit(&sync);
+    let text = fs::read_to_string(&path)?;
+    let old: String = text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("UMask="))
+        .collect();
+    assert_ne!(old, text);
+    fs::write(&path, old)?;
+    let mut start = command(&sync, &cases, &["start"])?;
+    // SAFETY: the call is safe between fork and exec.
+    unsafe {
+        start.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        })
+    };
+    let started = answer(start.spawn()?)?;
+    assert_eq!(started.code, Some(0), "{started:?}");
+    let repaired = fs::read_to_string(path)?;
+    assert!(repaired.contains("\nUMask=0077\n"), "{repaired}");
     Ok(())
 }
 

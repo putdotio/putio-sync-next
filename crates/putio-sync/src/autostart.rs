@@ -208,7 +208,7 @@ impl Autostart {
         match self.state() {
             State::Masked => format!("The start at login is off. {}", manager::masked()),
             _ if self.is_off() => manager::OFF.into(),
-            State::Outdated => "The start at login is on, but for an earlier place of Sync. To repair it, run: putio-sync start".into(),
+            State::Outdated => "The start at login is on, but its settings are outdated. To repair it, run: putio-sync start".into(),
             State::Refused => format!("The start at login does not work, because {}", manager::odd(self)),
             _ => ON.into(),
         }
@@ -518,11 +518,20 @@ mod manager {
 
     /// Another terminal can have another umask, which is no reason to repair the unit.
     pub fn same(file: &[u8], wanted: &str) -> bool {
-        let rest = |text: &str| -> String {
-            let lines = text.split_inclusive('\n');
-            lines.filter(|line| !line.starts_with(UMASK)).collect()
-        };
-        std::str::from_utf8(file).is_ok_and(|file| rest(file) == rest(wanted))
+        fn setting(line: &str) -> &str {
+            if let Some(mask) = line.strip_prefix(UMASK).and_then(|s| s.strip_suffix('\n'))
+                && mask.len() == 4
+                && mask.bytes().all(|b| matches!(b, b'0'..=b'7'))
+            {
+                return UMASK;
+            }
+            line
+        }
+        std::str::from_utf8(file).is_ok_and(|file| {
+            file.split_inclusive('\n')
+                .map(setting)
+                .eq(wanted.split_inclusive('\n').map(setting))
+        })
     }
 
     /// systemd replaces variables in the arguments, but not in the path of the program. It ends with
