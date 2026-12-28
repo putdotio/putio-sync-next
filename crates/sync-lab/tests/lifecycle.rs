@@ -246,13 +246,15 @@ fn swap_profile_on_daemon(
     let swapped = sync.root.join("swapped");
     fs::rename(&program, &real)?;
     let script = format!(
-        "#!/bin/sh\nif [ \"$2\" = {flag} ] && [ ! -e '{}' ]; then\n touch '{}'\n mv '{}' '{}'\n mv '{}' '{}'\nfi\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nif [ \"$2\" = {flag} ] && [ ! -e '{}' ]; then\n touch '{}'\n mv '{}' '{}'\n mv '{}' '{}'\n if [ \"$2\" = --background ]; then\n  '{}' \"$@\"\n  status=$?\n  touch '{}'\n  exit $status\n fi\nfi\nexec '{}' \"$@\"\n",
         swapped.display(),
         swapped.display(),
         profile.display(),
         moved.display(),
         parked.display(),
         profile.display(),
+        real.display(),
+        sync.root.join("launch-ended").display(),
         real.display(),
     );
     fs::write(&program, script)?;
@@ -826,6 +828,11 @@ fn a_start_after_clearing_stop_does_not_launch_a_replacement_profile() -> io::Re
     let (moved, _) = swap_profile_on_daemon(&sync, "--background", &parked)?;
     let start = sync.cli(&["start"])?;
     assert_eq!(start.code, Some(1), "{start:?}");
+    // Start may detect the missing profile between the wrapper's two renames.
+    // Check the replacement only after the launched daemon has refused it.
+    wait("the background launch did not end", || {
+        sync.root.join("launch-ended").try_exists()
+    })?;
     assert_eq!(
         answer(other)?.code,
         None,
