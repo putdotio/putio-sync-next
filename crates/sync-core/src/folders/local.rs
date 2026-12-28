@@ -1157,8 +1157,10 @@ impl Root {
             if found != path {
                 parents.push(nearest.clone());
             }
+            // A folder on another drive below the changed parent does not disappear.
+            let hides = |parent: &Identity| parent.volume() == self.id.volume();
             for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
-                if old != now && self.parents.contains(now) {
+                if old != now && hides(now) && self.parents.contains(now) {
                     if found == path && nearest == saved.id {
                         match binding.inspect(path, profile) {
                             Ok(_) => return Ok(Location::Separate),

@@ -612,6 +612,57 @@ fn other_folders_change_while_a_drive_is_away_and_after_it_comes_back() -> io::R
 
 #[test]
 #[ignore = "mounts drives with sudo"]
+fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let volatile = base.join("run");
+    let mounts = volatile.join("media");
+    let connect = |name: &str| -> io::Result<Mount> {
+        let at = mounts.join(name);
+        fs::create_dir_all(&at)?;
+        root(&["mount", "-t", "tmpfs", "-o", "mode=777", "tmpfs", text(&at)])?;
+        Ok(Mount { at, device: None })
+    };
+    let start = || -> io::Result<Mount> {
+        root(&[
+            "mount",
+            "-t",
+            "tmpfs",
+            "-o",
+            "mode=777",
+            "tmpfs",
+            text(&volatile),
+        ])?;
+        let at = volatile.clone();
+        Ok(Mount { at, device: None })
+    };
+    fs::create_dir(&volatile)?;
+    let mut library = Library::new(44);
+    let [films, docs, shows] = ["Films", "Docs", "Shows"].map(|name| library.folder(0, name));
+    let lab = Lab::new(DAEMON, library)?;
+    let mut run = start()?;
+    let mut first = connect("first")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    add(&daemon, films, &mounts.join("first/films"))?;
+    daemon.kill()?;
+    first.end()?;
+    run.end()?;
+
+    let _run = start()?;
+    let _second = connect("second")?;
+    fs::create_dir(mounts.join("first"))?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let hidden = ask(&daemon, shows, &mounts.join("first/shows"))?;
+    assert!(
+        matches!(&hidden, Answer::Refused(Refusal::OtherPair { .. })),
+        "{hidden:?}"
+    );
+    add(&daemon, docs, &mounts.join("second/docs"))?;
+    daemon.kill()
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
 fn two_pairs_stop_when_a_mount_puts_one_inside_the_other() -> io::Result<()> {
     let mut library = Library::new(42);
     let films = library.folder(0, "Films");
