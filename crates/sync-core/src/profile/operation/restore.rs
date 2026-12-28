@@ -148,7 +148,8 @@ impl Profile {
             return Ok(None);
         }
         observe(Boundary::ConfirmingRemoval)?;
-        let again = self.poll(catalog, &scan.baseline.directory.pair)?;
+        // Confirm the deletion without replacing the survey's queue of move checks.
+        let again = self.poll_file(catalog, &scan.baseline.directory.pair, None, (false, true))?;
         let missing = again.items.iter().map(|item| (item.remote, item));
         let missing: BTreeMap<_, _> = missing.collect();
         let account = catalog.account();
