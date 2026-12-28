@@ -228,8 +228,13 @@ fn wait_read(file: &fs::File) {
             assert!(std::time::Instant::now() < deadline, "directory walk held");
             thread::sleep(Duration::from_millis(5));
         }
-    } else if target == identity {
-        fs::write(gate.with_extension("reading"), b"").unwrap();
+    } else if target.lines().any(|line| line == identity) {
+        let marker = if target == identity {
+            gate.with_extension("reading")
+        } else {
+            gate.with_extension(format!("reading-{identity}"))
+        };
+        fs::write(marker, b"").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while gate.exists() {
             assert!(std::time::Instant::now() < deadline, "recovery read held");

@@ -1,13 +1,270 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use sync_client::Command;
-use sync_lab::{ACCOUNT, Lab, Library};
+use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
+
+struct Pairs {
+    lab: Lab,
+    pairs: Vec<(u64, PathBuf)>,
+    gate: PathBuf,
+}
+
+fn setup(count: usize) -> io::Result<Pairs> {
+    let mut library = Library::new(230);
+    let roots: Vec<_> = (0..count)
+        .map(|n| library.folder(0, format!("p{n}")))
+        .collect();
+    let lab = Lab::new(DAEMON, library)?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let mut config = String::from("download_limit_kib = 1048576\n");
+    let mut pairs = Vec::new();
+    for (n, remote) in roots.into_iter().enumerate() {
+        let local = lab.local(&format!("p{n}"))?;
+        config.push_str(&format!(
+            "[folders.{ACCOUNT}.pairs.p{n}]\nlocal={local:?}\nremote={remote}\nmode='download'\n"
+        ));
+        pairs.push((remote, local));
+    }
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    let preview = daemon.call(Command::Preview {
+        account: ACCOUNT,
+        revision,
+        config,
+    })?;
+    daemon.call(Command::Apply {
+        token: preview.folders.unwrap().preview.unwrap().token,
+    })?;
+    daemon.kill()?;
+    let gate = lab.profile().parent().unwrap().join("secrets.read");
+    Ok(Pairs { lab, pairs, gate })
+}
+
+fn identity(local: &Path) -> io::Result<String> {
+    let meta = local.metadata()?;
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+fn retry(daemon: &Daemon, name: &str) -> io::Result<()> {
+    daemon.call(Command::Retry {
+        account: ACCOUNT,
+        name: name.into(),
+    })?;
+    Ok(())
+}
+
+#[test]
+fn eight_held_walks_leave_the_ninth_pair_a_turn() -> io::Result<()> {
+    let Pairs {
+        mut lab,
+        pairs,
+        gate,
+    } = setup(9)?;
+    let held = pairs[..8]
+        .iter()
+        .map(|(_, local)| identity(local))
+        .collect::<io::Result<Vec<_>>>()?;
+    fs::write(&gate, held.join("\n"))?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let daemon = lab.signing_in(&lab.cloud.token())?;
+    wait("not all eight walks started", || {
+        held.iter()
+            .all(|id| gate.with_extension(format!("reading-{id}")).exists())
+    });
+    let (remote, free) = &pairs[8];
+    let expected = lab.cloud.library(|library| {
+        let id = library.file(*remote, "ready", 1024);
+        library.bytes(id)
+    })?;
+    retry(&daemon, "p8")?;
+    wait("eight hung directories starved the ninth pair", || {
+        free.join("ready").exists()
+    });
+    assert!(fs::read(free.join("ready"))? == expected);
+    fs::remove_file(gate)
+}
+
+#[test]
+fn other_downloads_during_each_walk_do_not_restart_the_survey() -> io::Result<()> {
+    interrupted_walks(false)
+}
+
+#[test]
+fn periodic_listings_during_each_walk_do_not_restart_the_survey() -> io::Result<()> {
+    interrupted_walks(true)
+}
+
+#[test]
+fn a_failed_periodic_listing_discards_both_walks_even_if_the_retry_matches() -> io::Result<()> {
+    let Pairs {
+        mut lab,
+        pairs,
+        gate,
+    } = setup(1)?;
+    let (remote, local) = &pairs[0];
+    fs::write(&gate, format!("walks:{}", identity(local)?))?;
+    lab.downloads = Some((2, Duration::from_millis(350)));
+    let daemon = lab.signing_in(&lab.cloud.token())?;
+    let passes = || {
+        gate.with_extension("passes")
+            .metadata()
+            .map_or(0, |m| m.len())
+    };
+    wait("missing first walk", || passes() == 1);
+    fs::write(gate.with_extension("release-1"), "")?;
+    wait("missing verification walk", || passes() == 2);
+    lab.cloud
+        .refuse_folder(*remote, Some((403, "AccessDenied")));
+    wait("no failed periodic listing", || {
+        daemon
+            .call(Command::Snapshot)
+            .unwrap()
+            .warning
+            .is_some_and(|s| s.contains("HTTP 403"))
+    });
+    let (listed, release) = lab.cloud.hold_listing(*remote);
+    lab.cloud.refuse_folder(*remote, None);
+    fs::write(gate.with_extension("release-2"), "")?;
+    listed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no automatic retry");
+    assert_eq!(passes(), 2);
+    drop(release);
+    wait("failed listing reused the suspended comparison", || {
+        let snapshot = daemon.call(Command::Snapshot).unwrap();
+        assert_ne!(
+            snapshot.folders.unwrap().pairs[0].state,
+            Some(sync_client::State::UpToDate)
+        );
+        passes() == 3
+    });
+    fs::remove_file(gate)?;
+    wait("retry did not complete", || {
+        daemon
+            .call(Command::Snapshot)
+            .unwrap()
+            .folders
+            .unwrap()
+            .pairs[0]
+            .state
+            == Some(sync_client::State::UpToDate)
+    });
+    Ok(())
+}
+
+#[test]
+fn a_changed_periodic_listing_discards_the_checked_plan() -> io::Result<()> {
+    let Pairs {
+        mut lab,
+        pairs,
+        gate,
+    } = setup(1)?;
+    let (remote, local) = &pairs[0];
+    fs::write(&gate, format!("walks:{}", identity(local)?))?;
+    lab.downloads = Some((2, Duration::from_millis(350)));
+    let daemon = lab.signing_in(&lab.cloud.token())?;
+    let passes = || {
+        gate.with_extension("passes")
+            .metadata()
+            .map_or(0, |m| m.len())
+    };
+    wait("missing first walk", || passes() == 1);
+    fs::write(gate.with_extension("release-1"), "")?;
+    wait("missing verification walk", || passes() == 2);
+    let id = lab
+        .cloud
+        .library(|library| library.file(*remote, "new", 1024));
+    for _ in 0..2 {
+        let (listed, release) = lab.cloud.hold_listing(*remote);
+        listed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no periodic listing");
+        drop(release);
+    }
+    // A later listing would hide acceptance of the stale empty plan.
+    let (listed, release) = lab.cloud.hold_listing(*remote);
+    fs::write(gate.with_extension("release-2"), "")?;
+    wait("no replacement survey", || {
+        assert!(
+            listed.try_recv().is_err(),
+            "accepted the stale empty plan until the next listing"
+        );
+        passes() == 3
+    });
+    assert!(!local.join("new").exists());
+    fs::remove_file(gate)?;
+    drop(release);
+    wait("new listing did not progress", || {
+        local.join("new").exists()
+    });
+    assert!(fs::read(local.join("new"))? == lab.cloud.library(|library| library.bytes(id))?);
+    daemon.kill()
+}
+
+fn interrupted_walks(periodic: bool) -> io::Result<()> {
+    let Pairs {
+        mut lab,
+        pairs,
+        gate,
+    } = setup(2)?;
+    fs::write(&gate, format!("walks:{}", identity(&pairs[0].1)?))?;
+    let interval = if periodic {
+        Duration::from_millis(350)
+    } else {
+        Duration::from_secs(3600)
+    };
+    lab.downloads = Some((2, interval));
+    let daemon = lab.signing_in(&lab.cloud.token())?;
+    let passes = || {
+        gate.with_extension("passes")
+            .metadata()
+            .map_or(0, |m| m.len())
+    };
+    for pass in 1..=2 {
+        wait("missing directory walk", || passes() == pass);
+        if periodic {
+            for _ in 0..2 {
+                let (listed, release) = lab.cloud.hold_listing(pairs[0].0);
+                listed
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("no periodic listing");
+                drop(release);
+            }
+        } else {
+            for n in 0..3 {
+                let before = daemon.call(Command::Snapshot)?.cursor;
+                let name = format!("healthy-{pass}-{n}");
+                let expected = lab.cloud.library(|library| {
+                    let id = library.file(pairs[1].0, &name, 1024);
+                    library.bytes(id)
+                })?;
+                retry(&daemon, "p1")?;
+                let path = pairs[1].1.join(name);
+                wait("healthy download blocked", || path.exists());
+                assert!(fs::read(path)? == expected);
+                assert!(daemon.call(Command::Snapshot)?.cursor > before);
+            }
+        }
+        fs::write(gate.with_extension(format!("release-{pass}")), "")?;
+    }
+    wait("slow pair never completed", || {
+        let snapshot = daemon.call(Command::Snapshot).unwrap();
+        assert!(passes() <= 2, "the daemon restarted the survey");
+        snapshot
+            .folders
+            .unwrap()
+            .pairs
+            .iter()
+            .any(|p| p.name == "p0" && p.state == Some(sync_client::State::UpToDate))
+    });
+    fs::remove_file(gate)
+}
 
 fn wait(reason: &str, ready: impl Fn() -> bool) {
     let until = Instant::now() + Duration::from_secs(5);

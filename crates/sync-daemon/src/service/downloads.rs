@@ -617,6 +617,8 @@ impl Downloads {
     /// Look at put.io again. Files that still wait for the user say so again after that.
     pub(super) fn check_now(&mut self, name: &str) {
         if let Some(pair) = self.pairs.get_mut(name) {
+            // An explicit retry or restore can change the plan even for an equal listing.
+            pair.scan = Default::default();
             pair.held.clear();
             pair.checks = Backoff::default();
             pair.plan = Plan::NeedsListing;
@@ -879,6 +881,33 @@ impl Downloads {
             .min())
     }
 
+    // Only bracket synchronous, single-pair work. Commands, settings changes
+    // and cleanup across pairs must still invalidate a suspended comparison.
+    fn scan_cursor(&self, profile: &Profile) -> Option<u64> {
+        if self.pairs.values().any(|pair| pair.scan.pending()) {
+            return profile.runtime().ok().map(|(cursor, _)| cursor);
+        }
+        None
+    }
+
+    // Missing either reading leaves the old cursor in place. The next poll
+    // still requires an exact match, and settlement can always finish.
+    fn progressed(
+        pairs: &mut BTreeMap<String, Pair>,
+        profile: &Profile,
+        name: &str,
+        before: Option<u64>,
+    ) {
+        if let Some(before) = before
+            && let Ok((after, false)) = profile.runtime()
+            && before != after
+        {
+            for pair in pairs.values_mut() {
+                pair.scan.other_pair_progress(name, before, after);
+            }
+        }
+    }
+
     fn compare_next(
         &mut self,
         owner: &mut Owner,
@@ -888,11 +917,16 @@ impl Downloads {
         runtime: &Runtime,
     ) -> io::Result<bool> {
         let hints = self.hints.clone();
+        let before = self.scan_cursor(profile);
         let Some((name, pair)) = self.due_survey(now) else {
             return Ok(false);
         };
         let outdated = survey(name, pair, profile, account, hints.as_ref());
         let crossed = pair.current_plan() && pair.check <= Instant::now();
+        if before.is_some() && !pair.scan.pending() {
+            let name = name.clone();
+            Self::progressed(&mut self.pairs, profile, &name, before);
+        }
         self.cancel(|worker| {
             outdated.contains(&worker.request)
                 && self
@@ -928,7 +962,12 @@ impl Downloads {
         if let Some(wait) = limit.or_else(|| offline.map(remaining)) {
             return Ok(Some(wait.max(Duration::from_millis(1))));
         }
-        Ok(NOW.filter(|_| self.start(profile, account, runtime)))
+        let before = self.scan_cursor(profile);
+        if !self.start(profile, account, runtime) {
+            return Ok(None);
+        }
+        Self::progressed(&mut self.pairs, profile, &self.last, before);
+        Ok(NOW)
     }
 
     /// Stop every worker and forget the queues. The journal keeps every download.
@@ -1007,7 +1046,7 @@ impl Downloads {
             return Ok(());
         };
         let (start, limits) = (Instant::now(), profile.deadlines());
-        pair.scan = Default::default();
+        let mut scan = std::mem::take(&mut pair.scan);
         pair.plan = Plan::NeedsListing;
         if pair.hint.at().is_some() {
             // Settings may have supplied a listing before the message.
@@ -1042,7 +1081,10 @@ impl Downloads {
         )) {
             Ok(Ok((catalog, route))) => {
                 pair.place = path(&catalog, pair.settings.remote);
-                pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+                let source = Source::new(catalog, BTreeMap::new())?;
+                scan.relisted(&source.catalog);
+                pair.scan = scan;
+                pair.source = Some(source);
                 let connected = hints.as_ref().is_some_and(|hints| hints.connected());
                 if due {
                     pair.surveys.end();
@@ -1225,6 +1267,7 @@ impl Downloads {
             return Ok(());
         };
         let cancelled = *worker.cancel.borrow();
+        let before = self.scan_cursor(profile);
         let next = Next::Resume(worker.request.clone());
         let now = profile.now();
         let finished = match ended {
@@ -1277,6 +1320,7 @@ impl Downloads {
             }
             Err(error) => pair.fail(profile, (account, &worker.pair), next, &error),
         }
+        Self::progressed(&mut self.pairs, profile, &worker.pair, before);
         Ok(())
     }
 }

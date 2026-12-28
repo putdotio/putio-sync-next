@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 static ACTIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-const WORKERS: usize = 8;
+// A blocked syscall cannot be cancelled. Leave room for other pairs even with
+// eight stuck shares, but bound the threads across reconfiguration and Stop/Start.
+const WORKERS: usize = 16;
 
 struct Slot(PathBuf);
 
@@ -18,6 +20,32 @@ impl Slot {
         let mut active = ACTIVE.lock().unwrap();
         (active.len() < WORKERS && active.insert(path.to_owned())).then(|| Self(path.to_owned()))
     }
+}
+
+#[test]
+fn blocked_walks_stay_bounded_until_the_syscall_returns() {
+    let mut slots: Vec<_> = (0..WORKERS)
+        .map(|n| Slot::take(Path::new(&format!("held-{n}"))).unwrap())
+        .collect();
+    assert!(Slot::take(Path::new("next")).is_none());
+    slots.pop();
+    assert!(Slot::take(Path::new("held-0")).is_none());
+    assert!(Slot::take(Path::new("next")).is_some());
+}
+
+#[test]
+fn other_progress_cannot_cover_a_stop_start_gap_or_a_same_pair_write() -> io::Result<()> {
+    let mut scan = SurveyScan {
+        pair: "slow".into(),
+        ..SurveyScan::default()
+    };
+    scan.ready(1, 10)?;
+    scan.other_pair_progress("healthy", 10, 15);
+    assert_eq!(scan.generation, Some((1, 15)));
+    scan.other_pair_progress("slow", 15, 16);
+    scan.other_pair_progress("healthy", 17, 20);
+    assert_eq!(scan.generation, Some((1, 15)));
+    Ok(())
 }
 
 impl Drop for Slot {
@@ -58,6 +86,27 @@ impl SurveyScan {
     /// A scheduled comparison has yielded to the daemon.
     pub fn pending(&self) -> bool {
         self.generation.is_some()
+    }
+
+    /// The owner ran only this other pair between the two cursor reads. Never
+    /// bridge an earlier gap: it can include a Stop followed immediately by Start.
+    pub fn other_pair_progress(&mut self, other: &str, before: u64, after: u64) {
+        if self.pair != other
+            && let Some((_, cursor)) = &mut self.generation
+            && *cursor == before
+        {
+            *cursor = after;
+        }
+    }
+
+    /// A complete, equivalent listing can replace the old one during a walk.
+    /// Always use the new listing's age and the current notification guards.
+    pub fn relisted(&mut self, catalog: &Arc<Catalog>) {
+        if self.pending() && self.listing.upgrade().as_ref() == Some(catalog) {
+            self.listing = Arc::downgrade(catalog);
+        } else {
+            *self = Self::default();
+        }
     }
 
     pub(crate) fn bind(&mut self, catalog: &Arc<Catalog>, pair: &str) {
@@ -141,6 +190,8 @@ impl SurveyScan {
                     }
                     Ok(entries)
                 });
+                // Closing a handle on a network filesystem can also wait.
+                drop(dir);
                 drop(slot);
                 let _ = send.send(result);
             })?;
