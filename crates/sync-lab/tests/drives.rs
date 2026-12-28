@@ -699,6 +699,59 @@ fn mount_folder(same_volume: bool) -> io::Result<()> {
 
 #[test]
 #[ignore = "mounts drives with sudo"]
+fn a_missing_bind_inside_a_recreated_mount_can_hide_a_second_drive() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path().canonicalize()?.join("run");
+    let media = run.join("media");
+    let source = run.join("source");
+    let connect = |at: &Path| -> io::Result<Mount> {
+        fs::create_dir_all(at)?;
+        root(&["mount", "-t", "tmpfs", "-o", "mode=777", "tmpfs", text(at)])?;
+        Ok(Mount {
+            at: at.to_owned(),
+            device: None,
+        })
+    };
+    let mut library = Library::new(44);
+    let films = library.folder(0, "Films");
+    let docs = library.folder(0, "Docs");
+    let lab = Lab::new(DAEMON, library)?;
+    {
+        let _run = connect(&run)?;
+        fs::create_dir(&source)?;
+        let _media = bind(&source, &media)?;
+        let _first = connect(&media.join("first"))?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        add(&daemon, films, &media.join("first/films"))?;
+        daemon.kill()?;
+    }
+    let _run = connect(&run)?;
+    let second = media.join("second");
+    let _second = connect(&second)?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let result = ask(&daemon, docs, &second.join("docs"))?;
+    if let Answer::Add(added) = &result {
+        daemon.call(Command::Apply {
+            token: added.token.clone(),
+        })?;
+        assert!(second.join("docs").try_exists()?);
+        eprintln!("Add and Apply created second/docs");
+    }
+    daemon.kill()?;
+    fs::create_dir(&source)?;
+    let mut restored = bind(&source, &media)?;
+    assert!(!second.try_exists()?);
+    restored.end()?;
+    assert!(second.try_exists()?);
+    assert!(
+        matches!(result, Answer::Refused(Refusal::OtherPair { .. })),
+        "restoring the bind hid a drive accepted by Add"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
 fn a_returning_drive_resumes_only_its_missing_bytes() -> io::Result<()> {
     let mut case = Case::new(Kind::Ext4, Place::Folder)?;
     let second = Drive::new(Kind::Ext4)?;
