@@ -1011,7 +1011,12 @@ fn headless_logout_with_an_empty_store_is_repeatable() -> io::Result<()> {
 
 #[test]
 fn headless_logout_blocks_restore_until_removal_can_finish() -> io::Result<()> {
-    for store in [Store::Locked, Store::Missing] {
+    for (store, retry) in [
+        (Store::Locked, true),
+        (Store::Missing, true),
+        (Store::Locked, false),
+        (Store::Missing, false),
+    ] {
         let sync = installed(Library::new(10))?;
         let lab = &sync.lab;
         let daemon = lab.daemon()?;
@@ -1025,11 +1030,27 @@ fn headless_logout_blocks_restore_until_removal_can_finish() -> io::Result<()> {
         assert_eq!(result.code, Some(1), "{result:?}");
         assert!(result.err.contains("Session stopped."));
         assert!(result.err.contains("Run \"putio-sync logout\" again."));
-        assert_eq!(piped.call(Command::Snapshot)?.account, None);
+        let stopped = piped.call(Command::Snapshot)?;
+        assert_eq!(stopped.account, None);
+        let warning = stopped.warning.unwrap_or_default();
+        assert!(warning.contains("Run \"putio-sync logout\" again."));
         assert!(lab.has_secret()?);
         lab.set_store(Store::Open)?;
-        assert!(piped.call(Command::Restore).is_err());
-        assert!(piped.call(Command::Login).is_err());
+        for command in [Command::Restore, Command::Login] {
+            assert!(piped.call(command).is_err());
+            let status = piped.call(Command::Snapshot)?;
+            assert_eq!(status.account, None);
+            assert_eq!(status.warning.as_deref(), Some(warning.as_str()));
+        }
+        if retry {
+            piped.call(Command::Logout)?;
+            let status = piped.call(Command::Snapshot)?;
+            assert_eq!(status.account, None);
+            assert!(!status.warning.unwrap_or_default().contains("logout"));
+            assert!(!lab.has_secret()?);
+            assert!(lab.cloud.take_requests().is_empty());
+            continue;
+        }
         piped.kill()?;
         lab.set_store(store)?;
         let blocked = lab.daemon()?;

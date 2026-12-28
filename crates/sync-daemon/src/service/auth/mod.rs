@@ -400,6 +400,9 @@ impl Auth {
 
     /// Sign in with the saved credential because the user asks for it.
     pub(super) async fn restore(&mut self, now: Instant) -> io::Result<()> {
+        if self.piped.is_none() {
+            self.vault()?;
+        }
         self.login(now)?;
         self.try_saved(now, |vault| vault.load()).await
     }
