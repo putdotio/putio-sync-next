@@ -3,7 +3,7 @@ use super::events::{Hint, Listener};
 use super::state::State;
 use super::{Auth, Https, ProfileVault, Scope, Vault, read_token, signed_out};
 use crate::service::{folders::path, settings};
-use crate::timeline::Point;
+use crate::timeline::{FullReason, Point};
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
 use std::io::{self, IsTerminal};
@@ -437,6 +437,7 @@ impl Owner {
         profile: &mut Profile,
         remote: u64,
         direct: Option<(&Catalog, &Hint)>,
+        mut reasons: u64,
     ) -> io::Result<(Catalog, super::Route)> {
         if self.listing.catalog().is_none() {
             self.verify_folders(profile).await?;
@@ -463,11 +464,24 @@ impl Owner {
             };
             let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
                 Ok(listed) if confirmed(&listed) => {
-                    previous.replace_children(remote, parents, listed)
+                    let updated = previous.replace_children(remote, parents, listed);
+                    if updated.is_none() {
+                        reasons |= FullReason::UnsafeReplacement.bit();
+                    }
+                    updated
                 }
-                Ok(_) => None,
-                Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => None,
-                Err(error) if lost(&error).is_some_and(|id| id != pair) => None,
+                Ok(_) => {
+                    reasons |= FullReason::MissingCompanion.bit();
+                    None
+                }
+                Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => {
+                    reasons |= FullReason::OutsidePair.bit();
+                    None
+                }
+                Err(error) if lost(&error).is_some_and(|id| id != pair) => {
+                    reasons |= FullReason::MissingFolder.bit();
+                    None
+                }
                 Err(error) => return Err(error),
             };
             if let Some(catalog) = &updated {
@@ -491,7 +505,7 @@ impl Owner {
         let catalog = match known {
             Some(catalog) => catalog,
             None => {
-                Point::Full.record(1);
+                Point::Full.record(reasons);
                 let catalog = self.scan(account, &roots, scope).await?;
                 if let Listing::Verified(known) = &mut self.listing {
                     known.follow(&catalog, remote);

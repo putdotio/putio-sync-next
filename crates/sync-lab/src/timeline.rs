@@ -7,11 +7,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use sync_daemon::timeline::{
+    FullReason,
     Point::{self, *},
     observe,
 };
 
 const LIMIT: usize = 128;
+const MAX_BYTES: u64 = 8192;
 type Event = (usize, Instant, Point, u64);
 struct History {
     next: AtomicUsize,
@@ -82,7 +84,7 @@ pub fn report(
     let sent = start.elapsed();
     socket.write_all(b"?")?;
     let mut line = String::new();
-    BufReader::new(socket.take(8192)).read_line(&mut line)?;
+    BufReader::new(socket.take(MAX_BYTES)).read_line(&mut line)?;
     let received = start.elapsed();
     let (lost, rows): (usize, Vec<(u64, u8, u64)>) = serde_json::from_str(&line)?;
     let before = |at| start.duration_since(at).as_millis() as i64;
@@ -118,7 +120,13 @@ pub fn report(
         .ok_or(io::ErrorKind::InvalidData)?;
         if let Some((low, high)) = bounds(start - quiet, sent, received, Duration::from_nanos(age))
         {
-            text += &format!("; {low:+}..{high:+} {point:?} {count}");
+            text += &format!("; {low:+}..{high:+} {point:?} ");
+            if point == Full {
+                let reasons: Vec<_> = FullReason::decode(count).collect();
+                text += &format!("1 {reasons:?}");
+            } else {
+                text += &count.to_string();
+            }
         }
     }
     Ok(text)
@@ -139,6 +147,13 @@ fn bounds(
         offset(sent).div_euclid(ms),
         -(-offset(received)).div_euclid(ms),
     ))
+}
+
+#[test]
+fn even_the_largest_snapshot_fits_the_socket_read() {
+    let rows = vec![(u64::MAX, u8::MAX, u64::MAX); LIMIT];
+    let bytes = serde_json::to_vec(&(usize::MAX, rows)).unwrap();
+    assert!(bytes.len() < MAX_BYTES as usize);
 }
 
 #[test]

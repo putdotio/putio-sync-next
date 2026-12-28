@@ -1,6 +1,7 @@
 use super::*;
 use crate::service::auth::Owner;
 use crate::service::downloads::Noise;
+use crate::timeline::{FullReason, Point, capture_values};
 use std::fs;
 use sync_client::{Command, Snapshot};
 use sync_core::profile::{Boundary, Profile};
@@ -80,6 +81,26 @@ enum Batch {
     Together,
     Pending,
     Conflicting,
+    Mixed,
+    Move,
+    ChangedTree,
+    MissingFolder,
+}
+
+#[test]
+fn full_listing_keeps_both_unplaced_reasons() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Mixed))
+}
+
+#[test]
+fn full_listing_identifies_a_known_folder_move() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Move))
+}
+
+#[test]
+fn full_listing_distinguishes_a_changed_tree_from_a_missing_folder() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::ChangedTree))?;
+    exercise_queue(Queue::Batch(Batch::MissingFolder))
 }
 
 #[test]
@@ -128,6 +149,20 @@ fn batch_keeps_the_first_confirmation_until_both_batches_are_checked() -> io::Re
 }
 
 impl Batch {
+    fn full(self) -> &'static [FullReason] {
+        use FullReason::*;
+        match self {
+            Self::CreateFirst | Self::UpdateFirst | Self::Third => &[],
+            Self::Separate => &[UnplacedId],
+            Self::UnknownParent | Self::Conflicting => &[UnplacedParent],
+            Self::Absent | Self::Together | Self::Pending => &[MissingCompanion],
+            Self::Mixed => &[UnplacedId, UnplacedParent],
+            Self::Move => &[FolderMove],
+            Self::ChangedTree => &[UnsafeReplacement],
+            Self::MissingFolder => &[MissingFolder],
+        }
+    }
+
     fn messages(self) -> &'static [&'static str] {
         const CREATE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":1}}"#;
         const OUTSIDE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":99}}"#;
@@ -135,6 +170,8 @@ impl Batch {
         const SECOND: &str = r#"{"type":"file_create","value":{"id":6,"parent_id":1}}"#;
         const UPDATE_SECOND: &str = r#"{"type":"file_update","value":{"id":6}}"#;
         match self {
+            Self::Mixed => &[UPDATE_SECOND, OUTSIDE],
+            Self::Move => &[r#"{"type":"file_move","value":{"id":4,"parent_id":0}}"#],
             Self::UpdateFirst => &[UPDATE, CREATE],
             Self::Separate => &[CREATE, UPDATE_SECOND],
             Self::Third => &[CREATE, UPDATE, SECOND],
@@ -180,14 +217,24 @@ impl Batch {
             replies.push(ok(VALIDATE, USER));
         }
         replies.push(account());
-        if !matches!(
+        if matches!(self, Self::MissingFolder) {
+            replies.extend([
+                ok(VALIDATE, USER),
+                reply(FILMS, 404, r#"{"error_type":"FileNotFound"}"#),
+            ]);
+        } else if !matches!(
             self,
-            Self::Separate | Self::UnknownParent | Self::Conflicting
+            Self::Separate | Self::UnknownParent | Self::Conflicting | Self::Mixed | Self::Move
         ) {
+            let children = if matches!(self, Self::ChangedTree) {
+                vec![]
+            } else {
+                vec![file(4, 1, "More", true)]
+            };
             replies.extend([
                 ok(VALIDATE, USER),
                 films(0),
-                level(1, 0, "Films", vec![file(4, 1, "More", true)], true),
+                level(1, 0, "Films", children, true),
                 ok(VALIDATE, USER),
             ]);
         }
@@ -314,7 +361,7 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
             })
         };
         if let Queue::Batch(batch) = order {
-            downloads::exercise_batch(
+            let (result, points) = capture_values(|| downloads::exercise_batch(
                 &mut user,
                 &mut profile,
                 &runtime,
@@ -328,7 +375,18 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                     }
                     hints.post_batch(batch.messages());
                 },
-            )?;
+            ));
+            result?;
+            let full: Vec<_> = points
+                .iter()
+                .filter(|(point, _)| *point == Point::Full)
+                .map(|(_, bits)| FullReason::decode(*bits).collect::<Vec<_>>())
+                .collect();
+            if batch.full().is_empty() {
+                assert!(full.is_empty(), "{points:?}");
+            } else {
+                assert_eq!(full, [batch.full()], "{points:?}");
+            }
         } else if let Queue::Hint { during } = order {
             downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, || {
                 post(2, 0)
@@ -814,12 +872,12 @@ fn a_download_check_reuses_only_a_recent_listing_of_its_own_folder() {
         let apply = confirmation(preview.await.unwrap());
         user.dispatch(&mut profile, &path, apply).await.unwrap();
         // The script has no listing for this check, and one for each of the others.
-        user.listing(&mut profile, 1, None).await.unwrap();
+        user.listing(&mut profile, 1, None, 0).await.unwrap();
         assert!(user.fresh.is_none());
         user.fresh = Some((vec![FileId::new(1)], Instant::now() - FRESH));
-        user.listing(&mut profile, 1, None).await.unwrap();
+        user.listing(&mut profile, 1, None, 0).await.unwrap();
         user.fresh = Some((vec![FileId::new(2)], Instant::now()));
-        user.listing(&mut profile, 1, None).await.unwrap();
+        user.listing(&mut profile, 1, None, 0).await.unwrap();
         api.done();
     });
 }

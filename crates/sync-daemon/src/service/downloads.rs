@@ -8,7 +8,7 @@ use super::problems::{
     denied, explain, large_here, large_on_putio, missing_folder, problem, read_only, trouble,
 };
 use super::{Inbox, attend};
-use crate::timeline::Point;
+use crate::timeline::{FullReason, Point};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -625,11 +625,13 @@ impl Downloads {
         // new file. With multiple pairs the missing ID could belong to any of them.
         let mut confirm = BTreeSet::new();
         let mut parents = vec![(Some(BTreeSet::new()), BTreeSet::new()); self.pairs.len()];
-        let placed = |&(id, parent): &(u64, Option<u64>)| {
+        let mut reasons = found.reasons;
+        let mut placed = |&(id, parent): &(u64, Option<u64>)| {
             let mut placed = false;
             for ((folders, files), pair) in parents.iter_mut().zip(self.pairs.values()) {
                 let root = pair.settings.remote;
                 if id == root {
+                    reasons |= FullReason::PairRoot.bit();
                     return false;
                 }
                 let Some(source) = &pair.source else { continue };
@@ -640,6 +642,7 @@ impl Downloads {
                 if known.holds(id) && current.is_none() {
                     if !inside(&id) || destination.is_none_or(|to| to == id || known.inside(id, to))
                     {
+                        reasons |= FullReason::UnsafeItem.bit();
                         return false;
                     }
                     // A folder move changes descendant paths throughout this pair.
@@ -658,11 +661,30 @@ impl Downloads {
                 confirm.insert(id);
                 return true;
             }
+            if !placed {
+                reasons |= match parent {
+                    None => FullReason::UnplacedId,
+                    Some(_) => FullReason::UnplacedParent,
+                }
+                .bit();
+            }
             placed
         };
-        let everything = found.everything || !found.items.iter().all(placed);
+        let mut items = found.items.iter();
+        let everything = found.everything || !items.all(&mut placed);
+        // The first failure already requires all pairs. Only the trace needs later
+        // causes; the targeted sets are discarded on this path.
+        if everything && Point::observing() {
+            for item in items {
+                placed(item);
+            }
+        }
         let now = Instant::now();
         for ((folders, files), pair) in parents.into_iter().zip(self.pairs.values_mut()) {
+            pair.hint.reasons |= reasons;
+            if folders.is_none() {
+                pair.hint.reasons |= FullReason::FolderMove.bit();
+            }
             if found.everything {
                 pair.hint.note(now, None);
             } else if everything {
@@ -943,7 +965,17 @@ impl Downloads {
             .map(|source| (source.catalog.as_ref(), &pair.hint))
             .filter(|_| pair.check > start && pair.checks.failures == 0);
         let hints = owner.hints().cloned();
-        let listing = owner.listing(profile, pair.settings.remote, direct);
+        let mut reasons = pair.hint.reasons;
+        if pair.source.is_none() {
+            reasons |= FullReason::NoSource.bit();
+        }
+        if pair.check <= start {
+            reasons |= FullReason::Due.bit();
+        }
+        if pair.checks.failures != 0 {
+            reasons |= FullReason::Retry.bit();
+        }
+        let listing = owner.listing(profile, pair.settings.remote, direct, reasons);
         match runtime.block_on(attend(
             inbox,
             None,

@@ -125,6 +125,9 @@ If it missed the private copy, arrival gives only an upper bound on when the dow
 For a slow arrival, set `SYNC_LAB_TIMELINE=1` on the lab command during an approved run.
 Daemon times are millisecond ranges relative to the end of the last upload. The snapshot round trip bounds the uncertainty. Negative times include the quiet period.
 `WaitMs` is the scheduled wait. `Download` counts authenticated attempts and excludes redirects.
+`Full 1 [...]` marks a full scan and lists the reasons observed together. `UnplacedId` means an ID-only message could not be placed; `UnplacedParent` means a named folder could not be placed. `Broad` means the message did not safely identify a change.
+`NoSource` means there was no previous pair listing. `Due` includes scheduled and requested checks. `Retry` means a previous check failed. `Connected` and `Reconnected` mark the first and later openings of this listener.
+After `Targeted`, `MissingCompanion` means the listing did not confirm every new file. `UnsafeReplacement`, `OutsidePair` and `MissingFolder` also require a full scan. Reasons identify neither the files nor the order of messages.
 `Deferred` means publication had to wait. `Installed` marks the file in place. `CommitReturned` marks a successful return from the commit, which can come after the snapshot.
 The lab keeps up to 128 events. `lost` counts omissions since this daemon started, including before the quiet period.
 It reports disconnects in the daemon log through the file's arrival. A reconnect can also trigger a check.

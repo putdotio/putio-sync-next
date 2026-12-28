@@ -1,7 +1,7 @@
 //! Messages hold affected downloads until a listing confirms what changed.
 
 use super::transport::Https;
-use crate::timeline::Point;
+use crate::timeline::{FullReason, Point};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use putio_sdk::AccessToken;
@@ -58,6 +58,7 @@ impl Events {
 pub(in crate::service) struct Found {
     /// Check every folder pair.
     pub everything: bool,
+    pub reasons: u64,
     /// Items and, if known, their folders.
     pub items: BTreeSet<(u64, Option<u64>)>,
 }
@@ -75,10 +76,14 @@ impl Found {
     }
 
     pub fn add(&mut self, other: Self) {
+        self.reasons |= other.reasons;
         self.everything |= other.everything;
         self.items.extend(other.items);
-        if self.everything || self.items.len() > MANY {
+        if self.items.len() > MANY {
+            self.reasons |= FullReason::Overflow.bit();
             self.everything = true;
+        }
+        if self.everything {
             self.items.clear();
         }
     }
@@ -109,7 +114,10 @@ impl Found {
                     found.items.insert((id, Some(old)));
                 }
             }
-            _ => found.everything = true,
+            _ => {
+                found.everything = true;
+                found.reasons = FullReason::Broad.bit();
+            }
         }
         Some(found)
     }
@@ -126,6 +134,7 @@ struct Pending {
     found: Found,
     waker: Option<Waker>,
     connected: Option<bool>,
+    opened: bool,
     changed: bool,
 }
 
@@ -150,6 +159,21 @@ impl Hints {
                 waker.wake();
             }
         }
+    }
+
+    fn opening(&self) {
+        let mut held = self.lock();
+        let reason = if held.opened {
+            FullReason::Reconnected
+        } else {
+            FullReason::Connected
+        };
+        held.opened = true;
+        held.collecting = Found {
+            everything: true,
+            reasons: reason.bit(),
+            ..Found::default()
+        };
     }
 
     pub fn affects(&self, affected: impl Fn(u64) -> bool) -> bool {
@@ -211,6 +235,8 @@ pub(in crate::service) struct Hint {
     pub parents: Option<BTreeSet<u64>>,
     /// New IDs whose parent came only from a companion message.
     pub confirm: BTreeSet<u64>,
+    /// Observations only. Keep all causes until a successful check consumes them.
+    pub reasons: u64,
     /// A full listing can still have a precise set of affected IDs.
     files: BTreeSet<u64>,
     all: bool,
@@ -225,6 +251,7 @@ impl Hint {
         Self {
             parents: Some(BTreeSet::new()),
             confirm: BTreeSet::new(),
+            reasons: 0,
             files: BTreeSet::new(),
             all: false,
             calm: now,
@@ -240,6 +267,7 @@ impl Hint {
     pub fn note_files(&mut self, now: Time, parents: Option<BTreeSet<u64>>, files: BTreeSet<u64>) {
         self.files.extend(files);
         if self.files.len() > MANY {
+            self.reasons |= FullReason::Overflow.bit();
             self.all = true;
         }
         self.schedule(now, parents);
@@ -259,6 +287,7 @@ impl Hint {
             if pending.len() <= MANY && !self.all {
                 return;
             }
+            self.reasons |= FullReason::Overflow.bit();
             self.all = true;
         }
         self.parents = None;
@@ -278,6 +307,7 @@ impl Hint {
         if self.at().is_some() {
             self.parents = Some(BTreeSet::new());
             self.confirm.clear();
+            self.reasons = 0;
             self.files.clear();
             self.all = false;
             let longer = gap * (1 << self.streak.min(4)).min(MAX_GAP_FACTOR);
@@ -421,10 +451,7 @@ async fn follow(
 ) -> (End, Instant) {
     let mut heard = Instant::now();
     // Messages from the time without a connection are lost.
-    hints.lock().collecting = Found {
-        everything: true,
-        ..Found::default()
-    };
+    hints.opening();
     let (mut due, mut count, mut asked) = (heard + events.settle, 0, false);
     let mut batching = true;
     let end = loop {
@@ -683,10 +710,12 @@ mod tests {
     fn a_message_names_an_item_or_everything_or_nothing() {
         let everything = || Found {
             everything: true,
+            reasons: FullReason::Broad.bit(),
             ..Found::default()
         };
         let named = |id, parent| Found {
             everything: false,
+            reasons: 0,
             items: [(id, parent)].into(),
         };
         for (text, found) in [
@@ -740,6 +769,7 @@ mod tests {
             assert!(!found.everything);
             found.add(Found {
                 everything: false,
+                reasons: 0,
                 items: [(id, None)].into(),
             });
         }

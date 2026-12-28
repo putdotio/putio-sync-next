@@ -643,6 +643,7 @@ fn timeline_distinguishes_background_checks_and_a_recheck_during_download() -> i
         .find(|line| line.starts_with("Timeline ms:"))
         .unwrap();
     assert!(!trace.contains("noticed.bin") && !trace.contains("Film.mkv"));
+    assert!(trace.contains("Full 1 [UnplacedParent]"), "{trace}");
     let mut rest = trace.as_str();
     for expected in [
         "arrived +",
