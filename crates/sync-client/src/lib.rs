@@ -119,7 +119,7 @@ pub enum Command {
         account: u64,
         name: String,
     },
-    /// Download one file again that was deleted on this computer, or all of them in one folder.
+    /// Restore one deleted file or cancelled update, or all of them in one folder.
     RestoreDeleted {
         account: u64,
         name: String,
@@ -245,6 +245,7 @@ pub struct Problem {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Reason {
+    CancelledUpdate,
     /// put.io asked for a pause.
     Limited,
     /// put.io does not answer.
@@ -296,7 +297,7 @@ pub enum Reason {
 pub struct Plan {
     pub name: String,
     pub token: String,
-    /// How many changes are proposed. Deleted files follow them and do not count.
+    /// How many changes are proposed. Restorable files follow them and do not count.
     pub total: u64,
     pub items: Vec<PlanItem>,
     pub next: Option<u64>,
@@ -311,6 +312,7 @@ pub struct PlanItem {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Action {
+    CancelledUpdate,
     /// The local file may already match. Sync is still reading it.
     Checking,
     /// put.io lists no checksum yet, so Sync cannot check a download.
@@ -321,7 +323,7 @@ pub enum Action {
     SamePath,
     /// The user deleted the file on this computer, and put.io still has it.
     Deleted,
-    /// A folder with such files below it.
+    /// A folder with deleted files or cancelled updates below it.
     DeletedInside,
     Download,
     Upload,
@@ -330,6 +332,15 @@ pub enum Action {
     RenameLocal,
     ReviewMissingLocal,
     ReviewMissingRemote,
+}
+
+impl Action {
+    pub fn restorable(self) -> bool {
+        matches!(
+            self,
+            Self::Deleted | Self::DeletedInside | Self::CancelledUpdate
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

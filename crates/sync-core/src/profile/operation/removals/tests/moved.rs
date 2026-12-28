@@ -1124,7 +1124,7 @@ fn a_moved_file_without_a_new_version_never_counts_as_deleted() -> io::Result<()
         assert_eq!((tally.total, tally.deleted, tally.blocked), (2, 0, 0));
         assert!(tally.missing.is_empty());
         let error = pair.restore(2).unwrap_err().to_string();
-        assert!(error.contains("was deleted on this computer"), "{error}");
+        assert!(error.contains("can be restored"), "{error}");
         assert_eq!(pair.tree()?, files);
         pair = pair.reopen()?;
     }

@@ -141,7 +141,7 @@ fn a_folder_name_is_enough_for_every_folder_command() -> io::Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     let unknown = cli(&["folders", "restore", "films", "999"])?;
-    let advice = "Nothing with ID 999 was deleted on this computer. To list deleted files, run \"putio-sync plan films\".\n";
+    let advice = "Nothing with ID 999 can be restored. To list files and updates you can restore, run \"putio-sync plan films\".\n";
     assert_eq!(unknown, failed(advice));
     let wrong = cli(&["folders", "restore", "films", "a.mkv"])?;
     assert_eq!((wrong.code, &*wrong.out), (Some(2), ""));

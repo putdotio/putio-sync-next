@@ -615,7 +615,11 @@ impl Profile {
             let mut ending = unfit.running.values().chain(unfit.left.values());
             ending.any(|path| *path == item.path)
         };
-        let deleted: BTreeSet<_> = scan.deleted.iter().filter_map(|item| item.remote).collect();
+        let restorable: BTreeSet<_> = scan
+            .restorable
+            .iter()
+            .filter_map(|item| item.remote)
+            .collect();
         let mut offered = BTreeSet::new();
         for item in &scan.items {
             let Some(id) = item.remote else {
@@ -657,7 +661,7 @@ impl Profile {
                     }
                 }
                 _ if !self.journal.can_resume(&key) || self.journal.is_pending(&key, id) => (),
-                previous if item.action == Action::Download && !deleted.contains(&id) => {
+                previous if item.action == Action::Download && !restorable.contains(&id) => {
                     let Some(version) = catalog.version(id) else {
                         continue;
                     };

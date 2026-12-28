@@ -76,6 +76,7 @@ pub(super) fn plan(planned: &Planned, after: u64) -> sync_client::Plan {
     let first = usize::try_from(after).unwrap_or(usize::MAX);
     for (index, item) in page.iter().enumerate() {
         let action = match item.action {
+            Core::CancelledUpdate => Action::CancelledUpdate,
             action if first.saturating_add(index) >= planned.changes => match action {
                 Core::Download => Action::DeletedInside,
                 _ => Action::Deleted,
@@ -194,6 +195,7 @@ pub(super) fn addition(catalog: &Catalog, added: Added) -> sync_client::Addition
         Core::Conflict => Skipped::Conflict,
         Core::Name => Skipped::Name,
         Core::NoChecksum => Skipped::NoChecksum,
+        Core::CancelledUpdate => Skipped::CancelledUpdate,
         Core::Deleted => Skipped::Deleted,
         Core::Excluded => Skipped::Excluded,
     };

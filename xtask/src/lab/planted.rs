@@ -1487,6 +1487,22 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("sign_in", "a_refusal_from_a_server_in_between_does_not_end_the_tries"),
     },
     Bug {
+        breaks: "a cancelled update waits for restore",
+        name: "a cancelled update still says Download while the old file is here",
+        file: PLAN,
+        from: "Some(Cancellation::Cancelled) => true,",
+        to: "Some(Cancellation::Cancelled) => gone,",
+        catch: Catch::Core("profile::operation::restore::tests::a_cancelled_update_returns_with_a_restore"),
+    },
+    Bug {
+        breaks: "a cancelled update keeps the previous copy",
+        name: "a cancelled update counts as deleted while the old file is here",
+        file: TALLY,
+        from: ".filter(|id| listed(id) && !cancelled.contains(id))",
+        to: ".filter(listed)",
+        catch: Catch::Core("profile::operation::restore::tests::a_cancelled_update_returns_with_a_restore"),
+    },
+    Bug {
         breaks: "a deleted file returns when the user asks for it",
         name: "a restart forgets which files to restore",
         file: JOURNAL,
@@ -1514,8 +1530,8 @@ const BUGS: &[Bug] = &[
         breaks: "a deleted file stays deleted",
         name: "a deleted version downloads again",
         file: REMOVALS,
-        from: "previous if item.action == Action::Download && !deleted.contains(&id) => {",
-        to: "_ if item.action == Action::Download && self.journal.download(&key, id)?.is_some() => survey.next.push_back(Next::Download(id)),\n                previous if item.action == Action::Download && !deleted.contains(&id) => {",
+        from: "previous if item.action == Action::Download && !restorable.contains(&id) => {",
+        to: "_ if item.action == Action::Download && self.journal.download(&key, id)?.is_some() => survey.next.push_back(Next::Download(id)),\n                previous if item.action == Action::Download && !restorable.contains(&id) => {",
         catch: Catch::Downloads(&["only-new-files-transfer", "deleted-files-stay-deleted"]),
     },
     Bug {

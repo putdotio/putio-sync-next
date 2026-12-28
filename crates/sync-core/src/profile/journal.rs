@@ -99,7 +99,9 @@ type Arrived = (BTreeMap<PathBuf, (u64, Receipt)>, BTreeSet<PathBuf>);
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Downloads {
     settled: BTreeSet<u64>,
-    cancelled: BTreeMap<u64, Operation>,
+    /// Replay visits operations in journal order, even when put.io reused a path under several IDs.
+    cancellation_order: u64,
+    cancelled: BTreeMap<u64, (u64, Operation)>,
     files: BTreeMap<u64, Operation>,
     pending: BTreeMap<u64, BTreeSet<String>>,
     /// Pending requests that somebody made by hand. Each one holds back the whole folder pair.
@@ -147,7 +149,9 @@ impl Downloads {
                 }
             }
             Outcome::Cancelled | Outcome::RolledBack => {
-                self.cancelled.insert(id, op.clone());
+                self.cancellation_order += 1;
+                self.cancelled
+                    .insert(id, (self.cancellation_order, op.clone()));
             }
             Outcome::Dropped if op.reclaimable() => {
                 self.reclaimable.insert(op.id.clone());
@@ -838,7 +842,8 @@ impl Journal {
         for (key, pair) in &self.downloads {
             let (directory, identity): (Directory, _) = serde_json::from_slice(key)?;
             if directory.account == account {
-                let last = pair.files.values().chain(pair.cancelled.values());
+                let cancelled = pair.cancelled.values().map(|(_, op)| op);
+                let last = pair.files.values().chain(cancelled);
                 let last = last.map(|op| op.revision).max().unwrap_or_default();
                 found.push((directory, identity, last));
             }
@@ -993,7 +998,7 @@ impl Journal {
     ) -> bool {
         let same = catalog.folded_name(id).and_then(|name| gone.get(&name));
         self.downloads.get(key).is_none_or(|pair| {
-            !pair.cancelled_before(id, version, catalog)
+            pair.cancelled_before(id, version, catalog).is_none()
                 && (!pair.settled.contains(&id) || pair.files.contains_key(&id))
                 && (pair.files.contains_key(&id) || !same.into_iter().flatten().filter_map(|id| pair.files.get(id)).any(|op| {
                     !matches!(op.outcome, Outcome::Removed(file) if version != file.content.version)

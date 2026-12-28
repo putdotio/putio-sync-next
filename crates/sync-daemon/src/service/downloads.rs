@@ -1523,6 +1523,74 @@ fn a_long_connection_ends_then_returns() {
 }
 
 #[test]
+fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
+    use folders::{Catalog, Entry, FileId};
+    use std::fs;
+    use sync_core::planner::Version;
+
+    let scratch = tempfile::tempdir()?;
+    let base = scratch.path().canonicalize()?;
+    let root = base.join("profile");
+    let local = base.join("films");
+    fs::create_dir(&root)?;
+    fs::create_dir(&local)?;
+    let initial = "download_limit_kib = 100\n";
+    fs::write(root.join("config.toml"), initial)?;
+    let mut profile = Profile::open(&root)?;
+    let catalog = |bytes: &[u8]| {
+        let file = Entry {
+            id: FileId::new(2),
+            parent: FileId::ROOT,
+            name: "film".into(),
+            directory: false,
+            version: Some(Version::of(bytes)),
+        };
+        Catalog::new(7, [file])?.with_complete_trees(&[FileId::ROOT])
+    };
+    let old = catalog(b"old")?;
+    let config = format!(
+        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+    );
+    let token = profile.preview(&old, 1, config)?.token.clone();
+    profile.apply(&old, &token, |_| Ok(()))?;
+    let source = Source::new(old, Default::default())?;
+    let mut next = Next::Download(2);
+    let Some(Started::Fetch(fetch)) = begin(&mut profile, 7, "films", &mut next, &source)? else {
+        panic!("expected a fetch");
+    };
+    let fetched = fetch.run(|| false, |_, _, stage| stage.write_all(b"old"));
+    profile.finish_fetch(fetched, profile.now(), |_| Ok(()))?;
+    let Next::Resume(request) = next else {
+        panic!("expected a download request");
+    };
+    assert!(publish(&mut profile, 7, &request, &source, || false, |_| Ok(()))?);
+    let new = catalog(b"new")?;
+    let source = Source::new(new.clone(), Default::default())?;
+    let request = profile
+        .request_download(&source, "films", 2, |_| Ok(()))?
+        .unwrap();
+    profile.cancel(7, &request, || Ok(source.clone()), |_| Ok(()))?;
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    downloads.reload(&mut profile, 7)?;
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    pair.source = Some(source);
+    pair.check = Instant::now() + SHORT;
+    survey("films", pair, &mut profile, 7);
+    assert!(pair.next.is_empty());
+    let mut snapshot = super::glance(&profile, Some(&new), None, None)?;
+    let warning = downloads.show(&profile, &mut snapshot);
+    let shown = &snapshot.folders.unwrap().pairs[0];
+    let files = shown.files.unwrap();
+    assert_eq!(
+        (files.total, files.here, files.blocked, files.deleted),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(shown.state, Some(sync_client::State::UpToDateWithProblems));
+    assert!(warning.unwrap().contains("folders restore films 2"));
+    Ok(())
+}
+
+#[test]
 fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut profile = Profile::open(dir.path())?;

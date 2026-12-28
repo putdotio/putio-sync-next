@@ -38,7 +38,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("folders pause NAME", "Pause one folder"),
     ("folders resume NAME", "Resume one folder"),
     ("folders retry NAME", "Try failed downloads again"),
-    ("folders restore NAME ID", "Download a deleted file again"),
+    (
+        "folders restore NAME ID",
+        "Get a deleted file or cancelled update",
+    ),
 ];
 
 const HINT: &str = "Run \"putio-sync --help\".";

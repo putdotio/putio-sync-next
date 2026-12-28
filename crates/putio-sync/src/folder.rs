@@ -206,6 +206,10 @@ fn details(added: &Addition) -> String {
             Skipped::Excluded => {
                 format!("\nSkipped by the exclude rules in your settings: {count}.")
             }
+            Skipped::CancelledUpdate => format!(
+                "\nUpdates you cancelled: {count}. After the start, \"putio-sync plan {}\" shows how to download them.",
+                added.name
+            ),
             Skipped::Deleted => format!(
                 "\nNot downloaded, because you deleted them here before: {count}. After the start, \"putio-sync plan {}\" shows how to get them back.",
                 added.name

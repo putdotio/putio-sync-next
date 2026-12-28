@@ -146,6 +146,7 @@ pub struct Baseline {
 pub enum Action {
     Upload,
     Download,
+    CancelledUpdate,
     Matched,
     /// Wait until the local file has been read.
     Checking,
