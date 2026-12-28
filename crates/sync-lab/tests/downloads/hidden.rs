@@ -276,6 +276,72 @@ fn hold_read(case: &Case, file: &Path) -> io::Result<PathBuf> {
     Ok(gate)
 }
 
+fn resume_after_backup(edit: bool) -> io::Result<()> {
+    let Update {
+        mut case,
+        previous,
+        old,
+        ..
+    } = update(Install::Interrupted)?;
+    let visible = case.local.join(FILM);
+    fs::rename(&visible, previous.with_extension("stage"))?;
+    let before = fs::read(&previous)?;
+    case.lab.downloads = None;
+    let daemon = case.start()?;
+    let pause = |paused| {
+        daemon.call(Command::Pause {
+            account: ACCOUNT,
+            revision: daemon.call(Command::Snapshot)?.revision,
+            name: "films".into(),
+            paused,
+        })
+    };
+    pause(true)?;
+    assert_eq!(visible.metadata()?.ino(), old.metadata()?.ino());
+    assert!(fs::read(&visible)? == before);
+    pause(false)?;
+    daemon.kill()?;
+
+    let shipped = sync_daemon::Network::from(sync_daemon::client())
+        .downloads
+        .expect("The shipped program downloads.");
+    case.lab.downloads = Some((shipped.at_once, shipped.every));
+    let gate = hold_read(&case, &visible)?;
+    let daemon = case.lab.signing_in(&case.lab.cloud.token())?;
+    wait("no comparison after resume", || {
+        Ok(gate.with_extension("reading").try_exists()?
+            && daemon.call(Command::Snapshot)?.folders.unwrap().pairs[0].state
+                == Some(State::Checking))
+    })?;
+    assert!(fs::read(&visible)? == before);
+    if edit {
+        save(old, OLD)?;
+    }
+    fs::remove_file(gate)?;
+    if edit {
+        wait("the edit was not reported", || {
+            Ok(problems(&daemon)?.iter().any(|item| {
+                item.reason == Reason::Edited && item.path.as_deref() == Some(Path::new(FILM))
+            }))
+        })?;
+        assert_eq!(fs::read(visible)?, OLD);
+    } else {
+        case.synced()?;
+        case.finished(&daemon)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_after_backup_publishes_the_update_after_comparison() -> io::Result<()> {
+    resume_after_backup(false)
+}
+
+#[test]
+fn resume_after_backup_keeps_an_edit_during_comparison() -> io::Result<()> {
+    resume_after_backup(true)
+}
+
 #[test]
 fn apply_waits_for_a_filter_edit_during_review() -> io::Result<()> {
     let Update {
