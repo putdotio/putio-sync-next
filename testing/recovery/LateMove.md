@@ -6,8 +6,8 @@ Run with the [verified checker](README.md) from the checkout root:
 EVERYSTATE=/absolute/path/to/everystate sh testing/recovery/late-move.sh
 ```
 
-The script expects 19 failures from 17 faulty designs and two counterexamples
-to stronger promises. Each must name the expected rule and exit 12 or 13.
+The script expects 21 counterexamples: 19 checks across 17 faulty designs
+and two checks of stronger promises. Each must name the expected rule and exit 12 or 13.
 Then both full checks must exit 0 with empty queues. With everystate 0.4.13
 each visited 2,064 distinct states at depth 17.
 
