@@ -960,6 +960,13 @@ impl std::fmt::Display for Replaced {
 
 impl std::error::Error for Replaced {}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Location {
+    Separate,
+    Overlap,
+    ReplacedParent,
+}
+
 impl Root {
     pub(crate) fn key(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.id)?)
@@ -1111,10 +1118,19 @@ impl Root {
         root_was_missing(error) || other() == Some(true)
     }
 
-    /// Whether this folder, whose path is `local`, is the one at `path`, inside it or above it.
-    /// When nothing is at `path`, the place that it would get decides.
+    #[cfg(test)]
     pub fn overlaps_location(&self, local: &Path, path: &Path) -> io::Result<bool> {
-        let find = || -> io::Result<bool> {
+        Ok(self.location(local, path, None)? == Location::Overlap)
+    }
+
+    /// Compare the destination at `local` with the current and saved locations of another pair.
+    pub(super) fn location(
+        &self,
+        local: &Path,
+        path: &Path,
+        saved: Option<&Self>,
+    ) -> io::Result<Location> {
+        let find = || -> io::Result<Location> {
             let (found, dir, mut parents) = match open(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     above(path)?.ok_or(error)?
@@ -1123,17 +1139,42 @@ impl Root {
             };
             let nearest = identity(&dir)?;
             let missing = super::folded(path.strip_prefix(found).map_err(io::Error::other)?);
-            let inside = |(at, id): (usize, &Identity)| {
-                let rest: std::path::PathBuf = local.components().skip(at + 1).collect();
-                *id == nearest && super::nested(&super::folded(&rest), &missing)
+            let inside = |suffix: &Path| {
+                self.parents.iter().enumerate().any(|(at, id)| {
+                    let mut rest = local.components();
+                    rest.nth(at);
+                    *id == nearest && super::nested(&super::folded(rest.as_path()), suffix)
+                })
             };
-            let inside = self.parents.iter().enumerate().any(inside);
-            parents.push(nearest);
-            Ok(inside || parents.contains(&self.id))
+            if inside(&missing) || nearest == self.id || parents.contains(&self.id) {
+                return Ok(Location::Overlap);
+            }
+            let Some(saved) = saved else {
+                return Ok(Location::Separate);
+            };
+            if found == path && nearest == saved.id {
+                return Ok(Location::Separate);
+            }
+            // A sibling under an empty mount point would disappear when the drive returns.
+            if found != path {
+                parents.push(nearest.clone());
+            }
+            for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
+                if old != now && self.parents.contains(now) {
+                    return Ok(Location::ReplacedParent);
+                }
+            }
+            if parents.len() < saved.parents.len()
+                && let Some(first) = missing.components().next()
+                && inside(Path::new(first.as_os_str()))
+            {
+                return Ok(Location::ReplacedParent);
+            }
+            Ok(Location::Separate)
         };
         match find() {
             Err(error) if super::is_waiting(&error) => Err(error),
-            found => Ok(found.unwrap_or(false)),
+            found => Ok(found.unwrap_or(Location::Separate)),
         }
     }
 

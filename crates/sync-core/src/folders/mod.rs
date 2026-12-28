@@ -21,6 +21,7 @@ pub(crate) use config::{Accounts, accounts};
 pub use config::{Filters, Mode, Pair, Settings};
 pub use door::{before_open, is_waiting, poll_returned, returned};
 pub(crate) use left::Left;
+use local::Location;
 #[cfg(test)]
 pub(crate) use local::{BORN, READS, REUSED};
 pub(crate) use local::{
@@ -710,7 +711,8 @@ impl Preview {
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
                         || (existing.is_none()
-                            && root.overlaps_location(&pair.local, &spec.local)?)
+                            && root.location(&pair.local, &spec.local, saved.map(|b| &b.root))?
+                                != Location::Separate)
                     {
                         let text = format!("{name}: choose a folder separate from other accounts.");
                         return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
@@ -719,17 +721,26 @@ impl Preview {
             }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    if root.overlaps_location(&pair.local, &spec.local)? {
-                        if let Some(retained) = settings.pairs.get(key)
-                            && retained.local == spec.local
-                        {
-                            return Err(overlap(name, key, "local"));
+                    let known = &saved_pair(key)?.root;
+                    let retained = settings
+                        .pairs
+                        .get(key)
+                        .is_some_and(|p| p.local == spec.local);
+                    match root.location(&pair.local, &spec.local, retained.then_some(known))? {
+                        Location::Separate => continue,
+                        Location::ReplacedParent => {
+                            let why = "A shared parent folder changed. Restore the original folder or remove the pair before using this location.";
+                            let reason = Forbidden::OtherPair(key.clone(), why.into());
+                            let text = format!("{key}: {why}");
+                            return Err(about(name, reason, io::Error::other(text)));
                         }
-                        match Root::inspect(&spec.local, profile, Some(&saved_pair(key)?.root)) {
-                            // This pair goes away, and so did its folder.
-                            Err(error) if root_was_missing(&error) => (),
-                            found => drop(found?),
-                        }
+                        Location::Overlap if retained => return Err(overlap(name, key, "local")),
+                        Location::Overlap => (),
+                    }
+                    match Root::inspect(&spec.local, profile, Some(known)) {
+                        // This pair goes away, and so did its folder.
+                        Err(error) if root_was_missing(&error) => (),
+                        found => drop(found?),
                     }
                 }
             }

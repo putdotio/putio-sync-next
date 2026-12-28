@@ -396,6 +396,69 @@ fn section(name: &str, local: &Path, remote: u64) -> String {
 }
 
 #[test]
+fn add_waits_for_a_replaced_parent() -> io::Result<()> {
+    replaced_parent(false)
+}
+
+#[test]
+fn apply_waits_for_a_replaced_parent() -> io::Result<()> {
+    replaced_parent(true)
+}
+
+fn replaced_parent(preview_first: bool) -> io::Result<()> {
+    let mut library = Library::new(51);
+    let [films, docs, music] = ["Films", "Docs", "Music"].map(|name| library.folder(0, name));
+    library.file(docs, "new.txt", 300);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("media/films");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    let before = fs::read(config(&lab))?;
+    let preview = add(&daemon, docs, &second)?;
+    fs::rename(&drive, &away)?;
+    if !preview_first {
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(reason, Refusal::OtherPair { .. }));
+        assert!(!drive.try_exists()?);
+    }
+    fs::create_dir(&drive)?;
+    let daemon = if preview_first {
+        let message = apply(&daemon, &preview.token).unwrap_err().to_string();
+        assert!(
+            message.contains("Films") && message.contains("parent folder"),
+            "{message}"
+        );
+        daemon
+    } else {
+        daemon.kill()?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(&reason, Refusal::OtherPair { pair, .. } if pair == "Films"));
+        assert!(reason.to_string().contains("parent folder"));
+        daemon
+    };
+    assert_eq!(fs::read(config(&lab))?, before);
+    assert_eq!(fs::read_dir(&drive)?.count(), 0);
+    if preview_first {
+        fs::rename(&away, &drive)?;
+    } else {
+        apply(&daemon, &add(&daemon, music, &home.join("music"))?.token)?;
+        fs::create_dir(&second)?;
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(reason, Refusal::OtherPair { .. }));
+        assert_eq!(fs::read_dir(&second)?.count(), 0);
+        end(&daemon, "Films")?;
+    }
+    apply(&daemon, &add(&daemon, docs, &second)?.token)?;
+    wait("new.txt", || second.join("new.txt").exists());
+    Ok(())
+}
+
+#[test]
 fn a_missing_drive_stops_only_its_own_pair() -> io::Result<()> {
     let mut library = Library::new(51);
     let [films, docs, music, shows] =
