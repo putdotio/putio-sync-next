@@ -907,6 +907,78 @@ fn received(snapshot: Snapshot) -> Option<u64> {
 }
 
 #[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    let mut library = Library::new(227);
+    let remote = library.folder(0, "Films");
+    let movie = library.file(remote, "film.mkv", 500_000);
+    let expected = library.bytes(movie)?;
+    let mut sync = installed(library)?;
+    sync.home = tempfile::tempdir_in(drive)?;
+    let profile = sync.profile();
+    let films = sync.lab.local("films")?;
+    let film = films.join("film.mkv");
+    let cloud = &sync.lab.cloud;
+    sync.start()?;
+    sync.sign_in()?;
+    cloud.hold();
+    let add = sync.cli(&["add", "/Films", &films.to_string_lossy(), "--yes"])?;
+    assert_eq!(add.code, Some(0), "{add:?}");
+    wait("no prefix", || {
+        Ok(received(call(&profile, Command::Snapshot)?).is_some_and(|n| n > 0))
+    })?;
+    let filler = sync.home.path().join("filler");
+    let mut file = File::create_new(&filler)?;
+    let error = file.write_all(&vec![1; 4 << 20]).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    drop(file);
+    let stop = sync.cli(&["stop"])?;
+    eprintln!("full drive: {stop:?}");
+    if stop.code != Some(0) {
+        let snapshot = call(&profile, Command::Snapshot)?;
+        let stopped = snapshot.stopped;
+        eprintln!(
+            "after stop: stopped={stopped}, received={:?}",
+            received(snapshot)
+        );
+    }
+    fs::remove_file(filler)?;
+    cloud.release();
+    if stop.code != Some(0) {
+        wait("held transfer did not finish", || film.try_exists())?;
+        assert_eq!(fs::read(&film)?, expected);
+        eprintln!("without start: first file published with all 500000 bytes");
+        sync.kill()?;
+    } else {
+        sync.settles("service stayed after stop", 0)?;
+    }
+    cloud.library(|lib| lib.file(remote, "next.mkv", 300));
+    cloud.take_requests();
+    let mut service = sync
+        .command("sync-daemon")
+        .arg(&profile)
+        .arg("--background")
+        .spawn()?;
+    wait("restart did not settle", || {
+        Ok(service.try_wait()?.is_some() || films.join("next.mkv").try_exists()?)
+    })?;
+    if films.join("next.mkv").try_exists()? {
+        eprintln!("without start: background restart downloaded next.mkv");
+        sync.kill()?;
+    }
+    assert_eq!(stop, done(STOPPED));
+    assert_eq!(answer(service)?.code, Some(0));
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert!(cloud.take_requests().is_empty());
+    assert!(!film.try_exists()?);
+    sync.start()?;
+    wait("no resume", || film.try_exists())?;
+    assert_eq!(fs::read(film)?, expected);
+    sync.stop()
+}
+
+#[test]
 fn stop_ends_a_download_and_start_resumes_it() -> io::Result<()> {
     const SIZE: u64 = 1_600_000;
     let mut library = Library::new(6);
