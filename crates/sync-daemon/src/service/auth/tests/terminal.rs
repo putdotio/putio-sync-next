@@ -69,9 +69,9 @@ fn isolated_owner() -> io::Result<()> {
         .enable_all()
         .build()?;
     let owner = if std::env::var_os("SYNC_TEST_HEADLESS").is_some() {
-        Owner::headless(io::stdin().lock(), transport)?
+        Owner::headless(io::stdin().lock(), transport, Memory::default())?
     } else {
-        Owner::new(Auth::new(transport, Some(Box::new(Memory::default()))))
+        Owner::new(Auth::with_vault(transport, Memory::default()))
     };
     let listener = crate::service::listen(profile)?;
     crate::service::serve(profile, listener, state, owner, runtime, None, None)

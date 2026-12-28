@@ -1317,6 +1317,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: LEAVES,
+        name: "a headless sign-out leaves the saved credential",
+        file: AUTH,
+        from: "VaultAccess::Desktop(vault) | VaultAccess::LogoutOnly(vault) => remove(vault.as_ref()),",
+        to: "VaultAccess::Desktop(vault) => remove(vault.as_ref()), VaultAccess::LogoutOnly(_) => Ok(()),",
+        catch: Catch::Test("lifecycle", "headless_logout_clears_only_the_selected_profile"),
+    },
+    Bug {
+        breaks: LEAVES,
         name: "a sign-out without a profile does nothing",
         file: REACH,
         from: "            if self.ask(Command::Logout)?.is_some() {",
