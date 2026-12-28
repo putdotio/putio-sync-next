@@ -638,6 +638,56 @@ fn check_replacements(mode: Replacement) -> io::Result<()> {
     Ok(())
 }
 
+fn download_duplicate_names(case: &Case) -> io::Result<()> {
+    use sync_core::profile::Outcome as State;
+
+    // One rescan installs all three files but returns only the last operation.
+    let mut expected = std::collections::BTreeMap::from([
+        (2, (MOVIE, &b"two"[..])),
+        (3, ("movie-3.mp4", b"three")),
+        (4, ("keep", b"four")),
+    ]);
+    let mut requests = std::collections::BTreeSet::new();
+    case.hold("Intent")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let reply = scope.spawn(|| case.call(rescan_films()));
+        loop {
+            case.paused("Intent")?;
+            let intent = case.latest_download()?;
+            assert_eq!(intent.outcome, State::Intent);
+            assert_eq!(serde_json::to_value(&intent)?["download"], "Rescan");
+            assert!(requests.insert(intent.id.clone()));
+            let (name, bytes) = expected.remove(&intent.mapping.id).unwrap();
+            assert_eq!(intent.mapping.local, name);
+            case.hold("Staged")?;
+            case.paused("Staged")?;
+            let staged = case.latest_download()?;
+            assert_eq!(staged.id, intent.id);
+            assert!(matches!(staged.outcome, State::Staged(_)));
+            case.hold("Verified")?;
+            assert_eq!(case.paused_download()?, intent.id);
+            case.hold("Committed")?;
+            case.paused("Committed")?;
+            let committed = case.latest_download()?;
+            assert_eq!(committed.id, intent.id);
+            assert_eq!(committed.mapping, intent.mapping);
+            assert!(matches!(committed.outcome, State::Committed(_)));
+            assert_eq!(fs::read(case.local.join(name))?, bytes);
+            if expected.is_empty() {
+                case.release()?;
+                let scan = reply.join().unwrap()?;
+                let last = scan.operation.unwrap();
+                assert_eq!(last.request, intent.id);
+                assert_eq!(last.remote, intent.mapping.id);
+                assert_eq!(last.outcome, Outcome::Committed);
+                assert_eq!(case.call(Command::Snapshot)?.cursor, scan.cursor);
+                return Ok(());
+            }
+            case.hold("Intent")?;
+        }
+    })
+}
+
 #[test]
 fn duplicate_names_rename_once_while_another_reservation_is_blocked() -> io::Result<()> {
     for phase in ["Staged", "Installed", "Committed"] {
@@ -651,9 +701,7 @@ fn duplicate_names_rename_once_while_another_reservation_is_blocked() -> io::Res
             ])
         };
         listing(MOVIE)?;
-        case.commit(FIRST, 2)?;
-        case.commit(SECOND, 3)?;
-        case.commit(THIRD, 4)?;
+        download_duplicate_names(&case)?;
         let blocked = case.local.join("keep");
         fs::rename(&blocked, case.root.join("preserve"))?;
         fs::write(&blocked, b"unrelated")?;

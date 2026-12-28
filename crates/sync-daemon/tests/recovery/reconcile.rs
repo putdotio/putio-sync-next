@@ -167,7 +167,7 @@ fn check_local_sibling(mode: Replacement) -> io::Result<()> {
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
     case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
-    rescan_sibling(&case, &request)?;
+    rescan_sibling(&case, &request, b"new")?;
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
     Ok(())
 }
@@ -183,21 +183,39 @@ fn check_remote_sibling(mode: Replacement) -> io::Result<()> {
     let (_owner, request) = interrupted(&case, "Backup", mode)?;
     case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
-    rescan_sibling(&case, &request)
+    rescan_sibling(&case, &request, b"new")
 }
 
-fn rescan_sibling(case: &Case, recovered: &str) -> io::Result<()> {
+fn rescan_sibling(case: &Case, previous: &str, expected: &[u8]) -> io::Result<()> {
     let movie = case.local.join(MOVIE);
-    assert_eq!(fs::read(&movie)?, b"new");
+    assert_eq!(fs::read(&movie)?, expected);
     let inode = movie.metadata()?.ino();
     let next = case.call(rescan_films())?.operation.unwrap();
-    assert_ne!(next.request, recovered);
+    assert_ne!(next.request, previous);
     assert_eq!(next.remote, 3);
     assert_eq!(next.local, "other");
     assert_eq!(next.outcome, Outcome::Committed);
+    let saved = case.latest_download()?;
+    assert_eq!(saved.id, next.request);
+    assert_eq!(serde_json::to_value(&saved)?["download"], "Rescan");
     assert_eq!(fs::read(case.local.join("other"))?, b"x");
     assert_eq!(movie.metadata()?.ino(), inode);
-    assert_eq!(fs::read(movie)?, b"new");
+    assert_eq!(fs::read(movie)?, expected);
+    Ok(())
+}
+
+fn sibling_after_rollback(case: &Case, request: &str, movie: &[u8]) -> io::Result<()> {
+    case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
+    rescan_sibling(case, request, movie)?;
+    assert_eq!(
+        case.status(op(request, Step::Inspect))?,
+        Outcome::RolledBack
+    );
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
+    assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
     Ok(())
 }
 
@@ -264,7 +282,7 @@ fn check_pending_edit(mode: Replacement) -> io::Result<()> {
         Outcome::RolledBack
     );
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"user edit");
-    other(&case)?;
+    sibling_after_rollback(&case, &request, b"user edit")?;
     assert_eq!(case.plan()?[0].action, Action::Conflict);
     Ok(())
 }
@@ -556,7 +574,7 @@ fn check_reverse_moves(mode: Replacement) -> io::Result<()> {
         drop(owner);
         let _next = case.start()?;
         case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
-        other(&case)?;
+        sibling_after_rollback(&case, &request, b"old")?;
     }
     Ok(())
 }
@@ -972,6 +990,7 @@ fn check_vacant_names(mode: Replacement, changes: &[&str]) -> io::Result<()> {
                 assert_eq!(fs::read(&saved)?, b"user");
             }
             if change == "create" {
+                // Rescan leaves a rolled-back create alone. An explicit retry can reuse the name.
                 case.commit(THIRD, 2)?;
                 assert_eq!(fs::read(&target)?, b"new");
             }
