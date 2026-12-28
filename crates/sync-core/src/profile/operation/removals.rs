@@ -160,6 +160,14 @@ struct Unfit {
     dropped: bool,
     running: BTreeMap<String, PathBuf>,
     left: BTreeMap<String, PathBuf>,
+    // Unlike the batch limit, a pending change waits for a listing, not another survey.
+    pending: BTreeSet<u64>,
+    reserved: BTreeSet<PathBuf>,
+}
+
+pub(super) struct Listing<'a> {
+    pub source: &'a Source,
+    pub pending: &'a dyn Fn(u64) -> bool,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -212,6 +220,7 @@ impl Profile {
         &mut self,
         key: &[u8],
         next: Vec<Successor>,
+        pending: &dyn Fn(u64) -> bool,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<(BTreeSet<u64>, bool)> {
         let mut waiting: BTreeSet<_> = next.iter().map(|next| next.mapping.id).collect();
@@ -222,6 +231,9 @@ impl Profile {
         for next in next {
             if self.journal.is_pending(key, next.from)
                 || self.journal.is_pending(key, next.mapping.id)
+                || pending(next.from)
+                || pending(next.mapping.id)
+                || next.over.is_some_and(pending)
             {
                 continue;
             }
@@ -230,7 +242,23 @@ impl Profile {
             }
             batch.push(next);
         }
-        let recorded = self.record_places(key, batch, &[], observe)?;
+        let ids: BTreeSet<_> = batch
+            .iter()
+            .flat_map(|next| [next.from, next.mapping.id].into_iter().chain(next.over))
+            .collect();
+        let mut changed = false;
+        let result = self.record_places(key, batch, &[], &mut |at| {
+            observe(at)?;
+            if ids.iter().copied().any(pending) {
+                changed = true;
+                return Err(stale());
+            }
+            Ok(())
+        });
+        if changed {
+            return Ok((waiting, false));
+        }
+        let recorded = result?;
         waiting.retain(|id| !recorded.contains(id));
         Ok((waiting, !recorded.is_empty()))
     }
@@ -517,7 +545,25 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
-        self.survey_with(account, pair, source, read, observe, None)?
+        self.survey_with_pending(account, pair, source, |_| false, read, observe)
+    }
+
+    /// Compare while notifications are arriving. A pending ID may no longer be
+    /// in the catalog, but its unfinished download still belongs to this pair.
+    pub fn survey_with_pending(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        pending: impl Fn(u64) -> bool,
+        read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Survey> {
+        let listing = Listing {
+            source,
+            pending: &pending,
+        };
+        self.survey_with(account, pair, listing, read, observe, None)?
             .ok_or_else(stale)
     }
 
@@ -527,13 +573,17 @@ impl Profile {
         account: u64,
         pair: &str,
         source: &Source,
+        pending: impl Fn(u64) -> bool,
         scan: &mut crate::folders::SurveyScan,
     ) -> io::Result<Option<Survey>> {
         scan.bind(&source.catalog, pair);
         let result = self.survey_with(
             account,
             pair,
-            source,
+            Listing {
+                source,
+                pending: &pending,
+            },
             || Ok(source.clone()),
             |_| Ok(()),
             Some(scan),
@@ -548,12 +598,12 @@ impl Profile {
         &mut self,
         account: u64,
         pair: &str,
-        source: &Source,
+        listing: Listing<'_>,
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
         scan: Option<&mut crate::folders::SurveyScan>,
     ) -> io::Result<Option<Survey>> {
-        let mut survey = match self.compare(account, pair, source, read, observe, scan) {
+        let mut survey = match self.compare(account, pair, listing, read, observe, scan) {
             Ok(None) => return Ok(None),
             Ok(Some(survey)) => Ok(survey),
             Err(error) => Err(error),
@@ -588,12 +638,13 @@ impl Profile {
         &mut self,
         account: u64,
         pair: &str,
-        source: &Source,
+        listing: Listing<'_>,
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
         mut background: Option<&mut crate::folders::SurveyScan>,
     ) -> io::Result<Option<Survey>> {
         self.running()?;
+        let Listing { source, pending } = listing;
         let catalog = &source.catalog;
         if catalog.account() != account {
             return Err(stale());
@@ -642,19 +693,19 @@ impl Profile {
         let mut successors = renewed.successors;
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
-        let unfit = self.drop_unfit(&key, &scan, catalog, &new, &mut observe)?;
+        let unfit = self.drop_unfit(&key, &scan, catalog, &new, pending, &mut observe)?;
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
         successors.append(&mut scan.arrived);
-        let (waiting, again) = self.follow(&key, successors, &mut observe)?;
-        self.end_restores(&key, &scan, catalog, &moving)?;
+        let (waiting, again) = self.follow(&key, successors, pending, &mut observe)?;
+        self.end_restores(&key, &scan, catalog, &moving, pending)?;
         let gone = self.journal.gone(&key, catalog);
         scan.shared = self
             .journal
             .hold_shared(&key, catalog, &gone, &mut scan.items);
-        let removed = self.record_removals(&key, &scan, source, &gone, &read, &mut observe)?;
-        let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
+        let removed = self.record_removals(&key, &scan, &listing, &gone, &read, &mut observe)?;
+        let moved = self.move_files(&key, &mut scan, &listing, &read, &mut observe)?;
         let mut kept = std::mem::take(&mut scan.moves.kept);
         let mut survey = Survey {
             again: again || more || !moved.is_empty() || unfit.dropped,
@@ -667,7 +718,7 @@ impl Profile {
         };
         let ending = |item: &PlanItem| {
             let mut ending = unfit.running.values().chain(unfit.left.values());
-            ending.any(|path| *path == item.path)
+            unfit.reserved.contains(&item.path) || ending.any(|path| *path == item.path)
         };
         let restorable: BTreeSet<_> = scan
             .restorable
@@ -680,6 +731,7 @@ impl Profile {
                 continue;
             };
             if waiting.contains(&id)
+                || unfit.pending.contains(&id)
                 || moved.contains(&id)
                 || ending(item)
                 || scan.moves.holds_back(item, catalog)
@@ -854,6 +906,7 @@ impl Profile {
         scan: &Poll,
         catalog: &Catalog,
         renewed: &BTreeSet<u64>,
+        pending_change: &dyn Fn(u64) -> bool,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Unfit> {
         let (mut dropped, mut unfit) = (0, Unfit::default());
@@ -866,18 +919,29 @@ impl Profile {
             let root = folder.map_or(op.directory.parent, |folder| folder.root);
             let excluded = catalog.folder_of(root, op.mapping.id).is_some()
                 && !scan.files.contains(&op.mapping.id);
-            if self.running.contains(&id) && (!current || excluded) {
-                unfit.running.insert(id, op.local_path());
-            } else if op.resumable_download()
+            let running = self.running.contains(&id);
+            let cancel = running && (!current || excluded);
+            let discard = !running
+                && op.resumable_download()
                 && !op.claimed()
-                && !self.running.contains(&id)
-                && (renewed || !self.fits(&op, scan, catalog)?)
-            {
+                && (renewed || !self.fits(&op, scan, catalog)?);
+            if !cancel && !discard {
+                continue;
+            }
+            let lost = discard
+                && dropped < DROPS
+                && op.outcome != Outcome::Intent
+                && !self.stage_fits(&op);
+            if pending_change(op.mapping.id) || pending_change(op.directory.parent) {
+                unfit.pending.insert(op.mapping.id);
+                unfit.reserved.insert(op.local_path());
+            } else if running {
+                unfit.running.insert(id, op.local_path());
+            } else {
                 if dropped == DROPS {
                     unfit.left.insert(id, op.local_path());
                     continue;
                 }
-                let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
                 self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
                 dropped += 1;

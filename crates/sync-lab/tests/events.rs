@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "events/returning.rs"]
+mod returning;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;

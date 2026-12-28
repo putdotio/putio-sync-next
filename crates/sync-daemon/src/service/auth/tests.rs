@@ -941,6 +941,23 @@ fn optional_status_never_accepts_a_broken_ancestor_or_required_file() {
             )
         };
         for (scope, responses) in [
+            (
+                Scope::Status,
+                vec![
+                    films(0),
+                    reply(ROOT, 403, r#"{"error_type":"AccessDenied"}"#),
+                ],
+            ),
+            (
+                Scope::Status,
+                vec![
+                    films(0),
+                    ok(
+                        ROOT,
+                        r#"{"status":"OK","parent":null,"cursor":null,"files":[]}"#,
+                    ),
+                ],
+            ),
             (Scope::Status, vec![films(9), regular(9, "GET /v2/files/9")]),
             (
                 Scope::Status,

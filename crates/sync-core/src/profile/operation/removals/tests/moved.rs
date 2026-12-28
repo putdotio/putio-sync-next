@@ -938,6 +938,92 @@ fn an_edited_file_and_a_taken_name_stay() -> io::Result<()> {
 }
 
 #[test]
+fn a_reversal_at_the_rename_leaves_the_file_and_moves_its_sibling() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    let listed = [(2, NEW, "a", &b"one"[..]), (3, NEW, "b", b"other")];
+    pair.catalog = library(&listed)?;
+    pair.check_moves()?;
+    let source = pair.source()?;
+    let heard = std::cell::Cell::new(false);
+    pair.profile.survey_with_pending(
+        7,
+        "films",
+        &source,
+        |id| id == 2 && heard.get(),
+        || Ok(source.clone()),
+        |at| {
+            if at == Boundary::Moving {
+                heard.set(true);
+            }
+            Ok(())
+        },
+    )?;
+    assert!(heard.get());
+    assert_eq!(pair.tree()?, tree(&[("New/b", "other"), ("Old/a", "one")]));
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"));
+    assert_eq!(pair.place(3)?, PathBuf::from("New/b"));
+    assert!(pair.lists(&[A, listed[1]])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_reversal_after_rename_follows_the_recorded_move_back() -> io::Result<()> {
+    let mut pair = Pair::with(&[A, B])?;
+    pair.catalog = library(&[(2, NEW, "a", b"one"), B])?;
+    pair.check_moves()?;
+    let source = pair.source()?;
+    let heard = std::cell::Cell::new(false);
+    pair.profile.survey_with_pending(
+        7,
+        "films",
+        &source,
+        |id| id == 2 && heard.get(),
+        || Ok(source.clone()),
+        |at| {
+            if at == Boundary::Moved {
+                heard.set(true);
+            }
+            Ok(())
+        },
+    )?;
+    assert!(heard.get());
+    assert_eq!(pair.place(2)?, PathBuf::from("New/a"));
+    assert!(pair.lists(&[A, B])?.is_empty());
+    assert_eq!(pair.place(2)?, PathBuf::from("Old/a"));
+    assert_eq!(pair.tree()?, tree(&[("Old/a", "one"), ("Old/b", "other")]));
+    Ok(())
+}
+
+#[test]
+fn a_hint_during_removal_confirmation_keeps_the_receipt() -> io::Result<()> {
+    for boundary in [Boundary::ConfirmingRemoval, Boundary::Recording] {
+        let mut pair = Pair::with(&[A, B])?;
+        fs::remove_file(pair.local.join("Old/a"))?;
+        let source = pair.source()?;
+        let heard = std::cell::Cell::new(false);
+        let survey = pair.profile.survey_with_pending(
+            7,
+            "films",
+            &source,
+            |id| id == 2 && heard.get(),
+            || Ok(source.clone()),
+            |at| {
+                if at == boundary {
+                    heard.set(true);
+                }
+                Ok(())
+            },
+        )?;
+        assert!(heard.get());
+        assert!(survey.removed.is_none(), "{boundary:?}");
+        let last = pair.profile.journal.last_download(&pair.key()?, 2).unwrap();
+        assert!(!last.is_removed());
+        assert!(pair.survey_once()?.removed.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_change_just_before_the_move_wins() -> io::Result<()> {
     let listed = [(2, NEW, "a", &b"one"[..]), B];
     for taken in [false, true] {
