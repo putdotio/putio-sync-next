@@ -106,6 +106,7 @@ impl Drop for Chunk<'_> {
 
 struct State {
     library: Library,
+    account: u64,
     token: String,
     codes: BTreeMap<String, bool>,
     requests: Vec<String>,
@@ -185,6 +186,7 @@ impl Cloud {
         let (hold, held) = watch::channel(false);
         let state = Arc::new(Mutex::new(State {
             library,
+            account: ACCOUNT,
             token: "lab-token".into(),
             codes: BTreeMap::new(),
             requests: Vec::new(),
@@ -310,6 +312,11 @@ impl Cloud {
     /// Flip one bit in every reply with the bytes of files with this name.
     pub fn damage_file(&self, name: Option<&str>) {
         lock(&self.state).damaged = name.map(Into::into);
+    }
+
+    /// Change the account for the next sign-in after logout.
+    pub fn set_account(&self, account: u64) {
+        lock(&self.state).account = account;
     }
 
     /// The name of the account owner.
@@ -908,7 +915,7 @@ impl State {
                 return ok(if self.authorized(call) {
                     json!({
                         "result": true,
-                        "user_id": ACCOUNT,
+                        "user_id": self.account,
                         "token_id": TOKEN_ID,
                         "token_scope": "default",
                     })
@@ -977,7 +984,7 @@ impl State {
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
                 ok(
-                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": self.name, "download_token": token}}),
+                    json!({"status": "OK", "info": {"user_id": self.account, "username": self.name, "download_token": token}}),
                 )
             }
             ("GET", path) => {

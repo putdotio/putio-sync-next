@@ -706,6 +706,7 @@ impl Preview {
                 checked.map_err(|e| named(name, &e))?;
             }
             let mut replaced = false;
+            let mut waiting = false;
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
                     let saved = bindings.0.get(other).and_then(|m| m.get(key));
@@ -717,7 +718,14 @@ impl Preview {
                     } else if existing.is_some() {
                         continue;
                     } else {
-                        root.location(&pair.local, &spec.local, saved.map(|b| (b, profile)))?
+                        let known = saved.map(|b| (b, profile));
+                        match root.location(&pair.local, &spec.local, known) {
+                            Err(error) if is_waiting(&error) => {
+                                waiting = true;
+                                continue;
+                            }
+                            result => result?,
+                        }
                     };
                     match location {
                         Location::Separate => (),
@@ -730,6 +738,9 @@ impl Preview {
                         }
                     }
                 }
+            }
+            if waiting {
+                return Err(door::waits(Path::new("A folder for another account")));
             }
             if replaced {
                 let reason = Forbidden::Contents(REPLACED_PARENT.into());

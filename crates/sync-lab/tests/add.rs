@@ -396,6 +396,63 @@ fn section(name: &str, local: &Path, remote: u64) -> String {
 }
 
 #[test]
+fn another_accounts_wait_is_private() -> io::Result<()> {
+    let mut library = Library::new(51);
+    let [films, music, docs] = ["Archive", "Secret", "Docs"].map(|name| library.folder(0, name));
+    let lab = Lab::new(DAEMON, library)?;
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("private-films");
+    let later = home.join("private-music");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    apply(&daemon, &add(&daemon, music, &later)?.token)?;
+    daemon.call(Command::Logout)?;
+    daemon.kill()?;
+    fs::rename(&drive, &away)?;
+    fs::create_dir(&drive)?;
+    lab.cloud.set_account(ACCOUNT + 1);
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let ask = || {
+        daemon.call(Command::Add {
+            account: ACCOUNT + 1,
+            remote: docs,
+            local: second.clone(),
+        })
+    };
+    let held = |path: &Path, after| -> io::Result<()> {
+        lab.hold(path, after)?;
+        let reply = ask();
+        lab.release()?;
+        let reply = reply?;
+        let text = serde_json::to_string(&reply)?;
+        assert!(
+            !text.contains("private-") && !text.contains("Secret") && !text.contains("Archive"),
+            "{text}"
+        );
+        assert!(
+            matches!(reply.answer, Some(Answer::Refused(Refusal::Waiting { .. }))),
+            "{text}"
+        );
+        assert!(!second.try_exists()?);
+        Ok(())
+    };
+    held(&later, 0)?;
+    wait(
+        "the changed parent was not reported",
+        || matches!(ask(), Ok(reply) if matches!(reply.answer, Some(Answer::Refused(Refusal::Contents { .. })))),
+    );
+    fs::rename(away.join("private-films"), &first)?;
+    held(&first, 1)?;
+    wait(
+        "the released folder did not open",
+        || matches!(ask(), Ok(reply) if matches!(reply.answer, Some(Answer::Add(_)))),
+    );
+    Ok(())
+}
+
+#[test]
 fn a_pair_moved_under_a_replaced_parent_still_needs_its_marker() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 

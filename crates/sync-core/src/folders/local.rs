@@ -1159,11 +1159,12 @@ impl Root {
             }
             for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
                 if old != now && self.parents.contains(now) {
-                    if found == path
-                        && nearest == saved.id
-                        && binding.inspect(path, profile).is_ok()
-                    {
-                        return Ok(Location::Separate);
+                    if found == path && nearest == saved.id {
+                        match binding.inspect(path, profile) {
+                            Ok(_) => return Ok(Location::Separate),
+                            Err(error) if super::is_waiting(&error) => return Err(error),
+                            Err(_) => (),
+                        }
                     }
                     return Ok(Location::ReplacedParent);
                 }
