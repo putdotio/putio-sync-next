@@ -1,5 +1,6 @@
 use super::clock::ServerTime;
 use crate::service::downloads::Schedule;
+use crate::timeline::Point;
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use rustls::{ClientConfig, RootCertStore};
@@ -127,6 +128,11 @@ impl Https {
         deadlines: Deadlines,
     ) -> super::media::Media<impl Fn() -> SystemTime> {
         super::media::Media::new(self.client.clone(), deadlines, || self.now())
+    }
+
+    /// The client itself, with its trust, timeouts and rule against redirects.
+    pub(super) fn client(&self) -> Client {
+        self.client.clone()
     }
 
     pub(super) fn uploads_allowed(&self) -> bool {
@@ -300,6 +306,11 @@ impl Transport for Https {
         }
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
+        }
+        if request.url.starts_with(PACED[0].0) {
+            Point::List.record(1);
+        } else if request.url.starts_with(PACED[1].0) {
+            Point::Continue.record(1);
         }
         let mut reply = outgoing.body(request.body).send().await.map_err(failed)?;
         let status = reply.status().as_u16();

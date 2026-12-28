@@ -83,6 +83,7 @@ mod command {
         let token = token(io::stdin().lock())?;
         let program = env::current_exe().map_err(|error| error.kind().to_string())?;
         let mut live = Live::new(program.with_file_name("lab-daemon"), options.revision);
+        live.timeline = env::var_os(host::TIMELINE).as_deref() == Some("1".as_ref());
         live.stand_in = host::stand_in().map_err(|error| error.kind().to_string())?;
         watch_signals(live.stop.clone()).map_err(|error| error.kind().to_string())?;
         let say: &mut Say = &mut |_, text| {
@@ -99,7 +100,7 @@ mod command {
             }
         );
         println!(
-            "It downloads {} files at once and checks every {} minutes, like the shipped program. It differs in two points: secrets would go to the run directory, and it counts its memory.",
+            "It downloads up to {} files at once and checks every {} minutes without notifications. It uses the run directory for secrets and measures memory use.",
             SCHEDULE.0,
             SCHEDULE.1.as_secs() / 60
         );

@@ -30,6 +30,8 @@ pub const SCHEDULE: (usize, Duration) = (Schedule::SHIPPED.at_once, Schedule::SH
 const PAIR: &str = "live";
 const RECORD: &str = "folder.json";
 const LOG: &str = "daemon.log";
+/// The daemon logs this before the reason when its connection for changes ends.
+const UNHEARD: &str = "No messages about changes on put.io: ";
 const SMALL: u64 = 64 * 1024;
 /// The new version of the small file has another size.
 const REPLACED: u64 = 96 * 1024;
@@ -63,17 +65,25 @@ pub enum Step {
     Stopped,
     Resumed,
     Replace,
-    /// put.io lists the new version, and the daemon has not looked yet.
+    /// put.io lists the new version.
     Replaced,
     Rename,
-    /// put.io lists the new name, and the daemon has not looked yet.
+    /// put.io lists the new name.
     Renamed,
     Move,
-    /// put.io lists the file in its new folder, and the daemon has not looked yet.
+    /// put.io lists the file in its new folder.
     Moved,
     /// A file is in the folder, and its bytes are not compared yet.
     Arrived,
     Checked,
+    /// The run pauses before the last upload.
+    Quiet,
+    /// The run waits for the new file without sending a command.
+    Unasked,
+    /// The run saw a nonempty private file while waiting for arrival.
+    Receiving,
+    /// One file of the run goes to the Trash.
+    Trash,
     Delete,
     Deleted,
     Problem,
@@ -100,6 +110,10 @@ pub struct Live {
     pub kib: u32,
     /// Time for the daemon to download the new version of the small file, and to follow each other change.
     pub update: Duration,
+    /// How long to watch for disconnects without changing anything on put.io.
+    pub quiet: Duration,
+    /// Report bounded daemon timings relative to the last upload.
+    pub timeline: bool,
     /// Time for everything except the cleanup.
     pub limit: Duration,
     /// Set this to end the run early. It still cleans up.
@@ -174,6 +188,30 @@ struct Sample {
 struct Part {
     inode: u64,
     size: u64,
+}
+
+/// Keep each observed file open so a replacement cannot reuse its inode.
+#[derive(Default)]
+struct Observed(BTreeMap<(u64, u64), (fs::File, Duration)>);
+
+impl Observed {
+    fn record(&mut self, file: fs::File, start: Instant) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        if meta.len() > 0
+            && let std::collections::btree_map::Entry::Vacant(entry) =
+                self.0.entry((meta.dev(), meta.ino()))
+        {
+            entry.insert((file, start.elapsed()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn first(&self, file: &fs::Metadata) -> Option<f64> {
+        self.0
+            .get(&(file.dev(), file.ino()))
+            .map(|(_, elapsed)| elapsed.as_secs_f64())
+    }
 }
 
 /// Requires new bytes behind the saved ones, sooner than the speed limit lets a daemon fetch the
@@ -266,7 +304,9 @@ impl Live {
             stopped: 12 << 20,
             kib: 512,
             update: Duration::from_secs(120),
-            limit: Duration::from_secs(600),
+            quiet: Duration::from_secs(180),
+            timeline: false,
+            limit: Duration::from_secs(900),
             stop: Arc::default(),
         }
     }
@@ -565,7 +605,7 @@ impl Run<'_, '_> {
         let text = format!("Killed the daemon at {} of {}.", mib(part.size), mib(size));
         (self.say)(Step::Killed, &text);
         let proof = Proof::new(part, self.live.kib);
-        let daemon = self.start()?;
+        let mut daemon = self.start()?;
         if self.call(&daemon, Command::Snapshot)?.download_limit_kib != self.live.kib {
             return Err(fault("The daemon lost its speed limit."));
         }
@@ -574,7 +614,6 @@ impl Run<'_, '_> {
         self.unchanged(folder, &listed)?;
 
         self.upload(folder, "stopped.bin", self.live.stopped)?;
-        let listed = self.listed(folder)?;
         let start = Instant::now();
         self.call(
             &daemon,
@@ -589,6 +628,8 @@ impl Run<'_, '_> {
         let size = self.live.stopped;
         let text = format!("Stopped Sync at {} of {}.", mib(part.size), mib(size));
         (self.say)(Step::Stopped, &text);
+        // put.io can take longer to list the checksum than the daemon needs for the file.
+        let listed = self.listed(folder)?;
         let proof = Proof::new(part, self.live.kib);
         self.call(&daemon, Command::Start)?;
         self.resumed(&daemon, 2, proof)?;
@@ -619,6 +660,173 @@ impl Run<'_, '_> {
         let listed = self.changed(&daemon, folder, Change::Rename, &listed)?;
         self.create_inner(folder)?;
         self.changed(&daemon, folder, Change::Move, &listed)?;
+
+        let quiet = Instant::now();
+        let disconnects = self.stay_quiet(&mut daemon)?;
+        self.notice(folder, disconnects, &daemon, quiet)?;
+        let listed = self.listed(folder)?;
+        daemon.kill()?;
+        self.trash(3, &listed)
+    }
+
+    /// Why the daemon lost its connection for changes, in its own fixed words.
+    fn unheard(&self) -> io::Result<Vec<String>> {
+        let log = fs::read(self.home.join(LOG))?;
+        let log = String::from_utf8_lossy(&log);
+        let reasons = log.lines().filter_map(|line| {
+            let (reason, _) = line.strip_prefix(UNHEARD)?.split_once(" Sync connects")?;
+            Some(reason.to_owned())
+        });
+        Ok(reasons.collect())
+    }
+
+    fn stay_quiet(&mut self, daemon: &mut Daemon) -> io::Result<usize> {
+        let time = self.live.quiet.as_secs();
+        let text = format!("Changing nothing on put.io for {time} s.");
+        let before = self.unheard()?;
+        if let Some(reason) = before.last() {
+            let note =
+                format!("The connection for changes had ended before the quiet time: {reason}");
+            (self.say)(Step::Checked, &note);
+            self.summary.push(note);
+        }
+        (self.say)(Step::Quiet, &text);
+        self.remote.sleep(self.live.quiet)?;
+        daemon.check_running()?;
+        let after = self.unheard()?;
+        let text = match after.get(before.len()) {
+            Some(reason) => {
+                format!("The connection for changes ended in {time} quiet seconds: {reason}")
+            }
+            None if !before.is_empty() => "This run cannot tell if put.io answers pings.".into(),
+            None => format!("The daemon logged no disconnect in {time} quiet seconds."),
+        };
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
+        Ok(after.len())
+    }
+
+    /// Upload one file, and require that it arrives although nobody asks the daemon to look. The
+    /// next check on schedule is later than `update`.
+    fn notice(
+        &mut self,
+        folder: FileId,
+        disconnects: usize,
+        daemon: &Daemon,
+        quiet: Instant,
+    ) -> io::Result<()> {
+        let sample = self.samples.len();
+        let uploading = Instant::now();
+        self.upload(folder, "noticed.bin", SMALL)?;
+        let start = Instant::now();
+        (self.say)(Step::Unasked, "Waiting for Sync, without a command.");
+        let arrival = self.wait_for_file(sample, start);
+        let log = self.unheard();
+        if let Ok(reasons) = &log
+            && let Some(reason) = reasons.get(disconnects)
+        {
+            let note = format!(
+                "The daemon logged a disconnect after the quiet period: {reason} A reconnect can also trigger a check."
+            );
+            (self.say)(Step::Checked, &note);
+            self.summary.push(note);
+        }
+        let arrived = arrival.as_ref().ok().map(|&(_, elapsed)| elapsed);
+        let checked = arrival.and_then(|times| {
+            log?;
+            self.compare(start)?;
+            Ok(times)
+        });
+        if self.live.timeline {
+            let trace = crate::timeline::report(daemon, quiet, uploading, start, arrived);
+            (self.say)(
+                Step::Checked,
+                &trace.unwrap_or_else(|_| "Timeline unavailable.".into()),
+            );
+        }
+        let (staged, elapsed) = checked?;
+        let first = match staged {
+            Some(at) => format!("in private storage after {at:.3} s"),
+            None => format!("at its final path after {elapsed:.3} s"),
+        };
+        let text = format!(
+            "First saw bytes of the new file {first}. The new file arrived without a command after {elapsed:.3} s. The shortest regular interval between full checks is {} s.",
+            SCHEDULE.1.as_secs()
+        );
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
+        Ok(())
+    }
+
+    fn wait_for_file(&mut self, sample: usize, start: Instant) -> io::Result<(Option<f64>, f64)> {
+        let path = self.home.join("local").join(&self.samples[sample].name);
+        let mut seen = Observed::default();
+        loop {
+            match fs::metadata(&path) {
+                Ok(file) => return Ok((seen.first(&file), start.elapsed().as_secs_f64())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            for entry in self.stages()? {
+                let file = match fs::File::open(entry?.path()) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    file => file?,
+                };
+                if seen.record(file, start)? {
+                    (self.say)(Step::Receiving, "Saw bytes in private storage.");
+                }
+            }
+            if start.elapsed() >= self.live.update {
+                return Err(fault(format!(
+                    "Sync did not notice the new file within {} s.",
+                    self.live.update.as_secs()
+                )));
+            }
+            self.late()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Delete one file of this run by its ID, as a user does, and say what put.io answers about it
+    /// then.
+    fn trash(&mut self, sample: usize, before: &[File]) -> io::Result<()> {
+        let name = self.samples[sample].name.clone();
+        let refuse = |why: &str| fault(format!("{why} {name} was not deleted."));
+        let folder = self
+            .record
+            .owns(&name)
+            .ok_or_else(|| refuse("The name or the folder is not of this run."))?;
+        let file = before.iter().find(|file| file.name == name);
+        let id = file.ok_or_else(|| refuse("The file is not listed."))?.id;
+        (self.say)(Step::Trash, &format!("Deleting {name}."));
+        holds(
+            self.remote,
+            &self.record.name,
+            folder,
+            &[(id, &name, false)],
+        )
+        .map_err(|error| refuse(&error.to_string()))?;
+        match self.remote.delete(id.get()) {
+            Ok(()) => (),
+            Err(Trouble::Refused(why)) => return Err(fault(why)),
+            Err(Trouble::Unclear(why)) => {
+                let text = format!("No clear answer: {why} Looking, without sending it again.");
+                (self.say)(Step::Problem, &text);
+            }
+        }
+        let gone = self.remote.look(LOOKS, |remote| {
+            Ok(remote.named(folder, &name)?.is_empty().then_some(()))
+        })?;
+        gone.ok_or_else(|| fault("put.io still lists the deleted file."))?;
+        self.ask(id, folder, "deleted")
+    }
+
+    /// Say what put.io answers about the ID of a file that is no longer listed.
+    fn ask(&mut self, id: FileId, folder: FileId, what: &str) -> io::Result<()> {
+        let answer = self.remote.answer(id, folder)?;
+        let text = format!("Asked for the ID of the {what} file, put.io answers: {answer}.");
+        (self.say)(Step::Checked, &text);
+        self.summary.push(text);
         Ok(())
     }
 
@@ -678,8 +886,8 @@ impl Run<'_, '_> {
             self.home,
             &route,
             Some(SCHEDULE),
-            (None, None),
-            Some(log),
+            None,
+            Some((log, self.live.timeline)),
             &["--token-stdin"],
         )?
         .enter(self.token)
@@ -890,6 +1098,9 @@ impl Run<'_, '_> {
         };
         (self.say)(Step::Replaced, &text);
         self.summary.push(text);
+        if old != new {
+            self.ask(FileId::new(old), folder, "overwritten")?;
+        }
         Ok(listed)
     }
 
@@ -1057,15 +1268,19 @@ impl Run<'_, '_> {
             .map_err(|error| fault(format!("{error} See {LOG} in the run directory.")))
     }
 
+    fn stages(&self) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>> + use<>> {
+        let entries = fs::read_dir(self.home.join("p"))?;
+        Ok(entries.filter(|entry| match entry {
+            Ok(entry) => entry.path().extension().is_some_and(|kind| kind == "stage"),
+            Err(_) => true,
+        }))
+    }
+
     /// The largest unfinished file. The daemon keeps it in the profile until it is complete.
     fn part(&self) -> io::Result<Option<Part>> {
         let mut found: Option<Part> = None;
-        for entry in fs::read_dir(self.home.join("p"))? {
-            let entry = entry?;
-            if entry.path().extension().is_none_or(|kind| kind != "stage") {
-                continue;
-            }
-            let meta = match entry.metadata() {
+        for entry in self.stages()? {
+            let meta = match entry?.metadata() {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 meta => meta?,
             };
@@ -1300,6 +1515,30 @@ mod tests {
         inode: 1,
         size: 4 << 20,
     };
+
+    #[test]
+    fn only_bytes_of_the_published_file_count_toward_arrival() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("download.stage");
+        let start = Instant::now();
+        let mut seen = Observed::default();
+        fs::write(&path, [])?;
+        assert!(!seen.record(fs::File::open(&path)?, start)?);
+        assert_eq!(seen.first(&fs::metadata(&path)?), None);
+        fs::write(&path, b"discarded")?;
+        assert!(seen.record(fs::File::open(&path)?, start)?);
+        fs::remove_file(&path)?;
+        fs::write(&path, b"new")?;
+        assert_eq!(seen.first(&fs::metadata(&path)?), None);
+        assert!(seen.record(fs::File::open(&path)?, start)?);
+        let first = seen.first(&fs::metadata(&path)?);
+        assert!(first.is_some());
+        assert!(!seen.record(fs::File::open(&path)?, start)?);
+        let published = dir.path().join("new");
+        fs::rename(path, &published)?;
+        assert_eq!(seen.first(&fs::metadata(published)?), first);
+        Ok(())
+    }
 
     fn grown(size: u64) -> Option<Part> {
         Some(Part { size, ..SAVED })

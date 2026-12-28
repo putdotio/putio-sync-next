@@ -2,14 +2,16 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod cloud;
+mod events;
 pub mod host;
 mod https;
 pub mod installed;
 mod library;
 pub mod live;
 pub mod meter;
+mod timeline;
 
-pub use cloud::{ACCOUNT, Cloud, Fault, Link, WINDOW};
+pub use cloud::{ACCOUNT, Cloud, Fault, Frame, Link, WINDOW};
 pub use https::Https;
 pub use library::{Item, Library};
 
@@ -47,8 +49,12 @@ pub struct Lab {
     pub cloud: Cloud,
     /// Files at once and the time between checks. `None` keeps folder pairs plan-only.
     pub downloads: Option<(usize, Duration)>,
+    /// Listen for messages about changes on put.io.
+    pub events: bool,
     /// Items and folders of a new folder pair, then of a synced one. `None` keeps the shipped ones.
     pub limits: Option<[usize; 4]>,
+    /// Optional fifth limit: bytes of paths in a synced folder pair.
+    pub synced_paths: Option<usize>,
     /// Each open of this folder or a descendant takes an extra 150 ms.
     pub slow: Option<PathBuf>,
     program: PathBuf,
@@ -70,7 +76,9 @@ impl Lab {
         let lab = Self {
             cloud: Cloud::start(library)?,
             downloads: None,
+            events: false,
             limits: None,
+            synced_paths: None,
             slow: None,
             program: program.into(),
             root: TempDir::new_in(parent)?,
@@ -130,7 +138,7 @@ impl Lab {
             self.root.path(),
             &route,
             self.downloads,
-            (self.limits, self.slow.as_deref()),
+            Some(self),
             None,
             args,
         )
@@ -159,8 +167,8 @@ fn launch(
     home: &Path,
     route: &str,
     downloads: Option<(usize, Duration)>,
-    (limits, slow): (Option<[usize; 4]>, Option<&Path>),
-    log: Option<fs::File>,
+    lab: Option<&Lab>,
+    log: Option<(fs::File, bool)>,
     args: &[&str],
 ) -> io::Result<Daemon> {
     let downloads = downloads.map(|(at_once, every)| {
@@ -181,17 +189,27 @@ fn launch(
         .env(host::DOWNLOADS, downloads.unwrap_or_default())
         .env(meter::METER, home.join("meter"))
         .stdin(Stdio::piped());
-    if let Some(limits) = limits {
-        command.env(
-            host::LIMITS,
-            limits.map(|limit| limit.to_string()).join(" "),
-        );
+    if let Some(lab) = lab
+        && let Some(limits) = lab.limits
+    {
+        let mut text = limits.map(|limit| limit.to_string()).join(" ");
+        if let Some(paths) = lab.synced_paths {
+            text.push_str(&format!(" {paths}"));
+        }
+        command.env(host::LIMITS, text);
     }
-    if let Some(folder) = slow {
+    // The live check also needs notifications when it runs against a stand-in.
+    if lab.is_none_or(|lab| lab.events) {
+        command.env(host::EVENTS, "1");
+    }
+    if let Some(folder) = lab.and_then(|lab| lab.slow.as_deref()) {
         command.env(host::SLOW, folder);
     }
     let lease = match log {
-        Some(log) => {
+        Some((log, timeline)) => {
+            if timeline {
+                command.env(host::TIMELINE, "1");
+            }
             let (ours, theirs) = UnixStream::pair()?;
             command
                 .env(host::LEASE, "1")
@@ -208,7 +226,7 @@ fn launch(
     Ok(Daemon {
         child,
         profile,
-        _lease: lease,
+        lease,
     })
 }
 
@@ -217,7 +235,7 @@ pub struct Daemon {
     child: Child,
     profile: PathBuf,
     /// The daemon ends when this closes.
-    _lease: Option<UnixStream>,
+    lease: Option<UnixStream>,
 }
 
 impl Daemon {

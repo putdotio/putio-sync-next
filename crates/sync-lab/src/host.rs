@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
-use sync_daemon::{Limit, Limits, Network, Schedule};
+use sync_daemon::{Events, Limit, Limits, Network, Schedule};
 
 pub const ROUTE: &str = "SYNC_LAB_ROUTE";
 /// The [`ROUTE`] of a live check: public DNS and certificates, as in the shipped program.
@@ -24,8 +24,18 @@ pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
-/// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`. Without it,
-/// the shipped limits hold.
+pub const TIMELINE: &str = "SYNC_LAB_TIMELINE";
+/// Set to listen for messages about changes. A live check always listens, as the shipped program.
+pub const EVENTS: &str = "SYNC_LAB_EVENTS";
+/// Short times, so that a test sees every wait.
+const QUICK: Events = Events {
+    settle: Duration::from_millis(200),
+    gap: Duration::from_millis(300),
+    beat: Duration::from_millis(500),
+    retry: Duration::from_millis(100),
+};
+/// Items and folders of a new folder pair, then of a synced one, as in `10 3 20 3`.
+/// A fifth number limits path bytes in a synced pair. Omitted limits keep the shipped values.
 pub const LIMITS: &str = "SYNC_LAB_LIMITS";
 pub(crate) const SLOW: &str = "SYNC_LAB_SLOW";
 
@@ -38,7 +48,14 @@ pub fn end_with_parent() -> io::Result<()> {
         return Ok(());
     }
     let mut parent = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let timeline = env::var_os(TIMELINE).is_some();
+    if timeline {
+        crate::timeline::install();
+    }
     thread::spawn(move || {
+        if timeline {
+            let _ = crate::timeline::serve(&mut parent);
+        }
         let _ = io::copy(&mut parent, &mut io::sink());
         process::exit(0);
     });
@@ -73,7 +90,7 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 
 /// Read the lab settings, replace the credential store and return the network route.
 pub fn install() -> io::Result<Network> {
-    let downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
+    let mut downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
     let secrets = setting(SECRETS)?;
     sync_daemon::before_open(wait_held);
     if secrets != SYSTEM {
@@ -82,7 +99,12 @@ pub fn install() -> io::Result<Network> {
         }
         keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
     }
-    if setting(ROUTE)? == LIVE {
+    let live = setting(ROUTE)? == LIVE;
+    if let Some(schedule) = &mut downloads {
+        let quick = env::var_os(EVENTS).map(|_| QUICK);
+        schedule.events = if live { Some(Events::SHIPPED) } else { quick };
+    }
+    if live {
         return Ok(Network {
             downloads,
             ..sync_daemon::client().into()
@@ -109,17 +131,26 @@ fn limits() -> io::Result<Limits> {
         .split(' ')
         .map(str::parse)
         .collect::<Result<Vec<_>, _>>();
-    let [new, new_folders, synced, folders] = numbers.map_err(io::Error::other)?[..] else {
-        return Err(io::Error::other(format!("Set {LIMITS} to four numbers.")));
-    };
-    let limit = |items, folders, shipped| Limit {
-        items,
-        folders,
-        ..shipped
+    let mut numbers = numbers.map_err(io::Error::other)?;
+    if numbers.len() == 4 {
+        numbers.push(shipped.synced.paths);
+    }
+    let [new, new_folders, synced, folders, paths] = numbers[..] else {
+        return Err(io::Error::other(format!(
+            "Set {LIMITS} to four or five numbers."
+        )));
     };
     Ok(Limits {
-        new: limit(new, new_folders, shipped.new),
-        synced: limit(synced, folders, shipped.synced),
+        new: Limit {
+            items: new,
+            folders: new_folders,
+            ..shipped.new
+        },
+        synced: Limit {
+            items: synced,
+            folders,
+            paths,
+        },
     })
 }
 
@@ -208,6 +239,7 @@ fn schedule(text: &str) -> io::Result<Option<Schedule>> {
     Ok(Some(Schedule {
         at_once: at_once.parse().map_err(io::Error::other)?,
         every: Duration::from_millis(every.parse().map_err(io::Error::other)?),
+        events: None,
     }))
 }
 

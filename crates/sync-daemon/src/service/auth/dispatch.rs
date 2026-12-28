@@ -1,14 +1,16 @@
-use super::catalog::{Gone, lost};
+use super::catalog::{Gone, OutsidePair, TooLarge, lost};
+use super::events::{Hint, Listener};
 use super::state::State;
 use super::{Auth, Https, ProfileVault, Scope, Vault, read_token, signed_out};
 use crate::service::{folders::path, settings};
-use putio_sdk::FileId;
+use crate::timeline::{FullReason, Point};
+use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use sync_client::{Command, DeviceLink, Snapshot};
-use sync_core::folders::{Catalog, Entry, gone};
+use sync_core::folders::{Budget, Catalog, Entry, gone};
 use sync_core::planner::Version;
 use sync_core::profile::Profile;
 
@@ -16,7 +18,7 @@ pub(in crate::service) struct Owner {
     pub(super) auth: Option<Auth>,
     pub(super) listing: Listing,
     /// The folders that the listing has in full, for the first download check after a change.
-    pub(super) fresh: Option<(Vec<FileId>, Instant)>,
+    pub(in crate::service) fresh: Option<(Vec<FileId>, Instant)>,
 }
 
 /// A download check does not list a folder again that was listed this shortly before.
@@ -302,6 +304,32 @@ impl Owner {
         }
     }
 
+    /// Listen for changes on put.io while someone is signed in. `None` ends the connection.
+    pub(in crate::service) fn listen(
+        &mut self,
+        events: Option<super::Events>,
+        runtime: &tokio::runtime::Runtime,
+    ) {
+        let Some(auth) = &mut self.auth else {
+            return;
+        };
+        match (events, &auth.token) {
+            (Some(events), Some(token)) if auth.listener.is_none() => {
+                let Ok(token) = AccessToken::new(token.expose().to_owned()) else {
+                    return;
+                };
+                let listener = Listener::start(&auth.transport, token, events, runtime);
+                auth.listener = Some(listener);
+            }
+            (Some(_), Some(_)) => (),
+            _ => auth.listener = None,
+        }
+    }
+
+    pub(in crate::service) fn hints(&self) -> Option<&super::Hints> {
+        Some(&self.auth.as_ref()?.listener.as_ref()?.hints)
+    }
+
     pub(in crate::service) fn account(&self) -> Option<u64> {
         self.auth.as_ref().and_then(Auth::account)
     }
@@ -408,6 +436,8 @@ impl Owner {
         &mut self,
         profile: &mut Profile,
         remote: u64,
+        direct: Option<(&Catalog, &Hint)>,
+        mut reasons: u64,
     ) -> io::Result<(Catalog, super::Route)> {
         if self.listing.catalog().is_none() {
             self.verify_folders(profile).await?;
@@ -421,13 +451,54 @@ impl Owner {
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
         let fresh = self.fresh.take_if(|found| fresh(found)).is_some();
-        let known = self
-            .listing
-            .catalog()
-            .filter(|catalog| fresh && catalog.account() == account);
+        let known = if let Some((previous, hint)) = direct
+            && let Some(parents) = &hint.parents
+        {
+            let folders: Vec<_> = parents.iter().copied().map(FileId::new).collect();
+            let pair = FileId::new(remote);
+            Point::Targeted.record(folders.len() as u64);
+            let confirmed = |listed: &Catalog| {
+                hint.confirm
+                    .iter()
+                    .all(|&id| listed.file_parent(id).is_some())
+            };
+            let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
+                Ok(listed) if confirmed(&listed) => previous
+                    .replace_children(remote, parents, listed)
+                    .ok_or(FullReason::UnsafeReplacement),
+                Ok(_) => Err(FullReason::MissingCompanion),
+                Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => {
+                    Err(FullReason::OutsidePair)
+                }
+                Err(error) if lost(&error).is_some_and(|id| id != pair) => {
+                    Err(FullReason::MissingFolder)
+                }
+                Err(error) => return Err(error),
+            }
+            .inspect_err(|reason| reasons |= reason.bit())
+            .ok();
+            if let Some(catalog) = &updated {
+                let limits = self.auth.as_ref().ok_or_else(signed_out)?.transport.limits;
+                if let Err(excess) = catalog.charge_tree(remote, &mut Budget::new(limits.synced)) {
+                    return Err(io::Error::other(TooLarge::Folder {
+                        id: pair,
+                        path: path(catalog, remote).ok_or_else(super::changed)?,
+                        excess,
+                        new: limits.new,
+                    }));
+                }
+            }
+            updated
+        } else {
+            self.listing
+                .catalog()
+                .filter(|catalog| fresh && catalog.account() == account)
+                .cloned()
+        };
         let catalog = match known {
-            Some(catalog) => catalog.clone(),
+            Some(catalog) => catalog,
             None => {
+                Point::Full.record(reasons);
                 let catalog = self.scan(account, &roots, scope).await?;
                 if let Listing::Verified(known) = &mut self.listing {
                     known.follow(&catalog, remote);

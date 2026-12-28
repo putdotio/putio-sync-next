@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_lab::live::{End, Live, Step};
-use sync_lab::{Cloud, Fault, Library, Link, host};
+use sync_lab::{Cloud, Fault, Frame, Library, Link, host};
 use tempfile::TempDir;
 
 /// Requests that change something: folders created, uploads started, uploads sent, items deleted.
@@ -28,6 +28,8 @@ struct Case {
     cloud: Cloud,
     live: Live,
     base: TempDir,
+    /// Whether put.io tells Sync about the file that nobody asks it to look for.
+    tells: Cell<bool>,
     before: Vec<(u64, u64, String)>,
     lines: RefCell<Vec<String>>,
     requests: RefCell<Vec<String>>,
@@ -71,11 +73,13 @@ impl Case {
         (live.killed, live.stopped, live.kib) = (4 << 20, 4 << 20, 384);
         live.limit = Duration::from_secs(120);
         live.update = Duration::from_secs(10);
+        live.quiet = Duration::from_secs(3);
         Ok(Self {
             before: items(&cloud),
             cloud,
             live,
             base: TempDir::new()?,
+            tells: Cell::new(true),
             lines: RefCell::default(),
             requests: RefCell::default(),
         })
@@ -91,6 +95,10 @@ impl Case {
             .live
             .run(self.base.path(), &self.cloud.token(), &mut |step, line| {
                 self.say(line);
+                if step == Step::Unasked && self.tells.get() {
+                    let text = r#"{"type":"file_create","value":{}}"#;
+                    self.cloud.tell(Frame::Text(text.into()));
+                }
                 on(step);
             });
         self.check_secrets()?;
@@ -195,7 +203,19 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let case = Case::new()?;
     let sizes = RefCell::new(Vec::new());
     let renamed = RefCell::new(Vec::new());
+    case.tells.set(false);
     let end = case.run(|step| {
+        match step {
+            Step::Unasked => {
+                case.cloud.hold();
+                let (id, parent, _) = case.remote("noticed.bin").unwrap();
+                case.cloud.tell(Frame::Text(format!(
+                    r#"{{"type":"file_create","value":{{"id":{id},"parent_id":{parent}}}}}"#
+                )));
+            }
+            Step::Receiving => case.cloud.release(),
+            _ => (),
+        }
         if matches!(step, Step::Replaced | Step::Delete) {
             let size = fs::metadata(case.small().unwrap()).unwrap().len();
             sizes.borrow_mut().push(size);
@@ -223,8 +243,16 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     })?;
     assert_eq!(end, End::Passed);
     assert_eq!(*sizes.borrow(), [64 * 1024, 96 * 1024]);
-    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 5, 5, 2]);
     assert!(case.untouched());
+    assert!(!case.said("Timeline"));
+    assert!(case.said("logged no disconnect in 3 quiet seconds"));
+    assert!(!case.said("stayed open"));
+    assert!(case.said("First saw bytes of the new file in private storage"));
+    assert!(case.said("new file arrived without a command"));
+    for what in ["overwritten", "deleted"] {
+        assert!(case.said(&format!("ID of the {what} file, put.io answers: an error.")));
+    }
     assert!(case.said("Revision c0ffee"));
     assert_eq!(case.places(), [1, 1]);
     let renamed = renamed.borrow();
@@ -239,7 +267,7 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let requests = case.requests();
     let media = requests.iter().filter(|r| r.contains("s1.put.io"));
     let (whole, rest): (Vec<_>, Vec<_>) = media.partition(|r| r.ends_with(" bytes=0-"));
-    assert_eq!((whole.len(), rest.len()), (4, 2), "{requests:?}");
+    assert_eq!((whole.len(), rest.len()), (5, 2), "{requests:?}");
     Ok(())
 }
 
@@ -346,15 +374,16 @@ fn lost_replies_cause_no_second_submission() -> io::Result<()> {
         Step::Upload => case.cloud.fail(1, Fault::LostReply),
         Step::Replace => case.cloud.fail(3, Fault::LostReply),
         Step::Rename | Step::Move => case.cloud.fail(CHECKS, Fault::LostReply),
+        Step::Trash => case.cloud.fail(2, Fault::LostReply),
         _ => (),
     })?;
     assert_eq!(end, End::Passed);
-    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert_eq!(case.changes(), [2, 5, 5, 2]);
     assert_eq!(case.places(), [1, 1]);
     assert!(case.untouched());
     let lines = case.lines.borrow();
     let unclear = lines.iter().filter(|line| line.contains("No clear answer"));
-    assert_eq!(unclear.count(), 9);
+    assert_eq!(unclear.count(), 11);
     Ok(())
 }
 
@@ -556,6 +585,229 @@ fn a_daemon_that_writes_a_moved_file_again_fails() -> io::Result<()> {
     assert_eq!(end, End::Failed);
     assert!(case.said("wrote a file again after the move"));
     assert_eq!(case.places(), [1, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn timeline_distinguishes_background_checks_and_a_recheck_during_download() -> io::Result<()> {
+    let mut case = Case::new()?;
+    case.live.timeline = true;
+    case.tells.set(false);
+    let notify = |name| {
+        let (id, parent, _) = case.remote(name).unwrap();
+        case.cloud.tell(Frame::Text(format!(
+            r#"{{"type":"file_create","value":{{"id":{id},"parent_id":{parent}}}}}"#
+        )));
+    };
+    // The daemon asks for the account after consuming every page of the listing.
+    let checked = |prefix: &str, expected, held| {
+        let mut listed = 0;
+        let mut finished = false;
+        sync_lab::installed::wait("listing did not finish", || {
+            for line in case.cloud.take_requests() {
+                if line.starts_with(prefix) {
+                    listed += 1;
+                }
+                finished |= listed == expected && line.starts_with("GET /v2/account/info?");
+            }
+            Ok(finished && case.cloud.open() == held)
+        })
+        .unwrap();
+    };
+    let mut quiet = false;
+    let end = case.run(|step| match step {
+        Step::Quiet => {
+            case.cloud.take_requests();
+            quiet = true;
+            notify("Film.mkv");
+        }
+        Step::Upload if quiet => checked("GET /v2/files/list?", 3, 0),
+        Step::Unasked => {
+            case.cloud.hold();
+            notify("noticed.bin");
+        }
+        Step::Receiving => {
+            let (_, parent, _) = case.remote("noticed.bin").unwrap();
+            case.cloud.take_requests();
+            notify("noticed.bin");
+            checked(&format!("GET /v2/files/list?parent_id={parent}&"), 1, 1);
+            case.cloud.release();
+        }
+        _ => (),
+    })?;
+    assert_eq!(end, End::Passed);
+    let lines = case.lines.borrow();
+    let trace = lines
+        .iter()
+        .find(|line| line.starts_with("Timeline ms:"))
+        .unwrap();
+    assert!(!trace.contains("noticed.bin") && !trace.contains("Film.mkv"));
+    assert!(trace.contains("Full 1 [UnplacedParent]"), "{trace}");
+    let mut rest = trace.as_str();
+    for expected in [
+        "arrived +",
+        "; -",
+        "Batch 1",
+        "WaitMs",
+        "Full",
+        "List",
+        "Targeted",
+        "List",
+        "Download",
+        "Batch 1",
+        "WaitMs",
+        "Targeted 1",
+        "List",
+    ] {
+        rest = rest
+            .split_once(expected)
+            .unwrap_or_else(|| panic!("missing {expected}: {trace}"))
+            .1;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_hears_nothing_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    case.tells.set(false);
+    assert_eq!(case.run(|_| ())?, End::Failed);
+    assert!(case.said("did not notice the new file within 10 s"));
+    assert_eq!(case.changes(), [2, 5, 5, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_connection_that_put_io_leaves_silent_is_reported() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Quiet {
+            case.cloud.tell(Frame::Silence);
+        }
+    })?;
+    assert_eq!(end, End::Passed);
+    assert!(case.said("ended in 3 quiet seconds: put.io does not answer."));
+    assert!(!case.said("stayed open"));
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_exits_during_quiet_time_fails() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Quiet {
+            sync_client::call(&case.home().unwrap().join("p"), sync_client::Command::End).unwrap();
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(!case.said("stayed open"));
+    assert!(case.said("Daemon exited"));
+    assert_eq!(case.changes(), [2, 4, 4, 1]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_disconnect_after_upload_is_reported_even_when_the_file_arrives() -> io::Result<()> {
+    let case = Case::new()?;
+    case.tells.set(false);
+    let end = case.run(|step| {
+        if step == Step::Unasked {
+            case.cloud.take_opened();
+            case.cloud.tell(Frame::Drop);
+        }
+    })?;
+    assert_eq!(end, End::Passed);
+    assert!(case.cloud.take_opened() > 0);
+    assert!(case.said("disconnect after the quiet period"));
+    assert!(case.said("new file arrived without a command"));
+    Ok(())
+}
+
+#[test]
+fn a_timeout_reports_the_disconnect_after_upload() -> io::Result<()> {
+    let case = Case::new()?;
+    case.tells.set(false);
+    let end = case.run(|step| {
+        if step == Step::Unasked {
+            case.cloud.tell(Frame::Close(4001));
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("did not notice the new file within 10 s"));
+    assert!(case.said("disconnect after the quiet period"));
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn a_disconnect_during_quiet_time_keeps_the_earlier_report() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| match step {
+        Step::Moved => {
+            case.cloud.take_opened();
+            case.cloud.tell(Frame::Drop);
+            sync_lab::installed::wait("no new listener after disconnect", || {
+                Ok(case.cloud.take_opened() > 0)
+            })
+            .unwrap();
+        }
+        Step::Quiet => case.cloud.tell(Frame::Silence),
+        _ => (),
+    })?;
+    assert_eq!(end, End::Passed);
+    assert!(case.said("had ended before the quiet time"));
+    assert!(case.said("ended in 3 quiet seconds"));
+    Ok(())
+}
+
+#[test]
+fn a_disconnect_before_quiet_time_is_reported() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Moved {
+            case.cloud.tell(Frame::Drop);
+        }
+    })?;
+    assert_eq!(end, End::Passed);
+    assert!(case.said("had ended before the quiet time"));
+    assert!(!case.said("stayed open"));
+    Ok(())
+}
+
+#[test]
+fn an_unclear_file_delete_is_not_repeated() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| match step {
+        Step::Trash => case.cloud.fail(2, Fault::Unavailable),
+        Step::Delete => {
+            assert!(case.remote("noticed.bin").is_ok());
+            assert_eq!(case.changes(), [2, 5, 5, 1]);
+        }
+        _ => (),
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("No clear answer") && case.said("still lists the deleted file"));
+    assert_eq!(case.changes(), [2, 5, 5, 2]);
+    assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn no_delete_of_a_file_that_is_not_the_uploaded_one() -> io::Result<()> {
+    let case = Case::new()?;
+    let end = case.run(|step| {
+        if step == Step::Trash {
+            let (id, ..) = case.remote("noticed.bin").unwrap();
+            let other = case.cloud.library(|library| library.overwrite(id, 10));
+            other.unwrap();
+        }
+    })?;
+    assert_eq!(end, End::Failed);
+    assert!(case.said("does not hold exactly this file") && case.said("was not deleted"));
+    assert_eq!(case.changes(), [2, 5, 5, 1]);
     assert!(case.untouched());
     Ok(())
 }
@@ -767,7 +1019,9 @@ fn a_refused_token_changes_nothing() -> io::Result<()> {
 
 #[test]
 fn a_slow_sign_in_does_not_hide_a_resume() -> io::Result<()> {
-    let case = Case::new()?;
+    let mut case = Case::new()?;
+    // After a slow check, Sync waits longer before a message starts the next one.
+    case.live.update = Duration::from_secs(60);
     let slow = |delay| {
         case.cloud.set_link(Link {
             delay: Duration::from_millis(delay),

@@ -354,13 +354,13 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
     }
 }
 
-/// Whether the next check can solve this without the user.
-fn alone(reason: Reason) -> bool {
+fn again(reason: Reason, full: SystemTime, comparison: SystemTime) -> Option<SystemTime> {
     use Reason::{CannotMove, DeletedNoChecksum, NoChecksum, Unclear, Unreadable};
-    matches!(
-        reason,
-        CannotMove | DeletedNoChecksum | NoChecksum | Unclear | Unreadable
-    )
+    match reason {
+        DeletedNoChecksum | NoChecksum => Some(full),
+        CannotMove | Unclear | Unreadable => Some(comparison),
+        _ => None,
+    }
 }
 
 fn edited_copy(edited: &EditedVersion) -> Problem {
@@ -488,9 +488,11 @@ impl Downloads {
     fn left<'a>(&'a self, snapshot: &Snapshot) -> impl Iterator<Item = Problem> + use<'a> {
         let pairs = self.listed_pairs(snapshot).into_iter();
         pairs.flat_map(|(_, pair)| {
-            let next = clock(pair.next_check(self.quiet));
+            let check = pair.next_check(self.quiet);
+            let full = clock(pair.next_full(self.quiet));
+            let next = clock(pair.next_local().map_or(check, |local| local.min(check)));
             pair.skipped.iter().map(move |skipped| Problem {
-                again: alone(skipped.reason).then_some(next),
+                again: again(skipped.reason, full, next),
                 ..skipped.clone()
             })
         })
@@ -686,6 +688,20 @@ impl Downloads {
         });
         Ok(snapshot)
     }
+}
+
+#[test]
+fn only_a_remote_listing_can_supply_missing_checksums() {
+    use Reason::*;
+    let local = SystemTime::UNIX_EPOCH + Duration::from_secs(900);
+    let full = SystemTime::UNIX_EPOCH + Duration::from_secs(7200);
+    for reason in [NoChecksum, DeletedNoChecksum] {
+        assert_eq!(again(reason, full, local), Some(full));
+    }
+    for reason in [CannotMove, Unclear, Unreadable] {
+        assert_eq!(again(reason, full, local), Some(local));
+    }
+    assert_eq!(again(Conflict, full, local), None);
 }
 
 #[test]

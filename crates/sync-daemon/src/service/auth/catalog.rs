@@ -13,6 +13,9 @@ use tokio::time::{Instant, sleep};
 pub(in super::super) enum Scope {
     Status,
     Browse(FileId),
+    Direct {
+        pair: FileId,
+    },
     Review {
         existing: Vec<FileId>,
         synced: Vec<FileId>,
@@ -106,6 +109,17 @@ impl std::fmt::Display for Gone {
 }
 
 impl std::error::Error for Gone {}
+
+#[derive(Debug)]
+pub(super) struct OutsidePair;
+
+impl std::fmt::Display for OutsidePair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The changed folder has moved outside the folder pair.")
+    }
+}
+
+impl std::error::Error for OutsidePair {}
 
 pub(in super::super) fn is_gone(error: &io::Error) -> bool {
     lost(error).is_some()
@@ -283,11 +297,12 @@ impl Auth {
         let mut tree = Tree::default();
         let limits = self.transport.limits;
         let _ = super::super::LISTING.try_with(|count| count.set(Some((0, 0))));
-        let mut budgets = vec![Budget::new(limits.new)];
+        let direct = matches!(scope, Scope::Direct { .. });
+        let mut budgets = vec![Budget::new(if direct { limits.synced } else { limits.new })];
         let mut expand = HashMap::new();
         let mut needed = HashSet::new();
         let too_large = |tree: &Tree, at, excess| {
-            let id = if let Scope::Browse(parent) = scope {
+            let id = if let Scope::Browse(parent) | Scope::Direct { pair: parent } = scope {
                 parent
             } else {
                 let mut above = tree.above(at).map(|file| file.id);
@@ -309,8 +324,13 @@ impl Auth {
             }
         }
         for &root in roots {
-            self.ancestors(&mut tree, root, review).await?;
-            if let Scope::Review { synced, .. } = &scope {
+            self.ancestors(&mut tree, root, review || direct).await?;
+            if let Scope::Direct { pair } = scope {
+                if pair != FileId::ROOT && !tree.above(root).any(|file| file.id == pair) {
+                    return Err(io::Error::other(OutsidePair));
+                }
+                expand.insert(root, 0);
+            } else if let Scope::Review { synced, .. } = &scope {
                 let known = synced.contains(&root);
                 let limit = if known { limits.synced } else { limits.new };
                 expand.insert(root, budgets.len());
@@ -326,6 +346,9 @@ impl Auth {
         let mut required = BTreeMap::<u64, HashSet<FileId>>::new();
         for file in &tree.entries {
             let parent = file.parent.ok_or_else(incomplete)?;
+            if direct && !expand.contains_key(&parent) {
+                continue;
+            }
             required.entry(parent.get()).or_default().insert(file.id);
         }
         let mut queue: VecDeque<_> = required.keys().copied().map(FileId::new).collect();
@@ -420,14 +443,14 @@ impl Auth {
             }
             for file in files {
                 let wanted = children.remove(&file.id);
-                let folder = file.folder && review;
-                let Some(at) = listing.filter(|_| file.folder || review) else {
+                let folder = file.folder && (review || direct);
+                let Some(at) = listing.filter(|_| file.folder || review || direct) else {
                     if wanted {
                         tree.insert(file)?;
                     }
                     continue;
                 };
-                if folder {
+                if folder && review {
                     expand.insert(file.id, at);
                     queue.push_back(file.id);
                 }

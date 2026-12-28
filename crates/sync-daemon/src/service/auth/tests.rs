@@ -754,6 +754,42 @@ fn last_page() -> Reply {
     )
 }
 
+#[test]
+fn each_sign_in_hears_only_its_own_changes() {
+    let api = Server::new([ok(VALIDATE, USER), ok(VALIDATE, OTHER)]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut owner = Owner::new(runtime.block_on(headless(&api)));
+    let listen = Some(Events::SHIPPED);
+    owner.listen(listen, &runtime);
+    let old = owner.hints().unwrap().clone();
+    assert!(!old.disconnected());
+    let named = |id| events::Found {
+        items: [(id, None)].into(),
+        ..Default::default()
+    };
+    old.post(named(1));
+    let auth = owner.auth.as_mut().unwrap();
+    auth.detach();
+    let token = read_token(TOKEN.as_bytes()).unwrap();
+    runtime.block_on(auth.authenticate(token, None)).unwrap();
+    assert_eq!(owner.account(), Some(8));
+    owner.listen(listen, &runtime);
+    assert!(!owner.hints().unwrap().disconnected());
+    owner.hints().unwrap().post(named(2));
+    old.post(named(3));
+    owner.listen(listen, &runtime);
+    assert_eq!(owner.hints().unwrap().take(), named(2));
+    owner.hints().unwrap().post(named(4));
+    owner.listen(None, &runtime);
+    assert!(owner.hints().is_none());
+    owner.listen(listen, &runtime);
+    assert_eq!(owner.hints().unwrap().take(), events::Found::default());
+    api.done();
+}
+
 async fn headless(api: &Server) -> Auth {
     let mut auth = Auth::isolated(api.transport.clone());
     auth.authenticate(read_token(TOKEN.as_bytes()).unwrap(), None)

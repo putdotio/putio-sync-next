@@ -84,7 +84,7 @@ fn settings_wait_for_a_reader_and_stop_can_cancel_before_save() -> io::Result<()
             let limits = profile.deadlines();
             let client = {
                 let work = owner.dispatch(&mut profile, root, command);
-                let mut waiting = std::pin::pin!(attend(&inbox, None, &pending, &limits, work));
+                let mut waiting = std::pin::pin!(attend(&inbox, None, &pending, &limits, None, work));
                 tokio::select! {
                     result = &mut waiting => panic!("Settings finished before open: {result:?}"),
                     opened = tokio::time::timeout(Duration::from_secs(5), opening) => opened?.unwrap(),

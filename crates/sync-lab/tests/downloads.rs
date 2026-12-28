@@ -717,19 +717,36 @@ fn stages(case: &Case, bytes: u64) -> io::Result<()> {
 
 #[test]
 fn a_finished_download_waits_for_a_fresh_listing_and_comparison() -> io::Result<()> {
+    finish_during_failed_check(false)
+}
+
+#[test]
+fn a_failed_notification_check_keeps_the_completed_download_private() -> io::Result<()> {
+    finish_during_failed_check(true)
+}
+
+fn finish_during_failed_check(events: bool) -> io::Result<()> {
     const SIZE: u64 = 200_000;
     for (changed, new_id) in [(false, false), (true, false), (true, true)] {
         let mut id = 0;
-        let case = Case::new(1, HOUR, |library, remote| {
+        let mut case = Case::new(1, HOUR, |library, remote| {
             id = library.file(remote, "film.mkv", SIZE);
         })?;
+        case.lab.events = events;
         let cloud = &case.lab.cloud;
         let other = cloud.library(|library| library.folder(0, "Other"));
         cloud.hold();
         let daemon = case.two_pairs(other)?;
         stages(&case, 1)?;
         cloud.refuse_folder(case.remote, Some((403, "AccessDenied")));
-        case.check(&daemon)?;
+        if events {
+            case.wait("no notification connection", |_| Ok(cloud.listeners() == 1))?;
+            cloud.tell(sync_lab::Frame::Text(format!(
+                r#"{{"type":"file_update","value":{{"id":{id}}}}}"#
+            )));
+        } else {
+            case.check(&daemon)?;
+        }
         shows(&daemon, "HTTP 403")?;
         cloud.release();
         let progress = || -> io::Result<_> {
