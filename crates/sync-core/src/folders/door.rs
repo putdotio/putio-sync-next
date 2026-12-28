@@ -53,7 +53,7 @@ impl std::fmt::Display for Waits {
 
 impl std::error::Error for Waits {}
 
-fn waits(path: &Path) -> io::Error {
+pub(super) fn waits(path: &Path) -> io::Error {
     let advice = if cfg!(target_os = "macos") {
         "If macOS asks about \"sync-daemon\" on the screen, answer it. Otherwise check the drive or network share."
     } else {

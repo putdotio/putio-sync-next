@@ -396,6 +396,166 @@ fn section(name: &str, local: &Path, remote: u64) -> String {
 }
 
 #[test]
+fn another_accounts_wait_is_private() -> io::Result<()> {
+    let mut library = Library::new(51);
+    let [films, music, docs] = ["Archive", "Secret", "Docs"].map(|name| library.folder(0, name));
+    let lab = Lab::new(DAEMON, library)?;
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("private-films");
+    let later = home.join("private-music");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    apply(&daemon, &add(&daemon, music, &later)?.token)?;
+    daemon.call(Command::Logout)?;
+    daemon.kill()?;
+    fs::rename(&drive, &away)?;
+    fs::create_dir(&drive)?;
+    lab.cloud.set_account(ACCOUNT + 1);
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let ask = || {
+        daemon.call(Command::Add {
+            account: ACCOUNT + 1,
+            remote: docs,
+            local: second.clone(),
+        })
+    };
+    let held = |path: &Path, after| -> io::Result<()> {
+        lab.hold(path, after)?;
+        let reply = ask();
+        lab.release()?;
+        let reply = reply?;
+        let text = serde_json::to_string(&reply)?;
+        assert!(
+            !text.contains("private-") && !text.contains("Secret") && !text.contains("Archive"),
+            "{text}"
+        );
+        assert!(
+            matches!(reply.answer, Some(Answer::Refused(Refusal::Waiting { .. }))),
+            "{text}"
+        );
+        assert!(!second.try_exists()?);
+        Ok(())
+    };
+    held(&later, 0)?;
+    wait(
+        "the changed parent was not reported",
+        || matches!(ask(), Ok(reply) if matches!(reply.answer, Some(Answer::Refused(Refusal::Contents { .. })))),
+    );
+    fs::rename(away.join("private-films"), &first)?;
+    held(&first, 1)?;
+    wait(
+        "the released folder did not open",
+        || matches!(ask(), Ok(reply) if matches!(reply.answer, Some(Answer::Add(_)))),
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pair_moved_under_a_replaced_parent_still_needs_its_marker() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut library = Library::new(51);
+    let [films, docs] = ["Films", "Docs"].map(|name| library.folder(0, name));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("films");
+    let marker = first.join(".putio-sync-root");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    daemon.kill()?;
+    let inode = fs::metadata(&first)?.ino();
+    let saved = fs::read(&marker)?;
+    fs::rename(&drive, &away)?;
+    fs::create_dir(&drive)?;
+    fs::rename(away.join("films"), &first)?;
+    assert_eq!(fs::metadata(&first)?.ino(), inode);
+    assert_eq!(fs::read(&marker)?, saved);
+    let daemon = lab.headless(&lab.cloud.token())?;
+    lab.cloud
+        .library(|library| library.file(films, "late.mkv", 300));
+    wait("late.mkv", || first.join("late.mkv").exists());
+    let token = add(&daemon, docs, &second)?.token;
+    fs::remove_file(&marker)?;
+    let folders = daemon.call(Command::Folders)?.folders.expect("the folders");
+    assert!(folders.pairs[0].unavailable.is_some());
+    assert!(apply(&daemon, &token).is_err());
+    assert!(matches!(
+        refused(&daemon, docs, &second)?,
+        Refusal::OtherPair { .. }
+    ));
+    assert!(!second.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn add_waits_for_a_replaced_parent() -> io::Result<()> {
+    replaced_parent(false)
+}
+
+#[test]
+fn apply_waits_for_a_replaced_parent() -> io::Result<()> {
+    replaced_parent(true)
+}
+
+fn replaced_parent(preview_first: bool) -> io::Result<()> {
+    let mut library = Library::new(51);
+    let [films, docs, music] = ["Films", "Docs", "Music"].map(|name| library.folder(0, name));
+    library.file(docs, "new.txt", 300);
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("media/films");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    let before = fs::read(config(&lab))?;
+    let preview = add(&daemon, docs, &second)?;
+    fs::rename(&drive, &away)?;
+    if !preview_first {
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(reason, Refusal::OtherPair { .. }));
+        assert!(!drive.try_exists()?);
+    }
+    fs::create_dir(&drive)?;
+    let daemon = if preview_first {
+        let message = apply(&daemon, &preview.token).unwrap_err().to_string();
+        assert!(
+            message.contains("Films") && message.contains("parent folder"),
+            "{message}"
+        );
+        daemon
+    } else {
+        daemon.kill()?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(&reason, Refusal::OtherPair { pair, .. } if pair == "Films"));
+        assert!(reason.to_string().contains("parent folder"));
+        daemon
+    };
+    assert_eq!(fs::read(config(&lab))?, before);
+    assert_eq!(fs::read_dir(&drive)?.count(), 0);
+    if preview_first {
+        fs::rename(&away, &drive)?;
+    } else {
+        apply(&daemon, &add(&daemon, music, &home.join("music"))?.token)?;
+        fs::create_dir(&second)?;
+        let reason = refused(&daemon, docs, &second)?;
+        assert!(matches!(reason, Refusal::OtherPair { .. }));
+        assert_eq!(fs::read_dir(&second)?.count(), 0);
+        end(&daemon, "Films")?;
+    }
+    apply(&daemon, &add(&daemon, docs, &second)?.token)?;
+    wait("new.txt", || second.join("new.txt").exists());
+    Ok(())
+}
+
+#[test]
 fn a_missing_drive_stops_only_its_own_pair() -> io::Result<()> {
     let mut library = Library::new(51);
     let [films, docs, music, shows] =
