@@ -1497,16 +1497,26 @@ fn replaced_update(cancel_last: bool, next: u64, listed: u64) -> io::Result<()> 
     for (id, cancel) in [(5, !cancel_last), (next, cancel_last)] {
         files[3].0 = id;
         pair.catalog = library(&files)?;
-        if id == next {
+        let request = if id == next {
+            // The first cancellation or rollback still holds the update back.
             assert_eq!(pair.survey()?, []);
-        }
+            let source = pair.source()?;
+            let revision = pair.profile.revision;
+            let profile = &mut pair.profile;
+            let op =
+                profile.prepare_local(&source, revision, "films", id, &nonce()?, |_| Ok(()))?;
+            assert!(!op.automatic());
+            op.id
+        } else {
+            assert_eq!(pair.survey()?, [Next::Download(id)]);
+            let request = pair.request(id)?;
+            assert!(pair.profile.operation(7, &request)?.automatic());
+            request
+        };
         let source = pair.source()?;
-        let request = nonce()?;
-        let profile = &mut pair.profile;
-        profile.prepare_local(&source, profile.revision, "films", id, &request, |_| Ok(()))?;
         let read = || Ok(source.clone());
         if cancel {
-            profile.cancel(7, &request, read, |_| Ok(()))?;
+            pair.profile.cancel(7, &request, read, |_| Ok(()))?;
         } else {
             let fetched = pair.fetch(&request, b"newer")?;
             let now = SystemTime::now();
