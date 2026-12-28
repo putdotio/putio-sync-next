@@ -9,23 +9,24 @@ This changes files on a real account. Get the account owner's approval for each 
 Pass `verify-sync-lab` first. Commands and exit codes are in
 [CONTRIBUTING](../../../CONTRIBUTING.md#check-downloads-with-a-real-account).
 
-synced-at: `d1db5375e8b89464ec57ee40e21d5f4400631823`
+synced-at: `69e0c001727202ae7dda0292d11f147b775e74a5`
 
-[Last green run](https://github.com/putdotio/putio-sync-next/issues/331#issuecomment-8148086088), 28 December 2026, `d1db5375`, 298 seconds.
-[Offline controls](https://github.com/putdotio/putio-sync-next/actions/runs/52279477815) passed on the same revision.
+[Last green run](https://github.com/putdotio/putio-sync-next/issues/331#issuecomment-8150550427), 28 December 2026, `69e0c001`, 299 seconds.
+[Offline controls](https://github.com/putdotio/putio-sync-next/actions/runs/52292540900) passed on the same revision.
 File sizes come from the [live check](../../../crates/sync-lab/src/live.rs).
 
 | Step | Result |
 | --- | --- |
-| Killed the daemon (16 MiB) | Resumed at 6.01 MiB within 0.67 s |
-| Stopped Sync (12 MiB) | Resumed at 4.55 MiB within 0.53 s |
-| Overwrite (64 to 96 KiB), rename and move | 2.8 s, 3.8 s and 3.4 s respectively. No second copy or unnecessary download |
+| Killed the daemon (16 MiB) | Resumed at 6.06 MiB within 0.50 s |
+| Stopped Sync (12 MiB) | Resumed at 4.55 MiB within 0.52 s |
+| Overwrite (64 to 96 KiB), rename and move | 2.9 s, 3.7 s and 3.3 s respectively. No second copy or unnecessary download |
 | No changes for three minutes | The run reported no disconnect during that interval |
-| New file (64 KiB), no command | Requested at 3.91 s, private bytes observed at 4.787 s, arrived at 13.175 s |
+| New file (64 KiB), no command | Requested at 3.92 s, private bytes observed at 4.878 s, arrived at 13.284 s |
 | Lookups by the overwritten and deleted files' old IDs | Both returned HTTP 404, `FileNotFound` |
 
 The lab allows two minutes for arrival. [#331](https://github.com/putdotio/putio-sync-next/issues/331) requires a download request within ten seconds and checks only of relevant folders.
-The request met that deadline, but Sync listed all three folders. A second notification held publication until Sync checked one folder again.
+The request met that deadline. A notification named the synced folder itself (`PairRoot`), causing Sync to list all three folders.
+A second notification held publication until Sync checked one folder again.
 
 ## Run
 
