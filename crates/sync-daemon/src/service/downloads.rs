@@ -631,6 +631,25 @@ impl Downloads {
             for ((folders, files), pair) in parents.iter_mut().zip(self.pairs.values()) {
                 let root = pair.settings.remote;
                 if id == root {
+                    // Keep the root in the publication hold even when another
+                    // message already requests its children and verifies its path.
+                    if self.pairs.len() == 1
+                        && let Some(source) = &pair.source
+                        && source.catalog.can_verify_root(root, parent)
+                        && found
+                            .items
+                            .iter()
+                            .any(|&(child, to)| child != root && to == Some(root))
+                    {
+                        files.insert(root);
+                        for &(item, _) in &found.items {
+                            // A stale parent can also hide a move of a known file.
+                            if item != root {
+                                confirm.insert(item);
+                            }
+                        }
+                        return true;
+                    }
                     reasons |= FullReason::PairRoot.bit();
                     return false;
                 }
@@ -1845,28 +1864,126 @@ fn a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup() {
 }
 
 #[cfg(test)]
+pub(super) fn exercise_root_placement(
+    owner: &mut Owner,
+    child: &str,
+    root: &str,
+) -> io::Result<()> {
+    use folders::{Catalog, Entry, FileId};
+
+    let hints = owner.hints().unwrap().clone();
+    let tree = |outer, above: &str| {
+        let entries = [
+            (outer, 0, "Library"),
+            (7, outer, above),
+            (1, 7, "Films"),
+            (4, 1, "More"),
+            (6, 1, "known"),
+        ]
+        .map(|(id, parent, name)| Entry {
+            id: FileId::new(id),
+            parent: FileId::new(parent),
+            name: name.into(),
+            directory: id != 6,
+            version: None,
+        });
+        Catalog::new(7, entries)
+    };
+    let setup = |above: &str| -> io::Result<Downloads> {
+        let catalog = tree(9, above)?.with_complete_trees(&[FileId::new(1)])?;
+        let mut pair = Pair::new(films());
+        pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+        let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+        downloads.pairs.insert("films".into(), pair);
+        Ok(downloads)
+    };
+    for above in ["Above", "A/B", "A\nB"] {
+        let mut downloads = setup(above)?;
+        hints.post_batch(&[child, root]);
+        downloads.hear(owner);
+        let pair = &downloads.pairs["films"];
+        assert_eq!(pair.hint.parents, (above == "Above").then(|| [1].into()));
+        assert!(pair.affected(6, None));
+        if let Some(parents) = &pair.hint.parents {
+            let before = &pair.source.as_ref().unwrap().catalog;
+            let same = before.replace_children(1, parents, tree(9, "Above")?);
+            let renamed = before.replace_children(1, parents, tree(9, "Other")?);
+            let replaced = before.replace_children(1, parents, tree(10, "Above")?);
+            assert!(same.is_some());
+            assert!(renamed.is_none());
+            assert!(replaced.is_none());
+        }
+    }
+    for [first, last] in [[child, root], [root, child]] {
+        let mut downloads = setup("Above")?;
+        hints.post_batch(&[first]);
+        downloads.hear(owner);
+        assert_eq!(
+            downloads.pairs["films"].hint.parents.is_none(),
+            first == root
+        );
+        hints.post_batch(&[last]);
+        downloads.hear(owner);
+        let pair = &downloads.pairs["films"];
+        assert!(pair.hint.parents.is_none());
+        assert!(pair.affected(6, None));
+    }
+    let mut downloads = setup("Above")?;
+    hints.post_batch(&[
+        root,
+        r#"{"type":"file_move","value":{"id":6,"old_parent_id":1,"parent_id":4}}"#,
+    ]);
+    downloads.hear(owner);
+    let hint = &downloads.pairs["films"].hint;
+    assert_eq!(hint.parents, Some([1, 4].into()));
+    assert_eq!(hint.confirm, [6].into());
+
+    let mut downloads = setup("Above")?;
+    downloads.pairs.insert(
+        "shows".into(),
+        Pair::new(folders::Pair {
+            remote: 8,
+            ..films()
+        }),
+    );
+    hints.post_batch(&[child, root]);
+    downloads.hear(owner);
+    assert!(downloads.pairs.values().all(|p| p.hint.parents.is_none()));
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn exercise_batch(
     owner: &mut Owner,
     profile: &mut Profile,
     runtime: &Runtime,
     inbox: &Inbox,
     parent: u64,
-    second: bool,
+    second: [Option<u64>; 2],
     post: impl FnOnce(&mut dyn FnMut()),
 ) -> io::Result<()> {
     let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     let pair = &downloads.pairs["films"];
     assert!(!pair.source.as_ref().unwrap().catalog.holds(5));
+    assert_eq!(
+        pair.source.as_ref().unwrap().catalog.file_parent(6),
+        second[0]
+    );
     downloads.quiet = Instant::now();
     post(&mut || downloads.hear(owner));
+    downloads.hear(owner);
+    let pair = &downloads.pairs["films"];
+    if pair.settings.remote == 1 {
+        assert!(pair.affected(4, None), "root must hold descendants");
+    }
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     let pair = &downloads.pairs["films"];
     assert!(pair.fresh());
     assert_eq!(pair.hint.reasons, 0);
     let catalog = &pair.source.as_ref().unwrap().catalog;
     assert_eq!(catalog.file_parent(5), Some(parent));
-    assert_eq!(catalog.file_parent(6), second.then_some(1));
+    assert_eq!(catalog.file_parent(6), second[1]);
     Ok(())
 }
 

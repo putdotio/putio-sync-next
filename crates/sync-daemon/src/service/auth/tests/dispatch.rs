@@ -72,6 +72,17 @@ fn failed_orphan_cleanup_keeps_workers_until_logout() -> io::Result<()> {
 
 #[derive(Clone, Copy)]
 enum Batch {
+    Root(&'static [&'static str]),
+    RootOnly,
+    RootAndGrandchild,
+    WrongRootParent,
+    RootAbsent,
+    RootSeparate,
+    RootStale,
+    RootMixed,
+    RootDelete,
+    RootMoveOutside,
+    AccountRoot,
     CreateFirst,
     UpdateFirst,
     Separate,
@@ -152,10 +163,98 @@ fn batch_keeps_the_first_confirmation_until_both_batches_are_checked() -> io::Re
     exercise_queue(Queue::Batch(Batch::Pending))
 }
 
+const CHILD: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":1}}"#;
+const FOLDER: &str = r#"{"type":"file_update","value":{"id":1}}"#;
+const NAMED: &str = r#"{"type":"file_update","value":{"id":1,"parent_id":0}}"#;
+
+#[test]
+fn batch_root_and_new_child_in_either_order() -> io::Result<()> {
+    for messages in [
+        &[FOLDER, CHILD],
+        &[CHILD, FOLDER],
+        &[NAMED, CHILD],
+        &[CHILD, NAMED],
+    ] {
+        exercise_queue(Queue::Batch(Batch::Root(messages)))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_root_placement_checks_ancestry_and_split_messages() -> io::Result<()> {
+    let api = Server::new([ok(VALIDATE, USER)]);
+    let vault = Memory::default();
+    vault.saved.replace(Some(format!("7:42:{TOKEN}")));
+    let mut user = owner(&api, &vault);
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut profile = Profile::open(&root)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(user.dispatch(&mut profile, &root, Command::Restore))?;
+    let listener = tokio::runtime::Builder::new_current_thread().build()?;
+    user.listen(Some(Events::SHIPPED), &listener);
+    crate::service::downloads::exercise_root_placement(&mut user, CHILD, FOLDER)?;
+    api.done();
+    Ok(())
+}
+
+#[test]
+fn batch_root_finds_a_known_file_after_a_stale_parent_hint() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::RootStale))
+}
+
+#[test]
+fn batch_root_checks_known_and_new_files_and_deletions() -> io::Result<()> {
+    for batch in [Batch::RootMixed, Batch::RootDelete, Batch::RootMoveOutside] {
+        exercise_queue(Queue::Batch(batch))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_root_needs_a_verified_parent_and_confirmed_children() -> io::Result<()> {
+    for batch in [
+        Batch::RootOnly,
+        Batch::RootAndGrandchild,
+        Batch::WrongRootParent,
+        Batch::RootAbsent,
+        Batch::RootSeparate,
+        Batch::AccountRoot,
+    ] {
+        exercise_queue(Queue::Batch(batch))?;
+    }
+    Ok(())
+}
+
 impl Batch {
+    fn synced_folder(self) -> bool {
+        matches!(
+            self,
+            Self::Root(_)
+                | Self::RootOnly
+                | Self::RootAndGrandchild
+                | Self::WrongRootParent
+                | Self::RootAbsent
+                | Self::RootSeparate
+                | Self::RootStale
+                | Self::RootMixed
+                | Self::RootDelete
+                | Self::RootMoveOutside
+        )
+    }
+
     fn full(self) -> &'static [FullReason] {
         use FullReason::*;
         match self {
+            Self::Root(_) => &[],
+            Self::RootOnly
+            | Self::RootAndGrandchild
+            | Self::WrongRootParent
+            | Self::AccountRoot => &[PairRoot],
+            Self::RootAbsent => &[MissingCompanion],
+            Self::RootSeparate => &[UnplacedId],
+            Self::RootStale | Self::RootMixed | Self::RootDelete => &[MissingCompanion],
+            Self::RootMoveOutside => &[UnplacedParent],
             Self::CreateFirst | Self::UpdateFirst | Self::Third => &[],
             Self::Separate => &[UnplacedId],
             Self::UnknownParent | Self::Conflicting => &[UnplacedParent],
@@ -168,12 +267,41 @@ impl Batch {
     }
 
     fn messages(self) -> &'static [&'static str] {
-        const CREATE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":1}}"#;
+        const CREATE: &str = CHILD;
         const OUTSIDE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":99}}"#;
         const UPDATE: &str = r#"{"type":"file_update","value":{"id":5}}"#;
         const SECOND: &str = r#"{"type":"file_create","value":{"id":6,"parent_id":1}}"#;
         const UPDATE_SECOND: &str = r#"{"type":"file_update","value":{"id":6}}"#;
         match self {
+            Self::Root(messages) => messages,
+            Self::RootOnly => &[FOLDER],
+            Self::RootAndGrandchild => &[
+                FOLDER,
+                r#"{"type":"file_create","value":{"id":5,"parent_id":4}}"#,
+            ],
+            Self::AccountRoot => &[
+                r#"{"type":"file_update","value":{"id":0}}"#,
+                r#"{"type":"file_create","value":{"id":5,"parent_id":0}}"#,
+            ],
+            Self::WrongRootParent => &[
+                CREATE,
+                r#"{"type":"file_update","value":{"id":1,"parent_id":99}}"#,
+            ],
+            Self::RootAbsent => &[CREATE, SECOND, NAMED],
+            Self::RootSeparate => &[CREATE, FOLDER, UPDATE_SECOND],
+            Self::RootStale => &[
+                FOLDER,
+                r#"{"type":"file_update","value":{"id":6,"parent_id":1}}"#,
+            ],
+            Self::RootMixed => &[CREATE, NAMED, UPDATE_SECOND],
+            Self::RootDelete => &[
+                NAMED,
+                r#"{"type":"file_delete","value":{"id":6,"parent_id":1}}"#,
+            ],
+            Self::RootMoveOutside => &[
+                FOLDER,
+                r#"{"type":"file_move","value":{"id":6,"parent_id":99,"old_parent_id":1}}"#,
+            ],
             Self::Mixed => &[UPDATE_SECOND, OUTSIDE],
             Self::IdFirst => &[OUTSIDE],
             Self::ParentFirst => &[UPDATE_SECOND],
@@ -191,7 +319,11 @@ impl Batch {
 
     fn parent(self) -> u64 {
         match self {
-            Self::Absent | Self::Together | Self::Pending => 4,
+            Self::Absent
+            | Self::Together
+            | Self::Pending
+            | Self::RootAbsent
+            | Self::RootAndGrandchild => 4,
             _ => 1,
         }
     }
@@ -201,7 +333,7 @@ impl Batch {
             if new && self.parent() == id {
                 files.push(file(5, id, "new", false));
             }
-            if new && id == 1 && matches!(self, Self::Third | Self::Together | Self::Pending) {
+            if self.second()[usize::from(new)] == Some(id) {
                 files.push(file(6, id, "second", false));
             }
             ok(
@@ -210,12 +342,16 @@ impl Batch {
             )
         };
         let full = |new| {
-            [
-                ok(VALIDATE, USER),
+            let mut replies = vec![ok(VALIDATE, USER)];
+            if self.synced_folder() {
+                replies.push(films(0));
+            }
+            replies.extend([
                 root(),
                 level(1, 0, "Films", vec![file(4, 1, "More", true)], new),
                 level(4, 1, "More", vec![], new),
-            ]
+            ]);
+            replies
         };
         let mut replies = vec![ok(VALIDATE, USER)];
         for _ in 0..2 {
@@ -231,6 +367,12 @@ impl Batch {
         } else if !matches!(
             self,
             Self::Separate
+                | Self::AccountRoot
+                | Self::RootOnly
+                | Self::RootAndGrandchild
+                | Self::WrongRootParent
+                | Self::RootSeparate
+                | Self::RootMoveOutside
                 | Self::UnknownParent
                 | Self::Conflicting
                 | Self::Mixed
@@ -250,12 +392,22 @@ impl Batch {
                 ok(VALIDATE, USER),
             ]);
         }
-        if !matches!(self, Self::CreateFirst | Self::UpdateFirst | Self::Third) {
+        if !self.full().is_empty() {
             replies.extend(full(true));
             replies.push(ok(VALIDATE, USER));
         }
         replies.push(account());
         replies
+    }
+
+    /// Parent of file 6 before and after the batch.
+    fn second(self) -> [Option<u64>; 2] {
+        match self {
+            Self::RootStale | Self::RootMixed => [Some(1), Some(4)],
+            Self::RootDelete | Self::RootMoveOutside => [Some(1), None],
+            Self::Third | Self::Together | Self::Pending | Self::RootAbsent => [None, Some(1)],
+            _ => [None, None],
+        }
     }
 }
 
@@ -334,8 +486,9 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
     fs::create_dir(&local)?;
     let initial = "download_limit_kib = 100\n";
     fs::write(root.join("config.toml"), initial)?;
+    let remote = u64::from(matches!(order, Queue::Batch(batch) if batch.synced_folder()));
     let config = format!(
-        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = 0\nmode = 'download'\n"
+        "{initial}[folders.7.pairs.films]\nlocal = {local:?}\nremote = {remote}\nmode = 'download'\n"
     );
     let mut profile = Profile::open(&root)?;
     let runtime = Runtime::new()?;
@@ -380,7 +533,7 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                     &runtime,
                     &inbox,
                     batch.parent(),
-                    matches!(batch, Batch::Third | Batch::Together | Batch::Pending),
+                    batch.second(),
                     |consume| {
                         let first = match batch {
                             Batch::Pending => Some(Batch::CreateFirst),
@@ -397,6 +550,13 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                 )
             });
             result?;
+            if matches!(batch, Batch::Root(_)) {
+                let targeted: Vec<_> = points
+                    .iter()
+                    .filter_map(|&(point, n)| (point == Point::Targeted).then_some(n))
+                    .collect();
+                assert_eq!(targeted, [1], "{points:?}");
+            }
             let full: Vec<_> = points
                 .iter()
                 .filter(|(point, _)| *point == Point::Full)

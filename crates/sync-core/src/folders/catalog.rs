@@ -61,6 +61,8 @@ pub(super) struct Node {
     /// How many folders are above it.
     pub depth: usize,
     pub path: PathBuf,
+    /// Escaping a folder name can make two different remote paths look identical.
+    exact_path: bool,
     pub directory: bool,
     pub version: Option<Version>,
 }
@@ -123,6 +125,7 @@ impl Catalog {
                 scan_bytes: 0,
                 depth: 0,
                 path: PathBuf::from("/"),
+                exact_path: true,
                 directory: true,
                 version: None,
             },
@@ -137,6 +140,7 @@ impl Catalog {
             let name = listed_name(entry.id, &entry.name, entry.directory);
             let scan_bytes = node.scan_bytes + name.len().max(entry.name.len()) + 1;
             let (path, depth) = (node.path.join(&*name), node.depth + 1);
+            let exact_path = node.exact_path && name == entry.name;
             catalog.entries.insert(
                 id,
                 Node {
@@ -144,6 +148,7 @@ impl Catalog {
                     scan_bytes,
                     depth,
                     path,
+                    exact_path,
                     directory: entry.directory,
                     version: entry.version.filter(|_| !entry.directory),
                 },
@@ -170,6 +175,15 @@ impl Catalog {
             && self.complete.contains(&root)
             && self.is_folder(parent)
             && (parent == root || self.inside(root, parent))
+    }
+
+    /// Can a direct listing verify the pair root against its previous path?
+    /// The account root has no parent and skips ancestor lookup.
+    pub fn can_verify_root(&self, root: u64, parent: Option<u64>) -> bool {
+        root != FileId::ROOT.get()
+            && self.can_list(root, root)
+            && self.entries[&root].exact_path
+            && parent.is_none_or(|p| self.lists(p, root))
     }
 
     /// `listed` includes the verified ancestry and every direct child of each parent.

@@ -199,11 +199,15 @@ impl Hints {
     }
 
     #[cfg(test)]
-    pub(super) fn post_batch(&self, messages: &[&str]) {
+    pub(in crate::service) fn post_batch(&self, messages: &[&str]) {
         for message in messages {
             self.lock().collecting.add(Found::read(message).unwrap());
         }
-        assert_eq!(self.lock().collecting.items.len(), messages.len());
+        let old = messages
+            .iter()
+            .filter(|m| m.contains("\"old_parent_id\""))
+            .count();
+        assert_eq!(self.lock().collecting.items.len(), messages.len() + old);
         self.flush();
     }
 
@@ -233,7 +237,7 @@ impl Hints {
 pub(in crate::service) struct Hint {
     /// An empty set is idle. `None` requires a complete check.
     pub parents: Option<BTreeSet<u64>>,
-    /// New IDs whose parent came only from a companion message.
+    /// File IDs a targeted listing must confirm before it can replace a full check.
     pub confirm: BTreeSet<u64>,
     /// Observations only. Keep all causes until a successful check consumes them.
     pub reasons: u64,

@@ -796,6 +796,155 @@ fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Re
 }
 
 #[test]
+fn a_root_update_and_a_new_child_arrive_in_either_order() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    let root = nested.media;
+    for (index, parent) in ["", "", ",\"parent_id\":0", ",\"parent_id\":0"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("new-{index}");
+        let id = cloud.library(|library| library.file(root, &name, 1000));
+        let folder = format!(r#"{{"id":{root}{parent}}}"#);
+        let child = format!(r#"{{"id":{id},"parent_id":{root}}}"#);
+        let mut frames = [
+            message("file_update", &folder),
+            message("file_create", &child),
+        ];
+        if index % 2 == 1 {
+            frames.reverse();
+        }
+        for frame in frames {
+            cloud.tell(frame);
+        }
+        nested.arrives(&name)?;
+        assert_eq!(fs::metadata(nested.local.join(name))?.len(), 1000);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_update_and_a_child_in_separate_checks_each_find_their_change() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    let root = nested.media;
+    // Wait for publication before the next frame so the listener must split them.
+    for (index, folder) in [true, false, false, true].into_iter().enumerate() {
+        let name = format!("split-{index}");
+        if folder {
+            cloud.library(|library| library.file(nested.shows, &name, 1000));
+            cloud.tell(message("file_update", &format!(r#"{{"id":{root}}}"#)));
+            nested.arrives(&format!("Shows/{name}"))?;
+            assert_eq!(
+                nested.listed(),
+                BTreeMap::from([(0, 1), (root, 1), (nested.films, 1), (nested.shows, 1)])
+            );
+        } else {
+            let id = cloud.library(|library| library.file(root, &name, 1000));
+            let value = format!(r#"{{"id":{id},"parent_id":{root}}}"#);
+            cloud.tell(message("file_create", &value));
+            nested.arrives(&name)?;
+            assert_eq!(nested.listed(), BTreeMap::from([(root, 1)]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_hint_with_two_pairs_still_checks_both() -> io::Result<()> {
+    let case = Case::new()?;
+    let id = case.add(0, "new");
+    case.add(1, "silent");
+    root_and_child(&case.lab, case.remotes[0], id);
+    case.arrives(0, "new")?;
+    case.arrives(1, "silent")?;
+    let [first, second] = case.listed();
+    assert!(first >= 1 && second >= 1);
+    Ok(())
+}
+
+fn root_and_child(lab: &Lab, root: u64, id: u64) {
+    let child = format!(r#"{{"id":{id},"parent_id":{root}}}"#);
+    lab.cloud.tell(message("file_create", &child));
+    let folder = format!(r#"{{"id":{root}}}"#);
+    lab.cloud.tell(message("file_update", &folder));
+}
+
+#[test]
+fn a_changed_root_or_ancestor_requires_a_full_check() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    let root = nested.media;
+    let above = cloud.library(|library| library.folder(0, "Above"));
+    for name in ["renamed", "moved", "ancestor"] {
+        let id = cloud.library(|library| {
+            match name {
+                "renamed" => library.rename(root, "Renamed")?,
+                "moved" => library.move_to(root, above)?,
+                _ => library.rename(above, "Changed")?,
+            }
+            library.file(nested.shows, name, 1000);
+            Ok::<_, io::Error>(library.file(root, name, 1000))
+        })?;
+        root_and_child(&nested.lab, root, id);
+        nested.arrives(name)?;
+        nested.arrives(&format!("Shows/{name}"))?;
+        let full = nested.listed();
+        for id in [0, root, nested.films, nested.shows] {
+            assert!(full.contains_key(&id), "{name}: {full:?}");
+        }
+        if name != "renamed" {
+            assert!(full.contains_key(&above), "{name}: {full:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_hint_cannot_verify_an_escaped_ancestor_by_display_name() -> io::Result<()> {
+    let nested = Nested::new()?;
+    let cloud = &nested.lab.cloud;
+    let root = nested.media;
+    let above = cloud.library(|library| library.folder(0, "A/B"));
+    cloud.library(|library| library.move_to(root, above))?;
+    for (name, folder) in [("before", "A/B"), ("after", "A\nB")] {
+        let id = cloud.library(|library| {
+            library.rename(above, folder)?;
+            library.file(nested.shows, name, 1000);
+            Ok::<_, io::Error>(library.file(root, name, 1000))
+        })?;
+        root_and_child(&nested.lab, root, id);
+        nested.arrives(name)?;
+        nested.arrives(&format!("Shows/{name}"))?;
+        let full = nested.listed();
+        for id in [0, above, root, nested.films, nested.shows] {
+            assert!(full.contains_key(&id), "{name}: {full:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_root_with_a_child_hint_reports_the_missing_folder() -> io::Result<()> {
+    let nested = Nested::new()?;
+    nested
+        .lab
+        .cloud
+        .library(|library| library.remove(nested.media))?;
+    root_and_child(&nested.lab, nested.media, 999);
+    wait("missing folder was not reported", || {
+        let snapshot = nested.daemon.call(Command::Problems { account: ACCOUNT })?;
+        let problems = snapshot.folders.unwrap().problems.unwrap().items;
+        Ok(problems
+            .iter()
+            .any(|p| p.reason == sync_client::Reason::FolderMissing))
+    })?;
+    assert!(nested.listed().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_file_created_in_a_nested_child_lists_only_that_child() -> io::Result<()> {
     let nested = Nested::new()?;
     let id = nested
