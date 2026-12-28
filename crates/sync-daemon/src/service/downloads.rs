@@ -111,6 +111,10 @@ pub(super) struct Pair {
     settings: folders::Pair,
     pace: Pace,
     source: Option<Source>,
+    /// A failed comparison cannot replace the ancestry of unfinished downloads.
+    compared: Option<Arc<folders::Catalog>>,
+    /// Missing items the last survey checked, including workers awaiting cancellation.
+    deferred: BTreeMap<u64, Vec<u64>>,
     /// Where the put.io folder was at the last check.
     place: Option<PathBuf>,
     check: Instant,
@@ -148,6 +152,8 @@ impl Pair {
             settings,
             pace: Pace::new(FULL),
             source: None,
+            compared: None,
+            deferred: BTreeMap::new(),
             place: None,
             check: now,
             on_long_interval: false,
@@ -252,7 +258,19 @@ impl Pair {
         let Some(source) = &self.source else {
             return true;
         };
-        let relevant = |id| id == file || source.catalog.inside(id, file);
+        let relevant = |id| {
+            id == file
+                || source.catalog.inside(id, file)
+                || (!source.catalog.holds(file)
+                    && (self
+                        .compared
+                        .as_ref()
+                        .is_some_and(|old| old.inside(id, file))
+                        || self
+                            .deferred
+                            .get(&file)
+                            .is_some_and(|above| above.contains(&id))))
+        };
         self.hint.affects(relevant) || hints.is_some_and(|queue| queue.affects(relevant))
     }
 
@@ -873,7 +891,13 @@ impl Downloads {
         };
         let outdated = survey(name, pair, profile, account, hints.as_ref());
         let crossed = pair.current_plan() && pair.check <= Instant::now();
-        self.cancel(|worker| outdated.contains(&worker.request));
+        self.cancel(|worker| {
+            outdated.contains(&worker.request)
+                && self
+                    .pairs
+                    .get(&worker.pair)
+                    .is_some_and(|pair| !pair.affected(worker.file, hints.as_ref()))
+        });
         // A long comparison can consume the entire interval. Give this turn its one
         // start before the next listing replaces the plan. No command intervenes.
         if crossed {
@@ -1286,10 +1310,25 @@ fn survey(
     let Some(source) = &pair.source else {
         return Vec::new();
     };
-    let pending = |id| pair.affected(id, hints);
+    let missing = std::cell::RefCell::new(BTreeSet::new());
+    let pending = |id| {
+        if !source.catalog.holds(id) {
+            missing.borrow_mut().insert(id);
+        }
+        pair.affected(id, hints)
+    };
     let read = || Ok(source.clone());
     match profile.survey_with_pending(account, name, source, pending, read, |_| Ok(())) {
         Ok(survey) => {
+            if !survey.undoing {
+                let missing = missing.into_inner();
+                pair.deferred.retain(|id, _| missing.contains(id));
+                if let Some(old) = pair.compared.replace(source.catalog.clone()) {
+                    for id in missing.into_iter().filter(|id| old.holds(*id)) {
+                        pair.deferred.insert(id, old.ancestors(id).collect());
+                    }
+                }
+            }
             pair.plan = Plan::Ready;
             pair.surveys = Backoff::default();
             pair.skipped = survey.kept.iter().map(|kept| explain(name, kept)).collect();

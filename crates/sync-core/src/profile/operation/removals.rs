@@ -242,7 +242,23 @@ impl Profile {
             }
             batch.push(next);
         }
-        let recorded = self.record_places(key, batch, &[], observe)?;
+        let ids: BTreeSet<_> = batch
+            .iter()
+            .flat_map(|next| [next.from, next.mapping.id].into_iter().chain(next.over))
+            .collect();
+        let mut changed = false;
+        let result = self.record_places(key, batch, &[], &mut |at| {
+            observe(at)?;
+            if ids.iter().copied().any(pending) {
+                changed = true;
+                return Err(stale());
+            }
+            Ok(())
+        });
+        if changed {
+            return Ok((waiting, false));
+        }
+        let recorded = result?;
         waiting.retain(|id| !recorded.contains(id));
         Ok((waiting, !recorded.is_empty()))
     }
@@ -631,10 +647,7 @@ impl Profile {
             .journal
             .hold_shared(&key, catalog, &gone, &mut scan.items);
         let removed = self.record_removals(&key, &scan, &listing, &gone, &read, &mut observe)?;
-        scan.moves
-            .ready
-            .retain(|next| !pending(next.id) && !next.over.is_some_and(pending));
-        let moved = self.move_files(&key, &mut scan, source, &read, &mut observe)?;
+        let moved = self.move_files(&key, &mut scan, &listing, &read, &mut observe)?;
         let mut kept = std::mem::take(&mut scan.moves.kept);
         let mut survey = Survey {
             again: again || more || !moved.is_empty() || unfit.dropped,
@@ -857,6 +870,10 @@ impl Profile {
             if !cancel && !discard {
                 continue;
             }
+            let lost = discard
+                && dropped < DROPS
+                && op.outcome != Outcome::Intent
+                && !self.stage_fits(&op);
             if pending_change(op.mapping.id) || pending_change(op.directory.parent) {
                 unfit.pending.insert(op.mapping.id);
                 unfit.reserved.insert(op.local_path());
@@ -867,7 +884,6 @@ impl Profile {
                     unfit.left.insert(id, op.local_path());
                     continue;
                 }
-                let lost = op.outcome != Outcome::Intent && !self.stage_fits(&op);
                 self.keep_attempts(&op, lost)?;
                 self.drop_download(op, &mut *observe)?;
                 dropped += 1;

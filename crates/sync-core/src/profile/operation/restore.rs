@@ -133,9 +133,10 @@ impl Profile {
         if !self.journal.can_resume(key) {
             return Ok(None);
         }
+        let pending = listing.pending;
         let missed = scan.items.iter().filter_map(|item| {
             let id = item.remote.filter(|_| item.action == MISSING)?;
-            if (listing.pending)(id) {
+            if pending(id) {
                 return None;
             }
             let place = scan.tracked.get(&id)?;
@@ -217,6 +218,9 @@ impl Profile {
         if groups.is_empty() {
             return Ok(None);
         }
+        // All folders commit together. A later callback can also invalidate an
+        // earlier folder in the same transaction.
+        let mut ids = Vec::with_capacity(count);
         let mut changed = false;
         let (profile, bindings) = (&self.root, &self.bindings);
         let recorded = self.journal.remove(groups, |phase, ops| {
@@ -228,10 +232,15 @@ impl Profile {
             let first = ops.first().ok_or_else(stale)?;
             let dir = first.destination(profile, bindings, &settings)?;
             for op in ops {
+                ids.push(op.mapping.id);
                 if !left(&dir, op)? {
                     changed = true;
                     return Err(stale());
                 }
+            }
+            if ids.len() == count && ids.iter().copied().any(pending) {
+                changed = true;
+                return Err(stale());
             }
             Ok(())
         });

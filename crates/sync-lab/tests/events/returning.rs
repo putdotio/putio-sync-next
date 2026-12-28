@@ -2,21 +2,41 @@ use super::*;
 
 #[test]
 fn a_returning_folder_waits_for_the_reversal_already_announced() -> io::Result<()> {
-    reversal(false)
+    reversal(Move::Inside)
 }
 
 #[test]
 fn a_stage_survives_a_move_out_of_the_pair_and_back_before_retry() -> io::Result<()> {
-    reversal(true)
+    reversal(Move::Outside)
 }
 
-fn reversal(outside: bool) -> io::Result<()> {
+#[test]
+fn a_stage_survives_when_only_its_missing_grandparent_announces_its_return() -> io::Result<()> {
+    reversal(Move::Ancestor)
+}
+
+enum Move {
+    Inside,
+    Outside,
+    Ancestor,
+}
+
+fn reversal(movement: Move) -> io::Result<()> {
+    let outside = !matches!(movement, Move::Inside);
     let mut library = Library::new(31);
     let films = library.folder(0, "Films");
     let shows = library.folder(0, "Shows");
     let archive = library.folder(if outside { 0 } else { films }, "Archive");
+    let (ancestor, parent, folder) = if matches!(movement, Move::Ancestor) {
+        let a = library.folder(films, "A");
+        (Some(a), library.folder(a, "B"), "A/B/")
+    } else {
+        (None, films, "")
+    };
+    let deleted_path = format!("{folder}deleted.mkv");
+    let late_path = format!("{folder}late.mkv");
     let first = library.file(films, "first.mkv", 1000);
-    let deleted = library.file(films, "deleted.mkv", 1000);
+    let deleted = library.file(parent, "deleted.mkv", 1000);
     let stationary = library.file(films, "stationary.mkv", 1000);
     library.file(shows, "first.mkv", 1000);
     let case = Case::start(Lab::new(DAEMON, library)?, [films, shows])?;
@@ -28,9 +48,9 @@ fn reversal(outside: bool) -> io::Result<()> {
         cloud.tell(message("file_create", &value));
     };
     cloud.hold();
-    let late = cloud.library(|library| library.file(films, "late.mkv", 200_000));
+    let late = cloud.library(|library| library.file(parent, "late.mkv", 200_000));
     let expected = cloud.library(|library| library.bytes(late))?;
-    create(late, films);
+    create(late, parent);
     wait("no bytes in flight", || {
         let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
         Ok(folders
@@ -51,11 +71,12 @@ fn reversal(outside: bool) -> io::Result<()> {
     let partial = fs::read(stage)?;
     assert!(!partial.is_empty() && partial.len() < expected.len());
     assert!(expected.starts_with(&partial));
+    let moved = ancestor.map_or_else(|| vec![first, late, deleted], |a| vec![a]);
     let move_files = |from, to| -> io::Result<()> {
-        for id in [first, late, deleted] {
+        for &id in &moved {
             cloud.library(|library| library.move_to(id, to))?;
         }
-        for id in [first, late, deleted] {
+        for &id in &moved {
             let value = format!(r#"{{"id":{id},"parent_id":{to},"old_parent_id":{from}}}"#);
             cloud.tell(message("file_move", &value));
         }
@@ -81,7 +102,7 @@ fn reversal(outside: bool) -> io::Result<()> {
     heard(&case)?;
     // The user really deleted this file. Status can reflect that as soon as
     // Sync scans the folder, before the journal commits the removal.
-    fs::remove_file(local.join("deleted.mkv"))?;
+    fs::remove_file(local.join(&deleted_path))?;
     if !outside {
         fs::remove_file(local.join("stationary.mkv"))?;
     }
@@ -113,10 +134,10 @@ fn reversal(outside: bool) -> io::Result<()> {
         removals()?,
     );
     drop(resume);
-    case.arrives(0, "late.mkv")?;
+    case.arrives(0, &late_path)?;
     case.arrives(0, "first.mkv")?;
     assert_eq!(fs::read(local.join("first.mkv"))?, original);
-    assert_eq!(fs::read(local.join("late.mkv"))?, expected);
+    assert_eq!(fs::read(local.join(&late_path))?, expected);
     let count = if outside { 1 } else { 2 };
     wait("local deletions were never counted", || {
         let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
@@ -126,7 +147,7 @@ fn reversal(outside: bool) -> io::Result<()> {
     // Only read the journal while the owner is blocked on the listing or stopped.
     case.daemon.call(Command::Stop)?;
     assert_eq!(removals()?, count);
-    assert!(!local.join("deleted.mkv").try_exists()?);
+    assert!(!local.join(&deleted_path).try_exists()?);
     assert_eq!(local.join("stationary.mkv").try_exists()?, outside);
     let path = format!("/files/{late}/download");
     let requests = cloud.take_requests();
