@@ -16,6 +16,9 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
+#[path = "downloads/hidden.rs"]
+mod hidden;
+
 struct Case {
     lab: Lab,
     local: PathBuf,
