@@ -18,6 +18,10 @@ pub const NOT_OPEN: &str = "does not open yet.";
 pub const LOGIN_OFF: &str = "login.off";
 /// A confirmed start at login whose handover has not finished.
 pub const LOGIN_PROMISED: &str = "login.promised";
+/// Stopped status is also available without a verified account.
+pub const MOVE_PENDING: &str =
+    "A file move may still finish. Sync keeps both names reserved until it verifies the result.";
+pub const MOVE_UNKNOWN: &str = "Sync could not check for unfinished file moves.";
 #[cfg(unix)]
 pub use unix::{
     Ending, LOG, LaunchGuard, LaunchGuardFile, LaunchPin, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL,

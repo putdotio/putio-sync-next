@@ -1,10 +1,10 @@
 use super::operation::{Operation, Outcome};
+use super::pinned_changed;
 use super::reads::Digest;
 use crate::filenames::{Directory, Mapping};
 use crate::folders::{Age, Installed, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use rustix::fs::{Mode, OFlags, openat};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod moves;
+pub(super) use moves::{Armed, Reservation as MoveReservation};
 mod successors;
 pub(super) use successors::{Gone, RECORDS};
 #[cfg(test)]
@@ -47,6 +49,9 @@ pub enum Boundary {
     Committed,
     /// Before a file moves to its place on put.io.
     Moving,
+    /// A successful reply exists, but SQLite has not committed it yet.
+    #[cfg(test)]
+    MoveReply,
     /// Before a new place is recorded.
     Moved,
     ConfirmingRemoval,
@@ -210,6 +215,7 @@ enum Mutation<'a> {
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
+    moves: BTreeMap<String, MoveReservation>,
 }
 
 /// How long Sync honours one wait from put.io before it asks again.
@@ -517,12 +523,6 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
     Ok(())
 }
 
-fn pinned_changed() -> io::Error {
-    io::Error::other(
-        "The profile moved or changed while Sync was finishing. The other profile was left alone. Run \"putio-sync status\", then try again.",
-    )
-}
-
 pub(super) fn check_pinned(root: &Path, pin: super::ProfilePin) -> io::Result<()> {
     let directory = std::fs::symlink_metadata(root).map_err(|_| pinned_changed())?;
     if !directory.is_dir()
@@ -537,66 +537,25 @@ pub(super) fn check_pinned(root: &Path, pin: super::ProfilePin) -> io::Result<()
     Ok(())
 }
 
-fn own_pinned(root: &Path, pin: super::ProfilePin) -> io::Result<File> {
-    let directory = File::open(root).map_err(|error| {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ) {
-            pinned_changed()
-        } else {
-            error
-        }
-    })?;
-    let directory_meta = directory.metadata()?;
-    if !directory_meta.is_dir()
-        || (directory_meta.dev(), directory_meta.ino()) != (pin.profile_dev, pin.profile_ino)
-    {
-        return Err(pinned_changed());
-    }
-    if !exists(&root.join("runtime.sqlite"))? {
-        return Err(pinned_changed());
-    }
-    let path = root.join("owner.lock");
-    let file = openat(
-        &directory,
-        "owner.lock",
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|error| {
-        let error: io::Error = error.into();
-        if matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ) {
-            pinned_changed()
-        } else {
-            super::name_closed(&path, error)
-        }
-    })?;
-    let file = File::from(file);
-    let meta = file.metadata()?;
-    check_file(&path, &meta)?;
-    if (meta.dev(), meta.ino()) != (pin.lock_dev, pin.lock_ino) {
-        return Err(pinned_changed());
-    }
-    super::lock(&file)?;
-    check_pinned(root, pin)?;
-    Ok(file)
-}
-
 pub(super) fn saved_stop_pinned(
     root: &Path,
     pin: super::ProfilePin,
     change: Option<bool>,
-) -> io::Result<bool> {
-    let owner = own_pinned(root, pin)?;
+) -> io::Result<super::SavedStop> {
+    let owner = super::own_pinned(root, pin)?;
+    check_file(&root.join("owner.lock"), &owner.metadata()?)?;
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(pinned_changed());
+    }
     saved_stop_checked(root, &owner, change, Some(pin))
 }
 
 /// Read the saved stop, after `change`. The caller owns the profile.
-pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io::Result<bool> {
+pub(super) fn saved_stop(
+    root: &Path,
+    owner: &File,
+    change: Option<bool>,
+) -> io::Result<super::SavedStop> {
     saved_stop_checked(root, owner, change, None)
 }
 
@@ -605,7 +564,7 @@ fn saved_stop_checked(
     owner: &File,
     change: Option<bool>,
     pin: Option<super::ProfilePin>,
-) -> io::Result<bool> {
+) -> io::Result<super::SavedStop> {
     let path = root.canonicalize()?.join("runtime.sqlite");
     super::check_place(&path)?;
     let db = Connection::open_with_flags(
@@ -627,7 +586,7 @@ fn saved_stop_checked(
     if pending || pin.is_some() {
         check_identity(&db, root, owner)?;
     }
-    match change {
+    let stopped = match change {
         Some(true) => stop_on_exit(&db, root, owner).map(|()| true),
         Some(false) => {
             set_stopped(&db, false)?;
@@ -638,7 +597,18 @@ fn saved_stop_checked(
         }
         None if pending => Ok(true),
         None => stopped(&db),
-    }
+    }?;
+    // Damaged move metadata must never turn a saved Stop into permission to run.
+    // Without a verified account only check for existence, never read paths.
+    let pending_move = if stopped {
+        moves::stopped_move(&db)
+    } else {
+        Ok(false)
+    };
+    Ok(super::SavedStop {
+        stopped,
+        pending_move,
+    })
 }
 
 fn changed() -> io::Error {
@@ -1290,6 +1260,7 @@ impl Journal {
                 .map_err(sql)?;
             }
             1..=8 => (),
+            9 if moves::present(&tx)? => (),
             9.. => return Err(super::lasting(NEWER)),
             _ => return Err(invalid()),
         }
@@ -1336,12 +1307,19 @@ impl Journal {
             }
         }
         load_restores(&tx, &mut downloads).map_err(unreadable)?;
+        let mut moves = moves::load(&tx, version, &downloads).map_err(unreadable)?;
+        let replies = moves::restore_replies(root, &tx, &mut moves)?;
         for scope in ["api", "media"] {
             Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;
         }
         tx.commit().map_err(sql)?;
         if let Some(pin) = pin {
             check_pinned(root, pin)?;
+        }
+        for path in replies {
+            if let Some(name) = path.file_name() {
+                let _ = rustix::fs::unlinkat(&directory, name, rustix::fs::AtFlags::empty());
+            }
         }
         if pending {
             check_identity(&db, root, &owner)?;
@@ -1373,6 +1351,7 @@ impl Journal {
                 },
             }),
             downloads,
+            moves,
         })
     }
 
@@ -1956,6 +1935,7 @@ impl Journal {
             .map_err(sql)?;
         for (mut ops, mut baseline) in groups {
             let first = ops.first().ok_or_else(invalid)?;
+            self.check_move(&first.directory, &first.identity)?;
             let key = scope(&first.directory, &first.identity)?;
             let revision = baseline.revision;
             for op in &mut ops {
@@ -2099,6 +2079,7 @@ impl Journal {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         op.validate(&op.id)?;
+        self.check_move(&op.directory, &op.identity)?;
         if commit.is_some() != matches!(op.outcome, Outcome::Committed(_) | Outcome::Recovered(_)) {
             return Err(invalid());
         }

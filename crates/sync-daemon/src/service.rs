@@ -554,6 +554,7 @@ fn end(profile: &Profile, response: Responder) -> ! {
     let reply = profile.stop_on_exit().and_then(|()| {
         let mut snapshot = glance(profile, None, None, None)?;
         snapshot.stopped = true;
+        tell_move(&mut snapshot, profile);
         Ok(snapshot)
     });
     response.reply_last(reply.map_err(|error| error.to_string()));
@@ -911,7 +912,15 @@ impl UploadIo<'_> {
         if let Some(session) = self.session {
             session(&mut snapshot);
         }
+        // Upload controls reply directly, without passing through Downloads::show.
+        tell_move(&mut snapshot, control.profile());
         Ok(Some(snapshot))
+    }
+}
+
+fn tell_move(snapshot: &mut Snapshot, profile: &Profile) {
+    if snapshot.stopped && profile.has_unresolved_moves() {
+        tell(snapshot, sync_client::MOVE_PENDING);
     }
 }
 

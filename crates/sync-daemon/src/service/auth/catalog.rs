@@ -365,6 +365,7 @@ impl Auth {
         let mut idle = Vec::new();
         let mut narrow = HashMap::new();
         let mut widened = Vec::new();
+        let mut unlisted = HashMap::new();
         let mut refused = None;
         let mut resumed = Instant::now();
         loop {
@@ -417,6 +418,17 @@ impl Auth {
                         required.remove(&parent.get());
                         continue;
                     }
+                    Err(error)
+                        if matches!(scope, Scope::Status)
+                            && parent != FileId::ROOT
+                            && matches!(error.status, Some(403 | 500..=599))
+                            && error.code != Some(ApiCode::InvalidScope)
+                            && !revoked(&error)
+                            && !limited(&error) =>
+                    {
+                        unlisted.insert(parent, format!("Cannot check put.io: {error}"));
+                        continue;
+                    }
                     Err(error) => {
                         if limited(&error) {
                             if began >= resumed {
@@ -466,6 +478,16 @@ impl Auth {
             }
             if !children.is_empty() {
                 return Err(incomplete());
+            }
+        }
+        // Keep paths from metadata for overlap checks. Only a full listing can
+        // clear the uncertainty and supply a tree for downloads.
+        if !unlisted.is_empty() {
+            for &root in roots {
+                let mut parents = tree.above(root).filter_map(|file| file.parent);
+                if let Some(why) = parents.find_map(|id| unlisted.get(&id)) {
+                    self.unknown.push((root, Some(why.clone())));
+                }
             }
         }
         self.transport.settle().await?;

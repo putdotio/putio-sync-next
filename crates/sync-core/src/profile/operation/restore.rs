@@ -14,7 +14,27 @@ use std::io;
 
 const MISSING: Action = Action::ReviewMissing(Side::Local);
 
+pub(super) enum Confirmation {
+    Direct,
+    Unneeded,
+    Checked(Box<Poll>),
+}
+
 impl Poll {
+    /// Only the original poll queues move checks. A scheduled survey gets the
+    /// second poll before it starts changing records, even if a hint is pending.
+    pub(super) fn needs_confirmation(&self) -> bool {
+        self.items
+            .iter()
+            .filter(|i| i.action == MISSING)
+            .filter_map(|i| i.remote)
+            .any(|id| {
+                self.tracked
+                    .get(&id)
+                    .is_some_and(|place| !self.observed.holds(id, &place.file))
+            })
+    }
+
     pub(crate) fn cancelled_updates(&self) -> BTreeSet<u64> {
         self.restorable
             .iter()
@@ -107,12 +127,13 @@ impl Profile {
         scan: &Poll,
         catalog: &Catalog,
         moving: &BTreeSet<u64>,
+        pending: &dyn Fn(u64) -> bool,
     ) -> io::Result<()> {
         let root = scan.baseline.directory.parent;
         let restoring = self.journal.restoring_by(key, catalog.age);
         let ended = |id: &u64| !catalog.inside(root, *id) || scan.returned.contains(id);
         let ended = restoring.filter(|id| !moving.contains(id)).filter(ended);
-        let ended: Vec<_> = ended.collect();
+        let ended: Vec<_> = ended.filter(|id| !pending(*id)).collect();
         self.journal.end_restores(key, &ended)
     }
 
@@ -122,18 +143,22 @@ impl Profile {
     pub(super) fn record_removals(
         &mut self,
         key: &[u8],
-        scan: &Poll,
-        source: &Source,
+        (scan, confirmation): (&Poll, Confirmation),
+        listing: &super::removals::Listing<'_>,
         gone: &Gone,
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<Operation>> {
-        let catalog = &source.catalog;
+        let catalog = &listing.source.catalog;
         if !self.journal.can_resume(key) {
             return Ok(None);
         }
+        let pending = listing.pending;
         let missed = scan.items.iter().filter_map(|item| {
             let id = item.remote.filter(|_| item.action == MISSING)?;
+            if pending(id) {
+                return None;
+            }
             let place = scan.tracked.get(&id)?;
             let version = catalog.version(id)?;
             let removed = !scan.observed.holds(id, &place.file)
@@ -149,7 +174,13 @@ impl Profile {
         }
         observe(Boundary::ConfirmingRemoval)?;
         // Confirm the deletion without replacing the survey's queue of move checks.
-        let again = self.poll_file(catalog, &scan.baseline.directory.pair, None, (false, true))?;
+        let again = match confirmation {
+            Confirmation::Direct => {
+                self.poll_file(catalog, &scan.baseline.directory.pair, None, (false, true))?
+            }
+            Confirmation::Checked(again) => *again,
+            Confirmation::Unneeded => return Err(stale()),
+        };
         let missing = again.items.iter().map(|item| (item.remote, item));
         let missing: BTreeMap<_, _> = missing.collect();
         let account = catalog.account();
@@ -213,6 +244,9 @@ impl Profile {
         if groups.is_empty() {
             return Ok(None);
         }
+        // All folders commit together. A later callback can also invalidate an
+        // earlier folder in the same transaction.
+        let mut ids = Vec::with_capacity(count);
         let mut changed = false;
         let (profile, bindings) = (&self.root, &self.bindings);
         let recorded = self.journal.remove(groups, |phase, ops| {
@@ -224,10 +258,15 @@ impl Profile {
             let first = ops.first().ok_or_else(stale)?;
             let dir = first.destination(profile, bindings, &settings)?;
             for op in ops {
+                ids.push(op.mapping.id);
                 if !left(&dir, op)? {
                     changed = true;
                     return Err(stale());
                 }
+            }
+            if ids.len() == count && ids.iter().copied().any(pending) {
+                changed = true;
+                return Err(stale());
             }
             Ok(())
         });

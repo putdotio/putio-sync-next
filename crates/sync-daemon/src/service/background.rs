@@ -4,11 +4,11 @@
 use super::{Mode, Network, USAGE, open};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,13 +149,13 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             }
             // Leave the terminal of the client. The login service already gives a session.
             let _ = rustix::process::setsid();
-            let mut log = match prepare(root) {
+            let mut log = match prepare(root, pin) {
                 Ok(log) => log,
                 Err(error) => return refused(root, error),
             };
             log.trim();
             // The other files of a damaged profile must not bring a stopped service back.
-            match stopped(root) {
+            match stopped(root, pin, std::thread::sleep) {
                 Ok(true) => {
                     eprintln!("{ENDS}");
                     if let Some(guard) = guard {
@@ -172,13 +172,21 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                 Err(error) => Err(error),
             }
         }
-        Some("--is-stopped") => {
-            let saved = match pin {
-                Some(pin) => saved_stop_pinned(root, pin),
-                None => saved_stop(root),
+        Some("--is-stopped" | "--set-stopped") => {
+            let setting = flag == "--set-stopped";
+            let saved = match (pin, setting) {
+                (Some(pin), true) => save_stop_pinned(root, pin, true),
+                (None, true) => save_stop(root, true),
+                (Some(pin), false) => saved_stop_pinned(root, pin),
+                (None, false) => saved_stop(root),
             };
-            saved.map(|stopped| {
-                if stopped {
+            saved.map(|saved| {
+                match saved.pending_move {
+                    Ok(true) => println!("{}", sync_client::MOVE_PENDING),
+                    Err(_) => println!("{}", sync_client::MOVE_UNKNOWN),
+                    Ok(false) => (),
+                }
+                if saved.stopped && !setting {
                     exit(STOPPED);
                 }
             })
@@ -188,14 +196,11 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             let _ = rustix::process::setsid();
             open(root, network, Mode::Step)
         }
-        Some("--set-stopped") => match pin {
-            Some(pin) => save_stop_pinned(root, pin, true),
-            None => save_stop(root, true),
-        },
         Some("--clear-stopped") => match pin {
             Some(pin) => save_stop_pinned(root, pin, false),
             None => save_stop(root, false),
-        },
+        }
+        .map(drop),
         Some("--mark-stopped") => {
             let expected = mark_expected()?;
             verify_stop(root, expected)?;
@@ -266,9 +271,23 @@ pub(super) fn end_with_client() -> impl Drop {
 }
 
 /// Check the folder and open its log.
-fn prepare(root: &Path) -> io::Result<Log> {
+fn prepare(root: &Path, pin: Option<ProfilePin>) -> io::Result<Log> {
     check_profile(root).map_err(|error| if is_ours(root) { lasting(error) } else { error })?;
-    Log::open(root).map_err(|error| place_taken(root, LOG).unwrap_or(error))
+    let directory = File::from(rustix::fs::open(
+        root,
+        rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    if let Some(pin) = pin {
+        let meta = directory.metadata()?;
+        check_pin(root, pin)?;
+        if (meta.dev(), meta.ino()) != (pin.profile_dev, pin.profile_ino) {
+            return Err(io::Error::other(
+                "The profile changed before opening the log.",
+            ));
+        }
+    }
+    Log::open(directory).map_err(|error| place_taken(root, LOG).unwrap_or(error))
 }
 
 /// A mount point without its disk can have any owner and permissions.
@@ -308,41 +327,84 @@ pub(super) fn refused(root: &Path, error: io::Error) -> io::Result<()> {
 
 /// Whether the user stopped Sync. A command that reads or saves the stop owns the profile for a
 /// moment. Outlast it, unless a service already answers.
-fn stopped(root: &Path) -> io::Result<bool> {
+fn stopped(
+    root: &Path,
+    pin: Option<ProfilePin>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<bool> {
     for _ in 0..20 {
-        match saved_stop(root) {
+        let saved = match pin {
+            Some(pin) => saved_stop_pinned(root, pin),
+            None => saved_stop(root),
+        };
+        match saved {
             Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
                 if UnixStream::connect(root.join(SOCKET)).is_ok() {
                     return Err(error);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                wait(Duration::from_millis(50));
             }
-            result => return Ok(result.unwrap_or(false)),
+            Err(error) if pin.is_some() => return Err(error),
+            result => return Ok(result.is_ok_and(|saved| saved.stopped)),
         }
     }
     Ok(false)
 }
 
+#[test]
+fn a_retry_cannot_read_a_replacement_profiles_stop() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("profile");
+    let other = dir.path().join("other");
+    fs::create_dir(&root)?;
+    fs::create_dir(&other)?;
+    let owner = sync_core::profile::Profile::open(&root)?;
+    sync_core::profile::Profile::open(&other)?.stop(true)?;
+    let folder = root.metadata()?;
+    let lock = root.join("owner.lock").metadata()?;
+    let pin = ProfilePin {
+        profile_dev: folder.dev(),
+        profile_ino: folder.ino(),
+        lock_dev: lock.dev(),
+        lock_ino: lock.ino(),
+    };
+    let mut retries = 0;
+    let result = stopped(&root, Some(pin), |_| {
+        retries += 1;
+        fs::rename(&root, dir.path().join("original")).unwrap();
+        fs::rename(&other, &root).unwrap();
+    });
+    drop(owner);
+    assert_eq!(retries, 1);
+    assert!(result.is_err(), "read the replacement: {result:?}");
+    assert!(saved_stop(&root)?.stopped);
+    Ok(())
+}
+
 /// The private log file of the profile. It takes the place of the standard output and errors.
 pub(super) struct Log {
-    path: PathBuf,
+    directory: File,
     file: File,
 }
 
 impl Log {
-    fn open(root: &Path) -> io::Result<Self> {
-        let path = root.join(LOG);
-        let file = Self::redirect(&path)?;
-        Ok(Self { path, file })
+    fn open(directory: File) -> io::Result<Self> {
+        let file = Self::redirect(&directory)?;
+        Ok(Self { directory, file })
     }
 
-    fn redirect(path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .mode(0o600)
-            .open(path)?;
+    fn redirect(directory: &File) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::APPEND
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let file = File::from(openat(directory, LOG, flags, Mode::RUSR | Mode::WUSR)?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Sync needs a regular log file."));
+        }
         rustix::stdio::dup2_stdout(&file)?;
         rustix::stdio::dup2_stderr(&file)?;
         Ok(file)
@@ -352,8 +414,8 @@ impl Log {
     pub(super) fn trim(&mut self) {
         let full = |file: &File| file.metadata().is_ok_and(|meta| meta.len() > LONGEST);
         if full(&self.file)
-            && fs::rename(&self.path, self.path.with_extension("old.log")).is_ok()
-            && let Ok(file) = Self::redirect(&self.path)
+            && rustix::fs::renameat(&self.directory, LOG, &self.directory, "sync.old.log").is_ok()
+            && let Ok(file) = Self::redirect(&self.directory)
         {
             self.file = file;
         }

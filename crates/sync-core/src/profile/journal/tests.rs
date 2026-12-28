@@ -703,6 +703,39 @@ fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
 }
 
 #[test]
+fn a_pinned_emergency_stop_reports_moves_even_when_sqlite_says_running() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let root = dir.path();
+    let lock = root.join("owner.lock");
+    let folder = fs::metadata(root)?;
+    let owner = fs::metadata(&lock)?;
+    let pin = crate::profile::ProfilePin {
+        profile_dev: folder.dev(),
+        profile_ino: folder.ino(),
+        lock_dev: owner.dev(),
+        lock_ino: owner.ino(),
+    };
+    assert_eq!(owner.len(), 32);
+    fs::OpenOptions::new().write(true).open(lock)?.set_len(33)?;
+    let db = database(root);
+    assert!(!super::stopped(&db)?);
+    // Offline status only checks for a row. It must not decode paths.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS scheduled_moves;
+         CREATE TABLE scheduled_moves AS SELECT 1;
+         PRAGMA user_version=9;",
+    )
+    .unwrap();
+    let saved = super::saved_stop_pinned(root, pin, None)?;
+    assert!(saved.stopped && saved.pending_move?);
+    db.execute_batch("DROP TABLE scheduled_moves").unwrap();
+    let damaged = super::saved_stop_pinned(root, pin, None)?;
+    assert!(damaged.stopped && damaged.pending_move.is_err());
+    Ok(())
+}
+
+#[test]
 fn a_pinned_saved_stop_requires_the_database_identity() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let dir = profile()?;
@@ -714,9 +747,9 @@ fn a_pinned_saved_stop_requires_the_database_identity() -> io::Result<()> {
         lock_dev: lock_meta.dev(),
         lock_ino: lock_meta.ino(),
     };
-    assert!(!super::saved_stop_pinned(dir.path(), pin, None)?);
+    assert!(!super::saved_stop_pinned(dir.path(), pin, None)?.stopped);
     super::saved_stop_pinned(dir.path(), pin, Some(true))?;
-    assert!(super::saved_stop_pinned(dir.path(), pin, None)?);
+    assert!(super::saved_stop_pinned(dir.path(), pin, None)?.stopped);
     database(dir.path())
         .execute("UPDATE runtime SET id=?1", [SECOND])
         .unwrap();

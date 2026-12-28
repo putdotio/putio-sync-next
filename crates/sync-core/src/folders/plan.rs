@@ -5,6 +5,10 @@
 //! 1024-byte path budget including the separator and terminator, and a 255-byte maximum per
 //! component.
 
+mod enumeration;
+pub(crate) use enumeration::OriginalSurvey;
+pub use enumeration::SurveyScan;
+
 use super::catalog::Below;
 use super::moves::{Arrival, Installed, Moves, View, other_case};
 use super::{
@@ -338,6 +342,7 @@ fn scan(
     limit: Limit,
     staging: Option<&local::Staging>,
     mut found: Option<Found<'_>>,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut budget = Budget::new(limit);
     let mut entries = BTreeMap::new();
@@ -352,6 +357,9 @@ fn scan(
         staging,
         only.is_none(),
         &mut |path, kind, stat| {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let identity = stat.st_ino;
             if let Some((stamps, sizes)) = &mut found
                 && kind == FileType::RegularFile
@@ -394,11 +402,11 @@ impl Bindings {
         &self,
         profile: &Path,
         catalog: &Catalog,
-        settings: &Settings,
+        (settings, scan): (&Settings, Option<&mut SurveyScan>),
         request: Request<'_>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
         history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
-    ) -> io::Result<Poll> {
+    ) -> io::Result<Option<Poll>> {
         let name = request.name;
         let binding = self
             .0
@@ -413,11 +421,11 @@ impl Bindings {
             return Err(incomplete());
         }
         let inspect = || binding.inspect(&pair.local, profile);
-        settings.poll(
+        settings.poll_with(
             catalog,
             request,
             inspect,
-            binding.staging.as_ref(),
+            (binding.staging.as_ref(), scan),
             load,
             history,
         )
@@ -429,11 +437,45 @@ impl Settings {
         &self,
         catalog: &Catalog,
         request: Request<'_>,
-        mut inspect: impl FnMut() -> io::Result<(Root, File)>,
+        inspect: impl FnMut() -> io::Result<(Root, File)>,
         staging: Option<&local::Staging>,
         load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
         history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
     ) -> io::Result<Poll> {
+        self.poll_with(catalog, request, inspect, (staging, None), load, history)?
+            .ok_or_else(incomplete)
+    }
+
+    fn poll_with<'h>(
+        &self,
+        catalog: &Catalog,
+        request: Request<'_>,
+        mut inspect: impl FnMut() -> io::Result<(Root, File)>,
+        walks: (Option<&local::Staging>, Option<&mut SurveyScan>),
+        load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
+    ) -> io::Result<Option<Poll>> {
+        let pair = &self.pairs[request.name];
+        let Some(poll) =
+            self.compare(catalog, (pair, request), &mut inspect, walks, load, history)?
+        else {
+            return Ok(None);
+        };
+        let Poll { mut items, .. } = poll;
+        inspect()?;
+        items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
+        Ok(Some(Poll { items, ..poll }))
+    }
+
+    fn compare<'h>(
+        &self,
+        catalog: &Catalog,
+        (pair, request): (&super::Pair, Request<'_>),
+        mut inspect: impl FnMut() -> io::Result<(Root, File)>,
+        (staging, mut background): (Option<&local::Staging>, Option<&mut SurveyScan>),
+        load: impl Fn(Directory, &[u8]) -> io::Result<Baseline>,
+        history: impl FnOnce(&Directory, &[u8]) -> io::Result<PairHistory<'h>>,
+    ) -> io::Result<Option<Poll>> {
         let Request {
             name,
             revision,
@@ -444,7 +486,6 @@ impl Settings {
             seen,
             saved: digest,
         } = request;
-        let pair = &self.pairs[name];
         let focus = match file {
             None => pair.remote,
             Some(id) => catalog
@@ -463,6 +504,30 @@ impl Settings {
             pair: name.into(),
             root_marker: root.marker.ok_or_else(incomplete)?,
             parent: pair.remote,
+        };
+        let resumed = if let Some(worker) = background.as_deref_mut() {
+            if file.is_some() || pair.mode != Mode::Download {
+                return Err(incomplete());
+            }
+            match worker.read(
+                &pair.local,
+                dir.try_clone()?,
+                &filters,
+                limit,
+                staging,
+                None,
+            )? {
+                Some(enumeration::Complete::Read(entries)) => Some(entries),
+                Some(enumeration::Complete::Checked(checked)) => {
+                    if checked.scope != identity || checked.baseline.directory != root {
+                        return Err(incomplete());
+                    }
+                    return Ok(Some(*checked));
+                }
+                None => return Ok(None),
+            }
+        } else {
+            None
         };
         let history = history(&root, &identity)?;
         let (mut stamps, mut sizes) = (BTreeMap::new(), BTreeMap::new());
@@ -508,14 +573,21 @@ impl Settings {
             }
             _ => None,
         };
-        let local = scan(
-            &dir,
-            only,
-            &filters,
-            limit,
-            staging,
-            Some((&mut stamps, &mut sizes)),
-        )?;
+        let local = if let Some(entries) = resumed {
+            stamps = entries.stamps;
+            sizes = entries.sizes;
+            entries.local
+        } else {
+            scan(
+                &dir,
+                only,
+                &filters,
+                limit,
+                staging,
+                Some((&mut stamps, &mut sizes)),
+                || false,
+            )?
+        };
         let current = history.known.iter();
         let current = current.filter(|(inode, (at, _))| stamps.get(inode) == Some(at));
         let mut observed = Observed {
@@ -1082,11 +1154,6 @@ impl Settings {
                 ));
             }
         }
-        if scan(&inspect()?.1, only, &filters, limit, staging, None)? != local {
-            return Err(incomplete());
-        }
-        inspect()?;
-        items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         arrived.sort_by_key(|(at, _)| *at);
         restorable.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         files.sort_unstable();
@@ -1096,8 +1163,8 @@ impl Settings {
         let unreadable = unreadable.map(|file| file.path.clone()).collect();
         let known = history.known.keys().copied();
         let forgotten = known.filter(|inode| !observed.contains(*inode)).collect();
-        let (baseline, plan, local, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
-        Ok(Poll {
+        let (baseline, plan, leaves, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
+        let poll = Poll {
             items,
             restorable,
             files,
@@ -1116,7 +1183,7 @@ impl Settings {
             identity,
             baseline,
             plan,
-            local,
+            local: leaves,
             remote,
             mode: pair.mode,
             subfolder,
@@ -1124,7 +1191,28 @@ impl Settings {
             scope,
             unread,
             forgotten,
-        })
+        };
+        let checked = inspect()?.1;
+        let poll = if let Some(worker) = background {
+            match worker.read(
+                &pair.local,
+                checked,
+                &filters,
+                limit,
+                staging,
+                Some((local, poll)),
+            )? {
+                Some(enumeration::Complete::Checked(checked)) => *checked,
+                Some(enumeration::Complete::Read(_)) => return Err(incomplete()),
+                None => return Ok(None),
+            }
+        } else {
+            if scan(&checked, only, &filters, limit, staging, None, || false)? != local {
+                return Err(incomplete());
+            }
+            poll
+        };
+        Ok(Some(poll))
     }
 }
 

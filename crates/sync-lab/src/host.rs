@@ -92,14 +92,17 @@ pub fn client(route: SocketAddr, certificate: &[u8]) -> io::Result<ClientBuilder
 pub fn install() -> io::Result<Network> {
     let mut downloads = schedule(&setting(DOWNLOADS)?.to_string_lossy())?;
     let secrets = setting(SECRETS)?;
+    let live = setting(ROUTE)? == LIVE;
     sync_daemon::before_open(wait_held);
     if secrets != SYSTEM {
+        if !live && Path::new(&secrets).with_extension("move").exists() {
+            sync_core::profile::Profile::observe_move(wait_move);
+        }
         if Path::new(&secrets).with_extension("read").exists() {
             sync_daemon::before_read(wait_read);
         }
         keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
     }
-    let live = setting(ROUTE)? == LIVE;
     if let Some(schedule) = &mut downloads {
         let quick = env::var_os(EVENTS).map(|_| QUICK);
         schedule.events = if live { Some(Events::SHIPPED) } else { quick };
@@ -208,6 +211,65 @@ fn wait_held(path: &Path) {
     OPENED.store(0, Ordering::SeqCst);
 }
 
+fn wait_move(inode: u64, event: sync_core::profile::MoveEvent) {
+    use std::io::Write;
+    use sync_core::profile::MoveEvent;
+    let gate = PathBuf::from(setting(SECRETS).unwrap()).with_extension("move");
+    let selected = fs::read_to_string(&gate).unwrap();
+    let wait = |release: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !gate.with_extension(release).exists() {
+            assert!(std::time::Instant::now() < deadline, "move held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    if let Some(goal) = selected.strip_prefix("batch ") {
+        static MOVED: AtomicUsize = AtomicUsize::new(0);
+        match event {
+            MoveEvent::Returned => {
+                MOVED.fetch_add(1, Ordering::Relaxed);
+            }
+            MoveEvent::Verifying if MOVED.load(Ordering::Relaxed).to_string() == goal => {
+                fs::write(gate.with_extension(format!("checking-{goal}")), []).unwrap();
+                wait(&format!("resume-{goal}"));
+            }
+            _ => (),
+        }
+        return;
+    }
+    if selected != inode.to_string() {
+        return;
+    }
+    let marker = match event {
+        MoveEvent::Verifying => {
+            if gate.with_extension("verify").exists() {
+                fs::write(gate.with_extension("verifying"), []).unwrap();
+                wait("verified");
+            }
+            return;
+        }
+        MoveEvent::BeforeCheck if gate.with_extension("precheck").exists() => b'>',
+        MoveEvent::BeforeCheck => return,
+        MoveEvent::BeforeRename => {
+            fs::write(gate.with_extension("submitted"), []).unwrap();
+            b'>'
+        }
+        MoveEvent::BeforeReverse => b'<',
+        MoveEvent::Returned => b'.',
+    };
+    let mut entries = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(gate.with_extension("moving"))
+        .unwrap();
+    entries.write_all(&[marker]).unwrap();
+    if marker == b'>' {
+        wait("release");
+    } else if marker == b'.' && gate.with_extension("hold-reply").exists() {
+        wait("deliver");
+    }
+}
+
 fn wait_read(file: &fs::File) {
     use std::os::unix::fs::MetadataExt;
     let gate = PathBuf::from(setting(SECRETS).unwrap()).with_extension("read");
@@ -217,8 +279,24 @@ fn wait_read(file: &fs::File) {
     let Ok(meta) = file.metadata() else {
         return;
     };
-    if target == format!("{}:{}", meta.dev(), meta.ino()) {
-        fs::write(gate.with_extension("reading"), b"").unwrap();
+    let identity = format!("{}:{}", meta.dev(), meta.ino());
+    if target == format!("walks:{identity}") {
+        // Give each pass its own release, so a restarted walk cannot pass for a resumed one.
+        let passes = gate.with_extension("passes");
+        let pass = fs::read_to_string(&passes).unwrap_or_default().len() + 1;
+        fs::write(passes, "x".repeat(pass)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while gate.exists() && !gate.with_extension(format!("release-{pass}")).exists() {
+            assert!(std::time::Instant::now() < deadline, "directory walk held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    } else if target.lines().any(|line| line == identity) {
+        let marker = if target == identity {
+            gate.with_extension("reading")
+        } else {
+            gate.with_extension(format!("reading-{identity}"))
+        };
+        fs::write(marker, b"").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while gate.exists() {
             assert!(std::time::Instant::now() < deadline, "recovery read held");

@@ -382,6 +382,17 @@ fn edited_copy(edited: &EditedVersion) -> Problem {
 }
 
 impl Downloads {
+    fn checking_move(&self, profile: &Profile, account: u64, shown: &sync_client::Pair) -> bool {
+        profile
+            .move_status(account, &shown.name)
+            .is_some_and(|status| {
+                status.state == sync_core::profile::MoveState::Verifying
+                    && self
+                        .pair(account, shown)
+                        .is_some_and(|pair| pair.surveys.reason.is_none())
+            })
+    }
+
     /// The folder pairs that can have problems now. The settings can already have changed since the
     /// last reload.
     fn listed_pairs(&self, snapshot: &Snapshot) -> Vec<(&String, &Pair)> {
@@ -399,6 +410,29 @@ impl Downloads {
     /// The problems that concern more than what the last survey left alone, the most urgent first.
     pub(super) fn urgent(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
         let mut found = Vec::new();
+        if let Some(folders) = &snapshot.folders
+            && snapshot.account == Some(folders.account)
+        {
+            for shown in &folders.pairs {
+                if !snapshot.stopped
+                    && let Some(status) = profile.move_status(folders.account, &shown.name)
+                    && !self.checking_move(profile, folders.account, shown)
+                {
+                    let action = match status.state {
+                        sync_core::profile::MoveState::MissingReply => "cannot confirm",
+                        sync_core::profile::MoveState::Verifying => "cannot verify",
+                    };
+                    found.push(Problem {
+                        pair: Some(shown.name.clone()),
+                        files: 1,
+                        ..problem(
+                            Reason::CannotCompare,
+                            format!("Sync {action} the move from {:?} to {:?}. Both names stay reserved.", status.from, status.to),
+                        )
+                    });
+                }
+            }
+        }
         if self.current.is_none() || snapshot.stopped {
             return found;
         }
@@ -427,6 +461,13 @@ impl Downloads {
             found.push(everywhere(Reason::Offline, text, again));
         }
         for &(name, pair) in &pairs {
+            if snapshot
+                .folders
+                .as_ref()
+                .is_some_and(|f| profile.unresolved_move(f.account, name))
+            {
+                continue;
+            }
             let mut add = |problem: &Problem, files: usize, again| {
                 found.push(Problem {
                     pair: Some(name.clone()),
@@ -535,6 +576,8 @@ impl Downloads {
         let notice = notice.filter(|line| !(limited && line.starts_with(ASKED)));
         snapshot.notice =
             Some(notice.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty());
+        // Start serves the last stopped snapshot while it waits for the listing.
+        super::tell_move(snapshot, profile);
         let first = problems.first().cloned();
         let first = first.or_else(|| self.left(snapshot).next());
         let first = first.or_else(|| copies.first().map(edited_copy));
@@ -574,6 +617,12 @@ impl Downloads {
                 }
                 shown.state = match pair {
                     _ if stopped => Some(State::Stopped),
+                    _ if self.checking_move(profile, folders.account, shown) => {
+                        Some(State::Checking)
+                    }
+                    _ if profile.unresolved_move(folders.account, &shown.name) => {
+                        Some(State::Waiting)
+                    }
                     _ if shown.paused => Some(State::Paused),
                     _ if shown.unavailable.is_some() => Some(State::Unavailable),
                     Some(pair) if pair.is_gone() => Some(State::Unavailable),

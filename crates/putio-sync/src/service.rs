@@ -35,7 +35,7 @@ pub struct Service {
 /// Why no service answers.
 #[derive(Debug)]
 pub enum Off {
-    Stopped,
+    Stopped(Option<&'static str>),
     Idle,
     /// It ended with this reason.
     Because(String),
@@ -46,7 +46,10 @@ pub enum Off {
 impl Off {
     pub fn text(&self) -> String {
         match self {
-            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".".into(),
+            Self::Stopped(notice) => {
+                let text = "Sync is stopped. Run \"putio-sync start\".";
+                notice.map_or_else(|| text.into(), |line| format!("{text} {line}"))
+            }
             Self::Idle => "Sync is not running. Run \"putio-sync start\".".into(),
             Self::Because(why) => format!("Sync is not running. {}", then_start(why)),
             Self::Changing => "Sync starts or ends now. Try again in a moment.".into(),
@@ -55,7 +58,7 @@ impl Off {
 }
 
 enum Saved {
-    Stopped,
+    Stopped(Option<&'static str>),
     Allowed,
     /// No service ever ran with this profile.
     Unused,
@@ -63,8 +66,21 @@ enum Saved {
     Busy,
 }
 
+pub enum Stop {
+    Unused,
+    Saved(Option<&'static str>),
+}
+
+pub fn move_notice(snapshot: &Snapshot) -> Option<&'static str> {
+    snapshot
+        .notice
+        .as_deref()
+        .filter(|text| text.lines().any(|line| line == sync_client::MOVE_PENDING))
+        .map(|_| sync_client::MOVE_PENDING)
+}
+
 enum Delivery {
-    Answered,
+    Answered(Option<&'static str>),
     Absent {
         permissions: Option<Permissions>,
         pin: Option<StopPin>,
@@ -352,14 +368,14 @@ impl Service {
                         "The profile moved or changed while Sync was ending the service. Nothing was signaled. Try again.".into(),
                     ));
                 };
-                self.verify_cooperative_stop(known)?;
+                let notice = self.verify_cooperative_stop(known)?;
                 if starting {
                     Ok(Delivery::Absent {
                         permissions: replacement,
                         pin,
                     })
                 } else {
-                    Ok(Delivery::Answered)
+                    Ok(Delivery::Answered(notice))
                 }
             }
             Ending::Signaled => {
@@ -376,7 +392,7 @@ impl Service {
                 Ok(snapshot) if !starting && !snapshot.stopped => Err(Failure::Failed(
                     "Sync did not confirm Stop. Try again.".into(),
                 )),
-                Ok(_) => Ok(Delivery::Answered),
+                Ok(snapshot) => Ok(Delivery::Answered(move_notice(&snapshot))),
                 Err(error) if ends(&error) => {
                     if starting {
                         Ok(Delivery::Absent {
@@ -398,7 +414,7 @@ impl Service {
 
     /// A cooperative version 24 End is only accepted after the old service saved
     /// Stop and exited. Never let the caller's own save hide a failed old save.
-    fn verify_cooperative_stop(&self, pin: &StopPin) -> Result<(), Failure> {
+    fn verify_cooperative_stop(&self, pin: &StopPin) -> Result<Option<&'static str>, Failure> {
         let deadline = Instant::now() + DEADLINE;
         let recover = if cfg!(target_os = "macos") {
             "Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again."
@@ -407,7 +423,7 @@ impl Service {
         };
         loop {
             match self.saved_pinned("--is-stopped", Some(pin))? {
-                Saved::Stopped => return Ok(()),
+                Saved::Stopped(notice) => return Ok(notice),
                 Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
                 Saved::Busy => {
                     return Err(Failure::Failed(format!(
@@ -727,11 +743,24 @@ impl Service {
             Self::pin_env(&mut command, pin);
         }
         // A Ctrl-C for the client must not look like an answer.
-        let output = command.process_group(0).stderr(Stdio::piped()).output();
+        let output = command
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
-            Some(0) => Ok(Saved::Allowed),
-            Some(STOPPED) => Ok(Saved::Stopped),
+            Some(0) if flag != "--set-stopped" => Ok(Saved::Allowed),
+            Some(0 | STOPPED) => {
+                let notice = match output.stdout.trim_ascii() {
+                    b"" => None,
+                    line if line == sync_client::MOVE_PENDING.as_bytes() => {
+                        Some(sync_client::MOVE_PENDING)
+                    }
+                    _ => Some(sync_client::MOVE_UNKNOWN),
+                };
+                Ok(Saved::Stopped(notice))
+            }
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
             _ => Err(self.told(&output.stderr)),
@@ -788,7 +817,7 @@ impl Service {
             return Err(self.log_says(log));
         }
         match self.saved_pinned("--is-stopped", pin)? {
-            Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
+            Saved::Stopped(notice) => Err(Failure::Failed(Off::Stopped(notice).text())),
             _ => Ok(()),
         }
     }
@@ -1150,9 +1179,9 @@ impl Service {
                     }
                     let stopped = match pin.as_ref() {
                         Some(pin) => {
-                            matches!(self.saved_pinned("--is-stopped", Some(pin))?, Saved::Stopped)
+                            matches!(self.saved_pinned("--is-stopped", Some(pin))?, Saved::Stopped(_))
                         }
-                        None => matches!(self.off(), Off::Stopped),
+                        None => matches!(self.off(), Off::Stopped(_)),
                     };
                     // The user stopped Sync in the meantime. That does not end the start at login.
                     if stopped {
@@ -1206,11 +1235,11 @@ impl Service {
                 return Err(failure);
             }
             match self.saved_pinned("--is-stopped", pin.as_ref()) {
-                Ok(Saved::Stopped) => {
+                Ok(Saved::Stopped(notice)) => {
                     if let Some(guard) = guard.take() {
                         guard.keep();
                     }
-                    return Err(Failure::Failed(Off::Stopped.text()));
+                    return Err(Failure::Failed(Off::Stopped(notice).text()));
                 }
                 Ok(_) => (),
                 Err(failure) => {
@@ -1401,7 +1430,7 @@ impl Service {
             }
             match self.saved("--is-stopped")? {
                 Saved::Busy => (),
-                Saved::Stopped => {
+                Saved::Stopped(_) => {
                     link.step = Some(self.step()?);
                     if link.opens()? {
                         return Ok(Some(link));
@@ -1432,7 +1461,7 @@ impl Service {
             };
             if replacement.is_none() {
                 match self.tell(Command::Start, older)? {
-                    Delivery::Answered => {
+                    Delivery::Answered(_) => {
                         if let Some(login) = self.login()? {
                             login.repair(None);
                         }
@@ -1467,7 +1496,7 @@ impl Service {
     }
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
-    pub fn stop(&self) -> Result<bool, Failure> {
+    pub fn stop(&self) -> Result<Stop, Failure> {
         let useless = |error: &io::Error| {
             [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
         };
@@ -1477,7 +1506,7 @@ impl Service {
         loop {
             if !waiting {
                 match self.tell(Command::End, useless)? {
-                    Delivery::Answered => return Ok(true),
+                    Delivery::Answered(notice) => return Ok(Stop::Saved(notice)),
                     Delivery::WaitForExit { pin: found } => {
                         waiting = true;
                         if found.is_some() {
@@ -1495,15 +1524,16 @@ impl Service {
             match self.saved_pinned("--set-stopped", pin.as_ref())? {
                 Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
                 Saved::Busy => return Err(slow()),
-                Saved::Unused => return Ok(false),
-                _ => return Ok(true),
+                Saved::Unused => return Ok(Stop::Unused),
+                Saved::Stopped(notice) => return Ok(Stop::Saved(notice)),
+                Saved::Allowed => return Err(Failure::Failed("Cannot confirm Stop.".into())),
             }
         }
     }
 
     pub fn off(&self) -> Off {
         match self.saved("--is-stopped") {
-            Ok(Saved::Stopped) => Off::Stopped,
+            Ok(Saved::Stopped(notice)) => Off::Stopped(notice),
             Ok(Saved::Busy) => Off::Changing,
             Ok(_) => self.refused((0, 0)).map_or(Off::Idle, Off::Because),
             Err(failure) => Off::Because(failure.text().into()),
