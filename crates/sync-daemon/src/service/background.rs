@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
 use sync_core::profile::{
-    MarkStop, lasting, mark_stop, refusal, save_stop, saved_stop, verify_stop,
+    MarkStop, ProfilePin, check_pin, lasting, mark_stop, refusal, save_stop, save_stop_pinned,
+    saved_stop, saved_stop_pinned, verify_stop,
 };
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
@@ -53,14 +54,62 @@ fn mark_expected() -> io::Result<MarkStop> {
         lock_ino: number("SYNC_MARK_LOCK_INO")?,
     })
 }
+fn state_pin() -> io::Result<Option<ProfilePin>> {
+    let fail = || io::Error::other("Sync could not verify the profile.");
+    let names = [
+        "SYNC_MARK_PROFILE_DEV",
+        "SYNC_MARK_PROFILE_INO",
+        "SYNC_MARK_LOCK_DEV",
+        "SYNC_MARK_LOCK_INO",
+    ];
+    let mut values = [None; 4];
+    let mut any = false;
+    for (slot, name) in values.iter_mut().zip(names) {
+        match std::env::var(name) {
+            Ok(text) => {
+                any = true;
+                *slot = Some(text.parse::<u64>().map_err(|_| fail())?);
+            }
+            Err(std::env::VarError::NotPresent) => (),
+            Err(_) => return Err(fail()),
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let [profile_dev, profile_ino, lock_dev, lock_ino] = [
+        values[0].ok_or_else(fail)?,
+        values[1].ok_or_else(fail)?,
+        values[2].ok_or_else(fail)?,
+        values[3].ok_or_else(fail)?,
+    ];
+    Ok(Some(ProfilePin {
+        profile_dev,
+        profile_ino,
+        lock_dev,
+        lock_ino,
+    }))
+}
+
 const LONGEST: u64 = 1024 * 1024;
 
 pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
-    if flag != "--background" && flag != "--mark-stopped" && flag != "--verify-owner" {
+    let pin = match flag.to_str() {
+        Some("--background" | "--is-stopped" | "--set-stopped" | "--clear-stopped") => state_pin()?,
+        _ => None,
+    };
+    if flag != "--background"
+        && flag != "--mark-stopped"
+        && flag != "--verify-owner"
+        && pin.is_none()
+    {
         check_profile(root)?;
     }
     let result = match flag.to_str() {
         Some("--background") => {
+            if let Some(pin) = pin {
+                check_pin(root, pin)?;
+            }
             // Leave the terminal of the client. The login service already gives a session.
             let _ = rustix::process::setsid();
             let mut log = match prepare(root) {
@@ -74,28 +123,50 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                     eprintln!("{ENDS}");
                     Ok(())
                 }
-                Ok(false) => open(root, network, Mode::Background(log)),
+                Ok(false) => {
+                    if let Some(pin) = pin {
+                        check_pin(root, pin)?;
+                    }
+                    open(root, network, Mode::Background(log))
+                }
                 Err(error) => Err(error),
             }
         }
-        Some("--is-stopped") => saved_stop(root).map(|stopped| {
-            if stopped {
-                exit(STOPPED);
-            }
-        }),
+        Some("--is-stopped") => {
+            let saved = match pin {
+                Some(pin) => saved_stop_pinned(root, pin),
+                None => saved_stop(root),
+            };
+            saved.map(|stopped| {
+                if stopped {
+                    exit(STOPPED);
+                }
+            })
+        }
         Some("--step") => {
             // Ctrl-C in the client must not end a change halfway.
             let _ = rustix::process::setsid();
             open(root, network, Mode::Step)
         }
-        Some("--set-stopped") => save_stop(root, true),
-        Some("--clear-stopped") => save_stop(root, false),
+        Some("--set-stopped") => match pin {
+            Some(pin) => save_stop_pinned(root, pin, true),
+            None => save_stop(root, true),
+        },
+        Some("--clear-stopped") => match pin {
+            Some(pin) => save_stop_pinned(root, pin, false),
+            None => save_stop(root, false),
+        },
         Some("--mark-stopped") => {
             let expected = mark_expected()?;
             verify_stop(root, expected)?;
             let mut output = io::stdout();
             output.write_all(b"ready\n")?;
             output.flush()?;
+            let mut ack = String::new();
+            io::stdin().read_line(&mut ack)?;
+            if ack.trim_end() != "go" {
+                return Ok(());
+            }
             mark_stop(root, expected)?;
             output.write_all(b"done\n")?;
             output.flush()?;
@@ -112,7 +183,11 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             eprintln!("{error}");
             exit(OWNED)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && flag != "--background" => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && flag != "--background"
+                && pin.is_none() =>
+        {
             exit(UNUSED)
         }
         Err(error) => {

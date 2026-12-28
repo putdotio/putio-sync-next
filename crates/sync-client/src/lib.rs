@@ -21,8 +21,8 @@ pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
     Ending, LOG, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED, PATIENCE, Peer, REFUSED,
-    Responder, SOCKET, STOPPED, Told, UNUSED, call, call_or_end, call_with_progress, check_profile,
-    process, received, request, respond,
+    Responder, SIGNAL_FAILURE, SIGNAL_GONE, SOCKET, STOPPED, Told, UNUSED, call, call_or_end,
+    call_with_progress, check_profile, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -473,6 +473,10 @@ mod unix {
     pub static NO_PIDFD_OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     /// The lab makes Linux act as a kernel before 5.1, without `pidfd_send_signal`.
     pub static NO_PIDFD_SIGNAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes signaling fail without sending anything.
+    pub static SIGNAL_FAILURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab reports a peer as already ended after it received the signal.
+    pub static SIGNAL_GONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
@@ -838,7 +842,7 @@ mod unix {
             Ok(())
         }
 
-        fn signal(&self, signal: i32) -> io::Result<bool> {
+        fn deliver(&self, signal: i32) -> io::Result<()> {
             #[cfg(target_os = "linux")]
             {
                 let fd = match &self.fd {
@@ -856,7 +860,11 @@ mod unix {
                         0,
                     )
                 };
-                Ok(result == 0)
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -865,7 +873,29 @@ mod unix {
                 };
                 // SAFETY: the token came from the kernel for the connected
                 // peer. The mutable copy is valid for the duration of the call.
-                Ok(unsafe { audit::proc_signal_with_audittoken(&mut peer, signal) == 0 })
+                let result = unsafe { audit::proc_signal_with_audittoken(&mut peer, signal) };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+        }
+
+        /// `Ok(true)` when the signal was delivered, `Ok(false)` when the peer
+        /// had already ended, and `Err` when the system refused the signal.
+        fn signal(&self, signal: i32) -> io::Result<bool> {
+            if SIGNAL_FAILURE.get().copied().unwrap_or(false) {
+                return Err(io::Error::other("The signal was refused."));
+            }
+            let result = self.deliver(signal);
+            if SIGNAL_GONE.get().copied().unwrap_or(false) {
+                return Ok(false);
+            }
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => Ok(false),
+                Err(error) => Err(error),
             }
         }
     }
@@ -934,8 +964,9 @@ mod unix {
     /// Pin the peer and let `prepare` tie the profile to it before the exchange.
     /// Give `ends` the peer PID and result, then try a cooperative v24 End. Before
     /// signaling, `before` may verify the owner or start work that waits for it to
-    /// end. After signaling, `after` finishes that work; its third argument is false
-    /// when the signal call failed.
+    /// end. After signaling, `after` finishes that work; its third argument is
+    /// true when the peer was signaled or had already ended, and false when the
+    /// signal call failed.
     pub fn call_or_end<P, B>(
         profile: &Path,
         command: Command,
@@ -981,7 +1012,11 @@ mod unix {
             ))
         })?;
         let guard = before(peer, prepared)?;
-        let sent = pin.signal(nix::libc::SIGTERM);
+        let sent = pin.signal(nix::libc::SIGTERM).map_err(|error| {
+            io::Error::other(format!(
+                "Sync could not signal the earlier service: {error}"
+            ))
+        });
         if matches!(sent, Ok(true)) {
             // A suspended process takes the signal only when it goes on.
             let _ = pin.signal(nix::libc::SIGCONT);
@@ -1058,6 +1093,35 @@ mod unix {
     mod tests {
         use super::*;
         use std::io::Write;
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_signal_to_an_ended_peer_is_not_a_failure() -> io::Result<()> {
+            let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+            let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
+            // SAFETY: pidfd_open only reads the pid and returns a new descriptor.
+            let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid, 0) };
+            if raw < 0 {
+                let error = io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                if error.raw_os_error() == Some(nix::libc::ENOSYS) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            // SAFETY: raw is the new descriptor returned by pidfd_open.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+            let _ = child.kill();
+            let _ = child.wait();
+            let pin = Pin {
+                peer: Peer { pid },
+                fd: Ok(fd),
+                start: None,
+            };
+            assert!(!pin.signal(nix::libc::SIGTERM)?);
+            Ok(())
+        }
 
         #[test]
         fn refuse_version_mismatch_before_dispatch() -> io::Result<()> {

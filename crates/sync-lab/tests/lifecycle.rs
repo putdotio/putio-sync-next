@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -207,6 +207,57 @@ fn other_version(sync: &Installed, version: &str) -> io::Result<Child> {
         Ok(sync.cli(&["status"])?.err.contains("version of Sync"))
     })?;
     Ok(other)
+}
+
+#[cfg(target_os = "linux")]
+fn saved_stopped(profile: &Path) -> io::Result<bool> {
+    let db =
+        rusqlite::Connection::open(profile.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(io::Error::other)
+}
+
+/// Create a profile at the usual path, leave the wanted saved state and park it.
+#[cfg(target_os = "linux")]
+fn park_profile(sync: &Installed, stopped: bool) -> io::Result<PathBuf> {
+    let profile = sync.profile();
+    let parked = profile.with_extension("parked");
+    sync.start()?;
+    if stopped {
+        sync.stop()?;
+    } else {
+        sync.kill()?;
+    }
+    fs::rename(&profile, &parked)?;
+    Ok(parked)
+}
+
+/// Replace the profile at the usual path as the named daemon flag starts.
+#[cfg(target_os = "linux")]
+fn swap_profile_on_daemon(
+    sync: &Installed,
+    flag: &str,
+    parked: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swapped = sync.root.join("swapped");
+    fs::rename(&program, &real)?;
+    let script = format!(
+        "#!/bin/sh\nif [ \"$2\" = {flag} ] && [ ! -e '{}' ]; then\n touch '{}'\n mv '{}' '{}'\n mv '{}' '{}'\nfi\nexec '{}' \"$@\"\n",
+        swapped.display(),
+        swapped.display(),
+        profile.display(),
+        moved.display(),
+        parked.display(),
+        profile.display(),
+        real.display(),
+    );
+    fs::write(&program, script)?;
+    fs::set_permissions(&program, Permissions::from_mode(0o755))?;
+    Ok((moved, real))
 }
 
 fn kernel_mode(command: &mut Process, mode: &str) {
@@ -488,7 +539,9 @@ fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<
     let lock_meta = fs::metadata(profile.join("owner.lock"))?;
     let profile_text = profile.to_string_lossy().into_owned();
     let mut command = sync.command("sync-daemon");
-    command.args([profile_text.as_str(), "--mark-stopped"]);
+    command
+        .args([profile_text.as_str(), "--mark-stopped"])
+        .stdin(std::process::Stdio::piped());
     command
         .env("SYNC_MARK_PEER_PID", pid.to_string())
         .env("SYNC_MARK_PEER_START", start.to_string())
@@ -497,6 +550,7 @@ fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<
         .env("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string())
         .env("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string());
     let mut helper = command.spawn()?;
+    let mut input = helper.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let stdout = helper.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let (line_tx, line_rx) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
@@ -534,6 +588,9 @@ fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<
     let lock = profile.join("owner.lock");
     let original = fs::read(&lock)?;
     assert_eq!(original.len(), 32);
+    input.write_all(b"go\n")?;
+    input.flush()?;
+    drop(input);
     // SAFETY: the helper is still stopped and belongs to this test.
     assert_eq!(unsafe { libc::kill(helper.id() as i32, libc::SIGCONT) }, 0);
     let status = helper.wait()?;
@@ -552,6 +609,215 @@ fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<
     assert_eq!(services()?, service, "the replacement owner was signaled");
     assert!(!call(&profile, Command::Snapshot)?.stopped);
     sync.stop()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_mark_helper_waits_for_the_signal_acknowledgment() -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let sync = installed(Library::new(51))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let mut other = other_version(&sync, "1")?;
+    let pid = i32::try_from(other.id()).map_err(io::Error::other)?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    let start = fields
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let mut command = sync.command("sync-daemon");
+    command.args([profile.to_string_lossy().as_ref(), "--mark-stopped"]);
+    command
+        .stdin(std::process::Stdio::piped())
+        .env("SYNC_MARK_PEER_PID", pid.to_string())
+        .env("SYNC_MARK_PEER_START", start.to_string())
+        .env("SYNC_MARK_PROFILE_DEV", profile_meta.dev().to_string())
+        .env("SYNC_MARK_PROFILE_INO", profile_meta.ino().to_string())
+        .env("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string())
+        .env("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string());
+    let mut helper = command.spawn()?;
+    let stdout = helper.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    assert_eq!(line, "ready\n");
+    let _ = other.kill();
+    let _ = other.wait();
+    drop(helper.stdin.take());
+    let status = helper.wait()?;
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest)?;
+    assert_eq!(status.code(), Some(0), "{rest}");
+    assert!(rest.is_empty(), "the helper reported {rest:?}");
+    assert_eq!(
+        fs::metadata(profile.join("owner.lock"))?.len(),
+        32,
+        "the helper marked Stop without the acknowledgment"
+    );
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_signal_leaves_no_stop_marker() -> io::Result<()> {
+    let sync = installed(Library::new(46))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let original = fs::read(profile.join("owner.lock"))?;
+    let mut other = other_version(&sync, "1")?;
+    let mut stop = sync.command("putio-sync");
+    stop.env("SYNC_LAB_SIGNAL_FAILURE", "1").arg("stop");
+    let began = Instant::now();
+    let stop = answer(stop.spawn()?)?;
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "Stop waited after the signal failed"
+    );
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(stop.err.contains("could not signal"), "{stop:?}");
+    assert!(stop.err.contains("signal was refused"), "{stop:?}");
+    assert!(other.try_wait()?.is_none(), "the old service was signaled");
+    assert!(sync.services()?.is_empty(), "the mark helper stayed behind");
+    assert_eq!(fs::read(profile.join("owner.lock"))?, original);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(fs::read(profile.join("owner.lock"))?, original);
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_signal_that_finds_the_service_gone_still_ends_it() -> io::Result<()> {
+    let sync = installed(Library::new(47))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let other = other_version(&sync, "1")?;
+    let mut stop = sync.command("putio-sync");
+    stop.env("SYNC_LAB_SIGNAL_GONE", "1").arg("stop");
+    let stop = answer(stop.spawn()?)?;
+    assert_eq!(stop, done(STOPPED));
+    assert_eq!(answer(other)?.code, None, "the old service stayed running");
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    let lock = fs::read(profile.join("owner.lock"))?;
+    assert_eq!(lock.len(), 33, "the pending Stop mark stays");
+    assert_eq!(&lock[32..], [0]);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stop_after_the_old_service_is_not_saved_in_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(Library::new(48))?;
+    let profile = sync.profile();
+    let parked = park_profile(&sync, false)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let other = other_version(&sync, "1")?;
+    let (moved, _) = swap_profile_on_daemon(&sync, "--set-stopped", &parked)?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert_eq!(
+        answer(other)?.code,
+        None,
+        "the old service was not signaled"
+    );
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(
+        !saved_stopped(&profile)?,
+        "the replacement profile was stopped"
+    );
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 33);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_start_after_the_old_service_does_not_start_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(Library::new(49))?;
+    let profile = sync.profile();
+    let parked = park_profile(&sync, true)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let other = other_version(&sync, "1")?;
+    let (moved, _) = swap_profile_on_daemon(&sync, "--clear-stopped", &parked)?;
+    let start = sync.cli(&["start"])?;
+    assert_eq!(start.code, Some(1), "{start:?}");
+    assert_eq!(
+        answer(other)?.code,
+        None,
+        "the old service was not signaled"
+    );
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(
+        saved_stopped(&profile)?,
+        "the replacement profile was started"
+    );
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 33);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_start_after_clearing_stop_does_not_launch_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(Library::new(52))?;
+    let profile = sync.profile();
+    let parked = park_profile(&sync, true)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let other = other_version(&sync, "1")?;
+    let (moved, _) = swap_profile_on_daemon(&sync, "--background", &parked)?;
+    let start = sync.cli(&["start"])?;
+    assert_eq!(start.code, Some(1), "{start:?}");
+    assert_eq!(
+        answer(other)?.code,
+        None,
+        "the old service was not signaled"
+    );
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(saved_stopped(&profile)?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_v24_stop_verification_stays_with_the_pinned_profile() -> io::Result<()> {
+    let sync = installed(Library::new(50))?;
+    let profile = sync.profile();
+    let parked = park_profile(&sync, true)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let other = other_version(&sync, "24-unsaved")?;
+    let (moved, _) = swap_profile_on_daemon(&sync, "--is-stopped", &parked)?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert_eq!(answer(other)?.code, Some(0));
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(saved_stopped(&profile)?);
+    assert!(!saved_stopped(&moved)?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -1894,7 +2160,7 @@ fn full_profile(previous: Option<&Path>, locked: bool) -> io::Result<()> {
     sync.stop()
 }
 
-fn fill(sync: &Installed) -> io::Result<std::path::PathBuf> {
+fn fill(sync: &Installed) -> io::Result<PathBuf> {
     let filler = sync.home.path().join("filler");
     let mut file = File::create_new(&filler)?;
     let error = file.write_all(&vec![1; 4 << 20]).unwrap_err();

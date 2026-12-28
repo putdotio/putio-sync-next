@@ -305,6 +305,32 @@ pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
     journal::saved_stop(root, &owner, Some(stopped)).map(drop)
 }
 
+/// Read whether the user stopped Sync, only while the profile and its lock
+/// still have the identity tied before ending the previous owner.
+pub fn saved_stop_pinned(root: &Path, pin: ProfilePin) -> io::Result<bool> {
+    journal::saved_stop_pinned(root, pin, None)
+}
+
+/// Save whether Sync stays stopped, only while the profile and its lock still
+/// have the identity tied before ending the previous owner.
+pub fn save_stop_pinned(root: &Path, pin: ProfilePin, stopped: bool) -> io::Result<()> {
+    journal::saved_stop_pinned(root, pin, Some(stopped)).map(drop)
+}
+
+/// Check that the named profile and its owner lock are still the pinned ones.
+pub fn check_pin(root: &Path, pin: ProfilePin) -> io::Result<()> {
+    journal::check_pinned(root, pin)
+}
+
+/// The profile folder and owner lock tied to a peer exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfilePin {
+    pub profile_dev: u64,
+    pub profile_ino: u64,
+    pub lock_dev: u64,
+    pub lock_ino: u64,
+}
+
 /// The peer and profile identity tied across a Stop exchange.
 #[derive(Clone, Copy, Debug)]
 pub struct MarkStop {
@@ -316,6 +342,18 @@ pub struct MarkStop {
     pub profile_ino: u64,
     pub lock_dev: u64,
     pub lock_ino: u64,
+}
+
+impl MarkStop {
+    /// The profile identity without the peer, for final saved-state changes.
+    pub fn pin(&self) -> ProfilePin {
+        ProfilePin {
+            profile_dev: self.profile_dev,
+            profile_ino: self.profile_ino,
+            lock_dev: self.lock_dev,
+            lock_ino: self.lock_ino,
+        }
+    }
 }
 
 /// Verify the running owner's private lock and database identity without marking it.

@@ -5,7 +5,7 @@ use crate::failure::{Failure, reason};
 use crate::hold::Hold;
 use std::cell::RefCell;
 use std::fs::{self, DirBuilder};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -65,8 +65,22 @@ enum Saved {
 
 enum Delivery {
     Answered,
-    Absent(Option<Permissions>),
-    WaitForExit,
+    Absent {
+        permissions: Option<Permissions>,
+        pin: Option<StopPin>,
+    },
+    WaitForExit {
+        pin: Option<StopPin>,
+    },
+}
+
+/// The profile folder and owner lock tied to a peer exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopPin {
+    profile_dev: u64,
+    profile_ino: u64,
+    lock_dev: u64,
+    lock_ino: u64,
 }
 
 /// The profile and owner lock opened and tied to the peer before its exchange.
@@ -80,9 +94,22 @@ struct StopMark {
     token: [u32; 8],
 }
 
-/// The daemon child that waits for the old owner to end, then marks Stop.
+impl StopMark {
+    fn pin(&self) -> StopPin {
+        StopPin {
+            profile_dev: self.profile.0,
+            profile_ino: self.profile.1,
+            lock_dev: self.lock.0,
+            lock_ino: self.lock.1,
+        }
+    }
+}
+
+/// The daemon child that waits for the old owner to end and a signal
+/// acknowledgment before it marks Stop.
 struct PendingMark {
     child: Child,
+    stdin: Option<std::process::ChildStdin>,
     stdout: std::process::ChildStdout,
     stderr: Option<std::process::ChildStderr>,
 }
@@ -200,6 +227,7 @@ impl Service {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
         let marker = RefCell::new(None::<Failure>);
+        let pin = RefCell::new(None::<StopPin>);
         let told = call_or_end(
             &self.profile,
             command,
@@ -216,7 +244,11 @@ impl Service {
                 if starting {
                     replacement = Some(Permissions::upgrade(peer.pid));
                 }
-                self.prepare_stop(peer)
+                let prepared = self.prepare_stop(peer);
+                if let Ok(prepared) = &prepared {
+                    *pin.borrow_mut() = Some(prepared.pin());
+                }
+                prepared
             },
             |peer, prepared| {
                 let prepared = match prepared {
@@ -252,32 +284,47 @@ impl Service {
         if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
+        let pin = pin.into_inner();
         let told = match told {
             Ok(told) => told,
             Err(error) => {
                 if !starting && ends(&error) {
-                    return Ok(Delivery::WaitForExit);
+                    return Ok(Delivery::WaitForExit { pin });
                 }
                 if ends(&error) || self.absent(&error) {
-                    return Ok(Delivery::Absent(replacement));
+                    return Ok(Delivery::Absent {
+                        permissions: replacement,
+                        pin,
+                    });
                 }
                 return Err(self.explain(error));
             }
         };
         match told.ending {
             Ending::Cooperative => {
-                self.verify_cooperative_stop()?;
+                let Some(known) = pin.as_ref() else {
+                    return Err(Failure::Failed(
+                        "The profile moved or changed while Sync was ending the service. Nothing was signaled. Try again.".into(),
+                    ));
+                };
+                self.verify_cooperative_stop(known)?;
                 if starting {
-                    Ok(Delivery::Absent(replacement))
+                    Ok(Delivery::Absent {
+                        permissions: replacement,
+                        pin,
+                    })
                 } else {
                     Ok(Delivery::Answered)
                 }
             }
             Ending::Signaled => {
                 if starting {
-                    Ok(Delivery::Absent(replacement))
+                    Ok(Delivery::Absent {
+                        permissions: replacement,
+                        pin,
+                    })
                 } else {
-                    Ok(Delivery::WaitForExit)
+                    Ok(Delivery::WaitForExit { pin })
                 }
             }
             Ending::None => match told.reply {
@@ -287,12 +334,18 @@ impl Service {
                 Ok(_) => Ok(Delivery::Answered),
                 Err(error) if ends(&error) => {
                     if starting {
-                        Ok(Delivery::Absent(replacement))
+                        Ok(Delivery::Absent {
+                            permissions: replacement,
+                            pin,
+                        })
                     } else {
-                        Ok(Delivery::WaitForExit)
+                        Ok(Delivery::WaitForExit { pin })
                     }
                 }
-                Err(error) if self.absent(&error) => Ok(Delivery::Absent(replacement)),
+                Err(error) if self.absent(&error) => Ok(Delivery::Absent {
+                    permissions: replacement,
+                    pin,
+                }),
                 Err(error) => Err(self.explain(error)),
             },
         }
@@ -300,7 +353,7 @@ impl Service {
 
     /// A cooperative version 24 End is only accepted after the old service saved
     /// Stop and exited. Never let the caller's own save hide a failed old save.
-    fn verify_cooperative_stop(&self) -> Result<(), Failure> {
+    fn verify_cooperative_stop(&self, pin: &StopPin) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         let recover = if cfg!(target_os = "macos") {
             "Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again."
@@ -308,7 +361,7 @@ impl Service {
             "Run \"putio-sync stop\" again after the service ends."
         };
         loop {
-            match self.saved("--is-stopped")? {
+            match self.saved_pinned("--is-stopped", Some(pin))? {
                 Saved::Stopped => return Ok(()),
                 Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
                 Saved::Busy => {
@@ -442,11 +495,12 @@ impl Service {
         let mut command = self.mark_command("--mark-stopped", &prepared, peer)?;
         let mut child = command
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| self.unusable(&reason(&error)))?;
+        let stdin = child.stdin.take();
         let mut stdout = child
             .stdout
             .take()
@@ -456,6 +510,7 @@ impl Service {
         match read_protocol_line(&mut stdout, deadline) {
             Ok(line) if line == "ready" => Ok(PendingMark {
                 child,
+                stdin,
                 stdout,
                 stderr,
             }),
@@ -476,10 +531,29 @@ impl Service {
         }
     }
 
-    /// Wait for the helper to mark Stop after the old owner ended. If it failed,
-    /// keep its reason; it never marks a replacement owner.
+    /// Acknowledge a delivered signal, then wait for the helper to mark Stop
+    /// after the old owner ended. A failed write leaves no marker.
     fn finish_mark_stop(&self, mut pending: PendingMark) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
+        if let Some(mut input) = pending.stdin.take()
+            && input
+                .write_all(b"go\n")
+                .and_then(|_| input.flush())
+                .is_err()
+        {
+            let _ = pending.child.kill();
+            let _ = pending.child.wait();
+            let mut bytes = Vec::new();
+            if let Some(mut handle) = pending.stderr.take() {
+                let _ = handle.read_to_end(&mut bytes);
+            }
+            if !bytes.is_empty() {
+                return Err(self.told(&bytes));
+            }
+            return Err(Failure::Failed(
+                "Sync could not finish saving Stop. Try again.".into(),
+            ));
+        }
         let line = read_protocol_line(&mut pending.stdout, deadline);
         let status = wait_child_until(&mut pending.child, deadline);
         let mut bytes = Vec::new();
@@ -566,10 +640,47 @@ impl Service {
 
     /// Read or change the saved stop without a service.
     fn saved(&self, flag: &str) -> Result<Saved, Failure> {
-        if !self.profile.is_dir() {
+        self.saved_pinned(flag, None)
+    }
+
+    /// Check that the profile path still names the folder and lock tied before
+    /// ending the previous owner, so final changes never reach another profile.
+    fn pin_matches(&self, pin: &StopPin) -> Result<(), Failure> {
+        let changed = || {
+            Failure::Failed(
+                "The profile moved or changed while Sync was finishing. The other profile was left alone. Run \"putio-sync status\", then try again.".into(),
+            )
+        };
+        let directory = fs::symlink_metadata(&self.profile).map_err(|_| changed())?;
+        if !directory.is_dir()
+            || (directory.dev(), directory.ino()) != (pin.profile_dev, pin.profile_ino)
+        {
+            return Err(changed());
+        }
+        let lock = fs::symlink_metadata(self.profile.join("owner.lock")).map_err(|_| changed())?;
+        if !lock.is_file() || (lock.dev(), lock.ino()) != (pin.lock_dev, pin.lock_ino) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn pin_env(command: &mut Process, pin: &StopPin) {
+        command.env("SYNC_MARK_PROFILE_DEV", pin.profile_dev.to_string());
+        command.env("SYNC_MARK_PROFILE_INO", pin.profile_ino.to_string());
+        command.env("SYNC_MARK_LOCK_DEV", pin.lock_dev.to_string());
+        command.env("SYNC_MARK_LOCK_INO", pin.lock_ino.to_string());
+    }
+
+    fn saved_pinned(&self, flag: &str, pin: Option<&StopPin>) -> Result<Saved, Failure> {
+        if let Some(pin) = pin {
+            self.pin_matches(pin)?;
+        } else if !self.profile.is_dir() {
             return Ok(Saved::Unused);
         }
         let mut command = self.command(flag)?;
+        if let Some(pin) = pin {
+            Self::pin_env(&mut command, pin);
+        }
         // A Ctrl-C for the client must not look like an answer.
         let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| failed(&reason(&error)))?;
@@ -582,8 +693,11 @@ impl Service {
         }
     }
 
-    fn launch(&self, permissions: Permissions) -> Result<Child, Failure> {
+    fn launch(&self, permissions: Permissions, pin: Option<&StopPin>) -> Result<Child, Failure> {
         let mut command = self.command("--background")?;
+        if let Some(pin) = pin {
+            Self::pin_env(&mut command, pin);
+        }
         command.stderr(Stdio::null());
         // SAFETY: these calls are safe between fork and exec, and the set lives through them. The
         // daemon leaves the terminal before a Ctrl-C for the client can reach it, and never
@@ -823,11 +937,18 @@ impl Service {
             return Ok(runs);
         }
         let marker = RefCell::new(None::<Failure>);
+        let pin = RefCell::new(None::<StopPin>);
         let told = call_or_end(
             &self.profile,
             Command::Snapshot,
             |_, reply| reply.is_ok(),
-            |peer| self.prepare_stop(peer),
+            |peer| {
+                let prepared = self.prepare_stop(peer);
+                if let Ok(prepared) = &prepared {
+                    *pin.borrow_mut() = Some(prepared.pin());
+                }
+                prepared
+            },
             |peer, prepared| {
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
@@ -849,6 +970,7 @@ impl Service {
         if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
+        let pin = pin.into_inner();
         match told {
             Ok(told) => match told.reply {
                 Ok(_) => (),
@@ -859,13 +981,19 @@ impl Service {
             Err(error) => return Err(self.explain(error)),
         }
         let deadline = Instant::now() + DEADLINE;
-        while matches!(self.saved("--is-stopped")?, Saved::Busy) {
+        while matches!(
+            self.saved_pinned("--is-stopped", pin.as_ref())?,
+            Saved::Busy
+        ) {
             if Instant::now() > deadline {
                 return Err(slow());
             }
             thread::sleep(POLL);
         }
-        self.join_using(Some(permissions))?;
+        if let Some(pin) = pin {
+            self.pin_matches(&pin)?;
+        }
+        self.join_using(Some(permissions), pin)?;
         // Without the service, `join` starts the daemon itself.
         let handed = Instant::now() + Duration::from_secs(3);
         while !login.running() {
@@ -907,7 +1035,7 @@ impl Service {
         self.forget_promise();
         drop(change);
         registered.inspect_err(|_| {
-            let _ = self.join_alone(permissions);
+            let _ = self.join_alone(permissions, None);
         })?;
         self.transfer(&login, permissions, runs).or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
@@ -918,7 +1046,7 @@ impl Service {
                 failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
             }
             // The caller asks whether Sync runs.
-            let _ = self.join_alone(permissions);
+            let _ = self.join_alone(permissions, None);
             Err(failure)
         })
     }
@@ -938,21 +1066,31 @@ impl Service {
         &self,
         login: &Autostart,
         handover: Option<Permissions>,
+        pin: Option<StopPin>,
     ) -> Result<Snapshot, Failure> {
         let log = self.log_end();
         let mut launched = false;
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
+            if let Some(pin) = pin.as_ref() {
+                self.pin_matches(pin)?;
+            }
+            if matches!(
+                self.saved_pinned("--is-stopped", pin.as_ref()),
+                Ok(Saved::Stopped)
+            ) {
                 return Err(Failure::Failed(Off::Stopped.text()));
             }
             if !launched && let Err(permissions) = login.launch(handover) {
-                return self.join_alone(permissions);
+                return self.join_alone(permissions, pin);
             }
             launched = true;
             let next = Instant::now() + Duration::from_secs(2);
             while Instant::now() < next {
                 if let Some(snapshot) = self.ask(Command::Snapshot)? {
+                    if let Some(pin) = pin.as_ref() {
+                        self.pin_matches(pin)?;
+                    }
                     return Ok(snapshot);
                 }
                 if let Some(why) = self.refused(log) {
@@ -966,34 +1104,57 @@ impl Service {
 
     /// Join the service, or start it. Of several that start together, one stays.
     pub fn join(&self) -> Result<Snapshot, Failure> {
-        self.join_using(None)
+        self.join_using(None, None)
     }
 
-    fn join_using(&self, handover: Option<Permissions>) -> Result<Snapshot, Failure> {
+    fn join_using(
+        &self,
+        handover: Option<Permissions>,
+        pin: Option<StopPin>,
+    ) -> Result<Snapshot, Failure> {
+        if let Some(pin) = pin.as_ref() {
+            self.pin_matches(pin)?;
+        }
         self.create()?;
+        if let Some(pin) = pin.as_ref() {
+            self.pin_matches(pin)?;
+        }
         if let Some(snapshot) = self.ask(Command::Snapshot)? {
+            if let Some(pin) = pin.as_ref() {
+                self.pin_matches(pin)?;
+            }
             return Ok(snapshot);
         }
         if let Some(login) = self.login()? {
-            return self.launch_login(&login, handover);
+            return self.launch_login(&login, handover, pin);
         }
-        self.join_alone(handover.unwrap_or_default())
+        self.join_alone(handover.unwrap_or_default(), pin)
     }
 
     /// Join the service, or start it without the login service.
-    fn join_alone(&self, permissions: Permissions) -> Result<Snapshot, Failure> {
+    fn join_alone(
+        &self,
+        permissions: Permissions,
+        pin: Option<StopPin>,
+    ) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + DEADLINE;
         let mut child: Option<Child> = None;
         let mut log = self.log_end();
         while Instant::now() < deadline {
+            if let Some(pin) = pin.as_ref() {
+                self.pin_matches(pin)?;
+            }
             if let Some(snapshot) = self.ask(Command::Snapshot)? {
+                if let Some(pin) = pin.as_ref() {
+                    self.pin_matches(pin)?;
+                }
                 return Ok(snapshot);
             }
             let status = match &mut child {
                 Some(child) => child.try_wait().map_err(|error| failed(&reason(&error)))?,
                 None => {
                     log = self.log_end();
-                    child = Some(self.launch(permissions)?);
+                    child = Some(self.launch(permissions, pin.as_ref())?);
                     None
                 }
             };
@@ -1087,6 +1248,7 @@ impl Service {
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
         let mut replacement = None;
+        let mut pin = None;
         while Instant::now() < deadline {
             let older = |error: &io::Error| {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
@@ -1099,16 +1261,29 @@ impl Service {
                         }
                         return Ok(());
                     }
-                    Delivery::Absent(permissions) => replacement = permissions,
-                    Delivery::WaitForExit => return Err(slow()),
+                    Delivery::Absent {
+                        permissions,
+                        pin: found,
+                    } => {
+                        replacement = permissions;
+                        if found.is_some() {
+                            pin = found;
+                        }
+                    }
+                    Delivery::WaitForExit { .. } => return Err(slow()),
                 }
             }
             let saved = self
-                .saved("--clear-stopped")
+                .saved_pinned("--clear-stopped", pin.as_ref())
                 .map_err(|failure| Failure::Failed(then_start(failure.text())))?;
             match saved {
                 Saved::Busy => thread::sleep(POLL),
-                _ => return self.join_using(replacement).map(drop),
+                _ => {
+                    if let Some(pin) = pin.as_ref() {
+                        self.pin_matches(pin)?;
+                    }
+                    return self.join_using(replacement, pin).map(drop);
+                }
             }
         }
         Err(slow())
@@ -1121,16 +1296,26 @@ impl Service {
         };
         let mut waiting = false;
         let mut deadline = None;
+        let mut pin = None;
         loop {
             if !waiting {
                 match self.tell(Command::End, useless)? {
                     Delivery::Answered => return Ok(true),
-                    Delivery::WaitForExit => waiting = true,
-                    Delivery::Absent(_) => (),
+                    Delivery::WaitForExit { pin: found } => {
+                        waiting = true;
+                        if found.is_some() {
+                            pin = found;
+                        }
+                    }
+                    Delivery::Absent { pin: found, .. } => {
+                        if found.is_some() {
+                            pin = found;
+                        }
+                    }
                 }
             }
             let deadline = *deadline.get_or_insert_with(|| Instant::now() + DEADLINE);
-            match self.saved("--set-stopped")? {
+            match self.saved_pinned("--set-stopped", pin.as_ref())? {
                 Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
                 Saved::Busy => return Err(slow()),
                 Saved::Unused => return Ok(false),

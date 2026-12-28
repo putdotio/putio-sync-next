@@ -660,15 +660,20 @@ fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
     let (paused_tx, paused_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        super::mark_stop_until(&root, expected, move || {
-            paused_tx
-                .send(())
-                .map_err(|_| io::Error::other("pause receiver closed"))?;
-            go_rx
-                .recv()
-                .map_err(|_| io::Error::other("resume sender closed"))?;
-            Ok(())
-        })
+        super::mark_stop_until(
+            &root,
+            expected,
+            move || {
+                paused_tx
+                    .send(())
+                    .map_err(|_| io::Error::other("pause receiver closed"))?;
+                go_rx
+                    .recv()
+                    .map_err(|_| io::Error::other("resume sender closed"))?;
+                Ok(())
+            },
+            || Ok(()),
+        )
     });
     assert!(
         paused_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
@@ -688,6 +693,82 @@ fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
         fs::metadata(dir.path().join("owner.lock"))?.len(),
         33,
         "the pending Stop marker was not written"
+    );
+    let reopened = Profile::open(dir.path())?;
+    assert!(
+        reopened.runtime()?.1,
+        "the pending marker did not save Stop"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mark_stop_marks_when_the_old_owner_exits_before_the_contention_check() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    drop(Profile::open(dir.path())?);
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("owner.lock"))?;
+    holder.lock()?;
+    let mut owner = Command::new("sleep").arg("30").spawn()?;
+    let pid = i32::try_from(owner.id()).map_err(io::Error::other)?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    let start = fields
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let expected = crate::profile::MarkStop {
+        peer: pid,
+        peer_start: Some(start),
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let root = dir.path().to_owned();
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut holder = Some(holder);
+        super::mark_stop_until(
+            &root,
+            expected,
+            || Ok(()),
+            move || {
+                blocked_tx
+                    .send(())
+                    .map_err(|_| io::Error::other("blocked receiver closed"))?;
+                go_rx
+                    .recv()
+                    .map_err(|_| io::Error::other("resume sender closed"))?;
+                owner.kill()?;
+                owner.wait()?;
+                drop(holder.take());
+                Ok(())
+            },
+        )
+    });
+    assert!(
+        blocked_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "mark_stop did not reach the contention boundary"
+    );
+    go_tx.send(()).map_err(io::Error::other)?;
+    handle.join().unwrap()?;
+    assert_eq!(
+        fs::metadata(dir.path().join("owner.lock"))?.len(),
+        33,
+        "the old owner's normal exit was mistaken for a replacement"
     );
     let reopened = Profile::open(dir.path())?;
     assert!(

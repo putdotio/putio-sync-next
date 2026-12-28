@@ -217,6 +217,15 @@ fn main() -> std::process::ExitCode {
         {
             let _ = sync_client::NO_PIDFD_SIGNAL.set(true);
         }
+        if std::env::var_os("SYNC_LAB_SIGNAL_FAILURE")
+            .is_some_and(|value| value.to_str() != Some("0"))
+        {
+            let _ = sync_client::SIGNAL_FAILURE.set(true);
+        }
+        if std::env::var_os("SYNC_LAB_SIGNAL_GONE").is_some_and(|value| value.to_str() != Some("0"))
+        {
+            let _ = sync_client::SIGNAL_GONE.set(true);
+        }
         let _ = putio_sync::autostart::LABEL.set(sync_lab::installed::LABEL);
         let args: Vec<_> = std::env::args().skip(1).collect();
         match args.as_slice() {

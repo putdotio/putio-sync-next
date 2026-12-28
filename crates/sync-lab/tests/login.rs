@@ -55,19 +55,26 @@ fn lingers() -> io::Result<bool> {
 }
 
 impl Login {
+    /// The exports that the login service cannot pass on.
+    fn lab_exports(&self) -> String {
+        let mut exports = String::new();
+        for (name, value) in self.sync.command("sync-daemon").get_envs() {
+            let value = value.unwrap_or_default().to_string_lossy();
+            let name = name.to_string_lossy();
+            if name.starts_with("SYNC_LAB") {
+                exports.push_str(&format!("export {name}='{value}'\n"));
+            }
+        }
+        exports
+    }
+
     /// The login service passes no lab settings on, so a script next to the client adds them.
     fn wrap(&self) -> io::Result<()> {
         let daemon = self.sync.root.join("sync-daemon");
         let real = self.sync.root.join("sync-daemon-real");
         fs::rename(&daemon, &real)?;
         let mut script = "#!/bin/sh\n".to_owned();
-        for (name, value) in self.sync.command("sync-daemon").get_envs() {
-            let value = value.unwrap_or_default().to_string_lossy();
-            let name = name.to_string_lossy();
-            if name.starts_with("SYNC_LAB") {
-                script.push_str(&format!("export {name}='{value}'\n"));
-            }
-        }
+        script.push_str(&self.lab_exports());
         let real = real.display();
         script.push_str(&format!("exec '{real}' \"$@\"\n"));
         fs::write(&daemon, script)?;
@@ -219,7 +226,8 @@ impl Login {
         let client = root.join("putio-sync").display().to_string();
         let real = root.join("sync-daemon-real");
         let script = format!(
-            "#!/bin/sh\n[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" {version}\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{}[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" {version}\nexec '{}' \"$@\"\n",
+            self.lab_exports(),
             real.display()
         );
         let daemon = root.join("sync-daemon");
@@ -259,7 +267,8 @@ impl Login {
         let daemon = root.join("sync-daemon");
         let original = fs::read(&daemon)?;
         let script = format!(
-            "#!/bin/sh\n[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{}[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
+            self.lab_exports(),
             real.display()
         );
         fs::write(&daemon, script)?;

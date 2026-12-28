@@ -4,6 +4,7 @@ use crate::filenames::{Directory, Mapping};
 use crate::folders::{Age, Installed, Stamp};
 use crate::planner::{Baseline, Receipt, Verified, Version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rustix::fs::{Mode, OFlags, openat};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -516,8 +517,95 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
     Ok(())
 }
 
+fn pinned_changed() -> io::Error {
+    io::Error::other(
+        "The profile moved or changed while Sync was finishing. The other profile was left alone. Run \"putio-sync status\", then try again.",
+    )
+}
+
+pub(super) fn check_pinned(root: &Path, pin: super::ProfilePin) -> io::Result<()> {
+    let directory = std::fs::symlink_metadata(root).map_err(|_| pinned_changed())?;
+    if !directory.is_dir()
+        || (directory.dev(), directory.ino()) != (pin.profile_dev, pin.profile_ino)
+    {
+        return Err(pinned_changed());
+    }
+    let lock = std::fs::symlink_metadata(root.join("owner.lock")).map_err(|_| pinned_changed())?;
+    if !lock.is_file() || (lock.dev(), lock.ino()) != (pin.lock_dev, pin.lock_ino) {
+        return Err(pinned_changed());
+    }
+    Ok(())
+}
+
+fn own_pinned(root: &Path, pin: super::ProfilePin) -> io::Result<File> {
+    let directory = File::open(root).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            pinned_changed()
+        } else {
+            error
+        }
+    })?;
+    let directory_meta = directory.metadata()?;
+    if !directory_meta.is_dir()
+        || (directory_meta.dev(), directory_meta.ino()) != (pin.profile_dev, pin.profile_ino)
+    {
+        return Err(pinned_changed());
+    }
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(pinned_changed());
+    }
+    let path = root.join("owner.lock");
+    let file = openat(
+        &directory,
+        "owner.lock",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|error| {
+        let error: io::Error = error.into();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            pinned_changed()
+        } else {
+            super::name_closed(&path, error)
+        }
+    })?;
+    let file = File::from(file);
+    let meta = file.metadata()?;
+    check_file(&path, &meta)?;
+    if (meta.dev(), meta.ino()) != (pin.lock_dev, pin.lock_ino) {
+        return Err(pinned_changed());
+    }
+    super::lock(&file)?;
+    check_pinned(root, pin)?;
+    Ok(file)
+}
+
+pub(super) fn saved_stop_pinned(
+    root: &Path,
+    pin: super::ProfilePin,
+    change: Option<bool>,
+) -> io::Result<bool> {
+    let owner = own_pinned(root, pin)?;
+    saved_stop_checked(root, &owner, change, Some(pin))
+}
+
 /// Read the saved stop, after `change`. The caller owns the profile.
 pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io::Result<bool> {
+    saved_stop_checked(root, owner, change, None)
+}
+
+fn saved_stop_checked(
+    root: &Path,
+    owner: &File,
+    change: Option<bool>,
+    pin: Option<super::ProfilePin>,
+) -> io::Result<bool> {
     let path = root.canonicalize()?.join("runtime.sqlite");
     super::check_place(&path)?;
     let db = Connection::open_with_flags(
@@ -526,6 +614,9 @@ pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io:
     )
     .map_err(sql)?;
     db.execute_batch(DURABLE).map_err(sql)?;
+    if let Some(pin) = pin {
+        check_pinned(root, pin)?;
+    }
     let named = "SELECT count(*) FROM sqlite_schema WHERE name='runtime'";
     let tables: i64 = db.query_row(named, [], |row| row.get(0)).map_err(sql)?;
     if tables == 0 {
@@ -691,22 +782,33 @@ pub(super) fn verify_stop(root: &Path, expected: super::MarkStop) -> io::Result<
 /// Mark the profile lock for a later owner while holding exclusive ownership of
 /// the profile. Never write into a lock another service owns.
 pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()> {
-    mark_stop_until(root, expected, || Ok(()))
+    mark_stop_until(root, expected, || Ok(()), || Ok(()))
 }
 
 fn mark_stop_until(
     root: &Path,
     expected: super::MarkStop,
     pause: impl FnOnce() -> io::Result<()>,
+    blocked: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let lock = StopLock::open(root, expected)?;
     let deadline = Instant::now() + STOP_WAIT;
+    let mut blocked = Some(blocked);
     loop {
         match lock.file.try_lock() {
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) => {
+                if let Some(blocked) = blocked.take() {
+                    blocked()?;
+                }
                 if !peer_alive(expected) {
-                    return Err(replaced());
+                    // The old owner could have exited after try_lock returned
+                    // WouldBlock. Only a held lock after that can be a replacement.
+                    match lock.file.try_lock() {
+                        Ok(()) => break,
+                        Err(std::fs::TryLockError::WouldBlock) => return Err(replaced()),
+                        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                    }
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::other(
