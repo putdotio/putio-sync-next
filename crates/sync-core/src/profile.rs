@@ -19,8 +19,8 @@ mod review;
 pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
 pub use operation::{
-    EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal, RemoteDecision, Rescan,
-    Retry, Source, Started, Survey, upload,
+    CheckedFile, EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal,
+    RemoteDecision, Rescan, Retry, SettingsRead, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
 pub use review::{Review, Reviewed, Waiting};
@@ -973,8 +973,6 @@ impl Profile {
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
-        // This does not write config.toml, so an edit can wait.
-        let _ = self.refresh();
         let (settings, statuses) = self.folder_status(catalog)?;
         let status = statuses
             .into_iter()
@@ -986,12 +984,14 @@ impl Profile {
             }
             catalog.check_locations(&settings)?;
         }
-        if paused == status.paused {
-            return Ok(());
-        }
-        if paused {
+        if paused && !status.paused {
             let account = catalog.account();
             self.return_files(|of| of.account == account && of.pair == name)?;
+        }
+        // Taking an edit advances the revision. Wait until no reader can defer this command.
+        let _ = self.refresh();
+        if paused == status.paused {
+            return Ok(());
         }
         let mut bindings = self.bindings.clone();
         bindings.pause(catalog.account(), name, paused)?;
@@ -1237,6 +1237,23 @@ impl Profile {
         {
             return Err(stale());
         }
+        let checked = self.check_change(catalog, &proposal);
+        if let Err(error) = checked {
+            if SettingsRead::needed(&error) {
+                self.proposals.push_back(proposal);
+            }
+            return Err(error);
+        }
+        if proposal.text == self.active {
+            return Ok(());
+        }
+        let bindings = proposal.preview.bind(&self.root)?;
+        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
+        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+    }
+
+    fn check_change(&mut self, catalog: Option<&Catalog>, proposal: &Proposal) -> io::Result<()> {
+        let stale = || io::Error::other(EXPIRED);
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
             let mut current = self.inspect(catalog, &proposal.text, proposal.change)?;
@@ -1248,10 +1265,7 @@ impl Profile {
         if proposal.text == self.active {
             return Ok(());
         }
-        self.return_changed(&proposal.text)?;
-        let bindings = proposal.preview.bind(&self.root)?;
-        let saved = self.save(proposal.observed, proposal.text, bindings, observe);
-        saved.map_err(|error| unwritten(SAVE, &self.root, error))
+        self.return_changed(&proposal.text)
     }
 
     /// Return the user's files before these settings change their pairs.

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Settings, Stamp, Subfolder,
+    Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Seen, Settings, Stamp, Subfolder,
     Successor, Tally, create_folders, destination_parent, first_missing, is_waiting, nonce,
     root_was_missing, tally,
 };
@@ -20,6 +20,83 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// A settings change needs this file checked before it can continue.
+#[derive(Debug)]
+pub struct SettingsRead {
+    directory: File,
+    name: String,
+    expected: (u64, u64, Stamp),
+}
+
+impl std::fmt::Display for SettingsRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sync is checking a local file before changing settings.")
+    }
+}
+
+impl std::error::Error for SettingsRead {}
+
+pub struct CheckedFile(Reading);
+
+impl SettingsRead {
+    pub(in crate::profile) fn needed(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    pub fn check(self, cancelled: impl Fn() -> bool) -> io::Result<CheckedFile> {
+        use std::os::unix::fs::MetadataExt;
+
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let changed = || io::Error::other("A local file changed while Sync checked it.");
+        let mut file = open_file(&self.directory, &self.name)?;
+        let meta = file.metadata()?;
+        let stamp = Stamp::of(&rustix::fs::fstat(&file)?).ok_or_else(changed)?;
+        if (meta.dev(), meta.ino(), stamp) != self.expected {
+            return Err(changed());
+        }
+        let read = Reading::of(&mut file, cancelled)?.ok_or_else(changed)?;
+        if read.stamp != stamp || !read.describes(&self.directory, &self.name)? {
+            return Err(changed());
+        }
+        Ok(CheckedFile(read))
+    }
+}
+
+impl Profile {
+    /// An interrupted update has at most a stage, backup and target. A preview can
+    /// recheck only as many other arrivals as the cache can hold at once.
+    pub fn settings_read_limit(&self) -> usize {
+        3 * self.journal.pending_requests().count() + Seen::CAPACITY
+    }
+
+    pub fn checked_file(&self, file: CheckedFile) {
+        self.seen.learn(file.0);
+    }
+
+    pub(in crate::profile) fn settings_receipt(
+        &self,
+        dir: &File,
+        name: &str,
+    ) -> io::Result<Option<Receipt>> {
+        match self.seen.known(dir, name) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let Some(expected) = Seen::identity(dir, name)? else {
+                    return Err(error);
+                };
+                let read = SettingsRead {
+                    directory: dir.try_clone()?,
+                    name: name.to_owned(),
+                    expected,
+                };
+                Err(io::Error::new(io::ErrorKind::WouldBlock, read))
+            }
+            result => result,
+        }
+    }
+}
 
 /// How many staged files one step deletes. Each one syncs a folder and the journal.
 const DELETIONS: usize = 4;
@@ -387,7 +464,7 @@ impl Profile {
             for next in survey.next {
                 if let Next::Resume(id) = next {
                     let op = self.operation(account, &id)?;
-                    for mut file in self.unread_files(&op) {
+                    for mut file in self.unread_files(&op)? {
                         if let Some(reading) = Reading::of(&mut file, || false)? {
                             self.seen.learn(reading);
                         }
@@ -919,10 +996,20 @@ impl Profile {
                 continue;
             }
             let (path, claimed) = (op.local_path(), op.claimed());
-            if claimed && self.waits_for_reads(&op) {
-                continue;
+            if claimed {
+                match self.waits_for_reads(&op) {
+                    Ok(true) => continue,
+                    Err(error) => {
+                        eprintln!("Cannot check {}: {error}", path.display());
+                        continue;
+                    }
+                    Ok(false) => (),
+                }
             }
             if claimed && let Err(error) = self.running().and_then(|()| self.undo(op)) {
+                if SettingsRead::needed(&error) {
+                    return Err(error);
+                }
                 eprintln!("Cannot undo the update of {}: {error}", path.display());
                 continue;
             }
@@ -950,7 +1037,13 @@ impl Profile {
             if op.resumable_download() && op.claimed() {
                 let (path, edited) = (op.local_path(), self.holds_backup(&op));
                 let directory = op.directory.clone();
+                if edited && let Err(error) = self.return_backup(&op) {
+                    eprintln!("Cannot return {}: {error}", path.display());
+                }
                 if let Err(error) = self.end(op, true) {
+                    if SettingsRead::needed(&error) {
+                        return Err(error);
+                    }
                     // Without its pair, nothing would return this file later.
                     if edited && is_waiting(&error) && leaves(&directory) {
                         return Err(error);
@@ -989,8 +1082,8 @@ impl Profile {
             return Ok(false);
         };
         let file = op.receipt().ok_or_else(stale)?;
-        let kept = self.seen.receipt(&scratch, &op.backup())?;
-        if self.seen.receipt(dir, &op.mapping.local)? != Some(file)
+        let kept = self.settings_receipt(&scratch, &op.backup())?;
+        if self.settings_receipt(dir, &op.mapping.local)? != Some(file)
             || kept.is_some_and(|kept| op.change != Change::Replace(kept))
         {
             return Ok(false);
@@ -1024,9 +1117,10 @@ impl Profile {
     }
 
     /// The files that an undo compares and nobody has read since the start. A worker reads them.
-    /// Without the files that cannot be opened: the undo reports these, and reads nothing.
-    pub(super) fn unread_files(&self, op: &Operation) -> Vec<File> {
-        let find = || -> io::Result<Vec<File>> {
+    /// Check every readable file before reporting one that cannot be opened.
+    pub(super) fn unread_files(&self, op: &Operation) -> io::Result<Vec<File>> {
+        let mut failed = None;
+        let mut find = || -> io::Result<Vec<File>> {
             let settings = Self::saved_settings(&self.active, op.directory.account)?;
             if self.bound(op, &settings)? != Some(Mode::Download) {
                 return Ok(Vec::new());
@@ -1036,29 +1130,36 @@ impl Profile {
                 return Ok(Vec::new());
             };
             let mut files = Vec::new();
-            for (dir, name) in [
-                (&scratch, &op.stage()),
-                (&scratch, &op.backup()),
-                (&dir, &op.mapping.local),
+            for (dir, name, target) in [
+                (&scratch, &op.stage(), false),
+                (&scratch, &op.backup(), false),
+                (&dir, &op.mapping.local, true),
             ] {
-                if self.seen.unread(dir, name)?
-                    && let Ok(file) = open_file(dir, name)
-                {
-                    files.push(file);
+                if self.seen.unread(dir, name)? {
+                    match open_file(dir, name) {
+                        Ok(file) => files.push(file),
+                        // Before either move, the target helps republish but cannot block undo.
+                        Err(_) if target && !self.left_stage(op) && !self.holds_backup(op) => (),
+                        Err(error) => failed = Some(error),
+                    }
                 }
             }
             Ok(files)
         };
-        find().unwrap_or_default()
+        let files = find().unwrap_or_default();
+        match failed {
+            Some(error) if files.is_empty() => Err(error),
+            _ => Ok(files),
+        }
     }
 
     /// Whether a worker must read files before an undo. The user's own file does not wait for
     /// that, because the worker can wait for put.io.
-    fn waits_for_reads(&self, op: &Operation) -> bool {
+    fn waits_for_reads(&self, op: &Operation) -> io::Result<bool> {
         if let Err(error) = self.running().and_then(|()| self.return_backup(op)) {
             eprintln!("Cannot return {}: {error}", op.local_path().display());
         }
-        !self.unread_files(op).is_empty()
+        Ok(!self.unread_files(op)?.is_empty())
     }
 
     /// Move the previous version back when no file has its name.
@@ -1103,10 +1204,17 @@ impl Profile {
                     found.reading = true;
                     continue;
                 }
-                if self.waits_for_reads(&op) {
-                    found.reading = true;
-                    found.unread.push(id);
-                    continue;
+                match self.waits_for_reads(&op) {
+                    Ok(true) => {
+                        found.reading = true;
+                        found.unread.push(id);
+                        continue;
+                    }
+                    Err(error) => {
+                        found.stuck.push((id, error));
+                        continue;
+                    }
+                    Ok(false) => (),
                 }
                 match self.undo(op) {
                     Ok(()) => found.changed = true,
@@ -1214,25 +1322,32 @@ impl Profile {
             ))
         };
         let saved = match old {
-            Some(_) => self.seen.receipt(&scratch, &backup)?,
+            Some(_) => self.settings_receipt(&scratch, &backup)?,
             None => None,
         };
-        let mut staged = self.seen.receipt(&scratch, &stage)?;
+        let mut staged = self.settings_receipt(&scratch, &stage)?;
         if staged.is_some() && staged != file {
             return Err(edited(&stage));
         }
-        if leaving && staged.is_none() && saved.is_some() && self.seen.receipt(dir, target)? == file
+        if leaving
+            && staged.is_none()
+            && saved.is_some()
+            && self.settings_receipt(dir, target)? == file
         {
             move_exclusive(dir, target, &scratch, &stage)?;
-            self.seen.moved(&scratch, &stage)?;
-            staged = self.seen.receipt(&scratch, &stage)?;
-            if staged != file {
+            let moved = self
+                .seen
+                .moved(&scratch, &stage)
+                .and_then(|()| self.seen.known(&scratch, &stage));
+            if moved.as_ref().is_ok_and(|found| *found == file) {
+                staged = file;
+            } else {
                 move_exclusive(&scratch, &stage, dir, target)?;
-                staged = None;
+                moved?;
             }
         }
         if saved.is_some() {
-            if self.seen.receipt(dir, target)?.is_none() {
+            if self.settings_receipt(dir, target)?.is_none() {
                 self.move_back(&scratch, op, dir)?;
             } else if saved != old {
                 return Err(edited(&backup));

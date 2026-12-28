@@ -140,7 +140,7 @@ impl Owner {
 
     /// Preview the folder changes in the settings file.
     pub(super) async fn edits(&mut self, profile: &mut Profile) -> io::Result<Answer> {
-        let text = match profile.waiting()? {
+        let text = match crate::service::settings::retry(profile, Profile::waiting).await? {
             Waiting::Nothing => return Ok(Answer::Unchanged),
             Waiting::Missing => return Ok(Answer::Missing),
             Waiting::Folders(text) => text,

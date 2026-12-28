@@ -251,7 +251,7 @@ fn only_arrivals_of_sync_keep_a_preview() -> io::Result<()> {
             _ => (),
         }
         let before = pair.profile.active.clone();
-        let result = pair.profile.apply(&pair.catalog, &token, |_| Ok(()));
+        let result = pair.apply(&token);
         assert_eq!(result.is_ok(), applies, "{case}: {result:?}");
         assert_eq!(pair.profile.active != before, applies, "{case}");
     }

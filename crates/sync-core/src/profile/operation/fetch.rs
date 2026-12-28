@@ -282,7 +282,7 @@ impl Profile {
     ) -> io::Result<Started> {
         if op.resumable_download() && op.claimed() {
             self.running()?;
-            let mut files = self.unread_files(&op).into_iter();
+            let mut files = self.unread_files(&op)?.into_iter();
             let Some(stage) = files.next() else {
                 return self.undo_read(op).map(Started::Settled);
             };
@@ -388,7 +388,7 @@ impl Profile {
         }
         if current.resumable_download() && current.claimed() {
             self.running()?;
-            if !self.unread_files(&current).is_empty() {
+            if !self.unread_files(&current)?.is_empty() {
                 return Err(stale());
             }
             return self.undo_read(current);
