@@ -6,6 +6,7 @@
 //! component.
 
 mod enumeration;
+pub(crate) use enumeration::OriginalSurvey;
 pub use enumeration::SurveyScan;
 
 use super::catalog::Below;

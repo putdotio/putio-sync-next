@@ -77,9 +77,17 @@ struct Walk {
 pub struct SurveyScan {
     walk: Option<Walk>,
     ready: Option<Complete>,
+    // Keep the original move queue and interrupted-update errors on the owner.
+    // The second checked poll supplies evidence only for removals.
+    pub(crate) confirming: Option<Box<OriginalSurvey>>,
     generation: Option<(u64, u64)>,
     listing: Weak<Catalog>,
     pair: String,
+}
+
+pub(crate) struct OriginalSurvey {
+    pub scan: Poll,
+    pub stuck: Vec<(String, io::Error)>,
 }
 
 impl SurveyScan {
@@ -125,6 +133,7 @@ impl SurveyScan {
         if self.generation != generation {
             self.walk = None;
             self.ready = None;
+            self.confirming = None;
             self.generation = generation;
         }
         self.receive(Duration::ZERO)

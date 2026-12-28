@@ -274,6 +274,174 @@ fn wait(reason: &str, ready: impl Fn() -> bool) {
     }
 }
 
+fn removed(lab: &Lab, id: u64) -> io::Result<u64> {
+    let db = rusqlite::Connection::open_with_flags(
+        lab.profile().join("runtime.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(io::Error::other)?;
+    db.query_row(
+        "SELECT count(*) FROM operations
+         WHERE json_extract(CAST(data AS TEXT), '$.mapping.id') = ?1
+         AND json_type(CAST(data AS TEXT), '$.outcome.Removed') IS NOT NULL",
+        [id],
+        |row| row.get(0),
+    )
+    .map_err(io::Error::other)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Return {
+    Deleted,
+    Original,
+    Copy,
+    DuringWalk,
+}
+
+fn during_confirmation(pass: u64, outcome: Return) -> io::Result<()> {
+    let Pairs {
+        mut lab,
+        pairs,
+        gate,
+    } = setup(2)?;
+    let (remote, local) = &pairs[0];
+    let file = local.join("tracked");
+    let id = lab
+        .cloud
+        .library(|library| library.file(*remote, "tracked", 1024));
+    let moving = lab
+        .cloud
+        .library(|library| library.file(*remote, "old", 2048));
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    wait("no tracked files", || {
+        file.exists() && local.join("old").exists()
+    });
+    let inode = identity(&local.join("old"))?;
+    let original = fs::read(&file)?;
+    let settled = |daemon: &Daemon, state| {
+        daemon
+            .call(Command::Snapshot)
+            .unwrap()
+            .folders
+            .unwrap()
+            .pairs
+            .iter()
+            .any(|p| p.name == "p0" && p.state == Some(state))
+    };
+    wait("download was not recorded", || {
+        settled(&daemon, sync_client::State::UpToDate)
+    });
+    daemon.kill()?;
+    lab.cloud.library(|library| library.rename(moving, "new"))?;
+    let away = gate.with_extension("away");
+    if outcome != Return::Deleted {
+        fs::rename(&file, &away)?;
+    } else {
+        fs::remove_file(&file)?;
+    }
+    fs::write(&gate, format!("walks:{}", identity(local)?))?;
+    for n in 1..pass {
+        fs::write(gate.with_extension(format!("release-{n}")), "")?;
+    }
+    let daemon = lab.signing_in(&lab.cloud.token())?;
+    let passes = || {
+        gate.with_extension("passes")
+            .metadata()
+            .map_or(0, |m| m.len())
+    };
+    wait("no deletion confirmation", || passes() == pass);
+    let call = |command| {
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let daemon = &daemon;
+            scope.spawn(move || {
+                let _ = send.send(daemon.call(command));
+            });
+            let answer = receive.recv_timeout(Duration::from_secs(1));
+            if answer.is_err() {
+                fs::remove_file(&gate)?;
+            }
+            answer.expect("command waited for deletion confirmation")
+        })
+    };
+    assert!(!call(Command::Snapshot)?.stopped);
+    let expected = lab.cloud.library(|library| {
+        let id = library.file(pairs[1].0, "healthy", 1024);
+        library.bytes(id)
+    })?;
+    call(Command::Retry {
+        account: ACCOUNT,
+        name: "p1".into(),
+    })?;
+    let healthy = pairs[1].1.join("healthy");
+    wait("healthy pair waited for deletion confirmation", || {
+        healthy.exists()
+    });
+    assert!(fs::read(healthy)? == expected);
+    assert_eq!(identity(&local.join("old"))?, inode);
+    assert!(!local.join("new").exists());
+    if matches!(outcome, Return::Original | Return::Copy) {
+        assert!(call(Command::Stop)?.stopped);
+        assert_eq!(removed(&lab, id)?, 0);
+        assert!(!call(Command::Start)?.stopped);
+        // Let the cancelled walk observe the deletion. Only the next walk
+        // should see the file return, so reusing that result would be visible.
+        fs::write(gate.with_extension(format!("release-{pass}")), "")?;
+        wait("no fresh walk after Start", || passes() == pass + 1);
+        if outcome == Return::Copy {
+            fs::write(&file, &original)?;
+        } else {
+            fs::rename(&away, &file)?;
+        }
+    } else if outcome == Return::DuringWalk {
+        fs::rename(&away, &file)?;
+    }
+    fs::remove_file(&gate)?;
+    let state = if outcome == Return::Copy {
+        // The new inode conflicts with the saved local file.
+        sync_client::State::UpToDateWithProblems
+    } else {
+        sync_client::State::UpToDate
+    };
+    wait("survey did not finish", || {
+        local.join("new").exists() && settled(&daemon, state)
+    });
+    assert!(call(Command::Stop)?.stopped);
+    assert_eq!(identity(&local.join("new"))?, inode);
+    assert_eq!(removed(&lab, id)?, u64::from(outcome == Return::Deleted));
+    if outcome != Return::Deleted {
+        assert!(fs::read(file)? == original);
+    } else {
+        assert!(!file.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn third_walk_allows_stop_and_start_before_it_returns() -> io::Result<()> {
+    during_confirmation(3, Return::Original)?;
+    during_confirmation(3, Return::Copy)
+}
+
+#[test]
+fn fourth_walk_allows_stop_and_start_before_it_returns() -> io::Result<()> {
+    during_confirmation(4, Return::Original)?;
+    during_confirmation(4, Return::Copy)
+}
+
+#[test]
+fn resumed_confirmation_records_a_deletion_once() -> io::Result<()> {
+    during_confirmation(3, Return::Deleted)?;
+    during_confirmation(4, Return::Deleted)
+}
+
+#[test]
+fn a_file_returning_during_confirmation_is_not_deleted() -> io::Result<()> {
+    during_confirmation(3, Return::DuringWalk)?;
+    during_confirmation(4, Return::DuringWalk)
+}
+
 #[test]
 fn a_walk_after_open_leaves_commands_and_the_other_pair_free() -> io::Result<()> {
     let mut cloud = Library::new(227);

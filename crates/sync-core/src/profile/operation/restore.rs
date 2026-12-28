@@ -14,7 +14,27 @@ use std::io;
 
 const MISSING: Action = Action::ReviewMissing(Side::Local);
 
+pub(super) enum Confirmation {
+    Direct,
+    Unneeded,
+    Checked(Box<Poll>),
+}
+
 impl Poll {
+    /// Only the original poll queues move checks. A scheduled survey gets the
+    /// second poll before it starts changing records, even if a hint is pending.
+    pub(super) fn needs_confirmation(&self) -> bool {
+        self.items
+            .iter()
+            .filter(|i| i.action == MISSING)
+            .filter_map(|i| i.remote)
+            .any(|id| {
+                self.tracked
+                    .get(&id)
+                    .is_some_and(|place| !self.observed.holds(id, &place.file))
+            })
+    }
+
     pub(crate) fn cancelled_updates(&self) -> BTreeSet<u64> {
         self.restorable
             .iter()
@@ -123,7 +143,7 @@ impl Profile {
     pub(super) fn record_removals(
         &mut self,
         key: &[u8],
-        scan: &Poll,
+        (scan, confirmation): (&Poll, Confirmation),
         listing: &super::removals::Listing<'_>,
         gone: &Gone,
         read: &impl Fn() -> io::Result<Source>,
@@ -154,7 +174,13 @@ impl Profile {
         }
         observe(Boundary::ConfirmingRemoval)?;
         // Confirm the deletion without replacing the survey's queue of move checks.
-        let again = self.poll_file(catalog, &scan.baseline.directory.pair, None, (false, true))?;
+        let again = match confirmation {
+            Confirmation::Direct => {
+                self.poll_file(catalog, &scan.baseline.directory.pair, None, (false, true))?
+            }
+            Confirmation::Checked(again) => *again,
+            Confirmation::Unneeded => return Err(stale()),
+        };
         let missing = again.items.iter().map(|item| (item.remote, item));
         let missing: BTreeMap<_, _> = missing.collect();
         let account = catalog.account();
