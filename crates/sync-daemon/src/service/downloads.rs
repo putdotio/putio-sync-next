@@ -1563,7 +1563,14 @@ fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
     let Next::Resume(request) = next else {
         panic!("expected a download request");
     };
-    assert!(publish(&mut profile, 7, &request, &source, || false, |_| Ok(()))?);
+    assert!(publish(
+        &mut profile,
+        7,
+        &request,
+        &source,
+        || false,
+        |_| Ok(())
+    )?);
     let new = catalog(b"new")?;
     let source = Source::new(new.clone(), Default::default())?;
     let request = profile
