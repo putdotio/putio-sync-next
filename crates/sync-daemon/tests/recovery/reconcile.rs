@@ -1033,6 +1033,158 @@ fn migrate_claim(case: &Case, earlier: u32) -> io::Result<Owner> {
     Ok(next)
 }
 
+// Captured at 91372288 with stage_with interrupted after three bytes of 42u64.to_be_bytes().
+// Schema 2 wrote null for two-way pairs. Earlier records without a download field
+// used SHA-256 instead of CRC32 and are refused (journal::tests).
+fn schema_two_stream(case: &Case, download: Option<&str>) -> io::Result<Vec<u8>> {
+    // Bind the captured operation to this folder. Whole Linux profiles with
+    // device-number locations are refused separately. Scope compares JSON bytes.
+    let text = fs::read_to_string(case.root.join("sync.db"))?;
+    let (_, json) = text.split_once("\n\0").unwrap();
+    let checkpoint: serde_json::Value = serde_json::from_str(json)?;
+    let root = &checkpoint["bindings"]["7"]["films"]["root"];
+    let directory = Directory {
+        account: 7,
+        pair: "films".into(),
+        parent: 1,
+        root_marker: root["marker"].as_str().unwrap().into(),
+    };
+    let id = &root["id"];
+    let key = if cfg!(target_os = "macos") {
+        "volume_uuid"
+    } else {
+        "volume"
+    };
+    let identity = format!(r#"{{"{key}":{},"inode":{}}}"#, id[key], id["inode"]).into_bytes();
+    let scope = serde_json::to_vec(&(&directory, &identity))?;
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let stage = case.root.join(format!("{FIRST}.stage"));
+    fs::write(&stage, &42u64.to_be_bytes()[..3])?;
+    let data = serde_json::to_vec(&serde_json::json!({
+        "id": FIRST,
+        "directory": directory,
+        "mapping": {"id": 2, "remote": "movie.mp4", "local": "movie.mp4"},
+        "outcome": {"Allocated": stage.metadata()?.ino()},
+        "retry": null,
+        "identity": identity,
+        "download": download,
+        "subfolder": null,
+        "streamed": true,
+        "revision": 2,
+        "baseline": 0,
+        "local": [79,83,205,161,140,43,170,12,3,84,187,95,154,62,203,229,
+                  237,18,171,77,142,17,186,135,60,47,17,22,18,2,185,69],
+        "remote": [77,122,211,102,154,157,190,203,21,238,141,206,99,124,82,56,
+                   16,182,235,193,64,47,127,137,196,50,217,0,154,252,175,37],
+        "content": {"size": 8, "crc32": 3_197_703_871_u32},
+        "change": "Create",
+    }))?;
+    assert_eq!(
+        db.execute(
+            "INSERT INTO operations (id,scope,data,ambiguous,reserved,account,updated)
+             SELECT ?1,?2,?3,0,8,'7',cursor+1 FROM runtime",
+            rusqlite::params![FIRST, scope, data],
+        )
+        .unwrap(),
+        1
+    );
+    db.execute("UPDATE runtime SET cursor=cursor+1", [])
+        .unwrap();
+    Ok(data)
+}
+
+fn saved_data(case: &Case, request: &str) -> Vec<u8> {
+    Connection::open(case.root.join("runtime.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT data FROM operations WHERE id=?1",
+            [request],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn cancelling_a_schema_two_stream_leaves_the_competing_rescan_intact() -> io::Result<()> {
+    let case = Case::new()?;
+    let owner = case.pair()?;
+    case.files(&[(4, "other", b"next")])?;
+    let rescan = crash_download(&case, owner, "Verified")?;
+    let before = saved_data(&case, &rescan);
+    let stage = case.root.join(format!("{rescan}.stage"));
+    let inode = stage.metadata()?.ino();
+    // Recreate the overlap in SQLite: today's daemon rejects a second request.
+    case.files(&[(2, MOVIE, &42u64.to_be_bytes()), (4, "other", b"next")])?;
+    schema_two_stream(&case, Some("Explicit"))?;
+    let owner = case.start()?;
+    let cursor = case.call(Command::Snapshot)?.cursor;
+    assert_eq!(case.call(rescan_films())?.cursor, cursor);
+    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+    assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+    drop(owner);
+    assert_eq!(saved_data(&case, &rescan), before);
+    assert_eq!(stage.metadata()?.ino(), inode);
+    assert_eq!(fs::read(stage)?, b"next");
+    let _owner = case.start()?;
+    let finished = case.call(rescan_films())?.operation.unwrap();
+    assert_eq!(finished.request, rescan);
+    assert_eq!(finished.outcome, Outcome::Committed);
+    assert_eq!(case.local.join("other").metadata()?.ino(), inode);
+    assert_eq!(fs::read(case.local.join("other"))?, b"next");
+    assert!(!case.local.join(MOVIE).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn only_a_schema_two_rescan_resumes_after_migration() -> io::Result<()> {
+    use sync_core::profile::Profile;
+    for download in [None, Some("Explicit"), Some("Rescan")] {
+        let case = Case::new()?;
+        let mode = if download.is_none() {
+            "two-way"
+        } else {
+            "download"
+        };
+        drop(case.pair_with(mode)?);
+        let bytes = 42u64.to_be_bytes();
+        case.files(&[(2, MOVIE, &bytes)])?;
+        let automatic = download == Some("Rescan");
+        let saved = schema_two_stream(&case, download)?;
+        let stage = case.root.join(format!("{FIRST}.stage"));
+        let inode = stage.metadata()?.ino();
+        let target = case.local.join(MOVIE);
+        let owner = migrate_claim(&case, 2)?;
+        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+        drop(owner);
+        assert_eq!(saved_data(&case, FIRST), saved);
+        let pending = Profile::open(&case.root)?.interrupted_streams(7)?;
+        assert_eq!(pending, if automatic { vec![FIRST] } else { vec![] });
+        fs::write(case.root.join("range-download"), [])?;
+        fs::write(case.root.join("resume-downloads"), [])?;
+        let owner = case.start()?;
+        if automatic {
+            wait(|| target.try_exists())?;
+            assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+            assert_eq!(target.metadata()?.ino(), inode);
+            assert_eq!(fs::read(target)?, bytes);
+            drop(owner);
+            assert_eq!(case._fixture.finish()?.range_starts, [3]);
+        } else {
+            assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+            assert_eq!(case.status(op(FIRST, Step::Cancel))?, Outcome::Cancelled);
+            drop(owner);
+            let next = case.start()?;
+            assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Cancelled);
+            drop(next);
+            assert!(!target.try_exists()?);
+            assert_eq!(stage.metadata()?.ino(), inode);
+            assert_eq!(fs::read(stage)?, &bytes[..3]);
+            assert!(case._fixture.finish()?.range_starts.is_empty());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
     for earlier in [1, 3, 4, 5, 6] {
