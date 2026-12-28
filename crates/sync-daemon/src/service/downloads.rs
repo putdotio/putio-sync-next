@@ -520,6 +520,7 @@ struct Worker {
 }
 
 pub(super) struct Downloads {
+    moving: Option<sync_core::profile::MoveWake>,
     schedule: Option<Schedule>,
     hints: Option<Hints>,
     /// The account and settings revision that `pairs` belongs to.
@@ -551,6 +552,7 @@ impl Downloads {
     pub(super) fn new(schedule: Option<Schedule>) -> Self {
         Self {
             schedule: schedule.filter(|schedule| schedule.at_once > 0),
+            moving: None,
             hints: None,
             current: None,
             retry_orphans: false,
@@ -761,6 +763,13 @@ impl Downloads {
 
     /// Ready once a worker ended or a folder opened late.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self
+            .moving
+            .as_ref()
+            .is_some_and(|wake| wake.poll(cx).is_ready())
+        {
+            return Poll::Ready(());
+        }
         if folders::poll_returned(cx).is_ready() {
             return Poll::Ready(());
         }
@@ -810,6 +819,19 @@ impl Downloads {
         };
         let stopped = profile.runtime()?.1;
         let account = owner.account().filter(|_| !stopped);
+        if let Some((id, name, result)) = profile.settle_move(account) {
+            self.moving = None;
+            if account == Some(id)
+                && self.current.is_some_and(|(current, _)| current == id)
+                && let Some(pair) = self.pairs.get_mut(&name)
+            {
+                match result {
+                    Ok(()) => pair.survey = Some(Instant::now()),
+                    Err(error) => pair.pause(&name, "move a file", &error),
+                }
+            }
+            return Ok(NOW);
+        }
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
@@ -934,6 +956,7 @@ impl Downloads {
                     .get(&worker.pair)
                     .is_some_and(|pair| !pair.affected(worker.file, hints.as_ref()))
         });
+        self.moving = profile.move_wake();
         // A long comparison can consume the entire interval. Give this turn its one
         // start before the next listing replaces the plan. No command intervenes.
         if crossed {

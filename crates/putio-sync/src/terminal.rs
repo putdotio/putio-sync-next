@@ -327,7 +327,7 @@ fn watch(service: &Service) -> io::Result<()> {
                 let (since, why) = fresh.unwrap_or_else(|| {
                     let off = service.off();
                     let why = match off {
-                        Off::Stopped => off.text(),
+                        Off::Stopped(_) => off.text(),
                         Off::Because(_) => format!("{LOST}\n{}", visible(&off.text())),
                         Off::Idle | Off::Changing => LOST.into(),
                     };
@@ -587,7 +587,7 @@ fn task(args: &[String]) -> Result<Task, Failure> {
 fn turned_on(service: &Service, runs: &Runs) -> String {
     let (on, plan) = (autostart::ON, runs.plan());
     match service.status() {
-        Ok(Err(Off::Stopped)) => format!(
+        Ok(Err(Off::Stopped(_))) => format!(
             "{on} Sync is stopped, and stays off after a login too, until you run \"putio-sync start\"."
         ),
         Ok(Err(off)) => format!("{on} {}\n{plan}", off.text()),
@@ -632,10 +632,15 @@ fn execute(profile: Option<std::path::PathBuf>, args: &[String]) -> Result<(), F
                 _ => say(autostart::OFF),
             }
         }
-        Task::Stop if service.stop()? => {
-            say("Stopped. Sync stays off until you run \"putio-sync start\".")
+        Task::Stop => {
+            use crate::service::Stop;
+            let text = "Stopped. Sync stays off until you run \"putio-sync start\".";
+            match service.stop()? {
+                Stop::Saved(Some(notice)) => say(&format!("{text}\n{notice}")),
+                Stop::Saved(None) => say(text),
+                Stop::Unused => say("Sync was never started here, so there is nothing to stop."),
+            }
         }
-        Task::Stop => say("Sync was never started here, so there is nothing to stop."),
         Task::Status { json } => status(&service, json),
         Task::Problems { json } => problems(&service, json),
         Task::Snapshot => match service.status()? {

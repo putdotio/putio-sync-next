@@ -33,7 +33,7 @@ pub struct Service {
 /// Why no service answers.
 #[derive(Debug)]
 pub enum Off {
-    Stopped,
+    Stopped(Option<&'static str>),
     Idle,
     /// It ended with this reason.
     Because(String),
@@ -44,7 +44,10 @@ pub enum Off {
 impl Off {
     pub fn text(&self) -> String {
         match self {
-            Self::Stopped => "Sync is stopped. Run \"putio-sync start\".".into(),
+            Self::Stopped(notice) => {
+                let text = "Sync is stopped. Run \"putio-sync start\".";
+                notice.map_or_else(|| text.into(), |line| format!("{text} {line}"))
+            }
             Self::Idle => "Sync is not running. Run \"putio-sync start\".".into(),
             Self::Because(why) => format!("Sync is not running. {}", then_start(why)),
             Self::Changing => "Sync starts or ends now. Try again in a moment.".into(),
@@ -53,7 +56,7 @@ impl Off {
 }
 
 enum Saved {
-    Stopped,
+    Stopped(Option<&'static str>),
     Allowed,
     /// No service ever ran with this profile.
     Unused,
@@ -61,8 +64,21 @@ enum Saved {
     Busy,
 }
 
+pub enum Stop {
+    Unused,
+    Saved(Option<&'static str>),
+}
+
+pub fn move_notice(snapshot: &Snapshot) -> Option<&'static str> {
+    snapshot
+        .notice
+        .as_deref()
+        .filter(|text| text.lines().any(|line| line == sync_client::MOVE_PENDING))
+        .map(|_| sync_client::MOVE_PENDING)
+}
+
 enum Delivery {
-    Answered,
+    Answered(Option<&'static str>),
     Absent(Option<Permissions>),
     TimedOut,
 }
@@ -193,7 +209,7 @@ impl Service {
             useless
         });
         match told {
-            Ok(_) => Ok(Delivery::Answered),
+            Ok(snapshot) => Ok(Delivery::Answered(move_notice(&snapshot))),
             Err(error) if ends(&error) && error.kind() == io::ErrorKind::TimedOut => {
                 Ok(Delivery::TimedOut)
             }
@@ -274,11 +290,24 @@ impl Service {
         }
         let mut command = self.command(flag)?;
         // A Ctrl-C for the client must not look like an answer.
-        let output = command.process_group(0).stderr(Stdio::piped()).output();
+        let output = command
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
         let output = output.map_err(|error| failed(&reason(&error)))?;
         match output.status.code() {
-            Some(0) => Ok(Saved::Allowed),
-            Some(STOPPED) => Ok(Saved::Stopped),
+            Some(0) if flag != "--set-stopped" => Ok(Saved::Allowed),
+            Some(0 | STOPPED) => {
+                let notice = match output.stdout.trim_ascii() {
+                    b"" => None,
+                    line if line == sync_client::MOVE_PENDING.as_bytes() => {
+                        Some(sync_client::MOVE_PENDING)
+                    }
+                    _ => Some(sync_client::MOVE_UNKNOWN),
+                };
+                Ok(Saved::Stopped(notice))
+            }
             Some(UNUSED) => Ok(Saved::Unused),
             Some(OWNED) => Ok(Saved::Busy),
             _ => Err(self.told(&output.stderr)),
@@ -324,7 +353,7 @@ impl Service {
             return Err(self.log_says(log));
         }
         match self.saved("--is-stopped")? {
-            Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
+            Saved::Stopped(notice) => Err(Failure::Failed(Off::Stopped(notice).text())),
             _ => Ok(()),
         }
     }
@@ -583,7 +612,7 @@ impl Service {
         self.transfer(&login, permissions, runs).or_else(|mut failure| {
             if let Ok(Some(login)) = self.login() {
                 // The user stopped Sync in the meantime. That does not end the start at login.
-                if matches!(self.off(), Off::Stopped) {
+                if matches!(self.off(), Off::Stopped(_)) {
                     return Ok(login.runs());
                 }
                 failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
@@ -614,8 +643,8 @@ impl Service {
         let mut launched = false;
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if matches!(self.saved("--is-stopped"), Ok(Saved::Stopped)) {
-                return Err(Failure::Failed(Off::Stopped.text()));
+            if let Ok(Saved::Stopped(notice)) = self.saved("--is-stopped") {
+                return Err(Failure::Failed(Off::Stopped(notice).text()));
             }
             if !launched && let Err(permissions) = login.launch(handover) {
                 return self.join_alone(permissions);
@@ -734,7 +763,7 @@ impl Service {
             }
             match self.saved("--is-stopped")? {
                 Saved::Busy => (),
-                Saved::Stopped => {
+                Saved::Stopped(_) => {
                     link.step = Some(self.step()?);
                     if link.opens()? {
                         return Ok(Some(link));
@@ -764,7 +793,7 @@ impl Service {
             };
             if replacement.is_none() {
                 match self.tell(Command::Start, older)? {
-                    Delivery::Answered => {
+                    Delivery::Answered(_) => {
                         if let Some(login) = self.login()? {
                             login.repair(None);
                         }
@@ -786,7 +815,7 @@ impl Service {
     }
 
     /// Whether Sync ever ran here. It is off after this, also when it was off before.
-    pub fn stop(&self) -> Result<bool, Failure> {
+    pub fn stop(&self) -> Result<Stop, Failure> {
         let useless = |error: &io::Error| {
             [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
         };
@@ -795,7 +824,7 @@ impl Service {
         loop {
             if !timed_out {
                 match self.tell(Command::End, useless)? {
-                    Delivery::Answered => return Ok(true),
+                    Delivery::Answered(notice) => return Ok(Stop::Saved(notice)),
                     Delivery::TimedOut => timed_out = true,
                     Delivery::Absent(_) => (),
                 }
@@ -804,15 +833,16 @@ impl Service {
             match self.saved("--set-stopped")? {
                 Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
                 Saved::Busy => return Err(slow()),
-                Saved::Unused => return Ok(false),
-                _ => return Ok(true),
+                Saved::Unused => return Ok(Stop::Unused),
+                Saved::Stopped(notice) => return Ok(Stop::Saved(notice)),
+                Saved::Allowed => return Err(Failure::Failed("Cannot confirm Stop.".into())),
             }
         }
     }
 
     pub fn off(&self) -> Off {
         match self.saved("--is-stopped") {
-            Ok(Saved::Stopped) => Off::Stopped,
+            Ok(Saved::Stopped(notice)) => Off::Stopped(notice),
             Ok(Saved::Busy) => Off::Changing,
             Ok(_) => self.refused((0, 0)).map_or(Off::Idle, Off::Because),
             Err(failure) => Off::Because(failure.text().into()),

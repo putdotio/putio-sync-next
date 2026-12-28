@@ -80,6 +80,12 @@ fn many_files_follow_putio_while_commands_answer_and_after_a_kill() -> io::Resul
     let mut lab = Lab::new(DAEMON, library)?;
     lab.downloads = Some((4, HOUR));
     let local = lab.local("films")?;
+    // Kill during verification, after the reply is durable. The lost-reply case in
+    // move_wait exercises the opposite order, which cannot guarantee completion.
+    let gate = lab.profile().with_file_name("secrets.move");
+    let stop_at = ids.len() / 3;
+    let kill_at = ids.len() * 2 / 3;
+    fs::write(&gate, format!("batch {stop_at}"))?;
     let daemon = lab.headless(&lab.cloud.token())?;
     daemon.pair("films", &local, films)?;
     until(ids.len(), || Ok(files(&local)?.len()))?;
@@ -109,12 +115,17 @@ fn many_files_follow_putio_while_commands_answer_and_after_a_kill() -> io::Resul
     };
     look_again(&daemon)?;
     let start = Instant::now();
-    until(ids.len() / 3, || {
+    until(stop_at, || {
         timed(Command::Snapshot)?;
         arrived()
     })?;
+    let checking = |n| gate.with_extension(format!("checking-{n}")).try_exists();
+    until(1, || Ok(usize::from(checking(stop_at)?)))?;
     timed(Command::Stop)?;
     let stopped = arrived()?;
+    assert_eq!(stopped, stop_at);
+    fs::write(&gate, format!("batch {kill_at}"))?;
+    fs::write(gate.with_extension(format!("resume-{stop_at}")), [])?;
     println!(
         "{stopped} files in {:?}, slowest answer {slowest:?}",
         start.elapsed()
@@ -124,8 +135,22 @@ fn many_files_follow_putio_while_commands_answer_and_after_a_kill() -> io::Resul
     assert_eq!(arrived()?, stopped);
 
     daemon.call(Command::Start)?;
-    until(ids.len() * 2 / 3, &arrived)?;
+    until(kill_at, &arrived)?;
+    until(1, || Ok(usize::from(checking(kill_at)?)))?;
+    assert_eq!(arrived()?, kill_at);
     daemon.kill()?;
+    fs::remove_file(gate)?;
+    let db = rusqlite::Connection::open(lab.profile().join("runtime.sqlite"))
+        .map_err(io::Error::other)?;
+    let replies: (usize, usize) = db
+        .query_row(
+            "SELECT count(*), sum(returned) FROM scheduled_moves",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(io::Error::other)?;
+    assert_eq!(replies, (1, 1), "the killed move must have a saved reply");
+    drop(db);
     let start = Instant::now();
     let daemon = lab.headless(&lab.cloud.token())?;
     until(ids.len() - 1, &arrived)?;

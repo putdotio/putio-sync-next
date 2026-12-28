@@ -18,12 +18,35 @@ mod reads;
 mod review;
 pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
+pub use operation::moves::MoveWake;
 pub use operation::{
     CheckedFile, EditedVersion, Fetch, Fetched, Goal, Next, Operation, Outcome, Refusal,
     RemoteDecision, Rescan, Retry, SettingsRead, Source, Started, Survey, upload,
 };
 pub(crate) use reads::Unread;
 pub use review::{Review, Reviewed, Waiting};
+
+/// What the offline lab can observe around a checked rename.
+#[cfg(feature = "lab")]
+pub enum MoveEvent {
+    BeforeCheck,
+    Verifying,
+    BeforeRename,
+    BeforeReverse,
+    Returned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveState {
+    MissingReply,
+    Verifying,
+}
+
+pub struct MoveStatus<'a> {
+    pub state: MoveState,
+    pub from: &'a Path,
+    pub to: &'a Path,
+}
 
 const CONFLICT: &str = "A command and an edit saved config.toml at the same moment. Sync keeps the old settings. Put the text that you want in config.toml, then remove config.pending.";
 const EXPIRED: &str =
@@ -292,16 +315,22 @@ fn name_closed(path: &Path, error: io::Error) -> io::Error {
     }
 }
 
+/// What the CLI can show without a signed-in session.
+pub struct SavedStop {
+    pub stopped: bool,
+    pub pending_move: io::Result<bool>,
+}
+
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
-pub fn saved_stop(root: &Path) -> io::Result<bool> {
+pub fn saved_stop(root: &Path) -> io::Result<SavedStop> {
     let _owner = own_used(root)?;
     journal::saved_stop(root, None)
 }
 
 /// Save whether Sync stays stopped, without a daemon. `NotFound` when none ever ran here.
-pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
+pub fn save_stop(root: &Path, stopped: bool) -> io::Result<SavedStop> {
     let _owner = own_used(root)?;
-    journal::saved_stop(root, Some(stopped)).map(drop)
+    journal::saved_stop(root, Some(stopped))
 }
 
 fn own_used(root: &Path) -> io::Result<File> {
@@ -345,6 +374,8 @@ fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
 }
 
 pub struct Profile {
+    moving: Option<operation::moves::Worker>,
+    move_epoch: std::sync::atomic::AtomicU64,
     reads: reads::Reads,
     root: PathBuf,
     journal: journal::Journal,
@@ -491,8 +522,11 @@ impl Profile {
             let _ = writeln!(io::stderr(), "Cannot confirm SMB checkpoint: {error}");
         }
         let journal = journal::Journal::open(root, lock, observe)?;
+        journal.check_bindings(revision, &bindings)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
+            moving: None,
+            move_epoch: Default::default(),
             reads: reads::Reads::new(root.to_owned(), journal.digests(), held),
             root: root.to_owned(),
             journal,
@@ -572,6 +606,8 @@ impl Profile {
         self.journal.stop(stopped)?;
         self.reads.hold(stopped);
         if stopped {
+            self.move_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.cleaning.cancel();
         }
         Ok(())
@@ -645,6 +681,8 @@ impl Profile {
     }
 
     fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        self.journal.check_settings(&self.active, &text)?;
+        self.journal.check_bindings(self.revision, &bindings)?;
         self.end_restores_elsewhere()?;
         let revision = self
             .revision
@@ -825,6 +863,30 @@ impl Profile {
         Ok(pairs.collect())
     }
 
+    /// True until the owner can confirm the outcome of this pair's scheduled rename.
+    pub fn unresolved_move(&self, account: u64, pair: &str) -> bool {
+        self.move_status(account, pair).is_some()
+    }
+
+    /// Without a verified account the CLI may only disclose that a move is outstanding.
+    pub fn has_unresolved_moves(&self) -> bool {
+        self.journal.has_moves()
+    }
+
+    /// Relative names are private to the signed-in account and this pair.
+    pub fn move_status(&self, account: u64, pair: &str) -> Option<MoveStatus<'_>> {
+        let claim = self.journal.reserved_move(account, pair)?;
+        Some(MoveStatus {
+            state: if claim.returned {
+                MoveState::Verifying
+            } else {
+                MoveState::MissingReply
+            },
+            from: &claim.from,
+            to: &claim.to,
+        })
+    }
+
     /// Whether existing files are still being read.
     pub fn reading(&self) -> bool {
         self.reads.busy()
@@ -913,6 +975,7 @@ impl Profile {
         (alone, read): (bool, bool),
         mut scan: Option<&mut folders::SurveyScan>,
     ) -> io::Result<Option<folders::Poll>> {
+        self.journal.check_pair(catalog.account(), name)?;
         if let Some(worker) = scan.as_deref_mut()
             && !worker.ready(self.revision, self.runtime()?.0)?
         {
@@ -940,7 +1003,10 @@ impl Profile {
                 seen: &self.seen,
                 saved: &|scope, inode| self.reads.saved(scope, inode),
             },
-            |directory, identity| self.journal.baseline(directory, identity),
+            |directory, identity| {
+                self.journal.check_move(&directory, identity)?;
+                self.journal.baseline(directory, identity)
+            },
             |root, identity| self.history(catalog, root, identity, file, alone),
         )?;
         Ok(items)
@@ -994,6 +1060,7 @@ impl Profile {
         name: &str,
         paused: bool,
     ) -> io::Result<()> {
+        self.journal.check_pair(catalog.account(), name)?;
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
@@ -1277,6 +1344,7 @@ impl Profile {
     }
 
     fn check_change(&mut self, catalog: Option<&Catalog>, proposal: &Proposal) -> io::Result<()> {
+        self.journal.check_settings(&self.active, &proposal.text)?;
         let stale = || io::Error::other(EXPIRED);
         if proposal.change != Change::Remove {
             let catalog = catalog.ok_or_else(stale)?;
@@ -1294,6 +1362,7 @@ impl Profile {
 
     /// Return the user's files before these settings change their pairs.
     fn return_changed(&mut self, text: &str) -> io::Result<()> {
+        self.journal.check_settings(&self.active, text)?;
         let (now, next) = (parse(&self.active)?.2, parse(text)?.2);
         self.return_files(|of| {
             let [now, next] = [&now, &next].map(|all| all.get(&of.account)?.pairs.get(&of.pair));
@@ -1308,6 +1377,7 @@ impl Profile {
         mut bindings: Bindings,
         mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.journal.check_settings(&self.active, &text)?;
         self.clear_left()?;
         let leaving = self.bindings.leaving(&bindings, &parse(&self.active)?.2);
         let left = [&self.left[..], &leaving].concat();
@@ -1375,6 +1445,8 @@ impl Profile {
         bindings: Bindings,
         mut observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.journal.check_settings(&self.active, &next)?;
+        self.journal.check_bindings(self.revision, &bindings)?;
         parse(&next)?;
         let pending = self.root.join("config.pending");
         let path = self.root.join("config.toml");

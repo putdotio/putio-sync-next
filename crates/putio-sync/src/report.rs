@@ -109,7 +109,7 @@ impl From<Off> for Status {
         Self {
             format: FORMAT,
             sync: match off {
-                Off::Stopped => Sync::Stopped,
+                Off::Stopped(_) => Sync::Stopped,
                 Off::Idle | Off::Because(_) => Sync::NotRunning,
                 Off::Changing => Sync::Changing,
             },
@@ -125,7 +125,7 @@ impl From<Off> for Status {
 impl From<Snapshot> for Status {
     fn from(seen: Snapshot) -> Self {
         if seen.stopped {
-            return Off::Stopped.into();
+            return Off::Stopped(crate::service::move_notice(&seen)).into();
         }
         let signed_in = seen.account.is_some();
         let folders = seen.folders.filter(|_| signed_in);

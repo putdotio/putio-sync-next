@@ -1,5 +1,5 @@
-//! Files that follow their place on put.io. The rename needs no request in the journal: after a
-//! crash, the next scan finds the file at its new place and only records it.
+//! Scheduled moves must survive the loss of a syscall reply. Direct surveys retain their
+//! synchronous, observable recovery boundaries.
 
 use super::removals::Listing;
 use super::{Boundary, Profile, Source, stale, unattended};
@@ -7,6 +7,9 @@ use crate::filenames::Directory;
 use crate::folders::{
     Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
 };
+#[cfg(feature = "lab")]
+use crate::profile::MoveEvent;
+use crate::profile::journal::{Armed, MoveReservation};
 use crate::profile::reads::Digest;
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,12 +17,415 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::task::{Context, Poll as Ready, Waker};
 
 /// How many files one survey moves at most, so that commands and downloads get their turn.
 pub(super) const MOVES: usize = 16;
 
+#[cfg(feature = "lab")]
+static MOVE: std::sync::OnceLock<fn(u64, MoveEvent)> = std::sync::OnceLock::new();
+
+struct Location {
+    root: PathBuf,
+    bindings: crate::folders::Bindings,
+    settings: crate::folders::Settings,
+    claim: MoveReservation,
+    #[cfg(test)]
+    remote_error: Option<rustix::io::Errno>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static REMOTE_ERROR: std::cell::Cell<Option<rustix::io::Errno>> = const { std::cell::Cell::new(None) };
+}
+
+impl Location {
+    fn parents(&self) -> io::Result<[File; 2]> {
+        let claim = &self.claim;
+        let dir = self.bindings.recovery_root(
+            &self.root,
+            &self.settings,
+            &claim.root,
+            &claim.identity,
+        )?;
+        let old = descendant(&dir, claim.from.parent().ok_or_else(stale)?)?;
+        let new = descendant(&dir, claim.to.parent().ok_or_else(stale)?)?;
+        if [directory_key(&old)?, directory_key(&new)?] != claim.parents {
+            return Err(stale());
+        }
+        Ok([old, new])
+    }
+
+    fn names(&self) -> io::Result<(&str, &str)> {
+        fn leaf(path: &Path) -> io::Result<&str> {
+            path.file_name().and_then(|n| n.to_str()).ok_or_else(stale)
+        }
+        Ok((leaf(&self.claim.from)?, leaf(&self.claim.to)?))
+    }
+
+    fn rename(&self, [from, to]: [File; 2], stamp: Stamp) -> io::Result<Reply> {
+        let (name, target) = self.names()?;
+        #[cfg(feature = "lab")]
+        event(&self.claim, MoveEvent::BeforeRename);
+        let call = || renameat_with(&from, name, &to, target, RenameFlags::NOREPLACE);
+        #[cfg(test)]
+        let call = || self.remote_error.map_or_else(call, Err);
+        let result = call();
+        #[cfg(feature = "lab")]
+        event(&self.claim, MoveEvent::Returned);
+        match result {
+            Ok(()) => Ok(Reply::Moved),
+            Err(error) if self.definitive(error, &from, &to) => {
+                let error = crate::folders::write_error(error);
+                if self.unchanged(stamp)? {
+                    Ok(Reply::Unmoved(error))
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(crate::folders::write_error(error)),
+        }
+    }
+
+    fn unchanged(&self, stamp: Stamp) -> io::Result<bool> {
+        let [from, to] = self.parents()?;
+        let (name, target) = self.names()?;
+        let file = self.claim.expected;
+        let original = || is_file(&from, name, file.identity);
+        if original()? != Some(stamp) || crate::folders::receipt(&from, name)? != Some(file) {
+            return Ok(false);
+        }
+        self.parents()?;
+        Ok(original()? == Some(stamp) && absent(&to, target)?)
+    }
+
+    fn verify(&self) -> io::Result<Reply> {
+        let claim = &self.claim;
+        #[cfg(feature = "lab")]
+        event(claim, MoveEvent::Verifying);
+        let [from, to] = self.parents()?;
+        let (name, target) = self.names()?;
+        let file = claim.expected;
+        from.sync_all()?;
+        if claim.parents[0] != claim.parents[1] {
+            to.sync_all()?;
+        }
+        let stamp = is_file(&to, target, file.identity)?.ok_or_else(stale)?;
+        if crate::folders::receipt(&to, target)? != Some(file) {
+            return Err(stale());
+        }
+        self.parents()?;
+        if is_file(&to, target, file.identity)? != Some(stamp) || !absent(&from, name)? {
+            return Err(stale());
+        }
+        Ok(Reply::Verified(Digest {
+            scope: claim.identity.clone(),
+            inode: file.identity,
+            stamp,
+            content: file.content,
+        }))
+    }
+    // A network server can report a retry's error after committing the initial request.
+    fn definitive(&self, error: rustix::io::Errno, from: &File, to: &File) -> bool {
+        use rustix::io::Errno;
+        #[cfg(target_os = "linux")]
+        fn local(dir: &File) -> bool {
+            // ext2/3/4, XFS, Btrfs and tmpfs. In particular, exclude FUSE and overlay.
+            rustix::fs::fstatfs(dir).is_ok_and(|fs| {
+                matches!(
+                    fs.f_type as u32,
+                    0xef53 | 0x58465342 | 0x9123683e | 0x01021994
+                )
+            })
+        }
+        #[cfg(target_os = "macos")]
+        fn local(dir: &File) -> bool {
+            rustix::fs::fstatfs(dir).is_ok_and(|fs| {
+                fs.f_flags & libc::MNT_LOCAL as u32 != 0
+                    && fs
+                        .f_fstypename
+                        .map(|c| c.cast_unsigned())
+                        .starts_with(b"apfs\0")
+            })
+        }
+        let local = || local(from) && local(to);
+        #[cfg(test)]
+        let local = || self.remote_error.is_none() && local();
+        matches!(
+            error,
+            Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::XDEV
+        ) && local()
+    }
+}
+
+#[cfg(feature = "lab")]
+fn event(claim: &MoveReservation, at: MoveEvent) {
+    if let Some(event) = MOVE.get() {
+        event(claim.expected.identity, at);
+    }
+}
+
+enum Reply {
+    Moved,
+    Unmoved(io::Error),
+    Verified(Digest),
+}
+
+#[derive(Default)]
+struct Completion {
+    state: Mutex<Signal>,
+}
+
+#[derive(Default)]
+struct Signal {
+    reply: Option<io::Result<Reply>>,
+    waker: Option<Waker>,
+}
+
+/// A wakeup only. The daemon cannot consume the reply outside its Profile.
+#[derive(Clone, Default)]
+pub struct MoveWake(Arc<Completion>);
+
+impl MoveWake {
+    pub fn poll(&self, cx: &mut Context<'_>) -> Ready<()> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.reply.is_some() {
+            return Ready::Ready(());
+        }
+        state.waker = Some(cx.waker().clone());
+        Ready::Pending
+    }
+}
+
+pub(in crate::profile) struct Worker {
+    wake: MoveWake,
+    account: u64,
+    pair: String,
+    attempt: String,
+    epoch: u64,
+    revision: u64,
+    armed: Option<Armed>,
+}
+
+impl Profile {
+    fn location(&self, claim: MoveReservation) -> io::Result<Location> {
+        Ok(Location {
+            #[cfg(test)]
+            remote_error: REMOTE_ERROR.take(),
+            root: self.root.clone(),
+            bindings: self.bindings.clone(),
+            settings: Self::saved_settings(&self.active, claim.root.account)?,
+            claim,
+        })
+    }
+
+    pub fn move_wake(&self) -> Option<MoveWake> {
+        self.moving.as_ref().map(|w| w.wake.clone())
+    }
+
+    fn submit(
+        &mut self,
+        location: Location,
+        rename: Option<(Armed, [File; 2], Stamp)>,
+    ) -> io::Result<()> {
+        let claim = &location.claim;
+        let (armed, work) = match rename {
+            Some((armed, parents, stamp)) => (Some(armed), Some((parents, stamp))),
+            None => (None, None),
+        };
+        let worker = Worker {
+            wake: MoveWake::default(),
+            account: claim.root.account,
+            pair: claim.root.pair.clone(),
+            attempt: claim.attempt.clone(),
+            epoch: self.move_epoch.load(Ordering::Relaxed),
+            revision: self.revision,
+            armed,
+        };
+        let wake = worker.wake.clone();
+        // Thread creation is the irrevocable handoff, serialized with Stop. No queue.
+        let started = std::thread::Builder::new()
+            .name("sync-move".into())
+            .spawn(move || {
+                // Only worker-owned copies unwind. A panic conveys no terminal evidence.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match work {
+                        Some((parents, stamp)) => location.rename(parents, stamp),
+                        None => location.verify(),
+                    }))
+                    .unwrap_or_else(|_| Err(io::Error::other("Move worker failed.")));
+                let waker = {
+                    let mut state = wake.0.state.lock().unwrap();
+                    state.reply = Some(result);
+                    state.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        if let Err(error) = started {
+            if let Some(armed) = worker.armed {
+                self.journal.release_unmoved(armed)?;
+            }
+            return Err(error);
+        }
+        self.moving = Some(worker);
+        Ok(())
+    }
+
+    /// Drain one worker on the owner thread, even after Stop or sign-out. Only
+    /// a currently running account may publish a verification result.
+    pub fn settle_move(&mut self, account: Option<u64>) -> Option<(u64, String, io::Result<()>)> {
+        self.settle_move_with(account, &mut |_| Ok(()))
+    }
+
+    pub(in crate::profile) fn settle_move_with(
+        &mut self,
+        account: Option<u64>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> Option<(u64, String, io::Result<()>)> {
+        let result = self
+            .moving
+            .as_ref()?
+            .wake
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .reply
+            .take()?;
+        let worker = self.moving.take()?;
+        let result = result.and_then(|reply| match (worker.armed, reply) {
+            (Some(armed), Reply::Moved) => {
+                self.journal.acknowledge_move(
+                    &self.root,
+                    armed,
+                    #[cfg(test)]
+                    observe,
+                )?;
+                observe(Boundary::Moved)
+            }
+            (Some(armed), Reply::Unmoved(error)) => {
+                let claim = self
+                    .journal
+                    .reserved_move(worker.account, &worker.pair)
+                    .ok_or_else(stale)?;
+                let inode = claim.expected.identity;
+                self.journal.release_unmoved(armed)?;
+                self.reads
+                    .defer_move(worker.account, &worker.pair, inode, Some(failed(error)));
+                Ok(())
+            }
+            (None, Reply::Verified(digest)) => {
+                if account != Some(worker.account)
+                    || worker.revision != self.revision
+                    || worker.epoch != self.move_epoch.load(Ordering::Relaxed)
+                {
+                    return Ok(());
+                }
+                self.running()?;
+                self.journal.finish_move(&digest, &worker.attempt, observe)
+            }
+            _ => Err(stale()),
+        });
+        Some((worker.account, worker.pair, result))
+    }
+
+    fn scheduled_move(
+        &mut self,
+        key: &[u8],
+        file: &Move,
+        mut next: Successor,
+        dirs: (&File, &File),
+        current: impl FnOnce() -> bool,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let name = file
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(stale)?;
+        let target = file.mapping.local.as_str();
+        next.over = next.over.filter(|&id| {
+            self.journal
+                .last_download(key, id)
+                .is_some_and(|op| !op.is_removed())
+        });
+        let ops = self.records(key, vec![next])?;
+        let op = ops.last().ok_or_else(stale)?;
+        let (root, identity) = op.root();
+        let parents = [directory_key(dirs.0)?, directory_key(dirs.1)?];
+        let claim = MoveReservation {
+            attempt: crate::folders::nonce()?,
+            root: root.clone(),
+            identity: identity.to_owned(),
+            revision: self.revision,
+            from: file.path.clone(),
+            to: file.folder.join(target),
+            parents,
+            file: file.id,
+            expected: file.file,
+            records: ops,
+            returned: false,
+        };
+        let location = self.location(claim)?;
+        let Some(armed) = self.journal.reserve_move(location.claim.clone())? else {
+            return Ok(false);
+        };
+        self.planned = None;
+        self.proposals.clear();
+        observe(Boundary::Moving)?;
+        #[cfg(feature = "lab")]
+        event(&location.claim, MoveEvent::BeforeCheck);
+        let eligible = location.parents().and_then(|parents| {
+            let same = is_file(&parents[0], name, file.file.identity)? == Some(file.stamp)
+                && absent(&parents[1], target)?;
+            self.running()?;
+            Ok((same && current()).then_some(parents))
+        });
+        match eligible {
+            Ok(Some(parents)) => {
+                self.submit(location, Some((armed, parents, file.stamp)))?;
+            }
+            other => {
+                self.journal.release_unmoved(armed)?;
+                #[cfg(feature = "lab")]
+                event(&location.claim, MoveEvent::Returned);
+                other?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn verify_move(&mut self, account: u64, pair: &str) -> io::Result<()> {
+        let Some(claim) = self
+            .journal
+            .reserved_move(account, pair)
+            .filter(|c| c.returned)
+        else {
+            return self.journal.check_pair(account, pair);
+        };
+        self.submit(self.location(claim.clone())?, None)
+    }
+
+    /// Let the offline lab delay a checked rename at the syscall boundary.
+    #[cfg(feature = "lab")]
+    pub fn observe_move(call: fn(u64, MoveEvent)) {
+        MOVE.set(call).unwrap();
+    }
+}
+
 fn failed(error: io::Error) -> Reason {
     Reason::Failed(unattended(error).to_string())
+}
+
+fn absent(dir: &File, name: &str) -> io::Result<bool> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(false),
+    }
 }
 
 /// The same file at another name.
@@ -39,6 +445,10 @@ fn rename(
     next: &Move,
 ) -> io::Result<Option<Stamp>> {
     let inode = next.file.identity;
+    #[cfg(feature = "lab")]
+    if let Some(event) = MOVE.get() {
+        event(inode, MoveEvent::BeforeRename);
+    }
     match renameat_with(from, name, to, target, RenameFlags::NOREPLACE) {
         Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => return Ok(None),
         result => result.map_err(crate::folders::write_error)?,
@@ -47,6 +457,10 @@ fn rename(
         .filter(|now| (now.size, now.modified) == (next.stamp.size, next.stamp.modified));
     if moved.is_none() {
         // Somebody changed the file after the check. An edited file stays where it was.
+        #[cfg(feature = "lab")]
+        if let Some(event) = MOVE.get() {
+            event(inode, MoveEvent::BeforeReverse);
+        }
         let _ = renameat_with(to, target, from, name, RenameFlags::NOREPLACE);
     }
     Ok(moved)
@@ -62,6 +476,7 @@ impl Profile {
         listing: &Listing<'_>,
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+        scheduled: bool,
     ) -> io::Result<BTreeSet<u64>> {
         let source = listing.source;
         let pending = listing.pending;
@@ -93,8 +508,8 @@ impl Profile {
         let mut changed = BTreeMap::<u64, File>::new();
         let mut refused = BTreeSet::new();
         let mut ready = ready.into_iter().peekable();
-        let mut keep = |next: &Move, reason: Reason| {
-            self.reads.defer_move(
+        let mut keep = |profile: &Self, next: &Move, reason: Reason| {
+            profile.reads.defer_move(
                 root.account,
                 &root.pair,
                 next.file.identity,
@@ -105,11 +520,14 @@ impl Profile {
         // A step creates folders only for its own files.
         while moved.is_empty() && ready.peek().is_some() {
             let (mut batch, mut files) = (Vec::new(), BTreeMap::new());
-            while batch.len() < MOVES
+            // Give the owner a turn between durable attempts. A direct survey can still
+            // group its synchronous moves and record them together.
+            let limit = if scheduled { 1 } else { MOVES };
+            while batch.len() < limit
                 && let Some(next) = ready.next()
             {
                 if refused.contains(&next.folder) && !self.journal.is_restoring(key, next.id) {
-                    keep(&next, Reason::FolderRemoved);
+                    keep(self, &next, Reason::FolderRemoved);
                     continue;
                 }
                 if !folders.contains_key(&next.folder) {
@@ -125,12 +543,12 @@ impl Profile {
                             folders.insert(next.folder.clone(), (to, at));
                         }
                         Ok(None) => {
-                            keep(&next, Reason::FolderRemoved);
+                            keep(self, &next, Reason::FolderRemoved);
                             refused.insert(next.folder);
                             continue;
                         }
                         Err(error) => {
-                            keep(&next, failed(error));
+                            keep(self, &next, failed(error));
                             continue;
                         }
                     }
@@ -165,7 +583,7 @@ impl Profile {
             self.keep_free_names(key, &mut batch)?;
             let free: BTreeSet<_> = batch.iter().map(|next| next.from).collect();
             for (_, next) in files.iter().filter(|(id, _)| !free.contains(id)) {
-                keep(next, Reason::NameTaken);
+                keep(self, next, Reason::NameTaken);
             }
             for next in batch {
                 self.running()?;
@@ -180,8 +598,40 @@ impl Profile {
                     let same = is_file(&from, name, file.file.identity)? == Some(file.stamp);
                     Ok(same.then_some(from))
                 });
-                observe(Boundary::Moving)?;
+                if !scheduled {
+                    observe(Boundary::Moving)?;
+                }
                 if !current(file) {
+                    continue;
+                }
+                if scheduled {
+                    if let Some(from) = unchanged? {
+                        let old_parent = self
+                            .journal
+                            .last_download(key, file.id)
+                            .ok_or_else(stale)?
+                            .directory
+                            .parent;
+                        let fresh = || {
+                            current(file)
+                                && !pending(old_parent)
+                                && !source.catalog.ancestors(old_parent).any(pending)
+                                && !source.catalog.ancestors(file.id).any(pending)
+                                && !file
+                                    .over
+                                    .is_some_and(|id| source.catalog.ancestors(id).any(pending))
+                        };
+                        if self.moving.is_none()
+                            && self.scheduled_move(key, file, next, (&from, to), fresh, observe)?
+                        {
+                            return Ok(BTreeSet::from([file.id]));
+                        }
+                        keep(
+                            self,
+                            file,
+                            Reason::Failed("Waiting for a transfer to finish.".into()),
+                        );
+                    }
                     continue;
                 }
                 let attempt = || {
@@ -190,6 +640,10 @@ impl Profile {
                     };
                     let target = next.mapping.local.as_str();
                     let stamp = rename((&from, name), (to, target), file)?;
+                    #[cfg(feature = "lab")]
+                    if let Some(event) = MOVE.get() {
+                        event(file.file.identity, MoveEvent::Returned);
+                    }
                     if stamp.is_some() {
                         self.seen.moved(to, target)?;
                         changed.insert(from.metadata()?.ino(), from);
@@ -208,7 +662,7 @@ impl Profile {
                         moved.push(next);
                     }
                     Ok(None) => (),
-                    Err(error) => keep(file, failed(error)),
+                    Err(error) => keep(self, file, failed(error)),
                 }
             }
         }
