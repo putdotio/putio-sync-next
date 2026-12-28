@@ -90,14 +90,18 @@ jobs:
         shell: bash
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo test --frozen -p sync-lab --test lifecycle -- --test-threads=1 \
+          cargo test --frozen -p sync-lab --test lifecycle -- --exact --test-threads=1 \
+            start_and_stop_end_a_service_of_another_version \
             a_macos_service_locks_its_claim_for_its_lifetime \
             a_frozen_older_service_without_claim_is_left_alone \
             stop_ends_a_frozen_service only_stop_ends_a_newer_service \
             an_older_service_is_not_signaled_when_the_owner_lock_was_replaced \
             a_service_is_not_signaled_when_the_profile_moves_during_the_exchange \
-            v24_service v24_refusal | tee "$RUNNER_TEMP/handoff.log"
-          grep -q '^test result: ok\. 10 passed' "$RUNNER_TEMP/handoff.log"
+            stop_and_start_end_a_v24_service_through_its_protocol \
+            a_v24_service_that_does_not_save_stop_is_not_trusted \
+            a_v24_service_is_not_ended_through_a_replacement_peer \
+            a_v24_refusal_follows_the_platform_rule | tee "$RUNNER_TEMP/handoff.log"
+          grep -q '^test result: ok\. 11 passed;' "$RUNNER_TEMP/handoff.log"
       - name: Remember the linger setting and remove an earlier test unit
         if: runner.os == 'Linux'
         run: &forget |
