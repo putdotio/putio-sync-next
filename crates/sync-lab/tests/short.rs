@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, thread};
@@ -169,18 +170,29 @@ fn a_put_io_folder_that_is_gone_says_which_one_and_what_helps() -> io::Result<()
                 .spawn()?,
         )
     };
-    let reaches = |daemon: &Daemon, wanted: State, text: Option<&str>| -> io::Result<()> {
+    fn reaches(
+        daemon: &Daemon,
+        wanted: State,
+        text: Option<&str>,
+        path: Option<&Path>,
+    ) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let seen = daemon.call(Command::Snapshot)?;
-            let state = seen.folders.as_ref().and_then(|all| all.pairs[0].state);
-            if state == Some(wanted) && seen.warning.as_deref() == text {
+            if let Some(pair) = seen.folders.as_ref().and_then(|all| all.pairs.first())
+                && pair.state == Some(wanted)
+                && pair.remote_path.as_deref() == path
+                && seen.warning.as_deref() == text
+            {
                 return Ok(());
             }
-            assert!(Instant::now() < deadline, "{seen:?}, not {text:?}");
+            assert!(
+                Instant::now() < deadline,
+                "{seen:?}, not {wanted:?} at {path:?} with {text:?}"
+            );
             thread::sleep(Duration::from_millis(10));
         }
-    };
+    }
     let arrives = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !local.join(name).exists() {
@@ -190,21 +202,28 @@ fn a_put_io_folder_that_is_gone_says_which_one_and_what_helps() -> io::Result<()
     };
     arrives("a.mkv");
 
+    // The root listing still says Films, but the listing of its children will include b.mkv.
+    let (listed, release) = lab.cloud.hold_listing(0);
+    listed
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(io::Error::other)?;
     lab.cloud.library(|library| {
         library.rename(remote, "Movies")?;
         library.move_to(remote, shelf)?;
         library.file(remote, "b.mkv", 1_000);
         Ok::<_, io::Error>(())
     })?;
+    drop(release);
     arrives("b.mkv");
-    reaches(&daemon, State::UpToDate, None)?;
+    let moved = Some(Path::new("/Shelf/Movies"));
+    reaches(&daemon, State::UpToDate, None, moved)?;
 
     lab.cloud.library(|library| library.remove(remote))?;
     let advice = "is gone. Restore it there, or run \"putio-sync remove films\".";
     let known = format!("films: The folder /Shelf/Movies on put.io {advice}");
-    reaches(&daemon, State::Unavailable, Some(&known))?;
+    reaches(&daemon, State::Unavailable, Some(&known), moved)?;
     lab.cloud.library(|library| library.restore(remote))?;
-    reaches(&daemon, State::UpToDate, None)?;
+    reaches(&daemon, State::UpToDate, None, moved)?;
 
     lab.cloud.library(|library| {
         library.remove(remote)?;
@@ -212,14 +231,14 @@ fn a_put_io_folder_that_is_gone_says_which_one_and_what_helps() -> io::Result<()
         library.file(other, "c.mkv", 1_000);
         Ok::<_, io::Error>(())
     })?;
-    reaches(&daemon, State::Unavailable, Some(&known))?;
+    reaches(&daemon, State::Unavailable, Some(&known), moved)?;
     let unknown = format!("The put.io folder of films {advice}");
     let plan = format!("The folder /Shelf/Movies on put.io {advice}\n");
     assert_eq!(cli(&["plan", "films"])?, failed(&plan));
     drop(daemon);
     daemon = lab.headless(&lab.cloud.token())?;
     let after = format!("films: {unknown}");
-    reaches(&daemon, State::Unavailable, Some(&after))?;
+    reaches(&daemon, State::Unavailable, Some(&after), None)?;
     let other = lab.local("other")?;
     let added = cli(&["add", "/Shelf/Movies", &other.to_string_lossy(), "--yes"])?;
     let refused = format!("Sync cannot check the folder pair films. {unknown}\n");

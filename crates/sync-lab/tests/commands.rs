@@ -641,6 +641,53 @@ fn only_an_answer_to_the_question_counts() -> io::Result<()> {
 }
 
 #[test]
+fn removing_a_missing_folder_sticks_when_it_returns_after_restart() -> io::Result<()> {
+    let setup = setup(92)?;
+    let (lab, home) = (&setup.lab, &setup.home);
+    let docs = lab.cloud.library(|library| library.folder(0, "Docs"));
+    let daemon = start(&setup)?;
+    let run = |args: &[&str]| piped(lab, home, args, "");
+    for name in ["Movies", "Docs"] {
+        let added = run(&["add", &format!("/{name}"), name, "--yes"])?;
+        assert!(added.status.success(), "{added:?}");
+    }
+    let movies = home.join("Movies");
+    wait("movies did not arrive", || {
+        movies.join("a.mkv").exists() && movies.join("b.mkv").exists()
+    });
+    let original = fs::read(movies.join("a.mkv"))?;
+    let remote = lab.cloud.library(|library| library.tree(setup.movies));
+    fs::write(movies.join("b.mkv"), b"my edit")?;
+    let away = home.join("away");
+    fs::rename(&movies, &away)?;
+    let removed = run(&["remove", "Movies", "--yes"])?;
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(text(&removed.stdout).ends_with("Removed. Both copies stay.\n"));
+    daemon.kill()?;
+    assert!(!movies.try_exists()?);
+    assert_eq!(
+        lab.cloud.library(|library| library.tree(setup.movies)),
+        remote
+    );
+    fs::rename(&away, &movies)?;
+    lab.cloud.library(|library| {
+        library.file(setup.movies, "late.mkv", 300);
+        library.file(docs, "new.txt", 80);
+    });
+    let daemon = start(&setup)?;
+    let folders = daemon.call(sync_client::Command::Folders)?.folders.unwrap();
+    assert_eq!(folders.pairs.len(), 1);
+    assert_eq!(folders.pairs[0].name, "Docs");
+    wait("Docs stopped syncing", || {
+        home.join("Docs/new.txt").exists()
+    });
+    assert_eq!(fs::read(movies.join("a.mkv"))?, original);
+    assert_eq!(fs::read(movies.join("b.mkv"))?, b"my edit");
+    assert!(!movies.join("late.mkv").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn the_name_in_sync_is_shown_and_remove_lists_the_names() -> io::Result<()> {
     let setup = setup(55)?;
     let (lab, home) = (&setup.lab, &setup.home);

@@ -4,7 +4,7 @@ use rustix::fs::{AtFlags, FileType, Stat, statat, unlinkat};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 pub(super) mod volume;
@@ -113,7 +113,11 @@ impl Profile {
     }
 
     /// The paired folder of a request after its pair got another name or was removed.
-    fn known_root(&self, directory: &Directory, identity: &[u8]) -> io::Result<Option<File>> {
+    pub(super) fn known_root(
+        &self,
+        directory: &Directory,
+        identity: &[u8],
+    ) -> io::Result<Option<(File, PathBuf)>> {
         let (account, marker) = (directory.account, directory.root_marker.as_str());
         let accounts = crate::profile::parse(&self.active)?.2;
         let key = (account, marker, identity);
@@ -122,7 +126,7 @@ impl Profile {
         }
         for left in &self.left {
             if left.is(account, marker, identity)? {
-                return left.open(&self.root).map(Some);
+                return Ok(Some((left.open(&self.root)?, left.local.clone())));
             }
         }
         Ok(None)
@@ -142,7 +146,7 @@ impl Profile {
             .bindings
             .recorded_root(&self.root, &settings, &directory, identity);
         let root = match recorded {
-            Err(error) => self.known_root(&directory, identity)?.ok_or(error)?,
+            Err(error) => self.known_root(&directory, identity)?.ok_or(error)?.0,
             root => root?,
         };
         if !staging.present(&root, &owner)? {

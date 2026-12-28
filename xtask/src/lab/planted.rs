@@ -309,6 +309,7 @@ const BUGS: &[Bug] = &[
         to: "true",
         catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a copy of a pair on another drive is accepted",
@@ -317,6 +318,7 @@ const BUGS: &[Bug] = &[
         to: "let checked = Ok::<(), io::Error>(());",
         catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a pair on another drive counts as a copy",
@@ -325,6 +327,7 @@ const BUGS: &[Bug] = &[
         to: "",
         catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a changed pair needs its old folder",
@@ -455,6 +458,7 @@ const BUGS: &[Bug] = &[
         to: "drive: 0,",
         catch: Catch::Core("profile::operation::removals::tests::renamed::folders_on_two_drives_each_have_their_own_space"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: EDITED,
         name: "an edit that Sync cannot read for a moment is forgotten",
@@ -1054,6 +1058,30 @@ const BUGS: &[Bug] = &[
         from: "if self.seen.receipt(dir, &op.mapping.local)? != Some(file)\n",
         to: "if self.seen.receipt(dir, &op.mapping.local)?.is_none()\n",
         catch: Catch::Core("profile::operation::removals::tests::an_interrupted_update_never_hides_a_file_or_blocks_the_next_one"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a retained edit disappears after the pair leaves",
+        file: PREVIOUS,
+        from: "version.pair = None;",
+        to: "return None;",
+        catch: Catch::Core("profile::operation::previous::tests::retained_after_both_versions_changed_and_the_pair_left"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a retained edit of the staged copy is invisible",
+        file: PREVIOUS,
+        from: "[(op.backup(), false), (op.stage(), true)]",
+        to: "[(op.backup(), false)]",
+        catch: Catch::Core("profile::operation::previous::tests::retained_after_a_late_edit_of_either_private_file"),
+    },
+    Bug {
+        breaks: FILES,
+        name: "a retained edit of the same size waits for expiry",
+        file: PREVIOUS,
+        from: "read_copy(&folder, &name, Purpose::Verify(before))",
+        to: "Ok(Found::Kept)",
+        catch: Catch::Core("profile::operation::previous::tests::retained_same_size_edit_after_recovery_is_visible_before_expiry"),
     },
     Bug {
         breaks: FILES,

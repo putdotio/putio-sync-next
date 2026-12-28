@@ -1220,6 +1220,7 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     Ok(())
 }
 
+// Recreate a historical overlap. Even an automatic Intent blocks new manual requests.
 fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
     let record: Vec<u8> = db
@@ -1506,20 +1507,35 @@ fn existing_overlap_waits_for_manual_cancellation_before_resuming() -> io::Resul
 
 #[test]
 fn interrupted_rescan_cannot_invalidate_a_later_manual_download() -> io::Result<()> {
+    for (phase, outcome) in [
+        ("Intent", Outcome::Intent),
+        ("Allocated", Outcome::Allocated),
+        ("Verified", Outcome::Verified),
+    ] {
+        manual_after_rescan(phase, outcome)?;
+    }
+    Ok(())
+}
+
+fn manual_after_rescan(phase: &str, outcome: Outcome) -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
-    case.crash(owner, "Verified", rescan(2))?;
+    let request = crash_download(&case, owner, phase)?;
     let _owner = case.start()?;
     let snapshot = case.call(Command::Snapshot)?;
     let pending = snapshot.operation.unwrap();
-    assert_eq!(pending.outcome, Outcome::Verified);
-    assert_eq!(
-        case.status(prepare(&pending.request, 2))?,
-        Outcome::Verified
-    );
+    assert_eq!(pending.request, request);
+    assert_eq!(pending.outcome, outcome);
+    assert_eq!(case.status(prepare(&pending.request, 2))?, outcome);
     let error = case.call(prepare(SECOND, 4)).unwrap_err();
-    assert!(error.to_string().contains(&pending.request), "{error}");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Request {request} is pending in this folder pair. \
+             Inspect the request before continuing. Cancel it if you no longer need it."
+        )
+    );
     assert_eq!(case.call(Command::Snapshot)?.cursor, snapshot.cursor);
     assert!(!case.root.join(format!("{SECOND}.stage")).try_exists()?);
     assert_eq!(

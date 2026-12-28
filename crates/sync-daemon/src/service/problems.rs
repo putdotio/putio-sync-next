@@ -4,7 +4,7 @@
 use super::auth::{Owner, TooLarge};
 use super::downloads::{Backoff, Downloads, Pair};
 use super::folders::{PAGE, page};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -358,11 +358,17 @@ fn again(reason: Reason, full: SystemTime, comparison: SystemTime) -> Option<Sys
 
 fn edited_copy(edited: &EditedVersion) -> Problem {
     let (path, copy) = (edited.path.display(), edited.copy.display());
-    let text = format!(
-        "A program edited the old version of {path} after an update, so Sync keeps it as {copy} until you move or delete it."
-    );
+    let text = if edited.staged {
+        format!(
+            "A program edited the downloaded version of {path} after an interrupted update, so Sync keeps it as {copy} until you move or delete it."
+        )
+    } else {
+        format!(
+            "A program edited the old version of {path} after an update, so Sync keeps it as {copy} until you move or delete it."
+        )
+    };
     Problem {
-        pair: Some(edited.pair.clone()),
+        pair: edited.pair.clone(),
         path: Some(edited.path.clone()),
         ..problem(Reason::EditedCopy, text)
     }
@@ -485,30 +491,25 @@ impl Downloads {
         })
     }
 
-    /// The old versions that a program edited after their update.
+    /// Private copies belong to the signed-in account even after the pair leaves.
     fn edited<'a>(
         &self,
         profile: &'a Profile,
         snapshot: &Snapshot,
-    ) -> impl Iterator<Item = &'a EditedVersion> + use<'a> {
-        let account = self.current.filter(|_| !snapshot.stopped);
-        let account = account.into_iter().map(|(account, _)| account);
-        let edited = account.flat_map(|account| profile.edited_versions(account));
-        let folders = snapshot.folders.as_ref();
-        let names = folders.map(|folders| {
-            let pairs = folders.pairs.iter();
-            pairs.map(|pair| pair.name.clone()).collect::<BTreeSet<_>>()
-        });
-        edited.filter(move |edited| {
-            let mut names = names.iter();
-            names.all(|names| names.contains(&edited.pair))
-        })
+    ) -> impl Iterator<Item = EditedVersion> + use<'a> {
+        let account = snapshot.account.filter(|_| !snapshot.stopped);
+        account
+            .into_iter()
+            .flat_map(|account| profile.edited_versions(account))
     }
 
     fn problems(&self, profile: &Profile, snapshot: &Snapshot) -> Vec<Problem> {
         let mut found = self.urgent(profile, snapshot);
         found.extend(self.left(snapshot));
-        found.extend(self.edited(profile, snapshot).map(edited_copy));
+        found.extend(
+            self.edited(profile, snapshot)
+                .map(|edit| edited_copy(&edit)),
+        );
         found
     }
 
@@ -529,7 +530,7 @@ impl Downloads {
             Some(notice.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty());
         let first = problems.first().cloned();
         let first = first.or_else(|| self.left(snapshot).next());
-        let first = first.or_else(|| copies.first().map(|edited| edited_copy(edited)));
+        let first = first.or_else(|| copies.first().map(edited_copy));
         let stopped = snapshot.stopped;
         let mut looking = false;
         // put.io holds back every download.
@@ -539,7 +540,9 @@ impl Downloads {
             for shown in &mut folders.pairs {
                 let named = |problem: &&Problem| problem.pair.as_ref() == Some(&shown.name);
                 let named = problems.iter().filter(named).count();
-                let copies = copies.iter().filter(|edited| edited.pair == shown.name);
+                let copies = copies
+                    .iter()
+                    .filter(|edited| edited.pair.as_ref() == Some(&shown.name));
                 let left = left.get(&shown.name).copied().unwrap_or(0);
                 shown.problems = (named + left + copies.count()) as u64;
                 let pair = self.pair(folders.account, shown);
