@@ -2,7 +2,7 @@ use crate::folders::{
     self, Accounts, Bindings, Catalog, Change, FileId, Forbidden, Preview, Settings, Status, Totals,
 };
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, openat, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -178,6 +178,64 @@ fn own(root: &Path) -> io::Result<File> {
         .open(&path)
         .map_err(|error| name_closed(&path, error))?;
     lock(&file)?;
+    Ok(file)
+}
+
+fn pinned_changed() -> io::Error {
+    io::Error::other(
+        "The profile moved or changed while Sync was finishing. The other profile was left alone. Run \"putio-sync status\", then try again.",
+    )
+}
+
+/// Become the only owner of the pinned profile before it is read or changed.
+fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<File> {
+    let directory = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        let error: io::Error = error.into();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            pinned_changed()
+        } else {
+            error
+        }
+    })?;
+    let directory = File::from(directory);
+    let meta = directory.metadata().map_err(|_| pinned_changed())?;
+    if !meta.is_dir() || (meta.dev(), meta.ino()) != (pin.profile_dev, pin.profile_ino) {
+        return Err(pinned_changed());
+    }
+    let path = root.join("owner.lock");
+    let file = openat(
+        &directory,
+        "owner.lock",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|error| {
+        let error: io::Error = error.into();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            pinned_changed()
+        } else {
+            name_closed(&path, error)
+        }
+    })?;
+    let file = File::from(file);
+    let meta = file.metadata().map_err(|_| pinned_changed())?;
+    if !meta.is_file() || (meta.dev(), meta.ino()) != (pin.lock_dev, pin.lock_ino) {
+        return Err(pinned_changed());
+    }
+    lock(&file)?;
+    journal::check_pinned(root, pin)?;
     Ok(file)
 }
 
@@ -481,6 +539,11 @@ impl Profile {
         Self::open_with(root, |_| Ok(()))
     }
 
+    /// Open the profile only while it is still the folder and lock that were pinned.
+    pub fn open_pinned(root: &Path, pin: ProfilePin) -> io::Result<Self> {
+        Self::open_with_pinned(root, pin, |_| Ok(()))
+    }
+
     /// Use this clock for the waits of downloads.
     #[must_use]
     pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
@@ -502,6 +565,27 @@ impl Profile {
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
         let lock = own(root)?;
+        Self::open_locked(root, lock, observe, None)
+    }
+
+    pub fn open_with_pinned(
+        root: &Path,
+        pin: ProfilePin,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let lock = own_pinned(root, pin)?;
+        Self::open_locked(root, lock, observe, Some(pin))
+    }
+
+    fn open_locked(
+        root: &Path,
+        lock: File,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+        pin: Option<ProfilePin>,
+    ) -> io::Result<Self> {
+        if let Some(pin) = pin {
+            journal::check_pinned(root, pin)?;
+        }
         let broken = || damaged("Invalid checkpoint.");
         let record = read(&root.join("sync.db"), MAX_DB);
         let (revision, active, bindings, prepared, staged_inode, left) = match record {
@@ -529,6 +613,9 @@ impl Profile {
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(pin) = pin {
+                    journal::check_pinned(root, pin)?;
+                }
                 start_new(root, &lock)?;
                 (
                     0,
@@ -553,7 +640,7 @@ impl Profile {
         if let Err(error) = bindings.confirm_serials(|| File::open(root)?.sync_all()) {
             let _ = writeln!(io::stderr(), "Cannot confirm SMB checkpoint: {error}");
         }
-        let journal = journal::Journal::open(root, lock, observe)?;
+        let journal = journal::Journal::open(root, lock, observe, pin)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
             reads: reads::Reads::new(root.to_owned(), journal.digests(), held),

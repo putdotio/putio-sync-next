@@ -1210,7 +1210,11 @@ impl Journal {
         root: &Path,
         mut owner: File,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        pin: Option<super::ProfilePin>,
     ) -> io::Result<Self> {
+        if let Some(pin) = pin {
+            check_pinned(root, pin)?;
+        }
         let mut expected = String::new();
         check_file(&root.join("owner.lock"), &owner.metadata()?)?;
         let pending = pending_stop(&owner)?;
@@ -1223,8 +1227,14 @@ impl Journal {
             .map_err(unreadable)?;
         let directory = File::open(root)?;
         super::lock(&directory)?;
+        if let Some(pin) = pin {
+            check_pinned(root, pin)?;
+        }
         #[cfg(target_os = "macos")]
         let claim = lock_claim(root)?;
+        if let Some(pin) = pin {
+            check_pinned(root, pin)?;
+        }
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
         super::check_place(&path)?;
@@ -1321,12 +1331,18 @@ impl Journal {
         if version < 8 {
             tx.execute_batch("PRAGMA user_version=8;").map_err(sql)?;
             observe(Boundary::Migrating)?;
+            if let Some(pin) = pin {
+                check_pinned(root, pin)?;
+            }
         }
         load_restores(&tx, &mut downloads).map_err(unreadable)?;
         for scope in ["api", "media"] {
             Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;
         }
         tx.commit().map_err(sql)?;
+        if let Some(pin) = pin {
+            check_pinned(root, pin)?;
+        }
         if pending {
             check_identity(&db, root, &owner)?;
             set_stopped(&db, true)?;
@@ -1334,10 +1350,16 @@ impl Journal {
         }
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
+            if let Some(pin) = pin {
+                check_pinned(root, pin)?;
+            }
             owner.write_all(id.as_bytes())?;
             owner.sync_all()?;
             directory.sync_all()?;
             observe(Boundary::Migrated)?;
+            if let Some(pin) = pin {
+                check_pinned(root, pin)?;
+            }
         }
         Ok(Self {
             db: Arc::new(Database {

@@ -727,6 +727,158 @@ fn a_pinned_saved_stop_requires_the_database_identity() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_pinned_open_refuses_a_replacement_folder_before_the_first_launch() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let moved = base.path().join("moved");
+    fs::rename(&root, &moved)?;
+    fs::create_dir(&root)?;
+    fs::write(root.join("config.toml"), "keep me\n")?;
+    fs::write(root.join("login.promised"), "replacement sentinel")?;
+    let error = Profile::open_pinned(&root, pin)
+        .err()
+        .expect("open accepted a replacement folder");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read_to_string(root.join("config.toml"))?, "keep me\n");
+    assert_eq!(
+        fs::read_to_string(root.join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!root.join("owner.lock").try_exists()?);
+    assert!(!root.join("sync.db").try_exists()?);
+    assert!(!root.join("runtime.sqlite").try_exists()?);
+    assert!(!moved.join("config.toml").try_exists()?);
+    assert!(!moved.join("runtime.sqlite").try_exists()?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?, Vec::<u8>::new());
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_completes_a_failed_first_launch_only_on_the_pinned_folder() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let profile = Profile::open_pinned(&root, pin)?;
+    assert!(!profile.runtime()?.1);
+    drop(profile);
+    assert!(root.join("config.toml").is_file());
+    assert!(root.join("sync.db").is_file());
+    assert!(root.join("runtime.sqlite").is_file());
+    assert_eq!(fs::metadata(root.join("owner.lock"))?.len(), 32);
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_refuses_a_replaced_owner_lock_before_mutation() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let owner = dir.path().join("owner.lock");
+    fs::remove_file(&owner)?;
+    fs::write(&owner, b"another lock")?;
+    let database_before = fs::read(dir.path().join("runtime.sqlite"))?;
+    let error = Profile::open_pinned(dir.path(), pin)
+        .err()
+        .expect("open accepted a replacement owner lock");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read(&owner)?, b"another lock");
+    assert_eq!(
+        fs::read(dir.path().join("runtime.sqlite"))?,
+        database_before
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_checks_again_after_the_schema_boundary() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let moved = base.path().join("moved");
+    let error = Profile::open_with_pinned(&root, pin, |step| {
+        if step == Boundary::SchemaCommitted {
+            fs::rename(&root, &moved)?;
+            fs::create_dir(&root)?;
+            fs::write(root.join("config.toml"), "keep me\n")?;
+            fs::write(root.join("login.promised"), "replacement sentinel")?;
+        }
+        Ok(())
+    })
+    .err()
+    .expect("pinned open accepted a replacement at the boundary");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read_to_string(root.join("config.toml"))?, "keep me\n");
+    assert_eq!(
+        fs::read_to_string(root.join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!root.join("owner.lock").try_exists()?);
+    assert!(!root.join("runtime.sqlite").try_exists()?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?, Vec::<u8>::new());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn mark_stop_marks_when_the_old_owner_exits_before_the_contention_check() -> io::Result<()> {

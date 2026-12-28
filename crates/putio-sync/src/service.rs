@@ -125,6 +125,37 @@ struct PendingMark {
     stderr: Option<std::process::ChildStderr>,
 }
 
+/// The directory that owns a handover promise, so cleanup never reaches another profile.
+struct Promise {
+    directory: fs::File,
+}
+
+impl Promise {
+    fn exists(&self) -> bool {
+        const NAME: &[u8] = b"login.promised\0";
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the descriptor is open and the name is a NUL-terminated literal.
+        let found = unsafe {
+            libc::fstatat(
+                self.directory.as_raw_fd(),
+                NAME.as_ptr().cast(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0;
+        // SAFETY: fstatat initialized stat when it returned 0.
+        found && (unsafe { stat.assume_init() }.st_mode & libc::S_IFMT) == libc::S_IFREG
+    }
+
+    fn remove(&self) {
+        const NAME: &[u8] = b"login.promised\0";
+        // SAFETY: the descriptor is open for this call and the name is a NUL-terminated literal.
+        unsafe {
+            libc::unlinkat(self.directory.as_raw_fd(), NAME.as_ptr().cast(), 0);
+        }
+    }
+}
+
 /// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
 fn home(variable: &str, mac: &str, linux: &str) -> Result<PathBuf, Failure> {
     let absolute = |name| {
@@ -184,12 +215,15 @@ impl Service {
             Ok(_) => check_profile(&service.profile)?,
         }
         // The next login can complete a killed handover. After that, only the user decides.
-        if service.has_promise()
+        if service.own
+            && !service.turned_off()
+            && let Ok(promise) = service.promise_directory()
+            && promise.exists()
             && let Ok(Some(login)) = service.login()
             && login.state() == State::Installed
             && login.active() == Some(true)
         {
-            service.forget_promise();
+            promise.remove();
         }
         Ok(service)
     }
@@ -893,25 +927,25 @@ impl Service {
         let runs = login.check()?;
         let _hold = Hold::new();
         let change = self.login_change()?;
-        fs::write(self.profile.join(PROMISE), "")
-            .map_err(|error| self.unusable(&reason(&error)))?;
+        let promise = self.promise_directory()?;
+        self.write_promise(&promise)?;
         match fs::remove_file(self.profile.join(TURNED_OFF)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                self.forget_promise();
+                promise.remove();
                 return Err(self.unusable(&reason(&error)));
             }
             _ => (),
         }
         let result = if running {
             drop(change);
-            self.hand_over()
+            self.hand_over_promise(&login, &promise)
         } else {
             login
                 .permissions(false)
                 .and_then(|permissions| login.register_checked(permissions))
                 .map(|()| runs)
         };
-        self.forget_promise();
+        promise.remove();
         match result {
             Ok(Runs::Refused(why)) => Err(Failure::Failed(why)),
             result => result,
@@ -923,9 +957,10 @@ impl Service {
         let login = self.registration()?;
         let _hold = Hold::new();
         let _change = self.login_change()?;
+        let promise = self.promise_directory()?;
         let saved = fs::write(self.profile.join(TURNED_OFF), "");
         saved.map_err(|error| self.unusable(&reason(&error)))?;
-        self.forget_promise();
+        promise.remove();
         login.remove()
     }
 
@@ -1026,8 +1061,45 @@ impl Service {
         Ok(runs)
     }
 
-    fn forget_promise(&self) {
-        let _ = fs::remove_file(self.profile.join(PROMISE));
+    fn promise_directory(&self) -> Result<Promise, Failure> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).custom_flags(
+            libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        );
+        let directory = options
+            .open(&self.profile)
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        let meta = directory
+            .metadata()
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        let named =
+            fs::symlink_metadata(&self.profile).map_err(|error| self.unusable(&reason(&error)))?;
+        if !meta.is_dir() || (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+            return Err(self.unusable("The profile changed."));
+        }
+        Ok(Promise { directory })
+    }
+
+    fn write_promise(&self, promise: &Promise) -> Result<(), Failure> {
+        const NAME: &[u8] = b"login.promised\0";
+        // SAFETY: the descriptor is open for this call and the name is a NUL-terminated literal.
+        let fd = unsafe {
+            libc::openat(
+                promise.directory.as_raw_fd(),
+                NAME.as_ptr().cast(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(self.unusable(&reason(&error)));
+        }
+        // SAFETY: fd is the descriptor opened just above.
+        unsafe {
+            libc::close(fd);
+        }
+        Ok(())
     }
 
     pub fn has_promise(&self) -> bool {
@@ -1039,13 +1111,21 @@ impl Service {
     pub fn hand_over(&self) -> Result<Runs, Failure> {
         // Nothing changes then, and a later `start` can still keep the promise.
         let login = self.registration()?;
+        let promise = match self.promise_directory() {
+            Ok(promise) => promise,
+            Err(failure) => return Ok(Runs::Refused(failure.text().into())),
+        };
+        self.hand_over_promise(&login, &promise)
+    }
+
+    fn hand_over_promise(&self, login: &Autostart, promise: &Promise) -> Result<Runs, Failure> {
         let runs = login.check()?;
         self.ask(Command::Snapshot)?;
         let change = match self.login_change() {
             Ok(lock) => lock,
             Err(failure) => return Ok(Runs::Refused(failure.text().into())),
         };
-        if !self.has_promise() {
+        if !self.own || self.turned_off() || !promise.exists() {
             if !self.turned_off() && login.state() == State::Installed {
                 return Ok(runs);
             }
@@ -1053,13 +1133,13 @@ impl Service {
         }
         let permissions = login.permissions(true)?;
         let registered = login.register_checked(permissions);
-        self.forget_promise();
+        promise.remove();
         drop(change);
         registered.inspect_err(|_| {
             let _ = self.join_alone(permissions, None);
         })?;
         let mut pin = None;
-        self.transfer(&login, permissions, runs, &mut pin)
+        self.transfer(login, permissions, runs, &mut pin)
             .or_else(|mut failure| {
                 if let Some(pin) = pin.as_ref() {
                     self.pin_matches(pin)?;
@@ -1125,11 +1205,20 @@ impl Service {
                 }
                 return Err(failure);
             }
-            if matches!(
-                self.saved_pinned("--is-stopped", pin.as_ref())?,
-                Saved::Stopped
-            ) {
-                return Err(Failure::Failed(Off::Stopped.text()));
+            match self.saved_pinned("--is-stopped", pin.as_ref()) {
+                Ok(Saved::Stopped) => {
+                    if let Some(guard) = guard.take() {
+                        guard.keep();
+                    }
+                    return Err(Failure::Failed(Off::Stopped.text()));
+                }
+                Ok(_) => (),
+                Err(failure) => {
+                    if let Some(guard) = guard.take() {
+                        guard.wait_for_daemon(Duration::from_secs(2));
+                    }
+                    return Err(failure);
+                }
             }
             if !launched {
                 match login.launch(handover, pin.map(StopPin::launch_pin)) {
@@ -1148,22 +1237,44 @@ impl Service {
                     }
                     return Err(failure);
                 }
-                if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                    if let Some(pin) = pin.as_ref()
-                        && let Err(failure) = self.pin_matches(pin)
-                    {
+                match self.ask(Command::Snapshot) {
+                    Ok(Some(snapshot)) => {
+                        if let Some(pin) = pin.as_ref()
+                            && let Err(failure) = self.pin_matches(pin)
+                        {
+                            if let Some(guard) = guard.take() {
+                                guard.wait_for_daemon(Duration::from_secs(2));
+                            }
+                            return Err(failure);
+                        }
+                        return Ok(snapshot);
+                    }
+                    Err(failure) => {
                         if let Some(guard) = guard.take() {
-                            guard.wait_for_daemon(Duration::from_secs(2));
+                            guard.keep();
                         }
                         return Err(failure);
                     }
-                    return Ok(snapshot);
+                    Ok(None) => (),
                 }
                 if let Some(why) = self.refused(log) {
+                    if let Some(guard) = guard.take() {
+                        if pin
+                            .as_ref()
+                            .is_some_and(|pin| self.pin_matches(pin).is_err())
+                        {
+                            guard.wait_for_daemon(Duration::from_secs(2));
+                        } else {
+                            guard.keep();
+                        }
+                    }
                     return Err(Failure::Failed(format!("{REFUSED}{why}")));
                 }
                 thread::sleep(POLL);
             }
+        }
+        if let Some(guard) = guard.take() {
+            guard.keep();
         }
         Err(slow())
     }

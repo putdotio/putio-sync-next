@@ -13,7 +13,10 @@ use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile, launch_pin};
+use sync_client::{
+    LOG, LaunchGuardFile, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile,
+    clear_launch_file, clear_stale_launch_file, launch_file,
+};
 use sync_core::profile::{
     MarkStop, ProfilePin, check_pin, lasting, mark_stop, refusal, save_stop, save_stop_pinned,
     saved_stop, saved_stop_pinned, verify_stop,
@@ -93,13 +96,20 @@ fn state_pin() -> io::Result<Option<ProfilePin>> {
 
 const LONGEST: u64 = 1024 * 1024;
 
-fn check_launch(root: &Path, pin: Option<ProfilePin>, managed: bool) -> io::Result<bool> {
+fn check_launch(
+    root: &Path,
+    pin: Option<ProfilePin>,
+    guard: Option<LaunchGuardFile>,
+) -> io::Result<bool> {
     let Some(pin) = pin else {
         return Ok(true);
     };
     match check_pin(root, pin) {
         Ok(()) => Ok(true),
-        Err(error) if managed => {
+        Err(error) if guard.is_some() => {
+            if let Some(guard) = guard {
+                let _ = clear_launch_file(root, guard);
+            }
             eprintln!("{REFUSED}{}", refusal(root, &error).text);
             Ok(false)
         }
@@ -113,18 +123,18 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         _ => None,
     };
     let background = flag.to_str() == Some("--background");
-    let guard_pin = if background && env_pin.is_none() {
-        launch_pin(root)?.map(|pin| ProfilePin {
-            profile_dev: pin.profile_dev,
-            profile_ino: pin.profile_ino,
-            lock_dev: pin.lock_dev,
-            lock_ino: pin.lock_ino,
-        })
+    let guard = if background && env_pin.is_none() {
+        launch_file(root)?
     } else {
         None
     };
+    let guard_pin = guard.map(|guard| ProfilePin {
+        profile_dev: guard.pin.profile_dev,
+        profile_ino: guard.pin.profile_ino,
+        lock_dev: guard.pin.lock_dev,
+        lock_ino: guard.pin.lock_ino,
+    });
     let pin = env_pin.or(guard_pin);
-    let managed = background && env_pin.is_none() && pin.is_some();
     if flag != "--background"
         && flag != "--mark-stopped"
         && flag != "--verify-owner"
@@ -134,7 +144,7 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
     }
     let result = match flag.to_str() {
         Some("--background") => {
-            if !check_launch(root, pin, managed)? {
+            if !check_launch(root, pin, guard)? {
                 return Ok(());
             }
             // Leave the terminal of the client. The login service already gives a session.
@@ -148,13 +158,16 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             match stopped(root) {
                 Ok(true) => {
                     eprintln!("{ENDS}");
+                    if let Some(guard) = guard {
+                        let _ = clear_stale_launch_file(root, guard);
+                    }
                     Ok(())
                 }
                 Ok(false) => {
-                    if !check_launch(root, pin, managed)? {
+                    if !check_launch(root, pin, guard)? {
                         return Ok(());
                     }
-                    open(root, network, Mode::Background(log))
+                    open(root, network, Mode::Background { log, pin, guard })
                 }
                 Err(error) => Err(error),
             }

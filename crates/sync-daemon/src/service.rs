@@ -12,10 +12,13 @@ use std::{env, fs};
 use sync_client::request;
 #[cfg(test)]
 use sync_client::respond;
-use sync_client::{Command, Responder, SOCKET, Snapshot, check_profile, received, wire};
+use sync_client::{
+    Command, LaunchGuardFile, Responder, SOCKET, Snapshot, check_profile, clear_launch_file,
+    clear_stale_launch_file, received, wire,
+};
 use sync_core::folders::Catalog;
 use sync_core::profile::upload::InFlight;
-use sync_core::profile::{Deadlines, Profile, SavePhase};
+use sync_core::profile::{Deadlines, Profile, ProfilePin, SavePhase, check_pin};
 
 const READERS: usize = 32;
 const BEAT: Duration = Duration::from_secs(5);
@@ -61,10 +64,25 @@ enum Mode {
     Plain,
     /// One API token comes from the standard input.
     Token,
-    Background(background::Log),
+    Background {
+        log: background::Log,
+        pin: Option<ProfilePin>,
+        guard: Option<LaunchGuardFile>,
+    },
     /// Change the saved state for a client while Sync is stopped, without a listener and without a
     /// request to put.io.
     Step,
+}
+
+fn guard_mismatch(root: &Path, pin: Option<ProfilePin>, guard: Option<LaunchGuardFile>) -> bool {
+    let (Some(pin), Some(guard)) = (pin, guard) else {
+        return false;
+    };
+    if check_pin(root, pin).is_ok() {
+        return false;
+    }
+    let _ = clear_launch_file(root, guard);
+    true
 }
 
 fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
@@ -72,14 +90,22 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
     #[cfg(feature = "fixture")]
     if env::var_os("FIXTURE_SUPERVISED").is_some() {
         std::thread::spawn(|| {
-            let _ = std::io::Read::read(&mut io::stdin(), &mut [0]);
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
             std::process::exit(0);
         });
     }
-    let background = matches!(mode, Mode::Background(_));
-    let headless = matches!(mode, Mode::Token);
-    let ready = match prepare(root, network, headless) {
-        Err(error) if background => return background::refused(root, error),
+    let (background, headless, pin, guard) = match &mode {
+        Mode::Background { pin, guard, .. } => (true, false, *pin, *guard),
+        Mode::Token => (false, true, None, None),
+        _ => (false, false, None, None),
+    };
+    let ready = match prepare(root, network, headless, pin) {
+        Err(error) if background => {
+            if guard_mismatch(root, pin, guard) {
+                return Ok(());
+            }
+            return background::refused(root, error);
+        }
         ready => ready?,
     };
     let Ready {
@@ -90,17 +116,44 @@ fn open(root: &Path, network: Network, mode: Mode) -> io::Result<()> {
     } = ready;
     if background && profile.runtime()?.1 {
         eprintln!("{}", background::ENDS);
+        if let Some(guard) = guard {
+            let _ = clear_stale_launch_file(root, guard);
+        }
         return Ok(());
     }
     let log = match mode {
         Mode::Step => return step(root, profile, owner, &runtime),
-        Mode::Background(log) => Some(log),
+        Mode::Background { log, .. } => Some(log),
         Mode::Plain | Mode::Token => None,
     };
+    if let Some(pin) = pin
+        && let Err(error) = check_pin(root, pin)
+    {
+        if guard_mismatch(root, Some(pin), guard) {
+            return Ok(());
+        }
+        return Err(error);
+    }
     let listener = match listen(root) {
-        Err(error) if log.is_some() => return background::refused(root, error),
+        Err(error) if log.is_some() => {
+            if guard_mismatch(root, pin, guard) {
+                return Ok(());
+            }
+            return background::refused(root, error);
+        }
         listener => listener?,
     };
+    if let Some(pin) = pin
+        && let Err(error) = check_pin(root, pin)
+    {
+        if guard_mismatch(root, Some(pin), guard) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if let Some(guard) = guard {
+        let _ = clear_stale_launch_file(root, guard);
+    }
     if log.is_some() {
         eprintln!("Sync starts.");
     }
@@ -114,12 +167,27 @@ struct Ready {
     schedule: Option<Schedule>,
 }
 
-fn prepare(root: &Path, network: Network, headless: bool) -> io::Result<Ready> {
+fn prepare(
+    root: &Path,
+    network: Network,
+    headless: bool,
+    pin: Option<ProfilePin>,
+) -> io::Result<Ready> {
     #[cfg(feature = "fixture")]
-    let profile = Profile::open_with(root, |phase| recovery::barrier(root, phase))
-        .inspect_err(|_| eprintln!("Opening fixture profile failed."))?;
+    let profile = match pin {
+        Some(pin) => Profile::open_with_pinned(root, pin, |phase| recovery::barrier(root, phase))
+            .inspect_err(|_| eprintln!("Opening fixture profile failed."))?,
+        None => Profile::open_with(root, |phase| recovery::barrier(root, phase))
+            .inspect_err(|_| eprintln!("Opening fixture profile failed."))?,
+    };
     #[cfg(not(feature = "fixture"))]
-    let profile = Profile::open(root)?;
+    let profile = match pin {
+        Some(pin) => Profile::open_pinned(root, pin)?,
+        None => Profile::open(root)?,
+    };
+    if let Some(pin) = pin {
+        check_pin(root, pin)?;
+    }
     #[cfg(feature = "fixture")]
     let catalog = {
         sync_testkit::connect_fixture(root)

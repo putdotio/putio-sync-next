@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -475,6 +475,103 @@ fn a_failed_handover_keeps_its_pin_before_recovery_side_effects() -> io::Result<
     assert!(!saved_stopped(&sync.profile())?);
     assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
     assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_replacement_promise_sentinel_survives_a_failed_handover() -> io::Result<()> {
+    let sync = installed(103)?;
+    let parked = allowed_profile(&sync)?;
+    fs::write(parked.join("login.promised"), "replacement sentinel")?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 1, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert_eq!(
+        fs::read_to_string(sync.profile().join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!moved.join("login.promised").try_exists()?);
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unpinned_background_daemon_does_not_consume_the_handover_guard() -> io::Result<()> {
+    let sync = installed(104)?;
+    sync.start()?;
+    sync.stop()?;
+    let profile = sync.profile();
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let pin = sync_client::LaunchPin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let guard = sync_client::guard_launch(&profile, pin)?;
+    let token = sync_client::launch_file(&profile)?
+        .ok_or_else(|| io::Error::other("the launch guard was not written"))?;
+    assert_eq!(token.pin, pin);
+    let mut daemon = sync.command("sync-daemon");
+    daemon.arg(&profile).arg("--background");
+    assert_eq!(answer(daemon.spawn()?)?.code, Some(0));
+    assert_eq!(sync_client::launch_file(&profile)?, Some(token));
+    assert!(launch_guard(&sync).try_exists()?);
+    guard.keep();
+    let mut retry = sync.command("sync-daemon");
+    let mut retry = retry.arg(&profile).arg("--background").spawn()?;
+    wait("the manager retry stayed", || {
+        Ok(retry.try_wait()?.is_some())
+    })?;
+    assert_eq!(answer(retry)?.code, Some(0));
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_stale_manager_guard_refuses_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(105)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let pin = sync_client::LaunchPin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let guard = sync_client::guard_launch(&profile, pin)?;
+    guard.keep();
+    fs::rename(&profile, &moved)?;
+    fs::rename(&parked, &profile)?;
+    let mut daemon = sync.command("sync-daemon");
+    daemon.arg(&profile).arg("--background");
+    let mut daemon = daemon.spawn()?;
+    wait("the late manager stayed", || {
+        Ok(daemon.try_wait()?.is_some())
+    })?;
+    assert_eq!(answer(daemon)?.code, Some(0));
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&profile)?);
     assert!(sync.services()?.is_empty());
     Ok(())
 }
