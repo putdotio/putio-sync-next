@@ -193,15 +193,16 @@ fn describe(snapshot: Snapshot) -> String {
             } else {
                 text.push_str(&format!("\nChanges proposed: {}.", plan.total));
             }
-            let deleted = plan.items.iter().any(|item| item.action == Action::Deleted);
+            let restorable = plan.items.iter().any(|item| item.action.restorable());
             for item in plan.items {
                 let action = match item.action {
                     Action::Checking => "Checking existing file",
                     Action::Unlisted => "Waiting for a checksum from put.io",
                     Action::FolderName => "Rename a folder in its path on put.io to download",
                     Action::SamePath => "Several put.io items have this path: rename one",
+                    Action::CancelledUpdate => "Update cancelled, previous version kept",
                     Action::Deleted => "Deleted here, kept on put.io",
-                    Action::DeletedInside => "Folder with deleted files",
+                    Action::DeletedInside => "Folder with files to restore",
                     Action::Download => "Download",
                     Action::Upload => "Upload",
                     Action::Conflict => "Conflict: keep both copies",
@@ -215,9 +216,9 @@ fn describe(snapshot: Snapshot) -> String {
                     text.push_str(&format!(" | remote {id}"));
                 }
             }
-            if deleted {
+            if restorable {
                 text.push_str(&format!(
-                    "\nDownload again with: folders restore {} {} REMOTE\nREMOTE is the ID of a deleted file. The ID of a folder returns every deleted file below it.",
+                    "\nDownload again with: folders restore {} {} REMOTE\nUse the file ID to restore a deleted file or cancelled update. A folder ID restores both kinds below it.",
                     view.account, plan.name
                 ));
             }
@@ -864,7 +865,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
     };
     let deleted = || item("Show/01.mkv", 42, Action::Deleted);
     let hint = "Download again with: folders restore 7 films REMOTE";
-    let ids = "REMOTE is the ID of a deleted file. The ID of a folder returns every deleted file below it.";
+    let ids = "Use the file ID to restore a deleted file or cancelled update. A folder ID restores both kinds below it.";
     let folder = item("Show", 41, Action::DeletedInside);
     assert_eq!(
         shown(
@@ -874,7 +875,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
         [
             "Changes proposed: 1.",
             "Download | \"new.mkv\" | remote 43",
-            "Folder with deleted files | \"Show\" | remote 41",
+            "Folder with files to restore | \"Show\" | remote 41",
             "Deleted here, kept on put.io | \"Show/01.mkv\" | remote 42",
             hint,
             ids,

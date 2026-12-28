@@ -126,8 +126,11 @@ pub(crate) fn tally(
 ) -> Tally {
     let root = scan.baseline.directory.parent;
     let listed = |id: &u64| scan.files.binary_search(id).is_ok();
-    let deleted = scan.deleted.iter().filter_map(|item| item.remote);
-    let deleted: BTreeSet<_> = deleted.filter(listed).collect();
+    let cancelled = scan.cancelled_updates();
+    let deleted = scan.restorable.iter().filter_map(|item| item.remote);
+    let deleted: BTreeSet<_> = deleted
+        .filter(|id| listed(id) && !cancelled.contains(id))
+        .collect();
     let open = |id: &u64| listed(id) && !deleted.contains(id);
     let mut blocked: BTreeSet<_> = kept.iter().filter_map(|kept| kept.remote).collect();
     blocked.retain(open);
@@ -160,6 +163,7 @@ pub(crate) fn tally(
             _ if folder => continue,
             // A copy at the old place of a file that put.io lists elsewhere now.
             Action::ReviewMissing(Side::Remote) => continue,
+            _ if cancelled.contains(&id) => Reason::CancelledUpdate,
             Action::Checking => {
                 missing.remove(&id);
                 checking.insert(id);

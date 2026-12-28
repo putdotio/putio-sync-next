@@ -36,12 +36,11 @@ pub struct PlanItem {
 #[derive(Debug)]
 pub(crate) struct Poll {
     pub items: Vec<PlanItem>,
-    /// Files that the user deleted here and put.io still has. `items` lists those without a
-    /// recorded removal too.
-    pub deleted: Vec<PlanItem>,
+    /// Deleted files and cancelled updates available through `folders restore`.
+    pub restorable: Vec<PlanItem>,
     /// The listed files that no rule excludes, in the order of their IDs.
     pub files: Vec<u64>,
-    /// Deleted files that the user wants back, by the IDs in this listing.
+    /// Files and updates requested through restore, by the IDs in this listing.
     pub restoring: BTreeSet<u64>,
     /// Files that the user wanted back and that already match.
     pub returned: Vec<u64>,
@@ -201,6 +200,11 @@ pub(crate) struct Request<'a> {
 /// The saved digest of one inode in a paired folder.
 pub(crate) type SavedDigest<'a> = dyn Fn(&[u8], u64) -> io::Result<Option<(Stamp, Verified)>> + 'a;
 
+pub(crate) enum Cancellation {
+    Cancelled,
+    RolledBack,
+}
+
 #[derive(Default)]
 pub(crate) struct PairHistory<'a> {
     /// Files with an unfinished request. A local copy may be its own unrecorded result.
@@ -212,9 +216,9 @@ pub(crate) struct PairHistory<'a> {
     pub installed: BTreeMap<u64, Installed<'a>>,
     /// Every folder that ever got a download, by its path.
     pub folders: BTreeSet<PathBuf>,
-    /// Files whose listed version the user cancelled.
-    pub cancelled: BTreeSet<u64>,
-    /// Deleted files that the user wants back.
+    /// Files whose listed version the user cancelled or rolled back.
+    pub cancelled: BTreeMap<u64, Cancellation>,
+    /// Files and updates requested through restore.
     pub restoring: BTreeSet<u64>,
     pub known: BTreeMap<u64, (Stamp, Option<Verified>)>,
 }
@@ -632,7 +636,7 @@ impl Settings {
             moves.kept.splice(0..0, folders);
         }
         let mut items = Vec::new();
-        let (mut deleted, mut returned) = (Vec::new(), Vec::new());
+        let (mut restorable, mut returned) = (Vec::new(), Vec::new());
         let (mut tracked, mut unchecked) = (BTreeMap::new(), BTreeSet::new());
         let mut owners = BTreeMap::new();
         let remote = Sha256::digest(serde_json::to_vec(&remotes)?).into();
@@ -765,7 +769,7 @@ impl Settings {
                     {
                         let occupied = occupied.contains(entry.name.as_str());
                         if !occupied && only.is_none() {
-                            deleted.push(PlanItem {
+                            restorable.push(PlanItem {
                                 path: prefix.join(&entry.name),
                                 remote: Some(entry.id),
                                 action: Action::ReviewMissing(Side::Local),
@@ -1008,11 +1012,11 @@ impl Settings {
                     if elsewhere && change.action == Action::Download && !restoring {
                         change.action = Action::Conflict;
                     }
-                    let absent = matches!(
+                    let downloadable = matches!(
                         change.action,
                         Action::Download | Action::ReviewMissing(Side::Local)
                     );
-                    if absent
+                    if downloadable
                         && !restoring
                         && let Some(version) = catalog.version(id)
                     {
@@ -1020,15 +1024,24 @@ impl Settings {
                         let known = removed.contains_key(&id) || installed.is_some();
                         let same =
                             known && last.is_some_and(|file| file.content.version == version);
-                        let unwanted = folder_deleted || (gone && history.cancelled.contains(&id));
+                        let unwanted = folder_deleted
+                            || match history.cancelled.get(&id) {
+                                Some(Cancellation::Cancelled) => true,
+                                Some(Cancellation::RolledBack) => gone,
+                                None => false,
+                            };
                         let stays = same || (unwanted && !history.pending.contains(&id));
-                        if stays && last.is_some_and(|file| observed.holds(id, &file)) {
+                        if stays && gone && last.is_some_and(|file| observed.holds(id, &file)) {
                             change.action = Action::Conflict;
                         } else if stays {
-                            deleted.push(PlanItem {
+                            restorable.push(PlanItem {
                                 path: path.clone(),
                                 remote: Some(id),
-                                action: Action::ReviewMissing(Side::Local),
+                                action: if gone {
+                                    Action::ReviewMissing(Side::Local)
+                                } else {
+                                    Action::CancelledUpdate
+                                },
                             });
                         }
                     }
@@ -1075,7 +1088,7 @@ impl Settings {
         inspect()?;
         items.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         arrived.sort_by_key(|(at, _)| *at);
-        deleted.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
+        restorable.sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         files.sort_unstable();
         let unreadable = unread.iter();
         let unreadable =
@@ -1086,7 +1099,7 @@ impl Settings {
         let (baseline, plan, local, dir, identity, subfolder) = selected.ok_or_else(incomplete)?;
         Ok(Poll {
             items,
-            deleted,
+            restorable,
             files,
             restoring,
             returned,

@@ -322,9 +322,7 @@ impl Daemon {
             })?;
             items.append(&mut plan.items);
         }
-        let changes = items
-            .iter()
-            .filter(|item| !matches!(item.action, Action::Deleted | Action::DeletedInside));
+        let changes = items.iter().filter(|item| !item.action.restorable());
         if changes.count() as u64 != plan.total {
             return Err(io::Error::other("Plan pages do not add up to the total."));
         }

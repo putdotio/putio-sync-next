@@ -207,7 +207,7 @@ impl Case {
     /// The proposed changes.
     fn plan(&self) -> io::Result<Vec<sync_client::PlanItem>> {
         let mut items = self.listed()?;
-        items.retain(|item| !matches!(item.action, Action::Deleted | Action::DeletedInside));
+        items.retain(|item| !item.action.restorable());
         Ok(items)
     }
 

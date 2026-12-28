@@ -271,6 +271,7 @@ fn reason(reason: Reason) -> &'static str {
         Reason::NoChecksum => "no_checksum",
         Reason::DeletedNoChecksum => "deleted_no_checksum",
         Reason::Unreadable => "unreadable",
+        Reason::CancelledUpdate => "cancelled_update",
         Reason::Unclear => "unclear",
         Reason::EditedCopy => "edited_copy",
     }

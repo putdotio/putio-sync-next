@@ -89,6 +89,7 @@ pub enum Taken {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reason {
+    CancelledUpdate,
     Edited,
     NameTaken,
     /// Another item has the name of the new folder, or of one above it.

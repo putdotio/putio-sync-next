@@ -303,6 +303,7 @@ pub enum Skipped {
     Name,
     NoChecksum,
     Deleted,
+    CancelledUpdate,
     Excluded,
 }
 
@@ -358,7 +359,11 @@ impl Preview {
         let actions: BTreeMap<_, _> = items
             .filter_map(|item| Some((item.remote?, item.action)))
             .collect();
-        let deleted: BTreeSet<_> = poll.deleted.iter().filter_map(|item| item.remote).collect();
+        let restorable: BTreeMap<_, _> = poll
+            .restorable
+            .iter()
+            .filter_map(|item| Some((item.remote?, item.action)))
+            .collect();
         let moving = poll.moves.ready.iter();
         let moving: BTreeMap<_, _> = moving.map(|next| (next.id, next.file)).collect();
         let listed = self
@@ -408,7 +413,10 @@ impl Preview {
             };
             let reason = match actions.get(&item.id) {
                 _ if item.excluded => Some(Skipped::Excluded),
-                _ if deleted.contains(&item.id) => Some(Skipped::Deleted),
+                _ if restorable.get(&item.id) == Some(&Action::CancelledUpdate) => {
+                    Some(Skipped::CancelledUpdate)
+                }
+                _ if restorable.contains_key(&item.id) => Some(Skipped::Deleted),
                 Some(Action::Unlisted) => Some(Skipped::NoChecksum),
                 Some(Action::Download)
                     if !places.is_empty()

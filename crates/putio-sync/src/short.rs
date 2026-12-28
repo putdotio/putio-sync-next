@@ -126,6 +126,7 @@ fn label(action: Action) -> &'static str {
         Action::Unlisted => "No checksum yet",
         Action::FolderName => "Folder name",
         Action::SamePath => "Same path",
+        Action::CancelledUpdate => "Update cancelled",
         Action::Deleted | Action::DeletedInside => "Deleted here",
         Action::Download => "Download",
         Action::Upload => "Upload",
@@ -138,8 +139,7 @@ fn label(action: Action) -> &'static str {
 }
 
 fn plan_text(name: &str, items: &[PlanItem]) -> String {
-    let gone = |item: &&PlanItem| matches!(item.action, Action::Deleted | Action::DeletedInside);
-    let (gone, changes): (Vec<_>, Vec<_>) = items.iter().partition(gone);
+    let (gone, changes): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.action.restorable());
     let path = |item: &PlanItem| one_line(&item.path.to_string_lossy());
     let mut lines = vec![match changes.len() as u64 {
         0 => format!("No changes for {name}."),
@@ -154,20 +154,42 @@ fn plan_text(name: &str, items: &[PlanItem]) -> String {
         lines.push(format!("  {:width$}{}", label(item.action), path(item)));
     }
     if !gone.is_empty() {
-        lines.push("\nDeleted here, kept on put.io:".into());
+        let updates = gone
+            .iter()
+            .any(|item| item.action == Action::CancelledUpdate);
+        lines.push(if updates {
+            "\nAvailable to restore:".into()
+        } else {
+            "\nDeleted here, kept on put.io:".into()
+        });
         for item in gone {
             let id = item.remote.map_or("-".into(), |id| id.to_string());
-            let inside = match item.action {
-                Action::DeletedInside => "/ (every deleted file in it)",
+            let note = match item.action {
+                Action::CancelledUpdate => " (update cancelled, previous version kept)",
+                Action::Deleted if updates => " (deleted here)",
+                Action::DeletedInside => "/ (all deleted files and cancelled updates in it)",
                 _ => "",
             };
-            lines.push(format!("{id:>10}   {}{inside}", path(item)));
+            lines.push(format!("{id:>10}   {}{note}", path(item)));
         }
         lines.push(format!(
             "To download one again: putio-sync folders restore {name} ID"
         ));
     }
     lines.join("\n")
+}
+
+#[test]
+fn a_cancelled_update_is_available_to_restore() {
+    let item = PlanItem {
+        path: "film".into(),
+        remote: Some(2),
+        action: Action::CancelledUpdate,
+    };
+    assert_eq!(
+        plan_text("films", &[item]),
+        "No changes for films.\n\nAvailable to restore:\n         2   film (update cancelled, previous version kept)\nTo download one again: putio-sync folders restore films ID"
+    );
 }
 
 pub fn run(service: &Service, command: Short, name: String) -> Result<(), Failure> {
