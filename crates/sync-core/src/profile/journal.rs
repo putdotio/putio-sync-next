@@ -544,6 +544,109 @@ pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io:
     }
 }
 
+/// Mark the lock of the current owner so a later owner stays off, without taking
+/// the lock. Only the live private lock may be extended; a copy with the same
+/// bytes is not locked and is left unchanged.
+pub(super) fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
+    let path = root.join("owner.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(&path)
+        .map_err(|error| super::name_closed(&path, error))?;
+    let meta = file.metadata()?;
+    check_file(&path, &meta)?;
+    let named = std::fs::symlink_metadata(&path)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        return Err(invalid());
+    }
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => (),
+        Ok(()) => {
+            let _ = file.unlock();
+            return Err(invalid());
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(peer) = peer
+        && !holds_lock(peer, &meta)?
+    {
+        return Err(invalid());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = peer;
+    let len = meta.len();
+    if !(32..=33).contains(&len) {
+        return Err(invalid());
+    }
+    let mut identity = [0; 32];
+    file.read_exact_at(&mut identity, 0)?;
+    let identity = std::str::from_utf8(&identity).map_err(|_| invalid())?;
+    if len == 32 {
+        check_database_identity(root, identity.as_bytes())?;
+        file.set_len(33)?;
+        file.sync_all()?;
+    } else if !pending_stop(&file)? {
+        return Err(invalid());
+    }
+    let named = std::fs::symlink_metadata(&path)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) || !pending_stop(&file)? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn holds_lock(pid: i32, meta: &std::fs::Metadata) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Ok(opened) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if (opened.dev(), opened.ino()) == (meta.dev(), meta.ino()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_database_identity(root: &Path, expected: &[u8]) -> io::Result<()> {
+    let path = root.canonicalize()?.join("runtime.sqlite");
+    super::check_place(&path)?;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql)?;
+    db.busy_timeout(Duration::ZERO).map_err(sql)?;
+    let id = db.query_row("SELECT id FROM runtime", [], |row| row.get::<_, String>(0));
+    match id {
+        Ok(id) if id.as_bytes() == expected => Ok(()),
+        Ok(_) => Err(invalid()),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            // The live private lock is enough while SQLite is busy or locked.
+            Ok(())
+        }
+        Err(error) => Err(sql(error)),
+    }
+}
+
 // SQLite may need new blocks for its rollback journal. Extending the locked
 // 32-byte identity by a single zero needs no new data block or directory entry.
 // Older owners reject the extra byte, so they cannot silently resume either.

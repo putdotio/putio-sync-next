@@ -198,17 +198,196 @@ fn only_stop_ends_a_newer_service() -> io::Result<()> {
 
 #[test]
 fn stop_ends_a_frozen_service() -> io::Result<()> {
-    let sync = installed(Library::new(15))?;
+    for old_kernel in [false, true] {
+        let sync = installed(Library::new(15))?;
+        sync.start()?;
+        let service = sync.services()?[0];
+        // SAFETY: kill takes no pointers, and the process belongs to this test.
+        unsafe { libc::kill(service, libc::SIGSTOP) };
+        let mut stop = sync.command("putio-sync");
+        if old_kernel {
+            stop.env("SYNC_LAB_OLD_KERNEL", "1");
+        }
+        let stop = stop.env("SYNC_LAB_PATIENCE", "2").arg("stop").spawn()?;
+        assert_eq!(answer(stop)?, done(STOPPED));
+        sync.settles("the frozen service stays", 0)?;
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+        sync.start()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_older_service_ends_through_the_older_kernel_path() -> io::Result<()> {
+    for old_kernel in [false, true] {
+        let sync = installed(Library::new(28))?;
+        sync.start()?;
+        sync.kill()?;
+        let other = other_version(&sync, "1")?;
+        let mut stop = sync.command("putio-sync");
+        if old_kernel {
+            stop.env("SYNC_LAB_OLD_KERNEL", "1");
+        }
+        let stop = stop.arg("stop").spawn()?;
+        assert_eq!(answer(stop)?, done(STOPPED));
+        assert_eq!(answer(other)?.code, None);
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+        let lock = fs::read(sync.profile().join("owner.lock"))?;
+        assert_eq!(lock.len(), 33, "the pending Stop mark stays");
+        assert_eq!(&lock[32..], [0]);
+        // A stopped owner starts off after a restart until Start clears the mark.
+        assert_eq!(background(&sync, &sync.profile())?, Some(0));
+        assert_eq!(sync.cli(&["status"])?, off(OFF));
+        sync.start()?;
+        assert_eq!(fs::read(sync.profile().join("owner.lock"))?.len(), 32);
+        sync.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn start_replaces_an_older_service_through_the_older_kernel_path() -> io::Result<()> {
+    let sync = installed(Library::new(29))?;
     sync.start()?;
-    let service = sync.services()?[0];
-    // SAFETY: kill takes no pointers, and the process belongs to this test.
-    unsafe { libc::kill(service, libc::SIGSTOP) };
-    let mut stop = sync.command("putio-sync");
-    let stop = stop.env("SYNC_LAB_PATIENCE", "2").arg("stop").spawn()?;
-    assert_eq!(answer(stop)?, done(STOPPED));
-    sync.settles("the frozen service stays", 0)?;
-    assert_eq!(sync.cli(&["status"])?, off(OFF));
-    sync.start()
+    sync.kill()?;
+    let other = other_version(&sync, "1")?;
+    let start = sync
+        .command("putio-sync")
+        .env("SYNC_LAB_OLD_KERNEL", "1")
+        .arg("start")
+        .spawn()?;
+    let started = answer(start)?;
+    assert_eq!((started.code, &*started.err), (Some(0), ""), "{started:?}");
+    assert_eq!(answer(other)?.code, None);
+    assert_eq!(sync.cli(&["status"])?.code, Some(0));
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?.len(), 32);
+    sync.stop()
+}
+
+#[test]
+fn an_older_service_is_not_signaled_when_the_owner_lock_was_replaced() -> io::Result<()> {
+    let sync = installed(Library::new(30))?;
+    sync.start()?;
+    sync.kill()?;
+    let mut other = other_version(&sync, "1")?;
+    let profile = sync.profile();
+    let lock = profile.join("owner.lock");
+    let moved = profile.join("old.lock");
+    fs::rename(&lock, &moved)?;
+    fs::copy(&moved, &lock)?;
+    let original = fs::read(&lock)?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(
+        other.try_wait()?.is_none(),
+        "the earlier service was signaled"
+    );
+    assert_eq!(fs::read(&lock)?, original);
+    assert_eq!(fs::read(&moved)?, original);
+    let _ = other.kill();
+    let _ = other.wait();
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stop_does_not_mark_another_owners_lock_for_a_replacement_peer() -> io::Result<()> {
+    if let Some(profile) = std::env::var_os("SYNC_LAB_OLD_PEER") {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        let profile = Path::new(&profile);
+        let socket = profile.join(sync_client::SOCKET);
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)?;
+        let (mut stream, _) = listener.accept()?;
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line)?;
+        writeln!(stream, "[1,{{\"Err\":\"Restart the service.\"}}]")?;
+        return wait("the replacement peer survived Stop", || Ok(false));
+    }
+
+    let sync = installed(Library::new(32))?;
+    sync.start()?;
+    let profile = sync.profile();
+    let snapshot = call(&profile, Command::Snapshot)?;
+    assert!(!snapshot.stopped);
+    let socket = profile.join(sync_client::SOCKET);
+    let real = socket.with_extension("real");
+    fs::rename(&socket, &real)?;
+    fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+    let mut peer = sync
+        .command("peer")
+        .env("SYNC_LAB_OLD_PEER", &profile)
+        .args([
+            "--exact",
+            "stop_does_not_mark_another_owners_lock_for_a_replacement_peer",
+        ])
+        .spawn()?;
+    wait("no replacement peer", || socket.try_exists())?;
+    let original = fs::read(profile.join("owner.lock"))?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(
+        peer.try_wait()?.is_none(),
+        "the replacement peer was signaled"
+    );
+    assert_eq!(
+        fs::read(profile.join("owner.lock"))?,
+        original,
+        "another owner's lock was marked"
+    );
+    let _ = peer.kill();
+    let _ = peer.wait();
+    fs::rename(&real, &socket)?;
+    assert!(!call(&profile, Command::Snapshot)?.stopped);
+    sync.stop()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stop_never_asks_the_named_login_service_to_end() -> io::Result<()> {
+    for (version, patience) in [("1", None), ("silent", Some("2"))] {
+        let sync = installed(Library::new(31))?;
+        sync.start()?;
+        sync.kill()?;
+        let profile = sync.profile();
+        let socket = profile.join(sync_client::SOCKET);
+        let _ = fs::remove_file(&socket);
+        let other = sync
+            .command("putio-sync")
+            .args(["other-version", profile.to_string_lossy().as_ref(), version])
+            .spawn()?;
+        wait("no other version", || Ok(socket.exists()))?;
+        let unit = sync.home.path().join(format!(
+            ".config/systemd/user/{}.service",
+            sync_lab::installed::LABEL
+        ));
+        fs::create_dir_all(unit.parent().ok_or(io::ErrorKind::NotFound)?)?;
+        fs::write(&unit, "an earlier unit")?;
+        let tools = sync.root.join("tools");
+        fs::create_dir_all(&tools)?;
+        let calls = sync.home.path().join("calls");
+        let systemctl = tools.join("systemctl");
+        fs::write(
+            &systemctl,
+            format!("#!/bin/sh\necho \"$2\" >> '{}'\nexit 0\n", calls.display()),
+        )?;
+        fs::set_permissions(&systemctl, Permissions::from_mode(0o755))?;
+        let mut stop = sync.command("putio-sync");
+        stop.env("PATH", format!("{}:/usr/bin:/bin", tools.display()));
+        if let Some(seconds) = patience {
+            stop.env("SYNC_LAB_PATIENCE", seconds);
+        }
+        let stop = answer(stop.arg("stop").spawn()?)?;
+        let _ = answer(other);
+        assert_eq!(stop, done(STOPPED));
+        assert!(
+            !calls.try_exists()?,
+            "stop asked the named login service to end"
+        );
+        assert_eq!(fs::read_to_string(unit)?, "an earlier unit");
+    }
+    Ok(())
 }
 
 #[test]

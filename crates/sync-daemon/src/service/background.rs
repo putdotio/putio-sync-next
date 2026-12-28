@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
-use sync_core::profile::{lasting, refusal, save_stop, saved_stop};
+use sync_core::profile::{lasting, mark_stop, refusal, save_stop, saved_stop};
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
 const LONGEST: u64 = 1024 * 1024;
@@ -54,6 +54,12 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         }
         Some("--set-stopped") => save_stop(root, true),
         Some("--clear-stopped") => save_stop(root, false),
+        Some("--mark-stopped") => {
+            let peer = std::env::var("SYNC_MARK_PEER_PID")
+                .ok()
+                .and_then(|text| text.parse().ok());
+            mark_stop(root, peer)
+        }
         _ => return Err(io::Error::other(USAGE)),
     };
     match result {

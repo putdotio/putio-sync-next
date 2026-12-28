@@ -10,6 +10,10 @@ fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()
     let lock = File::options()
         .write(true)
         .open(profile.join("owner.lock"))?;
+    // An owner marked for Stop rejects the longer lock as an older build does.
+    if lock.metadata()?.len() > 32 {
+        return Ok(());
+    }
     lock.lock()?;
     let socket = profile.join(sync_client::SOCKET);
     let _ = fs::remove_file(&socket);
@@ -34,6 +38,10 @@ fn main() -> std::process::ExitCode {
         let patience = std::env::var("SYNC_LAB_PATIENCE").ok();
         if let Some(seconds) = patience.and_then(|text| text.parse().ok()) {
             let _ = sync_client::PATIENCE.set(std::time::Duration::from_secs(seconds));
+        }
+        if std::env::var_os("SYNC_LAB_OLD_KERNEL").is_some_and(|value| value.to_str() != Some("0"))
+        {
+            let _ = sync_client::OLD_KERNEL.set(true);
         }
         let _ = putio_sync::autostart::LABEL.set(sync_lab::installed::LABEL);
         let args: Vec<_> = std::env::args().skip(1).collect();

@@ -20,8 +20,8 @@ pub const LOGIN_OFF: &str = "login.off";
 pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
-    call_with_progress, check_profile, process, received, request, respond,
+    LOG, OLD_KERNEL, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call,
+    call_or_end, call_with_progress, check_profile, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -450,6 +450,8 @@ mod unix {
     use std::fs;
     use std::io::{self, Read};
     use std::os::fd::AsFd;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -462,6 +464,8 @@ mod unix {
     pub const REFUSED: &str = "Sync could not start. ";
     /// How long a client waits for a sign of life. The lab sets a shorter time.
     pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    /// The lab makes Linux take the path of a kernel before 6.5.
+    pub static OLD_KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
@@ -602,10 +606,27 @@ mod unix {
     // Pin the socket peer before waiting for a reply. Its PID may already
     // belong to someone else by the time we send either signal.
     #[cfg(target_os = "linux")]
-    fn target(stream: &UnixStream) -> io::Result<impl Fn(i32) -> bool + use<>> {
+    fn target(stream: &UnixStream, id: i32) -> io::Result<impl Fn(i32) -> bool + use<>> {
         use nix::sys::socket::{getsockopt, sockopt};
-        use std::os::fd::AsRawFd;
-        let fd = getsockopt(stream, sockopt::PeerPidfd)?;
+        let fd = if OLD_KERNEL.get().copied().unwrap_or(false) {
+            None
+        } else {
+            getsockopt(stream, sockopt::PeerPidfd).ok()
+        };
+        let fd: OwnedFd = match fd {
+            Some(fd) => fd,
+            None => {
+                // Before Linux 6.5 there is no SO_PEERPIDFD. Open a pidfd for
+                // the connected peer before the exchange; the socket proves
+                // that this process answered or kept the connection open.
+                let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, id, 0) };
+                if raw < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: pidfd_open returned a new descriptor owned here.
+                unsafe { OwnedFd::from_raw_fd(raw as i32) }
+            }
+        };
         Ok(move |signal: i32| {
             // SAFETY: fd stays open in this closure; a null siginfo asks the
             // kernel to supply the same information as kill(2).
@@ -622,7 +643,7 @@ mod unix {
     }
 
     #[cfg(target_os = "macos")]
-    fn target(stream: &UnixStream) -> io::Result<impl Fn(i32) -> bool + use<>> {
+    fn target(stream: &UnixStream, _id: i32) -> io::Result<impl Fn(i32) -> bool + use<>> {
         use nix::sys::socket::{audit_token_t, getsockopt, sockopt};
         unsafe extern "C" {
             fn proc_signal_with_audittoken(token: *mut audit_token_t, signal: i32) -> i32;
@@ -636,15 +657,16 @@ mod unix {
         })
     }
 
-    /// Give `ends` the peer PID and result before sending SIGTERM if it accepts.
+    /// Give `ends` the peer PID and result, then run `before` and send SIGTERM if it accepts.
     pub fn call_or_end(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
+        before: impl FnOnce(i32) -> io::Result<()>,
     ) -> io::Result<Snapshot> {
         let stream = connect(profile)?;
         let id = peer(&stream)?;
-        let signal = target(&stream);
+        let signal = target(&stream, id);
         let result = exchange(stream, command);
         if ends(id, &result) && id > 1 {
             let signal = signal.map_err(|error| {
@@ -652,6 +674,7 @@ mod unix {
                     "Sync cannot safely signal the earlier service: {error}"
                 ))
             })?;
+            before(id)?;
             if signal(nix::libc::SIGTERM) {
                 // A suspended process takes the signal only when it goes on.
                 signal(nix::libc::SIGCONT);

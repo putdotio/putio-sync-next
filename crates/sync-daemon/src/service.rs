@@ -39,7 +39,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-const USAGE: &str = "Use sync-daemon PROFILE [--token-stdin | --background | --is-stopped | --set-stopped | --clear-stopped | --step].";
+const USAGE: &str = "Use sync-daemon PROFILE [--token-stdin | --background | --is-stopped | --set-stopped | --clear-stopped | --mark-stopped | --step].";
 
 /// Serve the profile named in the arguments until the process ends or a client ends it.
 /// The HTTPS policy overrides conflicting settings on [`Network::client`].

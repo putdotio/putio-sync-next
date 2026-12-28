@@ -336,11 +336,6 @@ impl Autostart {
         Runs::Refused(manager::refused(self))
     }
 
-    /// End the daemon without asking it another question.
-    pub(crate) fn halt(&self) {
-        manager::halt(self);
-    }
-
     pub(crate) fn permissions(&self, repair: bool) -> Result<Permissions, Failure> {
         #[cfg(target_os = "linux")]
         {
@@ -899,10 +894,6 @@ mod manager {
 
     pub fn running(_: &Autostart) -> bool {
         quiet(SYSTEMCTL, &["--user", "is-active", &unit()])
-    }
-
-    pub fn halt(_: &Autostart) {
-        quiet(SYSTEMCTL, &["--user", "stop", &unit()]);
     }
 
     pub fn unregister(_: &Autostart) {

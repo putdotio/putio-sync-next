@@ -179,26 +179,36 @@ impl Service {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
         let mut ending = false;
-        let told = call_or_end(&self.profile, command, |pid, result| {
-            // A false acknowledgement is not a saved Stop. Only retire that
-            // peer if it still answers for the profile, never its replacement.
-            let refused = !starting
-                && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped)
-                && matches!(self.saved("--is-stopped"), Ok(Saved::Busy))
-                && sync_client::process(&self.profile).is_ok_and(|current| current == pid);
-            ending = refused || result.as_ref().is_err_and(ends);
-            if ending {
+        let mut marker = None;
+        let told = call_or_end(
+            &self.profile,
+            command,
+            |pid, result| {
+                // A false acknowledgement is not a saved Stop. Only retire that
+                // peer if it still answers for the profile, never its replacement.
+                let refused = !starting
+                    && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped)
+                    && matches!(self.saved("--is-stopped"), Ok(Saved::Busy))
+                    && sync_client::process(&self.profile).is_ok_and(|current| current == pid);
+                ending = refused || result.as_ref().is_err_and(ends);
+                ending
+            },
+            |pid| {
                 if starting {
                     replacement = Some(Permissions::upgrade(pid));
                 }
-                // Unload before signaling: after exit the name may be reused.
-                match self.login() {
-                    Ok(login) => login.iter().for_each(Autostart::halt),
-                    Err(failure) => eprintln!("Warning: {}", failure.text()),
+                // Save the choice before the signal so a login restart stays off,
+                // including a restart of an older service that rejects Stop.
+                if let Err(failure) = self.mark_stop_pending(pid) {
+                    marker = Some(failure);
+                    return Err(io::Error::other("Sync could not mark Stop pending."));
                 }
-            }
-            ending
-        });
+                Ok(())
+            },
+        );
+        if let Some(failure) = marker {
+            return Err(failure);
+        }
         match told {
             Ok(_) if ending => Ok(Delivery::WaitForExit),
             Err(error) if !starting && ends(&error) => Ok(Delivery::WaitForExit),
@@ -209,6 +219,23 @@ impl Service {
             Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
             Err(error) => Err(self.explain(error)),
         }
+    }
+
+    /// Put the durable Stop mark in the live owner's lock before signaling it.
+    /// A login service that restarts any version then stays off; it is never
+    /// halted by name, so a replacement daemon is not killed.
+    fn mark_stop_pending(&self, peer: i32) -> Result<(), Failure> {
+        if !self.profile.is_dir() {
+            return Ok(());
+        }
+        let mut command = self.command("--mark-stopped")?;
+        command.env("SYNC_MARK_PEER_PID", peer.to_string());
+        let output = command.process_group(0).stderr(Stdio::piped()).output();
+        let output = output.map_err(|error| self.unusable(&reason(&error)))?;
+        if output.status.code() == Some(0) {
+            return Ok(());
+        }
+        Err(self.told(&output.stderr))
     }
 
     /// A file that is not one of Sync has the place of one.
@@ -533,7 +560,12 @@ impl Service {
         if login.running() {
             return Ok(runs);
         }
-        match call_or_end(&self.profile, Command::Snapshot, |_, reply| reply.is_ok()) {
+        match call_or_end(
+            &self.profile,
+            Command::Snapshot,
+            |_, reply| reply.is_ok(),
+            |_| Ok(()),
+        ) {
             Ok(_) => (),
             Err(error) if self.absent(&error) => return Ok(runs),
             Err(error) => return Err(self.explain(error)),

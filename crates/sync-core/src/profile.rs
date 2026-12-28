@@ -304,6 +304,15 @@ pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
     journal::saved_stop(root, &owner, Some(stopped)).map(drop)
 }
 
+/// Mark the running owner's private lock before ending it, without taking the lock.
+/// A later owner stays off; an older owner rejects the longer lock and does not resume.
+pub fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    journal::mark_stop(root, peer)
+}
+
 fn own_used(root: &Path) -> io::Result<File> {
     if !exists(&root.join("runtime.sqlite"))? {
         return Err(io::ErrorKind::NotFound.into());
