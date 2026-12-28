@@ -1128,7 +1128,7 @@ impl Root {
         &self,
         local: &Path,
         path: &Path,
-        saved: Option<&Self>,
+        saved: Option<(&super::Binding, &Path)>,
     ) -> io::Result<Location> {
         let find = || -> io::Result<Location> {
             let (found, dir, mut parents) = match open(path) {
@@ -1149,18 +1149,22 @@ impl Root {
             if inside(&missing) || nearest == self.id || parents.contains(&self.id) {
                 return Ok(Location::Overlap);
             }
-            let Some(saved) = saved else {
+            let Some((binding, profile)) = saved else {
                 return Ok(Location::Separate);
             };
-            if found == path && nearest == saved.id {
-                return Ok(Location::Separate);
-            }
+            let saved = &binding.root;
             // A sibling under an empty mount point would disappear when the drive returns.
             if found != path {
                 parents.push(nearest.clone());
             }
             for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
                 if old != now && self.parents.contains(now) {
+                    if found == path
+                        && nearest == saved.id
+                        && binding.inspect(path, profile).is_ok()
+                    {
+                        return Ok(Location::Separate);
+                    }
                     return Ok(Location::ReplacedParent);
                 }
             }

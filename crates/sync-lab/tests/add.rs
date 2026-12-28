@@ -396,6 +396,46 @@ fn section(name: &str, local: &Path, remote: u64) -> String {
 }
 
 #[test]
+fn a_pair_moved_under_a_replaced_parent_still_needs_its_marker() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut library = Library::new(51);
+    let [films, docs] = ["Films", "Docs"].map(|name| library.folder(0, name));
+    let mut lab = Lab::new(DAEMON, library)?;
+    lab.downloads = Some((2, EVERY));
+    let home = lab.local("home")?;
+    let (drive, away) = (home.join("Gig"), home.join("away"));
+    let first = drive.join("films");
+    let marker = first.join(".putio-sync-root");
+    let second = drive.join("docs");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    apply(&daemon, &add(&daemon, films, &first)?.token)?;
+    daemon.kill()?;
+    let inode = fs::metadata(&first)?.ino();
+    let saved = fs::read(&marker)?;
+    fs::rename(&drive, &away)?;
+    fs::create_dir(&drive)?;
+    fs::rename(away.join("films"), &first)?;
+    assert_eq!(fs::metadata(&first)?.ino(), inode);
+    assert_eq!(fs::read(&marker)?, saved);
+    let daemon = lab.headless(&lab.cloud.token())?;
+    lab.cloud
+        .library(|library| library.file(films, "late.mkv", 300));
+    wait("late.mkv", || first.join("late.mkv").exists());
+    let token = add(&daemon, docs, &second)?.token;
+    fs::remove_file(&marker)?;
+    let folders = daemon.call(Command::Folders)?.folders.expect("the folders");
+    assert!(folders.pairs[0].unavailable.is_some());
+    assert!(apply(&daemon, &token).is_err());
+    assert!(matches!(
+        refused(&daemon, docs, &second)?,
+        Refusal::OtherPair { .. }
+    ));
+    assert!(!second.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn add_waits_for_a_replaced_parent() -> io::Result<()> {
     replaced_parent(false)
 }

@@ -904,6 +904,78 @@ fn case_aliases_are_rejected_within_and_across_accounts_where_supported() -> io:
     Ok(())
 }
 
+fn films_on_drive() -> io::Result<Disk> {
+    let mut disk = Disk::new()?;
+    let drive = disk.films.with_file_name("Gig");
+    fs::create_dir(&drive)?;
+    let original = drive.join("Private");
+    fs::rename(&disk.films, &original)?;
+    disk.films = original;
+    Ok(disk)
+}
+
+#[test]
+fn another_accounts_replaced_parent_is_private() -> io::Result<()> {
+    use sync_core::folders::{Forbidden, forbidden};
+
+    let disk = films_on_drive()?;
+    let drive = disk.films.parent().unwrap();
+    let mut profile = disk.configured(&catalog(7)?)?;
+    let other = catalog(8)?;
+    let sibling = drive.join("Docs");
+    let token = profile.add(&other, 2, &sibling)?.token;
+    let away = drive.with_file_name("away");
+    fs::rename(drive, &away)?;
+    fs::create_dir(drive)?;
+    let why = "A shared parent folder changed. Restore the original folder or remove the pair before using this location.";
+    for error in [
+        profile.apply(&other, &token, |_| Ok(())).unwrap_err(),
+        profile
+            .add(&other, 2, &sibling)
+            .err()
+            .expect("replaced parent"),
+    ] {
+        assert_eq!(forbidden(&error), Some(&Forbidden::Contents(why.into())));
+        assert_eq!(error.to_string(), format!("Music: {why}"));
+    }
+    assert_eq!(fs::read_dir(drive)?.count(), 0);
+    fs::rename(&disk.music, &sibling)?;
+    for path in [
+        disk.films.join("inside"),
+        away.join("Private/inside"),
+        sibling.join("inside"),
+    ] {
+        let error = profile.add(&other, 2, &path).err().expect("overlap");
+        assert_eq!(forbidden(&error), Some(&Forbidden::OtherAccount));
+    }
+    Ok(())
+}
+
+#[test]
+fn another_accounts_replaced_parent_requires_the_original_marker() -> io::Result<()> {
+    use sync_core::folders::{Forbidden, forbidden};
+
+    let disk = films_on_drive()?;
+    let drive = disk.films.parent().unwrap();
+    let mut profile = disk.configured(&catalog(7)?)?;
+    let other = catalog(8)?;
+    let sibling = drive.join("Docs");
+    let away = drive.with_file_name("away");
+    fs::rename(drive, &away)?;
+    fs::create_dir(drive)?;
+    fs::rename(away.join("Private"), &disk.films)?;
+    let token = profile.add(&other, 2, &sibling)?.token;
+    fs::remove_file(disk.films.join(MARKER))?;
+    for error in [
+        profile.apply(&other, &token, |_| Ok(())).unwrap_err(),
+        profile.add(&other, 2, &sibling).err().expect("lost marker"),
+    ] {
+        assert!(matches!(forbidden(&error), Some(Forbidden::Contents(_))));
+    }
+    assert!(!sibling.try_exists()?);
+    Ok(())
+}
+
 #[test]
 fn copied_markers_and_moved_identities_cannot_alias_a_saved_pair() -> io::Result<()> {
     let disk = Disk::new()?;

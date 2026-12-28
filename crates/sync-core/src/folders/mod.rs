@@ -46,6 +46,7 @@ pub use tally::Tally;
 pub(crate) use tally::tally;
 
 const RESTORE_ACCESS: &str = "Restore write access to the folder and repeat the interrupted command. For operation commit or operation rollback, use the same request ID.";
+const REPLACED_PARENT: &str = "A shared parent folder changed. Restore the original folder or remove the pair before using this location.";
 
 #[derive(Debug)]
 pub(crate) struct WriteDenied(io::Error);
@@ -704,40 +705,56 @@ impl Preview {
                 };
                 checked.map_err(|e| named(name, &e))?;
             }
+            let mut replaced = false;
             for (other, settings) in &current {
                 for (key, spec) in &settings.pairs {
                     let saved = bindings.0.get(other).and_then(|m| m.get(key));
-                    if spec.local.starts_with(&pair.local)
+                    let location = if spec.local.starts_with(&pair.local)
                         || pair.local.starts_with(&spec.local)
                         || saved.is_some_and(|b| b.root.overlaps(&root))
-                        || (existing.is_none()
-                            && root.location(&pair.local, &spec.local, saved.map(|b| &b.root))?
-                                != Location::Separate)
                     {
-                        let text = format!("{name}: choose a folder separate from other accounts.");
-                        return Err(about(name, Forbidden::OtherAccount, io::Error::other(text)));
+                        Location::Overlap
+                    } else if existing.is_some() {
+                        continue;
+                    } else {
+                        root.location(&pair.local, &spec.local, saved.map(|b| (b, profile)))?
+                    };
+                    match location {
+                        Location::Separate => (),
+                        Location::ReplacedParent => replaced = true,
+                        Location::Overlap => {
+                            let text =
+                                format!("{name}: choose a folder separate from other accounts.");
+                            let reason = Forbidden::OtherAccount;
+                            return Err(about(name, reason, io::Error::other(text)));
+                        }
                     }
                 }
             }
+            if replaced {
+                let reason = Forbidden::Contents(REPLACED_PARENT.into());
+                let text = format!("{name}: {REPLACED_PARENT}");
+                return Err(about(name, reason, io::Error::other(text)));
+            }
             if existing.is_none() {
                 for (key, spec) in &previous.pairs {
-                    let known = &saved_pair(key)?.root;
+                    let known = saved_pair(key)?;
                     let retained = settings
                         .pairs
                         .get(key)
                         .is_some_and(|p| p.local == spec.local);
-                    match root.location(&pair.local, &spec.local, retained.then_some(known))? {
+                    let saved = retained.then_some((known, profile));
+                    match root.location(&pair.local, &spec.local, saved)? {
                         Location::Separate => continue,
                         Location::ReplacedParent => {
-                            let why = "A shared parent folder changed. Restore the original folder or remove the pair before using this location.";
-                            let reason = Forbidden::OtherPair(key.clone(), why.into());
-                            let text = format!("{key}: {why}");
+                            let reason = Forbidden::OtherPair(key.clone(), REPLACED_PARENT.into());
+                            let text = format!("{key}: {REPLACED_PARENT}");
                             return Err(about(name, reason, io::Error::other(text)));
                         }
                         Location::Overlap if retained => return Err(overlap(name, key, "local")),
                         Location::Overlap => (),
                     }
-                    match Root::inspect(&spec.local, profile, Some(known)) {
+                    match Root::inspect(&spec.local, profile, Some(&known.root)) {
                         // This pair goes away, and so did its folder.
                         Err(error) if root_was_missing(&error) => (),
                         found => drop(found?),
