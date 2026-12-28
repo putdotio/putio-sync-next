@@ -111,6 +111,10 @@ pub(super) struct Pair {
     settings: folders::Pair,
     pace: Pace,
     source: Option<Source>,
+    /// A failed comparison cannot replace the ancestry of unfinished downloads.
+    compared: Option<Arc<folders::Catalog>>,
+    /// Missing items the last survey checked, including workers awaiting cancellation.
+    deferred: BTreeMap<u64, Vec<u64>>,
     /// Where the put.io folder was at the last check.
     place: Option<PathBuf>,
     check: Instant,
@@ -148,6 +152,8 @@ impl Pair {
             settings,
             pace: Pace::new(FULL),
             source: None,
+            compared: None,
+            deferred: BTreeMap::new(),
             place: None,
             check: now,
             on_long_interval: false,
@@ -252,7 +258,19 @@ impl Pair {
         let Some(source) = &self.source else {
             return true;
         };
-        let relevant = |id| id == file || source.catalog.inside(id, file);
+        let relevant = |id| {
+            id == file
+                || source.catalog.inside(id, file)
+                || (!source.catalog.holds(file)
+                    && (self
+                        .compared
+                        .as_ref()
+                        .is_some_and(|old| old.inside(id, file))
+                        || self
+                            .deferred
+                            .get(&file)
+                            .is_some_and(|above| above.contains(&id))))
+        };
         self.hint.affects(relevant) || hints.is_some_and(|queue| queue.affects(relevant))
     }
 
@@ -260,9 +278,14 @@ impl Pair {
         !self.next.is_empty() && self.current_plan()
     }
 
-    // A survey queued before a failed listing can still move files and record removals.
-    fn next_survey(&self) -> Option<Instant> {
-        self.survey.filter(|_| self.fresh())
+    // Only a change affecting the root holds the entire retry. The survey checks
+    // individual files, including pending downloads absent from this listing.
+    fn next_survey(&self, hints: Option<&Hints>) -> Option<Instant> {
+        let at = self.survey.filter(|_| self.fresh())?;
+        if self.surveys.reason.is_some() && self.affected(self.settings.remote, hints) {
+            return None;
+        }
+        Some(at)
     }
 
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
@@ -747,9 +770,10 @@ impl Downloads {
     }
 
     fn due_survey(&mut self, now: Instant) -> Option<(&String, &mut Pair)> {
+        let hints = self.hints.as_ref();
         self.pairs
             .iter_mut()
-            .filter(|(_, pair)| pair.next_survey().is_some_and(|at| at <= now))
+            .filter(|(_, pair)| pair.next_survey(hints).is_some_and(|at| at <= now))
             .min_by_key(|(_, pair)| pair.survey)
     }
 
@@ -759,7 +783,7 @@ impl Downloads {
             .flat_map(|pair| {
                 [
                     Some(pair.next_check(self.quiet)),
-                    pair.next_survey(),
+                    pair.next_survey(self.hints.as_ref()),
                     pair.next_local(),
                 ]
             })
@@ -861,12 +885,19 @@ impl Downloads {
         account: u64,
         runtime: &Runtime,
     ) -> io::Result<bool> {
+        let hints = self.hints.clone();
         let Some((name, pair)) = self.due_survey(now) else {
             return Ok(false);
         };
-        let outdated = survey(name, pair, profile, account);
+        let outdated = survey(name, pair, profile, account, hints.as_ref());
         let crossed = pair.current_plan() && pair.check <= Instant::now();
-        self.cancel(|worker| outdated.contains(&worker.request));
+        self.cancel(|worker| {
+            outdated.contains(&worker.request)
+                && self
+                    .pairs
+                    .get(&worker.pair)
+                    .is_some_and(|pair| !pair.affected(worker.file, hints.as_ref()))
+        });
         // A long comparison can consume the entire interval. Give this turn its one
         // start before the next listing replaces the plan. No command intervenes.
         if crossed {
@@ -1267,15 +1298,37 @@ fn active(deadline: io::Result<Option<SystemTime>>, now: SystemTime) -> bool {
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
-fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> Vec<String> {
+fn survey(
+    name: &str,
+    pair: &mut Pair,
+    profile: &mut Profile,
+    account: u64,
+    hints: Option<&Hints>,
+) -> Vec<String> {
     pair.survey = None;
     pair.reading = false;
     let Some(source) = &pair.source else {
         return Vec::new();
     };
+    let missing = std::cell::RefCell::new(BTreeSet::new());
+    let pending = |id| {
+        if !source.catalog.holds(id) {
+            missing.borrow_mut().insert(id);
+        }
+        pair.affected(id, hints)
+    };
     let read = || Ok(source.clone());
-    match profile.survey(account, name, source, read, |_| Ok(())) {
+    match profile.survey_with_pending(account, name, source, pending, read, |_| Ok(())) {
         Ok(survey) => {
+            if !survey.undoing {
+                let missing = missing.into_inner();
+                pair.deferred.retain(|id, _| missing.contains(id));
+                if let Some(old) = pair.compared.replace(source.catalog.clone()) {
+                    for id in missing.into_iter().filter(|id| old.holds(*id)) {
+                        pair.deferred.insert(id, old.ancestors(id).collect());
+                    }
+                }
+            }
             pair.plan = Plan::Ready;
             pair.surveys = Backoff::default();
             pair.skipped = survey.kept.iter().map(|kept| explain(name, kept)).collect();
@@ -1704,7 +1757,7 @@ fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
     let pair = downloads.pairs.get_mut("films").unwrap();
     pair.source = Some(source);
     pair.check = Instant::now() + SHORT;
-    survey("films", pair, &mut profile, 7);
+    survey("films", pair, &mut profile, 7, None);
     assert!(pair.next.is_empty());
     let mut snapshot = super::glance(&profile, Some(&new), None, None)?;
     let warning = downloads.show(&profile, &mut snapshot);
@@ -1818,6 +1871,65 @@ fn a_folder_returning_before_the_problem_list_keeps_the_open_reason() -> io::Res
         downloads.urgent(&profile, &missing)[0].reason,
         Reason::FolderMissing
     );
+    Ok(())
+}
+
+#[test]
+fn a_comparison_retry_waits_only_for_changes_to_known_items() -> io::Result<()> {
+    let mut pair = Pair::new(films());
+    let now = pair.check;
+    let catalog = folders::Catalog::new(7, [])?;
+    pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+    pair.checked(now, now, Schedule::SHIPPED, true);
+    pair.pause("films", "compare", &io::ErrorKind::NotFound.into());
+    let retry = pair.survey.unwrap();
+    let hints = Hints::default();
+    hints.post_batch(&[r#"{"type":"file_update","value":{"id":42}}"#]);
+    assert_eq!(pair.next_survey(Some(&hints)), Some(retry));
+    hints.post_batch(&[r#"{"type":"file_update","value":{"id":1}}"#]);
+    assert_eq!(pair.next_survey(Some(&hints)), None);
+    hints.take();
+    pair.hint.note_files(retry, None, [1].into());
+    assert_eq!(pair.next_survey(None), None);
+    pair.checked(retry, retry, Schedule::SHIPPED, true);
+    assert_eq!(pair.next_survey(None), Some(retry));
+    Ok(())
+}
+
+#[test]
+fn a_listed_file_with_a_pending_update_leaves_other_files_a_retry() -> io::Result<()> {
+    use folders::{Catalog, Entry, FileId};
+
+    let mut pair = Pair::new(folders::Pair {
+        remote: 0,
+        ..films()
+    });
+    let file = Entry {
+        id: FileId::new(2),
+        parent: FileId::ROOT,
+        name: "film".into(),
+        directory: false,
+        version: None,
+    };
+    let catalog = Catalog::new(7, [file])?.with_complete_trees(&[FileId::ROOT])?;
+    pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+    let start = pair.check;
+    let schedule = Schedule::SHIPPED;
+    pair.checked(start, start, schedule, true);
+    pair.pause("films", "compare", &io::ErrorKind::NotFound.into());
+    let retry = pair.surveys.until.unwrap();
+    for id in 10..20 {
+        pair.hint.note_files(start, None, [id].into());
+        assert_eq!(pair.next_survey(None), Some(retry));
+    }
+    pair.hint.note_files(start, None, [2].into());
+    assert!(pair.affected(2, None));
+    assert_eq!(pair.next_survey(None), Some(retry));
+    pair.checked(start, retry, schedule, true);
+    assert!(!pair.affected(2, None));
+    assert_eq!(pair.next_survey(None), Some(retry));
+    pair.hint.note(retry, None);
+    assert_eq!(pair.next_survey(None), None);
     Ok(())
 }
 
@@ -2225,7 +2337,7 @@ pub(super) fn exercise_pairs(
         pair.source = Some(source.clone());
         let now = Instant::now();
         pair.checked(now, now, schedule, false);
-        survey(name, pair, &mut profile, 7);
+        survey(name, pair, &mut profile, 7, None);
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
     }
     let moving = matches!(noise, Noise::Move);
@@ -2246,7 +2358,7 @@ pub(super) fn exercise_pairs(
             continue;
         }
         assert!(!base.join(name).join("first").exists());
-        survey(name, pair, &mut profile, 7);
+        survey(name, pair, &mut profile, 7, None);
         assert!(matches!(pair.next.front(), Some(Next::Resume(_))));
     }
     if moving {
@@ -2396,7 +2508,7 @@ pub(super) fn exercise_queued_download(
     std::fs::rename(&local, &away)?;
     let (name, pair) = downloads.due_survey(Instant::now()).unwrap();
     pair.surveys.failures = 5;
-    assert!(survey(name, pair, profile, 7).is_empty());
+    assert!(survey(name, pair, profile, 7, None).is_empty());
     let retry = pair.surveys.until.unwrap();
     let full = pair.check;
     for _ in 0..2 {

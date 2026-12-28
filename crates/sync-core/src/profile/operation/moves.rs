@@ -1,6 +1,7 @@
 //! Files that follow their place on put.io. The rename needs no request in the journal: after a
 //! crash, the next scan finds the file at its new place and only records it.
 
+use super::removals::Listing;
 use super::{Boundary, Profile, Source, stale, unattended};
 use crate::filenames::Directory;
 use crate::folders::{
@@ -58,15 +59,19 @@ impl Profile {
         &mut self,
         key: &[u8],
         scan: &mut Poll,
-        source: &Source,
+        listing: &Listing<'_>,
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<BTreeSet<u64>> {
+        let source = listing.source;
+        let pending = listing.pending;
+        let current = |next: &Move| !pending(next.id) && !next.over.is_some_and(pending);
         let mut ready = std::mem::take(&mut scan.moves.ready);
         // The same survey can have recorded an older deletion of the file after its scan.
         ready.retain(|next| {
             let known = self.journal.last_download(key, next.id);
-            known.is_some_and(|op| !op.is_removed() && op.receipt() == Some(next.file))
+            current(next)
+                && known.is_some_and(|op| !op.is_removed() && op.receipt() == Some(next.file))
         });
         if ready.is_empty() || !self.journal.can_resume(key) {
             return Ok(BTreeSet::new());
@@ -176,6 +181,9 @@ impl Profile {
                     Ok(same.then_some(from))
                 });
                 observe(Boundary::Moving)?;
+                if !current(file) {
+                    continue;
+                }
                 let attempt = || {
                     let Some(from) = unchanged? else {
                         return Ok(None);

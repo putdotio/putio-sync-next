@@ -435,6 +435,10 @@ impl Catalog {
     }
 
     /// Every folder above an item, from the bottom.
+    pub fn ancestors(&self, id: u64) -> impl Iterator<Item = u64> {
+        self.above(id).map(|(id, _)| id)
+    }
+
     pub(super) fn above(&self, id: u64) -> impl Iterator<Item = (u64, &Node)> {
         let up = |node: &Node| Some((node.parent?, self.entries.get(&node.parent?)?));
         let first = self.entries.get(&id).and_then(up);

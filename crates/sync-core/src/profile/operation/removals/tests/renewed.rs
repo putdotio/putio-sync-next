@@ -143,6 +143,35 @@ fn a_new_id_with_new_bytes_replaces_the_file() -> io::Result<()> {
 }
 
 #[test]
+fn a_hint_at_recording_keeps_the_previous_id_until_refresh() -> io::Result<()> {
+    for changed in [2, 3] {
+        let mut pair = synced()?;
+        pair.catalog = listing(&[(3, "a", b"old")])?;
+        let source = pair.source()?;
+        let heard = std::cell::Cell::new(false);
+        let survey = pair.profile.survey_with_pending(
+            7,
+            "films",
+            &source,
+            |id| id == changed && heard.get(),
+            || Ok(source.clone()),
+            |at| {
+                if at == Boundary::Recording {
+                    heard.set(true);
+                }
+                Ok(())
+            },
+        )?;
+        assert!(heard.get());
+        assert_eq!(pair.last()?, OLD.0);
+        assert!(!survey.again && survey.next.is_empty());
+        assert_eq!(pair.catch_up(&[])?, [0; 0]);
+        assert_eq!(pair.last()?, 3);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_id_with_the_same_bytes_downloads_nothing() -> io::Result<()> {
     for reopen in [false, true] {
         let mut pair = synced()?;
