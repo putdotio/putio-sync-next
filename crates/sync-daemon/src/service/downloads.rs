@@ -426,10 +426,13 @@ pub(super) struct Downloads {
     schedule: Option<Schedule>,
     /// The account and settings revision that `pairs` belongs to.
     pub(super) current: Option<(u64, u64)>,
+    retry_orphans: bool,
     route: Option<Route>,
     pace: Pace,
     pub(super) pairs: BTreeMap<String, Pair>,
     workers: JoinSet<Fetched>,
+    #[cfg(test)]
+    before_fetch: Option<Box<dyn FnOnce() + Send>>,
     running: HashMap<Id, Worker>,
     ended: VecDeque<Result<(Id, Fetched), JoinError>>,
     pub(super) offline: Backoff,
@@ -451,10 +454,13 @@ impl Downloads {
         Self {
             schedule: schedule.filter(|schedule| schedule.at_once > 0),
             current: None,
+            retry_orphans: false,
             route: None,
             pace: Pace::new(FULL),
             pairs: BTreeMap::new(),
             workers: JoinSet::new(),
+            #[cfg(test)]
+            before_fetch: None,
             running: HashMap::new(),
             ended: VecDeque::new(),
             offline: Backoff::default(),
@@ -687,6 +693,7 @@ impl Downloads {
         self.cancel(|_| true);
         self.pairs.clear();
         self.current = None;
+        self.retry_orphans = false;
         self.route = None;
         self.offline = Backoff::default();
     }
@@ -701,6 +708,9 @@ impl Downloads {
     fn reload(&mut self, profile: &mut Profile, account: u64) -> io::Result<()> {
         let current = Some((account, profile.current()?.0));
         if self.current == current {
+            if self.retry_orphans {
+                self.drop_orphans(profile, account)?;
+            }
             return Ok(());
         }
         let wanted = profile.download_pairs(account)?;
@@ -724,10 +734,15 @@ impl Downloads {
             let pair = self.pairs.get(&worker.pair);
             pair.is_none_or(|pair| !pair.connects(&worker.settings))
         });
-        profile.drop_orphans(account)?;
         self.offline = Backoff::default();
         self.current = current;
-        Ok(())
+        self.drop_orphans(profile, account)
+    }
+
+    fn drop_orphans(&mut self, profile: &mut Profile, account: u64) -> io::Result<()> {
+        let result = profile.drop_orphans(account);
+        self.retry_orphans = result.is_err();
+        result
     }
 
     fn check(
@@ -832,8 +847,14 @@ impl Downloads {
                 let received = Arc::new(AtomicU64::new(total.saturating_sub(missing)));
                 let counter = Arc::clone(&received);
                 let handle = runtime.handle().clone();
+                #[cfg(test)]
+                let gate = self.before_fetch.take();
                 let worker = self.workers.spawn_blocking_on(
                     move || {
+                        #[cfg(test)]
+                        if let Some(gate) = gate {
+                            gate();
+                        }
                         let stop = || *cancelled.borrow();
                         fetch.run(stop, |op, offset, stage| {
                             counter.store(offset, Ordering::Relaxed);
@@ -926,12 +947,12 @@ impl Downloads {
         };
         let pair = self.pairs.get_mut(&worker.pair);
         let Some(pair) = pair.filter(|pair| pair.connects(&worker.settings)) else {
-            return profile.drop_orphans(account);
+            return self.drop_orphans(profile, account);
         };
         if cancelled {
             pair.aside.insert(next);
             pair.survey = Some(Instant::now());
-            return profile.drop_orphans(account);
+            return self.drop_orphans(profile, account);
         }
         if finished.is_ok() && !pair.current_plan() {
             // The journal keeps the stage. The next survey can resume it or drop it.
@@ -1272,6 +1293,49 @@ fn a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup() {
     assert_eq!(downloads.next_pair(), Some("shows"));
     downloads.retry("shows");
     assert_eq!(downloads.next_pair(), None);
+}
+
+#[cfg(test)]
+pub(super) fn exercise_failed_cleanup(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    root: &std::path::Path,
+    command: sync_client::Command,
+) -> io::Result<()> {
+    use std::sync::mpsc;
+
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let (started, active) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    downloads.before_fetch = Some(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(10));
+    }));
+    assert!(downloads.compare_next(Instant::now(), profile, 7, runtime)?);
+    downloads.start_next(profile, 7, runtime)?;
+    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    let worker = downloads.running.values().next().unwrap();
+    let cancel = worker.cancel.subscribe();
+    let db = rusqlite::Connection::open(root.join("runtime.sqlite")).unwrap();
+    for retry in [true, false] {
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let failed = downloads.drop_orphans(profile, 7).unwrap_err();
+        assert!(failed.to_string().contains("locked"), "{failed}");
+        assert!(downloads.reload(profile, 7).is_err());
+        db.execute_batch("COMMIT").unwrap();
+        if retry {
+            downloads.reload(profile, 7)?;
+        }
+        assert!(!*cancel.borrow());
+    }
+    runtime.block_on(owner.dispatch(profile, root, command))?;
+    downloads.step(owner, profile, runtime, inbox)?;
+    assert!(*cancel.borrow(), "the active download escaped cancellation");
+    release.send(()).unwrap();
+    Ok(())
 }
 
 #[cfg(test)]

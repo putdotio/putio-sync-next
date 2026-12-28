@@ -11,11 +11,13 @@ use std::path::Path;
 impl Pair {
     fn remove(&mut self, crash: Option<SavePhase>) -> io::Result<()> {
         let token = self.profile.remove(None, "films")?.0.token.clone();
-        self.profile
-            .apply_removal(&token, |phase| match crash == Some(phase) {
-                true => Err(io::Error::other("crash")),
-                false => Ok(()),
-            })
+        self.change(|pair| {
+            pair.profile
+                .apply_removal(&token, |phase| match crash == Some(phase) {
+                    true => Err(io::Error::other("crash")),
+                    false => Ok(()),
+                })
+        })
     }
 
     /// What the daemon does after a start or a settings change.

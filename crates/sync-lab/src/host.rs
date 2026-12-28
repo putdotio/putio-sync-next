@@ -77,6 +77,9 @@ pub fn install() -> io::Result<Network> {
     let secrets = setting(SECRETS)?;
     sync_daemon::before_open(wait_held);
     if secrets != SYSTEM {
+        if Path::new(&secrets).with_extension("read").exists() {
+            sync_daemon::before_read(wait_read);
+        }
         keyring::set_default_credential_builder(Box::new(Secrets(secrets.into())));
     }
     if setting(ROUTE)? == LIVE {
@@ -172,6 +175,25 @@ fn wait_held(path: &Path) {
         thread::sleep(Duration::from_millis(5));
     }
     OPENED.store(0, Ordering::SeqCst);
+}
+
+fn wait_read(file: &fs::File) {
+    use std::os::unix::fs::MetadataExt;
+    let gate = PathBuf::from(setting(SECRETS).unwrap()).with_extension("read");
+    let Ok(target) = fs::read_to_string(&gate) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if target == format!("{}:{}", meta.dev(), meta.ino()) {
+        fs::write(gate.with_extension("reading"), b"").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while gate.exists() {
+            assert!(std::time::Instant::now() < deadline, "recovery read held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn clock() -> SystemTime {

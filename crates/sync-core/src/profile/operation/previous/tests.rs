@@ -664,10 +664,7 @@ fn an_update_that_ends_with_its_pair_is_cleaned_up_like_any_other() -> io::Resul
             let (mut pair, request) = Pair::interrupted(replaces, Boundary::Installed)?;
             match then {
                 "removed" => pair.configure("")?,
-                "paused" => {
-                    let revision = pair.profile.current()?.0;
-                    pair.profile.pause(&pair.catalog, revision, "films", true)?;
-                }
+                "paused" => pair.pause_for_update()?,
                 _ => {
                     let films = pair.films().replace("'download'", "'two-way'");
                     pair.configure(&films)?;

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
-use sync_client::{Answer, Command, Found, Pair, Problem, Refusal, State};
+use sync_client::{Answer, Command, Found, Pair, Problem, Reason, Refusal, State};
 use sync_lab::installed::{Answer as Output, answer, wait};
 use sync_lab::{ACCOUNT, Daemon, Lab, Library};
 
@@ -326,6 +326,67 @@ fn a_synced_folder_outgrows_the_limit_of_add_and_stops_only_above_its_own() -> i
     let mut after = contents(&here)?;
     after.remove(&new);
     assert_eq!(after, before);
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_will_not_open_and_an_oversized_pair_resume_independently() -> io::Result<()> {
+    for films_first in [false, true] {
+        let case = Case::new(LIMITS, |_, _| ())?;
+        let daemon = case.synced()?;
+        let music = case.home.join("Music");
+        up_to_date(&daemon, "Music")?;
+        case.lab.hold(&music, 0)?;
+        let song = case.put(case.music, ["song.mp3".into()])[0];
+        let films = case.put(case.films, names(0..21));
+        let advice = if cfg!(target_os = "macos") {
+            "If macOS asks about \"sync-daemon\" on the screen, answer it. Otherwise check the drive or network share."
+        } else {
+            "Check the drive or network share."
+        };
+        let waiting = format!("{} does not open yet. {advice}", music.display());
+        let large = format!(
+            "The put.io folder /Films has more than 20 items, so Sync stopped it. {STAYS} Move items out of it, on put.io and here. {ADD}"
+        );
+        let movie = case.home.join("Films/00000.mkv");
+        let track = music.join("song.mp3");
+        let mut order = [
+            ("Music", Reason::Unreadable, waiting, track, song),
+            ("Films", Reason::CannotCheck, large, movie, films[0]),
+        ];
+        if films_first {
+            order.reverse();
+        }
+        wait(
+            "both pairs must pause",
+            || Ok(problems(&daemon)?.len() == 2),
+        )?;
+        let mut held = order.as_slice();
+        while let Some((name, _, _, file, id)) = held.first() {
+            let found = problems(&daemon)?;
+            assert_eq!(found.len(), held.len(), "{found:?}");
+            for (pair, reason, text, file, _) in held {
+                let problem = found.iter().find(|p| p.pair.as_deref() == Some(*pair));
+                let problem = problem.unwrap_or_else(|| panic!("{pair}: {found:?}"));
+                assert_eq!(&problem.reason, reason);
+                assert_eq!(&problem.text, text);
+                assert!(!file.try_exists()?, "{}", file.display());
+            }
+            if *name == "Music" {
+                case.lab.release()?;
+            } else {
+                case.lab
+                    .cloud
+                    .library(|library| films[1..].iter().try_for_each(|&id| library.remove(id)))?;
+            }
+            wait(name, || file.try_exists())?;
+            let expected = case.lab.cloud.library(|library| library.bytes(*id))?;
+            assert_eq!(fs::read(file)?, expected);
+            up_to_date(&daemon, name)?;
+            held = &held[1..];
+        }
+        assert!(problems(&daemon)?.is_empty());
+    }
     Ok(())
 }
 

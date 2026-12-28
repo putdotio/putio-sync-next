@@ -1,6 +1,6 @@
 //! Edits of `config.toml` by the user. Sync works with the last settings that it took.
 
-use super::{CONFLICT, Profile, parse};
+use super::{CONFLICT, Profile, SettingsRead, parse};
 use crate::folders::{self, Accounts, Forbidden};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ pub(super) struct Edits {
     next: Instant,
     /// Why the last edit could not be read or saved, and when to try again.
     failed: Option<(String, Instant)>,
+    pending: Option<SettingsRead>,
 }
 
 impl Edits {
@@ -35,6 +36,7 @@ impl Edits {
             read: false,
             next: Instant::now(),
             failed: None,
+            pending: None,
         }
     }
 
@@ -142,7 +144,7 @@ impl Profile {
                 // Each status says what is wrong.
                 let _ = self.refresh();
             }
-            if self.revision != revision {
+            if self.revision != revision || self.edits.pending.is_some() {
                 return None;
             }
         }
@@ -152,6 +154,7 @@ impl Profile {
     /// Take an edit now, unless it changes folder pairs or is unusable. The error says why the
     /// settings in use stay.
     pub fn refresh(&mut self) -> io::Result<()> {
+        self.edits.pending = None;
         let edit = self.edit();
         self.edits.failed = match &edit {
             Err(error) if error.get_ref().is_some_and(|error| error.is::<Unread>()) => {
@@ -170,8 +173,14 @@ impl Profile {
         saved.map_err(|error| {
             let text = unsaved(&self.root, &error);
             self.edits.failed = Some((text.clone(), Instant::now() + AGAIN));
-            io::Error::new(error.kind(), text)
+            let kind = error.kind();
+            self.edits.pending = error.downcast::<SettingsRead>().ok();
+            io::Error::new(kind, text)
         })
+    }
+
+    pub fn pending_edit(&mut self) -> Option<SettingsRead> {
+        self.edits.pending.take()
     }
 
     /// Why the file is not in use, without taking an edit.
