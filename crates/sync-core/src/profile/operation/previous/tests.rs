@@ -64,7 +64,7 @@ pub(super) fn held(
 
 fn edited(profile: &Profile) -> Vec<EditedVersion> {
     assert_eq!(profile.edited_versions(8).count(), 0);
-    profile.edited_versions(7).cloned().collect()
+    profile.edited_versions(7).collect()
 }
 
 /// Work like the daemon until the pass ends.
@@ -86,6 +86,229 @@ fn read(profile: &mut Profile, now: SystemTime) -> io::Result<()> {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
+    Ok(())
+}
+
+#[test]
+fn finished_copies_recheck_legacy_and_untrustworthy_times() -> io::Result<()> {
+    let (mut pair, request, copy, at) = updated(false)?;
+    let scope = format!("{request}.previous");
+    let inode = copy.metadata()?.ino();
+    let digests = pair.profile.journal.digests();
+    digests.forget(scope.as_bytes(), &[inode])?;
+    read(&mut pair.profile, at + DAY)?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert!(digests.one(scope.as_bytes(), inode)?.is_some());
+    let file = File::options().write(true).open(&copy)?;
+    for uncertain in [UNIX_EPOCH, SystemTime::now() + DAY] {
+        file.set_modified(uncertain)?;
+        read(&mut pair.profile, at + 2 * DAY)?;
+        pass(&mut pair.profile, at + 2 * DAY)?;
+        read(&mut pair.profile, at + 3 * DAY)?;
+        pass(&mut pair.profile, at + 3 * DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+    }
+    Ok(())
+}
+
+#[test]
+fn finished_copies_verify_changes_once_and_read_again_at_expiry() -> io::Result<()> {
+    for recovered in [false, true] {
+        let (mut pair, request) = if recovered {
+            let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+            pair.survey()?;
+            (pair, request)
+        } else {
+            let (mut pair, request) = Pair::updated_in(false, OLD, b"new")?;
+            let fetched = pair.fetch_apart(&request, b"new")?;
+            pair.publish(fetched)?;
+            (pair, request)
+        };
+        let copy = pair.private(&format!("{request}.previous"));
+        let at = SystemTime::now();
+        fs::write(&copy, b"own")?;
+        let reads = crate::folders::READS.get();
+        pass(&mut pair.profile, at)?;
+        assert_eq!(crate::folders::READS.get(), reads);
+        assert_eq!(edited(&pair.profile).len(), 1);
+        fs::write(&copy, OLD)?;
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+        pair.configure("")?;
+        let mut pair = pair.reopen()?;
+        assert!(!pair.profile.clean_previous(at + 2 * DAY)?);
+        fs::write(&copy, OLD)?;
+        read(&mut pair.profile, at + 3 * DAY)?;
+        pass(&mut pair.profile, at + 3 * DAY)?;
+        assert_eq!(edited(&pair.profile), []);
+        assert!(!pair.profile.clean_previous(at + 4 * DAY)?);
+        read(&mut pair.profile, at + DAY + DAYS_30)?;
+        assert!(copy.exists());
+        pass(&mut pair.profile, at + DAY + DAYS_30)?;
+        assert!(!copy.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn finished_copies_do_not_save_a_later_stat_as_verified() -> io::Result<()> {
+    let (mut pair, _, copy, at) = updated(false)?;
+    fs::write(&copy, OLD)?;
+    read(&mut pair.profile, at + DAY)?;
+    fs::write(&copy, b"own")?;
+    pass(&mut pair.profile, at + DAY)?;
+    let mut pair = pair.reopen()?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert_eq!(edited(&pair.profile).len(), 1);
+    assert_eq!(fs::read(&copy)?, b"own");
+    Ok(())
+}
+
+#[test]
+fn retained_reports_stop_when_another_entry_takes_the_name() -> io::Result<()> {
+    for link in [false, true] {
+        let (mut pair, _, copy, at) = updated(false)?;
+        fs::write(&copy, b"edited")?;
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile).len(), 1);
+        let saved = pair.local.join("saved");
+        fs::rename(&copy, &saved)?;
+        if link {
+            std::os::unix::fs::symlink(&saved, &copy)?;
+        } else {
+            fs::write(&copy, b"edited")?;
+        }
+        assert_eq!(edited(&pair.profile), []);
+        pass(&mut pair.profile, at + DAYS_30)?;
+        assert_eq!(edited(&pair.profile).len(), usize::from(!link));
+        assert_eq!(fs::read(&saved)?, b"edited");
+        assert_eq!(fs::read(&copy)?, b"edited");
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_checks_do_not_restart_on_every_survey() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let copy = pair.private(&format!("{request}.previous"));
+    let now = SystemTime::now();
+    pass(&mut pair.profile, now)?;
+    fs::write(pair.local.join("a"), b"mine")?;
+    pair.survey()?;
+    fs::write(&copy, b"first edit")?;
+    pass(&mut pair.profile, now)?;
+    assert_eq!(edited(&pair.profile).len(), 1);
+    fs::write(&copy, OLD)?;
+    pair.survey()?;
+    assert!(!pair.profile.clean_previous(now)?);
+    pass(&mut pair.profile, now + DAY)?;
+    assert_eq!(edited(&pair.profile), []);
+    Ok(())
+}
+
+#[test]
+fn retained_same_size_edit_after_recovery_is_visible_before_expiry() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    pair.survey()?;
+    let op = pair.profile.operation(7, &request)?;
+    assert!(matches!(op.outcome, Outcome::Recovered(_)));
+    let copy = pair.private(&op.backup());
+    let at = SystemTime::now();
+    pass(&mut pair.profile, at)?;
+    assert_eq!(edited(&pair.profile), []);
+    fs::write(&copy, b"own")?;
+    for _ in 0..2 {
+        pass(&mut pair.profile, at + DAY)?;
+        assert_eq!(edited(&pair.profile).len(), 1);
+        assert_eq!(fs::read(&copy)?, b"own");
+        pair = pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_after_both_versions_changed_and_the_pair_left() -> io::Result<()> {
+    let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+    let copy = pair.private(&format!("{request}.previous"));
+    fs::write(&copy, b"own")?;
+    fs::write(pair.local.join("a"), b"mine")?;
+    pair.configure("")?;
+    pair.profile.drop_orphans(7)?;
+    for _ in 0..2 {
+        pass(&mut pair.profile, SystemTime::now())?;
+        assert_eq!(edited(&pair.profile)[0].copy, copy);
+        assert_eq!(edited(&pair.profile)[0].pair, None);
+        assert_eq!(fs::read(&copy)?, b"own");
+        assert_eq!(fs::read(pair.local.join("a"))?, b"mine");
+        pair = pair.reopen()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_after_a_late_edit_of_either_private_file() -> io::Result<()> {
+    for stage in [false, true] {
+        let (mut pair, request) = Pair::interrupted(true, Boundary::Installed)?;
+        let file = pair.local.join("a");
+        let previous = pair.private(&format!("{request}.previous"));
+        let copy = if stage {
+            fs::write(&previous, b"mine")?;
+            pair.configure(&format!("{}exclude = ['a']\n", pair.films()))?;
+            previous.with_extension("stage")
+        } else {
+            fs::write(&file, b"mine")?;
+            previous
+        };
+        pair.survey()?;
+        assert_eq!(
+            pair.profile.operation(7, &request)?.outcome,
+            Outcome::Dropped
+        );
+        let original = fs::read(&copy)?;
+        let now = SystemTime::now();
+        pass(&mut pair.profile, now)?;
+        assert_eq!(edited(&pair.profile), []);
+        assert_eq!(original.len(), 3);
+        fs::write(&copy, b"own")?;
+        for _ in 0..2 {
+            let reads = crate::folders::READS.get();
+            pass(&mut pair.profile, now + DAY)?;
+            assert_eq!(crate::folders::READS.get(), reads);
+            assert_eq!(edited(&pair.profile)[0].copy, copy);
+            assert_eq!(edited(&pair.profile)[0].staged, stage);
+            assert_eq!(fs::read(&file)?, b"mine");
+            fs::write(&copy, &original)?;
+            pass(&mut pair.profile, now + 2 * DAYS_30)?;
+            assert_eq!(edited(&pair.profile), []);
+            assert_eq!(fs::read(&copy)?, original);
+            fs::write(&copy, b"own")?;
+            pair = pair.reopen()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_on_the_original_drive_after_name_reuse() -> io::Result<()> {
+    let (mut pair, _, copy, at) = updated(true)?;
+    fs::write(&copy, b"longer")?;
+    pair.configure("")?;
+    let other = pair.local.with_file_name("other");
+    fs::create_dir(&other)?;
+    pair.configure(
+        &pair
+            .films()
+            .replace(pair.local.to_str().unwrap(), other.to_str().unwrap()),
+    )?;
+    let mut pair = pair.reopen()?;
+    pass(&mut pair.profile, at + DAY)?;
+    assert_eq!(edited(&pair.profile)[0].copy, copy);
+    assert_eq!(edited(&pair.profile)[0].pair, None);
+    let away = pair.local.with_file_name("away");
+    fs::rename(&pair.local, away)?;
+    fs::create_dir_all(copy.parent().unwrap())?;
+    fs::write(copy, b"substitute")?;
+    assert_eq!(edited(&pair.profile), []);
     Ok(())
 }
 
@@ -237,7 +460,8 @@ fn an_edited_copy_is_kept_and_named() -> io::Result<()> {
             fs::write(&copy, bytes)?;
             let named = EditedVersion {
                 account: 7,
-                pair: "films".into(),
+                pair: Some("films".into()),
+                staged: false,
                 path: "a".into(),
                 copy: copy.clone(),
             };
@@ -401,7 +625,7 @@ fn stop_ends_the_read_and_start_repeats_it() -> io::Result<()> {
     let kind = read.as_ref().err().map(io::Error::kind);
     assert_eq!(kind, Some(io::ErrorKind::Interrupted));
     pair.profile
-        .finish_previous(worker.request, read, at + DAYS_30)?;
+        .finish_previous(worker.request, worker.purpose, read, at + DAYS_30)?;
     assert!(!pair.profile.clean_previous(at + DAYS_30)?);
     assert!(copy.try_exists()?);
     pair.profile.stop(false)?;

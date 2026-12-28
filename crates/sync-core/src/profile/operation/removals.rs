@@ -911,7 +911,11 @@ impl Profile {
         }
         op.outcome = Outcome::Dropped;
         (op.lost, op.retry) = (0, None);
-        self.journal.finish(&op, None, observe)
+        self.journal.finish(&op, None, observe)?;
+        if op.retained() {
+            self.cleaning.enqueue(op.id);
+        }
+        Ok(())
     }
 
     /// Take one short step towards deleting the staged files of dropped requests that never had a
