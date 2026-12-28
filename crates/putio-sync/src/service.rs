@@ -193,6 +193,9 @@ impl Service {
             useless
         });
         match told {
+            Ok(snapshot) if !starting && !snapshot.stopped => Err(Failure::Failed(
+                "Sync did not confirm Stop. Try again.".into(),
+            )),
             Ok(_) => Ok(Delivery::Answered),
             Err(error) if ends(&error) && error.kind() == io::ErrorKind::TimedOut => {
                 Ok(Delivery::TimedOut)

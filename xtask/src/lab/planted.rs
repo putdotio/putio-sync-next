@@ -908,6 +908,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
     Bug {
+        breaks: STOPS,
+        name: "an unsaved stop is acknowledged",
+        file: JOURNAL,
+        from: "if stopped(db)? != requested {",
+        to: "if stopped(db)? != requested && !requested {",
+        catch: Catch::Test("lifecycle", "an_unsaved_stop_ends_the_service_without_promising_a_restart_will_hold"),
+    },
+    Bug {
         breaks: STOP,
         name: "a restart forgets Stop",
         file: SERVICE,

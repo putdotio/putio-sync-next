@@ -294,14 +294,14 @@ fn name_closed(path: &Path, error: io::Error) -> io::Error {
 
 /// Read whether the user stopped Sync, without a daemon. `NotFound` when none ever ran here.
 pub fn saved_stop(root: &Path) -> io::Result<bool> {
-    let _owner = own_used(root)?;
-    journal::saved_stop(root, None)
+    let owner = own_used(root)?;
+    journal::saved_stop(root, &owner, None)
 }
 
 /// Save whether Sync stays stopped, without a daemon. `NotFound` when none ever ran here.
 pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
-    let _owner = own_used(root)?;
-    journal::saved_stop(root, Some(stopped)).map(drop)
+    let owner = own_used(root)?;
+    journal::saved_stop(root, &owner, Some(stopped)).map(drop)
 }
 
 fn own_used(root: &Path) -> io::Result<File> {
@@ -566,6 +566,14 @@ impl Profile {
 
     pub fn runtime(&self) -> io::Result<(u64, bool)> {
         self.journal.runtime()
+    }
+
+    /// Save Stop just before exiting. On a full drive the next owner reconciles
+    /// the choice with SQLite, so this owner must not resume work.
+    pub fn stop_on_exit(&self) -> io::Result<()> {
+        self.reads.hold(true);
+        self.cleaning.cancel();
+        self.journal.stop_on_exit(&self.root)
     }
 
     pub fn stop(&self, stopped: bool) -> io::Result<()> {

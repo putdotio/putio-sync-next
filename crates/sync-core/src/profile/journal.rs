@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -511,7 +511,7 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
 }
 
 /// Read the saved stop, after `change`. The caller owns the profile.
-pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
+pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io::Result<bool> {
     let path = root.canonicalize()?.join("runtime.sqlite");
     super::check_place(&path)?;
     let db = Connection::open_with_flags(
@@ -526,19 +526,101 @@ pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> 
         // The first start was interrupted before it saved anything.
         return Err(io::ErrorKind::NotFound.into());
     }
-    if let Some(stopped) = change {
-        set_stopped(&db, stopped)?;
+    let pending = pending_stop(owner)?;
+    if pending {
+        check_identity(&db, root, owner)?;
     }
+    match change {
+        Some(true) => stop_on_exit(&db, root, owner).map(|()| true),
+        Some(false) => {
+            set_stopped(&db, false)?;
+            if pending {
+                clear_pending(owner)?;
+            }
+            Ok(false)
+        }
+        None if pending => Ok(true),
+        None => stopped(&db),
+    }
+}
+
+// SQLite may need new blocks for its rollback journal. Extending the locked
+// 32-byte identity by a single zero needs no new data block or directory entry.
+// Older owners reject the extra byte, so they cannot silently resume either.
+fn pending_stop(owner: &File) -> io::Result<bool> {
+    if owner.metadata()?.len() != 33 {
+        return Ok(false);
+    }
+    let mut byte = [0];
+    owner.read_exact_at(&mut byte, 32)?;
+    if byte != [0] {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+// Only the original private lock may carry a pending Stop. Never change the
+// length of an unrelated file substituted for it while the service was running.
+fn check_identity(db: &Connection, root: &Path, owner: &File) -> io::Result<()> {
+    let path = root.join("owner.lock");
+    let meta = owner.metadata()?;
+    check_file(&path, &meta)?;
+    let named = std::fs::symlink_metadata(path)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        return Err(invalid());
+    }
+    let mut identity = [0; 32];
+    owner.read_exact_at(&mut identity, 0)?;
+    let id: String = db
+        .query_row("SELECT id FROM runtime", [], |row| row.get(0))
+        .map_err(sql)?;
+    if identity != id.as_bytes() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn clear_pending(owner: &File) -> io::Result<()> {
+    owner.set_len(32)?;
+    owner.sync_all()
+}
+
+fn stop_on_exit(db: &Connection, root: &Path, owner: &File) -> io::Result<()> {
+    if let Err(error) = set_stopped(db, true) {
+        let sql = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rusqlite::Error>());
+        if sql.and_then(rusqlite::Error::sqlite_error_code) != Some(rusqlite::ErrorCode::DiskFull) {
+            return Err(error);
+        }
+        check_identity(db, root, owner)?;
+        if owner.metadata()?.len() != 32 && !pending_stop(owner)? {
+            return Err(invalid());
+        }
+        owner.set_len(33)?;
+        owner.sync_all()?;
+        check_identity(db, root, owner)?;
+        if !pending_stop(owner)? {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn stopped(db: &Connection) -> io::Result<bool> {
     db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
         .map_err(sql)
 }
 
-fn set_stopped(db: &Connection, stopped: bool) -> io::Result<()> {
+fn set_stopped(db: &Connection, requested: bool) -> io::Result<()> {
     db.execute(
         "UPDATE runtime SET stopped=?1,cursor=cursor+1 WHERE stopped<>?1",
-        [stopped],
+        [requested],
     )
     .map_err(sql)?;
+    if stopped(db)? != requested {
+        return Err(io::Error::other("Sync could not save the requested state."));
+    }
     Ok(())
 }
 
@@ -550,10 +632,14 @@ impl Journal {
     ) -> io::Result<Self> {
         let mut expected = String::new();
         check_file(&root.join("owner.lock"), &owner.metadata()?)?;
-        if owner.metadata()?.len() > 32 {
+        let pending = pending_stop(&owner)?;
+        if !pending && owner.metadata()?.len() > 32 {
             return Err(invalid());
         }
-        owner.read_to_string(&mut expected).map_err(unreadable)?;
+        (&mut owner)
+            .take(32)
+            .read_to_string(&mut expected)
+            .map_err(unreadable)?;
         let directory = File::open(root)?;
         super::lock(&directory)?;
         let location = crate::folders::directory_key(&directory)?;
@@ -658,6 +744,11 @@ impl Journal {
             Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;
         }
         tx.commit().map_err(sql)?;
+        if pending {
+            check_identity(&db, root, &owner)?;
+            set_stopped(&db, true)?;
+            clear_pending(&owner)?;
+        }
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
             owner.write_all(id.as_bytes())?;
@@ -695,6 +786,10 @@ impl Journal {
 
     pub(super) fn runtime(&self) -> io::Result<(u64, bool)> {
         self.db.runtime()
+    }
+
+    pub(super) fn stop_on_exit(&self, root: &Path) -> io::Result<()> {
+        stop_on_exit(&*self.db.lock()?, root, &self.db.ownership.owner)
     }
 
     pub(super) fn stop(&self, stopped: bool) -> io::Result<()> {

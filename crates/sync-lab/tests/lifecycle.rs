@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command as Process};
@@ -227,7 +227,10 @@ fn a_failed_test_leaves_no_process() -> io::Result<()> {
 
 fn background(sync: &Installed, profile: &Path) -> io::Result<Option<i32>> {
     let mut service = sync.command("sync-daemon");
-    let service = service.arg(profile).arg("--background").spawn()?;
+    let mut service = service.arg(profile).arg("--background").spawn()?;
+    wait("background service stayed", || {
+        Ok(service.try_wait()?.is_some())
+    })?;
     Ok(answer(service)?.code)
 }
 
@@ -925,57 +928,156 @@ fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
     cloud.hold();
     let add = sync.cli(&["add", "/Films", &films.to_string_lossy(), "--yes"])?;
     assert_eq!(add.code, Some(0), "{add:?}");
+    const PREFIX: u64 = 16 * 1024;
     wait("no prefix", || {
-        Ok(received(call(&profile, Command::Snapshot)?).is_some_and(|n| n > 0))
+        Ok(received(call(&profile, Command::Snapshot)?) == Some(PREFIX))
     })?;
+    let scratch = fs::read_dir(&films)?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".putio-sync-stage-")
+        })
+        .expect("private staging folder");
+    let stage = fs::read_dir(scratch.path())?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "stage"))
+        .expect("partial film");
+    let partial = File::open(&stage)?;
+    let inode = partial.metadata()?.ino();
+    assert_eq!(partial.metadata()?.len(), PREFIX);
+    let filler = fill(&sync)?;
+    sync.stop()?;
+    cloud.take_requests();
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    fs::remove_file(filler)?;
+    cloud.release();
+    let next = cloud.library(|lib| {
+        let id = lib.file(remote, "next.mkv", 300);
+        lib.bytes(id)
+    })?;
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert_eq!(background(&sync, &profile)?, Some(0));
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert!(cloud.take_requests().is_empty());
+    assert!(!film.try_exists()?);
+    assert!(!films.join("next.mkv").try_exists()?);
+    assert_eq!(fs::metadata(&stage)?.ino(), inode);
+    assert_eq!(
+        fs::read(stage)?,
+        expected[..usize::try_from(PREFIX).unwrap()]
+    );
+    sync.start()?;
+    wait("no resume", || {
+        Ok(film.try_exists()? && films.join("next.mkv").try_exists()?)
+    })?;
+    assert_eq!(fs::metadata(&film)?.ino(), inode);
+    assert_eq!(fs::read(film)?, expected);
+    assert_eq!(fs::read(films.join("next.mkv"))?, next);
+    let requests = cloud.take_requests();
+    let media: Vec<_> = requests
+        .iter()
+        .filter(|line| line.starts_with("GET https://s1.put.io/"))
+        .collect();
+    assert_eq!(media.len(), 2, "{media:?}");
+    assert!(
+        media
+            .iter()
+            .any(|line| line.ends_with(&format!("bytes={PREFIX}-"))),
+        "{media:?}"
+    );
+    sync.stop()
+}
+
+fn fill(sync: &Installed) -> io::Result<std::path::PathBuf> {
     let filler = sync.home.path().join("filler");
     let mut file = File::create_new(&filler)?;
     let error = file.write_all(&vec![1; 4 << 20]).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
-    drop(file);
-    let stop = sync.cli(&["stop"])?;
-    eprintln!("full drive: {stop:?}");
-    if stop.code != Some(0) {
-        let snapshot = call(&profile, Command::Snapshot)?;
-        let stopped = snapshot.stopped;
-        eprintln!(
-            "after stop: stopped={stopped}, received={:?}",
-            received(snapshot)
-        );
-    }
-    fs::remove_file(filler)?;
-    cloud.release();
-    if stop.code != Some(0) {
-        wait("held transfer did not finish", || film.try_exists())?;
-        assert_eq!(fs::read(&film)?, expected);
-        eprintln!("without start: first file published with all 500000 bytes");
-        sync.kill()?;
-    } else {
-        sync.settles("service stayed after stop", 0)?;
-    }
-    cloud.library(|lib| lib.file(remote, "next.mkv", 300));
-    cloud.take_requests();
-    let mut service = sync
-        .command("sync-daemon")
-        .arg(&profile)
-        .arg("--background")
-        .spawn()?;
-    wait("restart did not settle", || {
-        Ok(service.try_wait()?.is_some() || films.join("next.mkv").try_exists()?)
-    })?;
-    if films.join("next.mkv").try_exists()? {
-        eprintln!("without start: background restart downloaded next.mkv");
-        sync.kill()?;
-    }
-    assert_eq!(stop, done(STOPPED));
-    assert_eq!(answer(service)?.code, Some(0));
-    assert_eq!(sync.cli(&["status"])?, off(OFF));
-    assert!(cloud.take_requests().is_empty());
-    assert!(!film.try_exists()?);
+    Ok(filler)
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn stop_on_a_full_profile_drive_without_a_service() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    let mut sync = installed(Library::new(22))?;
+    sync.home = tempfile::tempdir_in(drive)?;
     sync.start()?;
-    wait("no resume", || film.try_exists())?;
-    assert_eq!(fs::read(film)?, expected);
-    sync.stop()
+    sync.sign_in()?;
+    sync.kill()?;
+    sync.lab.cloud.take_requests();
+    let filler = fill(&sync)?;
+    sync.stop()?;
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    fs::remove_file(filler)?;
+    assert_eq!(background(&sync, &sync.profile())?, Some(0));
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    // A foreground owner also has to see Stop before attempting sign-in.
+    let profile = sync.profile();
+    let service = sync.command("sync-daemon").arg(&profile).spawn()?;
+    wait("no foreground service", || {
+        Ok(call(&profile, Command::Snapshot).is_ok_and(|snapshot| snapshot.stopped))
+    })?;
+    sync.kill_once()?;
+    assert_ne!(answer(service)?.code, Some(0));
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert!(sync.lab.cloud.take_requests().is_empty());
+    sync.start()?;
+    let filler = fill(&sync)?;
+    assert!(call(&profile, Command::Stop)?.stopped);
+    sync.settles("service stayed after Stop on a full drive", 0)?;
+    fs::remove_file(filler)?;
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn a_replaced_lock_cannot_confirm_stop_on_a_full_profile_drive() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    let mut sync = installed(Library::new(22))?;
+    sync.home = tempfile::tempdir_in(drive)?;
+    sync.start()?;
+    let profile = sync.profile();
+    let lock = profile.join("owner.lock");
+    let moved = profile.join("old.lock");
+    fs::rename(&lock, &moved)?;
+    fs::copy(&moved, &lock)?;
+    let original = fs::read(&lock)?;
+    let filler = fill(&sync)?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(stop.out.is_empty(), "{stop:?}");
+    sync.settles("service stayed after failed stop", 0)?;
+    assert_eq!(fs::read(&lock)?, original);
+    assert_eq!(fs::read(&moved)?, original);
+    fs::remove_file(filler)?;
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    Ok(())
+}
+
+#[test]
+fn an_unsaved_stop_ends_the_service_without_promising_a_restart_will_hold() -> io::Result<()> {
+    let sync = installed(Library::new(22))?;
+    sync.start()?;
+    sql(
+        &sync.profile(),
+        "CREATE TRIGGER ignore_stop BEFORE UPDATE OF stopped ON runtime BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    for _ in 0..2 {
+        let stop = sync.cli(&["stop"])?;
+        assert_eq!(stop.code, Some(1), "{stop:?}");
+        assert!(stop.out.is_empty(), "{stop:?}");
+        sync.settles("service stayed after failed stop", 0)?;
+        assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    }
+    Ok(())
 }
 
 #[test]

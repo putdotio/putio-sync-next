@@ -321,6 +321,9 @@ fn serve(
                 None => continue,
             }
         };
+        if let Ok((Command::End, response)) = incoming {
+            end(&profile, response);
+        }
         let mut dispatch = |command, response: &mut Responder| {
             #[cfg(feature = "drop-persistence")]
             {
@@ -460,18 +463,32 @@ fn serve(
             }
             result
         };
-        let result = incoming.and_then(|(command, mut response)| {
-            let ends = matches!(command, Command::End);
-            let reply = dispatch(if ends { Command::Stop } else { command }, &mut response);
-            if ends && reply.as_ref().is_ok_and(|snapshot| snapshot.stopped) {
-                response.reply_last(reply);
+        let result = match incoming {
+            Ok((command, mut response)) => {
+                let stopping = matches!(command, Command::Stop);
+                let reply = dispatch(command, &mut response);
+                if stopping && reply.is_err() {
+                    end(&profile, response);
+                }
+                response.reply(reply)
             }
-            response.reply(reply)
-        });
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
+}
+
+/// End current work even when the saved choice cannot be verified. Only
+/// acknowledge Stop after the next owner has a durable reason to stay off.
+fn end(profile: &Profile, response: Responder) -> ! {
+    let reply = profile.stop_on_exit().and_then(|()| {
+        let mut snapshot = glance(profile, None, None, None)?;
+        snapshot.stopped = true;
+        Ok(snapshot)
+    });
+    response.reply_last(reply.map_err(|error| error.to_string()));
 }
 
 /// Sign in without a client, then look at the folder pairs. A command goes before the sign-in.
@@ -742,6 +759,9 @@ impl UploadIo<'_> {
                 };
                 let result = request.and_then(|(command, response)| {
                     match self.control(inbox, active, &mut control, &command) {
+                        Err(_) if matches!(command, Command::Stop | Command::End) => {
+                            end(control.profile(), response)
+                        }
                         Ok(None) => inbox.defer(command, response),
                         Ok(Some(snapshot)) => response.reply(Ok(snapshot)),
                         Err(error) => response.reply(Err(error.to_string())),
