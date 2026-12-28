@@ -212,6 +212,72 @@ fn stop_ends_a_frozen_service() -> io::Result<()> {
 }
 
 #[test]
+fn a_running_reply_to_stop_only_ends_the_same_service() -> io::Result<()> {
+    // Use a child for the peer: a correct client will signal it in the first case.
+    if let Some(profile) = std::env::var_os("SYNC_LAB_RUNNING_REPLY") {
+        let profile = Path::new(&profile);
+        let socket = profile.join(sync_client::SOCKET);
+        let real = socket.with_extension("real");
+        let snapshot: Snapshot = serde_json::from_slice(&fs::read(profile.join("reply"))?)?;
+        let lock = File::open(profile.join("owner.lock"))?;
+        if !real.try_exists()? {
+            lock.lock()?;
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let (command, response) = sync_client::request(listener.accept()?.0)?;
+        assert!(matches!(command, Command::End));
+        if real.try_exists()? {
+            // A new owner answers before the client can check who is still running.
+            fs::rename(real, socket)?;
+            return response.reply(Ok(snapshot));
+        }
+        response.reply(Ok(snapshot.clone()))?;
+        let (command, response) = sync_client::request(listener.accept()?.0)?;
+        assert!(matches!(command, Command::Snapshot));
+        response.reply(Ok(snapshot))?;
+        return wait("the earlier service survived Stop", || Ok(false));
+    }
+
+    for replaced in [false, true] {
+        let sync = installed(Library::new(22))?;
+        sync.start()?;
+        let profile = sync.profile();
+        let snapshot = call(&profile, Command::Snapshot)?;
+        assert!(!snapshot.stopped);
+        fs::write(profile.join("reply"), serde_json::to_vec(&snapshot)?)?;
+        let socket = profile.join(sync_client::SOCKET);
+        if replaced {
+            fs::rename(&socket, socket.with_extension("real"))?;
+        } else {
+            sync.kill()?;
+            fs::remove_file(&socket)?;
+        }
+        fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+        let peer = sync
+            .command("peer")
+            .env("SYNC_LAB_RUNNING_REPLY", &profile)
+            .args([
+                "--exact",
+                "a_running_reply_to_stop_only_ends_the_same_service",
+            ])
+            .spawn()?;
+        wait("no service", || socket.try_exists())?;
+        let stop = sync.cli(&["stop"])?;
+        if replaced {
+            assert_eq!(stop.code, Some(1), "{stop:?}");
+            assert_eq!(answer(peer)?.code, Some(0));
+            assert!(!call(&profile, Command::Snapshot)?.stopped);
+            sync.stop()?;
+        } else {
+            assert_eq!(stop, done(STOPPED));
+            assert_eq!(answer(peer)?.code, None);
+            assert_eq!(sync.cli(&["status"])?, off(OFF));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_test_leaves_no_process() -> io::Result<()> {
     let sync = installed(Library::new(16))?;
     sync.start()?;
@@ -912,6 +978,14 @@ fn received(snapshot: Snapshot) -> Option<u64> {
 #[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
+    full_profile(None)?;
+    if let Some(previous) = std::env::var_os("SYNC_LAB_PREVIOUS_DAEMON") {
+        full_profile(Some(Path::new(&previous)))?;
+    }
+    Ok(())
+}
+
+fn full_profile(previous: Option<&Path>) -> io::Result<()> {
     let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
     let mut library = Library::new(227);
     let remote = library.folder(0, "Films");
@@ -923,6 +997,12 @@ fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
     let films = sync.lab.local("films")?;
     let film = films.join("film.mkv");
     let cloud = &sync.lab.cloud;
+    let daemon = sync.root.join("sync-daemon");
+    let current = sync.root.join("current");
+    if let Some(previous) = previous {
+        fs::rename(&daemon, &current)?;
+        fs::copy(previous, &daemon)?;
+    }
     sync.start()?;
     sync.sign_in()?;
     cloud.hold();
@@ -951,9 +1031,13 @@ fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
     let partial = File::open(&stage)?;
     let inode = partial.metadata()?.ino();
     assert_eq!(partial.metadata()?.len(), PREFIX);
+    if previous.is_some() {
+        // Upgrade the installation while the previous daemon owns the profile.
+        fs::rename(current, daemon)?;
+    }
     let filler = fill(&sync)?;
-    sync.stop()?;
     cloud.take_requests();
+    sync.stop()?;
     assert_eq!(sync.cli(&["status"])?, off(OFF));
     fs::remove_file(filler)?;
     cloud.release();
@@ -1074,6 +1158,11 @@ fn an_unsaved_stop_ends_the_service_without_promising_a_restart_will_hold() -> i
         let stop = sync.cli(&["stop"])?;
         assert_eq!(stop.code, Some(1), "{stop:?}");
         assert!(stop.out.is_empty(), "{stop:?}");
+        assert!(
+            stop.err
+                .contains("Sync could not save the requested state."),
+            "{stop:?}"
+        );
         sync.settles("service stayed after failed stop", 0)?;
         assert_eq!(sync.cli(&["status"])?, off(IDLE));
     }

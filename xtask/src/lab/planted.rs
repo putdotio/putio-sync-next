@@ -908,6 +908,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
     Bug {
+        breaks: "Stop never signals a replacement service after a refused request",
+        name: "a refused Stop ends a different peer",
+        file: REACH,
+        from: "same = pid == previous && reply.is_ok();",
+        to: "same = pid > 1 && reply.is_ok();",
+        catch: Catch::Test("lifecycle", "a_running_reply_to_stop_only_ends_the_same_service"),
+    },
+    Bug {
         breaks: STOPS,
         name: "an unsaved stop is acknowledged",
         file: JOURNAL,
