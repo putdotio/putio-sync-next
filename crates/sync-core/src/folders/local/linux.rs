@@ -7,6 +7,67 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+/// A mount point can be a bind of another directory on the same filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Mount {
+    Directory,
+    Tmpfs,
+    Other,
+    Unknown,
+}
+
+pub(super) fn mount(dir: &File) -> Mount {
+    use rustix::fs::{StatxAttributes, StatxFlags, statx};
+    let flags = super::AtFlags::EMPTY_PATH | super::AtFlags::STATX_DONT_SYNC;
+    let Ok(stat) = statx(dir, "", flags, StatxFlags::empty()) else {
+        return Mount::Unknown;
+    };
+    let root = StatxAttributes::MOUNT_ROOT;
+    if !stat.stx_attributes_mask.contains(root) {
+        return Mount::Unknown;
+    }
+    if !stat.stx_attributes.contains(root) {
+        return Mount::Directory;
+    }
+    if fstatfs(dir).is_ok_and(|fs| fs.f_type == TMPFS) {
+        Mount::Tmpfs
+    } else {
+        Mount::Other
+    }
+}
+
+impl super::Root {
+    /// Only a recreated tmpfs above both drives may change. Compare the mount
+    /// points themselves: filesystem IDs alone miss a bind inside the tmpfs.
+    pub(super) fn recreated_mount_folder(
+        &self,
+        saved: &Self,
+        current: &super::Parents,
+        at: usize,
+    ) -> bool {
+        let Some(prefix) = saved.mounts.get(..=at) else {
+            return false;
+        };
+        if saved.mounts.len() != saved.parents.len()
+            || prefix.contains(&Mount::Unknown)
+            || current.mounts.get(..=at) != Some(prefix)
+            || self.mounts.get(..=at) != Some(prefix)
+            || self.parents.get(..=at) != Some(&current.ids[..=at])
+            || prefix.iter().rev().find(|m| **m != Mount::Directory) != Some(&Mount::Tmpfs)
+        {
+            return false;
+        }
+        let old = saved.parents[at].volume();
+        let now = current.ids[at].volume();
+        old.is_some()
+            && now.is_some()
+            && old != now
+            && saved.id.volume().is_some_and(|id| Some(id) != old)
+            && self.id.volume().is_some_and(|id| Some(id) != now)
+    }
+}
+
+const TMPFS: FsWord = 0x0102_1994;
 const XFS: FsWord = 0x5846_5342;
 const CIFS: FsWord = 0xFF53_4D42;
 const SMB2: FsWord = 0xFE53_4D42;

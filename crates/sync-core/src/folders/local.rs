@@ -522,6 +522,9 @@ pub(crate) struct Root {
     #[cfg(target_os = "linux")]
     #[serde(skip)]
     pub(super) serial: std::cell::Cell<Serial>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    mounts: Vec<linux::Mount>,
     id: Identity,
     parents: Vec<Identity>,
     pub marker: Option<String>,
@@ -534,29 +537,33 @@ impl PartialEq for Root {
     }
 }
 
-// Keep the serial flag beside `root` in existing checkpoints.
+// Keep Linux evidence beside `root` so it never changes journal keys.
 #[cfg(target_os = "linux")]
 pub(super) mod saved_root {
-    use super::{Root, Serial};
+    use super::{Root, Serial, linux};
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
     struct Saved<T> {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stable_serial: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mounts: Vec<linux::Mount>,
         root: T,
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(root: &Root, s: S) -> Result<S::Ok, S::Error> {
         Saved {
             stable_serial: root.serial.get() != Serial::Unknown,
+            mounts: root.mounts.clone(),
             root,
         }
         .serialize(s)
     }
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Root, D::Error> {
-        let saved = Saved::<Root>::deserialize(d)?;
+        let mut saved = Saved::<Root>::deserialize(d)?;
+        saved.root.mounts = saved.mounts;
         saved.root.serial.set(Serial::observed(saved.stable_serial));
         Ok(saved.root)
     }
@@ -861,18 +868,33 @@ fn reconnect_requires_a_missing_root() {
     )));
 }
 
-fn open(path: &Path) -> io::Result<(File, Vec<Identity>)> {
+#[derive(Default)]
+struct Parents {
+    ids: Vec<Identity>,
+    #[cfg(target_os = "linux")]
+    mounts: Vec<linux::Mount>,
+}
+
+impl Parents {
+    fn push(&mut self, id: Identity, _dir: &File) {
+        self.ids.push(id);
+        #[cfg(target_os = "linux")]
+        self.mounts.push(linux::mount(_dir));
+    }
+}
+
+fn open(path: &Path) -> io::Result<(File, Parents)> {
     super::door::open(path, open_now)
 }
 
-fn open_now(path: &Path) -> io::Result<(File, Vec<Identity>)> {
+fn open_now(path: &Path) -> io::Result<(File, Parents)> {
     let mut dir = File::open("/")?;
-    let mut parents = Vec::new();
+    let mut parents = Parents::default();
     for part in path.components() {
         match part {
             Component::RootDir => (),
             Component::Normal(name) => {
-                parents.push(identity(&dir)?);
+                parents.push(identity(&dir)?, &dir);
                 dir = child(&dir, name)?;
             }
             _ => {
@@ -886,7 +908,7 @@ fn open_now(path: &Path) -> io::Result<(File, Vec<Identity>)> {
 }
 
 /// The nearest folder above a missing one.
-fn above(path: &Path) -> io::Result<Option<(&Path, File, Vec<Identity>)>> {
+fn above(path: &Path) -> io::Result<Option<(&Path, File, Parents)>> {
     for folder in path.ancestors().skip(1) {
         match open(folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -990,7 +1012,7 @@ impl Root {
         }
         let (owner, ancestors) = open_now(&profile.canonicalize()?)?;
         let owner = identity(&owner)?;
-        if owner == id || parents.contains(&owner) || ancestors.contains(&id) {
+        if owner == id || parents.ids.contains(&owner) || ancestors.ids.contains(&id) {
             return Err(in_profile());
         }
         writable(&dir)?;
@@ -998,7 +1020,9 @@ impl Root {
             #[cfg(target_os = "linux")]
             serial: Serial::observed(serial).into(),
             id,
-            parents,
+            parents: parents.ids,
+            #[cfg(target_os = "linux")]
+            mounts: parents.mounts,
             marker: marker(&dir).map_err(|e| {
                 io::Error::new(
                     e.kind(),
@@ -1024,8 +1048,9 @@ impl Root {
         let (parent, serial) = linux::identity(&dir)?;
         #[cfg(target_os = "macos")]
         let parent = identity(&dir)?;
-        parents.push(parent.clone());
-        if parents.contains(&identity(&open_now(&profile.canonicalize()?)?.0)?) {
+        parents.push(parent.clone(), &dir);
+        let owner = identity(&open_now(&profile.canonicalize()?)?.0)?;
+        if parents.ids.contains(&owner) {
             return Err(in_profile());
         }
         writable(&dir)?;
@@ -1034,7 +1059,9 @@ impl Root {
             #[cfg(target_os = "linux")]
             serial: Serial::observed(serial).into(),
             id,
-            parents,
+            parents: parents.ids,
+            #[cfg(target_os = "linux")]
+            mounts: parents.mounts,
             marker: None,
         };
         Ok((root, None))
@@ -1056,13 +1083,13 @@ impl Root {
             if !serial {
                 return Err(changed());
             }
-            parents.push(id);
-            return Ok((components.as_path(), dir, parents));
+            parents.ids.push(id);
+            return Ok((components.as_path(), dir, parents.ids));
         }
         let (found, dir, mut parents) = above(path)?.ok_or_else(changed)?;
-        parents.push(identity(&dir)?);
+        parents.ids.push(identity(&dir)?);
         let missing = path.strip_prefix(found).map_err(io::Error::other)?;
-        Ok((missing, dir, parents))
+        Ok((missing, dir, parents.ids))
     }
 
     /// Create the folder that [`Self::expect`] did not find. It never gets the identity of a folder
@@ -1146,7 +1173,7 @@ impl Root {
                     *id == nearest && super::nested(&super::folded(rest.as_path()), suffix)
                 })
             };
-            if inside(&missing) || nearest == self.id || parents.contains(&self.id) {
+            if inside(&missing) || nearest == self.id || parents.ids.contains(&self.id) {
                 return Ok(Location::Overlap);
             }
             let Some((binding, profile)) = saved else {
@@ -1155,24 +1182,15 @@ impl Root {
             let saved = &binding.root;
             // A sibling under an empty mount point would disappear when the drive returns.
             if found != path {
-                parents.push(nearest.clone());
+                parents.push(nearest.clone(), &dir);
             }
-            // A recreated mount directory can be shared above both drives, but a
-            // missing outer mount would hide every drive connected below it.
-            let crosses = |a: &Identity, b: &Identity| Some(a.volume()? != b.volume()?);
-            let mut mounts_match = true;
-            for (at, (old, now)) in saved.parents.iter().zip(&parents).enumerate().skip(1) {
-                mounts_match &= crosses(&saved.parents[at - 1], old)
-                    .is_some_and(|was| crosses(&parents[at - 1], now) == Some(was));
-                // A changed inode on the same volume can be a missing bind mount.
-                if mounts_match
-                    && crosses(old, now) == Some(true)
-                    && crosses(old, &saved.id) == Some(true)
-                    && crosses(now, &self.id) == Some(true)
-                {
-                    continue;
-                }
+            for at in 1..saved.parents.len().min(parents.ids.len()) {
+                let (old, now) = (&saved.parents[at], &parents.ids[at]);
                 if old != now && self.parents.contains(now) {
+                    #[cfg(target_os = "linux")]
+                    if self.recreated_mount_folder(saved, &parents, at) {
+                        continue;
+                    }
                     if found == path && nearest == saved.id {
                         match binding.inspect(path, profile) {
                             Ok(_) => return Ok(Location::Separate),
@@ -1183,7 +1201,7 @@ impl Root {
                     return Ok(Location::ReplacedParent);
                 }
             }
-            if parents.len() < saved.parents.len()
+            if parents.ids.len() < saved.parents.len()
                 && let Some(first) = missing.components().next()
                 && inside(Path::new(first.as_os_str()))
             {
@@ -1441,6 +1459,7 @@ fn a_drive_without_an_id_of_its_own_never_counts_as_away() -> io::Result<()> {
         let marker = None;
         let root = Root {
             serial: Default::default(),
+            mounts: Vec::new(),
             id,
             parents,
             marker,

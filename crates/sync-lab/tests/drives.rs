@@ -681,6 +681,25 @@ fn mount_folder(same_volume: bool) -> io::Result<()> {
     let _run = start()?;
     let _second = connect("second")?;
     fs::create_dir_all(mounts.join("first"))?;
+    if !same_volume {
+        // An older binding does not say whether `media` was a bind mount.
+        let db = lab.profile().join("sync.db");
+        let saved = fs::read_to_string(&db)?;
+        let (header, json) = saved.split_once('\0').expect("checkpoint");
+        let mut checkpoint: serde_json::Value = serde_json::from_str(json)?;
+        let binding = checkpoint["bindings"][ACCOUNT.to_string()]["Films"]
+            .as_object_mut()
+            .expect("saved Films binding");
+        assert!(binding.remove("mounts").is_some());
+        fs::write(&db, format!("{header}\0{checkpoint}"))?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        assert!(matches!(
+            ask(&daemon, docs, &docs_here)?,
+            Answer::Refused(Refusal::OtherPair { .. })
+        ));
+        daemon.kill()?;
+        fs::write(db, saved)?;
+    }
     let daemon = lab.headless(&lab.cloud.token())?;
     let hidden = ask(&daemon, shows, &mounts.join("first/shows"))?;
     assert!(
