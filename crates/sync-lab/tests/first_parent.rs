@@ -1,10 +1,11 @@
 //! A parent can be visible by ID while put.io refuses to list its children.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
-use sync_client::Command;
-use sync_lab::{ACCOUNT, Lab, Library, Link};
+use sync_client::{Command, Reason};
+use sync_lab::{ACCOUNT, Lab, Library};
 
 #[test]
 fn a_refused_parent_list_at_startup_does_not_stop_music() -> io::Result<()> {
@@ -47,63 +48,67 @@ fn restart(refusals: usize) -> io::Result<()> {
     let token = preview.folders.unwrap().preview.unwrap().token;
     daemon.call(Command::Apply { token })?;
     daemon.kill()?;
-    let bytes = cloud.library(|library| {
+    let (bytes, movie) = cloud.library(|library| {
         let id = library.file(music, "new.flac", 500);
-        library.bytes(id)
+        let film = library.file(films, "new.mkv", 600);
+        io::Result::Ok((library.bytes(id)?, library.bytes(film)?))
     })?;
     let file = local.join("new.flac");
+    let film = video.join("new.mkv");
     assert!(!file.exists());
     cloud.take_requests();
-    // Leave time to change access while the independent Music lookup is in flight.
-    cloud.set_link(Link {
-        delay: Duration::from_millis(150),
-        pace: Duration::ZERO,
-    });
+    cloud.deny_listings(parent, refusals);
+    let (reached, release) = cloud.hold_listing(parent);
     let daemon = lab.signing_in(&cloud.token())?;
-    let lookups = [parent, music].map(|id| format!("GET /v2/files/{id}"));
     let video_list = format!("GET /v2/files/list?parent_id={parent}&");
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut requests = Vec::new();
-    let mut listed = 0;
+    reached
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Video list");
+    let requests = cloud.take_requests();
+    let lists = |r: &String| r.starts_with(&video_list);
+    let first = requests.iter().position(lists).expect("Video list");
+    assert!(requests[..first].contains(&format!("GET /v2/files/{parent}")));
+    assert_eq!(requests.iter().filter(|r| lists(r)).count(), 1);
+    release.send(()).expect("release Video list");
     while !file.exists() && Instant::now() < deadline {
-        let batch = cloud.take_requests();
-        requests.extend(batch);
-        if requests.ends_with(&lookups) {
-            // A lookup of Music after Video proves Video's metadata was returned.
-            let (reached, release) = cloud.hold_listing(parent);
-            let refuse = listed < refusals;
-            if refuse {
-                cloud.refuse_folder(parent, Some((403, "AccessDenied")));
-            }
-            requests.extend(cloud.take_requests());
-            assert!(
-                !requests.iter().any(|r| r.starts_with(&video_list)),
-                "{requests:?}"
-            );
-            reached
-                .recv_timeout(Duration::from_secs(5))
-                .expect("Video list");
-            // The stand-in has selected the reply. Let the next lookup succeed too.
-            cloud.refuse_folder(parent, None);
-            requests.extend(cloud.take_requests());
-            assert!(requests.iter().any(|r| r.starts_with(&video_list)));
-            listed += 1;
-            eprintln!("scan {listed}, refused={refuse}: {requests:?}");
-            requests.clear();
-            release.send(()).expect("release Video list");
-        }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(listed > 0, "{requests:?}");
-    if refusals == 1 {
-        assert!(listed >= 2, "expected a retry");
-    }
-    let snapshot = daemon.call(Command::Snapshot)?;
-    eprintln!(
-        "lists={listed}, remaining={requests:?}, warning={:?}, folders={:?}",
-        snapshot.warning, snapshot.folders
-    );
     assert!(file.exists(), "Music did not receive new.flac");
     assert_eq!(fs::read(file)?, bytes);
+    if refusals == usize::MAX {
+        let snapshot = daemon.call(Command::Problems { account: ACCOUNT })?;
+        let folders = snapshot.folders.unwrap();
+        let waiting = folders.pairs.iter().find(|p| p.name == "Films").unwrap();
+        assert_eq!(
+            waiting.remote_path.as_deref(),
+            Some(Path::new("/Video/Films"))
+        );
+        let problems = folders.problems.unwrap();
+        assert_eq!(problems.total, 1, "{problems:?}");
+        let problem = &problems.items[0];
+        assert_eq!(problem.pair.as_deref(), Some("Films"));
+        assert_eq!(problem.reason, Reason::CannotCheck);
+        assert!(problem.text.contains("HTTP 403"), "{problem:?}");
+        assert!(problem.again.is_some());
+        assert!(!film.exists());
+        cloud.deny_listings(parent, 0);
+    }
+    while !film.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(film)?, movie);
+    let snapshot = daemon.call(Command::Problems { account: ACCOUNT })?;
+    assert_eq!(snapshot.folders.unwrap().problems.unwrap().total, 0);
+    let later = cloud.take_requests();
+    if refusals == 1 {
+        assert!(later.iter().any(lists), "expected a retry");
+    }
+    assert!(
+        !requests
+            .iter()
+            .chain(&later)
+            .any(|r| r.contains("parent_id=-1"))
+    );
     Ok(())
 }
