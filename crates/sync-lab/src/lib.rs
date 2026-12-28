@@ -9,6 +9,7 @@ pub mod installed;
 mod library;
 pub mod live;
 pub mod meter;
+mod timeline;
 
 pub use cloud::{ACCOUNT, Cloud, Fault, Frame, Link, WINDOW};
 pub use https::Https;
@@ -167,7 +168,7 @@ fn launch(
     route: &str,
     downloads: Option<(usize, Duration)>,
     lab: Option<&Lab>,
-    log: Option<fs::File>,
+    log: Option<(fs::File, bool)>,
     args: &[&str],
 ) -> io::Result<Daemon> {
     let downloads = downloads.map(|(at_once, every)| {
@@ -205,7 +206,10 @@ fn launch(
         command.env(host::SLOW, folder);
     }
     let lease = match log {
-        Some(log) => {
+        Some((log, timeline)) => {
+            if timeline {
+                command.env(host::TIMELINE, "1");
+            }
             let (ours, theirs) = UnixStream::pair()?;
             command
                 .env(host::LEASE, "1")
@@ -222,7 +226,7 @@ fn launch(
     Ok(Daemon {
         child,
         profile,
-        _lease: lease,
+        lease,
     })
 }
 
@@ -231,7 +235,7 @@ pub struct Daemon {
     child: Child,
     profile: PathBuf,
     /// The daemon ends when this closes.
-    _lease: Option<UnixStream>,
+    lease: Option<UnixStream>,
 }
 
 impl Daemon {

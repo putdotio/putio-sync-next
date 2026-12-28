@@ -1,6 +1,7 @@
 //! Messages hold affected downloads until a listing confirms what changed.
 
 use super::transport::Https;
+use crate::timeline::Point;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use putio_sdk::AccessToken;
@@ -154,6 +155,12 @@ impl Hints {
     fn flush(&self) {
         let mut held = self.lock();
         let found = std::mem::take(&mut held.collecting);
+        let point = if found.everything {
+            Point::BroadBatch
+        } else {
+            Point::Batch
+        };
+        point.record(found.items.len() as u64);
         held.found.add(found);
         if let Some(waker) = held.waker.take() {
             waker.wake();
@@ -434,6 +441,7 @@ async fn follow(
                 if let Some(named) = Found::read(&text) {
                     hints.lock().collecting.add(named);
                     if !batching {
+                        Point::Collecting.record(1);
                         due = heard + events.settle;
                         batching = true;
                     }

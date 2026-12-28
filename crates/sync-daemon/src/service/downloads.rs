@@ -8,6 +8,7 @@ use super::problems::{
     denied, explain, large_here, large_on_putio, missing_folder, problem, read_only, trouble,
 };
 use super::{Inbox, attend};
+use crate::timeline::Point;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -662,7 +663,11 @@ impl Downloads {
                 pair.hint.note_files(now, None, named);
             } else if !files.is_empty() {
                 pair.hint.note_files(now, folders, files);
+            } else {
+                continue;
             }
+            let wait = pair.next_check(self.quiet).saturating_duration_since(now);
+            Point::WaitMs.record(wait.as_millis() as u64);
         }
     }
 
@@ -1300,16 +1305,25 @@ fn publish(
     stale: impl Fn() -> bool,
     mut observe: impl FnMut(Boundary) -> io::Result<()>,
 ) -> io::Result<bool> {
-    if stale() {
-        return Ok(false);
+    let result = (|| {
+        if stale() {
+            return Ok(false);
+        }
+        let read = || Ok(source.clone());
+        let now = profile.now();
+        profile.advance(account, request, Goal::Verify, now, read, &mut observe)?;
+        if stale() {
+            return Ok(false);
+        }
+        profile.commit_download(source, request, stale, observe)
+    })();
+    match &result {
+        Ok(true) => Point::Published,
+        Ok(false) => Point::Deferred,
+        Err(_) => Point::Failed,
     }
-    let read = || Ok(source.clone());
-    let now = profile.now();
-    profile.advance(account, request, Goal::Verify, now, read, &mut observe)?;
-    if stale() {
-        return Ok(false);
-    }
-    profile.commit_download(source, request, stale, observe)
+    .record(1);
+    result
 }
 
 #[test]

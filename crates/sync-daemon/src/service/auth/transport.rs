@@ -1,5 +1,6 @@
 use super::clock::ServerTime;
 use crate::service::downloads::Schedule;
+use crate::timeline::Point;
 use putio_sdk::{RateLimit, Request, Response, Transport, Upload};
 use reqwest::{Client, ClientBuilder, Method, Url, redirect, retry};
 use rustls::{ClientConfig, RootCertStore};
@@ -305,6 +306,11 @@ impl Transport for Https {
         }
         for (name, value) in request.headers {
             outgoing = outgoing.header(name, value);
+        }
+        if request.url.starts_with(PACED[0].0) {
+            Point::List.record(1);
+        } else if request.url.starts_with(PACED[1].0) {
+            Point::Continue.record(1);
         }
         let mut reply = outgoing.body(request.body).send().await.map_err(failed)?;
         let status = reply.status().as_u16();

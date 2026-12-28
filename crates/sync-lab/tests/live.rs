@@ -245,6 +245,7 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     assert_eq!(*sizes.borrow(), [64 * 1024, 96 * 1024]);
     assert_eq!(case.changes(), [2, 5, 5, 2]);
     assert!(case.untouched());
+    assert!(!case.said("Timeline"));
     assert!(case.said("logged no disconnect in 3 quiet seconds"));
     assert!(!case.said("stayed open"));
     assert!(case.said("First saw bytes of the new file in private storage"));
@@ -585,6 +586,63 @@ fn a_daemon_that_writes_a_moved_file_again_fails() -> io::Result<()> {
     assert!(case.said("wrote a file again after the move"));
     assert_eq!(case.places(), [1, 1]);
     assert!(case.untouched());
+    Ok(())
+}
+
+#[test]
+fn timeline_distinguishes_background_checks_and_deferred_publication() -> io::Result<()> {
+    let mut case = Case::new()?;
+    case.live.timeline = true;
+    case.tells.set(false);
+    let notify = |name| {
+        let (id, parent, _) = case.remote(name).unwrap();
+        case.cloud.tell(Frame::Text(format!(
+            r#"{{"type":"file_create","value":{{"id":{id},"parent_id":{parent}}}}}"#
+        )));
+    };
+    let end = case.run(|step| match step {
+        Step::Quiet => notify("Film.mkv"),
+        Step::Unasked => {
+            case.cloud.hold();
+            notify("noticed.bin");
+        }
+        Step::Receiving => {
+            notify("noticed.bin");
+            let (sent, heard) = std::sync::mpsc::channel();
+            case.cloud.tell(Frame::Barrier(sent));
+            heard.recv_timeout(Duration::from_secs(2)).unwrap();
+            case.cloud.release();
+        }
+        _ => (),
+    })?;
+    assert_eq!(end, End::Passed);
+    let lines = case.lines.borrow();
+    let trace = lines
+        .iter()
+        .find(|line| line.starts_with("Timeline ms:"))
+        .unwrap();
+    assert!(!trace.contains("noticed.bin") && !trace.contains("Film.mkv"));
+    let mut rest = trace.as_str();
+    for expected in [
+        "arrived +",
+        "; -",
+        "Batch 1",
+        "WaitMs",
+        "Full",
+        "List",
+        "Targeted",
+        "List",
+        "Download",
+        "Deferred",
+        "Targeted",
+        "List",
+        "Published",
+    ] {
+        rest = rest
+            .split_once(expected)
+            .unwrap_or_else(|| panic!("missing {expected}: {trace}"))
+            .1;
+    }
     Ok(())
 }
 

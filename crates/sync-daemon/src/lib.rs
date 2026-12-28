@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod timeline;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use service::{Events, Network, Schedule, client, client_for, run};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use sync_core::folders::{Limit, Limits, before_open, before_read};

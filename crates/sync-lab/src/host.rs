@@ -24,6 +24,7 @@ pub const SECRETS: &str = "SYNC_LAB_SECRETS";
 pub const SYSTEM: &str = "system";
 /// Files at once and milliseconds between checks, as in `4 900000`. Empty keeps downloads off.
 pub const DOWNLOADS: &str = "SYNC_LAB_DOWNLOADS";
+pub const TIMELINE: &str = "SYNC_LAB_TIMELINE";
 /// Set to listen for messages about changes. A live check always listens, as the shipped program.
 pub const EVENTS: &str = "SYNC_LAB_EVENTS";
 /// Short times, so that a test sees every wait.
@@ -47,7 +48,14 @@ pub fn end_with_parent() -> io::Result<()> {
         return Ok(());
     }
     let mut parent = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let timeline = env::var_os(TIMELINE).is_some();
+    if timeline {
+        crate::timeline::install();
+    }
     thread::spawn(move || {
+        if timeline {
+            let _ = crate::timeline::serve(&mut parent);
+        }
         let _ = io::copy(&mut parent, &mut io::sink());
         process::exit(0);
     });

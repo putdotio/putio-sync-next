@@ -327,6 +327,8 @@ impl<C: Fn() -> SystemTime> Media<C> {
         }
         if authorization.is_none() {
             request = request.timeout(LONGEST);
+        } else {
+            crate::timeline::Point::Download.record(1);
         }
         let reply = request.send().await.map_err(|error| {
             if self.shared_wait {

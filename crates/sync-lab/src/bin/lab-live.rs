@@ -83,6 +83,7 @@ mod command {
         let token = token(io::stdin().lock())?;
         let program = env::current_exe().map_err(|error| error.kind().to_string())?;
         let mut live = Live::new(program.with_file_name("lab-daemon"), options.revision);
+        live.timeline = env::var_os(host::TIMELINE).as_deref() == Some("1".as_ref());
         live.stand_in = host::stand_in().map_err(|error| error.kind().to_string())?;
         watch_signals(live.stop.clone()).map_err(|error| error.kind().to_string())?;
         let say: &mut Say = &mut |_, text| {

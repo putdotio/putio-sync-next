@@ -112,6 +112,8 @@ pub struct Live {
     pub update: Duration,
     /// How long to watch for disconnects without changing anything on put.io.
     pub quiet: Duration,
+    /// Report bounded daemon timings relative to the last upload.
+    pub timeline: bool,
     /// Time for everything except the cleanup.
     pub limit: Duration,
     /// Set this to end the run early. It still cleans up.
@@ -303,6 +305,7 @@ impl Live {
             kib: 512,
             update: Duration::from_secs(120),
             quiet: Duration::from_secs(180),
+            timeline: false,
             limit: Duration::from_secs(900),
             stop: Arc::default(),
         }
@@ -658,8 +661,9 @@ impl Run<'_, '_> {
         self.create_inner(folder)?;
         self.changed(&daemon, folder, Change::Move, &listed)?;
 
+        let quiet = Instant::now();
         let disconnects = self.stay_quiet(&mut daemon)?;
-        self.notice(folder, disconnects)?;
+        self.notice(folder, disconnects, &daemon, quiet)?;
         let listed = self.listed(folder)?;
         daemon.kill()?;
         self.trash(3, &listed)
@@ -704,8 +708,15 @@ impl Run<'_, '_> {
 
     /// Upload one file, and require that it arrives although nobody asks the daemon to look. The
     /// next check on schedule is later than `update`.
-    fn notice(&mut self, folder: FileId, disconnects: usize) -> io::Result<()> {
+    fn notice(
+        &mut self,
+        folder: FileId,
+        disconnects: usize,
+        daemon: &Daemon,
+        quiet: Instant,
+    ) -> io::Result<()> {
         let sample = self.samples.len();
+        let uploading = Instant::now();
         self.upload(folder, "noticed.bin", SMALL)?;
         let start = Instant::now();
         (self.say)(Step::Unasked, "Waiting for Sync, without a command.");
@@ -720,9 +731,20 @@ impl Run<'_, '_> {
             (self.say)(Step::Checked, &note);
             self.summary.push(note);
         }
-        let (staged, elapsed) = arrival?;
-        log?;
-        self.compare(start)?;
+        let arrived = arrival.as_ref().ok().map(|&(_, elapsed)| elapsed);
+        let checked = arrival.and_then(|times| {
+            log?;
+            self.compare(start)?;
+            Ok(times)
+        });
+        if self.live.timeline {
+            let trace = crate::timeline::report(daemon, quiet, uploading, start, arrived);
+            (self.say)(
+                Step::Checked,
+                &trace.unwrap_or_else(|_| "Timeline unavailable.".into()),
+            );
+        }
+        let (staged, elapsed) = checked?;
         let first = match staged {
             Some(at) => format!("in private storage after {at:.3} s"),
             None => format!("at its final path after {elapsed:.3} s"),
@@ -865,7 +887,7 @@ impl Run<'_, '_> {
             &route,
             Some(SCHEDULE),
             None,
-            Some(log),
+            Some((log, self.live.timeline)),
             &["--token-stdin"],
         )?
         .enter(self.token)

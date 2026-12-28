@@ -3,6 +3,7 @@ use super::events::Listener;
 use super::state::State;
 use super::{Auth, Https, ProfileVault, Scope, Vault, read_token, signed_out};
 use crate::service::{folders::path, settings};
+use crate::timeline::Point;
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -453,6 +454,7 @@ impl Owner {
         let known = if let Some((previous, parents)) = direct {
             let folders: Vec<_> = parents.iter().copied().map(FileId::new).collect();
             let pair = FileId::new(remote);
+            Point::Targeted.record(folders.len() as u64);
             let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
                 Ok(listed) => previous.replace_children(remote, parents, listed),
                 Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => None,
@@ -480,6 +482,7 @@ impl Owner {
         let catalog = match known {
             Some(catalog) => catalog,
             None => {
+                Point::Full.record(1);
                 let catalog = self.scan(account, &roots, scope).await?;
                 if let Listing::Verified(known) = &mut self.listing {
                     known.follow(&catalog, remote);
