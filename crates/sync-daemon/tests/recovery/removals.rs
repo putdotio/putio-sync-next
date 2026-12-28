@@ -1224,26 +1224,104 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     Ok(())
 }
 
-// Recreate a historical overlap. Even an automatic Intent blocks new manual requests.
-fn mark_first_as_automatic(case: &Case) -> io::Result<()> {
+fn verify_saved(case: &Case, request: &str, bytes: &[u8]) -> io::Result<()> {
+    assert_eq!(case.status(op(request, Step::Inspect))?, Outcome::Intent);
+    assert_eq!(case.status(op(request, Step::Stage))?, Outcome::Staged);
+    assert_eq!(case.status(op(request, Step::Verify))?, Outcome::Verified);
+    assert_eq!(fs::read(case.root.join(format!("{request}.stage")))?, bytes);
+    Ok(())
+}
+
+fn verified_overlap(case: &Case, owner: Owner, ambiguous: bool) -> io::Result<(String, u64)> {
+    let first = crash_download(case, owner, "Intent")?;
+    let owner = case.start()?;
+    verify_saved(case, &first, b"old")?;
+    let phase = ambiguous.then_some("Ambiguous");
+    if let Some(phase) = phase {
+        case.crash(owner, phase, commit(&first))?;
+    } else {
+        drop(owner);
+    }
+    let cursor = saved_overlap(case, &first, false, phase)?;
+    Ok((first, cursor))
+}
+
+// Save the automatic row unchanged while the daemon advances the historical manual intents.
+fn saved_overlap(
+    case: &Case,
+    first: &str,
+    third: bool,
+    interrupt: Option<&str>,
+) -> io::Result<u64> {
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-    let record: Vec<u8> = db
-        .query_row("SELECT data FROM operations WHERE id=?1", [FIRST], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    let mut record: serde_json::Value = serde_json::from_slice(&record)?;
-    assert_eq!(record["download"], "Explicit");
-    record["download"] = "Rescan".into();
+    let mut record = serde_json::to_value(case.latest_download()?)?;
+    assert_eq!(record["id"], first);
+    assert_eq!(record["download"], "Rescan");
+    assert_eq!(record["mapping"]["id"], 2);
+    assert_eq!(record["change"], "Create");
+    db.execute(
+        "CREATE TEMP TABLE saved AS SELECT * FROM operations WHERE id=?1",
+        [first],
+    )
+    .unwrap();
     assert_eq!(
-        db.execute(
-            "UPDATE operations SET data=?1 WHERE id=?2",
-            rusqlite::params![serde_json::to_vec(&record)?, FIRST]
-        )
-        .unwrap(),
+        db.execute("DELETE FROM operations WHERE id=?1", [first])
+            .unwrap(),
         1
     );
-    Ok(())
+    record["download"] = "Explicit".into();
+    record["outcome"] = "Intent".into();
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("streamed");
+    fields.remove("unpublished");
+    let siblings = [(SECOND, 4, "other", b"next"), (THIRD, 6, "third", b"last")];
+    let siblings = &siblings[..if third { 2 } else { 1 }];
+    for &(request, id, name, bytes) in siblings {
+        record["id"] = request.into();
+        record["mapping"] = serde_json::json!({"id": id, "remote": name, "local": name});
+        record["content"] = serde_json::to_value(sync_core::planner::Version::of(bytes))?;
+        assert_eq!(
+            db.execute(
+                "INSERT INTO operations (id,scope,data,ambiguous,reserved,account,updated)
+                 SELECT ?1,scope,?2,0,?3,account,cursor+1 FROM saved, runtime",
+                rusqlite::params![request, serde_json::to_vec(&record)?, bytes.len()],
+            )
+            .unwrap(),
+            1
+        );
+        db.execute("UPDATE runtime SET cursor=cursor+1", [])
+            .unwrap();
+    }
+    let owner = case.start()?;
+    for &(request, _, _, bytes) in siblings {
+        verify_saved(case, request, bytes)?;
+    }
+    if let Some(phase) = interrupt {
+        case.crash(owner, phase, commit(SECOND))?;
+    } else {
+        drop(owner);
+    }
+    assert_eq!(
+        db.execute("INSERT INTO operations SELECT * FROM saved", [])
+            .unwrap(),
+        1
+    );
+    for &(request, _, _, _) in siblings {
+        let data: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM operations WHERE id=?1",
+                [request],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data)?["download"],
+            "Explicit"
+        );
+    }
+    Ok(db
+        .query_row("SELECT cursor FROM runtime", [], |row| row.get(0))
+        .unwrap())
 }
 
 #[test]
@@ -1293,15 +1371,15 @@ fn release_stream(release: Release) -> io::Result<()> {
         (4, "other", b"next"),
         (6, "third", b"last"),
     ])?;
-    assert_eq!(case.status(prepare(FIRST, 2))?, Outcome::Intent);
-    case.verify(SECOND, 4)?;
-    if matches!(release, Release::Rollback(_)) {
-        case.verify(THIRD, 6)?;
-    }
-    drop(owner);
+    let request = crash_download(&case, owner, "Intent")?;
+    let first = request.as_str();
+    assert_eq!(
+        case.latest_download()?.outcome,
+        sync_core::profile::Outcome::Intent
+    );
     let result = Profile::open(&case.root)?.stage_with(
         7,
-        FIRST,
+        first,
         std::time::SystemTime::now(),
         || upload_listing(&case, true),
         |_, _, stage| {
@@ -1312,34 +1390,33 @@ fn release_stream(release: Release) -> io::Result<()> {
     );
     let error = result.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
-    if let Release::Rollback(interrupt) = release {
-        let phase = if interrupt.is_some() {
-            "Installed"
-        } else {
-            "Ambiguous"
-        };
-        case.crash(case.start()?, phase, commit(SECOND))?;
-    }
-    mark_first_as_automatic(&case)?;
+    let phase = match release {
+        Release::Rollback(Some(_)) => Some("Installed"),
+        Release::Rollback(None) => Some("Ambiguous"),
+        _ => None,
+    };
+    let stage = case.root.join(format!("{first}.stage"));
+    let inode = stage.metadata()?.ino();
+    assert_eq!(fs::read(&stage)?, &bytes[..3]);
+    saved_overlap(&case, first, phase.is_some(), phase)?;
     assert!(
         Profile::open(&case.root)?
             .interrupted_streams(7)?
             .is_empty()
     );
-    let stage = case.root.join(format!("{FIRST}.stage"));
-    let inode = stage.metadata()?.ino();
+    assert_eq!(stage.metadata()?.ino(), inode);
     fs::write(case.root.join("range-download"), [])?;
     if resume {
         fs::write(case.root.join("resume-downloads"), [])?;
     }
     let mut owner = case.start()?;
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+    assert_eq!(case.status(op(first, Step::Inspect))?, Outcome::Allocated);
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
     if let Release::Rollback(interrupt) = release {
         assert_eq!(case.status(op(THIRD, Step::Cancel))?, Outcome::Cancelled);
         if interrupt == Some("RolledBack") {
             case.crash(owner, "RolledBack", op(SECOND, Step::Rollback))?;
-            assert_eq!(Profile::open(&case.root)?.interrupted_streams(7)?, [FIRST]);
+            assert_eq!(Profile::open(&case.root)?.interrupted_streams(7)?, [first]);
             assert_eq!(stage.metadata()?.ino(), inode);
             assert_eq!(fs::read(&stage)?, &bytes[..3]);
             assert!(!case.local.join(MOVIE).try_exists()?);
@@ -1369,7 +1446,7 @@ fn release_stream(release: Release) -> io::Result<()> {
                 assert!(!absent.try_exists()?);
                 assert_eq!(stage.metadata()?.ino(), inode);
             }
-            assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Allocated);
+            assert_eq!(case.status(op(first, Step::Inspect))?, Outcome::Allocated);
             assert_eq!(fs::read(&stage)?, &bytes[..3]);
             assert!(!case.local.join(MOVIE).try_exists()?);
             assert_eq!(
@@ -1388,7 +1465,7 @@ fn release_stream(release: Release) -> io::Result<()> {
     if resume {
         let path = case.local.join(MOVIE);
         wait(|| path.try_exists())?;
-        assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Committed);
+        assert_eq!(case.status(op(first, Step::Inspect))?, Outcome::Committed);
         if matches!(release, Release::Rollback(Some("RolledBack"))) {
             let saved = case.call(op(SECOND, Step::Inspect))?;
             let replay = case.call(op(SECOND, Step::Rollback))?;
@@ -1410,7 +1487,7 @@ fn release_stream(release: Release) -> io::Result<()> {
         assert!(pending.is_empty());
         assert_eq!(record.range_starts, [3]);
     } else {
-        assert_eq!(pending, [FIRST]);
+        assert_eq!(pending, [first]);
         assert!(record.range_starts.is_empty());
     }
     assert!(record.uploaded.is_empty());
@@ -1422,14 +1499,10 @@ fn overlapping_interrupted_commits_can_recover_by_rollback() -> io::Result<()> {
     let case = Case::new()?;
     let owner = case.pair()?;
     case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
-    case.verify(FIRST, 2)?;
-    case.verify(SECOND, 4)?;
-    case.crash(owner, "Ambiguous", commit(FIRST))?;
-    case.crash(case.start()?, "Ambiguous", commit(SECOND))?;
-    mark_first_as_automatic(&case)?;
+    let (first, cursor) = verified_overlap(&case, owner, true)?;
     let owner = case.start()?;
-    let cursor = case.call(Command::Snapshot)?.cursor;
-    for request in [FIRST, SECOND] {
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
+    for request in [first.as_str(), SECOND] {
         let error = case.call(commit(request)).unwrap_err();
         assert!(error.to_string().contains("rollback"), "{error}");
         assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
@@ -1452,16 +1525,18 @@ fn overlapping_interrupted_commits_can_recover_by_rollback() -> io::Result<()> {
 
 #[test]
 fn existing_overlap_requires_resolution_before_direct_commit() -> io::Result<()> {
-    for (winner, cancelled, remote) in [(FIRST, SECOND, 2), (SECOND, FIRST, 4)] {
+    for remote in [2, 4] {
         let case = Case::new()?;
         let owner = case.pair()?;
         case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
-        case.verify(FIRST, 2)?;
-        case.verify(SECOND, 4)?;
-        let cursor = case.call(Command::Snapshot)?.cursor;
-        drop(owner);
-        mark_first_as_automatic(&case)?;
+        let (first, cursor) = verified_overlap(&case, owner, false)?;
+        let (winner, cancelled) = if remote == 2 {
+            (first.as_str(), SECOND)
+        } else {
+            (SECOND, first.as_str())
+        };
         let owner = case.start()?;
+        assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
         let error = case.call(commit(winner)).unwrap_err();
         assert!(error.to_string().contains(cancelled), "{error}");
         assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
@@ -1475,7 +1550,7 @@ fn existing_overlap_requires_resolution_before_direct_commit() -> io::Result<()>
         let _owner = case.start()?;
         assert_eq!(case.status(prepare(winner, remote))?, Outcome::Verified);
         assert_eq!(case.status(commit(winner))?, Outcome::Committed);
-        let (name, bytes): (_, &[u8]) = if winner == FIRST {
+        let (name, bytes): (_, &[u8]) = if remote == 2 {
             (MOVIE, b"old")
         } else {
             ("other", b"next")
@@ -1490,19 +1565,16 @@ fn existing_overlap_waits_for_manual_cancellation_before_resuming() -> io::Resul
     let case = Case::new()?;
     let owner = case.pair()?;
     case.files(&[(2, MOVIE, b"old"), (4, "other", b"next")])?;
-    case.verify(FIRST, 2)?;
-    case.verify(SECOND, 4)?;
-    let cursor = case.call(Command::Snapshot)?.cursor;
-    drop(owner);
-    mark_first_as_automatic(&case)?;
+    let (first, cursor) = verified_overlap(&case, owner, false)?;
     let owner = case.start()?;
+    assert_eq!(case.call(Command::Snapshot)?.cursor, cursor);
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
-    assert_eq!(case.status(op(FIRST, Step::Inspect))?, Outcome::Verified);
+    assert_eq!(case.status(op(&first, Step::Inspect))?, Outcome::Verified);
     assert_eq!(case.status(op(SECOND, Step::Cancel))?, Outcome::Cancelled);
     drop(owner);
     let _owner = case.start()?;
     let finished = case.call(rescan(2))?.operation.unwrap();
-    assert_eq!(finished.request, FIRST);
+    assert_eq!(finished.request, first);
     assert_eq!(finished.outcome, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
     assert!(!case.local.join("other").try_exists()?);
