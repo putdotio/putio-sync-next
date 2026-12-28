@@ -304,13 +304,21 @@ pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
     journal::saved_stop(root, &owner, Some(stopped)).map(drop)
 }
 
+/// The peer and profile identity tied across a Stop exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkStop {
+    pub peer: i32,
+    pub peer_start: Option<u64>,
+    pub profile_dev: u64,
+    pub profile_ino: u64,
+    pub lock_dev: u64,
+    pub lock_ino: u64,
+}
+
 /// Mark the running owner's private lock before ending it, without taking the lock.
 /// A later owner stays off; an older owner rejects the longer lock and does not resume.
-pub fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
-    if !exists(&root.join("runtime.sqlite"))? {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    journal::mark_stop(root, peer)
+pub fn mark_stop(root: &Path, expected: MarkStop) -> io::Result<()> {
+    journal::mark_stop(root, expected)
 }
 
 fn own_used(root: &Path) -> io::Result<File> {

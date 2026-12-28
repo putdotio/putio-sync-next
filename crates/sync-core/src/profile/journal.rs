@@ -544,10 +544,42 @@ pub(super) fn saved_stop(root: &Path, owner: &File, change: Option<bool>) -> io:
     }
 }
 
+fn changed() -> io::Error {
+    io::Error::other(
+        "The profile moved or changed while Sync was ending the service. Nothing was signaled. Try again.",
+    )
+}
+
+fn unverified() -> io::Error {
+    io::Error::other(
+        "Sync could not verify that the running service owns the profile lock, so it was not signaled. Run \"putio-sync status\", then try again.",
+    )
+}
+
 /// Mark the lock of the current owner so a later owner stays off, without taking
-/// the lock. Only the live private lock may be extended; a copy with the same
-/// bytes is not locked and is left unchanged.
-pub(super) fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
+/// the lock. Only the live private lock tied to the same peer may be extended; a
+/// copy with the same bytes, another opener, or a replaced profile is refused.
+pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()> {
+    let directory = File::open(root).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            changed()
+        } else {
+            error
+        }
+    })?;
+    let directory_meta = directory.metadata()?;
+    if !directory_meta.is_dir()
+        || (directory_meta.dev(), directory_meta.ino())
+            != (expected.profile_dev, expected.profile_ino)
+    {
+        return Err(changed());
+    }
+    if !exists(&root.join("runtime.sqlite"))? {
+        return Err(changed());
+    }
     let path = root.join("owner.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -558,29 +590,30 @@ pub(super) fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
                 .cast_signed(),
         )
         .open(&path)
-        .map_err(|error| super::name_closed(&path, error))?;
+        .map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) {
+                changed()
+            } else {
+                super::name_closed(&path, error)
+            }
+        })?;
     let meta = file.metadata()?;
     check_file(&path, &meta)?;
+    if (meta.dev(), meta.ino()) != (expected.lock_dev, expected.lock_ino) {
+        return Err(changed());
+    }
     let named = std::fs::symlink_metadata(&path)?;
-    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
-        return Err(invalid());
-    }
-    match file.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => (),
-        Ok(()) => {
-            let _ = file.unlock();
-            return Err(invalid());
-        }
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(peer) = peer
-        && !holds_lock(peer, &meta)?
+    let profile_named = std::fs::symlink_metadata(root)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
+        || (profile_named.dev(), profile_named.ino())
+            != (directory_meta.dev(), directory_meta.ino())
     {
-        return Err(invalid());
+        return Err(changed());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = peer;
+    verify_owner(&file, &meta, expected)?;
     let len = meta.len();
     if !(32..=33).contains(&len) {
         return Err(invalid());
@@ -595,30 +628,114 @@ pub(super) fn mark_stop(root: &Path, peer: Option<i32>) -> io::Result<()> {
     } else if !pending_stop(&file)? {
         return Err(invalid());
     }
+    verify_owner(&file, &meta, expected)?;
     let named = std::fs::symlink_metadata(&path)?;
-    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) || !pending_stop(&file)? {
-        return Err(invalid());
+    let profile_named = std::fs::symlink_metadata(root)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
+        || (profile_named.dev(), profile_named.ino())
+            != (directory_meta.dev(), directory_meta.ino())
+        || !pending_stop(&file)?
+    {
+        return Err(changed());
     }
     Ok(())
 }
 
+fn verify_owner(
+    file: &File,
+    meta: &std::fs::Metadata,
+    expected: super::MarkStop,
+) -> io::Result<()> {
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => (),
+        Ok(()) => {
+            let _ = file.unlock();
+            return Err(unverified());
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    #[cfg(target_os = "linux")]
+    {
+        check_peer(expected.peer, expected.peer_start, meta)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (expected.peer, expected.peer_start);
+    }
+    Ok(())
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn holds_lock(pid: i32, meta: &std::fs::Metadata) -> io::Result<bool> {
-    let entries = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
+fn process_start(pid: i32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn check_peer(pid: i32, start: Option<u64>, meta: &std::fs::Metadata) -> io::Result<()> {
+    if pid <= 1 || start.is_none() || process_start(pid) != start {
+        return Err(unverified());
+    }
+    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            unverified()
+        } else {
+            error
+        }
+    })?;
     for entry in entries {
         let entry = entry?;
-        let Ok(opened) = std::fs::metadata(entry.path()) else {
-            continue;
+        let opened = match std::fs::metadata(entry.path()) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-        if (opened.dev(), opened.ino()) == (meta.dev(), meta.ino()) {
-            return Ok(true);
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let info = match std::fs::read_to_string(
+            std::path::Path::new("/proc")
+                .join(pid.to_string())
+                .join("fdinfo")
+                .join(&name),
+        ) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if fdinfo_owns(&info, pid) {
+            return Ok(());
         }
     }
-    Ok(false)
+    Err(unverified())
+}
+
+#[cfg(target_os = "linux")]
+fn fdinfo_owns(info: &str, pid: i32) -> bool {
+    info.lines().any(|line| {
+        let Some(line) = line.strip_prefix("lock:") else {
+            return false;
+        };
+        let fields: Vec<_> = line.split_whitespace().collect();
+        fields.len() >= 5
+            && fields[1] == "FLOCK"
+            && fields[2] == "ADVISORY"
+            && fields[3] == "WRITE"
+            && fields[4].parse::<i32>().ok() == Some(pid)
+    })
 }
 
 fn check_database_identity(root: &Path, expected: &[u8]) -> io::Result<()> {

@@ -14,13 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
-use sync_core::profile::{lasting, mark_stop, refusal, save_stop, saved_stop};
+use sync_core::profile::{MarkStop, lasting, mark_stop, refusal, save_stop, saved_stop};
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
 const LONGEST: u64 = 1024 * 1024;
 
 pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
-    if flag != "--background" {
+    if flag != "--background" && flag != "--mark-stopped" {
         check_profile(root)?;
     }
     let result = match flag.to_str() {
@@ -55,10 +55,28 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         Some("--set-stopped") => save_stop(root, true),
         Some("--clear-stopped") => save_stop(root, false),
         Some("--mark-stopped") => {
-            let peer = std::env::var("SYNC_MARK_PEER_PID")
-                .ok()
-                .and_then(|text| text.parse().ok());
-            mark_stop(root, peer)
+            let expected = (|| {
+                let number = |name: &str| -> io::Result<u64> {
+                    std::env::var(name)
+                        .ok()
+                        .and_then(|text| text.parse().ok())
+                        .ok_or_else(|| io::Error::other("Sync could not verify the service owner."))
+                };
+                let peer = i32::try_from(number("SYNC_MARK_PEER_PID")?)
+                    .map_err(|_| io::Error::other("Sync could not verify the service owner."))?;
+                let peer_start = std::env::var("SYNC_MARK_PEER_START")
+                    .ok()
+                    .and_then(|text| text.parse().ok());
+                Ok(MarkStop {
+                    peer,
+                    peer_start,
+                    profile_dev: number("SYNC_MARK_PROFILE_DEV")?,
+                    profile_ino: number("SYNC_MARK_PROFILE_INO")?,
+                    lock_dev: number("SYNC_MARK_LOCK_DEV")?,
+                    lock_ino: number("SYNC_MARK_LOCK_INO")?,
+                })
+            })();
+            expected.and_then(|expected| mark_stop(root, expected))
         }
         _ => return Err(io::Error::other(USAGE)),
     };

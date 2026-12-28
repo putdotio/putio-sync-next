@@ -39,9 +39,21 @@ fn main() -> std::process::ExitCode {
         if let Some(seconds) = patience.and_then(|text| text.parse().ok()) {
             let _ = sync_client::PATIENCE.set(std::time::Duration::from_secs(seconds));
         }
-        if std::env::var_os("SYNC_LAB_OLD_KERNEL").is_some_and(|value| value.to_str() != Some("0"))
+        let no_pidfd_open = std::env::var_os("SYNC_LAB_NO_PIDFD_OPEN")
+            .is_some_and(|value| value.to_str() != Some("0"));
+        if no_pidfd_open
+            || std::env::var_os("SYNC_LAB_OLD_KERNEL")
+                .is_some_and(|value| value.to_str() != Some("0"))
         {
             let _ = sync_client::OLD_KERNEL.set(true);
+        }
+        if no_pidfd_open {
+            let _ = sync_client::NO_PIDFD_OPEN.set(true);
+        }
+        if std::env::var_os("SYNC_LAB_NO_PIDFD_SIGNAL")
+            .is_some_and(|value| value.to_str() != Some("0"))
+        {
+            let _ = sync_client::NO_PIDFD_SIGNAL.set(true);
         }
         let _ = putio_sync::autostart::LABEL.set(sync_lab::installed::LABEL);
         let args: Vec<_> = std::env::args().skip(1).collect();

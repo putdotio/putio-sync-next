@@ -67,6 +67,15 @@ enum Delivery {
     WaitForExit,
 }
 
+/// The profile and owner lock opened and tied to the peer before its exchange.
+struct StopMark {
+    _directory: fs::File,
+    _lock: fs::File,
+    profile: (u64, u64),
+    lock: (u64, u64),
+    peer_start: Option<u64>,
+}
+
 /// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
 fn home(variable: &str, mac: &str, linux: &str) -> Result<PathBuf, Failure> {
     let absolute = |name| {
@@ -193,13 +202,21 @@ impl Service {
                 ending = refused || result.as_ref().is_err_and(ends);
                 ending
             },
-            |pid| {
+            |pid| self.prepare_stop(pid),
+            |pid, prepared| {
                 if starting {
                     replacement = Some(Permissions::upgrade(pid));
                 }
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(failure) => {
+                        marker = Some(failure);
+                        return Err(io::Error::other("Sync could not prepare Stop."));
+                    }
+                };
                 // Save the choice before the signal so a login restart stays off,
                 // including a restart of an older service that rejects Stop.
-                if let Err(failure) = self.mark_stop_pending(pid) {
+                if let Err(failure) = self.mark_stop_pending(prepared, pid) {
                     marker = Some(failure);
                     return Err(io::Error::other("Sync could not mark Stop pending."));
                 }
@@ -221,15 +238,98 @@ impl Service {
         }
     }
 
+    /// Tie the profile and its owner lock to the peer before the exchange, so
+    /// a move or replacement during the exchange cannot reach another owner.
+    fn prepare_stop(&self, peer: i32) -> Result<StopMark, Failure> {
+        let unchanged = |why: &str| {
+            self.unusable(&format!(
+                "The profile changed while Sync was ending the service. Nothing was signaled. {why}"
+            ))
+        };
+        let directory =
+            fs::File::open(&self.profile).map_err(|error| unchanged(&reason(&error)))?;
+        let profile = directory
+            .metadata()
+            .map_err(|error| unchanged(&reason(&error)))?;
+        if !profile.is_dir() {
+            return Err(unchanged("It is not a folder."));
+        }
+        let named =
+            fs::symlink_metadata(&self.profile).map_err(|error| unchanged(&reason(&error)))?;
+        if (named.dev(), named.ino()) != (profile.dev(), profile.ino()) {
+            return Err(unchanged("The folder was replaced."));
+        }
+        let path = self.profile.join("owner.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| unchanged(&reason(&error)))?;
+        let lock_meta = lock
+            .metadata()
+            .map_err(|error| unchanged(&reason(&error)))?;
+        if !lock_meta.is_file() {
+            return Err(unchanged("The owner lock is not a file."));
+        }
+        let named = fs::symlink_metadata(&path).map_err(|error| unchanged(&reason(&error)))?;
+        if (named.dev(), named.ino()) != (lock_meta.dev(), lock_meta.ino()) {
+            return Err(unchanged("The owner lock was replaced."));
+        }
+        let peer_start = self.process_start(peer)?;
+        Ok(StopMark {
+            _directory: directory,
+            _lock: lock,
+            profile: (profile.dev(), profile.ino()),
+            lock: (lock_meta.dev(), lock_meta.ino()),
+            peer_start,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_start(&self, peer: i32) -> Result<Option<u64>, Failure> {
+        let unverified = || {
+            self.unusable(
+                "Sync could not verify the running service, so it was not signaled. Run \"putio-sync status\", then try again.",
+            )
+        };
+        if peer <= 1 {
+            return Err(unverified());
+        }
+        let stat = fs::read_to_string(format!("/proc/{peer}/stat")).map_err(|_| unverified())?;
+        let (_, fields) = stat.rsplit_once(')').ok_or_else(unverified)?;
+        let start = fields
+            .split_whitespace()
+            .nth(19)
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unverified)?;
+        Ok(Some(start))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process_start(&self, _peer: i32) -> Result<Option<u64>, Failure> {
+        Ok(None)
+    }
+
     /// Put the durable Stop mark in the live owner's lock before signaling it.
     /// A login service that restarts any version then stays off; it is never
     /// halted by name, so a replacement daemon is not killed.
-    fn mark_stop_pending(&self, peer: i32) -> Result<(), Failure> {
-        if !self.profile.is_dir() {
-            return Ok(());
-        }
-        let mut command = self.command("--mark-stopped")?;
+    fn mark_stop_pending(&self, prepared: StopMark, peer: i32) -> Result<(), Failure> {
+        let profile = fs::canonicalize(&self.profile).map_err(|error| {
+            self.unusable(&format!(
+                "The profile moved or changed while Sync was ending the service. Nothing was signaled. {}",
+                reason(&error)
+            ))
+        })?;
+        let mut command = self.command_at(profile, "--mark-stopped")?;
         command.env("SYNC_MARK_PEER_PID", peer.to_string());
+        command.env("SYNC_MARK_PROFILE_DEV", prepared.profile.0.to_string());
+        command.env("SYNC_MARK_PROFILE_INO", prepared.profile.1.to_string());
+        command.env("SYNC_MARK_LOCK_DEV", prepared.lock.0.to_string());
+        command.env("SYNC_MARK_LOCK_INO", prepared.lock.1.to_string());
+        if let Some(start) = prepared.peer_start {
+            command.env("SYNC_MARK_PEER_START", start.to_string());
+        }
         let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| self.unusable(&reason(&error)))?;
         if output.status.code() == Some(0) {
@@ -279,9 +379,13 @@ impl Service {
     }
 
     fn command(&self, flag: &str) -> Result<Process, Failure> {
-        let program = self.program()?;
         let profile = fs::canonicalize(&self.profile);
         let profile = profile.map_err(|error| self.unusable(&reason(&error)))?;
+        self.command_at(profile, flag)
+    }
+
+    fn command_at(&self, profile: PathBuf, flag: &str) -> Result<Process, Failure> {
+        let program = self.program()?;
         let mut command = Process::new(program);
         command
             .arg(profile)
@@ -564,7 +668,8 @@ impl Service {
             &self.profile,
             Command::Snapshot,
             |_, reply| reply.is_ok(),
-            |_| Ok(()),
+            |_| (),
+            |_, ()| Ok(()),
         ) {
             Ok(_) => (),
             Err(error) if self.absent(&error) => return Ok(runs),

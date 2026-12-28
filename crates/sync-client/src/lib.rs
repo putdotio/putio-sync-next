@@ -20,8 +20,9 @@ pub const LOGIN_OFF: &str = "login.off";
 pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
-    LOG, OLD_KERNEL, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call,
-    call_or_end, call_with_progress, check_profile, process, received, request, respond,
+    LOG, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED, PATIENCE, REFUSED, Responder, SOCKET,
+    STOPPED, UNUSED, call, call_or_end, call_with_progress, check_profile, process, received,
+    request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -451,7 +452,9 @@ mod unix {
     use std::io::{self, Read};
     use std::os::fd::AsFd;
     #[cfg(target_os = "linux")]
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -466,6 +469,10 @@ mod unix {
     pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     /// The lab makes Linux take the path of a kernel before 6.5.
     pub static OLD_KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes Linux act as a kernel before 5.3, without `pidfd_open`.
+    pub static NO_PIDFD_OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes Linux act as a kernel before 5.1, without `pidfd_send_signal`.
+    pub static NO_PIDFD_SIGNAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
@@ -603,30 +610,97 @@ mod unix {
         Ok(id)
     }
 
+    #[cfg(target_os = "linux")]
+    fn missing_pidfd_signal() -> io::Error {
+        io::Error::other(
+            "This Linux kernel does not support pidfd_send_signal, which Sync needs to end a service safely. Linux 5.1 or newer is required. Update the kernel and try again.",
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_available() -> io::Result<()> {
+        if NO_PIDFD_SIGNAL.get().copied().unwrap_or(false) {
+            return Err(missing_pidfd_signal());
+        }
+        let result = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_pidfd_send_signal,
+                -1,
+                0,
+                std::ptr::null::<nix::libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result == -1 && io::Error::last_os_error().raw_os_error() == Some(nix::libc::ENOSYS) {
+            return Err(missing_pidfd_signal());
+        }
+        Ok(())
+    }
+
     // Pin the socket peer before waiting for a reply. Its PID may already
     // belong to someone else by the time we send either signal.
     #[cfg(target_os = "linux")]
     fn target(stream: &UnixStream, id: i32) -> io::Result<impl Fn(i32) -> bool + use<>> {
         use nix::sys::socket::{getsockopt, sockopt};
-        let fd = if OLD_KERNEL.get().copied().unwrap_or(false) {
-            None
-        } else {
-            getsockopt(stream, sockopt::PeerPidfd).ok()
-        };
-        let fd: OwnedFd = match fd {
+        let mut fd: Option<OwnedFd> = None;
+        if !OLD_KERNEL.get().copied().unwrap_or(false) {
+            match getsockopt(stream, sockopt::PeerPidfd) {
+                Ok(peer) => fd = Some(peer),
+                Err(
+                    nix::errno::Errno::ENOPROTOOPT
+                    | nix::errno::Errno::ENOSYS
+                    | nix::errno::Errno::EINVAL,
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if fd.is_none() && !NO_PIDFD_OPEN.get().copied().unwrap_or(false) {
+            // Before Linux 6.5 there is no SO_PEERPIDFD. Open a pidfd for
+            // the connected peer before the exchange; the socket proves
+            // that this process answered or kept the connection open.
+            let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, id, 0) };
+            if raw < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(nix::libc::ENOSYS) {
+                    return Err(if error.raw_os_error() == Some(nix::libc::ESRCH) {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "The service ended before Sync could hold it.",
+                        )
+                    } else {
+                        error
+                    });
+                }
+            } else {
+                // SAFETY: pidfd_open returned a new descriptor owned here.
+                fd = Some(unsafe { OwnedFd::from_raw_fd(raw as i32) });
+            }
+        }
+        let fd = match fd {
             Some(fd) => fd,
             None => {
-                // Before Linux 6.5 there is no SO_PEERPIDFD. Open a pidfd for
-                // the connected peer before the exchange; the socket proves
-                // that this process answered or kept the connection open.
-                let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, id, 0) };
-                if raw < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: pidfd_open returned a new descriptor owned here.
-                unsafe { OwnedFd::from_raw_fd(raw as i32) }
+                // Linux 5.1 and 5.2 have pidfd_send_signal but not pidfd_open.
+                // Its documented PID file descriptor is an open /proc/pid
+                // directory, held across the exchange like a pidfd.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+                    .open(format!("/proc/{id}"))
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::NotFound {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "The service ended before Sync could hold it.",
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                // SAFETY: into_raw_fd gives ownership to the OwnedFd.
+                unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) }
             }
         };
+        signal_available()?;
         Ok(move |signal: i32| {
             // SAFETY: fd stays open in this closure; a null siginfo asks the
             // kernel to supply the same information as kill(2).
@@ -657,16 +731,19 @@ mod unix {
         })
     }
 
+    /// Pin the peer and let `prepare` tie the profile to it before the exchange.
     /// Give `ends` the peer PID and result, then run `before` and send SIGTERM if it accepts.
-    pub fn call_or_end(
+    pub fn call_or_end<P>(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
-        before: impl FnOnce(i32) -> io::Result<()>,
+        prepare: impl FnOnce(i32) -> P,
+        before: impl FnOnce(i32, P) -> io::Result<()>,
     ) -> io::Result<Snapshot> {
         let stream = connect(profile)?;
         let id = peer(&stream)?;
         let signal = target(&stream, id);
+        let prepared = prepare(id);
         let result = exchange(stream, command);
         if ends(id, &result) && id > 1 {
             let signal = signal.map_err(|error| {
@@ -674,7 +751,7 @@ mod unix {
                     "Sync cannot safely signal the earlier service: {error}"
                 ))
             })?;
-            before(id)?;
+            before(id, prepared)?;
             if signal(nix::libc::SIGTERM) {
                 // A suspended process takes the signal only when it goes on.
                 signal(nix::libc::SIGCONT);
