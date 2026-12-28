@@ -110,6 +110,8 @@ pub(super) struct Downloads {
     reclaimable: BTreeSet<String>,
     /// Finished updates that can still hold the version that they replaced.
     previous: BTreeSet<String>,
+    /// Interrupted updates whose private files can still receive writes.
+    retained: BTreeSet<String>,
     /// Deleted files that the user wants back, and the age of the listing that showed them.
     restoring: BTreeMap<u64, Age>,
 }
@@ -156,6 +158,9 @@ impl Downloads {
             }
             Outcome::Dropped => {
                 self.reclaimable.remove(&op.id);
+                if op.retained() {
+                    self.retained.insert(op.id.clone());
+                }
             }
             _ => {
                 self.pending.entry(id).or_default().insert(op.id.clone());
@@ -940,6 +945,19 @@ impl Journal {
         }
     }
 
+    pub(super) fn all_retained(&self) -> impl Iterator<Item = String> {
+        self.downloads
+            .values()
+            .flat_map(|pair| pair.retained.iter().cloned())
+    }
+
+    pub(super) fn forget_retained(&mut self, op: &Operation) -> io::Result<()> {
+        if let Some(pair) = self.downloads.get_mut(&op.pair_key()?) {
+            pair.retained.remove(&op.id);
+        }
+        Ok(())
+    }
+
     /// Whether a finished download ever lived in this folder.
     pub(super) fn held(&self, key: &[u8], folder: &Path) -> bool {
         let pair = self.downloads.get(key);
@@ -1618,7 +1636,7 @@ impl Deadlines {
     }
 }
 
-/// Digests of files in paired folders, kept so that each one is read once.
+/// Digests of files in paired folders and private copies.
 pub(super) struct Digests(Arc<Database>);
 
 impl Digests {
@@ -1721,7 +1739,11 @@ impl Digests {
             .query_map([], |row| row.get::<_, Vec<u8>>(0))
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(sql)?;
+        // Private copies use their unique journal filename and can outlive their pair.
         for scope in saved.iter().filter(|scope| !scopes.contains(*scope)) {
+            if scope.ends_with(b".previous") {
+                continue;
+            }
             db.execute("DELETE FROM digests WHERE scope=?1", [scope])
                 .map_err(sql)?;
         }

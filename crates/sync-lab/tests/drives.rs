@@ -430,6 +430,39 @@ fn an_empty_mount_point_is_refused() -> io::Result<()> {
 
 #[test]
 #[ignore = "mounts drives with sudo"]
+fn removing_a_pair_while_unmounted_leaves_the_mount_point_empty() -> io::Result<()> {
+    for kind in KINDS {
+        let mut case = Case::new(kind, Place::Folder)?;
+        let movie = case.local.join("1.mkv");
+        let original = fs::read(&movie)?;
+        case.drive.disconnect()?;
+        let daemon = case.start()?;
+        let remove = Command::Remove {
+            account: Some(ACCOUNT),
+            name: "films".into(),
+        };
+        let reply = answer(&daemon, remove)?;
+        let Answer::Remove(removal) = reply else {
+            panic!("{reply:?}");
+        };
+        daemon.call(Command::Apply {
+            token: removal.token,
+        })?;
+        daemon.kill()?;
+        assert_eq!(fs::read_dir(&case.drive.at)?.count(), 0);
+        let image = case.drive.image.clone();
+        case.drive.connect(&image, None)?;
+        let daemon = case.start()?;
+        let folders = daemon.call(Command::Folders)?.folders.expect("the folders");
+        assert!(folders.pairs.is_empty(), "{folders:?}");
+        assert_eq!(fs::read(&movie)?, original);
+        daemon.kill()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
 fn a_btrfs_snapshot_in_place_of_the_original_is_refused() -> io::Result<()> {
     for place in PLACES {
         let mut case = Case::new(Kind::Btrfs, place)?;
