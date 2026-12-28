@@ -258,6 +258,7 @@ const BUGS: &[Bug] = &[
         to: "true",
         catch: Catch::Core("profile::operation::removals::tests::renamed::only_arrivals_of_sync_keep_a_preview"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a copy of a pair on another drive is accepted",
@@ -266,6 +267,7 @@ const BUGS: &[Bug] = &[
         to: "let checked = Ok::<(), io::Error>(());",
         catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a pair on another drive counts as a copy",
@@ -274,6 +276,7 @@ const BUGS: &[Bug] = &[
         to: "",
         catch: Catch::Test("add", "a_pair_on_another_drive_can_change_and_a_copy_of_it_is_refused"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: APPLIED,
         name: "a changed pair needs its old folder",
@@ -404,6 +407,7 @@ const BUGS: &[Bug] = &[
         to: "drive: 0,",
         catch: Catch::Core("profile::operation::removals::tests::renamed::folders_on_two_drives_each_have_their_own_space"),
     },
+    #[cfg(target_os = "linux")]
     Bug {
         breaks: EDITED,
         name: "an edit that Sync cannot read for a moment is forgotten",
