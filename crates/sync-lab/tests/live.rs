@@ -203,7 +203,19 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     let case = Case::new()?;
     let sizes = RefCell::new(Vec::new());
     let renamed = RefCell::new(Vec::new());
+    case.tells.set(false);
     let end = case.run(|step| {
+        match step {
+            Step::Unasked => {
+                case.cloud.hold();
+                let (id, parent, _) = case.remote("noticed.bin").unwrap();
+                case.cloud.tell(Frame::Text(format!(
+                    r#"{{"type":"file_create","value":{{"id":{id},"parent_id":{parent}}}}}"#
+                )));
+            }
+            Step::Receiving => case.cloud.release(),
+            _ => (),
+        }
         if matches!(step, Step::Replaced | Step::Delete) {
             let size = fs::metadata(case.small().unwrap()).unwrap().len();
             sizes.borrow_mut().push(size);
@@ -235,6 +247,7 @@ fn a_run_proves_both_resumes_and_leaves_nothing_behind() -> io::Result<()> {
     assert!(case.untouched());
     assert!(case.said("logged no disconnect in 3 quiet seconds"));
     assert!(!case.said("stayed open"));
+    assert!(case.said("First saw bytes of the new file in private storage"));
     assert!(case.said("new file arrived without a command"));
     for what in ["overwritten", "deleted"] {
         assert!(case.said(&format!("ID of the {what} file, put.io answers: an error.")));

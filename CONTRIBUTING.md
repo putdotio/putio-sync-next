@@ -120,6 +120,8 @@ It says if put.io gave the new version another ID. Right before the overwrite, t
 Then it renames the first file on put.io, and moves it into a new folder inside the run's folder. Each time it requires that Sync moves the same local file and downloads nothing.
 Then it changes nothing for three minutes and checks that the daemon is still running.
 It uploads the fourth file and requires that Sync gets it without a command, within two minutes.
+It reports when it first saw bytes of that file and when the file appeared at its final path.
+If it missed the private copy, arrival gives only an upper bound on when the download started.
 It reports disconnects in the daemon log through the file's arrival. A reconnect can also trigger a check.
 It ends the daemon before deleting that file by ID. First it checks that the root still holds the exact run folder
 and that the file in it still matches by name, ID and type. An ambiguous name stops the delete.

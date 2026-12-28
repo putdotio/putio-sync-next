@@ -80,6 +80,8 @@ pub enum Step {
     Quiet,
     /// The run waits for the new file without sending a command.
     Unasked,
+    /// The run saw a nonempty private file while waiting for arrival.
+    Receiving,
     /// One file of the run goes to the Trash.
     Trash,
     Delete,
@@ -184,6 +186,30 @@ struct Sample {
 struct Part {
     inode: u64,
     size: u64,
+}
+
+/// Keep each observed file open so a replacement cannot reuse its inode.
+#[derive(Default)]
+struct Observed(BTreeMap<(u64, u64), (fs::File, Duration)>);
+
+impl Observed {
+    fn record(&mut self, file: fs::File, start: Instant) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        if meta.len() > 0
+            && let std::collections::btree_map::Entry::Vacant(entry) =
+                self.0.entry((meta.dev(), meta.ino()))
+        {
+            entry.insert((file, start.elapsed()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn first(&self, file: &fs::Metadata) -> Option<f64> {
+        self.0
+            .get(&(file.dev(), file.ino()))
+            .map(|(_, elapsed)| elapsed.as_secs_f64())
+    }
 }
 
 /// Requires new bytes behind the saved ones, sooner than the speed limit lets a daemon fetch the
@@ -694,11 +720,15 @@ impl Run<'_, '_> {
             (self.say)(Step::Checked, &note);
             self.summary.push(note);
         }
-        let elapsed = arrival?;
+        let (staged, elapsed) = arrival?;
         log?;
         self.compare(start)?;
+        let first = match staged {
+            Some(at) => format!("in private storage after {at:.3} s"),
+            None => format!("at its final path after {elapsed:.3} s"),
+        };
         let text = format!(
-            "The new file arrived without a command after {elapsed:.1} s. The shortest regular interval between full checks is {} s.",
+            "First saw bytes of the new file {first}. The new file arrived without a command after {elapsed:.3} s. The shortest regular interval between full checks is {} s.",
             SCHEDULE.1.as_secs()
         );
         (self.say)(Step::Checked, &text);
@@ -706,8 +736,24 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    fn wait_for_file(&mut self, sample: usize, start: Instant) -> io::Result<f64> {
-        while !self.arrived(sample)? {
+    fn wait_for_file(&mut self, sample: usize, start: Instant) -> io::Result<(Option<f64>, f64)> {
+        let path = self.home.join("local").join(&self.samples[sample].name);
+        let mut seen = Observed::default();
+        loop {
+            match fs::metadata(&path) {
+                Ok(file) => return Ok((seen.first(&file), start.elapsed().as_secs_f64())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            for entry in self.stages()? {
+                let file = match fs::File::open(entry?.path()) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    file => file?,
+                };
+                if seen.record(file, start)? {
+                    (self.say)(Step::Receiving, "Saw bytes in private storage.");
+                }
+            }
             if start.elapsed() >= self.live.update {
                 return Err(fault(format!(
                     "Sync did not notice the new file within {} s.",
@@ -717,7 +763,6 @@ impl Run<'_, '_> {
             self.late()?;
             thread::sleep(Duration::from_millis(20));
         }
-        Ok(start.elapsed().as_secs_f64())
     }
 
     /// Delete one file of this run by its ID, as a user does, and say what put.io answers about it
@@ -1201,15 +1246,19 @@ impl Run<'_, '_> {
             .map_err(|error| fault(format!("{error} See {LOG} in the run directory.")))
     }
 
+    fn stages(&self) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>> + use<>> {
+        let entries = fs::read_dir(self.home.join("p"))?;
+        Ok(entries.filter(|entry| match entry {
+            Ok(entry) => entry.path().extension().is_some_and(|kind| kind == "stage"),
+            Err(_) => true,
+        }))
+    }
+
     /// The largest unfinished file. The daemon keeps it in the profile until it is complete.
     fn part(&self) -> io::Result<Option<Part>> {
         let mut found: Option<Part> = None;
-        for entry in fs::read_dir(self.home.join("p"))? {
-            let entry = entry?;
-            if entry.path().extension().is_none_or(|kind| kind != "stage") {
-                continue;
-            }
-            let meta = match entry.metadata() {
+        for entry in self.stages()? {
+            let meta = match entry?.metadata() {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 meta => meta?,
             };
@@ -1444,6 +1493,30 @@ mod tests {
         inode: 1,
         size: 4 << 20,
     };
+
+    #[test]
+    fn only_bytes_of_the_published_file_count_toward_arrival() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("download.stage");
+        let start = Instant::now();
+        let mut seen = Observed::default();
+        fs::write(&path, [])?;
+        assert!(!seen.record(fs::File::open(&path)?, start)?);
+        assert_eq!(seen.first(&fs::metadata(&path)?), None);
+        fs::write(&path, b"discarded")?;
+        assert!(seen.record(fs::File::open(&path)?, start)?);
+        fs::remove_file(&path)?;
+        fs::write(&path, b"new")?;
+        assert_eq!(seen.first(&fs::metadata(&path)?), None);
+        assert!(seen.record(fs::File::open(&path)?, start)?);
+        let first = seen.first(&fs::metadata(&path)?);
+        assert!(first.is_some());
+        assert!(!seen.record(fs::File::open(&path)?, start)?);
+        let published = dir.path().join("new");
+        fs::rename(path, &published)?;
+        assert_eq!(seen.first(&fs::metadata(published)?), first);
+        Ok(())
+    }
 
     fn grown(size: u64) -> Option<Part> {
         Some(Part { size, ..SAVED })
