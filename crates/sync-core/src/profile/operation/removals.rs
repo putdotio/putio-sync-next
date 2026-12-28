@@ -517,7 +517,47 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Survey> {
-        let mut survey = self.compare(account, pair, source, read, observe);
+        self.survey_with(account, pair, source, read, observe, None)?
+            .ok_or_else(stale)
+    }
+
+    /// Continue a scheduled comparison, yielding while either directory walk is busy.
+    pub fn scheduled_survey(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        scan: &mut crate::folders::SurveyScan,
+    ) -> io::Result<Option<Survey>> {
+        scan.bind(&source.catalog, pair);
+        let result = self.survey_with(
+            account,
+            pair,
+            source,
+            || Ok(source.clone()),
+            |_| Ok(()),
+            Some(scan),
+        );
+        if !matches!(result, Ok(None)) {
+            *scan = Default::default();
+        }
+        result
+    }
+
+    fn survey_with(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+        scan: Option<&mut crate::folders::SurveyScan>,
+    ) -> io::Result<Option<Survey>> {
+        let mut survey = match self.compare(account, pair, source, read, observe, scan) {
+            Ok(None) => return Ok(None),
+            Ok(Some(survey)) => Ok(survey),
+            Err(error) => Err(error),
+        };
         if !survey.as_ref().is_ok_and(|s| s.again || s.checking) {
             self.reads.end_sweep(account, pair);
         }
@@ -525,7 +565,7 @@ impl Profile {
             let stuck = std::mem::take(&mut survey.stuck).into_iter();
             survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
         }
-        survey.map_err(unattended)
+        survey.map(Some).map_err(unattended)
     }
 
     fn survey_reads(
@@ -551,13 +591,23 @@ impl Profile {
         source: &Source,
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<Survey> {
+        mut background: Option<&mut crate::folders::SurveyScan>,
+    ) -> io::Result<Option<Survey>> {
         self.running()?;
         let catalog = &source.catalog;
         if catalog.account() != account {
             return Err(stale());
         }
-        let mut scan = self.poll_file(catalog, pair, None, (false, true))?;
+        let Some(mut scan) = self.poll_with(
+            catalog,
+            pair,
+            None,
+            (false, true),
+            background.as_deref_mut(),
+        )?
+        else {
+            return Ok(None);
+        };
         if scan.mode != Mode::Download {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
@@ -571,16 +621,20 @@ impl Profile {
         if reading {
             // A file of an interrupted update can be in private storage, so nothing else here can
             // tell what the user did.
-            return Ok(Survey {
+            return Ok(Some(Survey {
                 next: unread.into_iter().map(Next::Resume).collect(),
                 undoing: true,
                 stuck,
                 ..Survey::default()
-            });
+            }));
         }
         if changed {
             self.reads.end_sweep(account, pair);
-            scan = self.poll_file(catalog, pair, None, (false, true))?;
+            let Some(fresh) = self.poll_with(catalog, pair, None, (false, true), background)?
+            else {
+                return Ok(None);
+            };
+            scan = fresh;
         }
         let mut scan = self.survey_reads(catalog, pair, &key, scan)?;
         let renewed = self.journal.renewed(&key, catalog);
@@ -704,7 +758,7 @@ impl Profile {
             || !survey.outdated.is_empty());
         survey.tally = Some(tally(&scan, catalog, &offered, settled, &mut kept));
         survey.kept = kept;
-        Ok(survey)
+        Ok(Some(survey))
     }
 
     /// How many bytes this download still needs.

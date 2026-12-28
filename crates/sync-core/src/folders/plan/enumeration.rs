@@ -1,0 +1,156 @@
+//! Only the walks run off the owner thread. A slow walk retains its result for the
+//! next scheduler turn. Cancelling a survey drops the receiver, never joins a drive.
+use super::{Catalog, Filters, Limit, Local, Poll, Stamp, local, scan};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::Duration;
+
+static ACTIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+const WORKERS: usize = 8;
+
+struct Slot(PathBuf);
+
+impl Slot {
+    fn take(path: &Path) -> Option<Self> {
+        let mut active = ACTIVE.lock().unwrap();
+        (active.len() < WORKERS && active.insert(path.to_owned())).then(|| Self(path.to_owned()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Entries {
+    pub local: BTreeMap<PathBuf, Local>,
+    pub stamps: BTreeMap<u64, Stamp>,
+    pub sizes: BTreeMap<u64, u64>,
+}
+
+pub(super) enum Complete {
+    Read(Entries),
+    Checked(Box<Poll>),
+}
+
+struct Walk {
+    receive: mpsc::Receiver<io::Result<Entries>>,
+    checking: Option<Box<Poll>>,
+    _active: Arc<()>,
+}
+
+/// One scheduled comparison. Neither the profile nor a database handle goes to a worker.
+#[derive(Default)]
+pub struct SurveyScan {
+    walk: Option<Walk>,
+    ready: Option<Complete>,
+    generation: Option<(u64, u64)>,
+    listing: Weak<Catalog>,
+    pair: String,
+}
+
+impl SurveyScan {
+    /// A scheduled comparison has yielded to the daemon.
+    pub fn pending(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub(crate) fn bind(&mut self, catalog: &Arc<Catalog>, pair: &str) {
+        if self.pair != pair || self.listing.as_ptr() != Arc::as_ptr(catalog) {
+            *self = Self {
+                listing: Arc::downgrade(catalog),
+                pair: pair.into(),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Recheck the generation even if Stop and Start both ran between scheduler turns.
+    pub(crate) fn ready(&mut self, revision: u64, cursor: u64) -> io::Result<bool> {
+        let generation = Some((revision, cursor));
+        if self.generation != generation {
+            self.walk = None;
+            self.ready = None;
+            self.generation = generation;
+        }
+        self.receive(Duration::ZERO)
+    }
+
+    fn receive(&mut self, wait: Duration) -> io::Result<bool> {
+        let Some(walk) = &mut self.walk else {
+            return Ok(true);
+        };
+        let entries = match walk.receive.recv_timeout(wait) {
+            Ok(result) => result?,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("Directory reader ended."));
+            }
+        };
+        self.ready = Some(match walk.checking.take() {
+            Some(poll) => Complete::Checked(poll),
+            None => Complete::Read(entries),
+        });
+        self.walk = None;
+        Ok(true)
+    }
+
+    pub(super) fn read(
+        &mut self,
+        path: &Path,
+        dir: File,
+        filters: &Filters,
+        limit: Limit,
+        staging: Option<&local::Staging>,
+        check: Option<(BTreeMap<PathBuf, Local>, Poll)>,
+    ) -> io::Result<Option<Complete>> {
+        if self.ready.is_some() {
+            return Ok(self.ready.take());
+        }
+        let Some(slot) = Slot::take(path) else {
+            return Ok(None);
+        };
+        let (expected, checking) = check.map(|(local, plan)| (local, Box::new(plan))).unzip();
+        let (send, receive) = mpsc::sync_channel(1);
+        let filters = filters.clone();
+        let staging = staging.cloned();
+        let active = Arc::new(());
+        let running = Arc::downgrade(&active);
+        std::thread::Builder::new()
+            .name("survey".into())
+            .spawn(move || {
+                let mut entries = Entries::default();
+                let found = expected
+                    .is_none()
+                    .then_some((&mut entries.stamps, &mut entries.sizes));
+                let result = scan(&dir, None, &filters, limit, staging.as_ref(), found, || {
+                    running.strong_count() == 0
+                })
+                .and_then(|local| {
+                    if let Some(expected) = expected {
+                        if expected != local {
+                            return Err(super::incomplete());
+                        }
+                    } else {
+                        entries.local = local;
+                    }
+                    Ok(entries)
+                });
+                drop(slot);
+                let _ = send.send(result);
+            })?;
+        // Keep short walks in one scheduler turn. Never make a slow one start over.
+        self.walk = Some(Walk {
+            receive,
+            checking,
+            _active: active,
+        });
+        self.receive(Duration::from_millis(20))?;
+        Ok(self.ready.take())
+    }
+}

@@ -55,6 +55,7 @@ fn patterns(table: &Table) -> io::Result<Vec<String>> {
     Ok(rules)
 }
 
+#[derive(Clone)]
 pub struct Filters {
     paths: GlobSet,
     subtrees: GlobSet,

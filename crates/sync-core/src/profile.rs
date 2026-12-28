@@ -899,8 +899,25 @@ impl Profile {
         catalog: &Catalog,
         name: &str,
         file: Option<u64>,
-        (alone, read): (bool, bool),
+        flags: (bool, bool),
     ) -> io::Result<folders::Poll> {
+        self.poll_with(catalog, name, file, flags, None)?
+            .ok_or_else(|| io::Error::other("A synchronous scan did not finish."))
+    }
+
+    fn poll_with(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        file: Option<u64>,
+        (alone, read): (bool, bool),
+        mut scan: Option<&mut folders::SurveyScan>,
+    ) -> io::Result<Option<folders::Poll>> {
+        if let Some(worker) = scan.as_deref_mut()
+            && !worker.ready(self.revision, self.runtime()?.0)?
+        {
+            return Ok(None);
+        }
         let (settings, statuses) = self.folder_status(catalog)?;
         let status = statuses
             .into_iter()
@@ -912,7 +929,7 @@ impl Profile {
         let items = self.bindings.plan(
             &self.root,
             catalog,
-            &settings,
+            (&settings, scan),
             folders::Request {
                 name,
                 revision: self.revision,

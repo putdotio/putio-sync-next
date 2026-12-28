@@ -120,6 +120,7 @@ pub(super) struct Pair {
     pub checks: Backoff,
     /// Compare the folders again at this time.
     survey: Option<Instant>,
+    scan: folders::SurveyScan,
     pub surveys: Backoff,
     /// Survey again once every existing file has been read.
     pub reading: bool,
@@ -155,6 +156,7 @@ impl Pair {
             hint: Hint::new(now),
             checks: Backoff::default(),
             survey: None,
+            scan: Default::default(),
             surveys: Backoff::default(),
             reading: false,
             undoing: false,
@@ -394,7 +396,7 @@ impl Pair {
     pub fn looks(&self) -> bool {
         let due =
             self.survey.is_some_and(|at| at <= Instant::now()) || self.check <= Instant::now();
-        self.tally.is_none() || due || self.surveys.reason.is_some()
+        self.tally.is_none() || self.scan.pending() || due || self.surveys.reason.is_some()
     }
 
     /// The version that put.io lists is here now.
@@ -931,6 +933,7 @@ impl Downloads {
             let limit = settings.download_limit_kib.take();
             let kept = old.remove(&name).filter(|pair| pair.connects(&settings));
             let mut pair = kept.unwrap_or_else(|| Pair::new(settings.clone()));
+            pair.scan = Default::default();
             if pair.settings != settings {
                 pair.settings = settings;
                 pair.plan = Plan::NeedsListing;
@@ -973,6 +976,7 @@ impl Downloads {
             return Ok(());
         };
         let (start, limits) = (Instant::now(), profile.deadlines());
+        pair.scan = Default::default();
         pair.plan = Plan::NeedsListing;
         if pair.hint.at().is_some() {
             // Settings may have supplied a listing before the message.
@@ -1273,9 +1277,13 @@ fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> V
     let Some(source) = &pair.source else {
         return Vec::new();
     };
-    let read = || Ok(source.clone());
-    match profile.survey(account, name, source, read, |_| Ok(())) {
-        Ok(survey) => {
+    match profile.scheduled_survey(account, name, source, &mut pair.scan) {
+        Ok(None) => {
+            pair.plan = Plan::NeedsComparison;
+            pair.survey = Some(Instant::now() + Duration::from_millis(50));
+            Vec::new()
+        }
+        Ok(Some(survey)) => {
             pair.plan = Plan::Ready;
             pair.surveys = Backoff::default();
             pair.skipped = survey.kept.iter().map(|kept| explain(name, kept)).collect();

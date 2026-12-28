@@ -217,7 +217,18 @@ fn wait_read(file: &fs::File) {
     let Ok(meta) = file.metadata() else {
         return;
     };
-    if target == format!("{}:{}", meta.dev(), meta.ino()) {
+    let identity = format!("{}:{}", meta.dev(), meta.ino());
+    if target == format!("walks:{identity}") {
+        // Give each pass its own release, so a restarted walk cannot pass for a resumed one.
+        let passes = gate.with_extension("passes");
+        let pass = fs::read_to_string(&passes).unwrap_or_default().len() + 1;
+        fs::write(passes, "x".repeat(pass)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while gate.exists() && !gate.with_extension(format!("release-{pass}")).exists() {
+            assert!(std::time::Instant::now() < deadline, "directory walk held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    } else if target == identity {
         fs::write(gate.with_extension("reading"), b"").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while gate.exists() {
