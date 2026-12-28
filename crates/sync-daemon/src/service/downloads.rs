@@ -959,20 +959,22 @@ impl Downloads {
             // Settings may have supplied a listing before the message.
             owner.fresh = None;
         }
+        let due = pair.check <= start;
+        let retry = pair.checks.failures != 0;
         let direct = pair
             .source
             .as_ref()
             .map(|source| (source.catalog.as_ref(), &pair.hint))
-            .filter(|_| pair.check > start && pair.checks.failures == 0);
+            .filter(|_| !due && !retry);
         let hints = owner.hints().cloned();
         let mut reasons = pair.hint.reasons;
         if pair.source.is_none() {
             reasons |= FullReason::NoSource.bit();
         }
-        if pair.check <= start {
+        if due {
             reasons |= FullReason::Due.bit();
         }
-        if pair.checks.failures != 0 {
+        if retry {
             reasons |= FullReason::Retry.bit();
         }
         let listing = owner.listing(profile, pair.settings.remote, direct, reasons);
@@ -988,7 +990,7 @@ impl Downloads {
                 pair.place = path(&catalog, pair.settings.remote);
                 pair.source = Some(Source::new(catalog, BTreeMap::new())?);
                 let connected = hints.as_ref().is_some_and(|hints| hints.connected());
-                if pair.check <= start {
+                if due {
                     pair.surveys.end();
                 }
                 pair.checked(start, Instant::now(), schedule, connected);
@@ -1861,6 +1863,7 @@ pub(super) fn exercise_batch(
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     let pair = &downloads.pairs["films"];
     assert!(pair.fresh());
+    assert_eq!(pair.hint.reasons, 0);
     let catalog = &pair.source.as_ref().unwrap().catalog;
     assert_eq!(catalog.file_parent(5), Some(parent));
     assert_eq!(catalog.file_parent(6), second.then_some(1));

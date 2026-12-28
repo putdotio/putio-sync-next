@@ -82,6 +82,8 @@ enum Batch {
     Pending,
     Conflicting,
     Mixed,
+    IdFirst,
+    ParentFirst,
     Move,
     ChangedTree,
     MissingFolder,
@@ -89,7 +91,9 @@ enum Batch {
 
 #[test]
 fn full_listing_keeps_both_unplaced_reasons() -> io::Result<()> {
-    exercise_queue(Queue::Batch(Batch::Mixed))
+    exercise_queue(Queue::Batch(Batch::Mixed))?;
+    exercise_queue(Queue::Batch(Batch::IdFirst))?;
+    exercise_queue(Queue::Batch(Batch::ParentFirst))
 }
 
 #[test]
@@ -156,7 +160,7 @@ impl Batch {
             Self::Separate => &[UnplacedId],
             Self::UnknownParent | Self::Conflicting => &[UnplacedParent],
             Self::Absent | Self::Together | Self::Pending => &[MissingCompanion],
-            Self::Mixed => &[UnplacedId, UnplacedParent],
+            Self::Mixed | Self::IdFirst | Self::ParentFirst => &[UnplacedId, UnplacedParent],
             Self::Move => &[FolderMove],
             Self::ChangedTree => &[UnsafeReplacement],
             Self::MissingFolder => &[MissingFolder],
@@ -171,6 +175,8 @@ impl Batch {
         const UPDATE_SECOND: &str = r#"{"type":"file_update","value":{"id":6}}"#;
         match self {
             Self::Mixed => &[UPDATE_SECOND, OUTSIDE],
+            Self::IdFirst => &[OUTSIDE],
+            Self::ParentFirst => &[UPDATE_SECOND],
             Self::Move => &[r#"{"type":"file_move","value":{"id":4,"parent_id":0}}"#],
             Self::UpdateFirst => &[UPDATE, CREATE],
             Self::Separate => &[CREATE, UPDATE_SECOND],
@@ -224,7 +230,7 @@ impl Batch {
             ]);
         } else if !matches!(
             self,
-            Self::Separate | Self::UnknownParent | Self::Conflicting | Self::Mixed | Self::Move
+            Self::Separate | Self::UnknownParent | Self::Conflicting | Self::Mixed | Self::Move | Self::IdFirst | Self::ParentFirst
         ) {
             let children = if matches!(self, Self::ChangedTree) {
                 vec![]
@@ -361,21 +367,29 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
             })
         };
         if let Queue::Batch(batch) = order {
-            let (result, points) = capture_values(|| downloads::exercise_batch(
-                &mut user,
-                &mut profile,
-                &runtime,
-                &inbox,
-                batch.parent(),
-                matches!(batch, Batch::Third | Batch::Together | Batch::Pending),
-                |consume| {
-                    if matches!(batch, Batch::Pending) {
-                        hints.post_batch(Batch::CreateFirst.messages());
-                        consume();
-                    }
-                    hints.post_batch(batch.messages());
-                },
-            ));
+            let (result, points) = capture_values(|| {
+                downloads::exercise_batch(
+                    &mut user,
+                    &mut profile,
+                    &runtime,
+                    &inbox,
+                    batch.parent(),
+                    matches!(batch, Batch::Third | Batch::Together | Batch::Pending),
+                    |consume| {
+                        let first = match batch {
+                            Batch::Pending => Some(Batch::CreateFirst),
+                            Batch::IdFirst => Some(Batch::Separate),
+                            Batch::ParentFirst => Some(Batch::UnknownParent),
+                            _ => None,
+                        };
+                        if let Some(first) = first {
+                            hints.post_batch(first.messages());
+                            consume();
+                        }
+                        hints.post_batch(batch.messages());
+                    },
+                )
+            });
             result?;
             let full: Vec<_> = points
                 .iter()

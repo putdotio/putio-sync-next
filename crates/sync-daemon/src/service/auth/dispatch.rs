@@ -463,27 +463,20 @@ impl Owner {
                     .all(|&id| listed.file_parent(id).is_some())
             };
             let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
-                Ok(listed) if confirmed(&listed) => {
-                    let updated = previous.replace_children(remote, parents, listed);
-                    if updated.is_none() {
-                        reasons |= FullReason::UnsafeReplacement.bit();
-                    }
-                    updated
-                }
-                Ok(_) => {
-                    reasons |= FullReason::MissingCompanion.bit();
-                    None
-                }
+                Ok(listed) if confirmed(&listed) => previous
+                    .replace_children(remote, parents, listed)
+                    .ok_or(FullReason::UnsafeReplacement),
+                Ok(_) => Err(FullReason::MissingCompanion),
                 Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => {
-                    reasons |= FullReason::OutsidePair.bit();
-                    None
+                    Err(FullReason::OutsidePair)
                 }
                 Err(error) if lost(&error).is_some_and(|id| id != pair) => {
-                    reasons |= FullReason::MissingFolder.bit();
-                    None
+                    Err(FullReason::MissingFolder)
                 }
                 Err(error) => return Err(error),
-            };
+            }
+            .inspect_err(|reason| reasons |= reason.bit())
+            .ok();
             if let Some(catalog) = &updated {
                 let limits = self.auth.as_ref().ok_or_else(signed_out)?.transport.limits;
                 if let Err(excess) = catalog.charge_tree(remote, &mut Budget::new(limits.synced)) {

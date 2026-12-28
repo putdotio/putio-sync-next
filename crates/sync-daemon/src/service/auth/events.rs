@@ -763,6 +763,23 @@ mod tests {
     }
 
     #[test]
+    fn opening_and_broad_messages_keep_both_reasons() {
+        let hints = Hints::default();
+        let broad = || Found::read(r#"{"type":"file_other"}"#).unwrap();
+        hints.opening();
+        hints.post(broad());
+        let first = hints.take();
+        assert!(first.everything);
+        assert_eq!(first.reasons, FullReason::Connected.bit() | FullReason::Broad.bit());
+        hints.post(broad());
+        hints.opening();
+        hints.flush();
+        let next = hints.take();
+        assert!(next.everything);
+        assert_eq!(next.reasons, FullReason::Reconnected.bit() | FullReason::Broad.bit());
+    }
+
+    #[test]
     fn many_items_become_everything() {
         let mut found = Found::default();
         for id in 0..=MANY as u64 {
@@ -774,6 +791,7 @@ mod tests {
             });
         }
         assert!(found.everything && found.items.is_empty());
+        assert_eq!(found.reasons, FullReason::Overflow.bit());
     }
 
     #[test]
