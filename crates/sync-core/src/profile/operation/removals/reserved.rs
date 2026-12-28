@@ -1,3 +1,4 @@
+use super::super::moves::{RENAME_FAULT, RenameFault};
 use super::tests::{Pair, listing};
 use super::{Boundary, Listing};
 use crate::folders::SurveyScan;
@@ -131,9 +132,9 @@ fn a_pending_change_after_reservation_cancels_before_handoff() -> io::Result<()>
 #[test]
 fn even_permission_denied_on_a_remote_mount_cannot_release_a_claim() -> io::Result<()> {
     use rustix::io::Errno;
-    for failure in [Errno::ACCESS, Errno::IO] {
+    for failure in [Errno::ACCESS, Errno::IO, Errno::NOSPC, Errno::DQUOT] {
         let mut pair = ready()?;
-        super::super::moves::REMOTE_ERROR.set(Some(failure));
+        RENAME_FAULT.set(Some(RenameFault::Remote(failure)));
         let error = run(&mut pair, |_| Ok(())).unwrap_err();
         assert_eq!(error.kind(), io::Error::from(failure).kind());
         assert_eq!(fs::read(pair.local.join("old"))?, b"one");
@@ -179,7 +180,7 @@ fn a_missing_reply_survives_another_pairs_settings_and_pause() -> io::Result<()>
     let request = pair.request(2)?;
     pair.complete(&request, b"one")?;
     pair.catalog = catalog("new")?;
-    super::super::moves::REMOTE_ERROR.set(Some(rustix::io::Errno::IO));
+    RENAME_FAULT.set(Some(RenameFault::Remote(rustix::io::Errno::IO)));
     assert!(run(&mut pair, |_| Ok(())).is_err());
     pair.configure(&format!("{config}download_limit_kib=1024\n"))?;
     for pause in [true, false] {
@@ -219,6 +220,65 @@ fn a_pending_change_to_the_previous_holder_cancels_handoff() -> io::Result<()> {
     )?;
     assert!(armed.get());
     assert_eq!(fs::read(pair.local.join("old"))?, b"one");
+    assert!(!pair.reopen()?.profile.has_unresolved_moves());
+    Ok(())
+}
+
+#[test]
+fn confirmed_local_space_failures_release_both_names_for_retry() -> io::Result<()> {
+    use rustix::io::Errno;
+    for failure in [Errno::NOSPC, Errno::DQUOT, Errno::ACCESS] {
+        let mut pair = ready()?;
+        RENAME_FAULT.set(Some(RenameFault::Local(failure, |_| Ok(()))));
+        run(&mut pair, |_| Ok(()))?;
+        assert_eq!(fs::read(pair.local.join("old"))?, b"one");
+        assert!(!pair.local.join("new").exists());
+        assert!(!pair.profile.has_unresolved_moves());
+        let mut pair = pair.reopen()?;
+        assert!(!pair.profile.has_unresolved_moves());
+        run(&mut pair, |_| Ok(()))?;
+        assert_eq!(fs::read(pair.local.join("new"))?, b"one");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_local_space_error_does_not_release_changed_names() -> io::Result<()> {
+    use rustix::io::Errno;
+    for failure in [Errno::NOSPC, Errno::DQUOT] {
+        for name in ["old", "new"] {
+            let mut pair = ready()?;
+            let change: fn(&std::path::Path) -> io::Result<()> = match name {
+                "old" => |root| fs::write(root.join("old"), b"mine"),
+                _ => |root| fs::write(root.join("new"), b"mine"),
+            };
+            RENAME_FAULT.set(Some(RenameFault::Local(failure, change)));
+            let error = run(&mut pair, |_| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::Error::from(failure).kind());
+            let mut pair = pair.reopen()?;
+            blocked(&mut pair)?;
+            assert_eq!(fs::read(pair.local.join(name))?, b"mine");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_parent_prevents_submission_even_on_an_unknown_mount() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pair = nested()?;
+    let folder = pair.local.join("folder");
+    // If submitted, this error would leave the outcome uncertain.
+    RENAME_FAULT.set(Some(RenameFault::Remote(rustix::io::Errno::IO)));
+    let result = run(&mut pair, |at| {
+        if at == Boundary::Moving {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o500))?;
+        }
+        Ok(())
+    });
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    result?;
+    assert_eq!(fs::read(folder.join("old"))?, b"one");
     assert!(!pair.reopen()?.profile.has_unresolved_moves());
     Ok(())
 }

@@ -32,12 +32,19 @@ struct Location {
     settings: crate::folders::Settings,
     claim: MoveReservation,
     #[cfg(test)]
-    remote_error: Option<rustix::io::Errno>,
+    fault: Option<RenameFault>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum RenameFault {
+    Local(rustix::io::Errno, fn(&Path) -> io::Result<()>),
+    Remote(rustix::io::Errno),
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static REMOTE_ERROR: std::cell::Cell<Option<rustix::io::Errno>> = const { std::cell::Cell::new(None) };
+    pub(super) static RENAME_FAULT: std::cell::Cell<Option<RenameFault>> = const { std::cell::Cell::new(None) };
 }
 
 impl Location {
@@ -70,7 +77,15 @@ impl Location {
         event(&self.claim, MoveEvent::BeforeRename);
         let call = || renameat_with(&from, name, &to, target, RenameFlags::NOREPLACE);
         #[cfg(test)]
-        let call = || self.remote_error.map_or_else(call, Err);
+        let result = match self.fault {
+            Some(RenameFault::Local(error, change)) => {
+                change(&self.settings.pairs[&self.claim.root.pair].local)?;
+                Err(error)
+            }
+            Some(RenameFault::Remote(error)) => Err(error),
+            None => call(),
+        };
+        #[cfg(not(test))]
         let result = call();
         #[cfg(feature = "lab")]
         event(&self.claim, MoveEvent::Returned);
@@ -151,10 +166,14 @@ impl Location {
         }
         let local = || local(from) && local(to);
         #[cfg(test)]
-        let local = || self.remote_error.is_none() && local();
+        let local = || match self.fault {
+            Some(RenameFault::Local(..)) => true,
+            Some(RenameFault::Remote(_)) => false,
+            None => local(),
+        };
         matches!(
             error,
-            Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::XDEV
+            Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::XDEV | Errno::NOSPC | Errno::DQUOT
         ) && local()
     }
 }
@@ -212,7 +231,7 @@ impl Profile {
     fn location(&self, claim: MoveReservation) -> io::Result<Location> {
         Ok(Location {
             #[cfg(test)]
-            remote_error: REMOTE_ERROR.take(),
+            fault: RENAME_FAULT.take(),
             root: self.root.clone(),
             bindings: self.bindings.clone(),
             settings: Self::saved_settings(&self.active, claim.root.account)?,
@@ -379,6 +398,21 @@ impl Profile {
         #[cfg(feature = "lab")]
         event(&location.claim, MoveEvent::BeforeCheck);
         let eligible = location.parents().and_then(|parents| {
+            // OverlayFS does not identify its backing store. Refuse read-only
+            // parents while we can still prove that no request was submitted.
+            for parent in &parents {
+                if parent.metadata()?.permissions().readonly() {
+                    let error = crate::folders::write_error(rustix::io::Errno::ACCESS);
+                    let root = &location.claim.root;
+                    self.reads.defer_move(
+                        root.account,
+                        &root.pair,
+                        file.file.identity,
+                        Some(failed(error)),
+                    );
+                    return Ok(None);
+                }
+            }
             let same = is_file(&parents[0], name, file.file.identity)? == Some(file.stamp)
                 && absent(&parents[1], target)?;
             self.running()?;
