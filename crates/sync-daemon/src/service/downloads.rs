@@ -1923,7 +1923,10 @@ pub(super) fn exercise_commit(
         assert_ne!(step, Boundary::Installed);
         Ok(())
     };
-    assert!(!publish(profile, 7, &request, &new, stale, observe)?);
+    let (result, events) =
+        crate::timeline::capture(|| publish(profile, 7, &request, &new, stale, observe));
+    assert!(!result?);
+    assert_eq!(events, [Point::Batch, Point::Deferred]);
     assert!(heard);
     if replace {
         assert_eq!(std::fs::read(&path)?, b"old");
@@ -1939,7 +1942,10 @@ pub(super) fn exercise_commit(
     let now = Instant::now();
     pair.checked(now, now, Schedule::SHIPPED, false);
     let stale = || pair.affected(2, downloads.hints.as_ref());
-    assert!(publish(profile, 7, &request, &new, stale, |_| Ok(()))?);
+    let (result, events) =
+        crate::timeline::capture(|| publish(profile, 7, &request, &new, stale, |_| Ok(())));
+    assert!(result?);
+    assert_eq!(events, [Point::Installed, Point::CommitReturned]);
     assert_eq!(std::fs::read(path)?, b"new");
     Ok(())
 }
