@@ -259,6 +259,156 @@ fn a_same_size_save_through_the_old_handle_is_reported_before_expiry() -> io::Re
 }
 
 #[test]
+fn stop_interrupts_pause_while_recovery_reads_the_old_copy() -> io::Result<()> {
+    check_stop(true)
+}
+
+#[test]
+fn stop_interrupts_apply_while_recovery_reads_the_old_copy() -> io::Result<()> {
+    check_stop(false)
+}
+
+fn hold_read(case: &Case, file: &Path) -> io::Result<PathBuf> {
+    let profile = case.lab.profile();
+    let gate = profile.parent().unwrap().join("secrets.read");
+    let meta = file.metadata()?;
+    fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
+    Ok(gate)
+}
+
+#[test]
+fn apply_waits_for_a_filter_edit_during_review() -> io::Result<()> {
+    let Update {
+        mut case,
+        previous,
+        old,
+        new,
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    save(old, OLD)?;
+    let daemon = case.start()?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    let config = case.lab.profile().join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{text}\nexclude = ['{FILM}']\n"))?;
+    let reply = std::process::Command::new(env!("CARGO_BIN_EXE_lab-cli"))
+        .env_clear()
+        .arg("--profile")
+        .arg(case.lab.profile())
+        .args(["apply", "--yes"])
+        .output()?;
+    assert!(reply.status.success(), "{reply:?}");
+    assert_eq!(reply.stdout, b"Nothing to apply.\n");
+    assert_eq!(fs::read(case.local.join(FILM))?, OLD);
+    assert_eq!(
+        previous.with_extension("stage").metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    assert_eq!(daemon.call(Command::Snapshot)?.revision, revision + 1);
+    Ok(())
+}
+
+#[test]
+fn a_filter_edit_takes_effect_after_the_recovery_read_without_another_save() -> io::Result<()> {
+    let Update {
+        mut case,
+        previous,
+        old,
+        new,
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    save(old, OLD)?;
+    let gate = hold_read(&case, &previous)?;
+    let config = case.lab.profile().join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{text}\nexclude = ['{FILM}']\n"))?;
+    let daemon = case.lab.signing_in(&case.lab.cloud.token())?;
+    let reading = gate.with_extension("reading");
+    wait("no filter recovery read", || reading.try_exists())?;
+    let pending = daemon.call(Command::Snapshot)?;
+    assert_eq!(previous.metadata()?.len(), OLD.len() as u64);
+    assert_eq!(
+        case.local.join(FILM).metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    fs::remove_file(gate)?;
+    let visible = case.local.join(FILM);
+    wait("the filter edit stayed pending", || {
+        match fs::read(&visible) {
+            Ok(bytes) => Ok(bytes == OLD),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    })?;
+    assert_eq!(
+        daemon.call(Command::Snapshot)?.revision,
+        pending.revision + 1
+    );
+    assert_eq!(
+        previous.with_extension("stage").metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    Ok(())
+}
+
+fn check_stop(pause: bool) -> io::Result<()> {
+    let Update {
+        mut case, previous, ..
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    let gate = hold_read(&case, &previous)?;
+    let before = fs::read(&previous)?;
+    let visible = files(&case.local)?;
+    let daemon = case.start()?;
+    let current = daemon.call(Command::Snapshot)?;
+    let revision = current.revision;
+    let command = if pause {
+        Command::Pause {
+            account: ACCOUNT,
+            revision,
+            name: "films".into(),
+            paused: true,
+        }
+    } else {
+        let preview = daemon.call(Command::Preview {
+            account: ACCOUNT,
+            revision,
+            config: format!("download_limit_kib = {}\n", current.download_limit_kib),
+        })?;
+        let token = preview.folders.unwrap().preview.unwrap().token;
+        Command::Apply { token }
+    };
+    thread::scope(|scope| -> io::Result<()> {
+        let change = scope.spawn(|| daemon.call(command));
+        let reading = gate.with_extension("reading");
+        wait("no recovery read", || reading.try_exists())?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let daemon = &daemon;
+        let control = scope.spawn(move || {
+            let status = daemon.call(Command::Snapshot);
+            let stop = daemon.call(Command::Stop);
+            let _ = send.send((status, stop));
+        });
+        let replies = receive.recv_timeout(Duration::from_secs(2));
+        fs::remove_file(gate)?;
+        control.join().unwrap();
+        let (status, stop) = replies.expect("status and Stop waited for a file read");
+        assert_eq!(status?.revision, revision);
+        assert!(stop?.stopped);
+        let error = change.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled by stop.");
+        Ok(())
+    })?;
+    daemon.kill()?;
+    let saved = case.lab.daemon()?.call(Command::Snapshot)?;
+    assert!(saved.stopped);
+    assert_eq!(saved.revision, revision);
+    assert!(files(&case.local)? == visible);
+    assert!(fs::read(previous)? == before);
+    Ok(())
+}
+
+#[test]
 fn an_abandoned_partial_download_that_never_reached_the_folder_is_cleaned_up() -> io::Result<()> {
     let mut film = 0;
     let case = Case::new(1, HOUR, |library, remote| {

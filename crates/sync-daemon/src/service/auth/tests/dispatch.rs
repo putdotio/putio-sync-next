@@ -59,7 +59,18 @@ fn last_notification_after_backup_returns_the_original() -> io::Result<()> {
     exercise_queue(Queue::Commit(true, Boundary::BeforeInstall))
 }
 
+#[test]
+fn failed_orphan_cleanup_keeps_workers_until_stop() -> io::Result<()> {
+    exercise_queue(Queue::End(Command::Stop))
+}
+
+#[test]
+fn failed_orphan_cleanup_keeps_workers_until_logout() -> io::Result<()> {
+    exercise_queue(Queue::End(Command::Logout))
+}
+
 enum Queue {
+    End(Command),
     Failure { late: bool },
     Hint { during: bool },
     Pairs(Noise),
@@ -150,6 +161,15 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
     user.listen(Some(Events::SHIPPED), &listener);
     if let Queue::Failure { late } = order {
         downloads::exercise_queued_download(&mut user, &mut profile, &runtime, &inbox, late)?;
+    } else if let Queue::End(command) = order {
+        downloads::exercise_failed_cleanup(
+            &mut user,
+            &mut profile,
+            &runtime,
+            &inbox,
+            &root,
+            command,
+        )?;
     } else {
         let hints = user.hints().unwrap().clone();
         let post = |id, parent| {

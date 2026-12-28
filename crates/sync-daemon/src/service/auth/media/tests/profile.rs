@@ -16,6 +16,109 @@ use sync_core::profile::{Boundary, Goal, Operation, Outcome, Profile, Source};
 const DATA: &[u8] = b"abcdefgh";
 const NAME: &str = "fixture.bin";
 
+#[test]
+fn settings_wait_for_a_reader_and_stop_can_cancel_before_save() -> io::Result<()> {
+    use crate::service::{Inbox, attend, auth::Owner, client, glance, settings};
+    use std::os::unix::fs::PermissionsExt;
+    use sync_client::Command;
+
+    for pause in [true, false] {
+        let (pair, request) = Pair::prepare()?;
+        fs::set_permissions(&pair.root, fs::Permissions::from_mode(0o700))?;
+        pair.download(&request, DATA, full(DATA))?;
+        pair.advance_request(&request, Goal::Verify)?;
+        let interrupted = pair.open()?.advance(
+            7,
+            &request,
+            Goal::Commit,
+            pair.now.get(),
+            || pair.read(),
+            |at| match at {
+                Boundary::Installed => Err(ErrorKind::Interrupted.into()),
+                _ => Ok(()),
+            },
+        );
+        assert_eq!(interrupted.unwrap_err().kind(), ErrorKind::Interrupted);
+        let mut profile = pair.open()?;
+        let (revision, limit) = profile.current()?;
+        let change = |profile: &mut Profile| -> io::Result<Command> {
+            Ok(if pause {
+                Command::Pause {
+                    account: 7,
+                    name: "films".into(),
+                    revision,
+                    paused: true,
+                }
+            } else {
+                let text = format!("download_limit_kib = {limit}\n");
+                let token = profile
+                    .preview(&pair.catalog, revision, text)?
+                    .token
+                    .clone();
+                Command::Apply { token }
+            })
+        };
+        let command = change(&mut profile)?;
+        let mut owner = Owner::open(
+            &pair.root,
+            false,
+            Some(pair.catalog.clone()),
+            &profile,
+            client().into(),
+        )?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let (entered, opening) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            settings::before_open(move || {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            let root = &pair.root;
+            let listener = crate::service::listen(root)?;
+            listener.set_nonblocking(true)?;
+            let inbox = Inbox::new(tokio::net::UnixListener::from_std(listener)?);
+            let pending = Ok(glance(&profile, Some(&pair.catalog), None, None)?);
+            let limits = profile.deadlines();
+            let client = {
+                let work = owner.dispatch(&mut profile, root, command);
+                let mut waiting = std::pin::pin!(attend(&inbox, None, &pending, &limits, None, work));
+                tokio::select! {
+                    result = &mut waiting => panic!("Settings finished before open: {result:?}"),
+                    opened = tokio::time::timeout(Duration::from_secs(5), opening) => opened?.unwrap(),
+                }
+                let path = root.clone();
+                let client = tokio::task::spawn_blocking(move || {
+                    let status = sync_client::call(&path, Command::Snapshot)?;
+                    assert_eq!(status.revision, revision);
+                    sync_client::call(&path, Command::Stop)
+                });
+                let result = tokio::time::timeout(Duration::from_secs(5), waiting).await?;
+                assert_eq!(result.unwrap_err(), "Cancelled by stop.");
+                client
+            };
+            let (stop, response) = inbox.pop().unwrap();
+            assert!(matches!(stop, Command::Stop));
+            response.reply(Ok(owner.dispatch(&mut profile, root, stop).await?))?;
+            assert!(client.await??.stopped);
+            release.send(()).unwrap();
+            Ok::<_, io::Error>(())
+        })?;
+        drop(profile);
+        let mut profile = pair.open()?;
+        assert!(profile.runtime()?.1);
+        assert_eq!(profile.current()?.0, revision);
+        profile.stop(false)?;
+        let command = change(&mut profile)?;
+        let reply = runtime.block_on(owner.dispatch(&mut profile, &pair.root, command))?;
+        assert_eq!(reply.revision, revision + 1);
+        assert_eq!(fs::read(&pair.target)?, DATA);
+    }
+    Ok(())
+}
+
 struct Pair {
     now: std::cell::Cell<SystemTime>,
     _temp: tempfile::TempDir,

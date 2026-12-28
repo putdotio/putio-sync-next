@@ -1055,8 +1055,8 @@ const BUGS: &[Bug] = &[
         breaks: FILES,
         name: "a restart takes a file of the user for the downloaded one",
         file: REMOVALS,
-        from: "if self.seen.receipt(dir, &op.mapping.local)? != Some(file)\n",
-        to: "if self.seen.receipt(dir, &op.mapping.local)?.is_none()\n",
+        from: "if self.settings_receipt(dir, &op.mapping.local)? != Some(file)\n",
+        to: "if self.settings_receipt(dir, &op.mapping.local)?.is_none()\n",
         catch: Catch::Core("profile::operation::removals::tests::an_interrupted_update_never_hides_a_file_or_blocks_the_next_one"),
     },
     Bug {

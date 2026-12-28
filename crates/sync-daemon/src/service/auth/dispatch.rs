@@ -2,7 +2,7 @@ use super::catalog::{Gone, OutsidePair, TooLarge, lost};
 use super::events::Listener;
 use super::state::State;
 use super::{Auth, Https, Scope, read_token, signed_out};
-use crate::service::{folders::path, handle};
+use crate::service::{folders::path, settings};
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -582,7 +582,7 @@ impl Owner {
             let _ = profile.refresh();
         }
         if self.auth.is_none() {
-            return handle(profile, root, self.listing.catalog(), command);
+            return settings::handle(profile, root, self.listing.catalog(), command).await;
         }
         if matches!(
             command,
@@ -774,7 +774,7 @@ impl Owner {
             true => self.known(profile)?,
             false => self.listing.catalog().map(Cow::Borrowed),
         };
-        let mut snapshot = handle(profile, root, known.as_deref(), command)?;
+        let mut snapshot = settings::handle(profile, root, known.as_deref(), command).await?;
         if let Listing::Paused(reason) = &self.listing {
             snapshot.warning = Some(match snapshot.warning {
                 Some(warning) => format!("{warning}\n{reason}"),

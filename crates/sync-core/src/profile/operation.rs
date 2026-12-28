@@ -26,7 +26,7 @@ pub(in crate::profile) use fetch::Running;
 pub use fetch::{Fetch, Fetched, Started};
 pub(in crate::profile) use previous::Cleaning;
 pub use previous::EditedVersion;
-pub use removals::{Next, Survey};
+pub use removals::{CheckedFile, Next, SettingsRead, Survey};
 use stage::{Stage, Stream};
 
 pub struct Rescan<'a> {
