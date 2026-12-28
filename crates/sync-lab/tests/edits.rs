@@ -592,10 +592,10 @@ fn an_excluded_file_belongs_to_the_user() -> io::Result<()> {
 fn a_nested_exclusion_keeps_both_copies_across_a_restart() -> io::Result<()> {
     let (case, daemon) = Case::new(1, OFTEN)?;
     let text = case.text()?;
-    let (extras, film) = case.lab.cloud.library(|library| {
+    let (feature, extras, film) = case.lab.cloud.library(|library| {
         let feature = library.folder(case.films, "Feature");
         let extras = library.folder(feature, "Extras");
-        (extras, library.file(extras, "first.mkv", 1_000))
+        (feature, extras, library.file(extras, "first.mkv", 1_000))
     });
     let first = Path::new("Feature/Extras/first.mkv");
     let local = case.local.join(first);
@@ -631,10 +631,22 @@ fn a_nested_exclusion_keeps_both_copies_across_a_restart() -> io::Result<()> {
     let second = Path::new("Feature/Extras/late.mkv");
     let expected = remote(second, late)?;
     let nested = case.local.join(second);
+    case.lab.cloud.take_requests();
     let daemon = case.start()?;
+    // Sync asks for Feature only after it has read the listing of Films.
+    let list = format!("GET /v2/files/list?parent_id={feature}&");
+    until("listing Feature after restart", || {
+        let requests = case.lab.cloud.take_requests();
+        Ok(requests.iter().any(|line| line.starts_with(&list)))
+    })?;
+    let settled = |files: &str| {
+        let line = format!("films   {files}, up to date\n");
+        until(&line, || Ok(case.cli(&["status"])?.out.starts_with(&line)))
+    };
+    settled("1 file")?;
     case.arrive("outside.mkv");
     until("outside.mkv", || Ok(case.has("outside.mkv")))?;
-    case.settle(&daemon)?;
+    settled("2 files")?;
     assert!(!nested.try_exists()?);
     assert_eq!(remote(second, late)?, expected);
     intact()?;
