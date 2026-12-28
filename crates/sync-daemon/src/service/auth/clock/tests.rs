@@ -160,7 +160,7 @@ fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result
     };
     let transport = Https::new(crate::client())?;
     let time = transport.time.clone();
-    let mut auth = Auth::new(transport, None);
+    let mut auth = Auth::isolated(transport);
     auth.state = State::Active(Session {
         user_id: 7,
         token_id: 1,

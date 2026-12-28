@@ -970,8 +970,6 @@ fn stop_ends_a_download_and_start_resumes_it() -> io::Result<()> {
 fn headless_logout_clears_only_the_selected_profile() -> io::Result<()> {
     let sync = installed(Library::new(10))?;
     let lab = &sync.lab;
-    let path = lab.profile();
-    let logout = || sync.cli(&["--profile", &path.to_string_lossy(), "logout"]);
     assert_eq!(sync.cli(&["start"])?.code, Some(0));
     sync.sign_in()?;
     sync.kill()?;
@@ -980,9 +978,9 @@ fn headless_logout_clears_only_the_selected_profile() -> io::Result<()> {
     daemon.kill()?;
     let piped = lab.headless(&lab.cloud.token())?;
     assert_eq!(piped.call(Command::Snapshot)?.account, Some(ACCOUNT));
-    assert_eq!(logout()?, done(SIGNED_OUT));
+    let result = sync.cli(&["--profile", &lab.profile().to_string_lossy(), "logout"])?;
+    assert_eq!(result, done(SIGNED_OUT));
     assert_eq!(piped.call(Command::Snapshot)?.account, None);
-    assert_eq!(logout()?, done(SIGNED_OUT));
     piped.kill()?;
     let restarted = lab.daemon()?;
     assert_eq!(restarted.call(Command::Snapshot)?.account, None);
@@ -1033,6 +1031,14 @@ fn headless_logout_blocks_restore_until_removal_can_finish() -> io::Result<()> {
         assert!(piped.call(Command::Restore).is_err());
         assert!(piped.call(Command::Login).is_err());
         piped.kill()?;
+        lab.set_store(store)?;
+        let blocked = lab.daemon()?;
+        let status = blocked.call(Command::Snapshot)?;
+        assert_eq!(status.account, None);
+        assert!(status.warning.unwrap_or_default().contains("logout"));
+        blocked.kill()?;
+        assert!(lab.has_secret()?);
+        lab.set_store(Store::Open)?;
         let restarted = lab.daemon()?;
         assert_eq!(restarted.call(Command::Snapshot)?.account, None);
         assert!(!lab.has_secret()?);

@@ -3,7 +3,7 @@ use super::*;
 use crate::service::auth::{Auth, State, Wakeups, upload};
 
 pub(super) fn authenticated(transport: Https) -> Auth {
-    let mut auth = Auth::new(transport.clone(), None);
+    let mut auth = Auth::isolated(transport.clone());
     auth.client = client(transport);
     auth.state = State::Active(putio_sdk::Session {
         user_id: 7,
