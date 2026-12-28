@@ -277,6 +277,13 @@ pub(super) fn explain(pair: &str, kept: &Kept) -> Problem {
                 "Another item here has the name {path}, so Sync did not download the file from put.io. Rename or move that item."
             ),
         ),
+        Cause::CancelledUpdate => (
+            Reason::CancelledUpdate,
+            format!(
+                "You cancelled the update to {path}. Sync kept the previous version. To download the update, run \"putio-sync folders restore {pair} {}\".",
+                kept.remote.unwrap_or_default()
+            ),
+        ),
         Cause::Changed => (
             Reason::Edited,
             format!(

@@ -15,8 +15,16 @@ use std::io;
 const MISSING: Action = Action::ReviewMissing(Side::Local);
 
 impl Poll {
-    /// The proposed changes, then the deleted files with the folders that hold them, and the number
-    /// of changes. A folder that only holds deleted files is no change.
+    pub(crate) fn cancelled_updates(&self) -> BTreeSet<u64> {
+        self.restorable
+            .iter()
+            .filter(|item| item.action == Action::CancelledUpdate)
+            .filter_map(|item| item.remote)
+            .collect()
+    }
+
+    /// The proposed changes, then the restorable files with the folders that hold them, and the number
+    /// of changes. A folder that only holds restorable files is no change.
     pub(in crate::profile) fn listed(mut self, catalog: &Catalog) -> (Vec<PlanItem>, usize) {
         let root = self.baseline.directory.parent;
         for item in &mut self.items {
@@ -25,8 +33,8 @@ impl Poll {
                 item.action = Action::Download;
             }
         }
-        let deleted: BTreeSet<_> = self.deleted.iter().map(|item| item.remote).collect();
-        self.items.retain(|item| !deleted.contains(&item.remote));
+        let restorable: BTreeSet<_> = self.restorable.iter().map(|item| item.remote).collect();
+        self.items.retain(|item| !restorable.contains(&item.remote));
         if self.mode == Mode::Download {
             let files = self.items.iter().filter(|i| i.action == Action::Download);
             let files = files.filter_map(|item| item.remote.filter(|id| !catalog.is_folder(*id)));
@@ -37,24 +45,24 @@ impl Poll {
                 item.action != Action::Download || folder.is_none_or(|id| needed.contains(&id))
             });
         }
-        let ids = deleted.into_iter().flatten();
+        let ids = restorable.into_iter().flatten();
         let folders: BTreeMap<_, _> = ids.flat_map(|id| catalog.folders_above(root, id)).collect();
         let folders = folders.into_iter().map(|(id, path)| PlanItem {
             path: path.to_owned(),
             remote: Some(id),
             action: Action::Download,
         });
-        self.deleted.extend(folders);
-        self.deleted
+        self.restorable.extend(folders);
+        self.restorable
             .sort_by(|a, b| (&a.path, a.remote).cmp(&(&b.path, b.remote)));
         let changes = self.items.len();
-        self.items.append(&mut self.deleted);
+        self.items.append(&mut self.restorable);
         (self.items, changes)
     }
 }
 
 impl Profile {
-    /// Remember that the user wants a deleted file back, or every deleted file below a folder. The
+    /// Remember that the user wants a file or update back, or every restorable file below a folder. The
     /// next surveys download them, with new attempts if they waited for `folders retry`. The wish
     /// lasts until the file is published, matches again or is gone from put.io, or until the folder
     /// pair ends or changes its mode.
@@ -63,23 +71,23 @@ impl Profile {
         let poll = self.poll(catalog, name)?;
         if poll.mode != Mode::Download {
             return Err(io::Error::other(
-                "Sync restores deleted files only in download-only folder pairs.",
+                "Sync restores files only in download-only folder pairs.",
             ));
         }
         let root = poll.baseline.directory.parent;
         if id == root || catalog.inside(id, root) {
             return Err(io::Error::other(
-                "Choose a deleted file, or a folder inside this folder pair. Sync does not restore everything at once.",
+                "Choose a file or folder inside this folder pair. Sync does not restore everything at once.",
             ));
         }
         let key = scope(&poll.baseline.directory, &poll.identity)?;
         let chosen = |file: &u64| *file == id || catalog.inside(id, *file);
-        let files = poll.deleted.iter().filter_map(|item| item.remote);
+        let files = poll.restorable.iter().filter_map(|item| item.remote);
         let files = files.chain(poll.restoring.iter().copied());
         let files: Vec<_> = files.filter(chosen).collect();
         if files.is_empty() {
             return Err(io::Error::other(format!(
-                "Nothing with ID {id} was deleted on this computer. To list deleted files, run \"putio-sync plan {name}\"."
+                "Nothing with ID {id} can be restored. To list files and updates you can restore, run \"putio-sync plan {name}\"."
             )));
         }
         for &file in &files {

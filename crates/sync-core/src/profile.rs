@@ -377,7 +377,7 @@ pub struct Planned {
     pub token: String,
     pub account: u64,
     pub name: String,
-    /// Every proposed change, then every file that was deleted here and is still on put.io.
+    /// Every proposed change, then deleted files and cancelled updates available to restore.
     pub items: Vec<folders::PlanItem>,
     /// How many of the items are proposed changes.
     pub changes: usize,
@@ -844,7 +844,14 @@ impl Profile {
     }
 
     pub fn plan(&self, catalog: &Catalog, name: &str) -> io::Result<Vec<folders::PlanItem>> {
-        Ok(self.poll(catalog, name)?.items)
+        let mut poll = self.poll(catalog, name)?;
+        let cancelled = poll.cancelled_updates();
+        for item in &mut poll.items {
+            if item.remote.is_some_and(|id| cancelled.contains(&id)) {
+                item.action = crate::planner::Action::CancelledUpdate;
+            }
+        }
+        Ok(poll.items)
     }
 
     /// Compare a whole folder pair, and read the files that need it in the background.

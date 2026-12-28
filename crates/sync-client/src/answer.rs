@@ -79,6 +79,7 @@ pub enum Skipped {
     NoChecksum,
     /// The user deleted it here while this folder was synced before.
     Deleted,
+    CancelledUpdate,
     /// An exclude rule in the settings.
     Excluded,
 }

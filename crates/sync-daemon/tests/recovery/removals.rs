@@ -1214,6 +1214,10 @@ fn rescan_respects_pending_and_cancelled_replacements() -> io::Result<()> {
     let cursor = case.call(Command::Snapshot)?.cursor;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
+    let plan = case.listed()?;
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].action, Action::CancelledUpdate);
+    assert_eq!(plan[0].remote, Some(2));
     case.files(&[(2, MOVIE, b"xyz")])?;
     assert_eq!(case.status(rescan(2))?, Outcome::Committed);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"xyz");

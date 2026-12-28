@@ -80,12 +80,14 @@ impl Pair {
     }
 
     fn begin(&self, pair: &str, id: FileId) -> io::Result<String> {
+        self.begin_with(pair, id, Action::Download)
+    }
+
+    fn begin_with(&self, pair: &str, id: FileId, expected: Action) -> io::Result<String> {
         let mut profile = self.open()?;
         let plan = profile.plan(&self.catalog, pair)?;
-        assert!(
-            plan.iter()
-                .any(|item| { item.remote == Some(id.get()) && item.action == Action::Download })
-        );
+        let item = plan.iter().find(|item| item.remote == Some(id.get()));
+        assert_eq!(item.map(|item| item.action), Some(expected));
         let request = profile
             .request_download(&self.read()?, pair, id.get(), |_| Ok(()))?
             .expect("expected download request");

@@ -71,7 +71,7 @@ impl Pair {
         self.profile.restore(&self.catalog, "films", id)
     }
 
-    /// The IDs of the proposed changes and of the deleted files, as a plan lists them.
+    /// The IDs of the proposed changes and the files available to restore.
     fn listed(&mut self) -> io::Result<(Vec<u64>, Vec<u64>)> {
         let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
         let (changes, deleted) = plan.items.split_at(plan.changes);
@@ -354,7 +354,7 @@ fn a_restore_is_refused_in_plain_words() -> io::Result<()> {
     let refused = |pair: &mut Pair, id| pair.restore(id).expect_err("a refusal").to_string();
     for id in [2, SHOW, 1234] {
         let text = refused(&mut pair, id);
-        assert!(text.contains("was deleted on this computer"), "{text}");
+        assert!(text.contains("can be restored"), "{text}");
     }
     let text = refused(&mut pair, 0);
     assert!(text.contains("does not restore everything"), "{text}");
@@ -1422,12 +1422,23 @@ fn a_cancelled_update_returns_with_a_restore() -> io::Result<()> {
         pair.cancel(5)?;
         assert_eq!(pair.listed()?, (vec![], vec![5]));
         let plan = pair.profile.plan(&pair.catalog, "films")?;
-        assert!(plan.iter().all(|item| item.action != Action::Conflict));
+        assert_eq!(plan[0].action, Action::CancelledUpdate);
         if deleted {
             pair.delete("04.mkv")?;
         }
         pair = pair.again(reopen)?;
         assert_eq!(pair.survey()?, []);
+        let source = pair.source()?;
+        let survey = pair
+            .profile
+            .survey(7, "films", &source, || Ok(source.clone()), |_| Ok(()))?;
+        assert!(survey.next.is_empty());
+        let tally = survey.tally.expect("a complete comparison");
+        assert_eq!(
+            (tally.total, tally.deleted, tally.blocked),
+            if deleted { (3, 1, 0) } else { (4, 0, 1) }
+        );
+        assert!(tally.missing.is_empty());
         if !deleted {
             assert_eq!(pair.read("04.mkv"), Some(b"four".to_vec()));
         }

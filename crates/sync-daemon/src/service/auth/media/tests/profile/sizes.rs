@@ -75,7 +75,7 @@ fn unexpected_tail_survives_cancel_and_a_fresh_replacement() -> io::Result<()> {
             .open()?
             .cancel(7, request, || pair.read(), |_| Ok(()))?;
         assert_eq!(cancelled.outcome, Outcome::Cancelled);
-        let next = &pair.begin("films", FILE)?;
+        let next = &pair.begin_with("films", FILE, Action::CancelledUpdate)?;
         let staged = pair.download(next, replacement, full(replacement))?;
         pair.commit_download(next, replacement, staged, Some((original, DATA)))?;
         assert_eq!(path.metadata()?.ino(), partial.identity);
@@ -207,7 +207,7 @@ fn same_size_replacement_keeps_previous_copy_until_verified_commit() -> io::Resu
     pair.open()?
         .cancel(7, corrupt, || pair.read(), |_| Ok(()))?;
 
-    let retry = &pair.begin("films", FILE)?;
+    let retry = &pair.begin_with("films", FILE, Action::CancelledUpdate)?;
     let allocated = pair.interrupt_at(retry, changed, 3)?;
     pair.assert_target(previous)?;
     let ignored = reply(200, "Content-Length: 7", changed);
