@@ -147,6 +147,32 @@ struct Promise {
 }
 
 impl Promise {
+    fn open(&self, name: &std::ffi::CStr) -> io::Result<fs::File> {
+        use std::os::fd::FromRawFd;
+
+        // Login markers carry no data. Never truncate a file found at their names.
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // SAFETY: the directory and the NUL-terminated name live through openat.
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor owned by this file.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::other("Expected a private regular login file."));
+        }
+        Ok(file)
+    }
+
     fn exists(&self) -> bool {
         const NAME: &[u8] = b"login.promised\0";
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -164,11 +190,15 @@ impl Promise {
     }
 
     fn remove(&self) {
-        const NAME: &[u8] = b"login.promised\0";
-        // SAFETY: the descriptor is open for this call and the name is a NUL-terminated literal.
-        unsafe {
-            libc::unlinkat(self.directory.as_raw_fd(), NAME.as_ptr().cast(), 0);
+        let _ = self.unlink(c"login.promised");
+    }
+
+    fn unlink(&self, name: &std::ffi::CStr) -> io::Result<()> {
+        // SAFETY: the directory and the NUL-terminated name live through unlinkat.
+        if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 }
 
@@ -927,19 +957,18 @@ impl Service {
     }
 
     /// Serialize changes to the login service independently of the daemon and Stop.
-    fn login_change(&self) -> Result<fs::File, Failure> {
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.profile.join("login.lock"))
+    fn login_change(&self, promise: &Promise) -> Result<fs::File, Failure> {
+        let lock = promise
+            .open(c"login.lock")
             .map_err(|error| self.unusable(&reason(&error)))?;
         let deadline = Instant::now() + DEADLINE;
         loop {
             match lock.try_lock() {
-                Ok(()) => return Ok(lock),
+                Ok(()) => {
+                    self.verify_login_file(&self.profile, &promise.directory)?;
+                    self.verify_login_file(&self.profile.join("login.lock"), &lock)?;
+                    return Ok(lock);
+                }
                 Err(fs::TryLockError::Error(error)) => return Err(self.unusable(&reason(&error))),
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                     thread::sleep(POLL)
@@ -952,13 +981,15 @@ impl Service {
     /// Turn the start at login on because the user asks for it. This never starts Sync.
     pub fn turn_on(&self) -> Result<Runs, Failure> {
         let login = self.registration()?;
+        let promise = self.promise_directory()?;
         let running = self.ask(Command::Snapshot)?.is_some();
         let runs = login.check()?;
         let _hold = Hold::new();
-        let change = self.login_change()?;
-        let promise = self.promise_directory()?;
-        self.write_promise(&promise)?;
-        match fs::remove_file(self.profile.join(TURNED_OFF)) {
+        let change = self.login_change(&promise)?;
+        promise
+            .open(c"login.promised")
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        match promise.unlink(c"login.off") {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 promise.remove();
                 return Err(self.unusable(&reason(&error)));
@@ -972,6 +1003,7 @@ impl Service {
             login
                 .permissions(false)
                 .and_then(|permissions| login.register_checked(permissions))
+                .and_then(|()| self.verify_login_file(&self.profile, &promise.directory))
                 .map(|()| runs)
         };
         promise.remove();
@@ -985,9 +1017,9 @@ impl Service {
     pub fn turn_off(&self) -> Result<(), Failure> {
         let login = self.registration()?;
         let _hold = Hold::new();
-        let _change = self.login_change()?;
         let promise = self.promise_directory()?;
-        let saved = fs::write(self.profile.join(TURNED_OFF), "");
+        let _change = self.login_change(&promise)?;
+        let saved = promise.open(c"login.off");
         saved.map_err(|error| self.unusable(&reason(&error)))?;
         promise.remove();
         login.remove()
@@ -1098,35 +1130,17 @@ impl Service {
         let directory = options
             .open(&self.profile)
             .map_err(|error| self.unusable(&reason(&error)))?;
-        let meta = directory
-            .metadata()
-            .map_err(|error| self.unusable(&reason(&error)))?;
-        let named =
-            fs::symlink_metadata(&self.profile).map_err(|error| self.unusable(&reason(&error)))?;
-        if !meta.is_dir() || (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
-            return Err(self.unusable("The profile changed."));
-        }
+        self.verify_login_file(&self.profile, &directory)?;
         Ok(Promise { directory })
     }
 
-    fn write_promise(&self, promise: &Promise) -> Result<(), Failure> {
-        const NAME: &[u8] = b"login.promised\0";
-        // SAFETY: the descriptor is open for this call and the name is a NUL-terminated literal.
-        let fd = unsafe {
-            libc::openat(
-                promise.directory.as_raw_fd(),
-                NAME.as_ptr().cast(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return Err(self.unusable(&reason(&error)));
-        }
-        // SAFETY: fd is the descriptor opened just above.
-        unsafe {
-            libc::close(fd);
+    fn verify_login_file(&self, path: &Path, file: &fs::File) -> Result<(), Failure> {
+        let meta = file
+            .metadata()
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        let named = fs::symlink_metadata(path).map_err(|error| self.unusable(&reason(&error)))?;
+        if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+            return Err(self.unusable("The profile changed."));
         }
         Ok(())
     }
@@ -1150,7 +1164,7 @@ impl Service {
     fn hand_over_promise(&self, login: &Autostart, promise: &Promise) -> Result<Runs, Failure> {
         let runs = login.check()?;
         self.ask(Command::Snapshot)?;
-        let change = match self.login_change() {
+        let change = match self.login_change(promise) {
             Ok(lock) => lock,
             Err(failure) => return Ok(Runs::Refused(failure.text().into())),
         };
@@ -1164,6 +1178,7 @@ impl Service {
         let registered = login.register_checked(permissions);
         promise.remove();
         drop(change);
+        self.verify_login_file(&self.profile, &promise.directory)?;
         registered.inspect_err(|_| {
             let _ = self.join_alone(permissions, None);
         })?;
