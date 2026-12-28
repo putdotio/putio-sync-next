@@ -648,6 +648,21 @@ fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Res
     first.end()?;
     run.end()?;
 
+    // Both mounts are gone. Restoring the outer one would hide this drive.
+    let mut exposed = connect("second")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let docs_here = mounts.join("second/docs");
+    assert!(
+        matches!(
+            ask(&daemon, docs, &docs_here)?,
+            Answer::Refused(Refusal::OtherPair { .. })
+        ),
+        "accepted a drive below a missing outer mount"
+    );
+    assert!(!docs_here.try_exists()?);
+    daemon.kill()?;
+    exposed.end()?;
+
     let _run = start()?;
     let _second = connect("second")?;
     fs::create_dir(mounts.join("first"))?;
@@ -663,7 +678,7 @@ fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Res
         matches!(&nested, Answer::Refused(Refusal::OtherPair { .. })),
         "expected a refusal under the missing mount"
     );
-    add(&daemon, docs, &mounts.join("second/docs"))?;
+    add(&daemon, docs, &docs_here)?;
     daemon.kill()
 }
 

@@ -1157,11 +1157,17 @@ impl Root {
             if found != path {
                 parents.push(nearest.clone());
             }
-            // A recreated mount directory can be shared above both drives. Once inside
-            // the missing drive, even a nested mount can be hidden by its return.
-            let above_drive = |parent: &Identity, root: &Identity| matches!((parent.volume(), root.volume()), (Some(a), Some(b)) if a != b);
-            for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
-                if above_drive(old, &saved.id) && above_drive(now, &self.id) {
+            // A recreated mount directory can be shared above both drives, but a
+            // missing outer mount would hide every drive connected below it.
+            let crosses = |a: &Identity, b: &Identity| Some(a.volume()? != b.volume()?);
+            let mut mounts_match = true;
+            for (at, (old, now)) in saved.parents.iter().zip(&parents).enumerate().skip(1) {
+                mounts_match &= crosses(&saved.parents[at - 1], old)
+                    .is_some_and(|was| crosses(&parents[at - 1], now) == Some(was));
+                if mounts_match
+                    && crosses(old, &saved.id) == Some(true)
+                    && crosses(now, &self.id) == Some(true)
+                {
                     continue;
                 }
                 if old != now && self.parents.contains(now) {
