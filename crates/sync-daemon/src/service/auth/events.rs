@@ -770,13 +770,19 @@ mod tests {
         hints.post(broad());
         let first = hints.take();
         assert!(first.everything);
-        assert_eq!(first.reasons, FullReason::Connected.bit() | FullReason::Broad.bit());
+        assert_eq!(
+            first.reasons,
+            FullReason::Connected.bit() | FullReason::Broad.bit()
+        );
         hints.post(broad());
         hints.opening();
         hints.flush();
         let next = hints.take();
         assert!(next.everything);
-        assert_eq!(next.reasons, FullReason::Reconnected.bit() | FullReason::Broad.bit());
+        assert_eq!(
+            next.reasons,
+            FullReason::Reconnected.bit() | FullReason::Broad.bit()
+        );
     }
 
     #[test]

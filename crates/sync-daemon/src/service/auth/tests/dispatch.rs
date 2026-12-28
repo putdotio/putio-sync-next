@@ -230,7 +230,13 @@ impl Batch {
             ]);
         } else if !matches!(
             self,
-            Self::Separate | Self::UnknownParent | Self::Conflicting | Self::Mixed | Self::Move | Self::IdFirst | Self::ParentFirst
+            Self::Separate
+                | Self::UnknownParent
+                | Self::Conflicting
+                | Self::Mixed
+                | Self::Move
+                | Self::IdFirst
+                | Self::ParentFirst
         ) {
             let children = if matches!(self, Self::ChangedTree) {
                 vec![]

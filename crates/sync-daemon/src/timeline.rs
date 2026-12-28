@@ -48,8 +48,21 @@ impl FullReason {
     pub fn decode(bits: u64) -> impl Iterator<Item = Self> {
         use FullReason::*;
         [
-            NoSource, Due, Retry, Connected, Reconnected, Broad, Overflow, PairRoot, UnsafeItem,
-            UnplacedId, UnplacedParent, FolderMove, MissingCompanion, UnsafeReplacement, OutsidePair,
+            NoSource,
+            Due,
+            Retry,
+            Connected,
+            Reconnected,
+            Broad,
+            Overflow,
+            PairRoot,
+            UnsafeItem,
+            UnplacedId,
+            UnplacedParent,
+            FolderMove,
+            MissingCompanion,
+            UnsafeReplacement,
+            OutsidePair,
             MissingFolder,
         ]
         .into_iter()
