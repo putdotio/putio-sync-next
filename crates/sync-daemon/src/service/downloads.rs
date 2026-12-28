@@ -621,6 +621,9 @@ impl Downloads {
         if found.is_empty() {
             return;
         }
+        // A single pair can fall back to a full check if the named folder lacks the
+        // new file. With multiple pairs the missing ID could belong to any of them.
+        let mut confirm = BTreeSet::new();
         let mut parents = vec![(Some(BTreeSet::new()), BTreeSet::new()); self.pairs.len()];
         let placed = |&(id, parent): &(u64, Option<u64>)| {
             let mut placed = false;
@@ -651,6 +654,10 @@ impl Downloads {
                     placed |= parent.is_none() || destination.is_some();
                 }
             }
+            if !placed && parent.is_none() && self.pairs.len() == 1 && found.names_parent(id) {
+                confirm.insert(id);
+                return true;
+            }
             placed
         };
         let everything = found.everything || !found.items.iter().all(placed);
@@ -662,6 +669,7 @@ impl Downloads {
                 let named = found.items.iter().map(|&(id, _)| id).collect();
                 pair.hint.note_files(now, None, named);
             } else if !files.is_empty() {
+                pair.hint.confirm.extend(&confirm);
                 pair.hint.note_files(now, folders, files);
             } else {
                 continue;
@@ -932,8 +940,7 @@ impl Downloads {
         let direct = pair
             .source
             .as_ref()
-            .map(|source| source.catalog.as_ref())
-            .zip(pair.hint.parents.as_ref())
+            .map(|source| (source.catalog.as_ref(), &pair.hint))
             .filter(|_| pair.check > start && pair.checks.failures == 0);
         let hints = owner.hints().cloned();
         let listing = owner.listing(profile, pair.settings.remote, direct);
@@ -1801,6 +1808,31 @@ fn a_failed_listing_blocks_an_already_queued_survey_and_its_wakeup() {
     assert_eq!(downloads.next_pair(), Some("shows"));
     downloads.retry("shows");
     assert_eq!(downloads.next_pair(), None);
+}
+
+#[cfg(test)]
+pub(super) fn exercise_batch(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    parent: u64,
+    second: bool,
+    post: impl FnOnce(&mut dyn FnMut()),
+) -> io::Result<()> {
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let pair = &downloads.pairs["films"];
+    assert!(!pair.source.as_ref().unwrap().catalog.holds(5));
+    downloads.quiet = Instant::now();
+    post(&mut || downloads.hear(owner));
+    assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    let pair = &downloads.pairs["films"];
+    assert!(pair.fresh());
+    let catalog = &pair.source.as_ref().unwrap().catalog;
+    assert_eq!(catalog.file_parent(5), Some(parent));
+    assert_eq!(catalog.file_parent(6), second.then_some(1));
+    Ok(())
 }
 
 #[cfg(test)]

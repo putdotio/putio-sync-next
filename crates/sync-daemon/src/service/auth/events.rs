@@ -63,6 +63,13 @@ pub(in crate::service) struct Found {
 }
 
 impl Found {
+    pub fn names_parent(&self, id: u64) -> bool {
+        self.items
+            .range((id, Some(0))..=(id, Some(u64::MAX)))
+            .next()
+            .is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.everything && self.items.is_empty()
     }
@@ -168,6 +175,15 @@ impl Hints {
     }
 
     #[cfg(test)]
+    pub(super) fn post_batch(&self, messages: &[&str]) {
+        for message in messages {
+            self.lock().collecting.add(Found::read(message).unwrap());
+        }
+        assert_eq!(self.lock().collecting.items.len(), messages.len());
+        self.flush();
+    }
+
+    #[cfg(test)]
     pub(super) fn post(&self, found: Found) {
         self.lock().collecting.add(found);
         self.flush();
@@ -193,6 +209,8 @@ impl Hints {
 pub(in crate::service) struct Hint {
     /// An empty set is idle. `None` requires a complete check.
     pub parents: Option<BTreeSet<u64>>,
+    /// New IDs whose parent came only from a companion message.
+    pub confirm: BTreeSet<u64>,
     /// A full listing can still have a precise set of affected IDs.
     files: BTreeSet<u64>,
     all: bool,
@@ -206,6 +224,7 @@ impl Hint {
     pub fn new(now: Time) -> Self {
         Self {
             parents: Some(BTreeSet::new()),
+            confirm: BTreeSet::new(),
             files: BTreeSet::new(),
             all: false,
             calm: now,
@@ -243,6 +262,7 @@ impl Hint {
             self.all = true;
         }
         self.parents = None;
+        self.confirm.clear();
         if self.all {
             self.files.clear();
         }
@@ -257,6 +277,7 @@ impl Hint {
     pub fn checked(&mut self, now: Time, took: Duration, gap: Duration) {
         if self.at().is_some() {
             self.parents = Some(BTreeSet::new());
+            self.confirm.clear();
             self.files.clear();
             self.all = false;
             let longer = gap * (1 << self.streak.min(4)).min(MAX_GAP_FACTOR);

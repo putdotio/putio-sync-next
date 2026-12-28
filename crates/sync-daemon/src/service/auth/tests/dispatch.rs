@@ -69,7 +69,139 @@ fn failed_orphan_cleanup_keeps_workers_until_logout() -> io::Result<()> {
     exercise_queue(Queue::End(Command::Logout))
 }
 
+#[derive(Clone, Copy)]
+enum Batch {
+    CreateFirst,
+    UpdateFirst,
+    Separate,
+    Absent,
+    UnknownParent,
+    Third,
+    Together,
+    Pending,
+    Conflicting,
+}
+
+#[test]
+fn batch_create_then_update() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::CreateFirst))
+}
+
+#[test]
+fn batch_update_then_create() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::UpdateFirst))
+}
+
+#[test]
+fn batch_with_a_separate_unplaced_id_checks_every_folder() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Separate))
+}
+
+#[test]
+fn batch_missing_from_the_named_parent_finds_the_file_elsewhere() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Absent))
+}
+
+#[test]
+fn batch_with_an_unknown_parent_checks_every_folder() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::UnknownParent))
+}
+
+#[test]
+fn batch_cannot_ignore_an_unknown_parent_when_another_is_known() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Conflicting))
+}
+
+#[test]
+fn batch_with_a_third_placeable_item_still_lists_only_its_parent() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Third))
+}
+
+#[test]
+fn batch_requires_both_new_files_in_the_listing() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Together))
+}
+
+#[test]
+fn batch_keeps_the_first_confirmation_until_both_batches_are_checked() -> io::Result<()> {
+    exercise_queue(Queue::Batch(Batch::Pending))
+}
+
+impl Batch {
+    fn messages(self) -> &'static [&'static str] {
+        const CREATE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":1}}"#;
+        const OUTSIDE: &str = r#"{"type":"file_create","value":{"id":5,"parent_id":99}}"#;
+        const UPDATE: &str = r#"{"type":"file_update","value":{"id":5}}"#;
+        const SECOND: &str = r#"{"type":"file_create","value":{"id":6,"parent_id":1}}"#;
+        const UPDATE_SECOND: &str = r#"{"type":"file_update","value":{"id":6}}"#;
+        match self {
+            Self::UpdateFirst => &[UPDATE, CREATE],
+            Self::Separate => &[CREATE, UPDATE_SECOND],
+            Self::Third => &[CREATE, UPDATE, SECOND],
+            Self::Together => &[CREATE, UPDATE, SECOND, UPDATE_SECOND],
+            Self::Pending => &[SECOND, UPDATE_SECOND],
+            Self::UnknownParent => &[OUTSIDE, UPDATE],
+            Self::Conflicting => &[CREATE, UPDATE, OUTSIDE],
+            _ => &[CREATE, UPDATE],
+        }
+    }
+
+    fn parent(self) -> u64 {
+        match self {
+            Self::Absent | Self::Together | Self::Pending => 4,
+            _ => 1,
+        }
+    }
+
+    fn replies(self, account: impl Fn() -> Reply) -> Vec<Reply> {
+        let level = |id, parent, name, mut files: Vec<serde_json::Value>, new| {
+            if new && self.parent() == id {
+                files.push(file(5, id, "new", false));
+            }
+            if new && id == 1 && matches!(self, Self::Third | Self::Together | Self::Pending) {
+                files.push(file(6, id, "second", false));
+            }
+            ok(
+                &format!("GET /v2/files/list?parent_id={id}&per_page=1000"),
+                &json!({"status":"OK","parent":file(id,parent,name,true),"cursor":null,"files":files}).to_string(),
+            )
+        };
+        let full = |new| {
+            [
+                ok(VALIDATE, USER),
+                root(),
+                level(1, 0, "Films", vec![file(4, 1, "More", true)], new),
+                level(4, 1, "More", vec![], new),
+            ]
+        };
+        let mut replies = vec![ok(VALIDATE, USER)];
+        for _ in 0..2 {
+            replies.extend(full(false));
+            replies.push(ok(VALIDATE, USER));
+        }
+        replies.push(account());
+        if !matches!(
+            self,
+            Self::Separate | Self::UnknownParent | Self::Conflicting
+        ) {
+            replies.extend([
+                ok(VALIDATE, USER),
+                films(0),
+                level(1, 0, "Films", vec![file(4, 1, "More", true)], true),
+                ok(VALIDATE, USER),
+            ]);
+        }
+        if !matches!(self, Self::CreateFirst | Self::UpdateFirst | Self::Third) {
+            replies.extend(full(true));
+            replies.push(ok(VALIDATE, USER));
+        }
+        replies.push(account());
+        replies
+    }
+}
+
 enum Queue {
+    Batch(Batch),
     End(Command),
     Failure { late: bool },
     Hint { during: bool },
@@ -128,6 +260,9 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
             account(),
         ]);
     }
+    if let Queue::Batch(batch) = order {
+        replies = batch.replies(account);
+    }
     let api = Server::new(replies);
     let vault = Memory::default();
     vault.saved.replace(Some(format!("7:42:{TOKEN}")));
@@ -178,7 +313,23 @@ fn exercise_queue(order: Queue) -> io::Result<()> {
                 ..Default::default()
             })
         };
-        if let Queue::Hint { during } = order {
+        if let Queue::Batch(batch) = order {
+            downloads::exercise_batch(
+                &mut user,
+                &mut profile,
+                &runtime,
+                &inbox,
+                batch.parent(),
+                matches!(batch, Batch::Third | Batch::Together | Batch::Pending),
+                |consume| {
+                    if matches!(batch, Batch::Pending) {
+                        hints.post_batch(Batch::CreateFirst.messages());
+                        consume();
+                    }
+                    hints.post_batch(batch.messages());
+                },
+            )?;
+        } else if let Queue::Hint { during } = order {
             downloads::exercise_hint(&mut user, &mut profile, &runtime, &inbox, during, || {
                 post(2, 0)
             })?;

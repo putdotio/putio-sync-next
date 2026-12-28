@@ -1,12 +1,11 @@
 use super::catalog::{Gone, OutsidePair, TooLarge, lost};
-use super::events::Listener;
+use super::events::{Hint, Listener};
 use super::state::State;
 use super::{Auth, Https, ProfileVault, Scope, Vault, read_token, signed_out};
 use crate::service::{folders::path, settings};
 use crate::timeline::Point;
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -437,7 +436,7 @@ impl Owner {
         &mut self,
         profile: &mut Profile,
         remote: u64,
-        direct: Option<(&Catalog, &BTreeSet<u64>)>,
+        direct: Option<(&Catalog, &Hint)>,
     ) -> io::Result<(Catalog, super::Route)> {
         if self.listing.catalog().is_none() {
             self.verify_folders(profile).await?;
@@ -451,12 +450,22 @@ impl Owner {
         let fresh =
             |(listed, at): &(Vec<FileId>, Instant)| listed == &roots && at.elapsed() < FRESH;
         let fresh = self.fresh.take_if(|found| fresh(found)).is_some();
-        let known = if let Some((previous, parents)) = direct {
+        let known = if let Some((previous, hint)) = direct
+            && let Some(parents) = &hint.parents
+        {
             let folders: Vec<_> = parents.iter().copied().map(FileId::new).collect();
             let pair = FileId::new(remote);
             Point::Targeted.record(folders.len() as u64);
+            let confirmed = |listed: &Catalog| {
+                hint.confirm
+                    .iter()
+                    .all(|&id| listed.file_parent(id).is_some())
+            };
             let updated = match self.scan(account, &folders, Scope::Direct { pair }).await {
-                Ok(listed) => previous.replace_children(remote, parents, listed),
+                Ok(listed) if confirmed(&listed) => {
+                    previous.replace_children(remote, parents, listed)
+                }
+                Ok(_) => None,
                 Err(error) if error.get_ref().is_some_and(|e| e.is::<OutsidePair>()) => None,
                 Err(error) if lost(&error).is_some_and(|id| id != pair) => None,
                 Err(error) => return Err(error),
