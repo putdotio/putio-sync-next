@@ -736,10 +736,13 @@ mod tests {
         assert!(hint.at().is_some_and(|at| at <= now));
         hint.checked(now, second / 10, 5 * second);
         assert_eq!(hint.calm - now, 60 * second);
-        now += 360 * second;
-        hint.note(now, None);
-        hint.checked(now, second / 10, 5 * second);
-        assert_eq!(hint.calm - now, 5 * second);
+        let reset = 180 * second;
+        for (quiet, gap) in [(reset - Duration::from_nanos(1), 60), (reset, 5)] {
+            now += quiet;
+            hint.note(now, None);
+            hint.checked(now, second / 10, Events::SHIPPED.gap);
+            assert_eq!(hint.calm - now, gap * second, "after {quiet:?} quiet");
+        }
         hint.note(now, None);
         hint.checked(now, 240 * second, 5 * second);
         assert_eq!(hint.calm - now, 2400 * second);
