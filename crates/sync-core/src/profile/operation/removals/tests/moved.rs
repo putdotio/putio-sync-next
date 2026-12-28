@@ -431,11 +431,26 @@ fn a_file_follows_its_place_on_putio() -> io::Result<()> {
 
 #[test]
 fn a_removed_folder_and_the_names_behind_it_need_fresh_checks() -> io::Result<()> {
+    fresh_checks(false)
+}
+
+#[test]
+fn confirming_a_deletion_does_not_cancel_a_move_check() -> io::Result<()> {
+    fresh_checks(true)
+}
+
+fn fresh_checks(returned: bool) -> io::Result<()> {
     let c = (4, OLD, "c", &b"one"[..]);
     let saved = (5, NEW, "saved", &b"saved"[..]);
     let mut pair = Pair::with(&[A, B, c, saved])?;
     let new = pair.local.join("New");
-    fs::remove_dir_all(&new)?;
+    let away = pair._temp.path().join("away");
+    if returned {
+        fs::remove_file(new.join("saved"))?;
+        fs::rename(&new, &away)?;
+    } else {
+        fs::remove_dir_all(&new)?;
+    }
     pair.catalog = library(&[
         (2, NEW, "a", b"one"),
         (3, NEW, "b", b"other"),
@@ -472,9 +487,14 @@ fn a_removed_folder_and_the_names_behind_it_need_fresh_checks() -> io::Result<()
             crate::planner::Verified::of(old),
         )?;
     }
-    fs::create_dir(&new)?;
     let attempts = pair.profile.reads.attempts();
-    let first = pair.survey_once()?;
+    let first = if returned {
+        fs::rename(&away, &new)?;
+        confirm_during_read(&mut pair)?
+    } else {
+        fs::create_dir(&new)?;
+        pair.survey_once()?
+    };
     pair.profile.reads.wait_idle();
     let last = pair.survey_once()?;
     let reads = pair.profile.reads.attempts() - attempts;
@@ -490,9 +510,32 @@ fn a_removed_folder_and_the_names_behind_it_need_fresh_checks() -> io::Result<()
             .iter()
             .filter(|item| item.reason == Reason::Edited)
             .count(),
-        3
+        3,
+        "{last:?}"
     );
     Ok(())
+}
+
+fn confirm_during_read(pair: &mut Pair) -> io::Result<Survey> {
+    let (started, wait) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    let inode = pair.inode("Old/c")?;
+    pair.profile.reads.before_read(inode, move || {
+        started.send(()).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+    });
+    let source = pair.source()?;
+    let read = || Source::new(pair.catalog.clone(), Default::default());
+    let first = pair.profile.survey(7, "films", &source, read, |at| {
+        if at == Boundary::ConfirmingRemoval {
+            wait.recv_timeout(timeout).unwrap();
+        }
+        Ok(())
+    })?;
+    release.send(()).unwrap();
+    assert!(first.removed.is_some());
+    Ok(first)
 }
 
 #[test]

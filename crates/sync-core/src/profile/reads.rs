@@ -69,6 +69,8 @@ pub(super) enum Purpose {
 
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    before: Option<(u64, Box<dyn FnOnce() + Send>)>,
     folders: BTreeMap<Key, Folder>,
     current: Option<(Key, Unread)>,
     /// The current file is no longer wanted. A stopped read is otherwise repeated.
@@ -188,6 +190,16 @@ impl Shared {
         while let Some((key, file, local, root)) = self.next() {
             #[cfg(test)]
             self.attempts.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                let before = self
+                    .lock()
+                    .before
+                    .take_if(|(inode, _)| *inode == file.inode);
+                if let Some((_, call)) = before {
+                    call();
+                }
+            }
             let outcome = read_existing(&local, &self.profile, &root, &file, &self.cancel);
             let mut state = self.lock();
             state.current = None;
@@ -394,6 +406,11 @@ impl Reads {
             stamp,
             content: old,
         }])
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_read(&self, inode: u64, call: impl FnOnce() + Send + 'static) {
+        self.shared.lock().before = Some((inode, Box::new(call)));
     }
 
     #[cfg(test)]
