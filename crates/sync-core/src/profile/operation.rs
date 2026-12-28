@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 
 mod access;
 mod fetch;
-mod moves;
+pub(super) mod moves;
 mod previous;
 mod removals;
 mod restore;
@@ -1438,6 +1438,7 @@ impl Profile {
         now: SystemTime,
         observe: &mut dyn FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<bool> {
+        self.journal.check_move(&op.directory, &op.identity)?;
         self.running.check(&op.id)?;
         if op.remote_update() {
             return Err(io::Error::other(

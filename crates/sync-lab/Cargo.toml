@@ -24,6 +24,7 @@ sha1 = "0.10"
 sha2 = "0.11"
 signal-hook-registry = "1"
 sync-client = { path = "../sync-client" }
+sync-core = { path = "../sync-core", features = ["lab"] }
 sync-daemon = { path = "../sync-daemon" }
 tear-host = { git = "https://github.com/anomalyco/tear", rev = "12c83345fa300d68f1a4670fad0b87b501dbd55c" }
 tempfile = "3"
@@ -34,3 +35,4 @@ unicode-normalization = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }

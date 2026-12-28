@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod moves;
+pub(super) use moves::{Armed, Reservation as MoveReservation};
 mod successors;
 pub(super) use successors::{Gone, RECORDS};
 #[cfg(test)]
@@ -45,6 +47,9 @@ pub enum Boundary {
     Committed,
     /// Before a file moves to its place on put.io.
     Moving,
+    /// A successful reply exists, but SQLite has not committed it yet.
+    #[cfg(test)]
+    MoveReply,
     /// Before a new place is recorded.
     Moved,
     ConfirmingRemoval,
@@ -203,6 +208,7 @@ enum Mutation<'a> {
 pub(super) struct Journal {
     db: Arc<Database>,
     downloads: BTreeMap<Vec<u8>, Downloads>,
+    moves: BTreeMap<String, MoveReservation>,
 }
 
 /// How long Sync honours one wait from put.io before it asks again.
@@ -511,7 +517,7 @@ fn load_restores(db: &Connection, downloads: &mut BTreeMap<Vec<u8>, Downloads>) 
 }
 
 /// Read the saved stop, after `change`. The caller owns the profile.
-pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> {
+pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<super::SavedStop> {
     let path = root.canonicalize()?.join("runtime.sqlite");
     super::check_place(&path)?;
     let db = Connection::open_with_flags(
@@ -529,8 +535,20 @@ pub(super) fn saved_stop(root: &Path, change: Option<bool>) -> io::Result<bool> 
     if let Some(stopped) = change {
         set_stopped(&db, stopped)?;
     }
-    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
-        .map_err(sql)
+    let stopped = db
+        .query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(sql)?;
+    // A stopped client has no verified account. Never read paths or contact a drive.
+    // A damaged move table must never turn a saved Stop into permission to run.
+    let pending_move = if stopped {
+        moves::stopped_move(&db)
+    } else {
+        Ok(false)
+    };
+    Ok(super::SavedStop {
+        stopped,
+        pending_move,
+    })
 }
 
 fn set_stopped(db: &Connection, stopped: bool) -> io::Result<()> {
@@ -611,6 +629,7 @@ impl Journal {
                 .map_err(sql)?;
             }
             1..=8 => (),
+            9 if moves::present(&tx)? => (),
             9.. => return Err(super::lasting(NEWER)),
             _ => return Err(invalid()),
         }
@@ -654,10 +673,15 @@ impl Journal {
             observe(Boundary::Migrating)?;
         }
         load_restores(&tx, &mut downloads).map_err(unreadable)?;
+        let mut moves = moves::load(&tx, version, &downloads).map_err(unreadable)?;
+        let replies = moves::restore_replies(root, &tx, &mut moves)?;
         for scope in ["api", "media"] {
             Deadlines::read(&tx, scope, SystemTime::now()).map_err(unreadable)?;
         }
         tx.commit().map_err(sql)?;
+        for path in replies {
+            let _ = std::fs::remove_file(path);
+        }
         if expected.is_empty() {
             observe(Boundary::SchemaCommitted)?;
             owner.write_all(id.as_bytes())?;
@@ -672,6 +696,7 @@ impl Journal {
                 ownership: Ownership { owner, directory },
             }),
             downloads,
+            moves,
         })
     }
 
@@ -1251,6 +1276,7 @@ impl Journal {
             .map_err(sql)?;
         for (mut ops, mut baseline) in groups {
             let first = ops.first().ok_or_else(invalid)?;
+            self.check_move(&first.directory, &first.identity)?;
             let key = scope(&first.directory, &first.identity)?;
             let revision = baseline.revision;
             for op in &mut ops {
@@ -1394,6 +1420,7 @@ impl Journal {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         op.validate(&op.id)?;
+        self.check_move(&op.directory, &op.identity)?;
         if commit.is_some() != matches!(op.outcome, Outcome::Committed(_) | Outcome::Recovered(_)) {
             return Err(invalid());
         }

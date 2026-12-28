@@ -520,6 +520,7 @@ struct Worker {
 }
 
 pub(super) struct Downloads {
+    moving: Option<sync_core::profile::MoveWake>,
     schedule: Option<Schedule>,
     hints: Option<Hints>,
     /// The account and settings revision that `pairs` belongs to.
@@ -551,6 +552,7 @@ impl Downloads {
     pub(super) fn new(schedule: Option<Schedule>) -> Self {
         Self {
             schedule: schedule.filter(|schedule| schedule.at_once > 0),
+            moving: None,
             hints: None,
             current: None,
             retry_orphans: false,
@@ -761,6 +763,13 @@ impl Downloads {
 
     /// Ready once a worker ended or a folder opened late.
     pub(super) fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self
+            .moving
+            .as_ref()
+            .is_some_and(|wake| wake.poll(cx).is_ready())
+        {
+            return Poll::Ready(());
+        }
         if folders::poll_returned(cx).is_ready() {
             return Poll::Ready(());
         }
@@ -810,6 +819,19 @@ impl Downloads {
         };
         let stopped = profile.runtime()?.1;
         let account = owner.account().filter(|_| !stopped);
+        if let Some((id, name, result)) = profile.settle_move(account) {
+            self.moving = None;
+            if account == Some(id)
+                && self.current.is_some_and(|(current, _)| current == id)
+                && let Some(pair) = self.pairs.get_mut(&name)
+            {
+                match result {
+                    Ok(()) => pair.survey = Some(Instant::now()),
+                    Err(error) => pair.pause(&name, "move a file", &error),
+                }
+            }
+            return Ok(NOW);
+        }
         if self.current.map(|(current, _)| current) != account {
             self.pause();
         }
@@ -934,6 +956,7 @@ impl Downloads {
                     .get(&worker.pair)
                     .is_some_and(|pair| !pair.affected(worker.file, hints.as_ref()))
         });
+        self.moving = profile.move_wake();
         // A long comparison can consume the entire interval. Give this turn its one
         // start before the next listing replaces the plan. No command intervenes.
         if crossed {
@@ -2676,12 +2699,26 @@ pub(super) fn exercise_move(
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     if !matches!(relist, Relist::Success) {
         assert!(
-            old.exists() && !new.exists(),
+            !profile.has_unresolved_moves() && old.exists() && !new.exists(),
             "used a stale move confirmation"
         );
         assert!(downloads.pairs["films"].reading);
         idle(profile);
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    }
+    // A fresh comparison submits the rename. Drive the owner through both replies.
+    assert!(profile.unresolved_move(7, "films"));
+    let deadline = Instant::now() + SHORT;
+    while profile.unresolved_move(7, "films") {
+        assert!(Instant::now() < deadline, "move did not settle");
+        if let Some(wake) = profile.move_wake() {
+            runtime.block_on(async {
+                tokio::time::timeout_at(deadline.into(), std::future::poll_fn(|cx| wake.poll(cx)))
+                    .await
+                    .expect("move worker did not answer");
+            });
+        }
+        downloads.step(owner, profile, runtime, inbox)?;
     }
     assert_eq!(std::fs::read(new)?, b"one");
     Ok(())

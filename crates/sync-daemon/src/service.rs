@@ -823,7 +823,15 @@ impl UploadIo<'_> {
         if let Some(session) = self.session {
             session(&mut snapshot);
         }
+        // Upload controls reply directly, without passing through Downloads::show.
+        tell_move(&mut snapshot, control.profile());
         Ok(Some(snapshot))
+    }
+}
+
+fn tell_move(snapshot: &mut Snapshot, profile: &Profile) {
+    if snapshot.stopped && profile.has_unresolved_moves() {
+        tell(snapshot, sync_client::MOVE_PENDING);
     }
 }
 

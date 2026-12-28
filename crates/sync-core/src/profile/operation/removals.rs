@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod reserved;
+#[cfg(test)]
 pub(super) mod tests;
 
 use super::super::journal::{RECORDS, scope};
@@ -291,7 +293,7 @@ impl Profile {
 
     /// The new records of these files. A name that a file takes from one that is gone is released
     /// first.
-    fn records(&self, key: &[u8], batch: Vec<Successor>) -> io::Result<Vec<Operation>> {
+    pub(super) fn records(&self, key: &[u8], batch: Vec<Successor>) -> io::Result<Vec<Operation>> {
         let mut ops = Vec::new();
         for over in batch.iter().filter_map(|next| next.over) {
             let mut op = self.journal.last_download(key, over).ok_or_else(stale)?;
@@ -377,6 +379,7 @@ impl Profile {
 
     pub fn check_download_destination(&self, account: u64, request: &str) -> io::Result<()> {
         let op = self.operation(account, request)?;
+        self.journal.check_move(&op.directory, &op.identity)?;
         let settings = Self::saved_settings(&self.active, account)?;
         op.destination(&self.root, &self.bindings, &settings)?;
         Ok(())
@@ -421,6 +424,7 @@ impl Profile {
         for request in self.journal.pending_requests() {
             let op = self.journal.get(request)?.ok_or_else(stale)?;
             if op.directory.account == account
+                && self.journal.check_move(&op.directory, &op.identity).is_ok()
                 && op.streamed
                 && op.resumable_download()
                 && op.outcome != Outcome::Intent
@@ -645,10 +649,21 @@ impl Profile {
         mut background: Option<&mut crate::folders::SurveyScan>,
     ) -> io::Result<Option<Survey>> {
         self.running()?;
+        let scheduled = background.is_some();
         let Listing { source, pending } = listing;
         let catalog = &source.catalog;
         if catalog.account() != account {
             return Err(stale());
+        }
+        if scheduled && self.unresolved_move(account, pair) {
+            if self.moving.is_some() {
+                return Ok(None);
+            }
+            self.verify_move(account, pair)?;
+            return Ok(Some(Survey {
+                again: true,
+                ..Survey::default()
+            }));
         }
         let Some(mut scan) = self.poll_with(
             catalog,
@@ -763,7 +778,13 @@ impl Profile {
                 &mut observe,
             )?
         };
-        let moved = self.move_files(&key, &mut scan, &listing, &read, &mut observe)?;
+        let moved = self.move_files(&key, &mut scan, &listing, &read, &mut observe, scheduled)?;
+        if scheduled && self.unresolved_move(account, pair) {
+            return Ok(Some(Survey {
+                again: true,
+                ..Survey::default()
+            }));
+        }
         let mut kept = std::mem::take(&mut scan.moves.kept);
         let mut survey = Survey {
             again: recheck || again || more || !moved.is_empty() || unfit.dropped,
@@ -917,6 +938,7 @@ impl Profile {
         id: u64,
     ) -> io::Result<bool> {
         let account = source.catalog.account();
+        self.journal.check_pair(account, pair)?;
         let settings = Self::saved_settings(&self.active, account)?;
         let (root, dir) = self.bindings.open(&self.root, &settings, account, pair)?;
         let Pair { remote, mode, .. } = settings.pairs[pair];
@@ -924,7 +946,14 @@ impl Profile {
             return Err(stale());
         }
         let folder = source.catalog.folder_of(remote, id).ok_or_else(stale)?;
-        let Some(missing) = first_missing(&dir, folder)? else {
+        let missing = first_missing(&dir, folder)?;
+        if self.journal.has_moves() {
+            let parent = missing.as_deref().and_then(Path::parent).unwrap_or(folder);
+            let handle = crate::folders::descendant(&dir, parent)?;
+            self.journal
+                .check_parent(&crate::folders::directory_key(&handle)?)?;
+        }
+        let Some(missing) = missing else {
             return Ok(true);
         };
         let directory = Directory {
@@ -1170,6 +1199,10 @@ impl Profile {
         for request in requests {
             let op = self.journal.get(&request)?.ok_or_else(stale)?;
             if op.directory.account != account
+                || self
+                    .journal
+                    .check_move(&op.directory, &op.identity)
+                    .is_err()
                 || !op.resumable_download()
                 || self.running.contains(&request)
             {

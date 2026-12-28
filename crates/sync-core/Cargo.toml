@@ -3,6 +3,9 @@ name = "sync-core"
 edition.workspace = true
 publish.workspace = true
 
+[features]
+lab = []
+
 [dependencies]
 caseless = "0.2"
 crc32fast = "1"

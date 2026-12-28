@@ -15,7 +15,7 @@ use std::path::Path;
 /// How many files one survey records at most, so that commands and other work get their turn.
 pub(in crate::profile) const RECORDS: usize = 64;
 
-fn removed(op: &Operation) -> bool {
+pub(super) fn removed(op: &Operation) -> bool {
     matches!(op.outcome, Outcome::Removed(_))
 }
 
@@ -337,8 +337,21 @@ impl Journal {
     /// removal, which comes first.
     pub(in crate::profile) fn follow(
         &mut self,
+        ops: Vec<Operation>,
+        digests: &[Digest],
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for op in &ops {
+            self.check_move(&op.directory, &op.identity)?;
+        }
+        self.record_successors(ops, digests, None, observe)
+    }
+
+    pub(super) fn record_successors(
+        &mut self,
         mut ops: Vec<Operation>,
         digests: &[Digest],
+        attempt: Option<&str>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut db = self.db.lock()?;
@@ -416,10 +429,16 @@ impl Journal {
             Self::save_baseline(&tx, &key, revision, saved)?;
         }
         super::Digests::insert(&tx, digests)?;
+        if let Some(id) = attempt {
+            self.release_move(&tx, id, true)?;
+        }
         observe(Boundary::Recording)?;
         let written = tx.commit().map_err(sql);
         drop(db);
         if written.is_ok() || self.saved(ops.last()) {
+            if let Some(id) = attempt {
+                self.moves.remove(id);
+            }
             for op in &ops {
                 self.downloads.entry(op.pair_key()?).or_default().record(op);
             }

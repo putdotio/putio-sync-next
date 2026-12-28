@@ -772,6 +772,34 @@ fn a_failed_move_checks_the_file_again_before_retrying() -> io::Result<()> {
 }
 
 #[test]
+fn a_download_cannot_create_a_folder_at_a_move_destination() -> io::Result<()> {
+    let mut pair = Pair::new(&[(2, "old", b"one")])?;
+    let request = pair.request(2)?;
+    pair.complete(&request, b"one")?;
+    pair.catalog = complete([
+        entry(2, 0, "Show", Some(b"one")),
+        entry(3, 0, "Show", None),
+        entry(4, 3, "inside", None),
+        entry(5, 4, "movie", Some(b"two")),
+        entry(6, 0, "Other", None),
+        entry(7, 6, "Show", Some(b"three")),
+    ])?;
+    pair.touch("old")?;
+    // First the ordinary read, then the check immediately before moving.
+    for _ in 0..2 {
+        let waiting = pair.survey_once()?;
+        assert!(waiting.checking, "{waiting:?}");
+        assert_eq!(waiting.next, [Next::Download(7)]);
+        pair.profile.reads.wait_idle();
+    }
+    let moved = pair.survey_once()?;
+    assert!(moved.again);
+    assert_eq!(moved.next, [Next::Download(7)]);
+    assert_eq!(fs::read(pair.local.join("Show"))?, b"one");
+    Ok(())
+}
+
+#[test]
 fn a_pending_move_reserves_every_name_in_its_chain() -> io::Result<()> {
     check_chain(false)
 }

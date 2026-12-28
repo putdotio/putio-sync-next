@@ -42,18 +42,30 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                 Err(error) => Err(error),
             }
         }
-        Some("--is-stopped") => saved_stop(root).map(|stopped| {
-            if stopped {
-                exit(STOPPED);
-            }
-        }),
+        Some("--is-stopped" | "--set-stopped") => {
+            let setting = flag == "--set-stopped";
+            let saved = if setting {
+                save_stop(root, true)
+            } else {
+                saved_stop(root)
+            };
+            saved.map(|saved| {
+                match saved.pending_move {
+                    Ok(true) => println!("{}", sync_client::MOVE_PENDING),
+                    Err(_) => println!("{}", sync_client::MOVE_UNKNOWN),
+                    Ok(false) => (),
+                }
+                if saved.stopped && !setting {
+                    exit(STOPPED);
+                }
+            })
+        }
         Some("--step") => {
             // Ctrl-C in the client must not end a change halfway.
             let _ = rustix::process::setsid();
             open(root, network, Mode::Step)
         }
-        Some("--set-stopped") => save_stop(root, true),
-        Some("--clear-stopped") => save_stop(root, false),
+        Some("--clear-stopped") => save_stop(root, false).map(drop),
         _ => return Err(io::Error::other(USAGE)),
     };
     match result {
@@ -151,7 +163,7 @@ fn stopped(root: &Path) -> io::Result<bool> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            result => return Ok(result.unwrap_or(false)),
+            result => return Ok(result.is_ok_and(|saved| saved.stopped)),
         }
     }
     Ok(false)
