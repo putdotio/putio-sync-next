@@ -616,8 +616,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "a restart deletes the only copy of an edit",
         file: PROFILE,
-        from: "text == profile.active\n                    || profile.unchanged(&text)",
-        to: "profile.unchanged(&profile.active)\n                    || profile.unchanged(&text)",
+        from: "text == profile.active\n                    || files.config().is_ok_and(|config| config == text)",
+        to: "profile.unchanged(&profile.active)\n                    || files.config().is_ok_and(|config| config == text)",
         catch: Catch::Core("profile::tests::a_restart_keeps_the_only_copy_of_an_edit"),
     },
     Bug {
@@ -744,8 +744,8 @@ const BUGS: &[Bug] = &[
         breaks: EDITED,
         name: "a restart deletes an editor save identical to the command",
         file: PROFILE,
-        from: "Some(meta.ino()) == staged_inode",
-        to: "Some(meta.ino()) == staged_inode || staged_inode.is_some()",
+        from: "Some(*inode) == staged_inode",
+        to: "Some(*inode) == staged_inode || staged_inode.is_some()",
         catch: Catch::Core("profile::tests::an_exit_at_exchange_keeps_an_identical_edit_after_a_third_edit"),
     },
     Bug {

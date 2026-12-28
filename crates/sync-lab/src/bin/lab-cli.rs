@@ -52,39 +52,31 @@ fn lock_claim(profile: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
 fn vanish(profile: &std::path::Path) -> std::io::Result<()> {
     use std::fs;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
     let socket = profile.join(sync_client::SOCKET);
     let _ = fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-    let fd = listener.as_raw_fd();
-    // SAFETY: fd is open. Clearing close-on-exec lets the child keep the listener.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
     Command::new(std::env::current_exe()?)
         .arg("other-version")
         .arg(profile)
         .arg("accept-one")
-        .env("SYNC_LAB_LISTENER_FD", fd.to_string())
-        .stdin(Stdio::null())
+        .stdin(OwnedFd::from(listener))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn accept_one() -> std::io::Result<()> {
-    use std::os::fd::FromRawFd;
+    use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
-    let fd: i32 = std::env::var("SYNC_LAB_LISTENER_FD")
-        .map_err(|_| std::io::Error::other("No listener descriptor."))?
-        .parse()
-        .map_err(|_| std::io::Error::other("No listener descriptor."))?;
-    // SAFETY: the parent passed an open listener descriptor through exec.
-    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    let listener =
+        std::os::unix::net::UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -105,9 +97,11 @@ fn accept_one() -> std::io::Result<()> {
 fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()> {
     use std::fs::{self, File};
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(target_os = "linux")]
     if version == "vanish" {
         return vanish(profile);
     }
+    #[cfg(target_os = "linux")]
     if version == "accept-one" {
         return accept_one();
     }

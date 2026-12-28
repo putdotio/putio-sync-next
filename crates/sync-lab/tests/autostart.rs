@@ -456,24 +456,14 @@ fn the_login_manager_cannot_start_a_replacement_profile() -> io::Result<()> {
         parked.display(),
         profile.display()
     );
-    let active = sync.root.join("active");
-    let program = sync.root.join("sync-daemon");
     let socket = profile.join(sync_client::SOCKET);
     let base = working(&sync, "");
-    let old = format!(
-        " start) touch '{}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{}' '{}' --background > /dev/null 2>&1 &;;",
-        active.display(),
-        program.display(),
-        profile.display()
-    );
+    let old = "--background > /dev/null 2>&1 &;;";
     let started = format!(
-        " start) touch '{}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{}' '{}' --background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
-        active.display(),
-        program.display(),
-        profile.display(),
+        "--background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
         socket.display()
     );
-    let base = base.replace(&old, &started);
+    let base = base.replace(old, &started);
     assert_ne!(base, working(&sync, ""), "the start case changed");
     let systemd = at(&base, "start", &swap);
     let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
@@ -742,7 +732,7 @@ fn working(sync: &Installed, before: &str) -> String {
         " is-active) [ -e '{active}' ] && echo active || {{ echo inactive; exit 3; }};;
  enable) {before}
   echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
- start) touch '{active}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
+ start) touch '{active}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/{link}\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
     )
 }
 
