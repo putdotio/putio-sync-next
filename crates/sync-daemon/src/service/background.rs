@@ -5,7 +5,7 @@ use super::{Mode, Network, USAGE, open};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,13 +14,49 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
-use sync_core::profile::{MarkStop, lasting, mark_stop, refusal, save_stop, saved_stop};
+use sync_core::profile::{
+    MarkStop, lasting, mark_stop, refusal, save_stop, saved_stop, verify_stop,
+};
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
+
+fn mark_expected() -> io::Result<MarkStop> {
+    let fail = || io::Error::other("Sync could not verify the service owner.");
+    let number = |name: &str| -> io::Result<u64> {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(fail)
+    };
+    let peer = i32::try_from(number("SYNC_MARK_PEER_PID")?).map_err(|_| fail())?;
+    let peer_start = std::env::var("SYNC_MARK_PEER_START")
+        .ok()
+        .and_then(|text| text.parse().ok());
+    #[cfg(target_os = "macos")]
+    let token = {
+        let text = std::env::var("SYNC_MARK_PEER_TOKEN").map_err(|_| fail())?;
+        let values: Vec<u32> = text
+            .split(',')
+            .map(|value| value.parse().map_err(|_| fail()))
+            .collect::<io::Result<_>>()?;
+        let token: [u32; 8] = values.try_into().map_err(|_| fail())?;
+        token
+    };
+    Ok(MarkStop {
+        peer,
+        peer_start,
+        #[cfg(target_os = "macos")]
+        token,
+        profile_dev: number("SYNC_MARK_PROFILE_DEV")?,
+        profile_ino: number("SYNC_MARK_PROFILE_INO")?,
+        lock_dev: number("SYNC_MARK_LOCK_DEV")?,
+        lock_ino: number("SYNC_MARK_LOCK_INO")?,
+    })
+}
 const LONGEST: u64 = 1024 * 1024;
 
 pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
-    if flag != "--background" && flag != "--mark-stopped" {
+    if flag != "--background" && flag != "--mark-stopped" && flag != "--verify-owner" {
         check_profile(root)?;
     }
     let result = match flag.to_str() {
@@ -55,48 +91,19 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         Some("--set-stopped") => save_stop(root, true),
         Some("--clear-stopped") => save_stop(root, false),
         Some("--mark-stopped") => {
-            let expected = (|| {
-                let number = |name: &str| -> io::Result<u64> {
-                    std::env::var(name)
-                        .ok()
-                        .and_then(|text| text.parse().ok())
-                        .ok_or_else(|| io::Error::other("Sync could not verify the service owner."))
-                };
-                let peer = i32::try_from(number("SYNC_MARK_PEER_PID")?)
-                    .map_err(|_| io::Error::other("Sync could not verify the service owner."))?;
-                let peer_start = std::env::var("SYNC_MARK_PEER_START")
-                    .ok()
-                    .and_then(|text| text.parse().ok());
-                #[cfg(target_os = "macos")]
-                let token = {
-                    let text = std::env::var("SYNC_MARK_PEER_TOKEN").map_err(|_| {
-                        io::Error::other("Sync could not verify the service owner.")
-                    })?;
-                    let values: Vec<u32> = text
-                        .split(',')
-                        .map(|value| {
-                            value.parse().map_err(|_| {
-                                io::Error::other("Sync could not verify the service owner.")
-                            })
-                        })
-                        .collect::<io::Result<_>>()?;
-                    let token: [u32; 8] = values.try_into().map_err(|_| {
-                        io::Error::other("Sync could not verify the service owner.")
-                    })?;
-                    token
-                };
-                Ok(MarkStop {
-                    peer,
-                    peer_start,
-                    #[cfg(target_os = "macos")]
-                    token,
-                    profile_dev: number("SYNC_MARK_PROFILE_DEV")?,
-                    profile_ino: number("SYNC_MARK_PROFILE_INO")?,
-                    lock_dev: number("SYNC_MARK_LOCK_DEV")?,
-                    lock_ino: number("SYNC_MARK_LOCK_INO")?,
-                })
-            })();
-            expected.and_then(|expected| mark_stop(root, expected))
+            let expected = mark_expected()?;
+            verify_stop(root, expected)?;
+            let mut output = io::stdout();
+            output.write_all(b"ready\n")?;
+            output.flush()?;
+            mark_stop(root, expected)?;
+            output.write_all(b"done\n")?;
+            output.flush()?;
+            Ok(())
+        }
+        Some("--verify-owner") => {
+            let expected = mark_expected()?;
+            verify_stop(root, expected)
         }
         _ => return Err(io::Error::other(USAGE)),
     };

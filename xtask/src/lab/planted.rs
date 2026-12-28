@@ -32,6 +32,7 @@ const PLANNER: &str = "crates/sync-core/src/planner.rs";
 const PROFILE: &str = "crates/sync-core/src/profile.rs";
 const EDITS: &str = "crates/sync-core/src/profile/edits.rs";
 const REVIEW_FILE: &str = "crates/sync-core/src/profile/review.rs";
+#[cfg(target_os = "linux")]
 const STAGE: &str = "crates/sync-core/src/profile/operation/stage.rs";
 const JOURNAL: &str = "crates/sync-core/src/profile/journal.rs";
 const OPERATION: &str = "crates/sync-core/src/profile/operation.rs";
@@ -926,9 +927,9 @@ const BUGS: &[Bug] = &[
     Bug {
         breaks: STOPS,
         name: "Stop ends an older service before saving Stop",
-        file: REACH,
-        from: "                // Save the choice before the signal so a login restart stays off,\n                // including a restart of an older service that rejects Stop.\n                if let Err(failure) = self.mark_stop_pending(prepared, peer.pid) {\n                    marker = Some(failure);\n                    return Err(io::Error::other(\"Sync could not mark Stop pending.\"));\n                }\n                Ok(())",
-        to: "                // Save the choice before the signal so a login restart stays off,\n                // including a restart of an older service that rejects Stop.\n                let _ = (prepared, peer);\n                Ok(())",
+        file: JOURNAL,
+        from: "        pause()?;\n        lock.require_named(root)?;\n        lock.file.set_len(33)?;\n        lock.file.sync_all()?;",
+        to: "        pause()?;\n        lock.require_named(root)?;",
         catch: Catch::Test("lifecycle", "an_older_service_ends_through_the_older_kernel_path"),
     },
     Bug {
@@ -986,6 +987,30 @@ const BUGS: &[Bug] = &[
         from: "                Saved::Stopped => return Ok(()),\n                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),",
         to: "                Saved::Stopped | Saved::Allowed => return Ok(()),\n                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),",
         catch: Catch::Test("lifecycle", "a_v24_service_that_does_not_save_stop_is_not_trusted"),
+    },
+    Bug {
+        breaks: STOPS,
+        name: "the handover clears a concurrent Stop",
+        file: REACH,
+        from: "        let deadline = Instant::now() + DEADLINE;\n        while matches!(self.saved(\"--is-stopped\")?, Saved::Busy) {\n            if Instant::now() > deadline {\n                return Err(slow());\n            }\n            thread::sleep(POLL);\n        }\n        self.join_using(Some(permissions))?;",
+        to: "        let deadline = Instant::now() + DEADLINE;\n        while matches!(self.saved(\"--is-stopped\")?, Saved::Busy) {\n            if Instant::now() > deadline {\n                return Err(slow());\n            }\n            thread::sleep(POLL);\n        }\n        self.saved(\"--clear-stopped\")?;\n        self.join_using(Some(permissions))?;",
+        catch: Catch::Test("autostart", "a_stop_during_the_handover_is_not_cleared"),
+    },
+    Bug {
+        breaks: STOPS,
+        name: "the handover leaves Stop saved when it is interrupted",
+        file: REACH,
+        from: "        let deadline = Instant::now() + DEADLINE;\n        while matches!(self.saved(\"--is-stopped\")?, Saved::Busy) {",
+        to: "        let _ = self.saved(\"--set-stopped\");\n        let deadline = Instant::now() + DEADLINE;\n        while matches!(self.saved(\"--is-stopped\")?, Saved::Busy) {",
+        catch: Catch::Test("autostart", "an_interrupted_handover_saves_no_stop"),
+    },
+    Bug {
+        breaks: STOPS,
+        name: "a replacement owner is marked after the old service ends",
+        file: JOURNAL,
+        from: "            Err(std::fs::TryLockError::WouldBlock) => {\n                if !peer_alive(expected) {\n                    return Err(replaced());\n                }",
+        to: "            Err(std::fs::TryLockError::WouldBlock) => {\n                if !peer_alive(expected) {\n                    lock.file.set_len(33)?;\n                    lock.file.sync_all()?;\n                    return Ok(());\n                }",
+        catch: Catch::Test("lifecycle", "a_replacement_owner_is_not_marked_after_the_old_service_ends"),
     },
     Bug {
         breaks: STOP,

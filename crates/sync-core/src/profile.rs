@@ -318,7 +318,12 @@ pub struct MarkStop {
     pub lock_ino: u64,
 }
 
-/// Mark the running owner's private lock before ending it, without taking the lock.
+/// Verify the running owner's private lock and database identity without marking it.
+pub fn verify_stop(root: &Path, expected: MarkStop) -> io::Result<()> {
+    journal::verify_stop(root, expected)
+}
+
+/// Mark the profile lock for a later owner while holding exclusive profile ownership.
 /// A later owner stays off; an older owner rejects the longer lock and does not resume.
 pub fn mark_stop(root: &Path, expected: MarkStop) -> io::Result<()> {
     journal::mark_stop(root, expected)

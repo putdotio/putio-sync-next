@@ -932,14 +932,17 @@ mod unix {
     }
 
     /// Pin the peer and let `prepare` tie the profile to it before the exchange.
-    /// Give `ends` the peer PID and result, then try a cooperative v24 End or run
-    /// `before` and send SIGTERM if it accepts.
-    pub fn call_or_end<P>(
+    /// Give `ends` the peer PID and result, then try a cooperative v24 End. Before
+    /// signaling, `before` may verify the owner or start work that waits for it to
+    /// end. After signaling, `after` finishes that work; its third argument is false
+    /// when the signal call failed.
+    pub fn call_or_end<P, B>(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
         prepare: impl FnOnce(Peer) -> P,
-        before: impl FnOnce(Peer, P) -> io::Result<()>,
+        before: impl FnOnce(Peer, P) -> io::Result<B>,
+        after: impl FnOnce(Peer, B, bool) -> io::Result<()>,
     ) -> io::Result<Told> {
         let stream = connect(profile)?;
         let peer = identify(&stream)?;
@@ -977,11 +980,15 @@ mod unix {
                 "Sync cannot safely signal the earlier service: {error}"
             ))
         })?;
-        before(peer, prepared)?;
-        if pin.signal(nix::libc::SIGTERM)? {
+        let guard = before(peer, prepared)?;
+        let sent = pin.signal(nix::libc::SIGTERM);
+        if matches!(sent, Ok(true)) {
             // A suspended process takes the signal only when it goes on.
             let _ = pin.signal(nix::libc::SIGCONT);
         }
+        let finished = after(peer, guard, sent.is_ok());
+        sent?;
+        finished?;
         Ok(Told {
             reply: result,
             ending: Ending::Signaled,

@@ -3,8 +3,10 @@
 use crate::autostart::{Autostart, Permissions, Runs, State};
 use crate::failure::{Failure, reason};
 use crate::hold::Hold;
+use std::cell::RefCell;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -76,6 +78,13 @@ struct StopMark {
     peer_start: Option<u64>,
     #[cfg(target_os = "macos")]
     token: [u32; 8],
+}
+
+/// The daemon child that waits for the old owner to end, then marks Stop.
+struct PendingMark {
+    child: Child,
+    stdout: std::process::ChildStdout,
+    stderr: Option<std::process::ChildStderr>,
 }
 
 /// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
@@ -190,7 +199,7 @@ impl Service {
     fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
-        let mut marker = None;
+        let marker = RefCell::new(None::<Failure>);
         let told = call_or_end(
             &self.profile,
             command,
@@ -213,20 +222,34 @@ impl Service {
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(failure) => {
-                        marker = Some(failure);
+                        *marker.borrow_mut() = Some(failure);
                         return Err(io::Error::other("Sync could not prepare Stop."));
                     }
                 };
-                // Save the choice before the signal so a login restart stays off,
-                // including a restart of an older service that rejects Stop.
-                if let Err(failure) = self.mark_stop_pending(prepared, peer.pid) {
-                    marker = Some(failure);
-                    return Err(io::Error::other("Sync could not mark Stop pending."));
+                // Verify the owner and wait to mark Stop only after it ends.
+                match self.start_mark_stop(prepared, peer.pid) {
+                    Ok(pending) => Ok(pending),
+                    Err(failure) => {
+                        *marker.borrow_mut() = Some(failure);
+                        Err(io::Error::other("Sync could not prepare Stop."))
+                    }
+                }
+            },
+            |_peer, pending, sent| {
+                if !sent {
+                    let mut pending = pending;
+                    let _ = pending.child.kill();
+                    let _ = pending.child.wait();
+                    return Ok(());
+                }
+                if let Err(failure) = self.finish_mark_stop(pending) {
+                    *marker.borrow_mut() = Some(failure);
+                    return Err(io::Error::other("Sync could not save Stop."));
                 }
                 Ok(())
             },
         );
-        if let Some(failure) = marker {
+        if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
         let told = match told {
@@ -377,17 +400,15 @@ impl Service {
         Ok(None)
     }
 
-    /// Put the durable Stop mark in the live owner's lock before signaling it.
-    /// A login service that restarts any version then stays off; it is never
-    /// halted by name, so a replacement daemon is not killed.
-    fn mark_stop_pending(&self, prepared: StopMark, peer: i32) -> Result<(), Failure> {
+    /// Build the daemon command that verifies or marks the prepared owner.
+    fn mark_command(&self, flag: &str, prepared: &StopMark, peer: i32) -> Result<Process, Failure> {
         let profile = fs::canonicalize(&self.profile).map_err(|error| {
             self.unusable(&format!(
                 "The profile moved or changed while Sync was ending the service. Nothing was signaled. {}",
                 reason(&error)
             ))
         })?;
-        let mut command = self.command_at(profile, "--mark-stopped")?;
+        let mut command = self.command_at(profile, flag)?;
         command.env("SYNC_MARK_PEER_PID", peer.to_string());
         command.env("SYNC_MARK_PROFILE_DEV", prepared.profile.0.to_string());
         command.env("SYNC_MARK_PROFILE_INO", prepared.profile.1.to_string());
@@ -401,12 +422,77 @@ impl Service {
             let token: Vec<String> = prepared.token.iter().map(u32::to_string).collect();
             command.env("SYNC_MARK_PEER_TOKEN", token.join(","));
         }
+        Ok(command)
+    }
+
+    /// Ask the daemon helper to verify the live owner before it is signaled.
+    fn verify_stop_owner(&self, prepared: StopMark, peer: i32) -> Result<(), Failure> {
+        let mut command = self.mark_command("--verify-owner", &prepared, peer)?;
         let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| self.unusable(&reason(&error)))?;
         if output.status.code() == Some(0) {
             return Ok(());
         }
         Err(self.told(&output.stderr))
+    }
+
+    /// Start the daemon helper that verifies the owner, waits for it to end,
+    /// and only then marks Stop while it owns the profile lock.
+    fn start_mark_stop(&self, prepared: StopMark, peer: i32) -> Result<PendingMark, Failure> {
+        let mut command = self.mark_command("--mark-stopped", &prepared, peer)?;
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| self.unusable(&reason(&error)))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Failure::Failed("Sync could not prepare Stop.".into()))?;
+        let stderr = child.stderr.take();
+        let deadline = Instant::now() + DEADLINE;
+        match read_protocol_line(&mut stdout, deadline) {
+            Ok(line) if line == "ready" => Ok(PendingMark {
+                child,
+                stdout,
+                stderr,
+            }),
+            Ok(_) | Err(_) => {
+                let status = wait_child_until(&mut child, deadline);
+                let mut bytes = Vec::new();
+                if let Some(mut handle) = stderr {
+                    let _ = handle.read_to_end(&mut bytes);
+                }
+                if status.is_some_and(|status| status.code() != Some(0)) && !bytes.is_empty() {
+                    Err(self.told(&bytes))
+                } else {
+                    Err(Failure::Failed(
+                        "Sync could not prepare Stop. Try again.".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Wait for the helper to mark Stop after the old owner ended. If it failed,
+    /// keep its reason; it never marks a replacement owner.
+    fn finish_mark_stop(&self, mut pending: PendingMark) -> Result<(), Failure> {
+        let deadline = Instant::now() + DEADLINE;
+        let line = read_protocol_line(&mut pending.stdout, deadline);
+        let status = wait_child_until(&mut pending.child, deadline);
+        let mut bytes = Vec::new();
+        if let Some(mut handle) = pending.stderr.take() {
+            let _ = handle.read_to_end(&mut bytes);
+        }
+        match (line, status) {
+            (Ok(line), Some(status)) if line == "done" && status.code() == Some(0) => Ok(()),
+            _ if !bytes.is_empty() => Err(self.told(&bytes)),
+            _ => Err(Failure::Failed(
+                "Sync could not finish saving Stop. Try again.".into(),
+            )),
+        }
     }
 
     /// A file that is not one of Sync has the place of one.
@@ -725,8 +811,8 @@ impl Service {
         })
     }
 
-    /// Move a running service to the login service. A pending Stop mark protects
-    /// a restart during the handoff, then Start clears it.
+    /// Move a running service to the login service. Verify the old owner and
+    /// end it without saving or clearing Stop; a concurrent Stop stays saved.
     fn transfer(
         &self,
         login: &Autostart,
@@ -736,7 +822,7 @@ impl Service {
         if login.running() {
             return Ok(runs);
         }
-        let mut marker = None;
+        let marker = RefCell::new(None::<Failure>);
         let told = call_or_end(
             &self.profile,
             Command::Snapshot,
@@ -746,18 +832,21 @@ impl Service {
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(failure) => {
-                        marker = Some(failure);
+                        *marker.borrow_mut() = Some(failure);
                         return Err(io::Error::other("Sync could not prepare Stop."));
                     }
                 };
-                if let Err(failure) = self.mark_stop_pending(prepared, peer.pid) {
-                    marker = Some(failure);
-                    return Err(io::Error::other("Sync could not mark Stop pending."));
+                if let Err(failure) = self.verify_stop_owner(prepared, peer.pid) {
+                    *marker.borrow_mut() = Some(failure);
+                    return Err(io::Error::other(
+                        "Sync could not verify the running service.",
+                    ));
                 }
                 Ok(())
             },
+            |_, (), _| Ok(()),
         );
-        if let Some(failure) = marker {
+        if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
         match told {
@@ -776,8 +865,6 @@ impl Service {
             }
             thread::sleep(POLL);
         }
-        // The handover ends the old process without keeping Sync stopped.
-        self.saved("--clear-stopped")?;
         self.join_using(Some(permissions))?;
         // Without the service, `join` starts the daemon itself.
         let handed = Instant::now() + Duration::from_secs(3);
@@ -1140,6 +1227,73 @@ fn then_start(why: &str) -> String {
 
 fn failed(why: &str) -> Failure {
     Failure::Failed(format!("Sync could not start. {why}"))
+}
+
+fn read_protocol_line(
+    stream: &mut std::process::ChildStdout,
+    deadline: Instant,
+) -> io::Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The helper did not report.",
+            ));
+        }
+        let mut fds = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: poll gets one valid descriptor for the duration of the call.
+        let ready = unsafe { libc::poll(&mut fds, 1, ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            continue;
+        }
+        // Read one byte at a time so a second line stays in the pipe for `done`.
+        let mut byte = [0_u8; 1];
+        let count = stream.read(&mut byte)?;
+        if count == 0 {
+            return if line.is_empty() {
+                Ok(String::new())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "The helper stopped before it reported.",
+                ))
+            };
+        }
+        if byte[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).trim().to_owned());
+        }
+        line.push(byte[0]);
+    }
+}
+
+fn wait_child_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => (),
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn slow() -> Failure {

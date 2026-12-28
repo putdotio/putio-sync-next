@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod successors;
 pub(super) use successors::{Gone, RECORDS};
@@ -555,95 +556,210 @@ fn changed() -> io::Error {
     )
 }
 
+fn replaced() -> io::Error {
+    io::Error::other(
+        "The service changed before Sync could save Stop. No Stop was saved, and the newer service was left running. Run \"putio-sync stop\" again.",
+    )
+}
+
 fn unverified() -> io::Error {
     io::Error::other(
         "Sync could not verify that the running service owns the profile lock, so it was not signaled. Run \"putio-sync status\", then try again.",
     )
 }
 
-/// Mark the lock of the current owner so a later owner stays off, without taking
-/// the lock. Only the live private lock tied to the same peer may be extended; a
-/// copy with the same bytes, another opener, or a replaced profile is refused.
-pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()> {
-    let directory = File::open(root).map_err(|error| {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ) {
-            changed()
-        } else {
-            error
-        }
-    })?;
-    let directory_meta = directory.metadata()?;
-    if !directory_meta.is_dir()
-        || (directory_meta.dev(), directory_meta.ino())
-            != (expected.profile_dev, expected.profile_ino)
-    {
-        return Err(changed());
-    }
-    if !exists(&root.join("runtime.sqlite"))? {
-        return Err(changed());
-    }
-    let path = root.join("owner.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-                .bits()
-                .cast_signed(),
-        )
-        .open(&path)
-        .map_err(|error| {
+const STOP_WAIT: Duration = Duration::from_secs(30);
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+struct StopLock {
+    _directory: File,
+    file: File,
+    meta: std::fs::Metadata,
+    directory: (u64, u64),
+}
+
+impl StopLock {
+    fn open(root: &Path, expected: super::MarkStop) -> io::Result<Self> {
+        let directory = File::open(root).map_err(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) {
                 changed()
             } else {
-                super::name_closed(&path, error)
+                error
             }
         })?;
-    let meta = file.metadata()?;
-    check_file(&path, &meta)?;
+        let directory_meta = directory.metadata()?;
+        if !directory_meta.is_dir()
+            || (directory_meta.dev(), directory_meta.ino())
+                != (expected.profile_dev, expected.profile_ino)
+        {
+            return Err(changed());
+        }
+        if !exists(&root.join("runtime.sqlite"))? {
+            return Err(changed());
+        }
+        let path = root.join("owner.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                    .bits()
+                    .cast_signed(),
+            )
+            .open(&path)
+            .map_err(|error| {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) {
+                    changed()
+                } else {
+                    super::name_closed(&path, error)
+                }
+            })?;
+        let meta = file.metadata()?;
+        check_file(&path, &meta)?;
+        if (meta.dev(), meta.ino()) != (expected.lock_dev, expected.lock_ino) {
+            return Err(changed());
+        }
+        let named = std::fs::symlink_metadata(&path)?;
+        let profile_named = std::fs::symlink_metadata(root)?;
+        if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
+            || (profile_named.dev(), profile_named.ino())
+                != (directory_meta.dev(), directory_meta.ino())
+        {
+            return Err(changed());
+        }
+        Ok(Self {
+            _directory: directory,
+            file,
+            meta,
+            directory: (directory_meta.dev(), directory_meta.ino()),
+        })
+    }
+
+    fn require_named(&self, root: &Path) -> io::Result<()> {
+        let path = root.join("owner.lock");
+        let named = std::fs::symlink_metadata(&path).map_err(|_| changed())?;
+        let profile_named = std::fs::symlink_metadata(root).map_err(|_| changed())?;
+        if (named.dev(), named.ino()) != (self.meta.dev(), self.meta.ino())
+            || (profile_named.dev(), profile_named.ino()) != self.directory
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn read_identity(&self, root: &Path) -> io::Result<([u8; 32], bool)> {
+        let meta = self.file.metadata()?;
+        let len = meta.len();
+        if !(32..=33).contains(&len) {
+            return Err(invalid());
+        }
+        let mut identity = [0; 32];
+        self.file.read_exact_at(&mut identity, 0)?;
+        if len == 33 && !pending_stop(&self.file)? {
+            return Err(invalid());
+        }
+        if len == 32 {
+            let expected = std::str::from_utf8(&identity).map_err(|_| invalid())?;
+            check_database_identity(root, expected.as_bytes())?;
+            Ok((identity, true))
+        } else {
+            Ok((identity, false))
+        }
+    }
+}
+
+/// Verify the live service owns the profile lock and its database identity,
+/// without changing the lock. Only the private lock tied to this peer may pass.
+pub(super) fn verify_stop(root: &Path, expected: super::MarkStop) -> io::Result<()> {
+    let lock = StopLock::open(root, expected)?;
+    verify_owner(root, &lock.file, &lock.meta, expected)?;
+    let meta = lock.file.metadata()?;
+    if meta.dev() != lock.meta.dev() || meta.ino() != lock.meta.ino() {
+        return Err(changed());
+    }
+    let _ = lock.read_identity(root)?;
+    lock.require_named(root)?;
+    Ok(())
+}
+
+/// Mark the profile lock for a later owner while holding exclusive ownership of
+/// the profile. Never write into a lock another service owns.
+pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()> {
+    mark_stop_until(root, expected, || Ok(()))
+}
+
+fn mark_stop_until(
+    root: &Path,
+    expected: super::MarkStop,
+    pause: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let lock = StopLock::open(root, expected)?;
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        match lock.file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !peer_alive(expected) {
+                    return Err(replaced());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(
+                        "Sync could not own the profile to save Stop. Run \"putio-sync stop\" again.",
+                    ));
+                }
+                thread::sleep(STOP_POLL);
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    lock.require_named(root)?;
+    let meta = lock.file.metadata()?;
+    check_file(&root.join("owner.lock"), &meta)?;
     if (meta.dev(), meta.ino()) != (expected.lock_dev, expected.lock_ino) {
         return Err(changed());
     }
-    let named = std::fs::symlink_metadata(&path)?;
-    let profile_named = std::fs::symlink_metadata(root)?;
-    if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
-        || (profile_named.dev(), profile_named.ino())
-            != (directory_meta.dev(), directory_meta.ino())
-    {
-        return Err(changed());
-    }
-    verify_owner(root, &file, &meta, expected)?;
-    let len = meta.len();
-    if !(32..=33).contains(&len) {
-        return Err(invalid());
-    }
-    let mut identity = [0; 32];
-    file.read_exact_at(&mut identity, 0)?;
-    let identity = std::str::from_utf8(&identity).map_err(|_| invalid())?;
-    if len == 32 {
+    let (identity, needs_mark) = lock.read_identity(root)?;
+    if needs_mark {
+        let identity = std::str::from_utf8(&identity).map_err(|_| invalid())?;
         check_database_identity(root, identity.as_bytes())?;
-        file.set_len(33)?;
-        file.sync_all()?;
-    } else if !pending_stop(&file)? {
-        return Err(invalid());
+        pause()?;
+        lock.require_named(root)?;
+        lock.file.set_len(33)?;
+        lock.file.sync_all()?;
     }
-    verify_owner(root, &file, &meta, expected)?;
-    let named = std::fs::symlink_metadata(&path)?;
-    let profile_named = std::fs::symlink_metadata(root)?;
-    if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
-        || (profile_named.dev(), profile_named.ino())
-            != (directory_meta.dev(), directory_meta.ino())
-        || !pending_stop(&file)?
-    {
+    lock.require_named(root)?;
+    if !pending_stop(&lock.file)? {
         return Err(changed());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn peer_alive(expected: super::MarkStop) -> bool {
+    expected.peer > 1
+        && expected.peer_start.is_some()
+        && process_start(expected.peer) == expected.peer_start
+}
+
+#[cfg(target_os = "macos")]
+fn peer_alive(expected: super::MarkStop) -> bool {
+    let token = AuditToken {
+        val: expected.token,
+    };
+    // SAFETY: the audit token came from the kernel for the connected peer.
+    let pid = unsafe { audit_token_to_pid(token) };
+    pid > 1 && pid == expected.peer && token_alive(token)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_alive(_: super::MarkStop) -> bool {
+    false
 }
 
 fn verify_owner(

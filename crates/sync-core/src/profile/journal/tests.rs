@@ -635,3 +635,64 @@ fn a_macos_profile_holds_a_posix_claim_lock_for_its_lifetime() -> io::Result<()>
     assert_eq!(gone.l_type, libc::F_UNLCK as libc::c_short);
     Ok(())
 }
+
+#[test]
+fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::mpsc;
+    use std::thread;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    drop(Profile::open(dir.path())?);
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let expected = crate::profile::MarkStop {
+        peer: 0,
+        peer_start: None,
+        #[cfg(target_os = "macos")]
+        token: [0; 8],
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let root = dir.path().to_owned();
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        super::mark_stop_until(&root, expected, move || {
+            paused_tx
+                .send(())
+                .map_err(|_| io::Error::other("pause receiver closed"))?;
+            go_rx
+                .recv()
+                .map_err(|_| io::Error::other("resume sender closed"))?;
+            Ok(())
+        })
+    });
+    assert!(
+        paused_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "mark_stop did not reach the identity boundary"
+    );
+    let replacement = Profile::open(dir.path());
+    assert_eq!(
+        replacement
+            .err()
+            .expect("a second owner opened the profile")
+            .kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    go_tx.send(()).map_err(io::Error::other)?;
+    handle.join().unwrap()?;
+    assert_eq!(
+        fs::metadata(dir.path().join("owner.lock"))?.len(),
+        33,
+        "the pending Stop marker was not written"
+    );
+    let reopened = Profile::open(dir.path())?;
+    assert!(
+        reopened.runtime()?.1,
+        "the pending marker did not save Stop"
+    );
+    Ok(())
+}

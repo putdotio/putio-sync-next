@@ -1163,6 +1163,63 @@ fn a_stop_during_the_handover_is_no_failure_of_add() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_stop_during_the_handover_is_not_cleared() -> io::Result<()> {
+    let (sync, _) = signed_in(78, 10)?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    fs::rename(&program, &real)?;
+    let client = sync.root.join("putio-sync");
+    script(
+        &program,
+        &format!(
+            "[ \"$2\" = --is-stopped ] && [ ! -e \"$HOME/stop-raced\" ] && {{\n touch \"$HOME/stop-raced\"\n '{}' stop > /dev/null\n}}\nexec '{}' \"$@\"",
+            client.display(),
+            real.display()
+        ),
+    )?;
+    let systemd = working(&sync, "");
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let added = with_systemd(&sync, &systemd, &add)?;
+    let end = format!("{MOVIES}{PLAN}Added. {OFF}");
+    assert_eq!(added, done(&end));
+    assert_eq!(state(&sync, "")?, ON);
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_handover_saves_no_stop() -> io::Result<()> {
+    let (sync, _) = signed_in(79, 10)?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    fs::rename(&program, &real)?;
+    script(
+        &program,
+        &format!(
+            "if [ \"$2\" = --is-stopped ] && [ ! -e \"$HOME/handover-killed\" ]; then\n touch \"$HOME/handover-killed\"\n kill -s KILL $PPID\nfi\nexec '{}' \"$@\"",
+            real.display()
+        ),
+    )?;
+    let systemd = working(&sync, "");
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let mut command = command(&sync, &systemd, &add)?;
+    let output = command.spawn()?.wait_with_output()?;
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    assert_eq!(
+        fs::read(sync.profile().join("owner.lock"))?.len(),
+        32,
+        "the interrupted handover saved Stop"
+    );
+    assert!(sync.services()?.is_empty());
+    let started = with_systemd(&sync, &systemd, &["start"])?;
+    assert_eq!(started.code, Some(0), "{started:?}");
+    sync.settles("no service after the interrupted handover", 1)?;
+    Ok(())
+}
+
 /// For example a folder of root, or a full disk.
 #[test]
 fn a_unit_that_cannot_change_never_blocks_start_or_stop() -> io::Result<()> {

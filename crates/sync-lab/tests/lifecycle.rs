@@ -144,28 +144,57 @@ fn stop_holds_in_a_damaged_profile() -> io::Result<()> {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
     let sync = installed(Library::new(13))?;
     for command in ["start", "stop"] {
         sync.start()?;
         sync.kill()?;
-        let other = other_version(&sync, "1")?;
+        #[allow(unused_mut)]
+        let mut other = other_version(&sync, "1")?;
         for asking in ["status", "folders"] {
             let refused = sync.cli(&[asking])?;
             assert_eq!(refused.code, Some(1), "{refused:?}");
             assert!(refused.err.contains("putio-sync start"), "{refused:?}");
         }
+        #[cfg(target_os = "macos")]
+        let original = fs::read(sync.profile().join("owner.lock"))?;
         let ended = sync.cli(&[command])?;
-        assert_eq!((ended.code, &*ended.err), (Some(0), ""), "{ended:?}");
-        assert_eq!(answer(other)?.code, None, "no signal");
-        if command == "start" {
-            assert_eq!(sync.cli(&["status"])?.code, Some(0));
-        } else {
-            assert_eq!(sync.cli(&["status"])?, off(OFF));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!((ended.code, &*ended.err), (Some(0), ""), "{ended:?}");
+            assert_eq!(answer(other)?.code, None, "no signal");
+            if command == "start" {
+                assert_eq!(sync.cli(&["status"])?.code, Some(0));
+            } else {
+                assert_eq!(sync.cli(&["status"])?, off(OFF));
+            }
+            sync.settles("not one service", usize::from(command == "start"))?;
+            sync.stop()?;
         }
-        sync.settles("not one service", usize::from(command == "start"))?;
-        sync.stop()?;
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(ended.code, Some(1), "{command}: {ended:?}");
+            assert!(
+                ended.err.contains("Transfers may continue"),
+                "{command}: {ended:?}"
+            );
+            assert!(
+                ended.err.contains("Activity Monitor"),
+                "{command}: {ended:?}"
+            );
+            assert!(
+                other.try_wait()?.is_none(),
+                "{command}: the unverified old service was signaled"
+            );
+            assert_eq!(
+                fs::read(sync.profile().join("owner.lock"))?,
+                original,
+                "{command}: the unverified service marker changed"
+            );
+            let _ = other.kill();
+            let _ = other.wait();
+            sync.stop()?;
+        }
     }
     Ok(())
 }
@@ -435,6 +464,92 @@ fn mark_stop_refuses_a_missing_or_invalid_peer() -> io::Result<()> {
     let invalid = mark(&expected)?;
     assert_eq!(invalid.code, Some(1), "{invalid:?}");
     assert_eq!(fs::read(profile.join("owner.lock"))?, original);
+    assert!(!call(&profile, Command::Snapshot)?.stopped);
+    sync.stop()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<()> {
+    let sync = installed(Library::new(41))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let mut other = other_version(&sync, "1")?;
+    let pid = i32::try_from(other.id()).map_err(io::Error::other)?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    let start = fields
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let profile_text = profile.to_string_lossy().into_owned();
+    let mut command = sync.command("sync-daemon");
+    command.args([profile_text.as_str(), "--mark-stopped"]);
+    command
+        .env("SYNC_MARK_PEER_PID", pid.to_string())
+        .env("SYNC_MARK_PEER_START", start.to_string())
+        .env("SYNC_MARK_PROFILE_DEV", profile_meta.dev().to_string())
+        .env("SYNC_MARK_PROFILE_INO", profile_meta.ino().to_string())
+        .env("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string())
+        .env("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string());
+    let mut helper = command.spawn()?;
+    let stdout = helper.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut line = String::new();
+        let read = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = line_tx.send(read);
+    });
+    let ready = line_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| io::Error::other("the mark helper did not verify"))??;
+    assert_eq!(ready.trim(), "ready");
+    // Stop the helper after verification; let the old owner end and a new one own
+    // the profile before the helper can mark it.
+    // SAFETY: kill takes no pointers, and the process belongs to this test.
+    assert_eq!(unsafe { libc::kill(helper.id() as i32, libc::SIGSTOP) }, 0);
+    let _ = other.kill();
+    let _ = other.wait();
+    let started = sync.cli(&["start"])?;
+    assert_eq!(started.code, Some(0), "{started:?}");
+    let helper_pid = i32::try_from(helper.id()).map_err(io::Error::other)?;
+    let services = || -> io::Result<Vec<i32>> {
+        Ok(sync
+            .services()?
+            .into_iter()
+            .filter(|&id| id != helper_pid)
+            .collect())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while services()?.len() != 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let service = services()?;
+    assert_eq!(service.len(), 1);
+    let lock = profile.join("owner.lock");
+    let original = fs::read(&lock)?;
+    assert_eq!(original.len(), 32);
+    // SAFETY: the helper is still stopped and belongs to this test.
+    assert_eq!(unsafe { libc::kill(helper.id() as i32, libc::SIGCONT) }, 0);
+    let status = helper.wait()?;
+    let _ = reader.join();
+    let mut error = String::new();
+    if let Some(mut stderr) = helper.stderr.take() {
+        let _ = stderr.read_to_string(&mut error);
+    }
+    assert_eq!(status.code(), Some(1), "{error}");
+    assert!(error.contains("No Stop was saved"), "{error}");
+    assert_eq!(
+        fs::read(&lock)?,
+        original,
+        "the replacement owner was marked"
+    );
+    assert_eq!(services()?, service, "the replacement owner was signaled");
     assert!(!call(&profile, Command::Snapshot)?.stopped);
     sync.stop()
 }
