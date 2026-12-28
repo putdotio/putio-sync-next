@@ -143,19 +143,39 @@ pub(crate) struct Moves {
     /// The folder and the folded name of each file that will move or may still move. No new file
     /// can have that name yet.
     pub leaving: BTreeSet<(PathBuf, String)>,
+    /// A download must not create a folder where a file may arrive during this sweep.
+    destinations: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl Moves {
-    /// Whether a new file waits for its name, because a file with that name will move away.
+    fn reserve_destination(&mut self, folder: &Path, name: &str) {
+        self.destinations
+            .entry(folder.to_owned())
+            .or_default()
+            .insert(key(name));
+    }
+
+    /// Wait for a file to leave its old name or take the name of a proposed folder.
     pub fn holds_back(&self, item: &PlanItem, catalog: &Catalog) -> bool {
-        let name = || catalog.folded_name(item.remote?);
-        item.action == Action::Download
-            && !self.leaving.is_empty()
-            && item
-                .path
+        if item.action != Action::Download
+            || (self.leaving.is_empty() && self.destinations.is_empty())
+        {
+            return false;
+        }
+        for path in item.path.ancestors().skip(1) {
+            if let Some(names) = path
                 .parent()
-                .zip(name())
-                .is_some_and(|(folder, name)| self.leaving.contains(&(folder.to_owned(), name)))
+                .and_then(|parent| self.destinations.get(parent))
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && names.contains(&key(name))
+            {
+                return true;
+            }
+        }
+        item.path
+            .parent()
+            .zip(item.remote.and_then(|id| catalog.folded_name(id)))
+            .is_some_and(|(folder, name)| self.leaving.contains(&(folder.to_owned(), name)))
     }
 
     pub fn keep(&mut self, next: &Move, reason: Reason) {
@@ -397,18 +417,21 @@ impl<'a> View<'a, '_> {
                 continue;
             }
             let content = self.observed.content(&known.file);
+            let local = match keeps {
+                true => Some(known.name.local.clone()),
+                false => local_name(name),
+            };
             if content.is_none() && self.observed.holds(id, &known.file) {
                 found.leaving.insert(leaving);
+                if let Some(local) = local {
+                    found.reserve_destination(folder, &local);
+                }
                 unread.insert(id);
                 continue;
             }
             let usable = |name: &std::ffi::OsStr| {
                 let name = name.to_str();
                 name.is_some_and(|name| local_name(name).as_deref() == Some(name))
-            };
-            let local = match keeps {
-                true => Some(known.name.local.clone()),
-                false => local_name(name),
             };
             let reason = match (content, local) {
                 (Some(None), _) => continue,
@@ -501,6 +524,7 @@ impl<'a> View<'a, '_> {
         for (id, _) in in_order(&names, false) {
             if let Some((next, leaving)) = ready.remove(&id) {
                 found.leaving.insert(leaving);
+                found.reserve_destination(&next.folder, &next.mapping.local);
                 if matches!(names[&id], Name::After(other) if waiting.contains(&other)) {
                     waiting.insert(id);
                 } else {
