@@ -22,6 +22,7 @@ const REFUSED: u16 = 4001;
 const LARGEST: usize = 256 * 1024;
 /// The most messages to read, and the most items to remember, in one [`Events::settle`].
 const MANY: usize = 1000;
+const MAX_GAP_FACTOR: u32 = 12;
 const HANDSHAKE: Duration = Duration::from_secs(15);
 /// The longest wait before a connection when the last one failed to open.
 const LONGEST: Duration = Duration::from_secs(60);
@@ -251,9 +252,9 @@ impl Hint {
             self.parents = Some(BTreeSet::new());
             self.files.clear();
             self.all = false;
-            let longer = gap * (1 << self.streak.min(4)).min(12);
+            let longer = gap * (1 << self.streak.min(4)).min(MAX_GAP_FACTOR);
             self.calm = now + longer.max(took * 10);
-            self.forget = self.calm + gap * 60;
+            self.forget = self.calm + gap * (2 * MAX_GAP_FACTOR);
             self.streak += 1;
         }
     }
