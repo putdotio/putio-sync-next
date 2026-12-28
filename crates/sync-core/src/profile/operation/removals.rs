@@ -2,15 +2,16 @@
 pub(super) mod tests;
 
 use super::super::journal::{RECORDS, scope};
+use super::restore::Confirmation;
 use super::{
     Boundary, Change, Directory, Download, Goal, Operation, Outcome, Profile, ReadFailure, Rescan,
     Retry, Source, Stage, Stream, Unpublished, fetch::open_file, move_exclusive, stale, unattended,
 };
 use crate::filenames;
 use crate::folders::{
-    Bindings, Catalog, Kept, Mode, Pair, PlanItem, Poll, Reading, Seen, Settings, Stamp, Subfolder,
-    Successor, Tally, create_folders, destination_parent, first_missing, is_waiting, nonce,
-    root_was_missing, tally,
+    Bindings, Catalog, Kept, Mode, OriginalSurvey, Pair, PlanItem, Poll, Reading, Seen, Settings,
+    Stamp, Subfolder, Successor, Tally, create_folders, destination_parent, first_missing,
+    is_waiting, nonce, root_was_missing, tally,
 };
 use crate::planner::{Action, Receipt};
 use crate::profile::reads::{Digest, Purpose};
@@ -563,7 +564,51 @@ impl Profile {
             source,
             pending: &pending,
         };
-        let mut survey = self.compare(account, pair, listing, read, observe);
+        self.survey_with(account, pair, listing, read, observe, None)?
+            .ok_or_else(stale)
+    }
+
+    /// Continue a scheduled comparison, yielding while either directory walk is busy.
+    pub fn scheduled_survey(
+        &mut self,
+        account: u64,
+        pair: &str,
+        source: &Source,
+        pending: impl Fn(u64) -> bool,
+        scan: &mut crate::folders::SurveyScan,
+    ) -> io::Result<Option<Survey>> {
+        scan.bind(&source.catalog, pair);
+        let result = self.survey_with(
+            account,
+            pair,
+            Listing {
+                source,
+                pending: &pending,
+            },
+            || Ok(source.clone()),
+            |_| Ok(()),
+            Some(scan),
+        );
+        if !matches!(result, Ok(None)) {
+            *scan = Default::default();
+        }
+        result
+    }
+
+    fn survey_with(
+        &mut self,
+        account: u64,
+        pair: &str,
+        listing: Listing<'_>,
+        read: impl Fn() -> io::Result<Source>,
+        observe: impl FnMut(Boundary) -> io::Result<()>,
+        scan: Option<&mut crate::folders::SurveyScan>,
+    ) -> io::Result<Option<Survey>> {
+        let mut survey = match self.compare(account, pair, listing, read, observe, scan) {
+            Ok(None) => return Ok(None),
+            Ok(Some(survey)) => Ok(survey),
+            Err(error) => Err(error),
+        };
         if !survey.as_ref().is_ok_and(|s| s.again || s.checking) {
             self.reads.end_sweep(account, pair);
         }
@@ -571,7 +616,7 @@ impl Profile {
             let stuck = std::mem::take(&mut survey.stuck).into_iter();
             survey.stuck = stuck.map(|(id, error)| (id, unattended(error))).collect();
         }
-        survey.map_err(unattended)
+        survey.map(Some).map_err(unattended)
     }
 
     fn survey_reads(
@@ -597,39 +642,93 @@ impl Profile {
         listing: Listing<'_>,
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<Survey> {
+        mut background: Option<&mut crate::folders::SurveyScan>,
+    ) -> io::Result<Option<Survey>> {
         self.running()?;
         let Listing { source, pending } = listing;
         let catalog = &source.catalog;
         if catalog.account() != account {
             return Err(stale());
         }
-        let mut scan = self.poll_file(catalog, pair, None, (false, true))?;
+        let Some(mut scan) = self.poll_with(
+            catalog,
+            pair,
+            None,
+            (false, true),
+            background.as_deref_mut(),
+        )?
+        else {
+            return Ok(None);
+        };
         if scan.mode != Mode::Download {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }
         let key = scope(&scan.baseline.directory, &scan.identity)?;
-        let Undone {
-            changed,
-            reading,
-            unread,
-            stuck,
-        } = self.undo_interrupted(&key)?;
-        if reading {
-            // A file of an interrupted update can be in private storage, so nothing else here can
-            // tell what the user did.
-            return Ok(Survey {
-                next: unread.into_iter().map(Next::Resume).collect(),
-                undoing: true,
+        // poll_with has checked the binding and generation, clearing any old
+        // confirmation on invalidation. Never run the first poll's work twice.
+        let original = background.as_deref_mut().and_then(|s| s.confirming.take());
+        let (mut scan, stuck, confirmation) = if let Some(original) = original {
+            if original.scan.scope != scan.scope
+                || original.scan.baseline.directory != scan.baseline.directory
+            {
+                return Err(stale());
+            }
+            (
+                original.scan,
+                original.stuck,
+                Confirmation::Checked(Box::new(scan)),
+            )
+        } else {
+            let Undone {
+                changed,
+                reading,
+                unread,
                 stuck,
-                ..Survey::default()
-            });
-        }
-        if changed {
-            self.reads.end_sweep(account, pair);
-            scan = self.poll_file(catalog, pair, None, (false, true))?;
-        }
-        let mut scan = self.survey_reads(catalog, pair, &key, scan)?;
+            } = self.undo_interrupted(&key)?;
+            if reading {
+                // A file of an interrupted update can be in private storage, so nothing else here can
+                // tell what the user did.
+                return Ok(Some(Survey {
+                    next: unread.into_iter().map(Next::Resume).collect(),
+                    undoing: true,
+                    stuck,
+                    ..Survey::default()
+                }));
+            }
+            if changed {
+                self.reads.end_sweep(account, pair);
+                let Some(fresh) = self.poll_with(
+                    catalog,
+                    pair,
+                    None,
+                    (false, true),
+                    background.as_deref_mut(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                scan = fresh;
+            }
+            let scan = self.survey_reads(catalog, pair, &key, scan)?;
+            let confirmation = match background {
+                None => Confirmation::Direct,
+                Some(worker) if self.journal.can_resume(&key) && scan.needs_confirmation() => {
+                    let Some(again) =
+                        self.poll_with(catalog, pair, None, (false, true), Some(worker))?
+                    else {
+                        worker.confirming = Some(Box::new(OriginalSurvey { scan, stuck }));
+                        return Ok(None);
+                    };
+                    Confirmation::Checked(Box::new(again))
+                }
+                Some(_) => Confirmation::Unneeded,
+            };
+            (scan, stuck, confirmation)
+        };
+        let checked_at = match confirmation {
+            Confirmation::Checked(_) => Some(self.runtime()?.0),
+            _ => None,
+        };
         let renewed = self.journal.renewed(&key, catalog);
         let more = self.journal.mark(&key, &renewed)?;
         let mut successors = renewed.successors;
@@ -646,11 +745,28 @@ impl Profile {
         scan.shared = self
             .journal
             .hold_shared(&key, catalog, &gone, &mut scan.items);
-        let removed = self.record_removals(&key, &scan, &listing, &gone, &read, &mut observe)?;
+        // A predecessor or interrupted download may just have changed the
+        // baseline. Get fresh evidence for that baseline on the next turn.
+        let recheck = match checked_at {
+            Some(cursor) => self.runtime()?.0 != cursor,
+            None => false,
+        };
+        let removed = if recheck {
+            None
+        } else {
+            self.record_removals(
+                &key,
+                (&scan, confirmation),
+                &listing,
+                &gone,
+                &read,
+                &mut observe,
+            )?
+        };
         let moved = self.move_files(&key, &mut scan, &listing, &read, &mut observe)?;
         let mut kept = std::mem::take(&mut scan.moves.kept);
         let mut survey = Survey {
-            again: again || more || !moved.is_empty() || unfit.dropped,
+            again: recheck || again || more || !moved.is_empty() || unfit.dropped,
             outdated: unfit.running.keys().cloned().collect(),
             stuck,
             checking: scan.checking || scan.items.iter().any(|i| i.action == Action::Checking),
@@ -752,7 +868,7 @@ impl Profile {
             || !survey.outdated.is_empty());
         survey.tally = Some(tally(&scan, catalog, &offered, settled, &mut kept));
         survey.kept = kept;
-        Ok(survey)
+        Ok(Some(survey))
     }
 
     /// How many bytes this download still needs.

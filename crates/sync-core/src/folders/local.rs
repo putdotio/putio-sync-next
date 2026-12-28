@@ -370,7 +370,7 @@ thread_local! {
 
 static BEFORE_READ: std::sync::OnceLock<fn(&File)> = std::sync::OnceLock::new();
 
-/// Let the lab hold a file read on the thread that checks the bytes.
+/// Let the lab hold a file read or a walk of an already opened directory.
 pub fn before_read(call: fn(&File)) {
     let _ = BEFORE_READ.set(call);
 }
@@ -1300,7 +1300,11 @@ pub(super) fn walk(
         Some(stage) if stage.id.inode == dir.metadata()?.ino() => stage.id == identity(dir)?,
         _ => false,
     };
-    for entry in Dir::read_from(dir)? {
+    let entries = Dir::read_from(dir)?;
+    if let Some(call) = BEFORE_READ.get() {
+        call(dir);
+    }
+    for entry in entries {
         let entry = entry?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
         if name == "."
