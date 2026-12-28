@@ -1315,10 +1315,15 @@ fn publish(
         if stale() {
             return Ok(false);
         }
-        profile.commit_download(source, request, stale, observe)
+        profile.commit_download(source, request, stale, |step| {
+            if step == Boundary::Installed {
+                Point::Installed.record(1);
+            }
+            observe(step)
+        })
     })();
     match &result {
-        Ok(true) => Point::Published,
+        Ok(true) => Point::CommitReturned,
         Ok(false) => Point::Deferred,
         Err(_) => Point::Failed,
     }

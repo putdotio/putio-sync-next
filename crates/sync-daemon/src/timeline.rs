@@ -14,7 +14,8 @@ pub enum Point {
     Continue,
     Download,
     Deferred,
-    Published,
+    Installed,
+    CommitReturned,
     Failed,
 }
 

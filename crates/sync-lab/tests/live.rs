@@ -600,8 +600,28 @@ fn timeline_distinguishes_background_checks_and_deferred_publication() -> io::Re
             r#"{{"type":"file_create","value":{{"id":{id},"parent_id":{parent}}}}}"#
         )));
     };
+    let mut quiet = false;
     let end = case.run(|step| match step {
-        Step::Quiet => notify("Film.mkv"),
+        Step::Quiet => {
+            case.cloud.take_requests();
+            quiet = true;
+            notify("Film.mkv");
+        }
+        Step::Upload if quiet => {
+            // The daemon asks for the account after consuming every page of the full listing.
+            let mut listed = 0;
+            let mut finished = false;
+            sync_lab::installed::wait("background listing did not finish", || {
+                for line in case.cloud.take_requests() {
+                    if line.starts_with("GET /v2/files/list?") {
+                        listed += 1;
+                    }
+                    finished |= listed == 3 && line.starts_with("GET /v2/account/info?");
+                }
+                Ok(finished && case.cloud.open() == 0)
+            })
+            .unwrap();
+        }
         Step::Unasked => {
             case.cloud.hold();
             notify("noticed.bin");
@@ -622,6 +642,9 @@ fn timeline_distinguishes_background_checks_and_deferred_publication() -> io::Re
         .find(|line| line.starts_with("Timeline ms:"))
         .unwrap();
     assert!(!trace.contains("noticed.bin") && !trace.contains("Film.mkv"));
+    if let Some((before, _)) = trace.split_once("CommitReturned") {
+        assert!(before.contains("Installed"), "{trace}");
+    }
     let mut rest = trace.as_str();
     for expected in [
         "arrived +",
@@ -636,7 +659,7 @@ fn timeline_distinguishes_background_checks_and_deferred_publication() -> io::Re
         "Deferred",
         "Targeted",
         "List",
-        "Published",
+        "Installed",
     ] {
         rest = rest
             .split_once(expected)
