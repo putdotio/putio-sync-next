@@ -29,6 +29,10 @@ pub(super) const NEWER: &str =
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Boundary {
+    #[cfg(test)]
+    StartingConfig,
+    #[cfg(test)]
+    RecoveringConfig,
     Migrating,
     SchemaCommitted,
     Migrated,
@@ -542,7 +546,7 @@ pub(super) fn saved_stop_pinned(
     pin: super::ProfilePin,
     change: Option<bool>,
 ) -> io::Result<super::SavedStop> {
-    let owner = super::own_pinned(root, pin)?;
+    let (owner, _directory) = super::own_pinned(root, pin)?;
     check_file(&root.join("owner.lock"), &owner.metadata()?)?;
     if !exists(&root.join("runtime.sqlite"))? {
         return Err(pinned_changed());

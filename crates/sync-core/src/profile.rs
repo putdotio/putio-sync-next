@@ -15,6 +15,8 @@ mod edits;
 mod journal;
 mod operation;
 mod reads;
+mod recovery;
+use recovery::ConfigFiles;
 mod review;
 pub(crate) use edits::unwritten;
 pub use journal::{Boundary, Deadlines, MediaTicket, limit_wait};
@@ -112,8 +114,12 @@ pub fn replace(root: &Path, name: &str, text: &str) -> io::Result<()> {
 }
 
 fn read(path: &Path, limit: u64) -> io::Result<String> {
-    let mut text = String::new();
     let file = open_regular(path).map_err(|error| name_closed(path, error))?;
+    read_text(file, limit)
+}
+
+fn read_text(file: File, limit: u64) -> io::Result<String> {
+    let mut text = String::new();
     let mut file = file.take(limit + 1);
     file.read_to_string(&mut text)?;
     if file.limit() == 0 {
@@ -211,7 +217,7 @@ fn pinned_changed() -> io::Error {
 }
 
 /// Become the only owner of the pinned profile before it is read or changed.
-fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<File> {
+fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<(File, File)> {
     let directory = openat(
         CWD,
         root,
@@ -259,7 +265,7 @@ fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<File> {
     }
     lock(&file)?;
     journal::check_pinned(root, pin)?;
-    Ok(file)
+    Ok((file, directory))
 }
 
 /// A cause that stays until the user changes something.
@@ -469,26 +475,6 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn start_new(root: &Path, lock: &File) -> io::Result<()> {
-    let staged = root.join("config.new");
-    if exists(&staged)? {
-        fs::remove_file(&staged)?;
-    }
-    let config = root.join("config.toml");
-    if exists(&config)? {
-        return Ok(());
-    }
-    if lock.metadata()?.len() != 0
-        || exists(&root.join("runtime.sqlite"))?
-        || exists(&root.join("config.pending"))?
-    {
-        return Err(missing());
-    }
-    write_new(&staged, DEFAULT_CONFIG)?;
-    renameat_with(CWD, &staged, CWD, &config, RenameFlags::NOREPLACE)?;
-    File::open(root)?.sync_all()
-}
-
 fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
     let (kib, span, doc) = limit::parse(text)?;
     Ok((kib, span, folders::accounts(doc.as_table())?))
@@ -604,21 +590,23 @@ impl Profile {
         pin: ProfilePin,
         observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let lock = own_pinned(root, pin)?;
-        Self::open_locked(root, lock, observe, Some(pin))
+        let (lock, directory) = own_pinned(root, pin)?;
+        Self::open_locked(root, lock, observe, Some((pin, &directory)))
     }
 
     fn open_locked(
         root: &Path,
         lock: File,
-        observe: impl FnMut(Boundary) -> io::Result<()>,
-        pin: Option<ProfilePin>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        pinned: Option<(ProfilePin, &File)>,
     ) -> io::Result<Self> {
+        let pin = pinned.map(|(pin, _)| pin);
+        let files = ConfigFiles::new(root, pinned.map(|(_, directory)| directory));
         if let Some(pin) = pin {
             journal::check_pinned(root, pin)?;
         }
         let broken = || damaged("Invalid checkpoint.");
-        let record = read(&root.join("sync.db"), MAX_DB);
+        let record = files.read("sync.db", MAX_DB);
         let (revision, active, bindings, prepared, staged_inode, left) = match record {
             Ok(record) => {
                 let (revision, active) = record.split_once('\n').ok_or_else(broken)?;
@@ -646,8 +634,10 @@ impl Profile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(pin) = pin {
                     journal::check_pinned(root, pin)?;
+                    #[cfg(test)]
+                    observe(Boundary::StartingConfig)?;
                 }
-                start_new(root, &lock)?;
+                files.start_new(&lock)?;
                 (
                     0,
                     String::new(),
@@ -668,10 +658,10 @@ impl Profile {
         };
         // A previous rename can be visible even though syncing the directory failed.
         #[cfg(target_os = "linux")]
-        if let Err(error) = bindings.confirm_serials(|| File::open(root)?.sync_all()) {
+        if let Err(error) = bindings.confirm_serials(|| files.sync()) {
             let _ = writeln!(io::stderr(), "Cannot confirm SMB checkpoint: {error}");
         }
-        let journal = journal::Journal::open(root, lock, observe, pin)?;
+        let journal = journal::Journal::open(root, lock, &mut observe, pin)?;
         journal.check_bindings(revision, &bindings)?;
         let held = journal.runtime()?.1;
         let mut profile = Self {
@@ -693,42 +683,57 @@ impl Profile {
             limits: folders::Limits::SHIPPED,
             edits: edits::Edits::new(root),
         };
-        let pending = root.join("config.pending");
-        let mut conflict = pending.try_exists()?;
+        #[cfg(test)]
+        if pin.is_some() {
+            observe(Boundary::RecoveringConfig)?;
+        }
+        let mut conflict = files.pending()?;
         if conflict {
-            let kept = read(&pending, MAX_CONFIG);
-            let metadata = fs::symlink_metadata(&pending);
+            let kept = files.read("config.pending", MAX_CONFIG);
+            let metadata = files.pending_inode();
             let readable = kept.is_ok() && metadata.is_ok();
             // Even an exact match can be the editor's only copy after an exchange.
             let known = |text: String| {
                 text == profile.active
-                    || profile.unchanged(&text)
+                    || files.config().is_ok_and(|config| config == text)
                     || (prepared.as_ref().is_some_and(|(next, _)| text == *next)
                         && metadata
                             .as_ref()
-                            .is_ok_and(|meta| Some(meta.ino()) == staged_inode))
+                            .is_ok_and(|inode| Some(*inode) == staged_inode))
             };
             if kept.is_ok_and(known) {
-                fs::remove_file(pending)?;
+                files.remove("config.pending")?;
                 conflict = false;
             } else if profile.revision == 0 {
                 return Err(lasting(CONFLICT));
             } else if readable && prepared.is_some() {
-                profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
+                profile.persist_at(
+                    &files,
+                    profile.revision,
+                    &profile.active,
+                    &profile.bindings,
+                    None,
+                )?;
             }
         }
         if let Some((text, bindings)) = prepared
             && !conflict
-            && let Ok(config) = profile.config()
+            && let Ok(config) = files.config()
         {
             if config == text {
-                profile.commit(text, bindings)?;
+                profile.commit_at(&files, text, bindings)?;
             } else {
-                profile.persist(profile.revision, &profile.active, &profile.bindings, None)?;
+                profile.persist_at(
+                    &files,
+                    profile.revision,
+                    &profile.active,
+                    &profile.bindings,
+                    None,
+                )?;
             }
         }
         if profile.revision == 0 {
-            let text = profile.config()?;
+            let text = files.config()?;
             let (limit, _, accounts) = parse(&text)
                 .map_err(|error| lasting(format!("Sync cannot use config.toml. {error}")))?;
             let initial = if accounts.is_empty() {
@@ -736,11 +741,14 @@ impl Profile {
             } else {
                 format!("{LIMIT} = {limit}\n")
             };
-            profile.commit(initial, Bindings::default())?;
+            profile.commit_at(&files, initial, Bindings::default())?;
         }
         profile.end_restores_elsewhere()?;
         let scopes = profile.bindings.scopes()?;
         profile.journal.digests().keep(&scopes)?;
+        if let Some(pin) = pin {
+            journal::check_pinned(root, pin)?;
+        }
         Ok(profile)
     }
 
@@ -772,10 +780,7 @@ impl Profile {
     }
 
     fn config(&self) -> io::Result<String> {
-        read(&self.root.join("config.toml"), MAX_CONFIG).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => missing(),
-            _ => error,
-        })
+        ConfigFiles::new(&self.root, None).config()
     }
 
     pub fn current(&self) -> io::Result<(u64, u32)> {
@@ -784,6 +789,23 @@ impl Profile {
 
     fn persist(
         &self,
+        revision: u64,
+        text: &str,
+        bindings: &Bindings,
+        prepared: Option<(String, Bindings, u64)>,
+    ) -> io::Result<()> {
+        self.persist_at(
+            &ConfigFiles::new(&self.root, None),
+            revision,
+            text,
+            bindings,
+            prepared,
+        )
+    }
+
+    fn persist_at(
+        &self,
+        files: &ConfigFiles<'_>,
         revision: u64,
         text: &str,
         bindings: &Bindings,
@@ -807,7 +829,7 @@ impl Profile {
                 "Reduce the number or depth of folder pairs.",
             ));
         }
-        replace(&self.root, "sync.db", &record)?;
+        files.checkpoint(&record)?;
         #[cfg(target_os = "linux")]
         bindings.confirm_serials(|| Ok(()))?;
         Ok(())
@@ -839,6 +861,16 @@ impl Profile {
     }
 
     fn commit(&mut self, text: String, bindings: Bindings) -> io::Result<()> {
+        let root = self.root.clone();
+        self.commit_at(&ConfigFiles::new(&root, None), text, bindings)
+    }
+
+    fn commit_at(
+        &mut self,
+        files: &ConfigFiles<'_>,
+        text: String,
+        bindings: Bindings,
+    ) -> io::Result<()> {
         self.journal.check_settings(&self.active, &text)?;
         self.journal.check_bindings(self.revision, &bindings)?;
         self.end_restores_elsewhere()?;
@@ -847,7 +879,7 @@ impl Profile {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Revision exhausted."))?;
         bindings.check(&parse(&text)?.2)?;
-        self.persist(revision, &text, &bindings, None)?;
+        self.persist_at(files, revision, &text, &bindings, None)?;
         self.reads.retain(|account, name| {
             let root = bindings.active(account, name);
             root.is_some() && root == self.bindings.root(account, name)
@@ -1714,6 +1746,94 @@ fn a_file_without_permission_is_named_without_a_system_error() -> io::Result<()>
 mod tests {
     use super::SavePhase::{Checked, Exchanged, Staged};
     use super::*;
+
+    fn swap_during_open(at: Boundary, prepared: bool) -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("profile");
+        let moved = dir.path().join("moved");
+        let other = dir.path().join("other");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other)?;
+        if at == Boundary::StartingConfig {
+            fs::write(root.join("owner.lock"), "")?;
+            fs::write(other.join("config.new"), "other settings")?;
+        } else {
+            fs::write(root.join("config.toml"), ORIGINAL)?;
+            let mut profile = Profile::open(&root)?;
+            if prepared {
+                let crash = profile.set_limit(1, 3, |_| Err(io::Error::other("process exit")));
+                assert_eq!(crash.unwrap_err().to_string(), "process exit");
+            } else {
+                fs::write(root.join("config.pending"), ORIGINAL)?;
+            }
+            fs::write(other.join("config.pending"), ORIGINAL)?;
+            fs::write(other.join("config.toml"), PROPOSED)?;
+            fs::write(other.join("sync.db"), "other checkpoint")?;
+            fs::write(other.join("sync.db.new"), "other staging")?;
+        }
+        let folder = root.metadata()?;
+        let owner = root.join("owner.lock").metadata()?;
+        let pin = ProfilePin {
+            profile_dev: folder.dev(),
+            profile_ino: folder.ino(),
+            lock_dev: owner.dev(),
+            lock_ino: owner.ino(),
+        };
+        let result = Profile::open_with_pinned(&root, pin, |phase| {
+            if phase == at {
+                fs::rename(&root, &moved)?;
+                fs::rename(&other, &root)?;
+            }
+            Ok(())
+        });
+        assert!(moved.exists());
+        if at == Boundary::StartingConfig {
+            assert!(!root.join("config.toml").try_exists()?);
+            assert_eq!(
+                fs::read_to_string(moved.join("config.toml"))?,
+                DEFAULT_CONFIG
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("config.new"))?,
+                "other settings"
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(root.join("sync.db"))?,
+                "other checkpoint"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("sync.db.new"))?,
+                "other staging"
+            );
+            assert_eq!(fs::read_to_string(root.join("config.pending"))?, ORIGINAL);
+            assert_eq!(
+                fs::read_to_string(moved.join("sync.db"))?,
+                format!("1\n{ORIGINAL}")
+            );
+            assert!(!moved.join("config.pending").try_exists()?);
+        }
+        assert_eq!(
+            result.err().expect("profile moved").to_string(),
+            pinned_changed().to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_config_start_survives_a_swap() -> io::Result<()> {
+        swap_during_open(Boundary::StartingConfig, false)
+    }
+
+    #[test]
+    fn pinned_config_recovery_survives_a_swap() -> io::Result<()> {
+        swap_during_open(Boundary::RecoveringConfig, true)
+    }
+
+    #[test]
+    fn pinned_config_cleanup_survives_a_swap() -> io::Result<()> {
+        swap_during_open(Boundary::RecoveringConfig, false)
+    }
 
     #[test]
     fn only_an_empty_profile_receives_default_settings() -> io::Result<()> {
