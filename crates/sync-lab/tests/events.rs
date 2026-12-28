@@ -137,6 +137,59 @@ impl Case {
 }
 
 #[test]
+fn a_second_batch_during_a_listing_delays_only_affected_publications() -> io::Result<()> {
+    let case = Case::new()?;
+    let cloud = &case.lab.cloud;
+    let parent = case.remotes[0];
+    let tell = |id| {
+        let value = format!(r#"{{"id":{id},"parent_id":{parent}}}"#);
+        cloud.tell(message("file_create", &value));
+    };
+    let deadline = Duration::from_secs(10);
+    let (listed, release) = cloud.hold_listing(parent);
+    let early = case.add(0, "early");
+    case.add(0, "unaffected");
+    let start = Instant::now();
+    tell(early);
+    listed.recv_timeout(deadline).map_err(io::Error::other)?;
+    let snapshot = start.elapsed();
+    assert_eq!(case.listed(), [1, 0]);
+    let late = case.add(0, "late");
+    tell(early);
+    tell(late);
+    let (sent, heard) = std::sync::mpsc::channel();
+    cloud.tell(Frame::Barrier(sent));
+    heard.recv_timeout(QUIET).map_err(io::Error::other)?;
+    let (again, resume) = cloud.hold_listing(parent);
+    drop(release);
+    let requested = |id| {
+        let path = format!("/files/{id}/download");
+        wait("no download request", || {
+            Ok(cloud
+                .take_requests()
+                .iter()
+                .any(|line| line.contains(&path)))
+        })?;
+        Ok::<_, io::Error>(start.elapsed())
+    };
+    let fetched = requested(early)?;
+    again.recv_timeout(deadline).map_err(io::Error::other)?;
+    let second = start.elapsed();
+    case.arrives(0, "unaffected")?;
+    assert!(!case.locals[0].join("early").try_exists()?);
+    assert!(!case.locals[0].join("late").try_exists()?);
+    drop(resume);
+    let next = requested(late)?;
+    case.arrives(0, "early")?;
+    case.arrives(0, "late")?;
+    eprintln!(
+        "list {snapshot:?}, early request {fetched:?}, relist {second:?}, late request {next:?}, both published by {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
 fn a_new_file_arrives_without_a_command_and_only_its_folder_is_listed() -> io::Result<()> {
     let case = Case::new()?;
     let id = case.add(0, "new.mkv");

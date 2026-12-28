@@ -1353,6 +1353,49 @@ fn films() -> folders::Pair {
 }
 
 #[test]
+fn a_follow_up_after_three_quiet_minutes_gets_a_fresh_check_within_ten_seconds() {
+    for quiet in [360, 180] {
+        let (first, second) = listings_after(Duration::from_secs(quiet));
+        assert!(
+            second - first <= Duration::from_secs(10),
+            "after {quiet}s quiet: first listing {first:?}, next listing {second:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+fn listings_after(quiet: Duration) -> (Duration, Duration) {
+    let schedule = Schedule::SHIPPED;
+    let settle = schedule.events.unwrap().settle;
+    let mut pair = Pair::new(films());
+    let mut now = pair.check;
+    pair.checked(now, now, schedule, false);
+    // Opening the connection and three separate changes in the same pair.
+    for parents in [
+        None,
+        Some([1].into()),
+        Some([1].into()),
+        Some([1, 2].into()),
+    ] {
+        now += settle;
+        pair.hint.note(now, parents);
+        now = now.max(pair.next_check(now));
+        pair.checked(now, now, schedule, true);
+    }
+    let created = now + quiet;
+    let listed = created + settle;
+    pair.hint.note_files(listed, Some([2].into()), [3].into());
+    assert!(pair.next_check(listed) <= listed);
+    // A second creation misses the snapshot while the response is in flight.
+    let took = Duration::from_millis(100);
+    pair.checked(listed, listed + took, schedule, true);
+    let batch = listed + settle;
+    pair.hint.note_files(batch, Some([2].into()), [4].into());
+    let retry = batch.max(pair.next_check(listed + took * 2));
+    (listed - created, retry - created)
+}
+
+#[test]
 fn messages_leave_the_full_check_and_local_retries_on_time() {
     let mut pair = Pair::new(films());
     let start = pair.check;
