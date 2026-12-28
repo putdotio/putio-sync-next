@@ -1157,10 +1157,16 @@ impl Root {
             if found != path {
                 parents.push(nearest.clone());
             }
-            // A folder on another drive below the changed parent does not disappear.
-            let hides = |parent: &Identity| parent.volume() == self.id.volume();
+            // A recreated mount directory can be shared above both drives. Once inside
+            // the missing drive, even a nested mount can be hidden by its return.
+            let above_drive = |parent: &Identity, root: &Identity| {
+                matches!((parent.volume(), root.volume()), (Some(a), Some(b)) if a != b)
+            };
             for (old, now) in saved.parents.iter().zip(&parents).skip(1) {
-                if old != now && hides(now) && self.parents.contains(now) {
+                if above_drive(old, &saved.id) && above_drive(now, &self.id) {
+                    continue;
+                }
+                if old != now && self.parents.contains(now) {
                     if found == path && nearest == saved.id {
                         match binding.inspect(path, profile) {
                             Ok(_) => return Ok(Location::Separate),

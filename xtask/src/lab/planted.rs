@@ -305,7 +305,7 @@ const BUGS: &[Bug] = &[
         breaks: SEPARATE,
         name: "a sibling can download under a replaced parent",
         file: LOCAL,
-        from: "if old != now && hides(now) && self.parents.contains(now) {",
+        from: "if old != now && self.parents.contains(now) {",
         to: "if false && old != now && self.parents.contains(now) {",
         catch: Catch::Test("add", "add_waits_for_a_replaced_parent"),
     },

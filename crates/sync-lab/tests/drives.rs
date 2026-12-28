@@ -657,8 +657,104 @@ fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Res
         matches!(&hidden, Answer::Refused(Refusal::OtherPair { .. })),
         "{hidden:?}"
     );
+    let _nested = connect("first/nested")?;
+    let nested = ask(&daemon, shows, &mounts.join("first/nested/shows"))?;
+    assert!(
+        matches!(&nested, Answer::Refused(Refusal::OtherPair { .. })),
+        "expected a refusal under the missing mount"
+    );
     add(&daemon, docs, &mounts.join("second/docs"))?;
     daemon.kill()
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_returning_drive_resumes_only_its_missing_bytes() -> io::Result<()> {
+    let mut case = Case::new(Kind::Ext4, Place::Folder)?;
+    let second = Drive::new(Kind::Ext4)?;
+    let docs = second.top().join("docs");
+    let cloud = &case.lab.cloud;
+    let ranges = || {
+        cloud
+            .take_requests()
+            .into_iter()
+            .filter_map(|line| {
+                line.strip_prefix("GET https://s1.put.io/download/")
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    cloud.take_requests();
+    let (movie, remote, note) = cloud.library(|library| {
+        let remote = library.folder(0, "Docs");
+        (
+            library.file(case.remote, "movie", 500_000),
+            remote,
+            library.file(remote, "note", 300),
+        )
+    });
+    let expected = cloud.library(|library| library.bytes(movie))?;
+    let film = case.local.join("movie");
+    cloud.hold();
+    let daemon = case.start()?;
+    let stage = || -> io::Result<Option<PathBuf>> {
+        for dir in fs::read_dir(&case.local)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(dir.path())? {
+                let path = file?.path();
+                if path.extension().is_some_and(|ext| ext == "stage") && path.metadata()?.len() > 0
+                {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
+    };
+    wait("no partial download", || stage().unwrap().is_some());
+    daemon.kill()?;
+    cloud.release();
+    let partial = stage()?.expect("the partial download survived the kill");
+    let inode = partial.metadata()?.ino();
+    let prefix = fs::read(&partial)?;
+    let offset = prefix.len();
+    assert!((1..expected.len()).contains(&offset));
+    assert_eq!(prefix, expected[..offset]);
+    assert_eq!(ranges(), [format!("{movie} bytes=0-")]);
+    assert!(!film.try_exists()?);
+    case.drive.disconnect()?;
+    let daemon = case.start()?;
+    add(&daemon, remote, &docs)?;
+    wait("second drive stalled", || docs.join("note").exists());
+    assert_eq!(
+        fs::read(docs.join("note"))?,
+        cloud.library(|lib| lib.bytes(note))?
+    );
+    assert_eq!(ranges(), [format!("{note} bytes=0-")]);
+    assert!(fs::read_dir(&case.drive.at)?.next().is_none());
+
+    case.drive.connect(&case.drive.image.clone(), None)?;
+    wait("movie did not resume", || film.exists());
+    assert_eq!(film.metadata()?.ino(), inode);
+    assert_eq!(fs::read(&film)?, expected);
+    daemon.kill()?;
+    assert_eq!(ranges(), [format!("{movie} bytes={offset}-")]);
+    let daemon = case.start()?;
+    wait("both pairs checked after restart", || {
+        let status = daemon.call(Command::Snapshot).unwrap();
+        status.folders.is_some_and(|folders| {
+            folders.pairs.len() == 2
+                && folders.pairs.iter().all(|pair| {
+                    pair.downloads.is_none() && pair.state == Some(sync_client::State::UpToDate)
+                })
+        })
+    });
+    daemon.kill()?;
+    assert_eq!(ranges(), Vec::<String>::new());
+    assert_eq!(film.metadata()?.ino(), inode);
+    Ok(())
 }
 
 #[test]
