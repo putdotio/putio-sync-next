@@ -260,16 +260,12 @@ impl Pair {
         !self.next.is_empty() && self.current_plan()
     }
 
-    // Retrying a failed comparison can move files and discard stages before publication.
-    // A full check for an unknown ID alone leaves the listed items safe to compare.
+    // Only a change affecting the root holds the entire retry. The survey checks
+    // individual files, including pending downloads absent from this listing.
     fn next_survey(&self, hints: Option<&Hints>) -> Option<Instant> {
         let at = self.survey.filter(|_| self.fresh())?;
-        if self.surveys.reason.is_some() {
-            let catalog = &self.source.as_ref()?.catalog;
-            let known = |id| id == self.settings.remote || catalog.holds(id);
-            if self.hint.affects(known) || hints.is_some_and(|queue| queue.affects(known)) {
-                return None;
-            }
+        if self.surveys.reason.is_some() && self.affected(self.settings.remote, hints) {
+            return None;
         }
         Some(at)
     }
@@ -871,10 +867,11 @@ impl Downloads {
         account: u64,
         runtime: &Runtime,
     ) -> io::Result<bool> {
+        let hints = self.hints.clone();
         let Some((name, pair)) = self.due_survey(now) else {
             return Ok(false);
         };
-        let outdated = survey(name, pair, profile, account);
+        let outdated = survey(name, pair, profile, account, hints.as_ref());
         let crossed = pair.current_plan() && pair.check <= Instant::now();
         self.cancel(|worker| outdated.contains(&worker.request));
         // A long comparison can consume the entire interval. Give this turn its one
@@ -1277,14 +1274,21 @@ fn active(deadline: io::Result<Option<SystemTime>>, now: SystemTime) -> bool {
 }
 
 /// Compare the folders, and return the running downloads that put.io no longer lists.
-fn survey(name: &str, pair: &mut Pair, profile: &mut Profile, account: u64) -> Vec<String> {
+fn survey(
+    name: &str,
+    pair: &mut Pair,
+    profile: &mut Profile,
+    account: u64,
+    hints: Option<&Hints>,
+) -> Vec<String> {
     pair.survey = None;
     pair.reading = false;
     let Some(source) = &pair.source else {
         return Vec::new();
     };
+    let pending = |id| pair.affected(id, hints);
     let read = || Ok(source.clone());
-    match profile.survey(account, name, source, read, |_| Ok(())) {
+    match profile.survey_with_pending(account, name, source, pending, read, |_| Ok(())) {
         Ok(survey) => {
             pair.plan = Plan::Ready;
             pair.surveys = Backoff::default();
@@ -1714,7 +1718,7 @@ fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
     let pair = downloads.pairs.get_mut("films").unwrap();
     pair.source = Some(source);
     pair.check = Instant::now() + SHORT;
-    survey("films", pair, &mut profile, 7);
+    survey("films", pair, &mut profile, 7, None);
     assert!(pair.next.is_empty());
     let mut snapshot = super::glance(&profile, Some(&new), None, None)?;
     let warning = downloads.show(&profile, &mut snapshot);
@@ -1854,7 +1858,7 @@ fn a_comparison_retry_waits_only_for_changes_to_known_items() -> io::Result<()> 
 }
 
 #[test]
-fn unplaced_ids_allow_a_retry_until_a_listed_file_or_everything_changes() -> io::Result<()> {
+fn a_listed_file_with_a_pending_update_leaves_other_files_a_retry() -> io::Result<()> {
     use folders::{Catalog, Entry, FileId};
 
     let mut pair = Pair::new(folders::Pair {
@@ -1880,8 +1884,10 @@ fn unplaced_ids_allow_a_retry_until_a_listed_file_or_everything_changes() -> io:
         assert_eq!(pair.next_survey(None), Some(retry));
     }
     pair.hint.note_files(start, None, [2].into());
-    assert_eq!(pair.next_survey(None), None);
+    assert!(pair.affected(2, None));
+    assert_eq!(pair.next_survey(None), Some(retry));
     pair.checked(start, retry, schedule, true);
+    assert!(!pair.affected(2, None));
     assert_eq!(pair.next_survey(None), Some(retry));
     pair.hint.note(retry, None);
     assert_eq!(pair.next_survey(None), None);
@@ -2292,7 +2298,7 @@ pub(super) fn exercise_pairs(
         pair.source = Some(source.clone());
         let now = Instant::now();
         pair.checked(now, now, schedule, false);
-        survey(name, pair, &mut profile, 7);
+        survey(name, pair, &mut profile, 7, None);
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
     }
     let moving = matches!(noise, Noise::Move);
@@ -2313,7 +2319,7 @@ pub(super) fn exercise_pairs(
             continue;
         }
         assert!(!base.join(name).join("first").exists());
-        survey(name, pair, &mut profile, 7);
+        survey(name, pair, &mut profile, 7, None);
         assert!(matches!(pair.next.front(), Some(Next::Resume(_))));
     }
     if moving {
@@ -2463,7 +2469,7 @@ pub(super) fn exercise_queued_download(
     std::fs::rename(&local, &away)?;
     let (name, pair) = downloads.due_survey(Instant::now()).unwrap();
     pair.surveys.failures = 5;
-    assert!(survey(name, pair, profile, 7).is_empty());
+    assert!(survey(name, pair, profile, 7, None).is_empty());
     let retry = pair.surveys.until.unwrap();
     let full = pair.check;
     for _ in 0..2 {

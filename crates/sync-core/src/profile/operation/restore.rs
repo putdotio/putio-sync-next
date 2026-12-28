@@ -107,12 +107,13 @@ impl Profile {
         scan: &Poll,
         catalog: &Catalog,
         moving: &BTreeSet<u64>,
+        pending: &dyn Fn(u64) -> bool,
     ) -> io::Result<()> {
         let root = scan.baseline.directory.parent;
         let restoring = self.journal.restoring_by(key, catalog.age);
         let ended = |id: &u64| !catalog.inside(root, *id) || scan.returned.contains(id);
         let ended = restoring.filter(|id| !moving.contains(id)).filter(ended);
-        let ended: Vec<_> = ended.collect();
+        let ended: Vec<_> = ended.filter(|id| !pending(*id)).collect();
         self.journal.end_restores(key, &ended)
     }
 
@@ -123,17 +124,20 @@ impl Profile {
         &mut self,
         key: &[u8],
         scan: &Poll,
-        source: &Source,
+        listing: &super::removals::Listing<'_>,
         gone: &Gone,
         read: &impl Fn() -> io::Result<Source>,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Option<Operation>> {
-        let catalog = &source.catalog;
+        let catalog = &listing.source.catalog;
         if !self.journal.can_resume(key) {
             return Ok(None);
         }
         let missed = scan.items.iter().filter_map(|item| {
             let id = item.remote.filter(|_| item.action == MISSING)?;
+            if (listing.pending)(id) {
+                return None;
+            }
             let place = scan.tracked.get(&id)?;
             let version = catalog.version(id)?;
             let removed = !scan.observed.holds(id, &place.file)
