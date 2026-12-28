@@ -68,26 +68,85 @@ pub(super) fn other(case: &Case) -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn backup_then_limit_change_needs_explicit_rollback() -> io::Result<()> {
-    let case = Case::new()?;
-    let _owner = manual_backup(&case)?;
-    case.call(Command::SetLimit {
+fn change_limit_after_backup(case: &Case, mode: Replacement) -> io::Result<(Owner, String)> {
+    let (owner, request) = interrupted(case, "Backup", mode)?;
+    let pending = case.latest_download()?;
+    let changed = case.call(Command::SetLimit {
         revision: 2,
         kib: 200,
     })?;
-    let error = case.call(commit(SECOND)).unwrap_err().to_string();
-    assert!(case.call(op(SECOND, Step::Cancel)).is_err());
-    assert_eq!(case.status(op(SECOND, Step::Inspect))?, Outcome::Ambiguous);
+    assert_eq!(changed.download_limit_kib, 200);
+    if matches!(mode, Replacement::Manual) {
+        assert_stale_change(case.call(commit(&request)), mode);
+    }
+    assert_refusal(
+        case.call(op(&request, Step::Cancel)),
+        "Inspect the local commit. Retry commit or use operation rollback with the same request ID.",
+    );
+    let inspected = case.call(op(&request, Step::Inspect))?;
+    assert_eq!(inspected.cursor, changed.cursor);
+    assert_eq!(inspected.operation.unwrap().outcome, Outcome::Ambiguous);
+    assert_eq!(case.latest_download()?, pending);
     assert!(!case.local.join(MOVIE).try_exists()?);
-    assert!(error.contains("rollback"), "{error}");
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.previous")))?,
+        b"old"
+    );
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
+    Ok((owner, request))
+}
+
+#[test]
+fn automatic_backup_can_recover_after_limit_change() -> io::Result<()> {
+    let case = Case::new()?;
+    let (_owner, request) = change_limit_after_backup(&case, Replacement::Automatic)?;
+    let resumed = case
+        .call(Command::RescanLocal {
+            account: 7,
+            revision: case.call(Command::Snapshot)?.revision,
+            name: "films".into(),
+        })?
+        .operation
+        .unwrap();
+    assert_eq!(resumed.request, request);
+    assert_eq!(resumed.outcome, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.previous")))?,
+        b"old"
+    );
+    assert!(!case.root.join(format!("{request}.stage")).try_exists()?);
+    case.checkpoint(2, &[(2, MOVIE, MOVIE)])
+}
+
+#[test]
+fn backup_then_limit_change_needs_explicit_rollback() -> io::Result<()> {
+    check_limit_rollback(Replacement::Manual)
+}
+
+#[test]
+fn automatic_backup_can_roll_back_offline_after_limit_change() -> io::Result<()> {
+    check_limit_rollback(Replacement::Automatic)
+}
+
+fn check_limit_rollback(mode: Replacement) -> io::Result<()> {
+    let case = Case::new()?;
+    let (_owner, request) = change_limit_after_backup(&case, mode)?;
     fs::write(case.root.join("source-timeout"), b"")?;
     assert_eq!(
-        case.status(op(SECOND, Step::Rollback))?,
+        case.status(op(&request, Step::Rollback))?,
         Outcome::RolledBack
     );
+    assert_eq!(case.latest_download()?.id, request);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
-    assert_eq!(fs::read(case.root.join(format!("{SECOND}.stage")))?, b"new");
+    assert!(!case.root.join(format!("{request}.previous")).try_exists()?);
+    assert_eq!(
+        fs::read(case.root.join(format!("{request}.stage")))?,
+        b"new"
+    );
     fs::remove_file(case.root.join("source-timeout"))?;
     case.checkpoint(1, &[(2, MOVIE, MOVIE)])?;
     other(&case)?;
