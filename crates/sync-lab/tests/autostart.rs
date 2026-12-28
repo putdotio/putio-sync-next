@@ -408,6 +408,37 @@ fn a_handover_stops_when_the_profile_changes_during_the_stopped_check() -> io::R
 }
 
 #[test]
+fn a_manager_query_cannot_redirect_handover_to_another_running_profile() -> io::Result<()> {
+    let sync = installed(107)?;
+    let other = installed(108)?;
+    sync.start()?;
+    other.start()?;
+    let original = sync.services()?;
+    let replacement = other.services()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swap = format!(
+        "mv '{}' '{}' && mv '{}' '{}'",
+        profile.display(),
+        moved.display(),
+        other.profile().display(),
+        profile.display()
+    );
+    let systemd = at(&working(&sync, ""), "is-active", &swap);
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert!(moved.is_dir(), "manager query did not run: {on:?}");
+    fs::rename(&profile, other.profile())?;
+    fs::rename(&moved, &profile)?;
+    assert_eq!(other.services()?, replacement, "signaled the replacement");
+    assert_eq!(sync.services()?, original);
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(!sync.root.join("active").exists());
+    assert!(!launch_guard(&sync).try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn the_login_manager_cannot_start_a_replacement_profile() -> io::Result<()> {
     let sync = installed(101)?;
     let parked = allowed_profile(&sync)?;

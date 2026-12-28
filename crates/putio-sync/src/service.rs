@@ -1047,23 +1047,24 @@ impl Service {
         login: &Autostart,
         permissions: Permissions,
         runs: Runs,
-        known: &mut Option<StopPin>,
+        expected: StopPin,
     ) -> Result<Runs, Failure> {
-        if login.running() {
+        let running = login.running();
+        self.pin_matches(&expected)?;
+        if running {
             return Ok(runs);
         }
         let marker = RefCell::new(None::<Failure>);
-        let pin = RefCell::new(None::<StopPin>);
         let told = call_or_end(
             &self.profile,
             Command::Snapshot,
             |_, reply| reply.is_ok(),
             |peer| {
-                let prepared = self.prepare_stop(peer);
-                if let Ok(prepared) = &prepared {
-                    *pin.borrow_mut() = Some(prepared.pin());
+                let prepared = self.prepare_stop(peer)?;
+                if prepared.pin() != expected {
+                    return Err(self.unusable("The profile moved or changed during handover."));
                 }
-                prepared
+                Ok(prepared)
             },
             |peer, prepared| {
                 let prepared = match prepared {
@@ -1083,8 +1084,8 @@ impl Service {
             },
             |_, (), _| Ok(()),
         );
-        let pin = pin.into_inner();
-        *known = pin;
+        let pin = Some(expected);
+        self.pin_matches(&expected)?;
         if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
@@ -1174,17 +1175,30 @@ impl Service {
             }
             return Ok(Runs::Refused(crate::autostart::OFF.into()));
         }
+        let folder = promise
+            .directory
+            .metadata()
+            .map_err(|e| self.unusable(&reason(&e)))?;
+        let lock = fs::symlink_metadata(self.profile.join("owner.lock"))
+            .map_err(|e| self.unusable(&reason(&e)))?;
+        let expected = StopPin {
+            profile_dev: folder.dev(),
+            profile_ino: folder.ino(),
+            lock_dev: lock.dev(),
+            lock_ino: lock.ino(),
+        };
+        self.pin_matches(&expected)?;
         let permissions = login.permissions(true)?;
         let registered = login.register_checked(permissions);
         promise.remove();
         drop(change);
-        self.verify_login_file(&self.profile, &promise.directory)?;
+        self.pin_matches(&expected)?;
         registered.inspect_err(|_| {
-            let _ = self.join_alone(permissions, None);
+            let _ = self.join_alone(permissions, Some(expected));
         })?;
-        let mut pin = None;
-        self.transfer(login, permissions, runs, &mut pin)
+        self.transfer(login, permissions, runs, expected)
             .or_else(|mut failure| {
+                let pin = Some(expected);
                 if let Some(pin) = pin.as_ref() {
                     self.pin_matches(pin)?;
                 }

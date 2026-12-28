@@ -1104,8 +1104,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "a failed handover forgets its pin during recovery",
         file: REACH,
-        from: "        let pin = pin.into_inner();\n        *known = pin;",
-        to: "        let pin = pin.into_inner();\n        *known = None;",
+        from: "            .or_else(|mut failure| {\n                let pin = Some(expected);",
+        to: "            .or_else(|mut failure| {\n                let pin = None;",
         catch: Catch::Test("autostart", "a_failed_handover_keeps_its_pin_before_recovery_side_effects"),
     },
     Bug {
