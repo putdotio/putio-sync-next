@@ -29,10 +29,20 @@ pub(super) async fn handle(
     ) {
         return super::handle(profile, root, catalog, command);
     }
+    retry(profile, |profile| {
+        super::handle(profile, root, catalog, command.clone())
+    })
+    .await
+}
+
+pub(super) async fn retry<T>(
+    profile: &mut Profile,
+    mut attempt: impl FnMut(&mut Profile) -> io::Result<T>,
+) -> io::Result<T> {
     let mut remaining = profile.settings_read_limit();
     loop {
-        match super::handle(profile, root, catalog, command.clone()) {
-            Ok(snapshot) => return Ok(snapshot),
+        match attempt(profile) {
+            Ok(result) => return Ok(result),
             Err(error) => {
                 let read = error.downcast::<SettingsRead>()?;
                 remaining = remaining.checked_sub(1).ok_or_else(|| {

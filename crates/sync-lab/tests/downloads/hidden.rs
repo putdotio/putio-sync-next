@@ -277,6 +277,38 @@ fn hold_read(case: &Case, file: &Path) -> io::Result<PathBuf> {
 }
 
 #[test]
+fn apply_waits_for_a_filter_edit_during_review() -> io::Result<()> {
+    let Update {
+        mut case,
+        previous,
+        old,
+        new,
+    } = update(Install::Interrupted)?;
+    case.lab.downloads = None;
+    save(old, OLD)?;
+    let daemon = case.start()?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    let config = case.lab.profile().join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{text}\nexclude = ['{FILM}']\n"))?;
+    let reply = std::process::Command::new(env!("CARGO_BIN_EXE_lab-cli"))
+        .env_clear()
+        .arg("--profile")
+        .arg(case.lab.profile())
+        .arg("apply")
+        .output()?;
+    assert!(reply.status.success(), "{reply:?}");
+    assert_eq!(reply.stdout, b"Nothing to apply.\n");
+    assert_eq!(fs::read(case.local.join(FILM))?, OLD);
+    assert_eq!(
+        previous.with_extension("stage").metadata()?.ino(),
+        new.metadata()?.ino()
+    );
+    assert_eq!(daemon.call(Command::Snapshot)?.revision, revision + 1);
+    Ok(())
+}
+
+#[test]
 fn a_filter_edit_takes_effect_after_the_recovery_read_without_another_save() -> io::Result<()> {
     let Update {
         mut case,

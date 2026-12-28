@@ -44,6 +44,9 @@ impl Profile {
         let Err(error) = self.refresh() else {
             return Ok(Waiting::Nothing);
         };
+        if let Some(read) = self.pending_edit() {
+            return Err(io::Error::new(error.kind(), read));
+        }
         match folders::forbidden(&error) {
             Some(Forbidden::SettingsChanged) => self.config().map(Waiting::Folders),
             _ if error.kind() == io::ErrorKind::NotFound => Ok(Waiting::Missing),
