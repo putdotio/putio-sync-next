@@ -2699,12 +2699,26 @@ pub(super) fn exercise_move(
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     if !matches!(relist, Relist::Success) {
         assert!(
-            old.exists() && !new.exists(),
+            !profile.has_unresolved_moves() && old.exists() && !new.exists(),
             "used a stale move confirmation"
         );
         assert!(downloads.pairs["films"].reading);
         idle(profile);
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    }
+    // A fresh comparison submits the rename. Drive the owner through both replies.
+    assert!(profile.unresolved_move(7, "films"));
+    let deadline = Instant::now() + SHORT;
+    while profile.unresolved_move(7, "films") {
+        assert!(Instant::now() < deadline, "move did not settle");
+        if let Some(wake) = profile.move_wake() {
+            runtime.block_on(async {
+                tokio::time::timeout_at(deadline.into(), std::future::poll_fn(|cx| wake.poll(cx)))
+                    .await
+                    .expect("move worker did not answer");
+            });
+        }
+        downloads.step(owner, profile, runtime, inbox)?;
     }
     assert_eq!(std::fs::read(new)?, b"one");
     Ok(())
