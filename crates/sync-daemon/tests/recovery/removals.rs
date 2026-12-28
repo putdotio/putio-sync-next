@@ -1242,19 +1242,35 @@ fn verified_overlap(case: &Case, owner: Owner, ambiguous: bool) -> io::Result<(S
     } else {
         drop(owner);
     }
-    let cursor = saved_overlap(case, &first, false, phase)?;
+    let cursor = saved_overlap(case, &first, SaveOrder::AutomaticFirst, false, phase)?;
     Ok((first, cursor))
 }
 
-// Save the automatic row unchanged while the daemon advances the historical manual intents.
+#[derive(Clone, Copy, Debug)]
+enum SaveOrder {
+    AutomaticFirst,
+    AfterVerification,
+}
+
+// Keep the automatic data unchanged while the daemon advances the historical manual intents.
 fn saved_overlap(
     case: &Case,
     first: &str,
+    order: SaveOrder,
     third: bool,
     interrupt: Option<&str>,
 ) -> io::Result<u64> {
     let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-    let mut record = serde_json::to_value(case.latest_download()?)?;
+    let data = |request: &str| -> Vec<u8> {
+        db.query_row(
+            "SELECT data FROM operations WHERE id=?1",
+            [request],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let original = data(first);
+    let mut record: serde_json::Value = serde_json::from_slice(&original)?;
     assert_eq!(record["id"], first);
     assert_eq!(record["download"], "Rescan");
     assert_eq!(record["mapping"]["id"], 2);
@@ -1296,26 +1312,39 @@ fn saved_overlap(
     for &(request, _, _, bytes) in siblings {
         verify_saved(case, request, bytes)?;
     }
+    drop(owner);
+    if matches!(order, SaveOrder::AfterVerification) {
+        db.execute_batch(
+            "UPDATE runtime SET cursor=cursor+1;
+             UPDATE saved SET updated=(SELECT cursor FROM runtime);",
+        )
+        .unwrap();
+    }
     if let Some(phase) = interrupt {
-        case.crash(owner, phase, commit(SECOND))?;
-    } else {
-        drop(owner);
+        case.crash(case.start()?, phase, commit(SECOND))?;
     }
     assert_eq!(
         db.execute("INSERT INTO operations SELECT * FROM saved", [])
             .unwrap(),
         1
     );
+    assert_eq!(data(first), original);
+    let ids = db
+        .prepare("SELECT id FROM operations ORDER BY updated")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    match (order, third) {
+        (SaveOrder::AutomaticFirst, false) => assert_eq!(ids, [first, SECOND]),
+        (SaveOrder::AutomaticFirst, true) => assert_eq!(ids, [first, THIRD, SECOND]),
+        (SaveOrder::AfterVerification, false) => assert_eq!(ids, [SECOND, first]),
+        (SaveOrder::AfterVerification, true) => assert_eq!(ids, [THIRD, first, SECOND]),
+    }
     for &(request, _, _, _) in siblings {
-        let data: Vec<u8> = db
-            .query_row(
-                "SELECT data FROM operations WHERE id=?1",
-                [request],
-                |row| row.get(0),
-            )
-            .unwrap();
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&data)?["download"],
+            serde_json::from_slice::<serde_json::Value>(&data(request))?["download"],
             "Explicit"
         );
     }
@@ -1354,6 +1383,7 @@ fn startup_wakes_the_waiting_stream_after_rollback_was_saved_without_a_reply() -
     release_stream(Release::Rollback(Some("RolledBack")))
 }
 
+#[derive(Clone, Copy)]
 enum Release {
     Disabled,
     Cancel,
@@ -1361,6 +1391,14 @@ enum Release {
 }
 
 fn release_stream(release: Release) -> io::Result<()> {
+    for order in [SaveOrder::AutomaticFirst, SaveOrder::AfterVerification] {
+        release_stream_in_order(release, order)
+            .map_err(|error| io::Error::new(error.kind(), format!("{order:?}: {error}")))?;
+    }
+    Ok(())
+}
+
+fn release_stream_in_order(release: Release, order: SaveOrder) -> io::Result<()> {
     use std::io::Write;
     let resume = !matches!(release, Release::Disabled);
     let case = Case::new()?;
@@ -1398,7 +1436,7 @@ fn release_stream(release: Release) -> io::Result<()> {
     let stage = case.root.join(format!("{first}.stage"));
     let inode = stage.metadata()?.ino();
     assert_eq!(fs::read(&stage)?, &bytes[..3]);
-    saved_overlap(&case, first, phase.is_some(), phase)?;
+    saved_overlap(&case, first, order, phase.is_some(), phase)?;
     assert!(
         Profile::open(&case.root)?
             .interrupted_streams(7)?
