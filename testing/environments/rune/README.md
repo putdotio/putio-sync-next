@@ -4,6 +4,22 @@ Use this external consumer for [#11](https://github.com/putdotio/putio-sync-next
 Keep its build, lockfile and test fixtures separate from the Sync workspace.
 The status window shows fixed data. It never contacts the daemon or starts a transfer.
 
+## Try the download-only preview
+
+The [preview](examples/preview.rs) for [#364](https://github.com/putdotio/putio-sync-next/issues/364)
+is a separate example. In a disposable desktop profile with the dependencies below, run
+`cargo run --frozen --example preview` from this directory. Click controls or use Tab and Enter.
+Use Escape to go back from confirmation, the tray menu or the Stop prompt.
+
+1. Review Films → Downloads/Films, choose **Use these folders**, then **Start downloads**.
+2. In Activity, pause and resume. Try **Disconnect drive** and **Reconnect** while paused.
+   The downloads should stay paused. Switch between light and dark in the title bar.
+3. Open **Tray menu** to resume or show Activity. **Quit Desktop** exits the preview.
+   **Stop Syncing & Quit…** asks first and records a stop request in memory before exiting.
+
+The folders, progress and drive events are simulated. The tray menu runs inside the window.
+Use the original probe for native tray integration. Neither program signs in or moves files.
+
 ## Prepare a disposable Ubuntu guest
 
 Use a fresh [Ubuntu 24.04 guest](../ubuntu.yaml) without shared folders, forwarded credentials
@@ -57,12 +73,17 @@ offline() {
     PATH="$(dirname "$(rustup which cargo)"):/usr/bin:/bin" bash "$@"
 }
 offline verify.sh
+offline preview.sh
 offline bundle.sh "$source_dir"
 ```
 
 [Verification](verify.sh) runs [Rune runtime tests](src/tests.rs) and renders two frames
 with Mesa software Vulkan. Inspect the PNGs and trees under `target/render.*`.
 The [script](activity.json) uses Tab and Enter to pick `src` and paste a magnet.
+
+[Preview verification](preview.sh) runs the example’s keyboard and accessibility tests,
+then saves PNGs, trees and replay scripts under `target/preview.*`. Headless captures
+start in light mode with reduced motion. Desktop windows start with the system appearance.
 
 [Packaging](bundle.sh) checks the extracted Debian executable, the Windows GUI subsystem,
 the installer marker and the setup footer. It also type-checks the macOS target.
