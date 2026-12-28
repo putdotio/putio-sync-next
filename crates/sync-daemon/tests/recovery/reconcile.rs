@@ -166,8 +166,10 @@ fn check_local_sibling(mode: Replacement) -> io::Result<()> {
     fs::write(case.local.join("notes.txt"), b"user")?;
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
     assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
-    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
-    other(&case)
+    case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
+    rescan_sibling(&case, &request)?;
+    assert_eq!(fs::read(case.local.join("notes.txt"))?, b"user");
+    Ok(())
 }
 
 #[test]
@@ -181,8 +183,22 @@ fn check_remote_sibling(mode: Replacement) -> io::Result<()> {
     let (_owner, request) = interrupted(&case, "Backup", mode)?;
     case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
     assert_eq!(case.status(commit(&request))?, Outcome::Recovered);
-    assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
-    other(&case)
+    rescan_sibling(&case, &request)
+}
+
+fn rescan_sibling(case: &Case, recovered: &str) -> io::Result<()> {
+    let movie = case.local.join(MOVIE);
+    assert_eq!(fs::read(&movie)?, b"new");
+    let inode = movie.metadata()?.ino();
+    let next = case.call(rescan_films())?.operation.unwrap();
+    assert_ne!(next.request, recovered);
+    assert_eq!(next.remote, 3);
+    assert_eq!(next.local, "other");
+    assert_eq!(next.outcome, Outcome::Committed);
+    assert_eq!(fs::read(case.local.join("other"))?, b"x");
+    assert_eq!(movie.metadata()?.ino(), inode);
+    assert_eq!(fs::read(movie)?, b"new");
+    Ok(())
 }
 
 #[test]
