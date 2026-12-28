@@ -601,6 +601,10 @@ fn check_rollback_root(mode: Replacement) -> io::Result<()> {
         let inode = stage.metadata()?.ino();
         drop(owner);
         owner = case.start()?;
+        let plan = case.settled_plan()?;
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].remote, Some(2));
+        assert_eq!(plan[0].action, Action::Download);
         let rescan = Command::RescanLocal {
             account: 7,
             revision: 4,
