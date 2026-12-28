@@ -141,6 +141,7 @@ pub(crate) struct State {
     damaged: Option<String>,
     refused_files: HashMap<u64, StatusCode>,
     refused_folders: HashMap<u64, (StatusCode, &'static str)>,
+    denied_lists: HashMap<u64, usize>,
     name: String,
     name_fault: Option<Fault>,
     hiding: bool,
@@ -226,6 +227,7 @@ impl Cloud {
             damaged: None,
             refused_files: HashMap::new(),
             refused_folders: HashMap::new(),
+            denied_lists: HashMap::new(),
             name: "altay".into(),
             name_fault: None,
             hiding: false,
@@ -432,6 +434,11 @@ impl Cloud {
     /// Take the number of requests refused for exceeding a quota.
     pub fn take_refused(&self) -> usize {
         std::mem::take(&mut lock(&self.state).refused)
+    }
+
+    /// Deny the next `count` listings without affecting lookups by ID.
+    pub fn deny_listings(&self, id: u64, count: usize) {
+        lock(&self.state).denied_lists.insert(id, count);
     }
 
     /// Hold the next listing of this folder until the caller drops the sender.
@@ -987,6 +994,12 @@ impl State {
         match (call.method.as_str(), path) {
             ("GET", "files/list") => {
                 let parent = call.query.get("parent_id")?.parse().ok()?;
+                if let Some(left) = self.denied_lists.get_mut(&parent)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Some(refuse(StatusCode::FORBIDDEN, "AccessDenied"));
+                }
                 Some(self.list(parent, 0, size()?, short))
             }
             ("POST", "files/list/continue") => {
