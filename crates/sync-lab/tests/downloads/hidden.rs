@@ -295,7 +295,7 @@ fn apply_waits_for_a_filter_edit_during_review() -> io::Result<()> {
         .env_clear()
         .arg("--profile")
         .arg(case.lab.profile())
-        .arg("apply")
+        .args(["apply", "--yes"])
         .output()?;
     assert!(reply.status.success(), "{reply:?}");
     assert_eq!(reply.stdout, b"Nothing to apply.\n");
