@@ -2035,11 +2035,23 @@ fn a_synced_file_follows_odd_names_and_stays_without_a_usable_place() -> io::Res
         assert!(contents(&found).is_superset(&contents(&original)));
         Ok(())
     };
+    // The new name is visible before the daemon receives and verifies the rename.
+    // Wait for the pair to settle before asking for a plan or killing the daemon.
+    let recorded = |daemon: &Daemon| -> io::Result<bool> {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        Ok(folders.into_iter().flat_map(|f| f.pairs).any(|pair| {
+            pair.name == "films"
+                && matches!(
+                    pair.state,
+                    Some(State::UpToDate | State::UpToDateWithProblems)
+                )
+        }))
+    };
     // Each file follows to a place that this computer can use. The others stay.
     let folder = format!(".._Show-{show}/one.mkv");
     let moved = ["a_b", "_", "line_break", "4.mkv", "5.mkv", &folder].map(PathBuf::from);
     case.wait("the files move", |found| {
-        Ok(moved.iter().all(|path| found.contains_key(path)))
+        Ok(moved.iter().all(|path| found.contains_key(path)) && recorded(&daemon)?)
     })?;
     kept(&daemon)?;
     drop(daemon);
@@ -2060,7 +2072,10 @@ fn a_synced_file_follows_odd_names_and_stays_without_a_usable_place() -> io::Res
     fs::remove_file(case.local.join(&copy))
         .map_err(|error| io::Error::new(error.kind(), format!("cannot remove {copy}: {error}")))?;
     case.check(&daemon)?;
-    case.synced()?;
+    let listed = case.listed()?;
+    case.wait("the files move back", |found| {
+        Ok(*found == listed && recorded(&daemon)?)
+    })?;
     let plan = daemon.settled_plan("films")?;
     assert!(
         plan.iter().all(|item| item.action == Action::Blocked),
