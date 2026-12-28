@@ -260,9 +260,18 @@ impl Pair {
         !self.next.is_empty() && self.current_plan()
     }
 
-    // A survey queued before a failed listing can still move files and record removals.
-    fn next_survey(&self) -> Option<Instant> {
-        self.survey.filter(|_| self.fresh())
+    // Retrying a failed comparison can move files and discard stages before publication.
+    // A full check for an unknown ID alone leaves the listed items safe to compare.
+    fn next_survey(&self, hints: Option<&Hints>) -> Option<Instant> {
+        let at = self.survey.filter(|_| self.fresh())?;
+        if self.surveys.reason.is_some() {
+            let catalog = &self.source.as_ref()?.catalog;
+            let known = |id| id == self.settings.remote || catalog.holds(id);
+            if self.hint.affects(known) || hints.is_some_and(|queue| queue.affects(known)) {
+                return None;
+            }
+        }
+        Some(at)
     }
 
     /// Try one file again later, after a new look at the folder. Its journal entry can name the
@@ -747,9 +756,10 @@ impl Downloads {
     }
 
     fn due_survey(&mut self, now: Instant) -> Option<(&String, &mut Pair)> {
+        let hints = self.hints.as_ref();
         self.pairs
             .iter_mut()
-            .filter(|(_, pair)| pair.next_survey().is_some_and(|at| at <= now))
+            .filter(|(_, pair)| pair.next_survey(hints).is_some_and(|at| at <= now))
             .min_by_key(|(_, pair)| pair.survey)
     }
 
@@ -759,7 +769,7 @@ impl Downloads {
             .flat_map(|pair| {
                 [
                     Some(pair.next_check(self.quiet)),
-                    pair.next_survey(),
+                    pair.next_survey(self.hints.as_ref()),
                     pair.next_local(),
                 ]
             })
@@ -1818,6 +1828,63 @@ fn a_folder_returning_before_the_problem_list_keeps_the_open_reason() -> io::Res
         downloads.urgent(&profile, &missing)[0].reason,
         Reason::FolderMissing
     );
+    Ok(())
+}
+
+#[test]
+fn a_comparison_retry_waits_only_for_changes_to_known_items() -> io::Result<()> {
+    let mut pair = Pair::new(films());
+    let now = pair.check;
+    let catalog = folders::Catalog::new(7, [])?;
+    pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+    pair.checked(now, now, Schedule::SHIPPED, true);
+    pair.pause("films", "compare", &io::ErrorKind::NotFound.into());
+    let retry = pair.survey.unwrap();
+    let hints = Hints::default();
+    hints.post_batch(&[r#"{"type":"file_update","value":{"id":42}}"#]);
+    assert_eq!(pair.next_survey(Some(&hints)), Some(retry));
+    hints.post_batch(&[r#"{"type":"file_update","value":{"id":1}}"#]);
+    assert_eq!(pair.next_survey(Some(&hints)), None);
+    hints.take();
+    pair.hint.note_files(retry, None, [1].into());
+    assert_eq!(pair.next_survey(None), None);
+    pair.checked(retry, retry, Schedule::SHIPPED, true);
+    assert_eq!(pair.next_survey(None), Some(retry));
+    Ok(())
+}
+
+#[test]
+fn unplaced_ids_allow_a_retry_until_a_listed_file_or_everything_changes() -> io::Result<()> {
+    use folders::{Catalog, Entry, FileId};
+
+    let mut pair = Pair::new(folders::Pair {
+        remote: 0,
+        ..films()
+    });
+    let file = Entry {
+        id: FileId::new(2),
+        parent: FileId::ROOT,
+        name: "film".into(),
+        directory: false,
+        version: None,
+    };
+    let catalog = Catalog::new(7, [file])?.with_complete_trees(&[FileId::ROOT])?;
+    pair.source = Some(Source::new(catalog, BTreeMap::new())?);
+    let start = pair.check;
+    let schedule = Schedule::SHIPPED;
+    pair.checked(start, start, schedule, true);
+    pair.pause("films", "compare", &io::ErrorKind::NotFound.into());
+    let retry = pair.surveys.until.unwrap();
+    for id in 10..20 {
+        pair.hint.note_files(start, None, [id].into());
+        assert_eq!(pair.next_survey(None), Some(retry));
+    }
+    pair.hint.note_files(start, None, [2].into());
+    assert_eq!(pair.next_survey(None), None);
+    pair.checked(start, retry, schedule, true);
+    assert_eq!(pair.next_survey(None), Some(retry));
+    pair.hint.note(retry, None);
+    assert_eq!(pair.next_survey(None), None);
     Ok(())
 }
 

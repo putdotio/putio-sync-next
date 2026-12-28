@@ -19,20 +19,28 @@ fn a_returning_folder_waits_for_the_reversal_already_announced() -> io::Result<(
     };
     cloud.hold();
     let late = cloud.library(|library| library.file(films, "late.mkv", 200_000));
+    let expected = cloud.library(|library| library.bytes(late))?;
     create(late, films);
     wait("no bytes in flight", || {
         let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
         Ok(folders
             .pairs
             .iter()
-            .any(|pair| pair.downloads.as_ref().is_some_and(|d| d.received > 0)))
+            .filter(|pair| pair.remote == films)
+            .any(|pair| pair.downloads.is_some_and(|d| d.received > 0)))
     })?;
-    let stage = fs::read_dir(case.lab.profile())?
+    let stages: Vec<_> = fs::read_dir(case.lab.profile())?
         .collect::<io::Result<Vec<_>>>()?
         .into_iter()
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "stage"))
-        .expect("the only unfinished download");
+        .filter(|path| path.extension().is_some_and(|ext| ext == "stage"))
+        .collect();
+    let [stage] = stages.as_slice() else {
+        panic!("expected one unfinished download: {stages:?}");
+    };
+    let partial = fs::read(stage)?;
+    assert!(!partial.is_empty() && partial.len() < expected.len());
+    assert!(expected.starts_with(&partial));
     let move_files = |from, to| -> io::Result<()> {
         for id in [first, late, deleted] {
             cloud.library(|library| library.move_to(id, to))?;
@@ -61,36 +69,37 @@ fn a_returning_folder_waits_for_the_reversal_already_announced() -> io::Result<(
     })?;
     let (refresh, resume) = cloud.hold_listing(films);
     move_files(archive, films)?;
+    // The pong follows all three reversals, even if the batch is still collecting.
     let (sent, heard) = std::sync::mpsc::channel();
     cloud.tell(Frame::Barrier(sent));
     heard.recv_timeout(QUIET).map_err(io::Error::other)?;
+    // A real local deletion should count only after comparison with the fresh listing.
     fs::remove_file(local.join("deleted.mkv"))?;
     cloud.release();
     case.lab.release()?;
     create(case.add(1, "healthy.mkv"), shows);
     case.arrives(1, "healthy.mkv")?;
     refresh.recv_timeout(deadline).map_err(io::Error::other)?;
-    let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
-    let deleted: u64 = folders
-        .pairs
-        .iter()
-        .filter_map(|p| p.files)
-        .map(|f| f.deleted)
-        .sum();
+    let deletion_count = || -> io::Result<u64> {
+        let folders = case.daemon.call(Command::Snapshot)?.folders.unwrap();
+        let pair = folders.pairs.iter().find(|p| p.remote == films).unwrap();
+        Ok(pair.files.unwrap().deleted)
+    };
     let before = (
         local.join("first.mkv").try_exists()?,
         local.join("Archive/first.mkv").try_exists()?,
-        stage.try_exists()?,
-        deleted,
+        stage.try_exists()? && fs::read(stage)? == expected,
+        deletion_count()?,
     );
     drop(resume);
     case.arrives(0, "late.mkv")?;
     case.arrives(0, "first.mkv")?;
     assert_eq!(fs::read(local.join("first.mkv"))?, original);
-    assert_eq!(
-        fs::read(local.join("late.mkv"))?,
-        cloud.library(|l| l.bytes(late))?
-    );
+    assert_eq!(fs::read(local.join("late.mkv"))?, expected);
+    wait("local deletion was never counted", || {
+        Ok(deletion_count()? == 1)
+    })?;
+    assert!(!local.join("deleted.mkv").try_exists()?);
     let path = format!("/files/{late}/download");
     let requests = cloud.take_requests();
     let downloads = requests.iter().filter(|line| line.contains(&path)).count();
