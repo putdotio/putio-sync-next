@@ -342,14 +342,20 @@ impl Service {
                 if starting {
                     replacement = Some(Permissions::upgrade(peer.pid));
                 }
-                let prepared = self.prepare_stop(peer)?;
+                let prepared = self.prepare_stop(peer);
                 if let Some(previous) = held.as_ref()
-                    && previous.pin() != prepared.pin()
+                    && !prepared
+                        .as_ref()
+                        .is_ok_and(|new| previous.pin() == new.pin())
                 {
-                    return Err(self.unusable("The profile changed before the retry."));
+                    let failure = prepared
+                        .err()
+                        .unwrap_or_else(|| self.unusable("The profile changed before the retry."));
+                    *marker.borrow_mut() = Some(failure);
+                    return Err(io::Error::other("Cannot retry on another profile."));
                 }
                 // Keep both inodes allocated until the caller finishes saving or launching.
-                Ok(&*held.insert(prepared))
+                Ok(prepared.map(|new| &*held.insert(new)))
             },
             |peer, prepared| {
                 let prepared = match prepared {
@@ -1073,20 +1079,18 @@ impl Service {
             Command::Snapshot,
             |_, reply| reply.is_ok(),
             |peer| {
-                let prepared = self.prepare_stop(peer)?;
+                let prepared = self.prepare_stop(peer).map_err(|failure| {
+                    *marker.borrow_mut() = Some(failure);
+                    io::Error::other("Sync could not prepare handover.")
+                })?;
                 if prepared.pin() != expected {
-                    return Err(self.unusable("The profile moved or changed during handover."));
+                    return Err(io::Error::other(
+                        "The profile moved or changed during handover.",
+                    ));
                 }
                 Ok(prepared)
             },
             |peer, prepared| {
-                let prepared = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(failure) => {
-                        *marker.borrow_mut() = Some(failure);
-                        return Err(io::Error::other("Sync could not prepare Stop."));
-                    }
-                };
                 if let Err(failure) = self.verify_stop_owner(prepared, peer.pid) {
                     *marker.borrow_mut() = Some(failure);
                     return Err(io::Error::other(

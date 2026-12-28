@@ -1326,6 +1326,7 @@ mod unix {
     }
 
     /// Pin the peer and let `prepare` tie the profile to it before the exchange.
+    /// If preparation fails, close the connection without sending any command.
     /// Give `ends` the peer PID and result, then try a cooperative v24 End. Before
     /// signaling, `before` may verify the owner or start work that waits for it to
     /// end. After signaling, `after` finishes that work; its third argument is
@@ -1335,14 +1336,14 @@ mod unix {
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
-        prepare: impl FnOnce(Peer) -> P,
+        prepare: impl FnOnce(Peer) -> io::Result<P>,
         before: impl FnOnce(Peer, P) -> io::Result<B>,
         after: impl FnOnce(Peer, B, bool) -> io::Result<()>,
     ) -> io::Result<Told> {
         let stream = connect(profile)?;
         let peer = identify(&stream)?;
         let pin = Pin::new(&stream, peer);
-        let prepared = prepare(peer);
+        let prepared = prepare(peer)?;
         let result = exchange(stream, command);
         if !ends(peer.pid, &result) || peer.pid <= 1 {
             return Ok(Told {

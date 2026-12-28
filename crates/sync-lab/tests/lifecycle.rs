@@ -549,6 +549,26 @@ fn mark_stop_refuses_a_missing_or_invalid_peer() -> io::Result<()> {
 }
 
 #[test]
+fn a_refused_retry_sends_no_end_to_the_connected_replacement() -> io::Result<()> {
+    let sync = installed(Library::new(410))?;
+    sync.start()?;
+    let profile = sync.profile();
+    let replacement = sync.services()?;
+    let result = sync_client::call_or_end(
+        &profile,
+        Command::End,
+        |_, _| false,
+        |_| Err::<(), _>(io::Error::other("profile changed before retry")),
+        |_, ()| unreachable!(),
+        |_, (), _| unreachable!(),
+    );
+    assert!(result.is_err_and(|e| e.to_string() == "profile changed before retry"));
+    assert!(!call(&profile, Command::Snapshot)?.stopped);
+    assert_eq!(sync.services()?, replacement);
+    sync.stop()
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn ownership_verification_refuses_a_fifo_in_place_of_the_profile() -> io::Result<()> {
     let sync = installed(Library::new(410))?;
