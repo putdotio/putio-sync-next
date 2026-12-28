@@ -598,7 +598,17 @@ fn check_rollback_root(mode: Replacement) -> io::Result<()> {
     }
     case.call(pause(3, false))?;
     if matches!(mode, Replacement::Automatic) {
-        case.crash(owner, "Backup", commit(&request))?;
+        let inode = stage.metadata()?.ino();
+        drop(owner);
+        owner = case.start()?;
+        let rescan = Command::RescanLocal {
+            account: 7,
+            revision: 4,
+            name: "films".into(),
+        };
+        case.crash(owner, "Backup", rescan)?;
+        assert_eq!(change_request(&case, mode)?, request);
+        assert_eq!(stage.metadata()?.ino(), inode);
         owner = case.start()?;
         check_pending()?;
         case.files(&[(2, MOVIE, b"newer")])?;
