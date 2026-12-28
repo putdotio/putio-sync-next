@@ -877,39 +877,81 @@ fn check_vacant_names(mode: Replacement, changes: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn migrate_claim(case: &Case, earlier: u32) -> io::Result<Owner> {
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    if earlier == 1 {
+        db.execute_batch(
+            "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1",
+        )
+        .unwrap();
+    }
+    if earlier < 3 {
+        db.execute_batch("DROP TABLE digests").unwrap();
+    }
+    if earlier < 6 {
+        db.execute_batch("DROP TABLE restores").unwrap();
+    }
+    db.pragma_update(None, "user_version", earlier).unwrap();
+    drop(db);
+    case.hold("Migrating")?;
+    let owner = case.spawn()?;
+    case.paused("Migrating")?;
+    drop(owner);
+    case.release()?;
+    let version = || {
+        Connection::open(case.root.join("runtime.sqlite"))
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), earlier);
+    let next = case.start()?;
+    assert_eq!(version(), 8);
+    Ok(next)
+}
+
 #[test]
 fn an_earlier_claim_migrates_atomically() -> io::Result<()> {
-    for (earlier, downgrade) in [
-        (
-            1,
-            "DROP INDEX committing; CREATE UNIQUE INDEX committing ON operations(scope) WHERE ambiguous=1; DROP TABLE digests; DROP TABLE restores; PRAGMA user_version=1",
-        ),
-        (3, "DROP TABLE restores; PRAGMA user_version=3"),
-        (4, "DROP TABLE restores; PRAGMA user_version=4"),
-        (5, "DROP TABLE restores; PRAGMA user_version=5"),
-        (6, "PRAGMA user_version=6"),
-    ] {
+    for earlier in [1, 3, 4, 5, 6] {
         let case = Case::new()?;
         drop(manual_backup(&case)?);
-        let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
-        db.execute_batch(downgrade).unwrap();
-        drop(db);
-        case.hold("Migrating")?;
-        let owner = case.spawn()?;
-        case.paused("Migrating")?;
-        drop(owner);
-        case.release()?;
-        let version = || {
-            Connection::open(case.root.join("runtime.sqlite"))
-                .unwrap()
-                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-                .unwrap()
-        };
-        assert_eq!(version(), earlier);
-        let _next = case.start()?;
-        assert_eq!(version(), 8);
+        let _next = migrate_claim(&case, earlier)?;
         other(&case)?;
         assert_eq!(case.status(commit(SECOND))?, Outcome::Recovered);
+        assert!(case.plan()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_earlier_rescan_claim_migrates_atomically() -> io::Result<()> {
+    for earlier in 2..=7 {
+        let case = Case::new()?;
+        let (owner, request) = interrupted(&case, "Backup", Replacement::Automatic)?;
+        drop(owner);
+        let _next = migrate_claim(&case, earlier)?;
+        assert_eq!(change_request(&case, Replacement::Automatic)?, request);
+        let backup = case.root.join(format!("{request}.previous"));
+        let stage = case.root.join(format!("{request}.stage"));
+        assert!(!case.local.join(MOVIE).try_exists()?);
+        assert_eq!(fs::read(&backup)?, b"old");
+        assert_eq!(fs::read(&stage)?, b"new");
+        let resumed = case.call(rescan_films())?.operation.unwrap();
+        assert_eq!(resumed.request, request);
+        assert_eq!(resumed.outcome, Outcome::Committed);
+        assert_eq!(
+            case.status(op(&request, Step::Inspect))?,
+            Outcome::Committed
+        );
+        assert_eq!(fs::read(case.local.join(MOVIE))?, b"new");
+        assert_eq!(fs::read(backup)?, b"old");
+        assert!(!stage.try_exists()?);
+        case.files(&[(2, MOVIE, b"new"), (3, "other", b"x")])?;
+        let next = case.call(rescan_films())?.operation.unwrap();
+        assert_ne!(next.request, request);
+        assert_eq!(next.remote, 3);
+        assert_eq!(next.outcome, Outcome::Committed);
+        assert_eq!(fs::read(case.local.join("other"))?, b"x");
         assert!(case.plan()?.is_empty());
     }
     Ok(())
