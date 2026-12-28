@@ -216,16 +216,18 @@ fn pinned_changed() -> io::Error {
     )
 }
 
-/// Become the only owner of the pinned profile before it is read or changed.
-fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<(File, File)> {
-    let directory = openat(
+fn open_profile_directory(root: &Path) -> io::Result<File> {
+    Ok(File::from(openat(
         CWD,
         root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(|error| {
-        let error: io::Error = error.into();
+    )?))
+}
+
+/// Become the only owner of the pinned profile before it is read or changed.
+fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<(File, File)> {
+    let directory = open_profile_directory(root).map_err(|error| {
         if matches!(
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -235,7 +237,6 @@ fn own_pinned(root: &Path, pin: ProfilePin) -> io::Result<(File, File)> {
             error
         }
     })?;
-    let directory = File::from(directory);
     let meta = directory.metadata().map_err(|_| pinned_changed())?;
     if !meta.is_dir() || (meta.dev(), meta.ino()) != (pin.profile_dev, pin.profile_ino) {
         return Err(pinned_changed());

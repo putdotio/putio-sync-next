@@ -645,7 +645,7 @@ struct StopLock {
 
 impl StopLock {
     fn open(root: &Path, expected: super::MarkStop) -> io::Result<Self> {
-        let directory = File::open(root).map_err(|error| {
+        let directory = super::open_profile_directory(root).map_err(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -1199,7 +1199,7 @@ impl Journal {
             .take(32)
             .read_to_string(&mut expected)
             .map_err(unreadable)?;
-        let directory = File::open(root)?;
+        let directory = super::open_profile_directory(root)?;
         super::lock(&directory)?;
         if let Some(pin) = pin {
             check_pinned(root, pin)?;
@@ -1361,7 +1361,7 @@ impl Journal {
 
     pub(super) fn scratch(&self, root: &Path) -> io::Result<File> {
         let directory = &self.db.ownership.directory;
-        if crate::folders::directory_key(&File::open(root)?)?
+        if crate::folders::directory_key(&super::open_profile_directory(root)?)?
             != crate::folders::directory_key(directory)?
         {
             return Err(invalid());

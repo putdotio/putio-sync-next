@@ -521,6 +521,46 @@ fn mark_stop_refuses_a_missing_or_invalid_peer() -> io::Result<()> {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn ownership_verification_refuses_a_fifo_in_place_of_the_profile() -> io::Result<()> {
+    let sync = installed(Library::new(410))?;
+    sync.start()?;
+    let profile = sync.profile();
+    let folder = profile.metadata()?;
+    let lock = profile.join("owner.lock").metadata()?;
+    let pid = sync.services()?[0];
+    let moved = profile.with_extension("original");
+    fs::rename(&profile, &moved)?;
+    assert!(Process::new("mkfifo").arg(&profile).status()?.success());
+    let mut helper = sync
+        .command("sync-daemon")
+        .arg(&profile)
+        .arg("--verify-owner")
+        .env("SYNC_MARK_PEER_PID", pid.to_string())
+        .env("SYNC_MARK_PROFILE_DEV", folder.dev().to_string())
+        .env("SYNC_MARK_PROFILE_INO", folder.ino().to_string())
+        .env("SYNC_MARK_LOCK_DEV", lock.dev().to_string())
+        .env("SYNC_MARK_LOCK_INO", lock.ino().to_string())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while helper.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let blocked = helper.try_wait()?.is_none();
+    if blocked {
+        helper.kill()?;
+    }
+    let reply = answer(helper)?;
+    fs::remove_file(&profile)?;
+    fs::rename(&moved, &profile)?;
+    assert!(!blocked, "ownership verification blocked on the FIFO");
+    assert_eq!(reply.code, Some(1), "{reply:?}");
+    assert!(reply.err.contains("Nothing was signaled"), "{reply:?}");
+    assert_eq!(sync.services()?, [pid]);
+    sync.stop()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<()> {
     let sync = installed(Library::new(41))?;
     sync.start()?;

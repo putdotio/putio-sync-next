@@ -477,8 +477,11 @@ impl Service {
                 "The profile changed while Sync was ending the service. Nothing was signaled. {why}"
             ))
         };
-        let directory =
-            fs::File::open(&self.profile).map_err(|error| unchanged(&reason(&error)))?;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.profile)
+            .map_err(|error| unchanged(&reason(&error)))?;
         let profile = directory
             .metadata()
             .map_err(|error| unchanged(&reason(&error)))?;
